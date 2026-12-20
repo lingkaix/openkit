@@ -42,6 +42,7 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   readNanoHostCreatorForSession,
+  type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
@@ -583,6 +584,33 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
               ? getWorkerBackendSession({ sqlite }, params.attemptId)
               : getWorkerBackendSessionByPackage({ sqlite }, params.packageSnapshotId);
           return (session === null ? absent() : valueResult(session)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'nanohost.workspace-turn-backend-sessions': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.workspace-turn-backend-sessions']['params'];
+          const uniqueTurnIds = [...new Set(params.turnIds)];
+          const sessions: WorkerBackendSessionRecord[] = [];
+          for (let offset = 0; offset < uniqueTurnIds.length; offset += 500) {
+            const chunk = uniqueTurnIds.slice(offset, offset + 500);
+            const attemptRows = drizzle(sqlite).all<{ attemptId: string }>(sql`
+              SELECT attempt_id AS attemptId
+              FROM worker_backend_sessions
+              WHERE workspace_id = ${params.workspaceId}
+                AND turn_id IN (${sql.join(
+                  chunk.map((turnId) => sql`${turnId}`),
+                  sql`, `
+                )})
+              ORDER BY attempt_id ASC
+            `);
+            for (const { attemptId } of attemptRows) {
+              const session = getWorkerBackendSession({ sqlite }, attemptId);
+              if (session) sessions.push(session);
+            }
+          }
+          return valueResult(sessions) as AsyncReadResult<
             CoreWriteReadQueryMap[QueryName]['result']
           >;
         }

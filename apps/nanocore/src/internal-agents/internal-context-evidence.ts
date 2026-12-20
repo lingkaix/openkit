@@ -10,12 +10,19 @@ import type { ProductRetrievalTrace } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import type { WorkspaceNotebookRead } from '../knowledge/notebook-index-source.js';
 import type { FsStore } from '../lib/store.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  withWorkerContextHandoffsAndReader,
+} from '../storage/context-handoff-snapshots.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   assertKnowledgeRetrievalSelectionReadable,
+  assertKnowledgeRetrievalSelectionReadableSteps,
   assertKnowledgeRetrievalTraceReadable,
+  assertKnowledgeRetrievalTraceReadableSteps,
   prepareKnowledgeRetrievalTraceRead,
-  resolveWorkspaceKnowledgeRetrievalPages,
+  type resolveWorkspaceKnowledgeRetrievalPages,
+  resolveWorkspaceKnowledgeRetrievalPagesSteps,
 } from '../storage/index-rebuild.js';
 import { readThreadRetrievalTraces, readTurnRetrievalTraces } from '../storage/retrieval-traces.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
@@ -33,28 +40,69 @@ import { internalContextDigest, internalContextSourceUnavailable } from './rolli
  * @param input Current actor, canonical source Items and their existing Workspace/Thread owner.
  * @returns The versioned content-free trace inventory digest after current source admission.
  */
-export function readInternalContextEvidence(
-  input: AssistantHistoryAuthority & {
-    readonly store: FsStore;
-    readonly coreDb: CoreDb;
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly items: readonly Item[];
-    readonly strategy?: 'rolling' | 'compaction';
-    readonly notebookReads?: ReadonlyMap<string, WorkspaceNotebookRead> | undefined;
-    /** An absent projection must never cause a synchronous User database open. */
-    readonly memoryUser: MemoryUser | null;
-    readonly memoryRead?: Parameters<
-      typeof resolveWorkspaceKnowledgeRetrievalPages
-    >[0]['access']['memoryRead'];
-    /** KM queries alone verify their content-free-exclusion selection projection. */
-    readonly knowledgeProjection?: 'selection';
-    /** Trusted retained asking lineage for a query; maintenance defaults to its source Turn. */
-    readonly retrievalContext?: { readonly threadId: string; readonly turnId?: string };
-    /** Actual current Server credential from native query admission, never model input. */
-    readonly serverKnowledgeActor?: Actor | undefined;
+type InternalContextEvidenceBaseInput = AssistantHistoryAuthority & {
+  readonly store: FsStore;
+  readonly coreDb: CoreDb;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly items: readonly Item[];
+  readonly strategy?: 'rolling' | 'compaction';
+  readonly notebookReads?: ReadonlyMap<string, WorkspaceNotebookRead> | undefined;
+  /** An absent projection must never cause a synchronous User database open. */
+  readonly memoryUser: MemoryUser | null;
+  readonly memoryRead?: Parameters<
+    typeof resolveWorkspaceKnowledgeRetrievalPages
+  >[0]['access']['memoryRead'];
+  /** KM queries alone verify their content-free-exclusion selection projection. */
+  readonly knowledgeProjection?: 'selection';
+  /** Trusted retained asking lineage for a query; maintenance defaults to its source Turn. */
+  readonly retrievalContext?: { readonly threadId: string; readonly turnId?: string };
+  /** Actual current Server credential from native query admission, never model input. */
+  readonly serverKnowledgeActor?: Actor | undefined;
+};
+
+export type InternalContextEvidenceInput = InternalContextEvidenceBaseInput & {
+  readonly readNativeBackendHandoff?: Parameters<
+    typeof resolveWorkspaceKnowledgeRetrievalPages
+  >[0]['readNativeBackendHandoff'];
+};
+
+export function readInternalContextEvidence(input: InternalContextEvidenceInput): string {
+  const steps = readInternalContextEvidenceSteps(input);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
   }
-): string {
+}
+
+/** Pairs off-Main Native handoff preparation with the synchronous rolling-context evidence reader. */
+export function createInternalContextEvidenceSession(
+  buildInput: (items: readonly Item[]) => InternalContextEvidenceBaseInput
+): {
+  readonly prepareEvidence: (items: readonly Item[], signal: AbortSignal) => Promise<void>;
+  readonly readEvidence: (items: readonly Item[]) => string;
+} {
+  let readNativeBackendHandoff: RecordedWorkerContextHandoffRead | undefined;
+  return {
+    prepareEvidence: async (items, signal) => {
+      signal.throwIfAborted();
+      const input = buildInput(items);
+      const prepared = await withWorkerContextHandoffsAndReader(
+        input.coreDb.dataRoot,
+        (readHandoff) =>
+          readInternalContextEvidenceSteps({ ...input, readNativeBackendHandoff: readHandoff })
+      );
+      signal.throwIfAborted();
+      readNativeBackendHandoff = prepared.readNativeBackendHandoff;
+    },
+    readEvidence: (items) =>
+      readInternalContextEvidence({ ...buildInput(items), readNativeBackendHandoff }),
+  };
+}
+
+function* readInternalContextEvidenceSteps(
+  input: InternalContextEvidenceInput
+): Generator<void, string, void> {
   const { dataRoot, entries } = contextEvidenceInventory(input);
   for (const { reference, trace, access } of entries) {
     if ('sourceKind' in trace) {
@@ -72,13 +120,17 @@ export function readInternalContextEvidence(
         // Even an empty selection must have current evidence from its actual User owner.
         if (trace.retrievalParameters.sourceScope === 'user' && !input.memoryUser)
           throw unavailable();
-        verifyKnowledge({
+        const traceInput = {
           dataRoot,
           workspaceId: input.workspaceId,
           access: access(),
           retrievalTraceRef: reference,
           notebookRead: input.notebookReads?.get(`${reference.scopeId}/${reference.objectId}`),
-        });
+          readNativeBackendHandoff: input.readNativeBackendHandoff,
+        };
+        if (verifyKnowledge === assertKnowledgeRetrievalSelectionReadable)
+          yield* assertKnowledgeRetrievalSelectionReadableSteps(traceInput);
+        else yield* assertKnowledgeRetrievalTraceReadableSteps(traceInput);
       } catch {
         throw internalContextSourceUnavailable(
           verifyKnowledge === assertKnowledgeRetrievalSelectionReadable
@@ -88,14 +140,15 @@ export function readInternalContextEvidence(
       }
       try {
         if (
-          resolveWorkspaceKnowledgeRetrievalPages({
+          (yield* resolveWorkspaceKnowledgeRetrievalPagesSteps({
             dataRoot,
             workspaceId: input.workspaceId,
             access: access(),
             retrievalTraceRef: reference,
             caller: trace.caller,
             notebookRead: input.notebookReads?.get(`${reference.scopeId}/${reference.objectId}`),
-          }) === null
+            readNativeBackendHandoff: input.readNativeBackendHandoff,
+          })) === null
         )
           throw unavailable();
       } catch {

@@ -119,6 +119,8 @@ export async function prepareNotebookEmbeds(input: {
   readonly operation: string;
   readonly workspaceSelection?: WorkspaceNotebookSelection;
   readonly revalidate: () => NotebookEmbedAdmission;
+  readonly revalidateAsync?: () => Promise<NotebookEmbedAdmission>;
+  readonly clearPreparedRevalidate?: () => void;
 }) {
   const paths = [
     ...new Set(
@@ -143,8 +145,7 @@ export async function prepareNotebookEmbeds(input: {
   }));
   let storage: LocalStorage | undefined;
   let admittedMount: KnowledgeMount | undefined;
-  const check = () => {
-    const facts = input.revalidate();
+  const checkWithFacts = (facts: NotebookEmbedAdmission) => {
     const access = admittedMount
       ? facts.admitEmbeddedCapture?.(admittedMount, input.knowledgeBaseId)
       : undefined;
@@ -155,9 +156,18 @@ export async function prepareNotebookEmbeds(input: {
     }
     return access;
   };
+  const check = () => checkWithFacts(input.revalidate());
+  const checkAsync = async () => {
+    if (!input.revalidateAsync) return check();
+    try {
+      return checkWithFacts(await input.revalidateAsync());
+    } finally {
+      input.clearPreparedRevalidate?.();
+    }
+  };
   try {
     for (const path of paths) {
-      check();
+      await checkAsync();
       const mounts = readKnowledgeMounts({ dataRoot: input.dataRoot, scope: input.ownerScope });
       const mount = mounts.find((candidate) => candidate.default);
       const root = sourceNotebookRoot(owner);
@@ -171,7 +181,7 @@ export async function prepareNotebookEmbeds(input: {
       )
         continue;
       admittedMount = mount;
-      const access = check()!;
+      const access = (await checkAsync())!;
       const matches = pointers.filter(
         ({ pointer }) =>
           pointer.fields.contentRef.locator.mount === mount.name &&
@@ -181,7 +191,7 @@ export async function prepareNotebookEmbeds(input: {
       const match = matches[0];
       if (match) {
         existing.push({ id: match.id, digest: match.pointer.source.contentDigest });
-        check();
+        await checkAsync();
       }
       if (!storage)
         storage = new LocalStorage({
@@ -200,7 +210,7 @@ export async function prepareNotebookEmbeds(input: {
         access,
         locator: { ownerScope: input.ownerScope, mount: mount.name, path },
       });
-      check();
+      await checkAsync();
       if (observed.status !== 'ok') {
         if (match) references.add(`source:${match.id}@${match.pointer.source.contentDigest}`);
         continue;

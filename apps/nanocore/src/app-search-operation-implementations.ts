@@ -12,7 +12,7 @@ import { type FamilyImplementations, publicOperationActor } from './operation-co
 import { OperationError } from './operation-error.js';
 import { prepareAuthorizedWorkspaceNotebookRead } from './retrieval-knowledge-adapter.js';
 import {
-  resolveWorkspaceKnowledgeRetrievalPages,
+  resolveWorkspaceKnowledgeRetrievalPagesAsync,
   retrieveWorkspaceKnowledge,
 } from './storage/index-rebuild.js';
 /** Searches only the admitted Workspace candidates and visible Thread-derived content. */
@@ -91,7 +91,7 @@ export function createAppSearchOperationImplementations(
                   access,
                   notebookRevision: trace.notebookRevision,
                 });
-          const pages = resolveWorkspaceKnowledgeRetrievalPages({
+          const pages = await resolveWorkspaceKnowledgeRetrievalPagesAsync({
             dataRoot,
             workspaceId: workspace.id,
             access,

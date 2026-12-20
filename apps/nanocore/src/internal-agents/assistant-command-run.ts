@@ -37,6 +37,18 @@ import {
   prepareInternalAgentContext,
 } from './rolling-context.js';
 
+const asyncContextAssertions = new WeakMap<AssistantCommandResult, () => Promise<void>>();
+
+/** Rechecks Assistant context evidence with fresh off-Main Native handoffs when available. */
+export async function assertAssistantContextCurrent(result: AssistantCommandResult): Promise<void> {
+  const asyncCheck = asyncContextAssertions.get(result);
+  if (asyncCheck) {
+    await asyncCheck();
+    return;
+  }
+  result.assertContextCurrent?.();
+}
+
 /** The existing ordinary Assistant answer shape, without Turn or Item publication. */
 export interface AssistantCommandResult {
   readonly id: string;
@@ -74,6 +86,7 @@ export interface AssistantCommandRunInput {
   readonly limits: InternalAgentLoopInput['limits'];
   readonly onCollectionStop?: (error: ObservationCollectionStoppedError) => void;
   readonly signal: AbortSignal;
+  readonly prepareContextEvidence?: InternalAgentContextInput['prepareEvidence'];
   readonly readContextEvidence?: InternalAgentContextInput['readEvidence'];
 }
 
@@ -205,6 +218,9 @@ export async function runAssistantCommand(
               context: {
                 store: input.store,
                 turn,
+                ...(input.prepareContextEvidence
+                  ? { prepareEvidence: input.prepareContextEvidence }
+                  : {}),
                 readEvidence: input.readContextEvidence,
                 environmentFacts: assembly.assistantSkillAdmission,
                 prefixMessages: assembly.messages.slice(0, 1),
@@ -324,7 +340,7 @@ export async function runAssistantModel(input: {
   readonly knowledge?: KnowledgeOverviewInput;
   readonly context?: Pick<
     InternalAgentContextInput,
-    'store' | 'turn' | 'readEvidence' | 'environmentFacts' | 'prefixMessages'
+    'store' | 'turn' | 'prepareEvidence' | 'readEvidence' | 'environmentFacts' | 'prefixMessages'
   >;
 }): Promise<AssistantCommandResult> {
   const overview = input.knowledge ? await prepareKnowledgeOverview(input.knowledge) : undefined;
@@ -347,9 +363,9 @@ export async function runAssistantModel(input: {
     },
   });
   const model = input.gateway.logicalModel;
-  const guardedProvider: typeof provider = (request) => {
+  const guardedProvider: typeof provider = async (request) => {
     assertCurrent();
-    prepared?.assertCurrent();
+    await prepared?.assertCurrentAsync();
     return provider(request);
   };
   let prepared: InternalAgentContext | undefined;
@@ -432,7 +448,7 @@ export async function runAssistantModel(input: {
       'Provider returned no complete Assistant answer.',
       502
     );
-  return {
+  const result: AssistantCommandResult = {
     ...state.result,
     content,
     assertContextCurrent: () => {
@@ -440,6 +456,13 @@ export async function runAssistantModel(input: {
       prepared?.assertCurrent();
     },
   };
+  if (prepared) {
+    asyncContextAssertions.set(result, async () => {
+      overview?.assertCurrent();
+      await prepared.assertCurrentAsync();
+    });
+  }
+  return result;
 }
 
 /** Keeps the existing ordinary entry cancellation result. */

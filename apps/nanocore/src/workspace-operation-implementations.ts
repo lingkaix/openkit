@@ -25,7 +25,9 @@ import { type FamilyImplementations, publicOperationActor } from './operation-co
 import { OperationError } from './operation-error.js';
 import {
   prepareAuthorizedWorkspaceNotebookRead,
+  prepareWorkspaceNotebookWorkHandoffs,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesAsync,
 } from './retrieval-knowledge-adapter.js';
 import {
   IdempotencyKeyConflictError,
@@ -176,9 +178,12 @@ function buildViewerProjectionInput(
 }
 
 async function prepareInventory(target: ReturnType<typeof notebookTarget>) {
+  const notebookRead = await prepareAuthorizedWorkspaceNotebookRead(target, 'inventory');
+  const readNativeBackendHandoff = await prepareWorkspaceNotebookWorkHandoffs(target, notebookRead);
   return {
     ...target,
-    notebookRead: await prepareAuthorizedWorkspaceNotebookRead(target, 'inventory'),
+    notebookRead,
+    readNativeBackendHandoff,
     requirePreparedMatch: true,
   };
 }
@@ -214,8 +219,8 @@ function projectWorkspace(
   return WorkspaceRecordSchema.parse(store.getWorkspace(workspaceId, counts));
 }
 
-/** Command responses stay inside their existing synchronous post-commit membership decision. */
-function projectCommandResult(
+/** Command responses stay inside their existing post-commit membership decision. */
+async function projectCommandResult(
   dependencies: WorkspaceCommandDependencies,
   workspaceId: string,
   actor: Actor,
@@ -224,8 +229,10 @@ function projectCommandResult(
   const { store, coreDb } = dependencies;
   const dataRoot = store.getDataRoot();
   const count = dataRoot
-    ? readAuthorizedWorkspaceNotebookPages(
-        notebookTarget(dependencies, workspaceId, actor, dataRoot)
+    ? (
+        await readAuthorizedWorkspaceNotebookPagesAsync(
+          notebookTarget(dependencies, workspaceId, actor, dataRoot)
+        )
       ).pages.length
     : store.getWorkspaceResources(workspaceId).knowledge.length;
   return projectWorkspace(store, coreDb, workspaceId, actor, administratorEligible, count);
@@ -367,7 +374,7 @@ async function updateWorkspace(
 
     // The receipt is already owned by the command; a failed viewer projection does not undo it.
     try {
-      return projectCommandResult(
+      return await projectCommandResult(
         dependencies,
         workspace.id,
         actor,

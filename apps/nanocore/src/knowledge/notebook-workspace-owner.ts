@@ -16,6 +16,10 @@ import {
 import type { NativeProductReads } from '../lib/native-product-reads.js';
 import type { FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  withWorkerContextHandoffsAndReader,
+} from '../storage/context-handoff-snapshots.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
@@ -91,14 +95,24 @@ export function assertWorkspaceNotebookWrite(
     );
 }
 
+type WorkspaceNotebookPublicationFactsBaseInput = Omit<WorkspacePublicationAuthority, 'store'> & {
+  readonly store: FsStore;
+} & (
+    | {
+        readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
+      }
+    | { readonly reviewRequiredPageIds: readonly string[] }
+  );
+
+type WorkspaceNotebookPublicationFactsInput = WorkspaceNotebookPublicationFactsBaseInput & {
+  readonly readNativeBackendHandoff?: Parameters<
+    typeof verifyKnowledgeProposalWorkHistory
+  >[0]['readNativeBackendHandoff'];
+};
+
 /** Rechecks the original authorization and disclosure owners; native callers carry Main's current non-retained Review facts. */
 export function readWorkspaceNotebookPublicationFacts(
-  input: Omit<WorkspacePublicationAuthority, 'store'> & { readonly store: FsStore } & (
-      | {
-          readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
-        }
-      | { readonly reviewRequiredPageIds: readonly string[] }
-    )
+  input: WorkspaceNotebookPublicationFactsInput
 ): ReturnType<NotebookPublicationDependencies['revalidate']> {
   const steps = readWorkspaceNotebookPublicationWithOwners(
     input,
@@ -110,6 +124,7 @@ export function readWorkspaceNotebookPublicationFacts(
         store: input.store,
         workspaceId: input.request.workspaceId,
         sourceReferences,
+        readNativeBackendHandoff: input.readNativeBackendHandoff,
       });
     }
   );
@@ -117,6 +132,61 @@ export function readWorkspaceNotebookPublicationFacts(
     const step = steps.next();
     if (step.done) return step.value;
   }
+}
+
+/** Rechecks Workspace publication facts on Main with fresh off-Main Native handoff snapshots. */
+export async function readWorkspaceNotebookPublicationFactsAsync(
+  input: WorkspaceNotebookPublicationFactsBaseInput
+): Promise<ReturnType<NotebookPublicationDependencies['revalidate']>> {
+  return (await readWorkspaceNotebookPublicationFactsWithReader(input)).value;
+}
+
+/** Rechecks Workspace publication facts via off-Main handoffs and returns a single-use reader of those reads. */
+export async function readWorkspaceNotebookPublicationFactsWithReader(
+  input: WorkspaceNotebookPublicationFactsBaseInput
+): Promise<{
+  readonly value: ReturnType<NotebookPublicationDependencies['revalidate']>;
+  readonly readNativeBackendHandoff: RecordedWorkerContextHandoffRead;
+}> {
+  return withWorkerContextHandoffsAndReader(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    readWorkspaceNotebookPublicationSteps({ ...input, readNativeBackendHandoff })
+  );
+}
+
+/**
+ * Pairs async off-Main Native handoff verification with the synchronous publication admission
+ * callback so `commitWorkspaceKnowledge` rechecks fresh handoffs without holding a cache across turns.
+ */
+export function createWorkspaceNotebookPublicationRevalidator(
+  build: (
+    preparedSelection?: WorkspaceNotebookSelection
+  ) => WorkspaceNotebookPublicationFactsBaseInput
+): {
+  readonly revalidate: NotebookPublicationDependencies['revalidate'];
+  readonly revalidateAsync: NonNullable<NotebookPublicationDependencies['revalidateAsync']>;
+  readonly clearPreparedRevalidate: () => void;
+} {
+  let preparedHandoff: RecordedWorkerContextHandoffRead | undefined;
+  return {
+    revalidate: (preparedSelection) =>
+      readWorkspaceNotebookPublicationFacts({
+        ...build(preparedSelection),
+        readNativeBackendHandoff: preparedHandoff,
+      }),
+    revalidateAsync: async (preparedSelection) => {
+      const input = build(preparedSelection);
+      const result = await withWorkerContextHandoffsAndReader(
+        input.coreDb.dataRoot,
+        (readNativeBackendHandoff) =>
+          readWorkspaceNotebookPublicationSteps({ ...input, readNativeBackendHandoff })
+      );
+      preparedHandoff = result.readNativeBackendHandoff;
+      return result.value;
+    },
+    clearPreparedRevalidate: () => {
+      preparedHandoff = undefined;
+    },
+  };
 }
 
 /** Ordinary publications retain nested work-history cuts; native preparation remains released. */

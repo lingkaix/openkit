@@ -487,6 +487,10 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
     readonly params: { readonly attemptId: string } | { readonly packageSnapshotId: string };
     readonly result: WorkerBackendSessionRecord | null;
   };
+  readonly 'nanohost.workspace-turn-backend-sessions': {
+    readonly params: { readonly workspaceId: string; readonly turnIds: readonly string[] };
+    readonly result: readonly WorkerBackendSessionRecord[];
+  };
   readonly 'nanohost.backend-session-placement': {
     readonly params: { readonly attemptId: string };
     readonly result: {

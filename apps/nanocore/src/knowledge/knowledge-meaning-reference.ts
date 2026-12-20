@@ -13,7 +13,7 @@ import {
   knowledgePageDelegated,
   knowledgeSourceLineageReadable,
   readAuthorizedServerNotebookPages,
-  readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesAsync,
 } from '../retrieval-knowledge-adapter.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { KnowledgeNotebook, validateNotebookFiles } from './notebook.js';
@@ -148,13 +148,19 @@ export async function resolveKnowledgeMeaningReference(input: {
     const notebookRoot = server
       ? join(dataRoot, 'server', 'knowledge')
       : join(dataRoot, 'workspaces', input.workspaceId, 'knowledge');
-    const read = (notebookRevision?: string) =>
-      (server ? readAuthorizedServerNotebookPages : readAuthorizedWorkspaceNotebookPages)({
-        ...target,
-        pageIds: [id],
-        ...(notebookRevision === undefined ? {} : { notebookRevision }),
-      });
-    const valid = (selected: ReturnType<typeof read>) => {
+    const read = async (notebookRevision?: string) =>
+      server
+        ? readAuthorizedServerNotebookPages({
+            ...target,
+            pageIds: [id],
+            ...(notebookRevision === undefined ? {} : { notebookRevision }),
+          })
+        : readAuthorizedWorkspaceNotebookPagesAsync({
+            ...target,
+            pageIds: [id],
+            ...(notebookRevision === undefined ? {} : { notebookRevision }),
+          });
+    const valid = (selected: Awaited<ReturnType<typeof read>>) => {
       const schema = parseScopeKnowledgeSchema(selected.scopeSchemaText);
       if (!schema.ok) return false;
       const page = selected.pages[0];
@@ -185,7 +191,7 @@ export async function resolveKnowledgeMeaningReference(input: {
             selected.referenceProofs.has(id)))
       );
     };
-    const current = read();
+    const current = await read();
     if (!valid(current)) return unavailable;
     const hash = (content: string) =>
       `sha256:${createHash('sha256').update(content).digest('hex')}`;
@@ -212,12 +218,12 @@ export async function resolveKnowledgeMeaningReference(input: {
         revision = record.parentRevision;
       }
       if (!match) return unavailable;
-      selected = read(match);
+      selected = await read(match);
     }
     if (!valid(selected) || hash(selected.pages[0]!.content) !== parsed.contentDigest)
       return unavailable;
     // Historical bytes do not retain permission when the current page, Source or actor changes.
-    if (binding() !== scope.knowledgeBaseId || !valid(read())) return unavailable;
+    if (binding() !== scope.knowledgeBaseId || !valid(await read())) return unavailable;
     return {
       status: 'available',
       reference: input.reference,

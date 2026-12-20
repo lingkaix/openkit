@@ -51,7 +51,11 @@ type Proposal = ReturnType<
 /** Current caller and existing native readers; this composition has no publication authority. */
 interface WorkspaceSchemaPreviewInput extends Omit<ParametersShape, 'revalidate'> {
   /** Native callers delegate released authority contributions; sync callers return directly. */
-  readonly revalidate: () => void | Generator<void, void, void>;
+  readonly revalidate: (
+    readNativeBackendHandoff?: NonNullable<
+      Parameters<typeof readVerifiedThreadWorkerContextTraceSteps>[0]['readNativeBackendHandoff']
+    >
+  ) => void | Generator<void, void, void>;
   readonly dataRoot: string;
   readonly coreDb: CoreDb;
   readonly store: NativeProductReads;
@@ -61,7 +65,12 @@ interface WorkspaceSchemaPreviewInput extends Omit<ParametersShape, 'revalidate'
     Parameters<typeof readVerifiedThreadWorkerContextTraceSteps>[0]['readNativeBackendHandoff']
   >;
   /** Admit both complete retained Proposal trees through the existing Notebook publication owner. */
-  readonly admitProposal: (proposal: Proposal) => void | Generator<void, void, void>;
+  readonly admitProposal: (
+    proposal: Proposal,
+    readNativeBackendHandoff?: NonNullable<
+      Parameters<typeof readVerifiedThreadWorkerContextTraceSteps>[0]['readNativeBackendHandoff']
+    >
+  ) => void | Generator<void, void, void>;
 }
 type ParametersShape = Parameters<typeof previewNotebookSchema>[0];
 
@@ -174,7 +183,7 @@ export function* previewWorkspaceSchemaSteps(
       for (const proposal of inventory.knowledgeProposals) {
         yield;
         try {
-          const admission = input.admitProposal(proposal);
+          const admission = input.admitProposal(proposal, input.readNativeBackendHandoff);
           if (admission) yield* admission;
           const files = input.notebook.readContent(proposal.candidateRevision);
           const affected = schemaCandidateTreeNeedsReview({
@@ -468,7 +477,7 @@ export function* previewWorkspaceSchemaSteps(
     }
   }
   // Both drivers recheck current authority at the complete inspection return boundary.
-  const revalidation = input.revalidate();
+  const revalidation = input.revalidate(input.readNativeBackendHandoff);
   if (revalidation) yield* revalidation;
   if (input.notebook.publishedRevision() !== revision) throw new NotebookError('conflict');
   return {

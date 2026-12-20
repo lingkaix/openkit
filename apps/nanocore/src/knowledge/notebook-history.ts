@@ -11,19 +11,20 @@ import {
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type KnowledgeRetrievalAccess,
   knowledgeSourceAudienceReadable,
   knowledgeSourceLineageReadable,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesWithReader,
   readCurrentWorkspaceNotebookSelection,
 } from '../retrieval-knowledge-adapter.js';
 import { notebookOperationWritingContext } from '../security/notebook-influence.js';
 import { type KnowledgeNotebook, NotebookError } from './notebook.js';
 import type { WorkspaceNotebookRead } from './notebook-index-source.js';
 import { humanPageBytes, publishWorkspaceNotebook } from './notebook-publication.js';
-import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
+import { createWorkspaceNotebookPublicationRevalidator } from './notebook-workspace-owner.js';
 import {
   prepareWorkspaceNotebookReads,
   type WorkspaceNotebookSelection,
@@ -118,28 +119,21 @@ export class AuthorizedHistory {
     };
   }
 
-  /** Read each selected existing path under current source and destination authority. */
-  private read(revision: string, paths: readonly string[]): Map<string, string> {
-    const result = readAuthorizedWorkspaceNotebookPages({
-      dataRoot: this.dataRoot,
-      workspaceId: this.workspaceId,
-      access: this.access,
-      notebookRevision: revision,
-      notebookRead: this.notebookRead(revision, paths),
-      pageIds: paths
-        .filter((path) => !path.startsWith('@sources/'))
-        .map((path) => path.slice(0, -3)),
-    });
-    const files = new Map(result.pages.map(({ path, content }) => [path, content]));
+  private collectAuthorizedFiles(
+    revision: string,
+    paths: readonly string[],
+    pages: ReturnType<typeof readAuthorizedWorkspaceNotebookPages>['pages']
+  ): Map<string, string> {
+    const files = new Map(pages.map(({ path, content }) => [path, content]));
     for (const path of paths.filter((path) => path.startsWith('@sources/'))) {
       const id = path.slice('@sources/'.length, -3);
       if (
         !knowledgeSourceAudienceReadable({ workspaceId: this.workspaceId, access: this.access }, id)
       )
         throw new OperationError(
-          'workspace_access_denied',
+          WORKSPACE_ACCESS_DENIED.code,
           'Notebook Source history is unavailable.',
-          403
+          WORKSPACE_ACCESS_DENIED.status
         );
       const content = this.notebook.readContent(revision, [path])[path]!;
       const pointer = parseSourcePointer(
@@ -158,9 +152,9 @@ export class AuthorizedHistory {
         )
       )
         throw new OperationError(
-          'workspace_access_denied',
+          WORKSPACE_ACCESS_DENIED.code,
           'Notebook Source history is unavailable.',
-          403
+          WORKSPACE_ACCESS_DENIED.status
         );
       files.set(path, content);
     }
@@ -172,8 +166,51 @@ export class AuthorizedHistory {
     return files;
   }
 
-  /** Compare published ancestry only; an unpublished Proposal commit is never a history target. */
-  diff(input: Selection, forRestore = false): Change[] {
+  /** Read each selected existing path under current source and destination authority. */
+  private read(
+    revision: string,
+    paths: readonly string[],
+    readNativeBackendHandoff?: Parameters<
+      typeof readAuthorizedWorkspaceNotebookPages
+    >[0]['readNativeBackendHandoff']
+  ): Map<string, string> {
+    const result = readAuthorizedWorkspaceNotebookPages({
+      dataRoot: this.dataRoot,
+      workspaceId: this.workspaceId,
+      access: this.access,
+      notebookRevision: revision,
+      notebookRead: this.notebookRead(revision, paths),
+      readNativeBackendHandoff,
+      pageIds: paths
+        .filter((path) => !path.startsWith('@sources/'))
+        .map((path) => path.slice(0, -3)),
+    });
+    return this.collectAuthorizedFiles(revision, paths, result.pages);
+  }
+
+  /** Async twin using fresh off-Main Native handoff snapshots for completed-work references. */
+  private async readWithReader(revision: string, paths: readonly string[]) {
+    const result = await readAuthorizedWorkspaceNotebookPagesWithReader({
+      dataRoot: this.dataRoot,
+      workspaceId: this.workspaceId,
+      access: this.access,
+      notebookRevision: revision,
+      notebookRead: this.notebookRead(revision, paths),
+      pageIds: paths
+        .filter((path) => !path.startsWith('@sources/'))
+        .map((path) => path.slice(0, -3)),
+    });
+    return {
+      files: this.collectAuthorizedFiles(revision, paths, result.value.pages),
+      readNativeBackendHandoff: result.readNativeBackendHandoff,
+    };
+  }
+
+  private resolveDiffPaths(input: Selection): {
+    readonly base: Record<string, string>;
+    readonly target: Record<string, string>;
+    readonly paths: readonly string[];
+  } {
     this.notebook.history({ revision: input.baseRevision, limit: 1 });
     this.notebook.history({ revision: input.fromRevision, limit: 1 });
     const selectedPaths = input.pageIds?.map((id) => `${id}.md`);
@@ -192,14 +229,37 @@ export class AuthorizedHistory {
         .sort();
     if (paths.length > 256) throw new NotebookError('invalid_request');
     if (paths.some((path) => !Object.hasOwn(base, path) && !Object.hasOwn(target, path)))
-      throw new OperationError('workspace_access_denied', 'Knowledge page is unavailable.', 403);
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        'Knowledge page is unavailable.',
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    return { base, target, paths };
+  }
+
+  /** Compare published ancestry only; an unpublished Proposal commit is never a history target. */
+  diff(
+    input: Selection,
+    forRestore = false,
+    handoffs?: {
+      readonly readBefore?: Parameters<
+        typeof readAuthorizedWorkspaceNotebookPages
+      >[0]['readNativeBackendHandoff'];
+      readonly readAfter?: Parameters<
+        typeof readAuthorizedWorkspaceNotebookPages
+      >[0]['readNativeBackendHandoff'];
+    }
+  ): Change[] {
+    const { base, target, paths } = this.resolveDiffPaths(input);
     const before = this.read(
       input.baseRevision,
-      paths.filter((path) => Object.hasOwn(base, path))
+      paths.filter((path) => Object.hasOwn(base, path)),
+      handoffs?.readBefore
     );
     const after = this.read(
       input.fromRevision,
-      paths.filter((path) => Object.hasOwn(target, path))
+      paths.filter((path) => Object.hasOwn(target, path)),
+      handoffs?.readAfter
     );
     return paths
       .filter((path) => before.get(path) !== after.get(path))
@@ -216,6 +276,84 @@ export class AuthorizedHistory {
                 : target,
         };
       });
+  }
+
+  /** Async diff returning both changes and single-use handoff readers for paired sync admission. */
+  async diffWithReader(input: Selection, forRestore = false) {
+    const { base, target, paths } = this.resolveDiffPaths(input);
+    const before = await this.readWithReader(
+      input.baseRevision,
+      paths.filter((path) => Object.hasOwn(base, path))
+    );
+    const after = await this.readWithReader(
+      input.fromRevision,
+      paths.filter((path) => Object.hasOwn(target, path))
+    );
+    const changes: Change[] = paths
+      .filter((path) => before.files.get(path) !== after.files.get(path))
+      .map((path) => {
+        const targetContent = after.files.get(path);
+        return {
+          path,
+          before: before.files.get(path) ?? null,
+          after:
+            targetContent === undefined
+              ? null
+              : forRestore
+                ? humanPageBytes(path, targetContent, this.workspaceId)
+                : targetContent,
+        };
+      });
+    return {
+      changes,
+      readBefore: before.readNativeBackendHandoff,
+      readAfter: after.readNativeBackendHandoff,
+    };
+  }
+
+  /** Async diff using fresh off-Main Native handoff snapshots. */
+  async diffAsync(input: Selection, forRestore = false): Promise<Change[]> {
+    return (await this.diffWithReader(input, forRestore)).changes;
+  }
+
+  /** Async history using fresh off-Main Native handoff snapshots. */
+  async historyAsync(input: { revision?: string | undefined; limit?: number | undefined }) {
+    const notebookRevision = this.notebook.publishedRevision();
+    const history = this.notebook.history({
+      ...(input.revision ? { revision: input.revision } : {}),
+      ...(input.limit ? { limit: input.limit } : {}),
+    });
+    const revisions = [];
+    for (const revision of history.revisions) {
+      const identity = { revision: revision.revision, parentRevision: revision.parentRevision };
+      try {
+        let changedPaths: string[];
+        if (revision.parentRevision) {
+          changedPaths = (
+            await this.diffAsync({
+              baseRevision: revision.parentRevision,
+              fromRevision: revision.revision,
+            })
+          ).map(({ path }) => path);
+        } else {
+          changedPaths = Object.keys(this.notebook.readContent(revision.revision)).sort();
+          await this.readWithReader(revision.revision, changedPaths);
+        }
+        changedPaths.sort();
+        revisions.push({
+          ...identity,
+          availability: 'available' as const,
+          summary: revision.metadata.summary,
+          producer: revision.metadata.producer,
+          changedPaths,
+        });
+      } catch (error) {
+        if (!(error instanceof OperationError) || error.status !== 403) throw error;
+        revisions.push({ ...identity, availability: 'unavailable' as const });
+      }
+    }
+    await this.readWithReader(notebookRevision, []);
+    return { notebookRevision, revisions, nextRevision: history.nextRevision };
   }
 
   /** Redact metadata when the commit's complete changed disclosure closure is unavailable now. */
@@ -323,21 +461,21 @@ export function createNotebookHistoryOperations(
   };
   return {
     'knowledge.notebook.history': async (input, context) =>
-      run(async () => (await open(input.workspaceId, context)).history(input)),
+      run(async () => (await open(input.workspaceId, context)).historyAsync(input)),
     'knowledge.notebook.diff': async (input, context) =>
       run(async () => ({
         baseRevision: input.baseRevision,
         fromRevision: input.fromRevision,
         forRestore: input.forRestore === true,
         ...boundedNotebookDiff(
-          (await open(input.workspaceId, context)).diff(input, input.forRestore),
+          await (await open(input.workspaceId, context)).diffAsync(input, input.forRestore),
           input.forRestore === true
         ),
       })),
     'knowledge.notebook.restore': async (input, context) =>
       run(async () => {
         const history = openFresh(input.workspaceId, context);
-        const { changes } = boundedNotebookDiff(history.diff(input, true), true);
+        const { changes } = boundedNotebookDiff(await history.diffAsync(input, true), true);
         const actor = context.actorRef;
         const { runtimeConfigManager, repositoryWorkspaceDb, inflightCommands } = dependencies;
         if (
@@ -368,6 +506,23 @@ export function createNotebookHistoryOperations(
             .map(({ path, before }) => [path, before!])
         );
         const workspaceDb = repositoryWorkspaceDb(input.workspaceId);
+        let preparedDiffHandoffs:
+          | Pick<
+              Awaited<ReturnType<AuthorizedHistory['diffWithReader']>>,
+              'readBefore' | 'readAfter'
+            >
+          | undefined;
+        const publicationRevalidator = createWorkspaceNotebookPublicationRevalidator(() => ({
+          store,
+          coreDb,
+          workspaceDb,
+          notebook: history.notebook,
+          scopeSchemaText: history.workspaceSelection.scopeSchemaText,
+          request,
+          requestActor: publicOperationActor(context),
+          actor,
+          runtimeConfigManager,
+        }));
         try {
           return RestoreKnowledgeNotebookResponseSchema.parse(
             await publishWorkspaceNotebook(
@@ -383,18 +538,20 @@ export function createNotebookHistoryOperations(
                 confirmedRemovals,
                 revalidate: () => {
                   // Current source access applies to removed old bytes as well as restored target bytes.
-                  history.diff(input, true);
-                  return readWorkspaceNotebookPublicationFacts({
-                    store,
-                    coreDb,
-                    workspaceDb,
-                    notebook: history.notebook,
-                    scopeSchemaText: history.workspaceSelection.scopeSchemaText,
-                    request,
-                    requestActor: publicOperationActor(context),
-                    actor,
-                    runtimeConfigManager,
-                  });
+                  history.diff(input, true, preparedDiffHandoffs);
+                  return publicationRevalidator.revalidate();
+                },
+                revalidateAsync: async () => {
+                  const diffed = await history.diffWithReader(input, true);
+                  preparedDiffHandoffs = {
+                    readBefore: diffed.readBefore,
+                    readAfter: diffed.readAfter,
+                  };
+                  return publicationRevalidator.revalidateAsync();
+                },
+                clearPreparedRevalidate: () => {
+                  preparedDiffHandoffs = undefined;
+                  publicationRevalidator.clearPreparedRevalidate();
                 },
               },
               request

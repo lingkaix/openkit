@@ -10,6 +10,7 @@ import {
   prepareAuthorizedWorkspaceNotebookRead,
   readAuthorizedServerNotebookPages,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesWithReader,
 } from '../retrieval-knowledge-adapter.js';
 import { receiveContextInfluence } from '../security/context-influence.js';
 import type { CoreDb } from '../storage/db.js';
@@ -61,24 +62,24 @@ export async function prepareKnowledgeOverview(
   };
   const checks: Array<() => void> = [];
   const scopes = [
-    { scope: `workspace:${input.workspaceId}`, read: readAuthorizedWorkspaceNotebookPages },
-    ...(canReadServerKnowledge(target)
-      ? [{ scope: 'server', read: readAuthorizedServerNotebookPages }]
-      : []),
+    { scope: `workspace:${input.workspaceId}`, server: false as const },
+    ...(canReadServerKnowledge(target) ? [{ scope: 'server', server: true as const }] : []),
   ];
   const overviews = [];
-  for (const { scope, read } of scopes) {
+  for (const { scope, server } of scopes) {
     // Exact index bytes are request-local content, never a current authority grant.
     let notebookRead:
       | Awaited<ReturnType<typeof prepareAuthorizedWorkspaceNotebookRead>>
       | undefined;
-    // Workspace page reads admit source closure; automatic navigation also excludes sensitive roots.
-    const admitted = (notebookRevision?: string) => {
-      const current = read({ ...target, notebookRead });
-      const selected =
-        notebookRevision && notebookRevision !== current.notebookRevision
-          ? read({ ...target, notebookRevision, notebookRead })
-          : current;
+    let handoffReader:
+      | Awaited<
+          ReturnType<typeof readAuthorizedWorkspaceNotebookPagesWithReader>
+        >['readNativeBackendHandoff']
+      | undefined;
+    const validateSnapshots = (
+      current: ReturnType<typeof readAuthorizedWorkspaceNotebookPages>,
+      selected: ReturnType<typeof readAuthorizedWorkspaceNotebookPages>
+    ) => {
       for (const snapshot of [current, selected]) {
         const page = snapshot.pages[0];
         const parsed = page ? parseOkfDocument({ path: 'index.md', content: page.content }) : null;
@@ -90,14 +91,51 @@ export async function prepareKnowledgeOverview(
       }
       return selected;
     };
+    // Workspace page reads admit source closure; automatic navigation also excludes sensitive roots.
+    const admittedSync = (notebookRevision?: string) => {
+      const readSync = (rev?: string) =>
+        server
+          ? readAuthorizedServerNotebookPages({ ...target, notebookRevision: rev, notebookRead })
+          : readAuthorizedWorkspaceNotebookPages({
+              ...target,
+              notebookRevision: rev,
+              notebookRead,
+              readNativeBackendHandoff: handoffReader,
+            });
+      const current = readSync();
+      const selected =
+        notebookRevision && notebookRevision !== current.notebookRevision
+          ? readSync(notebookRevision)
+          : current;
+      return validateSnapshots(current, selected);
+    };
+    const admittedAsync = async (notebookRevision?: string) => {
+      if (server) return admittedSync(notebookRevision);
+      const currentRes = await readAuthorizedWorkspaceNotebookPagesWithReader({
+        ...target,
+        notebookRead,
+      });
+      const selectedRes =
+        notebookRevision && notebookRevision !== currentRes.value.notebookRevision
+          ? await readAuthorizedWorkspaceNotebookPagesWithReader({
+              ...target,
+              notebookRevision,
+              notebookRead,
+            })
+          : currentRes;
+      handoffReader = (attemptId) =>
+        selectedRes.readNativeBackendHandoff?.(attemptId) ??
+        currentRes.readNativeBackendHandoff?.(attemptId) ??
+        null;
+      return validateSnapshots(currentRes.value, selectedRes.value);
+    };
     try {
-      if (scope !== 'server') notebookRead = await prepareAuthorizedWorkspaceNotebookRead(target);
+      if (!server) notebookRead = await prepareAuthorizedWorkspaceNotebookRead(target);
       // Read again after the await; the same reader also rechecks every later disclosure.
-      const selected = admitted(notebookRead?.selected.revision);
-      const ownerScope =
-        scope === 'server'
-          ? { kind: 'server' as const }
-          : { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const selected = await admittedAsync(notebookRead?.selected.revision);
+      const ownerScope = server
+        ? { kind: 'server' as const }
+        : { kind: 'workspace' as const, workspaceId: input.workspaceId };
       const knowledgeBaseId = selected.knowledgeBaseId;
       const page = selected.pages[0];
       if (!page) throw new Error('Knowledge overview unavailable.');
@@ -106,7 +144,7 @@ export async function prepareKnowledgeOverview(
       while (end > 0 && end < source.length && (source[end]! & 0xc0) === 0x80) end--;
       const content = source.subarray(0, end).toString('utf8');
       checks.push(() => {
-        const current = admitted(selected.notebookRevision);
+        const current = admittedSync(selected.notebookRevision);
         if (
           readDefaultKnowledgeBaseId({ dataRoot, scope: ownerScope }) !== knowledgeBaseId ||
           current.pages[0]?.contentDigest !== page.contentDigest

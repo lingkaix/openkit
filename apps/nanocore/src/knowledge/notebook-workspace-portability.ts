@@ -6,6 +6,7 @@ import {
 import {
   type KnowledgeRetrievalAccess,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesWithReader,
 } from '../retrieval-knowledge-adapter.js';
 import { NotebookError } from './notebook.js';
 import { pageDigest, pinnedNotebookPage } from './notebook-validation.js';
@@ -165,6 +166,9 @@ export function assertPortableWorkspaceNotebookDisclosure(input: {
   readonly notebookRevision: string;
   readonly pages: ReadonlyMap<string, string>;
   readonly access: KnowledgeRetrievalAccess;
+  readonly readNativeBackendHandoff?: Parameters<
+    typeof readAuthorizedWorkspaceNotebookPages
+  >[0]['readNativeBackendHandoff'];
 }): void {
   const pageIds = [...input.pages.keys()]
     .map((path) => path.slice('knowledge/pages/'.length, -3))
@@ -175,9 +179,34 @@ export function assertPortableWorkspaceNotebookDisclosure(input: {
     notebookRevision: input.notebookRevision,
     pageIds,
     access: input.access,
+    readNativeBackendHandoff: input.readNativeBackendHandoff,
   });
   for (const page of admitted.pages) {
     if (input.pages.get(`knowledge/pages/${page.path}`) !== page.content)
       throw new NotebookError('recovery_required');
   }
+}
+
+/** Checks the selected archive tree with fresh off-Main Native handoff snapshots and returns a single-use reader. */
+export async function assertPortableWorkspaceNotebookDisclosureWithReader(
+  input: Omit<
+    Parameters<typeof assertPortableWorkspaceNotebookDisclosure>[0],
+    'readNativeBackendHandoff'
+  >
+) {
+  const pageIds = [...input.pages.keys()]
+    .map((path) => path.slice('knowledge/pages/'.length, -3))
+    .filter((id) => !['index', 'log'].includes(id.split('/').at(-1)!));
+  const result = await readAuthorizedWorkspaceNotebookPagesWithReader({
+    dataRoot: input.dataRoot,
+    workspaceId: input.workspaceId,
+    notebookRevision: input.notebookRevision,
+    pageIds,
+    access: input.access,
+  });
+  for (const page of result.value.pages) {
+    if (input.pages.get(`knowledge/pages/${page.path}`) !== page.content)
+      throw new NotebookError('recovery_required');
+  }
+  return result.readNativeBackendHandoff;
 }

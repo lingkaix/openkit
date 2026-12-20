@@ -28,6 +28,7 @@ import {
 } from '../../knowledge/notebook-validation.js';
 import {
   assertPortableWorkspaceNotebookDisclosure,
+  assertPortableWorkspaceNotebookDisclosureWithReader,
   remintPortableWorkspaceNotebookPages,
 } from '../../knowledge/notebook-workspace-portability.js';
 import {
@@ -44,7 +45,7 @@ import {
 import { readSourcePointers } from '../../knowledge/source-pointers.js';
 import { importWorkspaceSources } from '../../knowledge/source-workspace-portability.js';
 import type { FsStore } from '../../lib/store.js';
-import { OperationError } from '../../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../../operation-error.js';
 import {
   type KnowledgeRetrievalAccess,
   knowledgeSourceAudienceReadable,
@@ -119,9 +120,37 @@ export async function exportKnowledgePackage(input: {
     )
       throw new NotebookError('conflict');
   };
+  let exportDisclosureHandoff:
+    | Awaited<ReturnType<typeof assertPortableWorkspaceNotebookDisclosureWithReader>>
+    | undefined;
   const check = () => {
     checkAdmission();
     assertPortableWorkspaceNotebookDisclosure({
+      dataRoot: input.dataRoot,
+      workspaceId: input.workspaceId,
+      notebookRevision: revision,
+      pages: new Map(
+        Object.entries(pages).map(([path, content]) => [`knowledge/pages/${path}`, content])
+      ),
+      access: input.access,
+      readNativeBackendHandoff: exportDisclosureHandoff,
+    });
+    for (const [id] of pointers)
+      if (
+        !knowledgeSourceAudienceReadable(
+          { workspaceId: input.workspaceId, access: input.access },
+          id
+        )
+      )
+        throw new OperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'Knowledge package access denied.',
+          WORKSPACE_ACCESS_DENIED.status
+        );
+  };
+  const checkAsync = async () => {
+    checkAdmission();
+    exportDisclosureHandoff = await assertPortableWorkspaceNotebookDisclosureWithReader({
       dataRoot: input.dataRoot,
       workspaceId: input.workspaceId,
       notebookRevision: revision,
@@ -138,12 +167,12 @@ export async function exportKnowledgePackage(input: {
         )
       )
         throw new OperationError(
-          'workspace_access_denied',
+          WORKSPACE_ACCESS_DENIED.code,
           'Knowledge package access denied.',
-          403
+          WORKSPACE_ACCESS_DENIED.status
         );
   };
-  check();
+  await checkAsync();
   const metadataBytes =
     Buffer.byteLength(schema) +
     Object.values(pages).reduce((sum, content) => sum + Buffer.byteLength(content), 0) +
@@ -220,7 +249,7 @@ export async function exportKnowledgePackage(input: {
       },
     });
     reservation.recordWritten(metadataBytes * 2 + rawBytes);
-    check();
+    await checkAsync();
     return {
       manifest,
       revalidateDisclosure: () => {
@@ -435,6 +464,20 @@ export async function importKnowledgePackage(input: {
     const retained = notebook.readRevision(receipt.response.id);
     if (!retained.parentRevision) throw new NotebookError('recovery_required');
     const pageScopeId = `page/workspace/${input.workspaceId}/${knowledgeBaseId}`;
+    let importDisclosureHandoff:
+      | Awaited<ReturnType<typeof assertPortableWorkspaceNotebookDisclosureWithReader>>
+      | undefined;
+    const buildImportAdmission = (current: ReturnType<typeof readWorkspaceNotebookSelection>) => ({
+      pageScopeId,
+      scopeSchemaText: current.scopeSchemaText,
+      reviewRequiredPageIds: [],
+      registeredSources: new Map(
+        input.store
+          .listKnowledgeSources(input.workspaceId)
+          .map((source) => [source.id, source.contentDigest])
+      ),
+      resolvedReferences: importedWorkspaceNotebookReferences(retained.files, pageScopeId),
+    });
     const result = await publishWorkspaceNotebook(
       {
         store: input.store,
@@ -462,18 +505,33 @@ export async function importKnowledgePackage(input: {
               ])
             ),
             access: input.access,
+            readNativeBackendHandoff: importDisclosureHandoff,
           });
-          return {
-            pageScopeId,
-            scopeSchemaText: current.scopeSchemaText,
-            reviewRequiredPageIds: [],
-            registeredSources: new Map(
-              input.store
-                .listKnowledgeSources(input.workspaceId)
-                .map((source) => [source.id, source.contentDigest])
+          return buildImportAdmission(current);
+        },
+        revalidateAsync: async () => {
+          input.revalidate();
+          const current = readWorkspaceNotebookSelection({
+            workspaceDb: input.workspaceDb,
+            workspaceRoot,
+            knowledgeBaseId,
+          });
+          importDisclosureHandoff = await assertPortableWorkspaceNotebookDisclosureWithReader({
+            dataRoot: input.dataRoot,
+            workspaceId: input.workspaceId,
+            notebookRevision: retained.revision,
+            pages: new Map(
+              Object.entries(retained.files).map(([path, content]) => [
+                `knowledge/pages/${path}`,
+                content,
+              ])
             ),
-            resolvedReferences: importedWorkspaceNotebookReferences(retained.files, pageScopeId),
-          };
+            access: input.access,
+          });
+          return buildImportAdmission(current);
+        },
+        clearPreparedRevalidate: () => {
+          importDisclosureHandoff = undefined;
         },
       },
       {

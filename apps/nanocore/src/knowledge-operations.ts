@@ -52,7 +52,12 @@ import {
   type NotebookUpdate,
   publishWorkspaceNotebook,
 } from './knowledge/notebook-publication.js';
-import { readWorkspaceNotebookPublicationFacts } from './knowledge/notebook-workspace-owner.js';
+import {
+  createWorkspaceNotebookPublicationRevalidator,
+  readWorkspaceNotebookPublicationFacts,
+  readWorkspaceNotebookPublicationFactsWithReader,
+  readWorkspaceNotebookPublicationSteps,
+} from './knowledge/notebook-workspace-owner.js';
 import {
   prepareWorkspaceNotebookReads,
   readWorkspaceNotebookSelection,
@@ -73,7 +78,11 @@ import {
   prepareTaskKnowledgeContext,
   suggestKnowledgeRepairs,
 } from './knowledge-manager.js';
-import { verifyKnowledgeProposalWorkHistory } from './knowledge-source-authority.js';
+import {
+  verifyKnowledgeProposalWorkHistory,
+  verifyKnowledgeProposalWorkHistoryAsync,
+  verifyKnowledgeProposalWorkHistoryWithReader,
+} from './knowledge-source-authority.js';
 import {
   commandRequestKey,
   type FsStore,
@@ -87,13 +96,19 @@ import {
   type OperationImplementations,
   publicOperationActor,
 } from './operation-contract.js';
-import { OperationError, projectOperationError } from './operation-error.js';
+import {
+  OperationError,
+  projectOperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from './operation-error.js';
 import { admitOperation } from './operation-resolvers.js';
 import {
   admitKnowledgeRetrieval,
+  currentKnowledgeReferenceProofsSteps,
   knowledgeSourceAudienceReadable,
   readAuthorizedServerNotebookPages,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesAsync,
   readCurrentWorkspaceNotebookSelection,
   threadReadable,
 } from './retrieval-knowledge-adapter.js';
@@ -106,6 +121,10 @@ import {
   notebookOperationWritingContext,
   receiveNotebookOperationDisclosure,
 } from './security/notebook-influence.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  withWorkerContextHandoffsAndReader,
+} from './storage/context-handoff-snapshots.js';
 import {
   prepareWorkspaceKnowledgeProposal,
   prepareWorkspaceKnowledgeSelection,
@@ -433,6 +452,22 @@ export function createKnowledgeOperationImplementations(
         knowledgeBaseId,
       });
       const { notebook } = prepared;
+      let preparedHandoff: RecordedWorkerContextHandoffRead | undefined;
+      const factsInput = (preparedSelection?: WorkspaceNotebookSelection) => {
+        if (preparedSelection) prepared = preparedSelection;
+        return {
+          store,
+          coreDb,
+          workspaceDb,
+          notebook: prepared.notebook,
+          scopeSchemaText: prepared.scopeSchemaText,
+          preparedSelection: prepared,
+          request,
+          requestActor: publicOperationActor(context),
+          actor,
+          runtimeConfigManager,
+        };
+      };
       return await run({
         store,
         workspaceDb,
@@ -441,20 +476,20 @@ export function createKnowledgeOperationImplementations(
         ...notebookOperationWritingContext(context),
         actor,
         inflightCommands,
-        revalidate: (preparedSelection) => {
-          if (preparedSelection) prepared = preparedSelection;
-          return readWorkspaceNotebookPublicationFacts({
-            store,
-            coreDb,
-            workspaceDb,
-            notebook: prepared.notebook,
-            scopeSchemaText: prepared.scopeSchemaText,
-            preparedSelection: prepared,
-            request,
-            requestActor: publicOperationActor(context),
-            actor,
-            runtimeConfigManager,
-          });
+        revalidate: (preparedSelection) =>
+          readWorkspaceNotebookPublicationFacts({
+            ...factsInput(preparedSelection),
+            readNativeBackendHandoff: preparedHandoff,
+          }),
+        revalidateAsync: async (preparedSelection) => {
+          const result = await readWorkspaceNotebookPublicationFactsWithReader(
+            factsInput(preparedSelection)
+          );
+          preparedHandoff = result.readNativeBackendHandoff;
+          return result.value;
+        },
+        clearPreparedRevalidate: () => {
+          preparedHandoff = undefined;
         },
       });
     } catch (error) {
@@ -508,14 +543,22 @@ export function createKnowledgeOperationImplementations(
   }
 
   /** The same complete native inventory serves inspection and exact reviewed application. */
-  const inspectSchema = (
+  const inspectSchema = async (
     input: PreviewKnowledgeSchemaRequest,
     context: AdmittedOperationContext,
     owner: NotebookPublicationDependencies
   ) => {
     const access = sourceReadInput(input.workspaceId, context);
     admitKnowledgeRetrieval(access);
-    const admission = owner.revalidate();
+    const admission = await (owner.revalidateAsync
+      ? (async () => {
+          try {
+            return await owner.revalidateAsync!();
+          } finally {
+            owner.clearPreparedRevalidate?.();
+          }
+        })()
+      : Promise.resolve(owner.revalidate()));
     if (owner.notebook.publishedRevision() !== input.baseRevision)
       throw new NotebookError('conflict');
     const entries = Object.keys(owner.notebook.inspectRevision(input.baseRevision).entries);
@@ -523,8 +566,29 @@ export function createKnowledgeOperationImplementations(
       .filter((path) => !['index.md', 'log.md'].includes(path.split('/').at(-1)!))
       .map((path) => path.slice(0, -3));
     const sources = Object.keys(owner.notebook.readSourcePointers(input.baseRevision));
-    const revalidate = () => {
-      const current = owner.revalidate();
+    const revalidate = function* (
+      readNativeBackendHandoff?: Parameters<
+        typeof readWorkspaceNotebookPublicationSteps
+      >[0]['readNativeBackendHandoff']
+    ): Generator<void, void, void> {
+      const current = yield* readWorkspaceNotebookPublicationSteps({
+        store,
+        coreDb: coreDb!,
+        workspaceDb: owner.workspaceDb,
+        notebook: owner.notebook,
+        scopeSchemaText: admission.scopeSchemaText,
+        actor: owner.actor!,
+        requestActor: publicOperationActor(context),
+        runtimeConfigManager: dependencies.runtimeConfigManager!,
+        readNativeBackendHandoff,
+        request: {
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          baseRevision: input.baseRevision,
+          summary: 'Inspect the current reviewed Scope Schema',
+          changes: [],
+        },
+      });
       const selectedHead = readWorkspaceNotebookSelection({
         workspaceDb: owner.workspaceDb,
         workspaceRoot: join(store.getDataRoot()!, 'workspaces', input.workspaceId),
@@ -539,29 +603,22 @@ export function createKnowledgeOperationImplementations(
         selectedHead.head.notebookCommit !== input.baseRevision
       )
         throw new NotebookError('conflict');
-      const selected = readAuthorizedWorkspaceNotebookPages({
-        ...access,
-        dataRoot: store.getDataRoot()!,
-        notebookRevision: input.baseRevision,
-        pageIds,
-      });
-      if (selected.notebookRevision !== input.baseRevision) throw new NotebookError('conflict');
       for (const id of sources) requireSourceAudience(input.workspaceId, id, context);
     };
-    return previewWorkspaceSchema({
+    const report = await previewWorkspaceSchema({
       dataRoot: store.getDataRoot()!,
       coreDb: coreDb!,
       store,
       workspaceDb: owner.workspaceDb,
       access: access.access,
-      admitProposal: (proposal) => {
+      admitProposal: function* (proposal, readNativeBackendHandoff) {
         const candidate = owner.notebook.readRevision(proposal.candidateRevision);
         const trees = [proposal.baseRevision, proposal.candidateRevision].map((revision) =>
           owner.notebook.readContent(revision)
         );
         const paths = [...new Set(trees.flatMap((files) => Object.keys(files)))];
         for (const files of trees)
-          readWorkspaceNotebookPublicationFacts({
+          yield* readWorkspaceNotebookPublicationSteps({
             store,
             coreDb: coreDb!,
             workspaceDb: owner.workspaceDb,
@@ -570,6 +627,7 @@ export function createKnowledgeOperationImplementations(
             actor: owner.actor!,
             requestActor: publicOperationActor(context),
             runtimeConfigManager: dependencies.runtimeConfigManager!,
+            readNativeBackendHandoff,
             request: {
               workspaceId: input.workspaceId,
               requestId: candidate.metadata.changeRequest.requestId,
@@ -587,6 +645,27 @@ export function createKnowledgeOperationImplementations(
       registeredSources: admission.registeredSources,
       revalidate,
     });
+    const dataRoot = store.getDataRoot()!;
+    const { readNativeBackendHandoff } = await withWorkerContextHandoffsAndReader(
+      dataRoot,
+      (readHandoff) =>
+        currentKnowledgeReferenceProofsSteps({
+          ...access,
+          notebookRevision: input.baseRevision,
+          pageIds,
+          readNativeBackendHandoff: readHandoff,
+        })
+    );
+    const selected = readAuthorizedWorkspaceNotebookPages({
+      ...access,
+      dataRoot,
+      notebookRevision: input.baseRevision,
+      pageIds,
+      readNativeBackendHandoff,
+    });
+    if (selected.notebookRevision !== input.baseRevision) throw new NotebookError('conflict');
+    for (const id of sources) requireSourceAudience(input.workspaceId, id, context);
+    return report;
   };
 
   const handlers = {
@@ -625,8 +704,20 @@ export function createKnowledgeOperationImplementations(
       return withGovernedNotebook(
         { ...input, changes: [], summary: 'Apply the exact reviewed Scope Schema' },
         context,
-        (owner) => {
-          owner.revalidate();
+        async (owner) => {
+          const revalidateOwner = async () => {
+            if (!owner.revalidateAsync) {
+              owner.revalidate();
+              return;
+            }
+            try {
+              await owner.revalidateAsync();
+              owner.revalidate();
+            } finally {
+              owner.clearPreparedRevalidate?.();
+            }
+          };
+          await revalidateOwner();
           const workspaceRoot = join(owner.workspaceDb.dataRoot, 'workspaces', input.workspaceId);
           return runIdempotentCommand({
             store,
@@ -637,8 +728,8 @@ export function createKnowledgeOperationImplementations(
             input,
             responseKind: 'knowledge_schema_report',
             workspaceDb: owner.workspaceDb,
-            replay: (record) => {
-              owner.revalidate();
+            replay: async (record) => {
+              await revalidateOwner();
               const result = readSchemaApplicationHistory(workspaceRoot, record.response.id);
               if (
                 record.response.kind !== 'knowledge_schema_report' ||
@@ -666,7 +757,7 @@ export function createKnowledgeOperationImplementations(
                 notebookCommit: selected.head.notebookCommit,
                 schemaText: input.schemaText,
               });
-              owner.revalidate();
+              await revalidateOwner();
               if (owner.producer.kind !== 'user') throw new NotebookError('recovery_required');
               const requestActor = publicOperationActor(context);
               const captureFacts = () => ({
@@ -730,6 +821,23 @@ export function createKnowledgeOperationImplementations(
           }),
         });
         const { notebook } = prepared;
+        const publicationRevalidator = createWorkspaceNotebookPublicationRevalidator(
+          (preparedSelection) => {
+            if (preparedSelection) prepared = preparedSelection;
+            return {
+              store,
+              coreDb,
+              workspaceDb,
+              notebook: prepared.notebook,
+              preparedSelection: prepared,
+              scopeSchemaText: prepared.scopeSchemaText,
+              request: input,
+              requestActor,
+              actor,
+              runtimeConfigManager,
+            };
+          }
+        );
         const publication = await publishWorkspaceNotebook(
           {
             store,
@@ -738,21 +846,7 @@ export function createKnowledgeOperationImplementations(
             producer: actor,
             ...notebookOperationWritingContext(context),
             inflightCommands,
-            revalidate: (preparedSelection) => {
-              if (preparedSelection) prepared = preparedSelection;
-              return readWorkspaceNotebookPublicationFacts({
-                store,
-                coreDb,
-                workspaceDb,
-                notebook: prepared.notebook,
-                preparedSelection: prepared,
-                scopeSchemaText: prepared.scopeSchemaText,
-                request: input,
-                requestActor,
-                actor,
-                runtimeConfigManager,
-              });
-            },
+            ...publicationRevalidator,
           },
           input
         );
@@ -802,76 +896,87 @@ export function createKnowledgeOperationImplementations(
           outputThreadId: context.queryContext?.threadId,
           outputTurnId: context.queryContext?.turnId,
         };
-        const citations = result.citations.map((citation) => {
-          const parsed = parseReferenceUri(citation.reference);
-          const scope = parsed ? parseReferenceScope(parsed.reference.scopeId) : null;
-          if (
-            !parsed ||
-            !scope ||
-            scope.family !== 'page' ||
-            scope.kind === 'user' ||
-            (scope.kind === 'workspace' && scope.workspaceId !== input.workspaceId) ||
-            scope.knowledgeBaseId !==
-              readDefaultKnowledgeBaseId({
-                dataRoot,
-                scope:
-                  scope.kind === 'server'
-                    ? { kind: 'server' }
-                    : { kind: 'workspace', workspaceId: input.workspaceId },
-              }) ||
-            (parsed.contentDigest !== undefined && parsed.contentDigest !== citation.contentDigest)
-          )
-            throw new OperationError(
-              'knowledge_manager_answer_failed',
-              'Knowledge Manager citation is unavailable.',
-              500
-            );
-          const server = scope.kind === 'server';
-          const { scopeId, objectId: id } = parsed.reference;
-          const page = (
-            server ? readAuthorizedServerNotebookPages : readAuthorizedWorkspaceNotebookPages
-          )({
-            dataRoot,
-            workspaceId: input.workspaceId,
-            access,
-            notebookRevision: citation.revision,
-            pageIds: [id],
-          }).pages[0];
-          if (!page || page.contentDigest !== citation.contentDigest)
-            throw new OperationError(
-              'knowledge_manager_answer_failed',
-              'Knowledge Manager citation is unavailable.',
-              500
-            );
-          const observedAt = new Date().toISOString();
-          const document = parseOkfDocument({ path: page.path, content: page.content }).document!;
-          const title = stringFrontmatterField(document, 'title')!;
-          const body = document.body.replace(/\s+/g, ' ').trim();
-          return {
-            reference: { scopeId, objectId: id },
-            revision: citation.revision,
-            contentDigest: citation.contentDigest,
-            observedAt,
-            // Ask resolved these pins within the admitted page's Source owner.
-            // Bare or unresolved proof strings are not exact Source citations.
-            sourceCitations: citation.sourceReferences.flatMap((reference) => {
-              const source = /^source:([^@]+)@(sha256:[a-f0-9]{64})$/.exec(reference);
-              return source
-                ? [
-                    {
-                      ownerScope: server
-                        ? { kind: 'server' as const }
-                        : { kind: 'workspace' as const, workspaceId: input.workspaceId },
-                      sourceId: source[1]!,
-                      contentDigest: source[2]!,
-                    },
-                  ]
-                : [];
-            }),
-            title,
-            excerpt: body.length > 240 ? `${body.slice(0, 237)}...` : body || title,
-          };
-        });
+        const citations = await Promise.all(
+          result.citations.map(async (citation) => {
+            const parsed = parseReferenceUri(citation.reference);
+            const scope = parsed ? parseReferenceScope(parsed.reference.scopeId) : null;
+            if (
+              !parsed ||
+              !scope ||
+              scope.family !== 'page' ||
+              scope.kind === 'user' ||
+              (scope.kind === 'workspace' && scope.workspaceId !== input.workspaceId) ||
+              scope.knowledgeBaseId !==
+                readDefaultKnowledgeBaseId({
+                  dataRoot,
+                  scope:
+                    scope.kind === 'server'
+                      ? { kind: 'server' }
+                      : { kind: 'workspace', workspaceId: input.workspaceId },
+                }) ||
+              (parsed.contentDigest !== undefined &&
+                parsed.contentDigest !== citation.contentDigest)
+            )
+              throw new OperationError(
+                'knowledge_manager_answer_failed',
+                'Knowledge Manager citation is unavailable.',
+                500
+              );
+            const server = scope.kind === 'server';
+            const { scopeId, objectId: id } = parsed.reference;
+            const page = (
+              server
+                ? readAuthorizedServerNotebookPages({
+                    dataRoot,
+                    workspaceId: input.workspaceId,
+                    access,
+                    notebookRevision: citation.revision,
+                    pageIds: [id],
+                  })
+                : await readAuthorizedWorkspaceNotebookPagesAsync({
+                    dataRoot,
+                    workspaceId: input.workspaceId,
+                    access,
+                    notebookRevision: citation.revision,
+                    pageIds: [id],
+                  })
+            ).pages[0];
+            if (!page || page.contentDigest !== citation.contentDigest)
+              throw new OperationError(
+                'knowledge_manager_answer_failed',
+                'Knowledge Manager citation is unavailable.',
+                500
+              );
+            const observedAt = new Date().toISOString();
+            const document = parseOkfDocument({ path: page.path, content: page.content }).document!;
+            const title = stringFrontmatterField(document, 'title')!;
+            const body = document.body.replace(/\s+/g, ' ').trim();
+            return {
+              reference: { scopeId, objectId: id },
+              revision: citation.revision,
+              contentDigest: citation.contentDigest,
+              observedAt,
+              // Ask resolved these pins within the admitted page's Source owner.
+              // Bare or unresolved proof strings are not exact Source citations.
+              sourceCitations: citation.sourceReferences.flatMap((reference) => {
+                const source = /^source:([^@]+)@(sha256:[a-f0-9]{64})$/.exec(reference);
+                return source
+                  ? [
+                      {
+                        ownerScope: server
+                          ? { kind: 'server' as const }
+                          : { kind: 'workspace' as const, workspaceId: input.workspaceId },
+                        sourceId: source[1]!,
+                        contentDigest: source[2]!,
+                      },
+                    ]
+                  : [];
+              }),
+              title,
+              excerpt: body.length > 240 ? `${body.slice(0, 237)}...` : body || title,
+            };
+          })
+        );
         return KnowledgeManagerAnswerResponseSchema.parse({
           operationId: result.turnId,
           operation: 'answer',
@@ -1257,7 +1362,7 @@ export function createKnowledgeOperationImplementations(
             execute: async (receipt) => {
               const release = store.enterWorkspaceMutation(workspaceId);
               try {
-                const executionVerification = verifyKnowledgeProposalWorkHistory({
+                const executionVerification = await verifyKnowledgeProposalWorkHistoryAsync({
                   coreDb,
                   sourceReferences: commandInput.sourceReferences,
                   store,
@@ -1279,7 +1384,15 @@ export function createKnowledgeOperationImplementations(
                   },
                   context,
                   async (owner) => {
-                    owner.revalidate();
+                    if (owner.revalidateAsync) {
+                      try {
+                        await owner.revalidateAsync();
+                      } finally {
+                        owner.clearPreparedRevalidate?.();
+                      }
+                    } else {
+                      owner.revalidate();
+                    }
                     const dataRoot = owner.workspaceDb.dataRoot;
                     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
                     const knowledgeBaseId = readDefaultKnowledgeBaseId({
@@ -1310,16 +1423,40 @@ export function createKnowledgeOperationImplementations(
                       knowledgeBaseId,
                       proposal,
                     });
-                    const revalidatePublication = (): void => {
-                      owner.revalidate();
-                      verifyKnowledgeProposalWorkHistory({
+                    let preparedWorkHistoryHandoff:
+                      | Awaited<
+                          ReturnType<typeof verifyKnowledgeProposalWorkHistoryWithReader>
+                        >['readNativeBackendHandoff']
+                      | undefined;
+                    const revalidateInfluence = async (): Promise<void> => {
+                      if (owner.revalidateAsync) await owner.revalidateAsync();
+                      const verified = await verifyKnowledgeProposalWorkHistoryWithReader({
                         coreDb,
                         sourceReferences: proposal.sourceReferences,
                         store,
                         workspaceDb: owner.workspaceDb,
                         workspaceId,
                       });
+                      preparedWorkHistoryHandoff = verified.readNativeBackendHandoff;
                     };
+                    const revalidatePublication = (): void => {
+                      const readNativeBackendHandoff = preparedWorkHistoryHandoff;
+                      preparedWorkHistoryHandoff = undefined;
+                      try {
+                        owner.revalidate();
+                        verifyKnowledgeProposalWorkHistory({
+                          coreDb,
+                          sourceReferences: proposal.sourceReferences,
+                          store,
+                          workspaceDb: owner.workspaceDb,
+                          workspaceId,
+                          readNativeBackendHandoff,
+                        });
+                      } finally {
+                        owner.clearPreparedRevalidate?.();
+                      }
+                    };
+                    await revalidateInfluence();
                     revalidatePublication();
                     const { responseKind, ...originalReceipt } = receipt;
                     await store.commitWorkspaceKnowledge({
@@ -1342,8 +1479,10 @@ export function createKnowledgeOperationImplementations(
                         ...originalReceipt,
                         response: { kind: responseKind, id: proposal.id },
                       },
+                      revalidateInfluence,
                       revalidatePublication,
                     });
+                    await revalidateInfluence();
                     revalidatePublication();
                     return store.projectKnowledgeProposalDraft(workspaceId, proposal.id);
                   }
@@ -1403,7 +1542,15 @@ export function createKnowledgeOperationImplementations(
                 workspaceId,
                 ...(coreDb ? { coreDb: coreDb } : {}),
               });
-              owner.revalidate();
+              if (owner.revalidateAsync) {
+                try {
+                  await owner.revalidateAsync();
+                } finally {
+                  owner.clearPreparedRevalidate?.();
+                }
+              } else {
+                owner.revalidate();
+              }
             }
           );
           const completedWorkReferences = proposal.sourceReferences.filter((reference) =>
@@ -1551,7 +1698,7 @@ export function createKnowledgeOperationImplementations(
             .some((review) => review.reviewId === reviewId)
         )
           throw new NotebookError('recovery_required');
-        const current = (preparedSelection?: WorkspaceNotebookSelection) => {
+        const assertDecisionAuthority = () => {
           if (
             !coreDb ||
             !isWorkspaceOperationAuthorized(coreDb, publicOperationActor(context), workspaceId, {
@@ -1560,9 +1707,9 @@ export function createKnowledgeOperationImplementations(
             })
           )
             throw new OperationError(
-              'workspace_access_denied',
+              WORKSPACE_ACCESS_DENIED.code,
               'Knowledge Review access denied.',
-              403
+              WORKSPACE_ACCESS_DENIED.status
             );
           const saved = store.projectKnowledgeProposalDraft(workspaceId, proposalId);
           if (
@@ -1571,32 +1718,51 @@ export function createKnowledgeOperationImplementations(
             knowledgeProposalDocumentDigest(saved) !== commandInput.proposalDigest
           )
             throw new NotebookError('conflict');
+        };
+        const current = (preparedSelection?: WorkspaceNotebookSelection) => {
+          assertDecisionAuthority();
           return owner.revalidate(preparedSelection);
         };
-        current();
-        const prepareDecision = () =>
+        const currentAsync = async (preparedSelection?: WorkspaceNotebookSelection) => {
+          assertDecisionAuthority();
+          return owner.revalidateAsync
+            ? owner.revalidateAsync(preparedSelection)
+            : owner.revalidate(preparedSelection);
+        };
+        const revalidateCurrentStandalone = async () => {
+          try {
+            await currentAsync();
+          } finally {
+            owner.clearPreparedRevalidate?.();
+          }
+        };
+        await revalidateCurrentStandalone();
+        const prepareDecision = async () =>
           store.prepareKnowledgeProposalReviewDecision({
             ...commandInput,
             workspaceId,
             proposalId,
             actor: context.actorRef,
             decidedAt: new Date().toISOString(),
-            verifiedExternalReferences: verifyKnowledgeProposalWorkHistory({
-              coreDb,
-              store,
-              workspaceDb: owner.workspaceDb,
-              workspaceId,
-              sourceReferences: proposal.sourceReferences,
-            }).verifiedExternalReferences,
+            verifiedExternalReferences: (
+              await verifyKnowledgeProposalWorkHistoryAsync({
+                coreDb,
+                store,
+                workspaceDb: owner.workspaceDb,
+                workspaceId,
+                sourceReferences: proposal.sourceReferences,
+              })
+            ).verifiedExternalReferences,
           });
         if (commandInput.decision === 'accepted') {
-          const preparedDecision = receipt ? undefined : prepareDecision();
+          const preparedDecision = receipt ? undefined : await prepareDecision();
           await publishWorkspaceNotebook(
             {
               ...owner,
               command: { name: 'knowledge.proposal.decide', input },
               producer: proposal.producer,
               revalidate: current,
+              revalidateAsync: currentAsync,
               reviewedCandidate: {
                 proposalId,
                 candidateRevision: proposal.candidateRevision,
@@ -1636,8 +1802,8 @@ export function createKnowledgeOperationImplementations(
                 workspaceRoot,
                 knowledgeBaseId,
               });
-              current();
-              const result = prepareDecision();
+              await revalidateCurrentStandalone();
+              const result = await prepareDecision();
               const { responseKind, ...originalReceipt } = receipt;
               await store.commitWorkspaceKnowledge({
                 workspaceDb: owner.workspaceDb,
@@ -1656,16 +1822,25 @@ export function createKnowledgeOperationImplementations(
                   }),
                 ],
                 receipt: { ...originalReceipt, response: { kind: responseKind, id: reviewId } },
-                revalidatePublication: current,
+                revalidateInfluence: async () => {
+                  await currentAsync();
+                },
+                revalidatePublication: () => {
+                  try {
+                    current();
+                  } finally {
+                    owner.clearPreparedRevalidate?.();
+                  }
+                },
               });
-              current();
+              await revalidateCurrentStandalone();
               return store.projectKnowledgeProposalDecision(workspaceId, reviewId, proposalReads);
             } finally {
               release();
             }
           },
-          replay: (receipt) => {
-            current();
+          replay: async (receipt) => {
+            await revalidateCurrentStandalone();
             if (
               receipt.response.id !== reviewId ||
               knowledgeProposalAuditCount(owner.workspaceDb, {
@@ -1787,7 +1962,7 @@ export function createKnowledgeOperationImplementations(
             503
           );
         const position = decodeKnowledgeNotebookListCursor(input.cursor, input.workspaceId);
-        const snapshot = readAuthorizedWorkspaceNotebookPages({
+        const snapshot = await readAuthorizedWorkspaceNotebookPagesAsync({
           dataRoot,
           workspaceId: input.workspaceId,
           access: {

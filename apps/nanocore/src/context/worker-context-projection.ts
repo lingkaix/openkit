@@ -21,10 +21,9 @@ import {
   listSchedulerAdmissionEntriesForWorkspace,
   readSchedulerAdmissionPagesForWorkspace,
 } from '../scheduler-records.js';
-import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
+import { withWorkerContextHandoffs } from '../storage/context-handoff-snapshots.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
-import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';
 import {
   nativeProductMetadataScope,
@@ -33,7 +32,6 @@ import {
 import {
   createWorkerContextPackageAuthorityReader,
   createWorkerContextPackageAuthorityStepReader,
-  type HandoffRead,
   type WorkerContextPackageAuthorityReaderInput,
 } from './worker-context-authorities.js';
 import {
@@ -42,38 +40,7 @@ import {
   writeWorkerContextPackageTraceSteps,
 } from './worker-context-package.js';
 
-/** Suspend only at the selected strict handoff. No Native read for an imported trace or an earlier refusal. */
-export async function withWorkerContextHandoffs<T>(
-  dataRoot: string,
-  verify: (read: HandoffRead) => Generator<void, T, void>
-): Promise<T> {
-  let pending: (() => Promise<void>) | undefined;
-  const steps = verify(function* (attemptId) {
-    let session: CoreWriteReadQueryMap['nanohost.backend-session']['result'] = null;
-    pending = async () => {
-      session = await requireNanoHostSnapshot({ dataRoot }, 'nanohost.backend-session', {
-        attemptId,
-      });
-    };
-    yield;
-    return session;
-  });
-  let step = steps.next();
-  while (!step.done) {
-    if (pending) {
-      const read = pending;
-      pending = undefined;
-      try {
-        await read();
-      } catch (error) {
-        step = steps.throw(error);
-        continue;
-      }
-    }
-    step = steps.next();
-  }
-  return step.value;
-}
+export { withWorkerContextHandoffs };
 
 /** Verify one delivery on Main, including the exact completed Native handoff. */
 export async function readCurrentWorkerContextTrace(

@@ -262,6 +262,7 @@
         "apps/nanocore/src/storage/turn-launch-records.ts",
         "apps/nanocore/src/storage/user-memory-records.ts",
         "apps/nanocore/src/storage/user-notebook-stage.ts",
+        "apps/nanocore/src/storage/context-handoff-snapshots.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
         "apps/nanocore/src/storage/workspace-mutation-admission.ts",
         "apps/nanocore/src/storage/join-r3-main-sync-baseline.json"
@@ -276,6 +277,29 @@
             "readTurnSandboxRun",
             "readMaterializationLaunch",
             "launchForTurn"
+          ]
+        },
+        {
+          "id": "P184",
+          "path": "apps/nanocore/src/storage/context-handoff-snapshots.ts",
+          "exports": [
+            "RecordedWorkerContextHandoffRead",
+            "WorkerContextHandoffSession",
+            "WorkerContextHandoffStepRead",
+            "readWorkspaceTurnContextHandoffs",
+            "withWorkerContextHandoffs",
+            "withWorkerContextHandoffsAndReader"
+          ]
+        },
+        {
+          "id": "P185",
+          "path": "apps/nanocore/src/storage/index-rebuild.ts",
+          "exports": [
+            "assertKnowledgeRetrievalSelectionReadableSteps",
+            "assertKnowledgeRetrievalTraceReadableSteps",
+            "resolveWorkspaceKnowledgeRetrievalPagesAsync",
+            "resolveWorkspaceKnowledgeRetrievalPagesSteps",
+            "resolveWorkspaceKnowledgeRetrievalPagesWithReader"
           ]
         },
         {
@@ -1040,6 +1064,11 @@
           "id": "P75",
           "path": "apps/nanocore/src/storage/control-store-server-work-authority.ts",
           "exports": ["resolveCurrentServerWorkActor"]
+        },
+        {
+          "id": "P186",
+          "path": "apps/nanocore/src/internal-agents/internal-context-evidence.ts",
+          "exports": ["createInternalContextEvidenceSession"]
         },
         {
           "id": "P99",
@@ -2275,7 +2304,22 @@
         {
           "id": "P120",
           "path": "apps/nanocore/src/retrieval-knowledge-adapter.ts",
-          "exports": ["prepareAuthorizedMemoryUser"]
+          "exports": [
+            "prepareAuthorizedMemoryUser",
+            "prepareWorkspaceNotebookWorkHandoffs",
+            "collectKnowledgeInventoryAsync",
+            "currentKnowledgeReferenceProofsSteps",
+            "knowledgePageReadableAsync",
+            "readAuthorizedWorkspaceNotebookPagesAsync"
+          ]
+        },
+        {
+          "id": "P187",
+          "path": "apps/nanocore/src/knowledge/notebook-workspace-owner.ts",
+          "exports": [
+            "createWorkspaceNotebookPublicationRevalidator",
+            "readWorkspaceNotebookPublicationFactsWithReader"
+          ]
         },
         {
           "id": "P155",
@@ -3043,7 +3087,8 @@
       "importers": [
         "apps/nanocore/src/storage/control-store-cold-vault-close.ts",
         "apps/nanocore/src/storage/core-write-entry.ts",
-        "apps/nanocore/src/storage/server-owner-bindings.ts"
+        "apps/nanocore/src/storage/server-owner-bindings.ts",
+        "apps/nanocore/src/storage/context-handoff-snapshots.ts"
       ],
       "targets": [
         "apps/nanocore/src/bootstrap/readiness.ts",

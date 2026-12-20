@@ -137,8 +137,14 @@ export async function dispatchOpenkitWorkTool(
     readonly turnStartServices?: OperationInvocationDependencies['turnStartServices'];
     readonly knowledgeCallId?: string;
     readonly knowledgePublicationAdmission?: (
-      request: NotebookUpdate
+      request: NotebookUpdate,
+      preparedSelection?: Parameters<NotebookPublicationDependencies['revalidate']>[0]
     ) => ReturnType<NotebookPublicationDependencies['revalidate']>;
+    readonly knowledgePublicationAdmissionAsync?: (
+      request: NotebookUpdate,
+      preparedSelection?: Parameters<NotebookPublicationDependencies['revalidate']>[0]
+    ) => Promise<ReturnType<NotebookPublicationDependencies['revalidate']>>;
+    readonly clearPreparedKnowledgePublicationAdmission?: () => void;
   },
   toolName: string,
   args: Record<string, unknown>
@@ -244,6 +250,12 @@ export async function dispatchOpenkitWorkTool(
             askingThreadId: scope.threadId,
             askingTurnId: scope.turnId,
             currentAdmission: input.knowledgePublicationAdmission,
+            ...(input.knowledgePublicationAdmissionAsync
+              ? { currentAdmissionAsync: input.knowledgePublicationAdmissionAsync }
+              : {}),
+            ...(input.clearPreparedKnowledgePublicationAdmission
+              ? { clearPreparedAdmission: input.clearPreparedKnowledgePublicationAdmission }
+              : {}),
             tellContent: KnowledgeTellRequestSchema.omit({
               workspaceId: true,
               requestId: true,

@@ -43,6 +43,10 @@ export interface InternalAgentContextInput {
   readonly limits: InternalAgentLoopInput['limits'];
   readonly signal: AbortSignal;
   readonly assertCurrent: () => void;
+  /** Prepares off-Main evidence inputs immediately before synchronous evidence verification. */
+  readonly prepareEvidence?:
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<void>)
+    | undefined;
   /** Verifies current dependent sources and returns the sorted canonical retrieval-evidence inventory digest. */
   readonly readEvidence: (items: readonly Item[]) => string;
   readonly callProvider: InternalAgentProviderCall;
@@ -54,6 +58,7 @@ export interface InternalAgentContext {
   readonly limits: InternalAgentLoopInput['limits'];
   readonly signal: AbortSignal;
   readonly assertCurrent: () => void;
+  readonly assertCurrentAsync: () => Promise<void>;
 }
 
 /** Hashes a normalized known canonical representation without allocating a record identity. */
@@ -314,8 +319,9 @@ export async function prepareInternalAgentContext(
       throw internalContextSourceUnavailable('readInternalContextEvidence');
     }
   };
-  assertCurrentAuthority();
-  const originalEvidenceDigest = readEvidence(items);
+  const prepareEvidence = async (sources: readonly Item[]) => {
+    if (input.prepareEvidence) await input.prepareEvidence(sources, signal);
+  };
   const assertDeadline = () => {
     if (signal.aborted || Date.now() - startedAt >= input.limits.deadlineMs) {
       if (input.signal.aborted) throw input.signal.reason;
@@ -325,6 +331,15 @@ export async function prepareInternalAgentContext(
       );
     }
   };
+  assertDeadline();
+  assertCurrentAuthority();
+  await prepareEvidence(items);
+  assertDeadline();
+  assertCurrentAuthority();
+  if (sourceDigest(internalContextItems(input.store, input.turn)) !== originalSourceDigest)
+    throw internalContextSourceUnavailable('internalContextSourceDigest');
+  const originalEvidenceDigest = readEvidence(items);
+  assertDeadline();
   const assertCurrent = () => {
     assertDeadline();
     assertCurrentAuthority();
@@ -334,6 +349,15 @@ export async function prepareInternalAgentContext(
     if (readEvidence(current) !== originalEvidenceDigest)
       throw internalContextSourceUnavailable('readInternalContextEvidence');
     assertDeadline();
+  };
+  const assertCurrentAsync = async () => {
+    assertDeadline();
+    assertCurrentAuthority();
+    const current = internalContextItems(input.store, input.turn);
+    if (sourceDigest(current) !== originalSourceDigest)
+      throw internalContextSourceUnavailable('internalContextSourceDigest');
+    await prepareEvidence(current);
+    assertCurrent();
   };
   const fits = (messages: readonly AgentMessage[]) => {
     try {
@@ -414,7 +438,7 @@ export async function prepareInternalAgentContext(
     }
   }
   while (!fits(assemble())) {
-    assertCurrent();
+    await assertCurrentAsync();
     if (
       usedModelTurns >= input.limits.maxModelTurns - 1 ||
       boundary >= items.length ||
@@ -463,7 +487,7 @@ export async function prepareInternalAgentContext(
         ...contextMessages(input.store, items.slice(boundary, end)),
       ])
     );
-    assertCurrent();
+    await assertCurrentAsync();
     const response = await raceWithSignal(
       input.callProvider({
         systemPrompt: input.systemPrompt,
@@ -486,7 +510,7 @@ export async function prepareInternalAgentContext(
       throw error;
     });
     usedModelTurns += 1;
-    assertCurrent();
+    await assertCurrentAsync();
     const message = response.message;
     const text = message.content
       .flatMap((part) => (part.type === 'text' ? [part.text] : []))
@@ -535,14 +559,14 @@ export async function prepareInternalAgentContext(
     };
     if (Buffer.byteLength(JSON.stringify([internalContextSummaryMessage(next)])) >= beforeBytes)
       throw invalidSummary();
-    assertCurrent();
+    await assertCurrentAsync();
     const stored = await input.store.createItem(next);
     if (stored.type !== 'context-summary') throw invalidSummary();
     summaries.set(stored.id, stored);
     summary = stored;
     boundary = end;
   }
-  assertCurrent();
+  await assertCurrentAsync();
   return {
     messages: assemble(),
     limits: {
@@ -552,6 +576,7 @@ export async function prepareInternalAgentContext(
     },
     signal,
     assertCurrent,
+    assertCurrentAsync,
   };
 }
 

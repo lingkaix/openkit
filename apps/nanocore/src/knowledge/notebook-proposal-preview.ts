@@ -13,7 +13,7 @@ import { OperationError } from '../operation-error.js';
 import { receiveNotebookOperationDisclosure } from '../security/notebook-influence.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { NotebookError } from './notebook.js';
-import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
+import { readWorkspaceNotebookPublicationFactsAsync } from './notebook-workspace-owner.js';
 import { readWorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 
 /** Current publication/source owners reused only for a read; this feature retains no state. */
@@ -75,7 +75,7 @@ export function createKnowledgeProposalPreviewOperationImplementations(
         const after = notebook.readContent(saved.candidateRevision);
         // Admit both complete versions before disclosing even an inventory or a single selected path.
         for (const files of [before, after])
-          readWorkspaceNotebookPublicationFacts({
+          await readWorkspaceNotebookPublicationFactsAsync({
             store,
             coreDb,
             workspaceDb,

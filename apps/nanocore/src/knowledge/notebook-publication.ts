@@ -140,6 +140,12 @@ export interface NotebookPublicationDependencies {
     /** Existing User suppression makes these references unavailable without requiring prose repair. */
     readonly suppressedPageIds?: readonly string[];
   };
+  /** Optional async off-Main admission paired with `revalidate` for fresh Native handoff reads. */
+  readonly revalidateAsync?: (
+    preparedSelection?: WorkspaceNotebookSelection
+  ) => Promise<ReturnType<NotebookPublicationDependencies['revalidate']>>;
+  /** Clears single-use handoff evidence prepared by `revalidateAsync` after the paired sync frame. */
+  readonly clearPreparedRevalidate?: () => void;
 }
 
 /** Trusted database owner; no page metadata or request path selects this value. */
@@ -570,7 +576,15 @@ export async function publishWorkspaceNotebook(
     },
     request
   );
-  dependencies.revalidate();
+  if (dependencies.revalidateAsync) {
+    try {
+      await dependencies.revalidateAsync();
+    } finally {
+      dependencies.clearPreparedRevalidate?.();
+    }
+  } else {
+    dependencies.revalidate();
+  }
   return { ...publication, ownerScope, receiptRef: { ...publication.receiptRef, ownerScope } };
 }
 
@@ -620,10 +634,24 @@ async function publishAdmittedNotebook(
       ...dependencies,
       notebook: await dependencies.prepareAdmission(dependencies.notebook, [request.baseRevision]),
     };
-  const initialAdmission = dependencies.revalidate();
+  const revalidateStandalone = async (
+    currentDeps: ScopedNotebookPublicationDependencies,
+    selection?: WorkspaceNotebookSelection
+  ) => {
+    if (currentDeps.revalidateAsync) {
+      try {
+        return await currentDeps.revalidateAsync(selection);
+      } finally {
+        currentDeps.clearPreparedRevalidate?.();
+      }
+    }
+    return currentDeps.revalidate(selection);
+  };
+  const initialAdmission = await revalidateStandalone(dependencies);
   const pageScope = parseReferenceScope(initialAdmission.pageScopeId ?? '');
   let preparedSelection: WorkspaceNotebookSelection | undefined;
   const originalRevalidate = dependencies.revalidate;
+  const originalRevalidateAsync = dependencies.revalidateAsync;
   if (dependencies.owner.kind === 'workspace' && pageScope?.family === 'page') {
     preparedSelection = await prepareWorkspaceNotebookReads({
       workspaceDb: dependencies.owner.workspaceDb,
@@ -645,8 +673,11 @@ async function publishAdmittedNotebook(
     ...dependencies,
     notebook,
     revalidate: () => originalRevalidate(preparedSelection),
+    ...(originalRevalidateAsync
+      ? { revalidateAsync: () => originalRevalidateAsync(preparedSelection) }
+      : {}),
   };
-  dependencies.revalidate();
+  await revalidateStandalone(dependencies);
 
   let projected = false;
   const project = async (
@@ -665,10 +696,12 @@ async function publishAdmittedNotebook(
       });
       await dependencies.prepareWorkspaceProjection?.(preparedSelection);
     }
-    dependencies.revalidate();
+    await revalidateStandalone(dependencies);
     const candidate = readNotebookAdmissionRevision(dependencies, request, evidence, ownerScope);
     // A saved unpublished candidate is not a completed publication.
-    const pageScope = parseReferenceScope(dependencies.revalidate().pageScopeId ?? '');
+    const pageScope = parseReferenceScope(
+      (await revalidateStandalone(dependencies)).pageScopeId ?? ''
+    );
     if (
       dependencies.owner.kind === 'workspace' &&
       (pageScope?.family !== 'page' || pageScope.kind !== 'workspace')
@@ -701,7 +734,7 @@ async function publishAdmittedNotebook(
       )
     );
     if (pageScope?.family === 'page' && operation !== 'knowledge.package.import') {
-      const facts = dependencies.revalidate();
+      const facts = await revalidateStandalone(dependencies);
       for (const [id, content] of Object.entries(
         dependencies.notebook.readSourcePointers(revision)
       )) {
@@ -809,14 +842,14 @@ async function publishAdmittedNotebook(
     responseKind: 'knowledge_notebook_revision',
     responseId: (result) => result.notebookRevision,
     replay: async (receipt) => {
-      dependencies.revalidate();
+      await revalidateStandalone(dependencies);
       const admitted = (await admissions('knowledge.notebook.admit')).find(
         (event) => event.candidateRevision === receipt.response.id
       );
       const completed = (await admissions(operation)).find(
         (event) => event.candidateRevision === receipt.response.id
       );
-      dependencies.revalidate();
+      await revalidateStandalone(dependencies);
       if (
         !admitted ||
         !isDeepStrictEqual(admitted, completed) ||
@@ -828,7 +861,7 @@ async function publishAdmittedNotebook(
     },
     execute: async (receipt) => {
       const previousAdmissions = await admissions('knowledge.notebook.admit');
-      dependencies.revalidate();
+      await revalidateStandalone(dependencies);
       for (const prior of previousAdmissions) {
         if (prior.inputDigest !== inputDigest) throw new IdempotencyKeyConflictError();
         await dependencies.notebook.preloadRevisionAsync(prior.candidateRevision, {
@@ -907,7 +940,7 @@ async function publishAdmittedNotebook(
           ? validatePrepared(facts)
           : validateNotebookCandidate({ ownerScope, base, candidate: { files }, ...facts });
       };
-      const admission = dependencies.revalidate();
+      const admission = await revalidateStandalone(dependencies);
       const pageScope = parseReferenceScope(admission.pageScopeId ?? '');
       if (
         dependencies.owner.kind === 'workspace' &&
@@ -932,6 +965,12 @@ async function publishAdmittedNotebook(
               operation,
               ...(preparedSelection ? { workspaceSelection: preparedSelection } : {}),
               revalidate: dependencies.revalidate,
+              ...(dependencies.revalidateAsync
+                ? { revalidateAsync: dependencies.revalidateAsync }
+                : {}),
+              ...(dependencies.clearPreparedRevalidate
+                ? { clearPreparedRevalidate: dependencies.clearPreparedRevalidate }
+                : {}),
             })
           : undefined;
       if (dependencies.reviewedCandidate && embeds && Object.keys(embeds.sourcePointers).length)
@@ -950,7 +989,7 @@ async function publishAdmittedNotebook(
         candidate: { files },
         ...admission,
       });
-      const validation = check(dependencies.revalidate());
+      const validation = check(await revalidateStandalone(dependencies));
       const validated = {
         ...validation,
         sourceReferences: [
@@ -1045,42 +1084,47 @@ async function publishAdmittedNotebook(
           (await notebookWriteInfluence({ ...dependencies, baseRevision: request.baseRevision }))
         )
           throw new NotebookError('conflict');
+        if (dependencies.revalidateAsync) await dependencies.revalidateAsync();
       };
       const revalidatePublication = (): void => {
-        const finalAdmission = dependencies.revalidate();
-        if (workspaceDb && workspaceSelection) {
-          const current = readWorkspaceNotebookSelection({
-            workspaceDb,
-            workspaceRoot: join(workspaceDb.dataRoot, 'workspaces', workspaceDb.workspaceId),
-            knowledgeBaseId: workspaceSelection.head.knowledgeBaseId,
-            preparedSelection: workspaceSelection,
-            requirePreparedMatch: true,
-          });
+        try {
+          const finalAdmission = dependencies.revalidate();
+          if (workspaceDb && workspaceSelection) {
+            const current = readWorkspaceNotebookSelection({
+              workspaceDb,
+              workspaceRoot: join(workspaceDb.dataRoot, 'workspaces', workspaceDb.workspaceId),
+              knowledgeBaseId: workspaceSelection.head.knowledgeBaseId,
+              preparedSelection: workspaceSelection,
+              requirePreparedMatch: true,
+            });
+            if (
+              !isDeepStrictEqual(current.head, workspaceSelection.head) ||
+              current.scopeSchemaText !== workspaceSelection.scopeSchemaText ||
+              finalAdmission.scopeSchemaText !== admission.scopeSchemaText
+            )
+              throw new NotebookError('conflict');
+          }
+          embeds?.revalidate();
+          const finalValidation = check(finalAdmission);
+          const finalReferences = [
+            ...new Set([...finalValidation.sourceReferences, ...(embeds?.sourceReferences ?? [])]),
+          ].sort();
           if (
-            !isDeepStrictEqual(current.head, workspaceSelection.head) ||
-            current.scopeSchemaText !== workspaceSelection.scopeSchemaText ||
-            finalAdmission.scopeSchemaText !== admission.scopeSchemaText
+            !dependencies.reviewedCandidate &&
+            (credentialReviewRequired ||
+              validated.changedPaths.some((path) =>
+                finalAdmission.reviewRequiredPageIds.includes(path.slice(0, -3))
+              ))
           )
-            throw new NotebookError('conflict');
+            throw new NotebookError('review_required');
+          if (
+            finalValidation.errors.length ||
+            !isDeepStrictEqual(finalReferences, validated.sourceReferences)
+          )
+            throw new NotebookError('invalid_request');
+        } finally {
+          dependencies.clearPreparedRevalidate?.();
         }
-        embeds?.revalidate();
-        const finalValidation = check(finalAdmission);
-        const finalReferences = [
-          ...new Set([...finalValidation.sourceReferences, ...(embeds?.sourceReferences ?? [])]),
-        ].sort();
-        if (
-          !dependencies.reviewedCandidate &&
-          (credentialReviewRequired ||
-            validated.changedPaths.some((path) =>
-              finalAdmission.reviewRequiredPageIds.includes(path.slice(0, -3))
-            ))
-        )
-          throw new NotebookError('review_required');
-        if (
-          finalValidation.errors.length ||
-          !isDeepStrictEqual(finalReferences, validated.sourceReferences)
-        )
-          throw new NotebookError('invalid_request');
       };
       await revalidateInfluence();
       revalidatePublication();
@@ -1130,6 +1174,7 @@ async function publishAdmittedNotebook(
         const retained = await dependencies.notebook.retainedCandidateAsync(
           dependencies.reviewedCandidate.proposalId
         );
+        await revalidateInfluence();
         revalidatePublication();
         if (
           retained.revision !== candidateRevision ||
@@ -1150,6 +1195,7 @@ async function publishAdmittedNotebook(
           if (!dependencies.reviewedCandidate.recordDecision)
             throw new NotebookError('invalid_request');
           await dependencies.reviewedCandidate.recordDecision();
+          await revalidateInfluence();
           revalidatePublication();
         }
       }
@@ -1224,7 +1270,7 @@ async function publishAdmittedNotebook(
       });
       await dependencies.prepareWorkspaceProjection?.(preparedSelection);
     }
-    dependencies.revalidate();
+    await revalidateStandalone(dependencies);
   }
   return result;
 }

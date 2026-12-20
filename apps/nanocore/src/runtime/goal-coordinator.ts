@@ -30,7 +30,7 @@ import {
   InternalAgentProviderError,
   runInternalAgentLoop,
 } from '../internal-agents/internal-agent-loop.js';
-import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
+import { createInternalContextEvidenceSession } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
@@ -808,6 +808,15 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
                 }),
               }
             : null;
+          const evidenceSession = createInternalContextEvidenceSession((items) => ({
+            memoryUser: null,
+            store,
+            coreDb: options.coreDb!,
+            actor,
+            workspaceId: goal.workspaceId,
+            threadId: goal.threadId,
+            items,
+          }));
           const window = await prepareInternalAgentContext({
             store,
             turn,
@@ -842,16 +851,8 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
               )
                 throw new Error('Coordinator current authority is unavailable.');
             },
-            readEvidence: (items) =>
-              readInternalContextEvidence({
-                memoryUser: null,
-                store,
-                coreDb: options.coreDb!,
-                actor,
-                workspaceId: goal.workspaceId,
-                threadId: goal.threadId,
-                items,
-              }),
+            prepareEvidence: evidenceSession.prepareEvidence,
+            readEvidence: evidenceSession.readEvidence,
             callProvider: provider,
           });
           const exit = await runInternalAgentLoop(
@@ -863,8 +864,8 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
               limits: window.limits,
               signal: window.signal,
             },
-            (request) => {
-              window.assertCurrent();
+            async (request) => {
+              await window.assertCurrentAsync();
               return provider(request);
             }
           );

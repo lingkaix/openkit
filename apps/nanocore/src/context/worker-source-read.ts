@@ -16,7 +16,7 @@ import {
 } from '../auth/thread-visibility.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import type { FsStore } from '../lib/store.js';
-import { readAuthorizedWorkspaceNotebookPages } from '../retrieval-knowledge-adapter.js';
+import { readAuthorizedWorkspaceNotebookPagesAsync } from '../retrieval-knowledge-adapter.js';
 
 import { findSchedulerAdmissionForWorkerLineage } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -242,7 +242,7 @@ export async function resolveCurrentWorkerSource(
       knowledge.projection.representationId !== 'original-utf8'
     )
       throw new Error('Selected Knowledge is unavailable.');
-    const selected = readAuthorizedWorkspaceNotebookPages({
+    const selected = await readAuthorizedWorkspaceNotebookPagesAsync({
       dataRoot: input.workspaceDb.dataRoot,
       workspaceId: scope.workspaceId,
       notebookRevision: knowledge.notebookRevision,

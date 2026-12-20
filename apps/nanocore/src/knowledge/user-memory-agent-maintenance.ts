@@ -12,7 +12,7 @@ import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { createAssistantHistory } from '../internal-agents/assistant-history.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
-import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
+import { createInternalContextEvidenceSession } from '../internal-agents/internal-context-evidence.js';
 import type { KnowledgeManagerAgentRun } from '../internal-agents/knowledge-manager-agent.js';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
@@ -837,17 +837,16 @@ export async function prepareUserMemoryMaintenance(
                 ],
               },
             ],
-            readEvidence: (items) =>
-              readInternalContextEvidence({
-                memoryUser: context.userDb,
-                store,
-                coreDb,
-                workspaceId,
-                threadId: thread.id,
-                nativeAuthority,
-                items,
-                strategy: 'compaction',
-              }),
+            ...createInternalContextEvidenceSession((items) => ({
+              memoryUser: context.userDb,
+              store,
+              coreDb,
+              workspaceId,
+              threadId: thread.id,
+              nativeAuthority,
+              items,
+              strategy: 'compaction',
+            })),
             resultSchema: {
               type: 'object',
               properties: { summary: { type: 'string', minLength: 1 } },

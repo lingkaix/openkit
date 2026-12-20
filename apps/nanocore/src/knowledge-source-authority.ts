@@ -27,6 +27,11 @@ import {
 } from './knowledge/okf.js';
 import type { NativeProductReads } from './lib/native-product-reads.js';
 import type { FsStore } from './lib/store.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  withWorkerContextHandoffs,
+  withWorkerContextHandoffsAndReader,
+} from './storage/context-handoff-snapshots.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 
@@ -66,10 +71,7 @@ export interface VerifyKnowledgeProposalWorkHistoryStepsInput extends CompletedW
 }
 
 export function verifyKnowledgeProposalWorkHistory(
-  input: Omit<
-    VerifyKnowledgeProposalWorkHistoryStepsInput,
-    'store' | 'readNativeBackendHandoff'
-  > & {
+  input: Omit<VerifyKnowledgeProposalWorkHistoryStepsInput, 'store'> & {
     /** Product Turn and Item owner. */
     readonly store: FsStore;
   }
@@ -91,6 +93,7 @@ export function verifyKnowledgeProposalWorkHistory(
           coreDb,
           store: input.store,
           workspaceDb,
+          readNativeBackendHandoff: input.readNativeBackendHandoff,
         }),
       });
     },
@@ -99,6 +102,49 @@ export function verifyKnowledgeProposalWorkHistory(
     const step = steps.next();
     if (step.done) return step.value;
   }
+}
+
+/** Verifies completed-work references on Main using fresh off-Main Native handoff snapshots. */
+export async function verifyKnowledgeProposalWorkHistoryAsync(
+  input: Omit<
+    VerifyKnowledgeProposalWorkHistoryStepsInput,
+    'store' | 'readNativeBackendHandoff'
+  > & {
+    /** Product Turn and Item owner. */
+    readonly store: FsStore;
+  }
+): Promise<KnowledgeProposalWorkHistoryVerification> {
+  if (!input.coreDb) return verifyKnowledgeProposalWorkHistory(input);
+  return withWorkerContextHandoffs(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    verifyKnowledgeProposalWorkHistorySteps({ ...input, readNativeBackendHandoff })
+  );
+}
+
+/**
+ * Verifies completed-work references via off-Main Native handoff snapshots and returns a
+ * single-use reader of those exact reads for an immediately-following synchronous admission step.
+ */
+export async function verifyKnowledgeProposalWorkHistoryWithReader(
+  input: Omit<
+    VerifyKnowledgeProposalWorkHistoryStepsInput,
+    'store' | 'readNativeBackendHandoff'
+  > & {
+    /** Product Turn and Item owner. */
+    readonly store: FsStore;
+  }
+): Promise<{
+  readonly value: KnowledgeProposalWorkHistoryVerification;
+  readonly readNativeBackendHandoff: RecordedWorkerContextHandoffRead | undefined;
+}> {
+  if (!input.coreDb) {
+    return {
+      value: verifyKnowledgeProposalWorkHistory(input),
+      readNativeBackendHandoff: undefined,
+    };
+  }
+  return withWorkerContextHandoffsAndReader(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    verifyKnowledgeProposalWorkHistorySteps({ ...input, readNativeBackendHandoff })
+  );
 }
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
@@ -262,10 +308,7 @@ export interface ResolveWorkspaceKnowledgeReferenceProofsStepsInput
 }
 
 export function resolveWorkspaceKnowledgeReferenceProofs(
-  input: Omit<
-    ResolveWorkspaceKnowledgeReferenceProofsStepsInput,
-    'store' | 'readNativeBackendHandoff'
-  > & {
+  input: Omit<ResolveWorkspaceKnowledgeReferenceProofsStepsInput, 'store'> & {
     /** Product Page, Source, Turn, and Item owner. */
     readonly store: FsStore;
   }

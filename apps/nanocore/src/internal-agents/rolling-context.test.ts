@@ -660,3 +660,46 @@ it.each(['summary', 'ordinary'] as const)(
     });
   }
 );
+
+it('refuses dispatch without calling the provider when role authority is revoked during evidence preparation', async () => {
+  const initialFixture = await fixture(0, false);
+  let initialAllowed = true;
+  const initialCallProvider = vi.fn(async () => response());
+  await expect(
+    prepareInternalAgentContext(
+      input(initialFixture, {
+        assertCurrent: () => {
+          if (!initialAllowed) throw new Error('Role authority revoked.');
+        },
+        prepareEvidence: async () => {
+          await Promise.resolve();
+          initialAllowed = false;
+        },
+        callProvider: initialCallProvider,
+      })
+    )
+  ).rejects.toMatchObject({ code: 'internal_agent_context_source_unavailable' });
+  expect(initialCallProvider).not.toHaveBeenCalled();
+
+  const dispatchFixture = await fixture(0, false);
+  let dispatchAllowed = true;
+  let revokeOnNextPrepare = false;
+  const dispatchCallProvider = vi.fn(async () => response());
+  const prepared = await prepareInternalAgentContext(
+    input(dispatchFixture, {
+      assertCurrent: () => {
+        if (!dispatchAllowed) throw new Error('Role authority revoked.');
+      },
+      prepareEvidence: async () => {
+        await Promise.resolve();
+        if (revokeOnNextPrepare) dispatchAllowed = false;
+      },
+      callProvider: dispatchCallProvider,
+    })
+  );
+  revokeOnNextPrepare = true;
+  await expect(prepared.assertCurrentAsync()).rejects.toMatchObject({
+    code: 'internal_agent_context_source_unavailable',
+  });
+  expect(dispatchCallProvider).not.toHaveBeenCalled();
+});

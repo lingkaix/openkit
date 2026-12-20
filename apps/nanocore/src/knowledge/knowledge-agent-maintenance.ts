@@ -16,14 +16,16 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { createAssistantHistory } from '../internal-agents/assistant-history.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
-import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
+import { createInternalContextEvidenceSession } from '../internal-agents/internal-context-evidence.js';
 import type { KnowledgeManagerAgentRun } from '../internal-agents/knowledge-manager-agent.js';
-import { verifyKnowledgeProposalWorkHistory } from '../knowledge-source-authority.js';
+import { verifyKnowledgeProposalWorkHistoryAsync } from '../knowledge-source-authority.js';
 import type { FsStore, KnowledgeSourceRecord } from '../lib/store.js';
 import {
   admitKnowledgeRetrieval,
   knowledgeSourceLineageReadable,
   readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesAsync,
+  readAuthorizedWorkspaceNotebookPagesWithReader,
   threadReadable,
 } from '../retrieval-knowledge-adapter.js';
 import {
@@ -61,7 +63,7 @@ import {
   publishWorkspaceNotebook,
 } from './notebook-publication.js';
 import { prepareNotebookCandidateValidation } from './notebook-validation.js';
-import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
+import { createWorkspaceNotebookPublicationRevalidator } from './notebook-workspace-owner.js';
 import {
   prepareWorkspaceNotebookReads,
   readWorkspaceNotebookSelection,
@@ -126,6 +128,14 @@ export interface KnowledgeMaintenanceInput {
         preparedSelection?: WorkspaceNotebookSelection
       ) => ReturnType<NotebookPublicationDependencies['revalidate']>)
     | undefined;
+  /** Optional async off-Main admission paired with `currentAdmission` for fresh Native handoffs. */
+  readonly currentAdmissionAsync?:
+    | ((
+        request: NotebookUpdate,
+        preparedSelection?: WorkspaceNotebookSelection
+      ) => Promise<ReturnType<NotebookPublicationDependencies['revalidate']>>)
+    | undefined;
+  readonly clearPreparedAdmission?: (() => void) | undefined;
 }
 
 /** Existing owners and one role runner; this adapter adds no model, scheduling or record owner. */
@@ -186,16 +196,22 @@ export async function prepareKnowledgeMaintenance(
   let workspaceSelection = await selectNotebook();
   let notebook = workspaceSelection.notebook;
   let baseRevision = notebook.publishedRevision();
-  input.currentAdmission?.(
-    {
-      workspaceId: input.workspaceId,
-      requestId: input.requestId,
-      baseRevision,
-      changes: [],
-      summary: input.instructions,
-    },
-    workspaceSelection
-  );
+  const initialAdmissionRequest = {
+    workspaceId: input.workspaceId,
+    requestId: input.requestId,
+    baseRevision,
+    changes: [],
+    summary: input.instructions,
+  };
+  if (input.currentAdmissionAsync) {
+    try {
+      await input.currentAdmissionAsync(initialAdmissionRequest, workspaceSelection);
+    } finally {
+      input.clearPreparedAdmission?.();
+    }
+  } else {
+    input.currentAdmission?.(initialAdmissionRequest, workspaceSelection);
+  }
   input.signal.throwIfAborted();
   const admitted = await admitControlMaintenance(dependencies.coreDb.dataRoot, input.workspaceId, {
     purpose: 'maintenance',
@@ -285,24 +301,64 @@ export async function prepareKnowledgeMaintenance(
       summary,
       ...extra,
     });
+  let activeAdmissionRequest: NotebookUpdate | undefined;
+  let activeAdmissionSelection: WorkspaceNotebookSelection | undefined;
+  let activeAdmissionPreparedSources = true;
+  const defaultRevalidator = createWorkspaceNotebookPublicationRevalidator(() => ({
+    ...dependencies,
+    workspaceDb,
+    requestActor: input.requestActor!,
+    actor,
+    notebook: activeAdmissionSelection!.notebook,
+    preparedSelection: activeAdmissionPreparedSources ? activeAdmissionSelection : undefined,
+    scopeSchemaText: activeAdmissionSelection!.scopeSchemaText,
+    request: activeAdmissionRequest!,
+  }));
   const admission = (
     request: NotebookUpdate,
     preparedSelection = workspaceSelection,
     preparedSources = true
   ) => {
     workspaceSelection = preparedSelection;
-    return input.currentAdmission
-      ? input.currentAdmission(request, preparedSources ? preparedSelection : undefined)
-      : readWorkspaceNotebookPublicationFacts({
-          ...dependencies,
-          workspaceDb,
-          requestActor: input.requestActor!,
-          actor,
-          notebook: preparedSelection.notebook,
-          preparedSelection: preparedSources ? preparedSelection : undefined,
-          scopeSchemaText: preparedSelection.scopeSchemaText,
-          request,
-        });
+    if (input.currentAdmission) {
+      return input.currentAdmission(request, preparedSources ? preparedSelection : undefined);
+    }
+    activeAdmissionRequest = request;
+    activeAdmissionSelection = preparedSelection;
+    activeAdmissionPreparedSources = preparedSources;
+    return defaultRevalidator.revalidate();
+  };
+  const admissionAsync = async (
+    request: NotebookUpdate,
+    preparedSelection = workspaceSelection,
+    preparedSources = true
+  ) => {
+    workspaceSelection = preparedSelection;
+    if (input.currentAdmissionAsync) {
+      return input.currentAdmissionAsync(request, preparedSources ? preparedSelection : undefined);
+    }
+    if (input.currentAdmission) {
+      return input.currentAdmission(request, preparedSources ? preparedSelection : undefined);
+    }
+    activeAdmissionRequest = request;
+    activeAdmissionSelection = preparedSelection;
+    activeAdmissionPreparedSources = preparedSources;
+    return defaultRevalidator.revalidateAsync();
+  };
+  const clearPreparedAdmission = () => {
+    input.clearPreparedAdmission?.();
+    defaultRevalidator.clearPreparedRevalidate();
+  };
+  const admissionStandalone = async (
+    request: NotebookUpdate,
+    preparedSelection = workspaceSelection,
+    preparedSources = true
+  ) => {
+    try {
+      return await admissionAsync(request, preparedSelection, preparedSources);
+    } finally {
+      clearPreparedAdmission();
+    }
   };
   const empty = {
     workspaceId: input.workspaceId,
@@ -358,7 +414,7 @@ export async function prepareKnowledgeMaintenance(
     return { turnId: turn.id, execute: async () => result, fail };
   };
   try {
-    admission(empty);
+    await admissionStandalone(empty);
     if (admitted.busy) {
       const skipped = response('skipped', 'Another notebook maintenance Turn is still active.');
       if (turn.status !== 'completed' || !turn.completedAt)
@@ -555,10 +611,13 @@ export async function prepareKnowledgeMaintenance(
         baseRevision = notebook.publishedRevision();
         target.notebookRevision = baseRevision;
         empty.baseRevision = baseRevision;
-        const authoringGuidance = notebookAuthoringGuidance(admission(empty).scopeSchemaText, {
-          kind: 'workspace',
-          workspaceId: input.workspaceId,
-        });
+        const authoringGuidance = notebookAuthoringGuidance(
+          (await admissionStandalone(empty)).scopeSchemaText,
+          {
+            kind: 'workspace',
+            workspaceId: input.workspaceId,
+          }
+        );
         const selectedPages = input.pageIds ? new Set([...input.pageIds, 'index']) : undefined;
         const selectedPaths = Object.keys(notebook.inspectRevision(baseRevision).entries)
           .sort()
@@ -581,13 +640,35 @@ export async function prepareKnowledgeMaintenance(
             admittedReferences.add(ref);
         }
         const pageReads = new Map<string, WorkspaceNotebookRead>();
+        const preparedPageHandoffs = new Map<
+          string,
+          Parameters<typeof readAuthorizedWorkspaceNotebookPages>[0]['readNativeBackendHandoff']
+        >();
         const readPages = (revision: string, pageIds: readonly string[]) =>
           readAuthorizedWorkspaceNotebookPages({
             ...target,
             notebookRevision: revision,
             pageIds,
             notebookRead: pageReads.get(revision),
+            readNativeBackendHandoff: preparedPageHandoffs.get(revision),
           });
+        const readPagesAsync = async (revision: string, pageIds: readonly string[]) =>
+          readAuthorizedWorkspaceNotebookPagesAsync({
+            ...target,
+            notebookRevision: revision,
+            pageIds,
+            notebookRead: pageReads.get(revision),
+          });
+        const readPagesWithReader = async (revision: string, pageIds: readonly string[]) => {
+          const result = await readAuthorizedWorkspaceNotebookPagesWithReader({
+            ...target,
+            notebookRevision: revision,
+            pageIds,
+            notebookRead: pageReads.get(revision),
+          });
+          preparedPageHandoffs.set(revision, result.readNativeBackendHandoff);
+          return result.value;
+        };
         const preparePages = async (revision: string, pageIds: readonly string[]) => {
           const previous = pageReads.get(revision);
           const requested = [
@@ -613,7 +694,7 @@ export async function prepareKnowledgeMaintenance(
         };
         const initialPageIds = Object.keys(files).map((path) => path.slice(0, -3));
         await preparePages(baseRevision, initialPageIds);
-        readPages(baseRevision, initialPageIds);
+        await readPagesWithReader(baseRevision, initialPageIds);
         // Omitted base files stay immutable; an explicit selection may include non-active pages.
         for (const id of input.pageIds ?? []) {
           if (!Object.hasOwn(files, `${id}.md`)) throw new NotebookError('invalid_request');
@@ -691,6 +772,54 @@ export async function prepareKnowledgeMaintenance(
                 throw new NotebookError('recovery_required');
           }
         };
+        const assertCurrentAsync = async () => {
+          input.signal.throwIfAborted();
+          admitKnowledgeRetrieval(target);
+          await admissionAsync(empty);
+          let pointers: ReturnType<typeof currentPointers> | undefined;
+          for (const source of sources.values()) {
+            if (!knowledgeSourceLineageReadable(target, source))
+              throw new NotebookError('recovery_required');
+            pointers ??= currentPointers();
+            if (pointers.get(source.id)?.source.contentDigest !== source.contentDigest)
+              throw new NotebookError('recovery_required');
+          }
+          const basePageIds = Object.keys(files)
+            .filter((path) => !path.startsWith('@sources/'))
+            .map((path) => path.slice(0, -3));
+          const historyByRevision = new Map<string, typeof historyReads>();
+          for (const selection of historyReads) {
+            const selections = historyByRevision.get(selection.notebookRevision) ?? [];
+            selections.push(selection);
+            historyByRevision.set(selection.notebookRevision, selections);
+          }
+          // Prepare one union per revision so a same-revision human edit never overwrites the base reader.
+          const pageIdsByRevision = new Map<string, Set<string>>();
+          pageIdsByRevision.set(baseRevision, new Set(basePageIds));
+          for (const [notebookRevision, selections] of historyByRevision) {
+            const ids = pageIdsByRevision.get(notebookRevision) ?? new Set<string>();
+            for (const { path } of selections) ids.add(path.slice(0, -3));
+            pageIdsByRevision.set(notebookRevision, ids);
+          }
+          for (const [notebookRevision, ids] of pageIdsByRevision) {
+            const pages = new Map(
+              (await readPagesWithReader(notebookRevision, [...ids])).pages.map((page) => [
+                page.path,
+                page.content,
+              ])
+            );
+            for (const selection of historyByRevision.get(notebookRevision) ?? [])
+              if (pages.get(selection.path) !== selection.content)
+                throw new NotebookError('recovery_required');
+          }
+        };
+        const assertCurrentStandalone = async () => {
+          try {
+            await assertCurrentAsync();
+          } finally {
+            clearPreparedAdmission();
+          }
+        };
         const settings = () =>
           findWorkspaceConfig(dependencies.runtimeConfigManager.current(), input.workspaceId)
             ?.config.workspace.knowledgeMaintenance ?? {
@@ -738,7 +867,7 @@ export async function prepareKnowledgeMaintenance(
               throw new NotebookError('invalid_request');
             // A narrow editor selection may omit unchanged base objects needed by the full candidate proof.
             await notebook.preloadRevisionAsync(baseRevision);
-            assertCurrent();
+            await assertCurrentStandalone();
             const release = enterWorkspaceMutationGate(
               getControlStoreWorkerClient(),
               dependencies.coreDb.dataRoot,
@@ -764,10 +893,10 @@ export async function prepareKnowledgeMaintenance(
                 ownerScope: { kind: 'workspace', workspaceId: input.workspaceId },
                 base: { files: baseFiles },
                 candidate: { files: candidateFiles },
-                ...admission(request),
+                ...(await admissionStandalone(request)),
               });
-              assertCurrent();
-              const facts = admission(request);
+              await assertCurrentStandalone();
+              const facts = await admissionStandalone(request);
               const validation = validatePrepared(facts);
               if (validation.errors.length)
                 throw new NotebookError(
@@ -822,6 +951,16 @@ export async function prepareKnowledgeMaintenance(
                           throw new NotebookError('review_required');
                         return admission(request, preparedSelection);
                       },
+                      revalidateAsync: async (preparedSelection) => {
+                        if (preparedSelection) workspaceSelection = preparedSelection;
+                        await assertCurrentAsync();
+                        if (commandInputHash(settings()) !== commandInputHash(setting))
+                          throw new NotebookError('review_required');
+                        return admissionAsync(request, preparedSelection);
+                      },
+                      clearPreparedRevalidate: () => {
+                        clearPreparedAdmission();
+                      },
                     },
                     request
                   );
@@ -834,13 +973,15 @@ export async function prepareKnowledgeMaintenance(
                     throw error;
                 }
               }
-              const external = verifyKnowledgeProposalWorkHistory({
-                coreDb: dependencies.coreDb,
-                workspaceDb,
-                store,
-                workspaceId: input.workspaceId,
-                sourceReferences: refs,
-              }).verifiedExternalReferences;
+              const external = (
+                await verifyKnowledgeProposalWorkHistoryAsync({
+                  coreDb: dependencies.coreDb,
+                  workspaceDb,
+                  store,
+                  workspaceId: input.workspaceId,
+                  sourceReferences: refs,
+                })
+              ).verifiedExternalReferences;
               const proposal = await store.createKnowledgeProposal({
                 ...edit,
                 workspaceId: input.workspaceId,
@@ -892,6 +1033,7 @@ export async function prepareKnowledgeMaintenance(
                 typeof (value as Record<string, unknown>)[key] !== 'string'
               )
                 throw new NotebookError('invalid_request');
+              await assertCurrentAsync();
               const result = await execute(value as Record<string, string>);
               return { content: [{ type: 'text', text: JSON.stringify(result) }] };
             } catch (error) {
@@ -1052,7 +1194,10 @@ export async function prepareKnowledgeMaintenance(
               const pageIds = paths.map((path) => path.slice(0, -3));
               await preparePages(notebookRevision, pageIds);
               return new Map(
-                readPages(notebookRevision, pageIds).pages.map((page) => [page.path, page.content])
+                (await readPagesAsync(notebookRevision, pageIds)).pages.map((page) => [
+                  page.path,
+                  page.content,
+                ])
               );
             };
             const beforePages = await read(
@@ -1089,6 +1234,7 @@ export async function prepareKnowledgeMaintenance(
           cursor = revision.parentRevision;
         }
         if (cursor && cursor !== previous) throw new NotebookError('invalid_request');
+        await assertCurrentAsync();
         const humanEdits = boundedNotebookDiff(humanChanges, false);
         let remaining = 64 * 1024;
         const selectedSources = [...sources.values()].map((source) => {
@@ -1100,6 +1246,16 @@ export async function prepareKnowledgeMaintenance(
             ...delivered,
           };
         });
+        const evidenceSession = createInternalContextEvidenceSession((items) => ({
+          memoryUser: null,
+          store,
+          coreDb: dependencies.coreDb,
+          workspaceId: input.workspaceId,
+          threadId: thread.id,
+          nativeAuthority,
+          items,
+          strategy: 'compaction',
+        }));
         const runInput: KnowledgeManagerAgentRun = {
           turn,
           workspaceDb,
@@ -1165,17 +1321,11 @@ export async function prepareKnowledgeMaintenance(
               ],
             },
           ],
-          readEvidence: (items) =>
-            readInternalContextEvidence({
-              memoryUser: null,
-              store,
-              coreDb: dependencies.coreDb,
-              workspaceId: input.workspaceId,
-              threadId: thread.id,
-              nativeAuthority,
-              items,
-              strategy: 'compaction',
-            }),
+          prepareEvidence: async (items, signal) => {
+            await evidenceSession.prepareEvidence(items, signal);
+            await assertCurrentAsync();
+          },
+          readEvidence: evidenceSession.readEvidence,
           resultSchema: {
             type: 'object',
             properties: { summary: { type: 'string', minLength: 1 } },
@@ -1199,6 +1349,7 @@ export async function prepareKnowledgeMaintenance(
       } catch {
         return await fail();
       } finally {
+        clearPreparedAdmission();
         close();
       }
     },

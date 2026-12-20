@@ -30,7 +30,7 @@ import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { type AgentMessage, runInternalAgentLoop } from '../internal-agents/internal-agent-loop.js';
-import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
+import { createInternalContextEvidenceSession } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
@@ -737,6 +737,15 @@ export function createAdministrationOperationImplementations(input: Administrati
                     capabilities: selection.logicalModel.capabilities,
                     modelFamilyId: selection.logicalModel.modelFamilyId,
                   };
+                  const evidenceSession = createInternalContextEvidenceSession((items) => ({
+                    memoryUser: null,
+                    store,
+                    coreDb: input.coreDb!,
+                    actor,
+                    workspaceId,
+                    threadId: thread.id,
+                    items,
+                  }));
                   const window = await prepareInternalAgentContext({
                     store,
                     turn,
@@ -755,16 +764,8 @@ export function createAdministrationOperationImplementations(input: Administrati
                     signal: controller.signal,
                     assertCurrent: () =>
                       requireAdministratorOperation(input.coreDb!, actor, 'turn.run'),
-                    readEvidence: (items) =>
-                      readInternalContextEvidence({
-                        memoryUser: null,
-                        store,
-                        coreDb: input.coreDb!,
-                        actor,
-                        workspaceId,
-                        threadId: thread.id,
-                        items,
-                      }),
+                    prepareEvidence: evidenceSession.prepareEvidence,
+                    readEvidence: evidenceSession.readEvidence,
                     callProvider: provider,
                   });
                   answerStarted = true;
@@ -777,12 +778,12 @@ export function createAdministrationOperationImplementations(input: Administrati
                       limits: window.limits,
                       signal: window.signal,
                     },
-                    (request) => {
-                      window.assertCurrent();
+                    async (request) => {
+                      await window.assertCurrentAsync();
                       return provider(request);
                     }
                   );
-                  window.assertCurrent();
+                  await window.assertCurrentAsync();
                   return exit;
                 }
               );

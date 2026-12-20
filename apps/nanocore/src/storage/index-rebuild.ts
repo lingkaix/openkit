@@ -49,25 +49,26 @@ import {
   validateKnowledgePageCandidate,
 } from '../knowledge/okf.js';
 import { readSourcePointers } from '../knowledge/source-pointers.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   admitKnowledgeRetrieval,
   admitServerKnowledgeRetrieval,
   admitUserMemoryRetrieval,
-  collectKnowledgeInventory,
+  collectKnowledgeInventoryAsync,
   collectServerKnowledgeInventory,
   collectUserMemoryInventory,
-  currentKnowledgeReferenceProofs,
+  currentKnowledgeReferenceProofsSteps,
   type KnowledgeRetrievalAccess,
   knowledgePageDelegated,
-  knowledgePageReadable,
+  knowledgePageReadableAsync,
   knowledgePageReadableSteps,
   knowledgeSourceReferencesReadableSteps,
   prepareAuthorizedMemoryUser,
   prepareAuthorizedWorkspaceNotebookRead,
   readAuthorizedServerNotebookPages,
   readAuthorizedUserMemoryPages,
-  readAuthorizedWorkspaceNotebookPages,
+  type readAuthorizedWorkspaceNotebookPages,
+  readAuthorizedWorkspaceNotebookPagesAsync,
   readAuthorizedWorkspaceNotebookPagesSteps,
   resolveKnowledgeQueryContext,
   resolveKnowledgeQueryContextSteps,
@@ -75,6 +76,10 @@ import {
 } from '../retrieval-knowledge-adapter.js';
 import { getRetrievalService } from '../retrieval-service.js';
 import { receiveContextInfluence } from '../security/context-influence.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  withWorkerContextHandoffsAndReader,
+} from './context-handoff-snapshots.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import {
   resolveDataRootPath,
@@ -686,7 +691,8 @@ async function retrieveNotebookSelection(
     : server
       ? readAuthorizedServerNotebookPages(input)
       : undefined;
-  const admittedPages = scopedPages ?? readAuthorizedWorkspaceNotebookPages(preparedInput);
+  const admittedPages =
+    scopedPages ?? (await readAuthorizedWorkspaceNotebookPagesAsync(preparedInput));
   const notebookRevision = admittedPages.notebookRevision;
   const pinnedInput = { ...preparedInput, notebookRevision };
   const pinnedPages = new Map(admittedPages.pages.map((page) => [page.id, page.content]));
@@ -761,7 +767,7 @@ async function retrieveNotebookSelection(
       ? collectUserMemoryInventory(pinnedInput)
       : server
         ? collectServerKnowledgeInventory(pinnedInput)
-        : collectKnowledgeInventory(pinnedInput);
+        : collectKnowledgeInventoryAsync(pinnedInput);
   };
   const before = await collect();
   await service.publish(before.view, await service.inspect(before.view.scope));
@@ -852,12 +858,12 @@ async function retrieveNotebookSelection(
   const excluded: WorkspaceKnowledgeRetrievalExclusion[] = [];
   let hasMore = false;
 
-  const pageReadable = (id: string, content: string) =>
+  const pageReadable = async (id: string, content: string) =>
     memory ||
     (server
       ? readAuthorizedServerNotebookPages({ ...pinnedInput, pageIds: [id] }).pages[0]?.content ===
         content
-      : knowledgePageReadable(pinnedInput, id, content));
+      : await knowledgePageReadableAsync(pinnedInput, id, content));
   for (const candidate of candidates) {
     const record = validationByConcept.get(candidate.knowledgePageId);
 
@@ -973,7 +979,7 @@ async function retrieveNotebookSelection(
     }
 
     if (!parsed.ok || !document || validation.conformance !== 'scope-schema-valid') {
-      const readable = pageReadable(candidate.knowledgePageId, content);
+      const readable = await pageReadable(candidate.knowledgePageId, content);
       excluded.push({
         knowledgePageId: candidate.knowledgePageId,
         contentDigest: readable ? contentDigest : null,
@@ -990,7 +996,7 @@ async function retrieveNotebookSelection(
       continue;
     }
 
-    if (!pageReadable(candidate.knowledgePageId, content)) {
+    if (!(await pageReadable(candidate.knowledgePageId, content))) {
       excluded.push({
         knowledgePageId: candidate.knowledgePageId,
         contentDigest: null,
@@ -1032,7 +1038,7 @@ async function retrieveNotebookSelection(
         !referenceProof &&
         'reference_proof_missing_or_mismatch');
     if (eligibilityReason) {
-      const readable = pageReadable(candidate.knowledgePageId, content);
+      const readable = await pageReadable(candidate.knowledgePageId, content);
       excluded.push({
         knowledgePageId: candidate.knowledgePageId,
         contentDigest: readable ? contentDigest : null,
@@ -1313,25 +1319,6 @@ function knowledgeTraceUnavailable(): OperationError {
   );
 }
 
-/** Resolves one current reference for either metadata admission or selected-byte materialization. */
-function currentKnowledgeReferenceContent(
-  input: {
-    dataRoot: string;
-    workspaceId: string;
-    access: KnowledgeRetrievalAccess;
-    notebookRevision?: string | undefined;
-    notebookRead?: WorkspaceNotebookRead | undefined;
-  },
-  reference: PageReference,
-  serverId: string
-): string | null {
-  const steps = currentKnowledgeReferenceContentSteps(input, reference, serverId);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
-}
-
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 function* currentKnowledgeReferenceContentSteps(
   input: {
@@ -1488,6 +1475,13 @@ export function assertKnowledgeRetrievalSelectionReadable(input: KnowledgeTraceR
   assertKnowledgeTraceProjectionReadable(input, 'selection');
 }
 
+/** Runs the KM selection projection predicate in released contributions for off-Main handoff reads. */
+export function* assertKnowledgeRetrievalSelectionReadableSteps(
+  input: KnowledgeTraceReadInput
+): Generator<void, void, void> {
+  yield* assertKnowledgeTraceProjectionReadableSteps(input, 'selection');
+}
+
 /** Current admission follows the bytes exposed by the chosen projection; full reads stay strict. */
 function assertKnowledgeTraceProjectionReadable(
   input: KnowledgeTraceReadInput,
@@ -1584,22 +1578,66 @@ function* assertKnowledgeTraceProjectionReadableSteps(
  * @returns Selected pages in persisted order, or null when a selected page file is missing.
  * @throws Error when trace lineage or authoritative page evidence is contradictory.
  */
-export function resolveWorkspaceKnowledgeRetrievalPages(input: {
-  /** Data root that owns the workspace. */
-  dataRoot: string;
-  /** Workspace expected to own the retrieval trace and pages. */
-  workspaceId: string;
-  /** Complete immutable content; current native admission still decides this read. */
-  notebookRead?: WorkspaceNotebookRead | undefined;
-  /** Persisted governed retrieval trace to resolve. */
-  retrievalTraceRef?: RetrievalTraceReference;
-  /** Fresh server-owned selection permits threadless reads without fabricating a trace. */
-  selection?: KnowledgeRetrievalResponse;
-  /** Server-owned caller expected on the retrieval trace. */
-  caller: RetrieveWorkspaceKnowledgeInput['caller'];
-  /** Fresh source and destination authorization for exact-byte disclosure. */
-  access: KnowledgeRetrievalAccess;
-}): ResolvedWorkspaceKnowledgeRetrievalPage[] | null {
+export function resolveWorkspaceKnowledgeRetrievalPages(
+  input: {
+    /** Data root that owns the workspace. */
+    dataRoot: string;
+    /** Workspace expected to own the retrieval trace and pages. */
+    workspaceId: string;
+    /** Complete immutable content; current native admission still decides this read. */
+    notebookRead?: WorkspaceNotebookRead | undefined;
+    /** Persisted governed retrieval trace to resolve. */
+    retrievalTraceRef?: RetrievalTraceReference;
+    /** Fresh server-owned selection permits threadless reads without fabricating a trace. */
+    selection?: KnowledgeRetrievalResponse;
+    /** Server-owned caller expected on the retrieval trace. */
+    caller: RetrieveWorkspaceKnowledgeInput['caller'];
+    /** Fresh source and destination authorization for exact-byte disclosure. */
+    access: KnowledgeRetrievalAccess;
+  } & KnowledgeTraceNativeRead
+): ResolvedWorkspaceKnowledgeRetrievalPage[] | null {
+  const steps = resolveWorkspaceKnowledgeRetrievalPagesSteps(input);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Resolves one retrieval trace to current Knowledge Page bytes using fresh off-Main Native handoffs. */
+export async function resolveWorkspaceKnowledgeRetrievalPagesAsync(
+  input: Omit<
+    Parameters<typeof resolveWorkspaceKnowledgeRetrievalPages>[0],
+    'readNativeBackendHandoff'
+  >
+): Promise<ResolvedWorkspaceKnowledgeRetrievalPage[] | null> {
+  return (await resolveWorkspaceKnowledgeRetrievalPagesWithReader(input)).value;
+}
+
+/** Resolves one retrieval trace via off-Main Native handoffs and returns a single-use reader of those reads. */
+export async function resolveWorkspaceKnowledgeRetrievalPagesWithReader(
+  input: Omit<
+    Parameters<typeof resolveWorkspaceKnowledgeRetrievalPages>[0],
+    'readNativeBackendHandoff'
+  >
+): Promise<{
+  readonly value: ResolvedWorkspaceKnowledgeRetrievalPage[] | null;
+  readonly readNativeBackendHandoff: RecordedWorkerContextHandoffRead | undefined;
+}> {
+  const dataRoot = input.access.coreDb?.dataRoot;
+  if (!dataRoot) {
+    return {
+      value: resolveWorkspaceKnowledgeRetrievalPages(input),
+      readNativeBackendHandoff: undefined,
+    };
+  }
+  return withWorkerContextHandoffsAndReader(dataRoot, (readNativeBackendHandoff) =>
+    resolveWorkspaceKnowledgeRetrievalPagesSteps({ ...input, readNativeBackendHandoff })
+  );
+}
+
+export function* resolveWorkspaceKnowledgeRetrievalPagesSteps(
+  input: Parameters<typeof resolveWorkspaceKnowledgeRetrievalPages>[0]
+): Generator<void, ResolvedWorkspaceKnowledgeRetrievalPage[] | null, void> {
   const workspaceRoot = resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId);
   admitKnowledgeRetrieval(input);
   const context = resolveKnowledgeQueryContext(input);
@@ -1615,8 +1653,15 @@ export function resolveWorkspaceKnowledgeRetrievalPages(input: {
       scope.threadId !== context.threadId ||
       (scope.kind === 'turn' && scope.turnId !== context.turnId)
     )
-      throw new OperationError('workspace_access_denied', 'Knowledge trace audience denied.', 403);
-    trace = readAdmittedKnowledgeTrace({ ...input, retrievalTraceRef: input.retrievalTraceRef });
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        'Knowledge trace audience denied.',
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    trace = yield* readAdmittedKnowledgeTraceSteps({
+      ...input,
+      retrievalTraceRef: input.retrievalTraceRef,
+    });
   } else {
     trace = KnowledgeRetrievalResponseSchema.parse(input.selection);
   }
@@ -1665,7 +1710,7 @@ export function resolveWorkspaceKnowledgeRetrievalPages(input: {
         selected.revision !== notebookRevision
       )
         throw knowledgeTraceUnavailable();
-      const content = currentKnowledgeReferenceContent(
+      const content = yield* currentKnowledgeReferenceContentSteps(
         pinnedInput,
         selected.reference,
         context.serverId
@@ -1737,7 +1782,7 @@ export function resolveWorkspaceKnowledgeRetrievalPages(input: {
     selection
   ).pages;
   // Navigation is not a Knowledge Page or a source-proof subject.
-  const referenceProofs = currentKnowledgeReferenceProofs({
+  const referenceProofs = yield* currentKnowledgeReferenceProofsSteps({
     ...pinnedInput,
     pageIds: [...pinnedPages.keys()],
   });
@@ -1757,7 +1802,7 @@ export function resolveWorkspaceKnowledgeRetrievalPages(input: {
     if (selected.reference.scopeId !== trace.sourceScope || selected.revision !== notebookRevision)
       throw new Error('Knowledge selection source is contradictory.');
     const path = `knowledge/pages/${selected.reference.objectId}.md`;
-    const content = currentKnowledgeReferenceContent(
+    const content = yield* currentKnowledgeReferenceContentSteps(
       pinnedInput,
       selected.reference,
       context.serverId

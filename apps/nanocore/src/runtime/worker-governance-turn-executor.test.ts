@@ -30,6 +30,7 @@ import {
   ListWorkspaceAuditEventsResponseSchema,
   ListWorkspaceEvidenceBundlesResponseSchema,
   ListWorkspaceRuntimeEvidenceResponseSchema,
+  operationToolName,
   PreviewKnowledgeSchemaResponseSchema,
   type WorkspaceInputSnapshot,
   type WorkspaceMaterializationRecord,
@@ -104,6 +105,12 @@ import { admitModelRequest } from '../context/model-request-admission.js';
 import { parseWorkerContextPackageTrace } from '../context/worker-context-package.js';
 import { readStrictWorkerContextPackageDigest } from '../context/worker-context-projection.js';
 import { listWorkspaceEvidenceBundles } from '../evidence-bundles.js';
+import {
+  pinKnowledgeManagerExecution,
+  runKnowledgeManagerAgent,
+} from '../internal-agents/knowledge-manager-agent.js';
+import { askKnowledgeAgent } from '../knowledge/knowledge-agent.js';
+import { maintainKnowledgeAgent } from '../knowledge/knowledge-agent-maintenance.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { commandRequestExpiresAt, commandRequestKey, FsStore } from '../lib/store.js';
 import type {
@@ -113,6 +120,11 @@ import type {
 import { type DeterministicPolicyParticipant, PolicyInterception } from '../policy/interception.js';
 import { listExportableWorkspacePermissionDecisions } from '../policy/permission-decisions.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import {
+  prepareAuthorizedWorkspaceNotebookRead,
+  prepareWorkspaceNotebookWorkHandoffs,
+  readAuthorizedWorkspaceNotebookPages,
+} from '../retrieval-knowledge-adapter.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import {
   createSchedulerAdmissionEntry,
@@ -194,6 +206,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
+import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -8364,6 +8377,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let selectedArtifact!: ReturnType<FsStore['createArtifact']>;
       const fixture = await createWorkerContextExecutorFixture('task-knowledge', {
         maxContextTokens: 240_000,
+        queuedTurn: true,
         skipInitialKnowledgeSelection: true,
         useConfiguredRuntimeTarget: true,
         selectedArtifact: { id: selectedArtifactId, artifactVersion: 1 },
@@ -9491,6 +9505,358 @@ describe('WorkerGovernanceTurnExecutor', () => {
       // Real completed-work retrieval plus schema preview and apply. Gate
       // 46212129612 killed the case at 61.4s, so the budget is three times that.
     }, 185_000);
+
+    describe('Knowledge Manager maintenance and ask with completed-work page', () => {
+      let owned: CompletedKnowledgeTask | undefined;
+      let workspaceId = '';
+      let workspaceScope = '';
+      let countBeforeLesson = 0;
+
+      beforeAll(async () => {
+        const completed = await prepareCompletedKnowledgeTask((value) => {
+          owned = value;
+        });
+        workspaceId = workspaceIdForOwner(completed.fixture.turn.owner);
+        const beforeRead = await completed.app.request(
+          ...operationRequest('workspace.read', { workspaceId })
+        );
+        expect(beforeRead.status, await beforeRead.clone().text()).toBe(200);
+        countBeforeLesson = (
+          (await beforeRead.json()) as { counts: { knowledgeEntryCount: number } }
+        ).counts.knowledgeEntryCount;
+        await proveCompletedWorkLineage(completed);
+        const knowledgeBaseId = readDefaultKnowledgeBaseId({
+          dataRoot: completed.fixture.coreDb.dataRoot,
+          scope: { kind: 'workspace', workspaceId },
+        });
+        workspaceScope = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
+      }, 120_000);
+
+      afterAll(async () => {
+        if (owned) {
+          owned.launchSpy.mockRestore();
+          await owned.native.restore();
+          owned.fixture.coreDb.sqlite.close();
+        }
+      });
+
+      const createKmRuntime = (
+        dataRoot: string,
+        store: FsStore,
+        createResponses: LLMGatewayProviderDispatcher['createResponses']
+      ) => {
+        const metadata = { tool_call: true, limit: { context: 64_000, output: 2_000 } };
+        const providerRegistry = new ProviderRegistry([
+          {
+            id: 'fixture',
+            displayName: 'Fake transport',
+            kind: 'custom',
+            baseUrl: 'https://provider.invalid/v1',
+            models: ['knowledge-model'],
+            modelMetadata: { 'knowledge-model': metadata },
+          },
+        ]);
+        const snapshot = createInMemoryRuntimeConfigSnapshot({
+          dataRoot,
+          providerRegistry,
+          gatewayConfig: {
+            schemaVersion: 1,
+            enabled: true,
+            requiredFeatures: [],
+            defaultLogicalModelId: 'knowledge',
+            logicalModels: [
+              {
+                id: 'knowledge',
+                displayName: 'knowledge',
+                contextManagement: [{ type: 'compaction', compactThreshold: 32_000 }],
+                routes: [
+                  {
+                    id: 'route',
+                    providerProfileId: 'fixture',
+                    providerModel: 'knowledge-model',
+                  },
+                ],
+              },
+            ],
+          },
+          internalRoleProfiles: {
+            schemaVersion: 1,
+            profiles: [
+              {
+                id: 'workspace-knowledge',
+                roleId: 'knowledge-manager',
+                preferredLogicalModelId: 'knowledge',
+                compatibleLogicalModelIds: [],
+                requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
+                limits: { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 120_000 },
+              },
+            ],
+          },
+          workspaceConfigs: [
+            {
+              workspaceId,
+              path: join(dataRoot, 'workspace.yaml'),
+              config: WorkspaceConfigSchema.parse({
+                schemaVersion: 1,
+                workspace: {
+                  name: store.getWorkspace(workspaceId).name,
+                  internalRoles: [
+                    { roleId: 'knowledge-manager', profileId: 'workspace-knowledge' },
+                  ],
+                  knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: [] },
+                },
+              }),
+            },
+          ],
+        });
+        return {
+          snapshot,
+          runtimeConfigManager: createRuntimeConfigManager({ dataRoot, initialSnapshot: snapshot }),
+          kmDeps: {
+            store,
+            runtimeConfig: () => snapshot,
+            dispatcher: { createResponses },
+            resolveGatewayProvider: (_id: string, model: string) => ({
+              id: 'fixture',
+              displayName: 'Fake transport',
+              adapterId: 'fixture',
+              models: [model],
+              baseUrl: null,
+              apiKey: '',
+              requiresApiKey: false,
+              gatewayCapabilities: {
+                responses: 'native' as const,
+                chatCompletions: 'native' as const,
+              },
+              modelMetadata: { [model]: metadata },
+            }),
+            openWorkspace: (id: string) => openWorkspaceDb(dataRoot, id),
+          },
+        };
+      };
+
+      const toolCallResponse = (
+        name: string,
+        args: Record<string, unknown>,
+        callId = `call-${name}-${randomUUID()}`
+      ) => ({
+        id: randomUUID(),
+        object: 'response' as const,
+        output: [
+          {
+            type: 'function_call' as const,
+            call_id: callId,
+            name: operationToolName(name),
+            arguments: JSON.stringify(args),
+          },
+        ],
+      });
+
+      it('admits first knowledge.maintain dispatch with a valid completed-work page and preserves admission after a same-revision human edit', async () => {
+        const { fixture, app } = owned!;
+        await openAdmittedTestNanoHost(fixture.coreDb);
+        const dataRoot = fixture.coreDb.dataRoot;
+
+        const workspaceRead = await app.request(
+          ...operationRequest('workspace.read', { workspaceId })
+        );
+        expect(workspaceRead.status, await workspaceRead.clone().text()).toBe(200);
+        const workspaceBody = (await workspaceRead.json()) as {
+          counts: { knowledgeEntryCount: number };
+        };
+        expect(workspaceBody.counts.knowledgeEntryCount).toBe(countBeforeLesson + 1);
+
+        let round = 0;
+        const seenRequests: unknown[] = [];
+        const createResponses = vi.fn(
+          async (
+            _provider: unknown,
+            request: unknown
+          ): Promise<Awaited<ReturnType<LLMGatewayProviderDispatcher['createResponses']>>> => {
+            round += 1;
+            seenRequests.push(request);
+            if (round === 1) {
+              return toolCallResponse('knowledge.notebook.update', {
+                summary: 'Verified active completed-work lesson requires no change.',
+              });
+            }
+            return toolCallResponse('knowledge.result', {
+              summary: 'Verified active completed-work lesson requires no change.',
+            });
+          }
+        );
+        const initialRuntime = createKmRuntime(dataRoot, fixture.store, createResponses);
+        const kmStore = await createTestServerWorkStore(
+          fixture.coreDb,
+          initialRuntime.runtimeConfigManager
+        );
+        const { runtimeConfigManager, kmDeps } = createKmRuntime(
+          dataRoot,
+          kmStore,
+          createResponses
+        );
+        const maintenanceDeps = {
+          store: kmStore,
+          coreDb: fixture.coreDb,
+          runtimeConfigManager,
+          openWorkspace: (id: string) => openWorkspaceDb(dataRoot, id),
+          inflightCommands: new WeakMap(),
+          pin: (run: Parameters<typeof pinKnowledgeManagerExecution>[1]) =>
+            pinKnowledgeManagerExecution(kmDeps, run),
+          run: (run: Parameters<typeof runKnowledgeManagerAgent>[1]) =>
+            runKnowledgeManagerAgent(kmDeps, run),
+        };
+        const firstResult = await maintainKnowledgeAgent(maintenanceDeps, {
+          workspaceId,
+          requestId: randomUUID(),
+          actor: { kind: 'user', id: LOCAL_USER_ID },
+          requestActor: { kind: 'local', userId: LOCAL_USER_ID },
+          trigger: 'request',
+          instructions: 'Inspect the active completed-work lesson.',
+          pageIds: ['direct-task-lesson', 'worker-guidance'],
+          sources: [],
+          signal: new AbortController().signal,
+        });
+        expect(createResponses).toHaveBeenCalledTimes(2);
+        expect(firstResult.outcome).toBe('no-change');
+        expect(JSON.stringify(seenRequests[0])).toContain('direct-task-lesson.md');
+
+        const selected = readTestWorkspaceNotebookSelection(dataRoot, workspaceId);
+        const beforeEditRevision = selected.notebook.publishedRevision();
+        const currentWorkerGuidance = selected.notebook.readRevision(beforeEditRevision, [
+          'worker-guidance.md',
+        ]).files['worker-guidance.md']!;
+        const humanUpdate = await app.request(
+          ...knowledgeOperationRequest(
+            'knowledge.notebook.update',
+            { workspaceId },
+            {
+              body: JSON.stringify({
+                requestId: randomUUID(),
+                baseRevision: beforeEditRevision,
+                changes: [
+                  {
+                    path: 'worker-guidance.md',
+                    content: `${currentWorkerGuidance}\nHuman clarification on worker guidance.\n`,
+                  },
+                ],
+                summary: 'Append one line to worker-guidance.md only.',
+              }),
+            }
+          )
+        );
+        expect(humanUpdate.status, await humanUpdate.clone().text()).toBe(200);
+
+        round = 0;
+        seenRequests.length = 0;
+        createResponses.mockClear();
+        const secondResult = await maintainKnowledgeAgent(maintenanceDeps, {
+          workspaceId,
+          requestId: randomUUID(),
+          actor: { kind: 'user', id: LOCAL_USER_ID },
+          requestActor: { kind: 'local', userId: LOCAL_USER_ID },
+          trigger: 'request',
+          instructions: 'Inspect the active completed-work lesson after human edit.',
+          pageIds: ['direct-task-lesson', 'worker-guidance'],
+          sources: [],
+          signal: new AbortController().signal,
+        });
+        expect(createResponses).toHaveBeenCalledTimes(2);
+        expect(secondResult.outcome).toBe('no-change');
+        expect(JSON.stringify(seenRequests[0])).toContain('direct-task-lesson.md');
+      }, 60_000);
+
+      it('prepares work-backed inventory handoffs without synchronous Main Core SQLite reads', async () => {
+        const { fixture } = owned!;
+        await openAdmittedTestNanoHost(fixture.coreDb);
+        const dataRoot = fixture.coreDb.dataRoot;
+        const target = {
+          dataRoot,
+          workspaceId,
+          access: {
+            store: fixture.store,
+            coreDb: fixture.coreDb,
+            actor: { kind: 'user' as const, id: LOCAL_USER_ID },
+            requestActor: { kind: 'local' as const, userId: LOCAL_USER_ID },
+          },
+        };
+        const read = await prepareAuthorizedWorkspaceNotebookRead(target, 'inventory');
+        const prepareSpy = vi.spyOn(fixture.coreDb.sqlite, 'prepare');
+        let handoffRead: Awaited<ReturnType<typeof prepareWorkspaceNotebookWorkHandoffs>>;
+        let preparedSql: string[];
+        try {
+          handoffRead = await prepareWorkspaceNotebookWorkHandoffs(target, read);
+          preparedSql = prepareSpy.mock.calls.map(([sql]) => String(sql));
+        } finally {
+          prepareSpy.mockRestore();
+        }
+        expect(preparedSql).toEqual([]);
+        expect(handoffRead).toBeTypeOf('function');
+        const inventory = readAuthorizedWorkspaceNotebookPages({
+          ...target,
+          notebookRead: read,
+          readNativeBackendHandoff: handoffRead,
+          requirePreparedMatch: true,
+        });
+        expect(inventory.pages.map((page) => page.id)).toContain('direct-task-lesson');
+        expect(inventory.pages).toHaveLength(countBeforeLesson + 1);
+      }, 60_000);
+
+      it('admits next model round and result after knowledge.page.read of a completed-work page', async () => {
+        const { fixture } = owned!;
+        await openAdmittedTestNanoHost(fixture.coreDb);
+        const dataRoot = fixture.coreDb.dataRoot;
+        const lessonPageId = formatReferenceUri({
+          scopeId: workspaceScope,
+          objectId: 'direct-task-lesson',
+        });
+        let round = 0;
+        const createResponses = vi.fn(
+          async (
+            _provider: unknown,
+            _request: unknown
+          ): Promise<Awaited<ReturnType<LLMGatewayProviderDispatcher['createResponses']>>> => {
+            round += 1;
+            if (round === 1) {
+              return toolCallResponse('knowledge.retrieval', {
+                query: 'direct Task reusable lesson',
+              });
+            }
+            if (round === 2) {
+              return toolCallResponse('knowledge.page.read', {
+                pageId: lessonPageId,
+              });
+            }
+            return toolCallResponse('knowledge.result', {
+              answer: 'The retained direct Task supports this reusable lesson.',
+              citationIds: [lessonPageId],
+              uncertainty: 'Server Knowledge is unavailable in this workspace.',
+            });
+          }
+        );
+        const initialRuntime = createKmRuntime(dataRoot, fixture.store, createResponses);
+        const kmStore = await createTestServerWorkStore(
+          fixture.coreDb,
+          initialRuntime.runtimeConfigManager
+        );
+        const { kmDeps } = createKmRuntime(dataRoot, kmStore, createResponses);
+        const answer = await askKnowledgeAgent(kmDeps, {
+          workspaceId,
+          question: 'What does the direct Task reusable lesson state?',
+          caller: 'app-api',
+          access: {
+            store: kmStore,
+            coreDb: fixture.coreDb,
+            actor: { kind: 'user', id: LOCAL_USER_ID },
+            requestActor: { kind: 'local', userId: LOCAL_USER_ID },
+          },
+          signal: new AbortController().signal,
+        });
+        expect(createResponses).toHaveBeenCalledTimes(3);
+        expect(answer.citations).toHaveLength(1);
+        expect(answer.citations[0]!.reference).toContain(lessonPageId);
+      }, 60_000);
+    });
   });
 
   it('fails closed when a direct Task checkpoint lacks its governed Knowledge selection', async () => {

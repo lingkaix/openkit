@@ -56,6 +56,7 @@ import { uuidv5 } from './generative-kernel/uuid.js';
 import {
   type AssistantCommandResult,
   assembleAssistantCommandRun,
+  assertAssistantContextCurrent,
   runAssistantCommand,
   runAssistantModel,
 } from './internal-agents/assistant-command-run.js';
@@ -73,7 +74,7 @@ import {
   StructuredWorkerDelegationRequestSchema,
   serializeStructuredWorkerDelegationRequest,
 } from './internal-agents/delegation.js';
-import { readInternalContextEvidence } from './internal-agents/internal-context-evidence.js';
+import { createInternalContextEvidenceSession } from './internal-agents/internal-context-evidence.js';
 import { interruptKnowledgeManagerTurn } from './internal-agents/knowledge-manager-agent.js';
 import { resolveInternalRoleProfile } from './internal-agents/profile-resolver.js';
 import { redactInternalAgentText } from './internal-agents/redaction.js';
@@ -4921,6 +4922,15 @@ export function createConversationService({
           }).catch(() => null);
           historyResources.assertCurrent();
           assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
+          const contextEvidence = createInternalContextEvidenceSession((items) => ({
+            store,
+            coreDb,
+            actor,
+            workspaceId,
+            threadId,
+            items,
+            memoryUser,
+          }));
           result = await runAssistantCommand({
             assembly,
             store,
@@ -4928,16 +4938,8 @@ export function createConversationService({
             turn,
             actor,
             requestId: chatInput.requestId,
-            readContextEvidence: (items) =>
-              readInternalContextEvidence({
-                store,
-                coreDb,
-                actor,
-                workspaceId,
-                threadId,
-                items,
-                memoryUser,
-              }),
+            prepareContextEvidence: contextEvidence.prepareEvidence,
+            readContextEvidence: contextEvidence.readEvidence,
             gateway: {
               assertExecutionAvailable: () =>
                 assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork),
@@ -4983,7 +4985,7 @@ export function createConversationService({
               WORKSPACE_ACCESS_DENIED.status
             );
           assembly.assertCurrent({ actor, workspaceId, threadId, turnId: turn.id });
-          result.assertContextCurrent?.();
+          await assertAssistantContextCurrent(result);
           proposedHandoff = fixedTools.proposedHandoff();
         } catch (error) {
           const collectionStop =
@@ -6000,16 +6002,15 @@ export function createConversationService({
               context: {
                 store,
                 turn,
-                readEvidence: (items) =>
-                  readInternalContextEvidence({
-                    memoryUser,
-                    store,
-                    coreDb,
-                    actor: { kind: 'session', userId: actorId },
-                    workspaceId: workspaceIdForOwner(turn.owner),
-                    threadId: turn.threadId,
-                    items,
-                  }),
+                ...createInternalContextEvidenceSession((items) => ({
+                  memoryUser,
+                  store,
+                  coreDb,
+                  actor: { kind: 'session', userId: actorId },
+                  workspaceId: workspaceIdForOwner(turn.owner),
+                  threadId: turn.threadId,
+                  items,
+                })),
               },
               tools: fixedTools.tools,
               profileId: selection.profile?.id ?? null,
@@ -6078,7 +6079,7 @@ export function createConversationService({
               },
             })
         );
-        result.assertContextCurrent?.();
+        await assertAssistantContextCurrent(result);
         history.assertCurrent();
         const nextHandoff = fixedTools.proposedHandoff();
         if (nextHandoff) {

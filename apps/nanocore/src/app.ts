@@ -148,7 +148,10 @@ import { prepareKnowledgeMaintenance } from './knowledge/knowledge-agent-mainten
 import { runKnowledgeMaintenanceCommand } from './knowledge/knowledge-maintenance-command.js';
 import { scanDailyKnowledgeMaintenance } from './knowledge/knowledge-maintenance-schedule.js';
 import { checkMemoryForgetIntent } from './knowledge/memory-forget.js';
-import { readWorkspaceNotebookPublicationFacts } from './knowledge/notebook-workspace-owner.js';
+import {
+  readWorkspaceNotebookPublicationFacts,
+  readWorkspaceNotebookPublicationFactsWithReader,
+} from './knowledge/notebook-workspace-owner.js';
 import { readWorkspaceNotebookSelection } from './knowledge/notebook-workspace-selection.js';
 import {
   currentServerMaintenanceActor,
@@ -2475,35 +2478,89 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 'Consolidate admitted recent information, preserve human edits and keep the notebook overview current.',
               sources: [],
               signal: new AbortController().signal,
-              currentAdmission: (request, preparedSelection) => {
-                const db = repositoryWorkspaceDb(workspaceId);
-                try {
-                  const selection = readWorkspaceNotebookSelection({
-                    preparedSelection,
-                    requirePreparedMatch: preparedSelection !== undefined,
-                    workspaceDb: db,
-                    workspaceRoot: join(coreDb.dataRoot, 'workspaces', workspaceId),
-                    knowledgeBaseId: readDefaultKnowledgeBaseId({
-                      dataRoot: coreDb.dataRoot,
-                      scope: { kind: 'workspace', workspaceId },
-                    }),
-                  });
-                  return readWorkspaceNotebookPublicationFacts({
-                    store: sharedStore,
-                    coreDb,
-                    workspaceDb: db,
-                    request,
-                    actor: { kind: 'user', id: owner },
-                    currentAuthority,
-                    runtimeConfigManager,
-                    notebook: selection.notebook,
-                    preparedSelection: preparedSelection ? selection : undefined,
-                    scopeSchemaText: selection.scopeSchemaText,
-                  });
-                } finally {
-                  db.sqlite.close();
-                }
-              },
+              ...(() => {
+                let preparedHandoff:
+                  | Awaited<
+                      ReturnType<typeof readWorkspaceNotebookPublicationFactsWithReader>
+                    >['readNativeBackendHandoff']
+                  | undefined;
+                return {
+                  currentAdmission: (
+                    request: Parameters<typeof readWorkspaceNotebookPublicationFacts>[0]['request'],
+                    preparedSelection?: Parameters<
+                      typeof readWorkspaceNotebookPublicationFacts
+                    >[0]['preparedSelection']
+                  ) => {
+                    const db = repositoryWorkspaceDb(workspaceId);
+                    try {
+                      const selection = readWorkspaceNotebookSelection({
+                        preparedSelection,
+                        requirePreparedMatch: preparedSelection !== undefined,
+                        workspaceDb: db,
+                        workspaceRoot: join(coreDb.dataRoot, 'workspaces', workspaceId),
+                        knowledgeBaseId: readDefaultKnowledgeBaseId({
+                          dataRoot: coreDb.dataRoot,
+                          scope: { kind: 'workspace', workspaceId },
+                        }),
+                      });
+                      return readWorkspaceNotebookPublicationFacts({
+                        store: sharedStore,
+                        coreDb,
+                        workspaceDb: db,
+                        request,
+                        actor: { kind: 'user', id: owner },
+                        currentAuthority,
+                        runtimeConfigManager,
+                        notebook: selection.notebook,
+                        preparedSelection: preparedSelection ? selection : undefined,
+                        scopeSchemaText: selection.scopeSchemaText,
+                        readNativeBackendHandoff: preparedHandoff,
+                      });
+                    } finally {
+                      db.sqlite.close();
+                    }
+                  },
+                  currentAdmissionAsync: async (
+                    request: Parameters<typeof readWorkspaceNotebookPublicationFacts>[0]['request'],
+                    preparedSelection?: Parameters<
+                      typeof readWorkspaceNotebookPublicationFacts
+                    >[0]['preparedSelection']
+                  ) => {
+                    const db = repositoryWorkspaceDb(workspaceId);
+                    try {
+                      const selection = readWorkspaceNotebookSelection({
+                        preparedSelection,
+                        requirePreparedMatch: preparedSelection !== undefined,
+                        workspaceDb: db,
+                        workspaceRoot: join(coreDb.dataRoot, 'workspaces', workspaceId),
+                        knowledgeBaseId: readDefaultKnowledgeBaseId({
+                          dataRoot: coreDb.dataRoot,
+                          scope: { kind: 'workspace', workspaceId },
+                        }),
+                      });
+                      const result = await readWorkspaceNotebookPublicationFactsWithReader({
+                        store: sharedStore,
+                        coreDb,
+                        workspaceDb: db,
+                        request,
+                        actor: { kind: 'user', id: owner },
+                        currentAuthority,
+                        runtimeConfigManager,
+                        notebook: selection.notebook,
+                        preparedSelection: preparedSelection ? selection : undefined,
+                        scopeSchemaText: selection.scopeSchemaText,
+                      });
+                      preparedHandoff = result.readNativeBackendHandoff;
+                      return result.value;
+                    } finally {
+                      db.sqlite.close();
+                    }
+                  },
+                  clearPreparedAdmission: () => {
+                    preparedHandoff = undefined;
+                  },
+                };
+              })(),
             }
           );
           return {

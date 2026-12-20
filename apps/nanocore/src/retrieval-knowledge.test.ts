@@ -6,10 +6,15 @@ import { formatReferenceUri } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { KnowledgeNotebook } from './knowledge/notebook.js';
+import * as notebookWorkspaceSelection from './knowledge/notebook-workspace-selection.js';
 import { updateOkfFrontmatter } from './knowledge/okf.js';
-import { prepareAuthorizedWorkspaceNotebookRead } from './retrieval-knowledge-adapter.js';
+import {
+  prepareAuthorizedWorkspaceNotebookRead,
+  prepareWorkspaceNotebookWorkHandoffs,
+} from './retrieval-knowledge-adapter.js';
 import { closeRetrievalServices } from './retrieval-service.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import * as storageDb from './storage/db.js';
 import { openCoreDb } from './storage/db.js';
 import {
   type KnowledgeRetrievalAccess,
@@ -303,5 +308,24 @@ describe('Knowledge retrieval segmentation', () => {
         },
       ],
     });
+  });
+
+  it('skips Main storage selection and SQLite opens when preparing work handoffs for ordinary notebooks', async () => {
+    const f = await preparedRetrievalFixture();
+    const notebookRead = await prepareAuthorizedWorkspaceNotebookRead(f.input, 'inventory');
+    const selectSpy = vi.spyOn(notebookWorkspaceSelection, 'readWorkspaceNotebookSelection');
+    const openSpy = vi.spyOn(storageDb, 'openAdmittedWorkspaceReadDb');
+    const borrowSpy = vi.spyOn(storageDb, 'borrowAdmittedWorkspaceReadDb');
+    try {
+      const handoff = await prepareWorkspaceNotebookWorkHandoffs(f.input, notebookRead);
+      expect(handoff).toBeUndefined();
+      expect(selectSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(borrowSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+      openSpy.mockRestore();
+      borrowSpy.mockRestore();
+    }
   });
 });

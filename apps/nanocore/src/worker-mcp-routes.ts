@@ -70,7 +70,7 @@ import { composeWorkspaceMcpCatalog } from './catalog/resource-catalog.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from './config/runtime-config.js';
 import { redactInternalAgentDiagnosticValue } from './internal-agents/redaction.js';
-import { readWorkspaceNotebookPublicationFacts } from './knowledge/notebook-workspace-owner.js';
+import { createWorkspaceNotebookPublicationRevalidator } from './knowledge/notebook-workspace-owner.js';
 import {
   readWorkspaceNotebookSelection,
   type WorkspaceNotebookSelection,
@@ -920,70 +920,96 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                               automationStore: input.automationStore,
                               turnStartServices: input.turnStartServices,
                               knowledgeCallId: call.id,
-                              knowledgePublicationAdmission: (
-                                publication,
-                                preparedSelection?: WorkspaceNotebookSelection
-                              ) => {
-                                const currentAuthority = () => {
-                                  requireMcpCapabilityTurnAdmission(
-                                    input.store,
-                                    environmentPackage
-                                  );
-                                  requireCurrentMcpWorkspaceAuthority(
-                                    input.coreDb!,
-                                    environmentPackage
-                                  );
-                                  if (
-                                    !currentWorkerLineageWorkspaceAuthority(
-                                      input.coreDb!,
-                                      {
-                                        ...environmentPackage.scope,
-                                        packageSnapshotId: environmentPackage.snapshotId,
+                              ...(() => {
+                                let activePublication: Parameters<
+                                  typeof createWorkspaceNotebookPublicationRevalidator
+                                >[0] extends (sel?: infer _) => infer R
+                                  ? R extends { request: infer Req }
+                                    ? Req
+                                    : never
+                                  : never | undefined;
+                                const revalidator = createWorkspaceNotebookPublicationRevalidator(
+                                  (preparedSelection) => {
+                                    const currentAuthority = () => {
+                                      requireMcpCapabilityTurnAdmission(
+                                        input.store,
+                                        environmentPackage
+                                      );
+                                      requireCurrentMcpWorkspaceAuthority(
+                                        input.coreDb!,
+                                        environmentPackage
+                                      );
+                                      if (
+                                        !currentWorkerLineageWorkspaceAuthority(
+                                          input.coreDb!,
+                                          {
+                                            ...environmentPackage.scope,
+                                            packageSnapshotId: environmentPackage.snapshotId,
+                                          },
+                                          'knowledge.write',
+                                          true
+                                        )
+                                      )
+                                        throw mcpDeniedError();
+                                      requireCurrentBuiltinToolPolicy();
+                                    };
+                                    currentAuthority();
+                                    const workspaceRoot = join(
+                                      input.coreDb!.dataRoot,
+                                      'workspaces',
+                                      environmentPackage.scope.workspaceId
+                                    );
+                                    const selection = readWorkspaceNotebookSelection({
+                                      preparedSelection,
+                                      requirePreparedMatch: preparedSelection !== undefined,
+                                      workspaceDb: workspaceDb!,
+                                      workspaceRoot,
+                                      knowledgeBaseId: readDefaultKnowledgeBaseId({
+                                        dataRoot: input.coreDb!.dataRoot,
+                                        scope: {
+                                          kind: 'workspace',
+                                          workspaceId: environmentPackage.scope.workspaceId,
+                                        },
+                                      }),
+                                    });
+                                    return {
+                                      store: input.store,
+                                      coreDb: input.coreDb!,
+                                      workspaceDb: workspaceDb!,
+                                      request: activePublication!,
+                                      actor: {
+                                        kind: 'user',
+                                        id: responsibleUserIdForActor(
+                                          environmentPackage.scope.triggerActor
+                                        )!,
                                       },
-                                      'knowledge.write',
-                                      true
-                                    )
-                                  )
-                                    throw mcpDeniedError();
-                                  requireCurrentBuiltinToolPolicy();
-                                };
-                                currentAuthority();
-                                const workspaceRoot = join(
-                                  input.coreDb!.dataRoot,
-                                  'workspaces',
-                                  environmentPackage.scope.workspaceId
+                                      currentAuthority,
+                                      notebook: selection.notebook,
+                                      preparedSelection: selection,
+                                      scopeSchemaText: selection.scopeSchemaText,
+                                      runtimeConfigManager: { current: input.runtimeConfig },
+                                    };
+                                  }
                                 );
-                                const selection = readWorkspaceNotebookSelection({
-                                  preparedSelection,
-                                  requirePreparedMatch: preparedSelection !== undefined,
-                                  workspaceDb: workspaceDb!,
-                                  workspaceRoot,
-                                  knowledgeBaseId: readDefaultKnowledgeBaseId({
-                                    dataRoot: input.coreDb!.dataRoot,
-                                    scope: {
-                                      kind: 'workspace',
-                                      workspaceId: environmentPackage.scope.workspaceId,
-                                    },
-                                  }),
-                                });
-                                return readWorkspaceNotebookPublicationFacts({
-                                  store: input.store,
-                                  coreDb: input.coreDb!,
-                                  workspaceDb: workspaceDb!,
-                                  request: publication,
-                                  actor: {
-                                    kind: 'user',
-                                    id: responsibleUserIdForActor(
-                                      environmentPackage.scope.triggerActor
-                                    )!,
+                                return {
+                                  knowledgePublicationAdmission: (
+                                    publication: NonNullable<typeof activePublication>,
+                                    preparedSelection?: WorkspaceNotebookSelection
+                                  ) => {
+                                    activePublication = publication;
+                                    return revalidator.revalidate(preparedSelection);
                                   },
-                                  currentAuthority,
-                                  notebook: selection.notebook,
-                                  preparedSelection: selection,
-                                  scopeSchemaText: selection.scopeSchemaText,
-                                  runtimeConfigManager: { current: input.runtimeConfig },
-                                });
-                              },
+                                  knowledgePublicationAdmissionAsync: async (
+                                    publication: NonNullable<typeof activePublication>,
+                                    preparedSelection?: WorkspaceNotebookSelection
+                                  ) => {
+                                    activePublication = publication;
+                                    return revalidator.revalidateAsync(preparedSelection);
+                                  },
+                                  clearPreparedKnowledgePublicationAdmission:
+                                    revalidator.clearPreparedRevalidate,
+                                };
+                              })(),
                               ...(input.fileAdmission
                                 ? { fileAdmission: input.fileAdmission }
                                 : {}),

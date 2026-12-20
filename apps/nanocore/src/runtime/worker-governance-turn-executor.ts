@@ -98,6 +98,7 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import {
   prepareKnowledgeRetrievalTraceRead,
   resolveWorkspaceKnowledgeRetrievalPages,
+  resolveWorkspaceKnowledgeRetrievalPagesWithReader,
 } from '../storage/index-rebuild.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
@@ -592,6 +593,11 @@ export async function prepareWorkerTurnContextPackage(
     [];
   const knowledgeSelections: WorkerContextPackageKnowledgeSelectionInput[] = [];
   const knowledgeExclusions: WorkerContextPackageKnowledgeExclusion[] = [];
+  let knowledgeHandoffReader:
+    | Awaited<
+        ReturnType<typeof resolveWorkspaceKnowledgeRetrievalPagesWithReader>
+      >['readNativeBackendHandoff']
+    | undefined;
   if (knowledgeSelectionInput) {
     let pages: ReturnType<typeof resolveWorkspaceKnowledgeRetrievalPages>;
     try {
@@ -610,7 +616,7 @@ export async function prepareWorkerTurnContextPackage(
         retrievalTraceRef: knowledgeSelectionInput.retrievalTraceRef,
         workspaceId: input.workspaceId,
       });
-      pages = resolveWorkspaceKnowledgeRetrievalPages({
+      const resolved = await resolveWorkspaceKnowledgeRetrievalPagesWithReader({
         notebookRead,
         caller: 'task-mode',
         dataRoot: workspaceDb.dataRoot,
@@ -626,6 +632,8 @@ export async function prepareWorkerTurnContextPackage(
         retrievalTraceRef: knowledgeSelectionInput.retrievalTraceRef,
         workspaceId: input.workspaceId,
       });
+      pages = resolved.value;
+      knowledgeHandoffReader = resolved.readNativeBackendHandoff;
     } catch (cause) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -826,23 +834,29 @@ export async function prepareWorkerTurnContextPackage(
       { cause: error }
     );
   }
+  const knowledgeResolveRequest = knowledgeSelectionInput
+    ? {
+        notebookRead,
+        caller: 'task-mode' as const,
+        dataRoot: workspaceDb.dataRoot,
+        access: {
+          store,
+          coreDb: coreDb ?? undefined,
+          actor: turn.triggerActor,
+          requestActor: serverKnowledgeActor,
+          outputThreadId: input.threadId,
+          outputTurnId: input.turnId,
+          resourcePolicyActor,
+        },
+        retrievalTraceRef: knowledgeSelectionInput.retrievalTraceRef,
+        workspaceId: input.workspaceId,
+      }
+    : undefined;
   const assertCurrentKnowledge = () => {
-    if (!knowledgeSelectionInput) return;
+    if (!knowledgeResolveRequest) return;
     const current = resolveWorkspaceKnowledgeRetrievalPages({
-      notebookRead,
-      caller: 'task-mode',
-      dataRoot: workspaceDb.dataRoot,
-      access: {
-        store,
-        coreDb: coreDb ?? undefined,
-        actor: turn.triggerActor,
-        requestActor: serverKnowledgeActor,
-        outputThreadId: input.threadId,
-        outputTurnId: input.turnId,
-        resourcePolicyActor,
-      },
-      retrievalTraceRef: knowledgeSelectionInput.retrievalTraceRef,
-      workspaceId: input.workspaceId,
+      ...knowledgeResolveRequest,
+      readNativeBackendHandoff: knowledgeHandoffReader,
     });
     if (!current || !isDeepStrictEqual(current, knowledgeCandidates))
       throw new TurnStartValidationError(
@@ -851,6 +865,11 @@ export async function prepareWorkerTurnContextPackage(
         503
       );
   };
+  if (knowledgeResolveRequest) {
+    knowledgeHandoffReader = (
+      await resolveWorkspaceKnowledgeRetrievalPagesWithReader(knowledgeResolveRequest)
+    ).readNativeBackendHandoff;
+  }
   assertCurrentKnowledge();
   for (const page of knowledgeCandidates) {
     const original = Buffer.from(page.content, 'utf8');
@@ -970,6 +989,11 @@ export async function prepareWorkerTurnContextPackage(
     assertCurrent: assertCurrentKnowledgeOverview,
   });
   assertCurrentKnowledgeOverview();
+  if (knowledgeResolveRequest) {
+    knowledgeHandoffReader = (
+      await resolveWorkspaceKnowledgeRetrievalPagesWithReader(knowledgeResolveRequest)
+    ).readNativeBackendHandoff;
+  }
   assertCurrentKnowledge();
   assertCurrentSources();
   for (const artifact of selectedArtifacts.values()) assertCurrentArtifact(artifact);

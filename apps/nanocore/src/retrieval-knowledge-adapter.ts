@@ -72,6 +72,12 @@ import type { NativeProductReads } from './lib/native-product-reads.js';
 import type { FsStore } from './lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import type { RetrievalDocument, RetrievalScope } from './retrieval-service.js';
+import {
+  type RecordedWorkerContextHandoffRead,
+  readWorkspaceTurnContextHandoffs,
+  withWorkerContextHandoffs,
+  withWorkerContextHandoffsAndReader,
+} from './storage/context-handoff-snapshots.js';
 import { decodeControlKnowledgeHeadRow } from './storage/control-store-knowledge-heads.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
@@ -804,7 +810,12 @@ export function* knowledgeSourceLineageReadableSteps(
 export function currentKnowledgeReferenceProofs(
   input: Pick<
     NativeTarget,
-    'workspaceId' | 'access' | 'notebookRevision' | 'pageIds' | 'notebookRead'
+    | 'workspaceId'
+    | 'access'
+    | 'notebookRevision'
+    | 'pageIds'
+    | 'notebookRead'
+    | 'readNativeBackendHandoff'
   >
 ): ReadonlyMap<string, KnowledgePageReferenceProof> {
   const steps = currentKnowledgeReferenceProofsSteps(input);
@@ -1233,6 +1244,20 @@ export function* knowledgePageReadableSteps(
   return yield* pinnedPageReadableSteps(pinNotebook(input), pageId, content, visiting);
 }
 
+/** Verifies exact selected source bytes and current audience using fresh off-Main Native handoffs. */
+export async function knowledgePageReadableAsync(
+  input: Omit<NativeTarget, 'readNativeBackendHandoff'>,
+  pageId: string,
+  content: string,
+  visiting = new Set<string>()
+): Promise<boolean> {
+  const dataRoot = input.access.coreDb?.dataRoot;
+  if (!dataRoot) return knowledgePageReadable(input, pageId, content, visiting);
+  return withWorkerContextHandoffs(dataRoot, (readNativeBackendHandoff) =>
+    knowledgePageReadableSteps({ ...input, readNativeBackendHandoff }, pageId, content, visiting)
+  );
+}
+
 /** Rechecks retained trace references against current authority and the same selected notebook commit. */
 export function knowledgeSourceReferencesReadable(
   input: NativeTarget,
@@ -1283,6 +1308,36 @@ export function readAuthorizedWorkspaceNotebookPages(input: NativeTarget): {
     const step = steps.next();
     if (step.done) return step.value;
   }
+}
+
+/** Reads authorized Workspace notebook pages using fresh off-Main Native handoff snapshots. */
+export async function readAuthorizedWorkspaceNotebookPagesAsync(
+  input: Omit<NativeTarget, 'readNativeBackendHandoff'>
+): Promise<ReturnType<typeof readAuthorizedWorkspaceNotebookPages>> {
+  const dataRoot = input.access.coreDb?.dataRoot;
+  if (!dataRoot) return readAuthorizedWorkspaceNotebookPages(input);
+  return withWorkerContextHandoffs(dataRoot, (readNativeBackendHandoff) =>
+    readAuthorizedWorkspaceNotebookPagesSteps({ ...input, readNativeBackendHandoff })
+  );
+}
+
+/** Reads authorized Workspace notebook pages and returns a single-use reader of the observed handoffs. */
+export async function readAuthorizedWorkspaceNotebookPagesWithReader(
+  input: Omit<NativeTarget, 'readNativeBackendHandoff'>
+): Promise<{
+  readonly value: ReturnType<typeof readAuthorizedWorkspaceNotebookPages>;
+  readonly readNativeBackendHandoff: RecordedWorkerContextHandoffRead | undefined;
+}> {
+  const dataRoot = input.access.coreDb?.dataRoot;
+  if (!dataRoot) {
+    return {
+      value: readAuthorizedWorkspaceNotebookPages(input),
+      readNativeBackendHandoff: undefined,
+    };
+  }
+  return withWorkerContextHandoffsAndReader(dataRoot, (readNativeBackendHandoff) =>
+    readAuthorizedWorkspaceNotebookPagesSteps({ ...input, readNativeBackendHandoff })
+  );
 }
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
@@ -1419,6 +1474,34 @@ export async function prepareAuthorizedWorkspaceNotebookRead(
     throw new NotebookError('recovery_required');
   }
 }
+/**
+ * Prepares off-Main Native handoff snapshots only for work-backed pages already loaded
+ * in `notebookRead.selected.files`, with zero synchronous Main SQLite reads or live head selection.
+ */
+export async function prepareWorkspaceNotebookWorkHandoffs(
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
+  notebookRead: WorkspaceNotebookRead
+): Promise<RecordedWorkerContextHandoffRead | undefined> {
+  const coreDb = input.access.coreDb;
+  if (!coreDb) return undefined;
+  const turnIds = new Set<string>();
+  for (const [path, content] of Object.entries(notebookRead.selected.files)) {
+    if (path === 'index.md' || path === 'log.md' || path.startsWith('@sources/')) continue;
+    const parsed = parseOkfDocument({ path, content });
+    if (!parsed.ok) continue;
+    const refs = stringListFrontmatterField(parsed.document, 'source_refs');
+    if (!refs) continue;
+    for (const ref of refs) {
+      if (ref.startsWith('turn:')) {
+        const turnId = ref.slice('turn:'.length);
+        if (turnId.length > 0) turnIds.add(turnId);
+      }
+    }
+  }
+  if (turnIds.size === 0) return undefined;
+  return readWorkspaceTurnContextHandoffs(coreDb.dataRoot, input.workspaceId, [...turnIds]);
+}
+
 /** Declares only body, description and tags as body fields; title has its own kernel weight. */
 function textRanges(content: string, body: string): { start: number; end: number }[] {
   const ranges: { start: number; end: number }[] = [];
@@ -1446,15 +1529,16 @@ function textRanges(content: string, body: string): { start: number; end: number
     });
   return ranges.sort((a, b) => a.start - b.start);
 }
-/** Enumerates one published Git revision after current scope and recursive source admission. */
-export function collectKnowledgeInventory(input: Target): {
+function buildKnowledgeInventory(
+  input: Pick<Target, 'workspaceId' | 'access'>,
+  admitted: ReturnType<typeof readAuthorizedWorkspaceNotebookPages>
+): {
   view: RetrievalScope;
   knowledgeBaseId: string;
   notebookRevision: string;
   referenceProofs: ReadonlyMap<string, KnowledgePageReferenceProof>;
 } {
-  const { knowledgeBaseId, notebookRevision, pages, referenceProofs } =
-    readAuthorizedWorkspaceNotebookPages(input);
+  const { knowledgeBaseId, notebookRevision, pages, referenceProofs } = admitted;
   const documents: RetrievalDocument[] = [];
   for (const { id, content } of pages) {
     const parsed = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content });
@@ -1493,6 +1577,23 @@ export function collectKnowledgeInventory(input: Target): {
     notebookRevision,
     referenceProofs,
   };
+}
+
+/** Enumerates one published Git revision after current scope and recursive source admission. */
+export function collectKnowledgeInventory(input: Target): {
+  view: RetrievalScope;
+  knowledgeBaseId: string;
+  notebookRevision: string;
+  referenceProofs: ReadonlyMap<string, KnowledgePageReferenceProof>;
+} {
+  return buildKnowledgeInventory(input, readAuthorizedWorkspaceNotebookPages(input));
+}
+
+/** Enumerates one published Git revision using fresh off-Main Native handoff snapshots. */
+export async function collectKnowledgeInventoryAsync(
+  input: Omit<Target, 'readNativeBackendHandoff'>
+): Promise<ReturnType<typeof collectKnowledgeInventory>> {
+  return buildKnowledgeInventory(input, await readAuthorizedWorkspaceNotebookPagesAsync(input));
 }
 /** Enumerates one admitted Server Knowledge base in its own existing Kernel eligibility partition. */
 export function collectServerKnowledgeInventory(input: Target) {
