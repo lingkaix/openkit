@@ -23,6 +23,7 @@ const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
 const secrets = [];
 let bearer;
+let ownerCookie;
 let selector;
 let phase = 'setup';
 let calls = 0;
@@ -226,6 +227,32 @@ async function submitTurn(url, request, workspaceId, evidenceNumber) {
   }
 }
 
+// Follow Web's same-origin email sign-in. Never save the sign-in body or response headers.
+async function signInOwner(email, password) {
+  const response = await fetch(`${appOrigin}/api/auth/sign-in/email`, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(120_000),
+    headers: { 'content-type': 'application/json', origin: appOrigin },
+    body: JSON.stringify({ email, password }),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error(`Owner sign-in failed with HTTP ${response.status}`);
+  const cookies = response.headers.getSetCookie().map((header) => header.split(';', 1)[0]);
+  assert.ok(cookies.length, 'Owner sign-in must set a session cookie');
+  for (const pair of cookies) secrets.push(pair.slice(pair.indexOf('=') + 1));
+  return cookies.join('; ');
+}
+
+/** Only the owner session can confirm the prepared Worker environment. */
+function operationCredentials(id) {
+  if (id === 'worker-environment.activate') {
+    assert.ok(ownerCookie, 'Activation requires the signed-in owner');
+    return { cookie: ownerCookie, origin: appOrigin };
+  }
+  return bearer ? { authorization: `Bearer ${bearer}` } : {};
+}
+
 /** Invokes one logical JSON operation and retains its public response. */
 async function operation(id, input = {}, retain = true) {
   const evidenceNumber = retain ? ++calls : null;
@@ -235,7 +262,7 @@ async function operation(id, input = {}, retain = true) {
     signal: AbortSignal.timeout(120_000),
     headers: {
       'content-type': 'application/json',
-      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      ...operationCredentials(id),
       ...(input.requestId ? { 'x-openkit-request-id': input.requestId } : {}),
     },
     body: JSON.stringify(input),
@@ -443,6 +470,7 @@ async function install(providerPort) {
   const config = {
     schemaVersion: 1,
     mode: 'server',
+    server: { publicBaseUrl: appOrigin },
     defaults: { defaultAgentId: 'agent_pi' },
     nanohost: {
       bind: { host: '127.0.0.1', port: 18081 },
@@ -550,6 +578,7 @@ async function install(providerPort) {
   );
   const token = bootstrap.match(/Token: (okt_\S+)/)?.[1];
   assert.ok(token, 'Bootstrap delivered to the operator sink');
+  const email = 'golden-path@example.invalid';
   const password = randomBytes(24).toString('hex');
   secrets.push(token, password);
   const admin = await operation(
@@ -558,7 +587,7 @@ async function install(providerPort) {
       token,
       ownerUserId: 'usr_0190f4c8-0000-7000-8000-000000000603',
       displayName: 'Golden path operator',
-      email: 'golden-path@example.invalid',
+      email,
       password,
       tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
     },
@@ -571,6 +600,7 @@ async function install(providerPort) {
     targetSlot: 'A',
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
   });
+  ownerCookie = await signInOwner(email, password);
   if (process.env.IMAGES === 'build') {
     const archive = path.join(process.env.RUNNER_TEMP, 'golden-worker.oci.tar');
     const index = JSON.parse(await command('worker-index', 'tar', ['-xOf', archive, 'index.json']));
@@ -1145,6 +1175,9 @@ async function checkPreparationObservation() {
 async function selfCheck() {
   const realFetch = globalThis.fetch;
   const oldSelector = selector;
+  const oldBearer = bearer;
+  const oldCookie = ownerCookie;
+  bearer = 'fixture-operator';
   selector = { workspaceId: 'fixture-workspace', threadId: 'fixture-thread' };
   let status = 'completed';
   let text = 'GOLDEN FIRST OK';
@@ -1157,8 +1190,25 @@ async function selfCheck() {
   globalThis.fetch = async (url, init) => {
     const id = new URL(url).pathname.split('/').at(-1);
     const input = JSON.parse(init.body ?? '{}');
+    const headers = new Headers(init.headers);
+    if (url === `${appOrigin}/api/auth/sign-in/email`) {
+      assert.equal(headers.get('origin'), appOrigin);
+      assert.equal(headers.has('authorization'), false);
+      return Response.json(
+        {},
+        { headers: { 'set-cookie': 'session=fixture-owner; Path=/; HttpOnly' } }
+      );
+    }
+    if (id === 'worker-environment.activate') {
+      assert.equal(headers.get('cookie'), 'session=fixture-owner');
+      assert.equal(headers.get('origin'), appOrigin);
+      assert.equal(headers.has('authorization'), false);
+      return Response.json({});
+    }
     let data;
     if (id === 'nanohost.runtime-target') {
+      assert.equal(headers.has('cookie'), false);
+      assert.equal(headers.get('authorization'), 'Bearer fixture-operator');
       if (readinessReads++ === 0)
         return Response.json({ code: 'nanohost_runtime_target_not_found' }, { status: 404 });
       return Response.json({ ready: true, freshEmpty: true, predecessorFenced: true });
@@ -1205,6 +1255,9 @@ async function selfCheck() {
     return Response.json(data);
   };
   try {
+    ownerCookie = await signInOwner('fixture@example.invalid', randomUUID());
+    await operation('worker-environment.activate', {}, false);
+    assert.equal(redact(ownerCookie, secrets), 'session=[redacted]');
     await readiness();
     assert.equal(
       readinessReads,
@@ -1278,6 +1331,8 @@ async function selfCheck() {
     );
   } finally {
     globalThis.fetch = realFetch;
+    bearer = oldBearer;
+    ownerCookie = oldCookie;
     selector = oldSelector;
   }
 }
