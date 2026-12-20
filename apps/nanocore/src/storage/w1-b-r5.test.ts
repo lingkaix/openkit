@@ -25,6 +25,7 @@ import {
   owner,
   sandboxSpec,
 } from './w1-b-owner.fixture.js';
+import { snapshot } from './w1-b-recut.fixture.js';
 
 it.each([false, true])(
   '[R5 B-F7] withdrawal must not treat unavailable allocation step as no duty (lost: %s)',
@@ -268,25 +269,74 @@ it.each([false, true])(
   }
 );
 
-it.each(['generation only', 'build', 'same authority'])(
+it.each(['generation only', 'different Epoch', 'build', 'same authority'])(
   '[R5 B-F9] retained image intent: %s',
   async (fault) => {
     const f = await owner();
     const meta = await admitImageIntent(f);
+    const db = f.core.sqlite;
+    const original = snapshot(db);
+    const originalEpoch = f.current.physicalEpoch;
+    const generation = f.current.connectionGeneration;
+    const binding = [
+      'nanohost-target/v1',
+      f.current.deploymentId,
+      targetId,
+      generation,
+      originalEpoch,
+    ].join(':');
+    expect(
+      db
+        .prepare(`SELECT id AS executionId, step_id AS stepId, phase, state,
+      json_extract(invocation_json,'$.carriage.bindingRef') AS binding
+      FROM control_executions JOIN control_execution_steps ON id=execution_id
+      WHERE json_extract(invocation_json,'$.carriage.requestId')=?`)
+        .all(objectId)
+    ).toEqual([
+      {
+        ...(meta.originalExecutionRef as { executionId: string; stepId: string }),
+        phase: 'open',
+        state: 'intent',
+        binding,
+      },
+    ]);
     expect(
       f.core.sqlite.prepare('DELETE FROM host_desired_objects WHERE object_id=?').run(objectId)
         .changes
     ).toBe(1);
-    if (fault === 'generation only') f.current.connectionGeneration++;
+    if (fault === 'generation only' || fault === 'different Epoch') {
+      f.current.connectionGeneration++;
+      if (fault === 'different Epoch')
+        f.current.physicalEpoch = 'hepoch_01950000-0000-7000-8000-000000000002';
+      expect(f.current).toMatchObject({ ready: true, connectionGeneration: generation + 1 });
+      if (fault === 'different Epoch') expect(f.current.physicalEpoch).not.toBe(originalEpoch);
+      else expect(f.current.physicalEpoch).toBe(originalEpoch);
+    }
+    const before = snapshot(db);
     const result = await f.request(
       fault === 'build' ? buildInput : { ...acquireInput, settlementMeta: meta }
     );
-    if (fault === 'same authority') {
+    if (fault === 'same authority' || fault === 'generation only') {
       expect(result.ok, result.error).toBe(true);
-      expect(f.object(objectId)?.want).toBe('run');
+      const after = snapshot(db);
+      expect(after.host_desired_objects).toMatchObject([
+        { target_id: targetId, object_id: objectId, want: 'run' },
+      ]);
+      expect(f.object(objectId)).toMatchObject({
+        want: 'run',
+        spec: acquireInput.object.spec,
+        settlementMeta: meta,
+      });
+      expect(after.control_executions).toStrictEqual(original.control_executions);
+      expect(after.control_execution_steps).toStrictEqual(original.control_execution_steps);
       return;
     }
     expect.soft(result.ok).toBe(false);
+    if (fault === 'different Epoch') {
+      expect(result.code).toBe('nanohost_object_protocol_fault');
+      expect(result.error).toContain('authorityRefs disagree with current authoritative Ready');
+      expect(snapshot(db)).toStrictEqual(before);
+    }
     expect(f.object(objectId)).toBeNull();
   }
 );

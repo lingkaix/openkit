@@ -303,11 +303,34 @@ async function admit(f: Journal) {
   });
   return meta;
 }
-it.each(['generation', 'build', 'no reference', 'same authority'])(
+it.each(['generation', 'different Epoch', 'build', 'no reference', 'same authority'])(
   '[B-R5] real acquisition intent: %s',
   async (change) => {
     const f = await openJournal();
     const meta = await admit(f);
+    const original = snapshot(f.db);
+    const { connectionGeneration, physicalEpoch, deploymentId } = f.readiness;
+    const ref = meta.originalExecutionRef as { executionId: string; stepId: string };
+    if (!ref) throw new Error('Expected the original image execution.');
+    expect(original.control_executions).toMatchObject([{ id: ref.executionId, phase: 'open' }]);
+    expect(original.control_execution_steps).toMatchObject([
+      { execution_id: ref.executionId, step_id: ref.stepId, state: 'intent' },
+    ]);
+    const binding = [
+      'nanohost-target/v1',
+      deploymentId,
+      targetId,
+      connectionGeneration,
+      physicalEpoch,
+    ].join(':');
+    expect(
+      f.db
+        .prepare(
+          "SELECT json_extract(invocation_json,'$.carriage.bindingRef') FROM control_execution_steps WHERE execution_id=? AND step_id=?"
+        )
+        .pluck()
+        .get(ref.executionId, ref.stepId)
+    ).toBe(binding);
     expect(
       f.db.prepare('DELETE FROM host_desired_objects WHERE object_id=?').run(objectId).changes
     ).toBe(1);
@@ -326,11 +349,29 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
     expect(
       f.db.prepare('DELETE FROM idempotency_requests WHERE request_key=?').run(receiptKey).changes
     ).toBe(1);
-    if (change === 'same authority') {
+    if (change === 'generation' || change === 'different Epoch') {
+      const epoch =
+        change === 'generation' ? physicalEpoch : 'hepoch_01950000-0000-7000-8000-000000000002';
+      if (change === 'different Epoch') expect(epoch).not.toBe(physicalEpoch);
+      await f.reconnect(epoch);
+      const session = { physicalEpoch: epoch, connectionGeneration: connectionGeneration + 1 };
+      expect(f.target()).toMatchObject({ ...session, ready: true });
+      expect(f.report(1).inventory.session).toMatchObject(session);
+    }
+    if (change === 'same authority' || change === 'generation') {
       await f.send(input);
-      expect(f.object(objectId)?.want).toBe('run');
+      const restored = snapshot(f.db);
+      expect(restored.host_desired_objects).toMatchObject([
+        { target_id: targetId, object_id: objectId, want: 'run' },
+      ]);
+      expect(f.object(objectId)).toMatchObject({
+        want: 'run',
+        spec: acquireInput.object.spec,
+        settlementMeta: meta,
+      });
+      expect(restored.control_execution_steps).toStrictEqual(original.control_execution_steps);
+      expect(restored.control_executions).toStrictEqual(original.control_executions);
     } else {
-      if (change === 'generation') await f.reconnect();
       const mutation =
         change === 'build'
           ? buildInput
@@ -341,6 +382,14 @@ it.each(['generation', 'build', 'no reference', 'same authority'])(
       const result = await observe(f.raw(mutation));
       expect(result.ok).toBe(false);
       if (!result.ok) {
+        if (change === 'different Epoch') {
+          expect(result.error).toMatchObject({
+            code: 'nanohost_object_protocol_fault',
+            message: expect.stringContaining(
+              'authorityRefs disagree with current authoritative Ready'
+            ),
+          });
+        }
         const text = JSON.stringify(result.error);
         expect(text).not.toContain('input-conflict');
         expect(text).not.toContain('different input digest');
