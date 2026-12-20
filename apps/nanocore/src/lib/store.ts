@@ -2996,8 +2996,15 @@ export class FsStore {
    * @param workspaceId Workspace whose stored resources should be read.
    * @returns Unprojected Workspace resource rows.
    */
-  private storedWorkspaceResources(workspaceId: string): WorkspaceResources {
-    this.getWorkspace(workspaceId);
+  private storedWorkspaceResources(
+    workspaceId: string,
+    verifiedWorkspaceId?: string
+  ): WorkspaceResources {
+    if (verifiedWorkspaceId === workspaceId) {
+      this.assertWorkspacePublicationAcknowledged(workspaceId);
+    } else {
+      this.getWorkspace(workspaceId);
+    }
     const resources = this.workspaceResources.get(workspaceId);
 
     if (!resources) {
@@ -3010,9 +3017,10 @@ export class FsStore {
   /** Reads Workspace resources with current Agent supply, without persisting the projection. */
   public getWorkspaceResources(
     workspaceId: string,
-    preparedSelection?: WorkspaceNotebookSelection
+    preparedSelection?: WorkspaceNotebookSelection,
+    verifiedWorkspaceId?: string
   ): WorkspaceResources {
-    const resources = this.storedWorkspaceResources(workspaceId);
+    const resources = this.storedWorkspaceResources(workspaceId, verifiedWorkspaceId);
     const project = this.workspaceAgentCatalogProjection;
 
     const knowledge = this.dataRoot
@@ -8980,6 +8988,12 @@ export class FsStore {
     workspaceId: string,
     preparedSelection?: WorkspaceNotebookSelection
   ) {
+    if (
+      preparedSelection?.verifiedAsync &&
+      preparedSelection.workspaceRoot === this.workspaceRootPath(workspaceId)
+    ) {
+      return preparedSelection;
+    }
     return readWorkspaceNotebookSelection({
       ...this.workspaceKnowledgeSelectionInput(workspaceId),
       ...(preparedSelection ? { preparedSelection, requirePreparedMatch: true } : {}),

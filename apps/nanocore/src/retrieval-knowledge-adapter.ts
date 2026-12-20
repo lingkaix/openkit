@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
   type ActorRef,
+  KnowledgeBaseIdSchema,
   ReferenceScopeIdSchema,
   RetrievalTraceReferenceSchema,
   responsibleUserIdForActor,
@@ -19,7 +20,10 @@ import {
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from './auth/thread-visibility.js';
-import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
+import {
+  readDefaultKnowledgeBaseId,
+  readDefaultKnowledgeBaseIdAsync,
+} from './config/knowledge-base.js';
 import { findAssistantTimeline } from './internal-agents/assistant-timeline.js';
 import {
   admitMemoryContext,
@@ -36,6 +40,7 @@ import {
 import {
   prepareWorkspaceNotebookReads,
   readWorkspaceNotebookSelection,
+  verifyPreparedWorkspaceNotebookSelectionAsync,
   type WorkspaceNotebookSelection,
 } from './knowledge/notebook-workspace-selection.js';
 import {
@@ -67,12 +72,9 @@ import type { NativeProductReads } from './lib/native-product-reads.js';
 import type { FsStore } from './lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import type { RetrievalDocument, RetrievalScope } from './retrieval-service.js';
-import {
-  borrowAdmittedWorkspaceReadDb,
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  type WorkspaceDb,
-} from './storage/db.js';
+import { decodeControlKnowledgeHeadRow } from './storage/control-store-knowledge-heads.js';
+import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './storage/fs-layout.js';
 import type { MemoryUser } from './storage/user-memory-records.js';
 
@@ -330,6 +332,8 @@ export type UserMemoryRetrievalAccess = KnowledgeRetrievalAccess & {
 interface NativeTarget {
   /** Content loaded for this synchronous disclosure boundary only; never a retained permission. */
   notebookRead?: WorkspaceNotebookRead | undefined;
+  /** Workspace metadata already verified on the Storage Read Worker in this admitted turn (MT-05). */
+  verifiedWorkspaceMetadata?: { readonly id: string; readonly importedFrom?: unknown } | undefined;
   /** Refuses a changed head instead of doing synchronous Git work on an asynchronous list path. */
   requirePreparedMatch?: boolean;
   dataRoot: string;
@@ -627,7 +631,16 @@ export function* resolveKnowledgeQueryContextSteps(
   const { access, workspaceId } = input;
   try {
     if (!workspaceId || !access.actor) throw new Error('Missing query owner.');
-    input.access.store.getWorkspace(workspaceId);
+    if (input.verifiedWorkspaceMetadata?.id === workspaceId) {
+      const storeWithAck = input.access.store as Partial<FsStore>;
+      if (typeof storeWithAck.assertWorkspacePublicationAcknowledged === 'function') {
+        storeWithAck.assertWorkspacePublicationAcknowledged(workspaceId);
+      } else {
+        input.access.store.getWorkspace(workspaceId);
+      }
+    } else {
+      input.access.store.getWorkspace(workspaceId);
+    }
     WorkspaceIdSchema.parse(workspaceId);
     if (access.outputTurnId && !access.outputThreadId) throw new Error('Turn without Thread.');
     if (access.outputThreadId) {
@@ -812,11 +825,43 @@ export function* currentKnowledgeReferenceProofsSteps(
     | 'notebookRead'
     | 'requirePreparedMatch'
     | 'readNativeBackendHandoff'
+    | 'verifiedWorkspaceMetadata'
   >
 ): Generator<void, ReadonlyMap<string, KnowledgePageReferenceProof>, void> {
   const { access, workspaceId } = input;
+  const verifiedRead =
+    input.notebookRead?.selection.verifiedAsync &&
+    access.coreDb &&
+    input.notebookRead.selection.workspaceRoot ===
+      join(access.coreDb.dataRoot, 'workspaces', workspaceId)
+      ? input.notebookRead
+      : undefined;
+  const verifiedRecord =
+    verifiedRead &&
+    (input.notebookRevision === undefined ||
+    input.notebookRevision === verifiedRead.current.revision
+      ? verifiedRead.current
+      : verifiedRead.selected?.revision === input.notebookRevision
+        ? verifiedRead.selected
+        : undefined);
+  const allPagesPrepared =
+    verifiedRecord !== undefined &&
+    (input.pageIds
+      ? input.pageIds.every(
+          (id) =>
+            !Object.hasOwn(verifiedRecord.entries, `${id}.md`) ||
+            Object.hasOwn(verifiedRecord.files, `${id}.md`)
+        )
+      : Object.keys(verifiedRecord.entries).every((path) =>
+          Object.hasOwn(verifiedRecord.files, path)
+        ));
+  const needsWorkHistoryDb =
+    !allPagesPrepared ||
+    Object.values(verifiedRecord.files).some((content) =>
+      /(?:turn|item|context-package):/.test(content)
+    );
   const ownedDb =
-    !access.workspaceDb && access.coreDb
+    !access.workspaceDb && access.coreDb && needsWorkHistoryDb
       ? openAdmittedWorkspaceReadDb(access.coreDb.dataRoot, workspaceId)
       : undefined;
   const db = access.workspaceDb ?? ownedDb;
@@ -837,6 +882,7 @@ export function* currentKnowledgeReferenceProofsSteps(
       notebookRead: input.notebookRead,
       requirePreparedMatch: input.requirePreparedMatch,
       readNativeBackendHandoff: input.readNativeBackendHandoff,
+      verifiedWorkspaceMetadata: input.verifiedWorkspaceMetadata,
     });
   } finally {
     ownedDb?.sqlite.close();
@@ -939,26 +985,44 @@ function admitWorkspaceNotebookTarget(input: NativeTarget): string {
     (input.access.coreDb && resolve(input.access.coreDb.dataRoot) !== resolve(dataRoot))
   )
     throw new OperationError('workspace_access_denied', 'Knowledge retrieval access denied.', 403);
-  input.access.store.getWorkspace(input.workspaceId);
+  if (input.verifiedWorkspaceMetadata?.id === input.workspaceId) {
+    const storeWithAck = input.access.store as Partial<FsStore>;
+    if (typeof storeWithAck.assertWorkspacePublicationAcknowledged === 'function') {
+      storeWithAck.assertWorkspacePublicationAcknowledged(input.workspaceId);
+    } else {
+      input.access.store.getWorkspace(input.workspaceId);
+    }
+  } else {
+    input.access.store.getWorkspace(input.workspaceId);
+  }
   return dataRoot;
 }
 
 /** Derives the physical root from the Store and admits only current published ancestry. */
 function pinNotebook(input: NativeTarget): PinnedNotebookTarget {
   const dataRoot = admitWorkspaceNotebookTarget(input);
-  const knowledgeBaseId = readDefaultKnowledgeBaseId({
-    dataRoot,
-    scope: { kind: 'workspace', workspaceId: input.workspaceId },
-  });
   const workspaceRoot = join(dataRoot, 'workspaces', input.workspaceId);
-  const selection = selectWorkspaceNotebook(
-    dataRoot,
-    input.workspaceId,
-    knowledgeBaseId,
-    input.notebookRead?.selection,
-    input.access.workspaceDb,
-    input.requirePreparedMatch
-  );
+  const verifiedSelection =
+    input.notebookRead?.selection.verifiedAsync &&
+    input.notebookRead.selection.workspaceRoot === workspaceRoot
+      ? input.notebookRead.selection
+      : undefined;
+  const knowledgeBaseId = verifiedSelection
+    ? verifiedSelection.head.knowledgeBaseId
+    : readDefaultKnowledgeBaseId({
+        dataRoot,
+        scope: { kind: 'workspace', workspaceId: input.workspaceId },
+      });
+  const selection =
+    verifiedSelection ??
+    selectWorkspaceNotebook(
+      dataRoot,
+      input.workspaceId,
+      knowledgeBaseId,
+      input.notebookRead?.selection,
+      input.access.workspaceDb,
+      input.requirePreparedMatch
+    );
   const notebook = selection.notebook;
   const prepared = currentWorkspaceNotebookRead(input.notebookRead, workspaceRoot, selection);
   if (prepared !== input.notebookRead) input = { ...input, notebookRead: prepared };
@@ -1053,7 +1117,11 @@ function* pinnedSourcesReadableSteps(
       sourceReferences: refs,
       store,
       workspaceId: input.workspaceId,
-      allowImportedHistory: Boolean(store.getWorkspace(input.workspaceId).importedFrom),
+      allowImportedHistory: Boolean(
+        input.verifiedWorkspaceMetadata?.id === input.workspaceId
+          ? input.verifiedWorkspaceMetadata.importedFrom
+          : store.getWorkspace(input.workspaceId).importedFrom
+      ),
       readNativeBackendHandoff: input.readNativeBackendHandoff,
     });
     for (const reference of refs) {
@@ -1284,29 +1352,60 @@ export function* readAuthorizedWorkspaceNotebookPagesSteps(input: NativeTarget):
     scopeSchemaText: pinned.scopeSchemaText,
   };
 }
-/** Admits the physical owner before async query inventory loading; live checks still follow I/O. */
+async function readWorkspaceKnowledgeHeadAsync(
+  dataRoot: string,
+  workspaceId: string,
+  knowledgeBaseId: string
+) {
+  WorkspaceIdSchema.parse(workspaceId);
+  KnowledgeBaseIdSchema.parse(knowledgeBaseId);
+  const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.knowledge-head-row',
+    { workspaceId, knowledgeBaseId }
+  );
+  if (reply.state !== 'value') {
+    throw new Error(`Workspace Knowledge head snapshot is unavailable (${reply.state}).`);
+  }
+  return decodeControlKnowledgeHeadRow(workspaceId, knowledgeBaseId, reply.value);
+}
+
+/** Admits the physical owner before async query inventory loading or live verification; live checks still follow I/O. */
 export async function prepareAuthorizedWorkspaceNotebookRead(
   input: NativeTarget,
-  mode?: 'inventory'
+  mode?: 'inventory' | 'verify'
 ) {
   const dataRoot = admitWorkspaceNotebookTarget(input);
-  const knowledgeBaseId = readDefaultKnowledgeBaseId({
+  if (mode === 'verify') {
+    if (!input.notebookRead) throw new NotebookError('recovery_required');
+    const verifiedSelection = await verifyPreparedWorkspaceNotebookSelectionAsync({
+      dataRoot,
+      workspaceId: input.workspaceId,
+      readHeadAsync: (kbId) => readWorkspaceKnowledgeHeadAsync(dataRoot, input.workspaceId, kbId),
+      selection: input.notebookRead.selection,
+    });
+    return {
+      ...input.notebookRead,
+      notebook: verifiedSelection.notebook,
+      selection: verifiedSelection,
+    };
+  }
+  const knowledgeBaseId = await readDefaultKnowledgeBaseIdAsync({
     dataRoot,
     scope: { kind: 'workspace', workspaceId: input.workspaceId },
   });
-  let workspaceDb: WorkspaceDb | undefined;
   try {
     const supplied = input.access.workspaceDb;
     if (supplied) assertWorkspaceNotebookReadBinding(dataRoot, input.workspaceId, supplied);
-    else if (!mode) workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, input.workspaceId);
     const selection = await prepareWorkspaceNotebookReads(
       {
-        // The two synchronous head checks borrow independently on either side of the worker read.
-        get workspaceDb() {
-          return (
-            supplied ?? workspaceDb ?? borrowAdmittedWorkspaceReadDb(dataRoot, input.workspaceId)
-          );
-        },
+        ...(supplied
+          ? { workspaceDb: supplied }
+          : {
+              readHeadAsync: () =>
+                readWorkspaceKnowledgeHeadAsync(dataRoot, input.workspaceId, knowledgeBaseId),
+            }),
         workspaceRoot: join(dataRoot, 'workspaces', input.workspaceId),
         knowledgeBaseId,
         // Exact reads keep omitted bodies lazy. Only Workspace counts prepare a full inventory.
@@ -1318,8 +1417,6 @@ export async function prepareAuthorizedWorkspaceNotebookRead(
   } catch (error) {
     if (error instanceof NotebookError || error instanceof OperationError) throw error;
     throw new NotebookError('recovery_required');
-  } finally {
-    workspaceDb?.sqlite.close();
   }
 }
 /** Declares only body, description and tags as body fields; title has its own kernel weight. */

@@ -1,4 +1,7 @@
-import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './storage/control-store-worker-client.js';
 // openkit-test-platform: posix
 
 import { createHash } from 'node:crypto';
@@ -9,9 +12,14 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { FsStore } from './lib/store.js';
 import { closeRetrievalServices } from './retrieval-service.js';
-import { openCoreDb } from './storage/db.js';
+import * as controlStoreProductRecords from './storage/control-store-product-records.js';
+import { openAdmittedWorkspaceReadDb, openCoreDb } from './storage/db.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
+import {
+  readWorkspaceProductProjectionInWorker,
+  type WorkspaceProductProjectionInput,
+} from './storage/workspace-file-records.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
 import { retainSharedAssistantTurn } from './test-support/demo-store.js';
@@ -288,12 +296,12 @@ describe('dashboard and search Thread audiences', () => {
         createdAt: stamp,
         completedAt: stamp,
       });
-    // Simulate unavailable audience projections at the read owner. Durable fixture writes stay valid.
+    // Simulate unavailable audience projections at the read owners. Durable fixture writes stay valid.
     let exposeUnavailableAudience = true;
     const unavailableAudience = (thread: ReturnType<FsStore['getThread']>) => {
       if (!exposeUnavailableAudience) return thread;
       const copy = { ...thread } as unknown as Record<string, unknown>;
-      if (thread.id === threads[4]!.id) delete copy.visibility;
+      if (thread.id === threads[4]!.id) copy.visibility = undefined;
       if (thread.id === threads[5]!.id)
         copy.privateOwnerUserId = 'usr_00000000-0000-73d4-904a-d4c4b905df7c';
       return copy as unknown as typeof thread;
@@ -305,6 +313,69 @@ describe('dashboard and search Thread audiences', () => {
     );
     vi.spyOn(store, 'listThreads').mockImplementation((workspaceId) =>
       listThreads(workspaceId).map(unavailableAudience)
+    );
+    const workerClient = getControlStoreWorkerClient();
+    const realReadWorkspaceSnapshotAtRoot =
+      workerClient.readWorkspaceSnapshotAtRoot.bind(workerClient);
+    const realOpenReadHandle = controlStoreProductRecords.openControlStoreProductReadHandle;
+    vi.spyOn(workerClient, 'readWorkspaceSnapshotAtRoot').mockImplementation(
+      async (root, workspaceId, queryName, params) => {
+        if (
+          !exposeUnavailableAudience ||
+          queryName !== 'workspace.product-projection' ||
+          (params as WorkspaceProductProjectionInput).mode === 'metadata'
+        ) {
+          return realReadWorkspaceSnapshotAtRoot(root, workspaceId, queryName, params);
+        }
+        const workspaceDb = openAdmittedWorkspaceReadDb(root, workspaceId);
+        const readHandleSpy = vi
+          .spyOn(controlStoreProductRecords, 'openControlStoreProductReadHandle')
+          .mockImplementation((path, owner, borrowed) => {
+            const handle = realOpenReadHandle(path, owner, borrowed);
+            const realGet = handle.get.bind(handle);
+            const realGetWithRawRecord = handle.getWithRawRecord.bind(handle);
+            const realList = handle.list.bind(handle);
+            return {
+              ...handle,
+              get: (kind, id) => {
+                const found = realGet(kind, id);
+                if (!found || kind !== 'thread') return found;
+                return {
+                  ...found,
+                  record: unavailableAudience(found.record as ReturnType<FsStore['getThread']>),
+                };
+              },
+              getWithRawRecord: (kind, id) => {
+                const found = realGetWithRawRecord(kind, id);
+                if (!found || kind !== 'thread') return found;
+                return {
+                  ...found,
+                  record: unavailableAudience(found.record as ReturnType<FsStore['getThread']>),
+                };
+              },
+              list: (kind, after, limit) => {
+                const rows = realList(kind, after, limit);
+                if (kind !== 'thread') return rows;
+                return rows.map((row) => ({
+                  ...row,
+                  record: unavailableAudience(row.record as ReturnType<FsStore['getThread']>),
+                }));
+              },
+            };
+          });
+        try {
+          const value = readWorkspaceProductProjectionInWorker(
+            root,
+            workspaceDb.sqlite,
+            params as WorkspaceProductProjectionInput,
+            new Set()
+          );
+          return { state: 'value', openingGeneration: 1, readerGeneration: 1, value } as never;
+        } finally {
+          readHandleSpy.mockRestore();
+          workspaceDb.sqlite.close();
+        }
+      }
     );
     const administrator = await signInTestUser(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
     const app = createApp({

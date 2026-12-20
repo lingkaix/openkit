@@ -10,6 +10,7 @@ import { HTTPException } from 'hono/http-exception';
 import { accessTokenActor, getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { readBootstrapAuthority } from './auth/administrator-delegation.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
+import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
@@ -508,8 +509,27 @@ export async function admitOperation(
           break;
       }
       if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
+      const readLifecycle = () => {
+        const authority = resolveWorkspaceAuthoritySnapshot(coreDb.dataRoot);
+        if (
+          authority?.workspacesComplete &&
+          (authority.mode === 'all' || authority.targetWorkspaceId === workspaceId)
+        ) {
+          const row = authority.workspaces[workspaceId];
+          return row
+            ? {
+                state: row.lifecycleState,
+                generation: row.generation,
+                deleteAfter: row.deleteAfter,
+                revision: row.revision,
+                ownerId: row.ownerUserId,
+              }
+            : undefined;
+        }
+        return readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+      };
       const authorize = () => {
-        const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+        const lifecycle = readLifecycle();
         const check = (policyOperation: OperationDefinition['policyOperation']) =>
           entry.kind === 'worker'
             ? currentWorkerLineageWorkspaceAuthority(
@@ -554,7 +574,20 @@ export async function admitOperation(
         entry.actor.kind === 'token'
           ? await withWorkerWorkspaceMembership(
               coreDb,
-              { mode: 'workspace', workspaceId, memberUserIds: [entry.actor.userId] },
+              {
+                mode: 'workspace',
+                workspaceId,
+                memberUserIds: [entry.actor.userId],
+                actor: {
+                  kind: entry.actor.kind,
+                  userId: entry.actor.userId,
+                  ...(entry.actor.tokenId ? { tokenId: entry.actor.tokenId } : {}),
+                  ...(entry.actor.tokenScope ? { tokenScope: entry.actor.tokenScope } : {}),
+                  ...(entry.actor.tokenWorkspaceIds
+                    ? { tokenWorkspaceIds: [...entry.actor.tokenWorkspaceIds] }
+                    : {}),
+                },
+              },
               authorize
             )
           : authorize();

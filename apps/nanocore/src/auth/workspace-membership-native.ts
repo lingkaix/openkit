@@ -2,16 +2,26 @@ import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
-import { allocateEntityId, compareCodeUnits, verifyObjectFactGate } from '@openkit/protocol';
-import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/protocol/retained';
+import {
+  allocateEntityId,
+  compareCodeUnits,
+  isEntityId,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
+import type {
+  WorkspaceInvitation,
+  WorkspaceMember,
+  WorkspaceRegistryStatus,
+} from '@openkit/protocol/retained';
 import type Database from 'better-sqlite3';
-import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   iterateUnexpiredCommandReceipts,
   readRawIdempotencyReceiptRow,
 } from '../storage/command-request-records.js';
 import {
+  type CoreDb,
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
 } from '../storage/db.js';
@@ -21,17 +31,30 @@ import {
   insertRawIdempotencyReceiptIgnoreConflict,
   insertRawIdempotencyReceiptRow,
 } from '../storage/receipt-table-writes.js';
+import { session, users } from '../storage/schema/better-auth/index.js';
 import {
   workspaceInvitations,
   workspaceMembers,
   workspaceRegistry,
 } from '../storage/schema/workspace-membership.js';
 import {
+  getOpenKitAccessTokenRecord,
+  listOwnedServerAdminTokenRecords,
+  type OpenKitAccessTokenRecord,
+  readDefaultServerAdminTokenId,
+} from './access-token-store.js';
+import {
   invalidateWorkspaceMembershipSnapshot,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   registerWorkspaceMembershipReader,
   registerWorkspaceMembershipWriter,
+  type WorkspaceAuthorityActorInput,
+  type WorkspaceAuthorityCoreSnapshot,
+  type WorkspaceAuthorityRegistryFact,
+  type WorkspaceAuthorityUserFact,
+  type WorkspaceAuthorityWorkerQueryInput,
+  type WorkspaceAuthorityWorkerQueryResult,
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
   type WorkspaceMembershipSelection,
@@ -335,6 +358,308 @@ export function scanWorkspaceMembershipsInWorker(
   const nextWorkspaceId =
     rows.length === membershipWorkspaceBatchSize ? rows.at(-1)?.workspaceId : undefined;
   return { snapshots, ...(nextWorkspaceId && { nextWorkspaceId }) };
+}
+
+const maxAuthorityWorkspaceRows = 4096;
+
+interface WorkspaceRegistryAuthorityRow {
+  readonly workspaceId: string;
+  readonly ownerUserId: string;
+  readonly status: WorkspaceRegistryStatus;
+  readonly lifecycleState: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+  readonly activeDbGeneration: number | null;
+  readonly deleteAfter: boolean;
+  readonly revision: number;
+}
+
+const workspaceRegistryAuthorityColumns = {
+  workspaceId: workspaceRegistry.workspaceId,
+  ownerUserId: workspaceRegistry.ownerUserId,
+  status: workspaceRegistry.status,
+  lifecycleState: workspaceRegistry.lifecycleState,
+  activeDbGeneration: workspaceRegistry.activeDbGeneration,
+  deleteAfter: workspaceRegistry.deleteAfter,
+  revision: workspaceRegistry.revision,
+};
+
+function toRegistryAuthorityFact(
+  row: WorkspaceRegistryAuthorityRow
+): WorkspaceAuthorityRegistryFact {
+  return {
+    workspaceId: row.workspaceId,
+    ownerUserId: row.ownerUserId,
+    status: row.status,
+    lifecycleState: row.lifecycleState,
+    generation: row.activeDbGeneration,
+    deleteAfter: row.deleteAfter ? 1 : 0,
+    revision: row.revision,
+  };
+}
+
+function collectCoreUserFact(
+  coreDb: CoreDb,
+  userMap: Record<string, WorkspaceAuthorityUserFact>,
+  userId: string,
+  includeAdminTokens: boolean,
+  tokensById: Record<string, OpenKitAccessTokenRecord>,
+  collectTokenLineage: (token: OpenKitAccessTokenRecord) => void
+): void {
+  const existing = userMap[userId];
+  let active: boolean;
+  let kind: string | null;
+  let personalWorkspaceId: string | null;
+  if (existing) {
+    active = existing.active;
+    kind = existing.kind;
+    personalWorkspaceId = existing.personalWorkspaceId ?? null;
+  } else if (!isEntityId('usr', userId)) {
+    active = false;
+    kind = null;
+    personalWorkspaceId = null;
+  } else {
+    const row = coreDb.db
+      .select({
+        status: users.status,
+        kind: users.kind,
+        personalWorkspaceId: users.personalWorkspaceId,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .get();
+    active = row?.status === 'active';
+    kind = row?.kind ?? null;
+    personalWorkspaceId = row?.personalWorkspaceId ?? null;
+  }
+  if (
+    !includeAdminTokens ||
+    existing?.ownedServerAdminTokens !== undefined ||
+    existing?.defaultServerAdminTokenUnsupported
+  ) {
+    if (!existing) userMap[userId] = { active, kind, personalWorkspaceId };
+    return;
+  }
+  const ownedServerAdminTokens = active ? listOwnedServerAdminTokenRecords(coreDb, userId) : [];
+  let defaultServerAdminTokenId: string | null = null;
+  let defaultServerAdminTokenUnsupported = false;
+  if (active && ownedServerAdminTokens.length > 0) {
+    try {
+      defaultServerAdminTokenId = readDefaultServerAdminTokenId(coreDb, userId);
+    } catch {
+      defaultServerAdminTokenUnsupported = true;
+    }
+  }
+  userMap[userId] = {
+    active,
+    kind,
+    personalWorkspaceId,
+    ownedServerAdminTokens,
+    defaultServerAdminTokenId,
+    ...(defaultServerAdminTokenUnsupported ? { defaultServerAdminTokenUnsupported: true } : {}),
+  };
+  for (const token of ownedServerAdminTokens) {
+    tokensById[token.tokenId] = token;
+    collectTokenLineage(token);
+  }
+}
+
+function readActorCoreAuthorityFacts(
+  coreDb: CoreDb,
+  actor: WorkspaceAuthorityActorInput
+): {
+  readonly presentedSession?: { readonly userId: string; readonly expiresAt: number } | null;
+  readonly users: Record<string, WorkspaceAuthorityUserFact>;
+  readonly tokensById: Record<string, OpenKitAccessTokenRecord>;
+} {
+  const userMap: Record<string, WorkspaceAuthorityUserFact> = {};
+  const tokensById: Record<string, OpenKitAccessTokenRecord> = {};
+  const walkedTokens = new Set<string>();
+
+  const collectTokenLineage = (start: OpenKitAccessTokenRecord): void => {
+    const loadToken = (tokenId: string): OpenKitAccessTokenRecord | null => {
+      if (Object.hasOwn(tokensById, tokenId)) return tokensById[tokenId]!;
+      const loaded = getOpenKitAccessTokenRecord(coreDb, tokenId);
+      if (loaded) tokensById[tokenId] = loaded;
+      return loaded;
+    };
+    if (start.principalRef && !start.principalRef.delegation) {
+      loadToken(start.principalRef.id);
+    }
+    let current: OpenKitAccessTokenRecord | null = start;
+    let delegatedOwner: string | null = null;
+    for (let depth = 0; depth < 64 && current; depth += 1) {
+      if (walkedTokens.has(current.tokenId)) break;
+      walkedTokens.add(current.tokenId);
+      collectCoreUserFact(
+        coreDb,
+        userMap,
+        current.ownerUserId,
+        false,
+        tokensById,
+        collectTokenLineage
+      );
+      if (current.principalRef?.delegation === 'operations') {
+        delegatedOwner = current.ownerUserId;
+      }
+      const issuer = current.issuerRef;
+      if (!issuer) {
+        if (delegatedOwner) {
+          collectCoreUserFact(
+            coreDb,
+            userMap,
+            delegatedOwner,
+            true,
+            tokensById,
+            collectTokenLineage
+          );
+        }
+        break;
+      }
+      if (issuer.kind === 'user') {
+        collectCoreUserFact(coreDb, userMap, issuer.id, true, tokensById, collectTokenLineage);
+        break;
+      }
+      current = loadToken(issuer.id);
+    }
+  };
+
+  collectCoreUserFact(
+    coreDb,
+    userMap,
+    actor.userId,
+    actor.kind === 'session' && Boolean(actor.adminTokenId),
+    tokensById,
+    collectTokenLineage
+  );
+
+  let presentedSession: { readonly userId: string; readonly expiresAt: number } | null | undefined;
+  if (actor.kind === 'session' && actor.sessionId) {
+    const row = coreDb.db
+      .select({ userId: session.userId, expiresAt: session.expiresAt })
+      .from(session)
+      .where(eq(session.id, actor.sessionId))
+      .get();
+    presentedSession = row ? { userId: row.userId, expiresAt: row.expiresAt.getTime() } : null;
+  }
+
+  if (actor.kind === 'token' && actor.tokenId) {
+    const token = getOpenKitAccessTokenRecord(coreDb, actor.tokenId);
+    if (token) {
+      tokensById[token.tokenId] = token;
+      collectTokenLineage(token);
+    }
+  }
+
+  return {
+    ...(presentedSession !== undefined ? { presentedSession } : {}),
+    users: userMap,
+    tokensById,
+  };
+}
+
+/**
+ * Reads generation-pinned Workspace membership snapshots AND same-snapshot Core authority facts
+ * on the dedicated read worker thread (`core.workspace-authority-read`, MT-03).
+ */
+export function readWorkspaceAuthorityInWorker(
+  coreDb: CoreDb,
+  input: WorkspaceAuthorityWorkerQueryInput
+): WorkspaceAuthorityWorkerQueryResult {
+  if (input.mode === 'workspace' && !input.targetWorkspaceId) {
+    throw new Error('Workspace membership query requires targetWorkspaceId.');
+  }
+  const workspaces: Record<string, WorkspaceAuthorityRegistryFact> = {};
+  let workspacesComplete = false;
+  let activeWorkspaceIds: string[] | undefined;
+  let snapshots: WorkspaceMembershipSnapshot[];
+  let nextWorkspaceId: string | undefined;
+
+  if (input.mode === 'workspace' && input.targetWorkspaceId) {
+    const row = coreDb.db
+      .select(workspaceRegistryAuthorityColumns)
+      .from(workspaceRegistry)
+      .where(eq(workspaceRegistry.workspaceId, input.targetWorkspaceId))
+      .get();
+    workspacesComplete = true;
+    if (row) {
+      workspaces[row.workspaceId] = toRegistryAuthorityFact(row);
+    }
+    const snapshot =
+      row &&
+      row.status === 'active' &&
+      (row.lifecycleState === 'active' ||
+        row.lifecycleState === 'archiving' ||
+        row.lifecycleState === 'archived') &&
+      row.activeDbGeneration !== null
+        ? readWorkspaceMembershipSnapshotInWorker(
+            coreDb.dataRoot,
+            input.targetWorkspaceId,
+            row.activeDbGeneration,
+            {
+              ...input.selection,
+              memberUserIds: [...(input.selection.memberUserIds ?? []), row.ownerUserId],
+            }
+          )
+        : null;
+    snapshots = snapshot ? [snapshot] : [];
+  } else {
+    const page = scanWorkspaceMembershipsInWorker(
+      coreDb.sqlite,
+      coreDb.dataRoot,
+      input.selection,
+      input.afterWorkspaceId
+    );
+    snapshots = page.snapshots;
+    nextWorkspaceId = page.nextWorkspaceId;
+    if (!input.afterWorkspaceId) {
+      const rows = coreDb.db
+        .select(workspaceRegistryAuthorityColumns)
+        .from(workspaceRegistry)
+        .where(
+          and(
+            eq(workspaceRegistry.status, 'active'),
+            ne(workspaceRegistry.lifecycleState, 'deleted')
+          )
+        )
+        .orderBy(asc(workspaceRegistry.workspaceId))
+        .limit(maxAuthorityWorkspaceRows + 1)
+        .all();
+      if (rows.length <= maxAuthorityWorkspaceRows) {
+        workspacesComplete = true;
+        activeWorkspaceIds = [];
+        for (const row of rows) {
+          workspaces[row.workspaceId] = toRegistryAuthorityFact(row);
+          activeWorkspaceIds.push(row.workspaceId);
+        }
+      }
+    }
+  }
+
+  let authority: WorkspaceAuthorityCoreSnapshot | undefined;
+  if (!input.afterWorkspaceId) {
+    const actorFacts = input.actor
+      ? readActorCoreAuthorityFacts(coreDb, input.actor)
+      : { users: {}, tokensById: {} };
+    authority = {
+      dataRoot: coreDb.dataRoot,
+      mode: input.mode,
+      ...(input.targetWorkspaceId ? { targetWorkspaceId: input.targetWorkspaceId } : {}),
+      workspaces,
+      workspacesComplete,
+      ...(activeWorkspaceIds !== undefined ? { activeWorkspaceIds } : {}),
+      ...(input.actor ? { actor: input.actor } : {}),
+      ...(actorFacts.presentedSession !== undefined
+        ? { presentedSession: actorFacts.presentedSession }
+        : {}),
+      users: actorFacts.users,
+      tokensById: actorFacts.tokensById,
+    };
+  }
+
+  return {
+    snapshots,
+    ...(nextWorkspaceId ? { nextWorkspaceId } : {}),
+    ...(authority ? { authority } : {}),
+  };
 }
 
 /** Opens the exact selected Workspace generation for one atomic FULL Identity write transaction. */

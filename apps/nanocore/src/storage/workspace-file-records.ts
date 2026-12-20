@@ -113,11 +113,13 @@ import {
   compareCodeUnits,
   type ItemSchema,
   ItemTypeSchema,
+  isRecoveryRewritableTurnStatus,
   isSealedTurnTerminal,
   KnowledgeNotebookPageSchema,
   LaunchIdSchema,
   PermissionDecisionIdSchema,
   PolicyDecisionV1Schema,
+  type PolicyDocumentV1,
   readRetainedV1,
   responsibleUserIdForActor,
   type ServerTurnEventEnvelope,
@@ -126,7 +128,8 @@ import {
   ThreadSchema,
   TimestampSchema,
   TurnIdSchema,
-  type TurnSchema,
+  TurnSchema,
+  type TurnSchema as TurnSchemaType,
   WorkerStorageTargetIdSchema,
   WorkspaceIdSchema,
   WorkspaceRecordSchema,
@@ -138,8 +141,9 @@ import {
   CaptureCoverageBindingSchema,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { applyEdits, modify } from 'jsonc-parser';
+import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
 import { z } from 'zod';
+import { evaluateThreadVisibility } from '../auth/policy-port.js';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
@@ -4145,4 +4149,528 @@ export function assertPathSegment(value: string, label: string): void {
   if (value === '.' || value === '..' || /[\\/\0]/.test(value)) {
     throw new Error(`Agent environment package ${label} is not a safe path segment.`);
   }
+}
+
+/** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections (MT-05). */
+export interface WorkspaceProjectionArtifactOriginInput {
+  readonly id: string;
+  readonly originKind: 'imported' | 'turn-output';
+  readonly threadId: string | null;
+  readonly turnId: string | null;
+  readonly originThreadId: string | null;
+  readonly originTurnId: string | null;
+  readonly updatedAt: string;
+  readonly summary: string | null;
+}
+
+/** Input to the off-Main Storage Read Worker Workspace product projection (MT-05). */
+export interface WorkspaceProductProjectionInput {
+  readonly workspaceId: string;
+  readonly mode: 'metadata' | 'list' | 'read' | 'dashboard';
+  readonly viewer?: {
+    readonly userId: string;
+    readonly administratorEligible: boolean;
+    readonly personalWorkspaceId?: string | undefined;
+    readonly policy: PolicyDocumentV1 | null;
+    readonly hasPolicyProjection: boolean;
+    readonly policyUnavailable?: boolean | undefined;
+    readonly approvalDecisionAuthorized?: boolean | undefined;
+    readonly turnDecisionAuthorized?: boolean | undefined;
+    readonly artifactOrigins?: readonly WorkspaceProjectionArtifactOriginInput[] | undefined;
+  };
+}
+
+/** Fully materialized Workspace metadata + bounded projection returned by the Storage Read Worker (MT-05). */
+export type WorkspaceProductProjectionResult =
+  | { readonly kind: 'missing' }
+  | {
+      readonly kind: 'ready';
+      readonly metadata: Omit<z.infer<typeof WorkspaceRecordSchema>, 'counts'>;
+      readonly totalThreadCount?: number | undefined;
+      readonly visibleThreadCount?: number | undefined;
+      readonly visibleOutputArtifactIds?: readonly string[] | undefined;
+      readonly dashboard?:
+        | {
+            readonly recentThreads: readonly z.infer<typeof ThreadSchema>[];
+            readonly activeWork: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly status: z.infer<typeof TurnSchemaType>['status'];
+              readonly agentId: string | null;
+              readonly summary: string | null;
+              readonly updatedAt: string;
+            }[];
+            readonly recentCompletions: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly turnId: string;
+              readonly completedAt: string;
+              readonly artifactCount: number;
+              readonly summary: string | null;
+            }[];
+            readonly attentionNeeded: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly turnId: string;
+              readonly kind: 'approval' | 'question' | 'failed' | 'interrupted' | 'cancelled';
+              readonly itemId: string | null;
+              readonly summary: string;
+              readonly updatedAt: string;
+            }[];
+          }
+        | undefined;
+    };
+
+const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
+  schemaVersion: 1,
+  statements: [],
+};
+
+function insertBoundedTop<T>(
+  list: T[],
+  candidate: T,
+  limit: number,
+  compare: (left: T, right: T) => number
+): void {
+  let index = list.length;
+  for (let i = 0; i < list.length; i += 1) {
+    if (compare(candidate, list[i]!) < 0) {
+      index = i;
+      break;
+    }
+  }
+  if (index >= limit) return;
+  list.splice(index, 0, candidate);
+  if (list.length > limit) list.length = limit;
+}
+
+/**
+ * Evaluates Workspace metadata, list counts, or viewer-filtered read/dashboard projections
+ * inside one verified Storage Read Worker snapshot without materializing every record on Main (MT-05).
+ */
+export function readWorkspaceProductProjectionInWorker(
+  dataRoot: string,
+  sqlite: Database.Database,
+  input: WorkspaceProductProjectionInput,
+  reviewArtifactIds: ReadonlySet<string>
+): WorkspaceProductProjectionResult {
+  const { workspaceId, mode } = input;
+  const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
+  const scope: NativeProductScope = {
+    ...nativeProductScope(dataRoot, { kind: 'workspace', workspaceId }),
+    sqlite,
+  };
+  const native = readNativeProduct(scope, 'workspace', workspaceId);
+  if (!native) return { kind: 'missing' };
+  const system = WorkspaceSystemRecordSchema.parse(native.record);
+  const config = WorkspaceConfigSchema.parse(
+    parseJsonc(readCanonicalTextFile(join(workspaceRoot, 'config', 'workspace.jsonc')))
+  );
+  const metadata: Omit<z.infer<typeof WorkspaceRecordSchema>, 'counts'> = {
+    ...system,
+    status: workspaceProductStatus(workspaceRoot, workspaceId),
+    name: config.workspace.name,
+  };
+  if (mode === 'metadata') {
+    return { kind: 'ready', metadata };
+  }
+  if (mode === 'list') {
+    let totalThreadCount = 0;
+    for (const page of readNativeProductPages(scope, 'thread')) {
+      totalThreadCount += page.length;
+    }
+    return { kind: 'ready', metadata, totalThreadCount };
+  }
+  const viewer = input.viewer;
+  if (!viewer) {
+    throw new Error(`Workspace product projection mode ${mode} requires viewer context.`);
+  }
+  const authoredPolicy = config.workspace.policy?.mediation ?? EMPTY_PROJECTION_POLICY_DOCUMENT;
+  const failClosedAllThreads =
+    viewer.policyUnavailable === true ||
+    (viewer.policy === null && viewer.hasPolicyProjection && authoredPolicy.statements.length > 0);
+  const effectivePolicy: PolicyDocumentV1 =
+    viewer.policy !== null ? viewer.policy : EMPTY_PROJECTION_POLICY_DOCUMENT;
+  const personalWorkspaceId = metadata.kind === 'personal' ? viewer.personalWorkspaceId : undefined;
+  const threadCache = new Map<string, z.infer<typeof ThreadSchema>>();
+  const getThreadInSnapshot = (targetWorkspaceId: string, threadId: string) => {
+    if (targetWorkspaceId !== workspaceId) {
+      throw new Error(`Thread not found: ${threadId}`);
+    }
+    const cached = threadCache.get(threadId);
+    if (cached) return cached;
+    const found = readNativeProduct(scope, 'thread', threadId);
+    if (!found) throw new Error(`Thread not found: ${threadId}`);
+    const parsed = ThreadSchema.parse(found.record);
+    if (parsed.owner.kind !== 'workspace' || parsed.owner.workspaceId !== workspaceId) {
+      throw new Error(`Thread not found: ${threadId}`);
+    }
+    threadCache.set(threadId, parsed);
+    return parsed;
+  };
+
+  const artifactOrigins = viewer.artifactOrigins ?? [];
+  const referencedArtifactThreadIds = new Set<string>();
+  for (const artifact of artifactOrigins) {
+    if (
+      artifact.originKind === 'turn-output' &&
+      artifact.originThreadId &&
+      artifact.threadId === artifact.originThreadId &&
+      artifact.turnId === artifact.originTurnId &&
+      !reviewArtifactIds.has(artifact.id)
+    ) {
+      referencedArtifactThreadIds.add(artifact.originThreadId);
+    }
+  }
+  const visibleArtifactThreadIds = new Set<string>();
+
+  type Ranked<T> = {
+    readonly primaryTs: string;
+    readonly threadUpdatedAt: string;
+    readonly threadId: string;
+    readonly tieIndex: number;
+    readonly value: T;
+  };
+  const compareRanked = <T>(left: Ranked<T>, right: Ranked<T>): number =>
+    compareCodeUnits(right.primaryTs, left.primaryTs) ||
+    compareCodeUnits(right.threadUpdatedAt, left.threadUpdatedAt) ||
+    compareCodeUnits(left.threadId, right.threadId) ||
+    left.tieIndex - right.tieIndex;
+
+  const recentThreads: z.infer<typeof ThreadSchema>[] = [];
+  const activeWork: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly status: z.infer<typeof TurnSchemaType>['status'];
+    readonly agentId: string | null;
+    readonly summary: string | null;
+    readonly updatedAt: string;
+  }>[] = [];
+  const recentCompletions: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly turnId: string;
+    readonly completedAt: string;
+    readonly artifactCount: number;
+    readonly summary: string | null;
+  }>[] = [];
+  const attentionNeeded: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly turnId: string;
+    readonly kind: 'approval' | 'question' | 'failed' | 'interrupted' | 'cancelled';
+    readonly itemId: string | null;
+    readonly summary: string;
+    readonly updatedAt: string;
+  }>[] = [];
+
+  const artifactsByThreadId = new Map<string, WorkspaceProjectionArtifactOriginInput[]>();
+  if (mode === 'dashboard') {
+    for (const artifact of artifactOrigins) {
+      if (
+        artifact.originKind === 'turn-output' &&
+        artifact.originThreadId &&
+        artifact.threadId === artifact.originThreadId &&
+        artifact.turnId === artifact.originTurnId &&
+        !reviewArtifactIds.has(artifact.id)
+      ) {
+        const list = artifactsByThreadId.get(artifact.originThreadId) ?? [];
+        list.push(artifact);
+        artifactsByThreadId.set(artifact.originThreadId, list);
+      }
+    }
+  }
+
+  const selectNewestOrigin = (
+    list: readonly WorkspaceProjectionArtifactOriginInput[]
+  ): WorkspaceProjectionArtifactOriginInput | null => {
+    let newest: WorkspaceProjectionArtifactOriginInput | null = null;
+    for (const item of list) {
+      if (newest === null || compareCodeUnits(item.updatedAt, newest.updatedAt) > 0) {
+        newest = item;
+      }
+    }
+    return newest;
+  };
+
+  let visibleThreadCount = 0;
+  if (!failClosedAllThreads)
+    for (const page of readNativeProductPages(scope, 'thread')) {
+      for (const row of page) {
+        const parsedThread = ThreadSchema.safeParse(row.record);
+        if (!parsedThread.success) continue;
+        const thread = parsedThread.data;
+        if (thread.parentThreadId) threadCache.set(thread.id, thread);
+        const visible = evaluateThreadVisibility({
+          thread,
+          workspaceId,
+          userId: viewer.userId,
+          administratorEligible: viewer.administratorEligible,
+          personalWorkspaceId,
+          policy: effectivePolicy,
+          operation: 'thread.read',
+          getThread: getThreadInSnapshot,
+        });
+        if (!visible) continue;
+        visibleThreadCount += 1;
+        if (referencedArtifactThreadIds.has(thread.id)) {
+          visibleArtifactThreadIds.add(thread.id);
+        }
+        if (mode !== 'dashboard') continue;
+
+        insertBoundedTop(
+          recentThreads,
+          thread,
+          10,
+          (left, right) =>
+            compareCodeUnits(right.updatedAt, left.updatedAt) || compareCodeUnits(left.id, right.id)
+        );
+
+        const turnsInAdmissionOrder: z.infer<typeof TurnSchemaType>[] = [];
+        for (const turnPage of readNativeThreadTurnPages(scope, thread.id)) {
+          for (const turnRow of turnPage) {
+            const history = readNativeTurnHistory(scope, turnRow.record.id as string);
+            if (!history) continue;
+            const parsedTurn = TurnSchema.parse(history.turn);
+            if (
+              workspaceIdForOwner(parsedTurn.owner) === workspaceId &&
+              parsedTurn.threadId === thread.id
+            ) {
+              turnsInAdmissionOrder.push(parsedTurn);
+            }
+          }
+        }
+        const turnIds = new Set(turnsInAdmissionOrder.map((turn) => turn.id));
+        const turns = [...turnsInAdmissionOrder].sort((left, right) =>
+          compareCodeUnits(left.startedAt ?? '', right.startedAt ?? '')
+        );
+        const items = turnsInAdmissionOrder.flatMap((turn) => turn.items);
+        const threadArtifacts = artifactsByThreadId.get(thread.id) ?? [];
+        const newestArtifact = selectNewestOrigin(threadArtifacts);
+        const title = thread.name ?? thread.preview ?? thread.id;
+
+        const activeTurn = [...turns]
+          .reverse()
+          .find((turn) => isRecoveryRewritableTurnStatus(turn.status));
+        if (activeTurn) {
+          const updatedAt = activeTurn.startedAt ?? thread.updatedAt;
+          insertBoundedTop(
+            activeWork,
+            {
+              primaryTs: updatedAt,
+              threadUpdatedAt: thread.updatedAt,
+              threadId: thread.id,
+              tieIndex: 0,
+              value: {
+                threadId: thread.id,
+                title,
+                status: activeTurn.status,
+                agentId: activeTurn.agentId ?? null,
+                summary: thread.preview ?? null,
+                updatedAt,
+              },
+            },
+            5,
+            compareRanked
+          );
+        }
+
+        let completionIndex = 0;
+        for (const turn of turns) {
+          if (turn.status === 'completed' && turn.completedAt) {
+            const turnArtifacts = threadArtifacts.filter((artifact) => artifact.turnId === turn.id);
+            const latestTurnArtifact = selectNewestOrigin(turnArtifacts) ?? newestArtifact;
+            insertBoundedTop(
+              recentCompletions,
+              {
+                primaryTs: turn.completedAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: completionIndex++,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: turn.id,
+                  completedAt: turn.completedAt,
+                  artifactCount: turnArtifacts.length,
+                  summary: latestTurnArtifact?.summary ?? thread.preview ?? null,
+                },
+              },
+              5,
+              compareRanked
+            );
+          }
+        }
+
+        let attentionAdded = false;
+        if (viewer.approvalDecisionAuthorized) {
+          const decidedApprovalIds = new Set(
+            items
+              .filter(
+                (
+                  item
+                ): item is Extract<z.infer<typeof ItemSchema>, { type: 'approval-decision' }> =>
+                  item.type === 'approval-decision'
+              )
+              .map((item) => item.approvalRequestId)
+          );
+          const pendingApproval = items.find(
+            (item): item is Extract<z.infer<typeof ItemSchema>, { type: 'approval-request' }> =>
+              item.type === 'approval-request' &&
+              item.status === 'completed' &&
+              !decidedApprovalIds.has(item.approvalRequestId) &&
+              workspaceIdForOwner(item.owner) === workspaceId &&
+              item.threadId === thread.id &&
+              turnIds.has(item.turnId)
+          );
+          if (pendingApproval) {
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: pendingApproval.createdAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: pendingApproval.turnId,
+                  kind: 'approval',
+                  itemId: pendingApproval.id,
+                  summary: pendingApproval.title,
+                  updatedAt: pendingApproval.createdAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+            attentionAdded = true;
+          }
+        }
+
+        if (!attentionAdded && viewer.turnDecisionAuthorized) {
+          const respondedQuestionIds = new Set(
+            items
+              .filter(
+                (
+                  item
+                ): item is Extract<z.infer<typeof ItemSchema>, { type: 'user-input-response' }> =>
+                  item.type === 'user-input-response'
+              )
+              .map((item) => item.userInputRequestId)
+          );
+          const pendingQuestion = items.find(
+            (item): item is Extract<z.infer<typeof ItemSchema>, { type: 'user-input-request' }> => {
+              if (item.type !== 'user-input-request') return false;
+              const questionIds = item.questions.map((question) => question.id);
+              return (
+                item.status === 'completed' &&
+                item.responsibleUserId === viewer.userId &&
+                !respondedQuestionIds.has(item.userInputRequestId) &&
+                !item.questions.some((question) => question.isSecret) &&
+                new Set(questionIds).size === questionIds.length &&
+                workspaceIdForOwner(item.owner) === workspaceId &&
+                item.threadId === thread.id &&
+                turnIds.has(item.turnId)
+              );
+            }
+          );
+          if (pendingQuestion) {
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: pendingQuestion.createdAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: pendingQuestion.turnId,
+                  kind: 'question',
+                  itemId: pendingQuestion.id,
+                  summary: pendingQuestion.prompt,
+                  updatedAt: pendingQuestion.createdAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+            attentionAdded = true;
+          }
+        }
+
+        if (!attentionAdded) {
+          const attentionTurn = [...turns]
+            .reverse()
+            .find((turn) => isSealedTurnTerminal(turn.status) && turn.status !== 'completed');
+          if (
+            attentionTurn &&
+            (attentionTurn.status === 'failed' ||
+              attentionTurn.status === 'interrupted' ||
+              attentionTurn.status === 'cancelled')
+          ) {
+            const updatedAt =
+              attentionTurn.completedAt ?? attentionTurn.startedAt ?? thread.updatedAt;
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: updatedAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: attentionTurn.id,
+                  kind: attentionTurn.status,
+                  itemId: null,
+                  summary:
+                    attentionTurn.error?.message ?? `${attentionTurn.status} turn needs review.`,
+                  updatedAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+          }
+        }
+      }
+    }
+
+  const visibleOutputArtifactIds: string[] = [];
+  for (const artifact of artifactOrigins) {
+    if (reviewArtifactIds.has(artifact.id)) continue;
+    if (artifact.originKind === 'imported') {
+      if (artifact.threadId === null && artifact.turnId === null) {
+        visibleOutputArtifactIds.push(artifact.id);
+      }
+      continue;
+    }
+    if (
+      artifact.originThreadId !== null &&
+      artifact.threadId === artifact.originThreadId &&
+      artifact.turnId === artifact.originTurnId &&
+      visibleArtifactThreadIds.has(artifact.originThreadId)
+    ) {
+      visibleOutputArtifactIds.push(artifact.id);
+    }
+  }
+
+  return {
+    kind: 'ready',
+    metadata,
+    visibleThreadCount,
+    visibleOutputArtifactIds,
+    ...(mode === 'dashboard'
+      ? {
+          dashboard: {
+            recentThreads,
+            activeWork: activeWork.map((entry) => entry.value),
+            recentCompletions: recentCompletions.map((entry) => entry.value),
+            attentionNeeded: attentionNeeded.map((entry) => entry.value),
+          },
+        }
+      : {}),
+  };
 }

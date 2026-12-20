@@ -20,7 +20,6 @@ import {
   readWorkspaceMembershipSnapshotInWorker,
   reconcileRestoredWorkspaceMembershipInDb,
   registerWorkspaceMembershipNativeWorker,
-  scanWorkspaceMembershipsInWorker,
   seedMovedWorkspaceMembershipInDb,
 } from '../auth/workspace-membership-native.js';
 
@@ -369,7 +368,6 @@ function replay(
       command:
         | 'user.disable'
         | 'workspace.retire-quarantined'
-        | 'workspace.membership.query'
         | 'workspace.membership.reconcile-restore'
         | 'workspace.membership.seed-move';
     }
@@ -414,80 +412,6 @@ export function applyControlCoreSharing(
   value: ControlCoreSharing
 ): ControlCoreSharingResult {
   const input = ControlCoreSharingSchema.parse(value);
-  if (input.command === 'workspace.membership.query') {
-    if (input.mode === 'workspace' && !input.targetWorkspaceId)
-      throw new ControlProductPreconditionError();
-    const toWire = (snapshot: {
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly generation: number;
-      readonly members: readonly {
-        readonly workspace_id: string;
-        readonly user_id: string;
-        readonly status: 'active' | 'removed';
-        readonly invitation_id: string | null;
-        readonly joined_at: string;
-        readonly removed_at: string | null;
-        readonly revision: number;
-        readonly created_at: string;
-        readonly updated_at: string;
-      }[];
-      readonly invitations: readonly {
-        readonly invitation_id: string;
-        readonly workspace_id: string;
-        readonly invitee_user_id: string;
-        readonly inviter_user_id: string;
-        readonly status: 'pending' | 'accepted' | 'declined' | 'revoked';
-        readonly expires_at: string;
-        readonly accepted_at: string | null;
-        readonly declined_at: string | null;
-        readonly revoked_at: string | null;
-        readonly revision: number;
-        readonly created_at: string;
-        readonly updated_at: string;
-      }[];
-    }) => ({
-      dataRoot: snapshot.dataRoot,
-      workspaceId: snapshot.workspaceId,
-      generation: snapshot.generation,
-      members: [...snapshot.members],
-      invitations: [...snapshot.invitations],
-    });
-    if (input.mode === 'workspace' && input.targetWorkspaceId) {
-      const registry = getWorkspaceRegistryFact(db, input.targetWorkspaceId);
-      const lifecycle = registry
-        ? readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId)
-        : undefined;
-      const snapshot =
-        lifecycle &&
-        (lifecycle.state === 'active' ||
-          lifecycle.state === 'archiving' ||
-          lifecycle.state === 'archived') &&
-        lifecycle.generation !== null
-          ? readWorkspaceMembershipSnapshotInWorker(
-              db.dataRoot,
-              input.targetWorkspaceId,
-              lifecycle.generation,
-              {
-                ...input.selection,
-                memberUserIds: [...(input.selection.memberUserIds ?? []), lifecycle.ownerId],
-              }
-            )
-          : null;
-      return { kind: 'membership-snapshots', value: snapshot ? [toWire(snapshot)] : [] };
-    }
-    const { snapshots, nextWorkspaceId } = scanWorkspaceMembershipsInWorker(
-      db.sqlite,
-      db.dataRoot,
-      input.selection,
-      input.afterWorkspaceId
-    );
-    return {
-      kind: 'membership-snapshots',
-      value: snapshots.map(toWire),
-      ...(nextWorkspaceId && { nextWorkspaceId }),
-    };
-  }
   assertControlProductWriter(db.sqlite);
   if (input.command === 'workspace.membership.reconcile-restore') {
     const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
@@ -707,7 +631,7 @@ export function applyControlCoreSharing(
   ) => buildWorkspaceSharingReceipt(workspaceId, actorId, workspaceInput);
   let result: Exclude<
     ControlCoreSharingResult,
-    { kind: 'user' | 'retirement' | 'membership-snapshots' | 'membership-reconciled' }
+    { kind: 'user' | 'retirement' | 'membership-reconciled' }
   >;
   switch (command) {
     case 'workspace.invitation.create': {

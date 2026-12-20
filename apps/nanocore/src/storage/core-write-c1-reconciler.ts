@@ -919,6 +919,9 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   }
 }
 
+/** Maximum concurrent ordinary snapshot reads admitted by the client before returning `reader-pool-exhausted`. */
+export const CORE_WRITE_READ_CLIENT_MAX_ORDINARY_INFLIGHT = 64;
+
 /**
  * Dedicated off-Main bounded WAL snapshot read worker bridge (W6).
  * Kept outside `control-store-worker-client.ts` so the writer client maintains its single `.postMessage(` site (D1-W11-2).
@@ -927,6 +930,7 @@ export class CoreWriteC1ReadWorkerClient {
   private worker: Worker | null = null;
   private stopping = false;
   private nextId = 0;
+  private inFlightOrdinaryReads = 0;
   private readonly pending = new Map<
     number,
     {
@@ -937,7 +941,8 @@ export class CoreWriteC1ReadWorkerClient {
   private readonly registered = new Map<string, OpeningGeneration>();
 
   constructor(
-    private readonly postToWorker: (worker: Worker, message: CoreWriteReadWorkerRequest) => void
+    private readonly postToWorker: (worker: Worker, message: CoreWriteReadWorkerRequest) => void,
+    private readonly maxInFlightOrdinaryReads: number = CORE_WRITE_READ_CLIENT_MAX_ORDINARY_INFLIGHT
   ) {}
 
   private ensureWorker(): Worker {
@@ -1103,6 +1108,14 @@ export class CoreWriteC1ReadWorkerClient {
     peers: readonly import('./nanohost-core-reads.js').VerifiedReadOpening[] = [],
     cut?: RetainedReadCut
   ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
+    if (this.inFlightOrdinaryReads >= this.maxInFlightOrdinaryReads) {
+      return {
+        state: 'unavailable',
+        kind: 'reader-pool-exhausted',
+        reason: `Bounded read client exceeded max in-flight ordinary reads (${this.maxInFlightOrdinaryReads}).`,
+      };
+    }
+    this.inFlightOrdinaryReads += 1;
     try {
       for (const peerOpening of peers) {
         const peer = await this.ensureRegistered(peerOpening, request.deadline, signal);
@@ -1178,6 +1191,8 @@ export class CoreWriteC1ReadWorkerClient {
         kind: 'recovery-required',
         reason: error instanceof Error ? error.message : 'Bounded read worker failed.',
       };
+    } finally {
+      this.inFlightOrdinaryReads -= 1;
     }
   }
 

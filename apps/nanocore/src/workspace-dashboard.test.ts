@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { applyEdits, modify } from 'jsonc-parser';
-import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -13,9 +13,11 @@ import { ProviderRegistry } from './providers/registry.js';
 import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import { readPendingRequest, validateCanonicalLoad } from './runtime/pending-requests.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import * as dbModule from './storage/db.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
+import * as workspaceFileRecords from './storage/workspace-file-records.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
@@ -689,6 +691,134 @@ describe('workspace dashboard app API', () => {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
     }
+  });
+
+  it('MT-05: folds multi-page (>128) private/public visibility and preserves list vs viewer counts with zero Main page prepares', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-mt05-multipage-'));
+    let coreDb: ReturnType<typeof openCoreDb> | undefined;
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(dataRoot);
+      if (coreDb?.sqlite.open) coreDb.sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    const store = await createDemoStore({ dataRoot });
+    coreDb = openCoreDb(dataRoot);
+    ensureLocalUser(coreDb);
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const otherUserId = testEntityId('usr', 905);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: FIXTURE_LOCAL_USER_ID, workspaceId });
+
+    const baselineThreads = store.listThreads(workspaceId).length;
+    const publicCount = 70;
+    const ownPrivateCount = 35;
+    const otherPrivateCount = 30;
+    // Total > 128 forces multi-page folding across 128-row readNativeProductPages cuts in the read worker.
+    for (let i = 0; i < publicCount; i += 1) {
+      await store.createThread(
+        workspaceId,
+        `Public thread ${String(i).padStart(3, '0')}`,
+        undefined,
+        'conversation',
+        { visibility: 'workspace' }
+      );
+    }
+    for (let i = 0; i < ownPrivateCount; i += 1) {
+      await store.createThread(
+        workspaceId,
+        `Own private ${String(i).padStart(3, '0')}`,
+        undefined,
+        i === 0 ? 'conversation' : 'administration',
+        { visibility: 'private', privateOwnerUserId: FIXTURE_LOCAL_USER_ID }
+      );
+    }
+    for (let i = 0; i < otherPrivateCount; i += 1) {
+      await store.createThread(
+        workspaceId,
+        `Other private ${String(i).padStart(3, '0')}`,
+        undefined,
+        i === 0 ? 'conversation' : 'administration',
+        { visibility: 'private', privateOwnerUserId: otherUserId }
+      );
+    }
+    const expectedTotalThreads =
+      baselineThreads + publicCount + ownPrivateCount + otherPrivateCount;
+    const expectedVisibleThreads = baselineThreads + publicCount + ownPrivateCount;
+    expect(expectedTotalThreads).toBeGreaterThan(128);
+
+    const app = createApp({
+      auth: {
+        api: { getSession: async () => ({ user: { id: FIXTURE_LOCAL_USER_ID } }) },
+        handler: async () => new Response(null, { status: 404 }),
+      },
+      coreDb,
+      dataRoot,
+      mode: 'server',
+      store,
+    });
+    // Let one-time createApp startup boot settle before observing serving requests.
+    const warmup = await app.request(...operationRequest('workspace.list', {}));
+    expect(warmup.status).toBe(200);
+
+    const pagesSpy = vi.spyOn(workspaceFileRecords, 'readNativeProductPages');
+    const productSpy = vi.spyOn(workspaceFileRecords, 'readNativeProduct');
+    const openWsDbSpy = vi.spyOn(dbModule, 'openAdmittedWorkspaceReadDb');
+    const getWorkspaceSpy = vi.spyOn(store, 'getWorkspace');
+    const listThreadsSpy = vi.spyOn(store, 'listThreads');
+    const listTurnsSpy = vi.spyOn(store, 'listThreadTurns');
+
+    const listResponse = await app.request(...operationRequest('workspace.list', {}));
+    expect(listResponse.status).toBe(200);
+    const listBody = (await listResponse.json()) as {
+      items: Array<{ workspace: { id: string; counts: { threadCount: number } } }>;
+    };
+    const listedWorkspace = listBody.items.find((item) => item.workspace.id === workspaceId);
+    expect(listedWorkspace?.workspace.counts.threadCount).toBe(expectedTotalThreads);
+
+    const readResponse = await app.request(...operationRequest('workspace.read', { workspaceId }));
+    expect(readResponse.status).toBe(200);
+    const readBody = (await readResponse.json()) as { counts: { threadCount: number } };
+    expect(readBody.counts.threadCount).toBe(expectedVisibleThreads);
+
+    const dashboardResponse = await app.request(
+      ...operationRequest('workspace.dashboard', { workspaceId })
+    );
+    expect(dashboardResponse.status).toBe(200);
+    const dashboardBody = (await dashboardResponse.json()) as {
+      counts: { threadCount: number };
+      workspace: { counts: { threadCount: number } };
+      recentThreads: Array<{
+        id: string;
+        updatedAt: string;
+        visibility: string;
+        privateOwnerUserId?: string;
+      }>;
+    };
+    expect(dashboardBody.counts.threadCount).toBe(expectedVisibleThreads);
+    expect(dashboardBody.workspace.counts.threadCount).toBe(expectedVisibleThreads);
+    expect(dashboardBody.recentThreads).toHaveLength(10);
+    for (const thread of dashboardBody.recentThreads) {
+      expect(
+        thread.visibility === 'workspace' || thread.privateOwnerUserId === FIXTURE_LOCAL_USER_ID
+      ).toBe(true);
+    }
+    for (let i = 1; i < dashboardBody.recentThreads.length; i += 1) {
+      expect(
+        dashboardBody.recentThreads[i - 1]!.updatedAt >= dashboardBody.recentThreads[i]!.updatedAt
+      ).toBe(true);
+    }
+
+    const resourcesResponse = await app.request(
+      ...operationRequest('workspace.resources', { workspaceId })
+    );
+    expect(resourcesResponse.status).toBe(200);
+
+    expect(pagesSpy).not.toHaveBeenCalled();
+    expect(productSpy).not.toHaveBeenCalled();
+    expect(openWsDbSpy).not.toHaveBeenCalled();
+    expect(getWorkspaceSpy).not.toHaveBeenCalled();
+    expect(listThreadsSpy).not.toHaveBeenCalled();
+    expect(listTurnsSpy).not.toHaveBeenCalled();
   });
 });
 

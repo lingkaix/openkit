@@ -25,6 +25,7 @@ import {
   isCoreWriteWireBarrierMessage,
   isCoreWriteWireCommandRequest,
 } from './control-store-worker-protocol.js';
+import { CoreWriteC1ReadWorkerClient } from './core-write-c1-reconciler.js';
 import { createCoreWriteReadWorkerState } from './core-write-c2a-read-worker.js';
 import {
   createCommandDecisionCell,
@@ -39,7 +40,12 @@ import type {
   CoreWriteWireCommandEnvelope,
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
-import { observeCoreWriteEntry } from './core-write-test-points.js';
+import {
+  type CoreWriteEntryRuntimeObservation,
+  observeCoreWriteEntry,
+  observeCoreWriteEntryRuntime,
+  readCoreWriteEntryQueueSnapshot,
+} from './core-write-test-points.js';
 import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host } from './core-write-witness-host.fixture.js';
@@ -1324,6 +1330,174 @@ describe('Lane C2a — Real control-store-worker thread (v101 envelopes, barrier
     } finally {
       locker.exec('ROLLBACK');
       locker.close();
+    }
+  });
+});
+
+describe('MT-03 — bounded read client ordinary cap, readback bypass, opening mismatch, and read-only runtime seam', () => {
+  it('enforces client-side ordinary in-flight cap while letting readProductReadback bypass saturation', async () => {
+    const dir = makeTempDir('mt03-read-cap-');
+    const dbPath = join(dir, 'core.sqlite');
+    const sqlite = new Database(dbPath);
+    sqlite.exec('CREATE TABLE t (id TEXT PRIMARY KEY)');
+    sqlite.close();
+
+    const posted: Array<{ readonly kind: string; readonly id: number }> = [];
+    const heldOrdinary: Array<{
+      readonly worker: Worker;
+      readonly id: number;
+    }> = [];
+    const readClient = new CoreWriteC1ReadWorkerClient((worker, message) => {
+      posted.push({ kind: message.kind, id: message.id });
+      if (message.kind === 'read-snapshot') {
+        heldOrdinary.push({ worker, id: message.id });
+        return;
+      }
+      worker.postMessage(message);
+    }, 2);
+
+    const opening = {
+      databaseKey: `core:${dbPath}`,
+      path: dbPath,
+      openingGeneration: 1 as OpeningGeneration,
+      dataRoot: dir,
+    };
+    const makeRead = () =>
+      readClient.readSnapshot(opening, {
+        commandClass: 'read',
+        databaseKey: opening.databaseKey,
+        expectedOpeningGeneration: opening.openingGeneration,
+        queryName: 'core.registered-workspace-ids',
+        params: {},
+        deadline: deadlineFromTimeoutMs(5_000),
+      });
+
+    try {
+      // Saturate the 2-slot client ordinary-read cap.
+      const r1 = makeRead();
+      const r2 = makeRead();
+      const r3 = await makeRead();
+      expect(r3).toMatchObject({
+        state: 'unavailable',
+        kind: 'reader-pool-exhausted',
+      });
+
+      // Even while ordinary reads are saturated, product readback bypasses the ordinary cap.
+      const readback = await readClient.readProductReadback({
+        opening,
+        databaseKey: opening.databaseKey,
+        originalKey: { kind: 'business-key', scope: 'core', key: 'mt03-bypass' },
+        inputDigest: 'sha256:00',
+        writerRealEndObserved: true,
+        deadline: deadlineFromTimeoutMs(5_000),
+      });
+      expect(readback.originalKey.key).toBe('mt03-bypass');
+      expect(posted.some((m) => m.kind === 'read-product-readback')).toBe(true);
+      expect(posted.filter((m) => m.kind === 'read-snapshot').length).toBeLessThanOrEqual(2);
+
+      // Shut down the read worker to settle held ordinary flights and verify clean release.
+      await readClient.shutdown();
+      const [res1, res2] = await Promise.all([r1, r2]);
+      expect(res1.state).toBe('unavailable');
+      expect(res2.state).toBe('unavailable');
+    } finally {
+      await readClient.shutdown();
+    }
+  });
+
+  it('rejects core.workspace-authority-read when the opening generation swaps', () => {
+    const dir = makeTempDir('mt03-gen-swap-');
+    ensureLayout(dir);
+    const core = openCoreDb(dir);
+    applyMigrations(core);
+    const corePath = core.sqlite.name;
+    core.sqlite.close();
+
+    const st = statSync(corePath, { bigint: true });
+    const identity = `${st.dev}:${st.ino}`;
+    const state = createCoreWriteReadWorkerState();
+    const databaseKey = `core:${corePath}`;
+    state.handleMessage({
+      kind: 'read-register-opening',
+      id: 1,
+      opening: {
+        databaseKey,
+        path: corePath,
+        identity,
+        openingGeneration: 2 as OpeningGeneration,
+        dataRoot: dir,
+      },
+    });
+    const staleReply = state.handleMessage({
+      kind: 'read-snapshot',
+      id: 2,
+      peers: [],
+      request: {
+        commandClass: 'read',
+        databaseKey,
+        expectedOpeningGeneration: 1 as OpeningGeneration,
+        queryName: 'core.workspace-authority-read',
+        params: { mode: 'all', selection: {} },
+        deadline: deadlineFromTimeoutMs(5_000),
+      },
+    });
+    expect(staleReply.kind).toBe('read-snapshot-reply');
+    if (staleReply.kind === 'read-snapshot-reply') {
+      expect(staleReply.result).toMatchObject({
+        state: 'unavailable',
+        kind: 'opening-mismatch',
+      });
+    }
+  });
+
+  it('observes real entry queue peaks, lazy host startup, and host exit via read-only runtime test points', async () => {
+    const dir = makeTempDir('mt03-runtime-seam-');
+    ensureLayout(dir);
+    const core = openCoreDb(dir);
+    applyMigrations(core);
+    const corePath = core.sqlite.name;
+    core.sqlite.close();
+
+    await shutdownControlStoreWorkerClient();
+    const events: CoreWriteEntryRuntimeObservation[] = [];
+    const dispose = observeCoreWriteEntryRuntime((event) => {
+      events.push(event);
+    });
+    try {
+      const client = getControlStoreWorkerClient();
+      const initial = readCoreWriteEntryQueueSnapshot();
+      expect(initial).not.toBeNull();
+      expect(Object.isFrozen(initial)).toBe(true);
+      expect(initial!.liveHosts).toEqual([]);
+
+      await client.open({
+        database: `core:${corePath}`,
+        path: corePath,
+        dataRoot: dir,
+        create: false,
+        initialize: 'core',
+        productOwner: { kind: 'server' },
+      });
+
+      const afterOpen = readCoreWriteEntryQueueSnapshot();
+      expect(afterOpen).not.toBeNull();
+      expect(afterOpen!.liveHosts.length).toBeGreaterThanOrEqual(1);
+      expect(events.some((e) => e.kind === 'host-started' && e.threadId > 0)).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.kind === 'queue-sample' &&
+            (e.pendingNativeRequests > 0 || e.outstandingTotal > 0 || e.totalInputBytes > 0)
+        )
+      ).toBe(true);
+      expect(events.every((e) => Object.isFrozen(e))).toBe(true);
+
+      await shutdownControlStoreWorkerClient();
+      expect(events.some((e) => e.kind === 'host-exited')).toBe(true);
+      expect(readCoreWriteEntryQueueSnapshot()).toBeNull();
+    } finally {
+      dispose();
+      await shutdownControlStoreWorkerClient();
     }
   });
 });

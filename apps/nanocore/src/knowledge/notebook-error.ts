@@ -13,9 +13,10 @@ export class NotebookError extends Error {
     /** Native validation codes only; transient feedback, never authored text or publication authority. */
     readonly diagnostics?: readonly string[],
     /** Transient author feedback, ordered and bounded independently of generic codes. */
-    readonly linkDiagnostics?: readonly NotebookLinkDiagnostic[]
+    readonly linkDiagnostics?: readonly NotebookLinkDiagnostic[],
+    options?: ErrorOptions
   ) {
-    super(`Notebook ${code.replaceAll('_', ' ')}.`);
+    super(`Notebook ${code.replaceAll('_', ' ')}.`, options);
     this.linkDiagnostics = linkDiagnostics
       ?.slice()
       .sort((left, right) => (left.pageId < right.pageId ? -1 : left.pageId > right.pageId ? 1 : 0))

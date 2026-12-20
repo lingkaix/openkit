@@ -1,7 +1,10 @@
 import { resolve } from 'node:path';
 import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
-import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
+import {
+  resolveWorkspaceAuthoritySnapshot,
+  type WorkspaceMembershipSnapshot,
+} from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import { type CoreDb, openCoreReadDb, readWorkspaceLifecycle } from './db.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
@@ -16,6 +19,10 @@ import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 export function quickChatWorkspaceIdForUser(userId: string, dataRoot?: string | null): string {
   const initialId = deriveEntityId('ws', ['quick_chat', userId]);
   if (!dataRoot) return initialId;
+  const authority = resolveWorkspaceAuthoritySnapshot(dataRoot);
+  if (authority && Object.hasOwn(authority.users, userId)) {
+    return WorkspaceIdSchema.parse(authority.users[userId]!.personalWorkspaceId ?? initialId);
+  }
   const core = openCoreReadDb(dataRoot);
   try {
     return resolvePersonalWorkspaceIdInDb(core, userId);

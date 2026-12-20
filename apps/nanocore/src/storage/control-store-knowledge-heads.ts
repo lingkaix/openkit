@@ -89,6 +89,34 @@ export function decodeControlKnowledgeHead(record: unknown): ControlKnowledgeHea
   return head;
 }
 
+/** Validates one raw `knowledge_notebook_heads` row from either direct WorkspaceDb or read-worker snapshot. */
+export function decodeControlKnowledgeHeadRow(
+  workspaceId: string,
+  knowledgeBaseId: string,
+  row:
+    | {
+        readonly workspaceId: string;
+        readonly knowledgeBaseId: string;
+        readonly recordJson: string;
+        readonly unambiguous: number;
+      }
+    | null
+    | undefined
+): ControlKnowledgeHead | null {
+  if (!row) return null;
+  if (row.unambiguous !== 1) throw new TypeError('Workspace Knowledge head has ambiguous core.');
+  const head = readRetainedV1(JSON.parse(row.recordJson), decodeControlKnowledgeHead);
+  if (
+    row.workspaceId !== workspaceId ||
+    row.knowledgeBaseId !== knowledgeBaseId ||
+    head.workspaceId !== workspaceId ||
+    head.knowledgeBaseId !== knowledgeBaseId
+  ) {
+    throw new TypeError('Workspace Knowledge head has inconsistent ownership.');
+  }
+  return head;
+}
+
 /**
  * Reads both selected heads from one row without consulting a Git ref or authored YAML.
  *
@@ -116,18 +144,18 @@ export function readControlKnowledgeHead(
     .get(knowledgeBaseId) as
     | { workspace_id: string; knowledge_base_id: string; record_json: string; unambiguous: number }
     | undefined;
-  if (!row) return null;
-  if (row.unambiguous !== 1) throw new TypeError('Workspace Knowledge head has ambiguous core.');
-  const head = readRetainedV1(JSON.parse(row.record_json), decodeControlKnowledgeHead);
-  if (
-    row.workspace_id !== db.workspaceId ||
-    row.knowledge_base_id !== knowledgeBaseId ||
-    head.workspaceId !== db.workspaceId ||
-    head.knowledgeBaseId !== knowledgeBaseId
-  ) {
-    throw new TypeError('Workspace Knowledge head has inconsistent ownership.');
-  }
-  return head;
+  return decodeControlKnowledgeHeadRow(
+    db.workspaceId,
+    knowledgeBaseId,
+    row
+      ? {
+          workspaceId: row.workspace_id,
+          knowledgeBaseId: row.knowledge_base_id,
+          recordJson: row.record_json,
+          unambiguous: row.unambiguous,
+        }
+      : null
+  );
 }
 
 /**

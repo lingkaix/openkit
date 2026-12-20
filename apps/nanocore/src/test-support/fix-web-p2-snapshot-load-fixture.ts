@@ -41,6 +41,7 @@ export interface SnapshotLoadListFixture {
       >
     >
   >;
+  closeMainCoreDb(): void;
   dispose(): Promise<void>;
 }
 
@@ -173,6 +174,10 @@ export async function createSnapshotLoadListFixture(): Promise<SnapshotLoadListF
     throw new Error('Workspace creation or invitation registered a synchronous membership reader.');
   }
 
+  const closeMainCoreDb = () => {
+    coreDb.sqlite.close();
+  };
+
   return {
     dataRoot,
     ownerActor,
@@ -183,9 +188,10 @@ export async function createSnapshotLoadListFixture(): Promise<SnapshotLoadListF
     sharedWorkspace,
     memberWorkspace,
     invoke,
+    closeMainCoreDb,
     async dispose() {
       await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
+      closeMainCoreDb();
       rmSync(dataRoot, { recursive: true, force: true });
     },
   };

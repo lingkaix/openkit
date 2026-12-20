@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import {
@@ -144,6 +145,7 @@ export class KnowledgeNotebook {
     >;
     readonly blobs: Map<string, string>;
   };
+  private rootVerifiedAsync = false;
 
   constructor(input: {
     readonly repositoryPath: string;
@@ -601,9 +603,9 @@ export class KnowledgeNotebook {
       repositoryPath: this.repositoryPath,
       ...(this.selectedRevision ? { selectedRevision: this.selectedRevision } : {}),
     });
-    let root: ReturnType<typeof lstatSync>;
+    let root: Awaited<ReturnType<typeof lstat>>;
     try {
-      root = lstatSync(this.repositoryPath);
+      root = await lstat(this.repositoryPath);
     } catch {
       throw new NotebookError('recovery_required');
     }
@@ -620,7 +622,7 @@ export class KnowledgeNotebook {
       )
         throw new NotebookError('recovery_required');
       prepared.preparedReads = inventory;
-      prepared.assertPreparedRoot();
+      await prepared.assertPreparedRootAsync();
       return prepared;
     }
     prepared.preparedReads = {
@@ -684,19 +686,61 @@ export class KnowledgeNotebook {
 
   /** The same pathname must still denote the physical root that supplied prepared immutable bytes. */
   private assertPreparedRoot(): void {
-    if (!this.preparedReads) return;
+    if (!this.preparedReads || this.rootVerifiedAsync) return;
     try {
       const root = lstatSync(this.repositoryPath);
-      if (
-        !root.isDirectory() ||
-        root.isSymbolicLink() ||
-        root.dev !== this.preparedReads.device ||
-        root.ino !== this.preparedReads.inode
-      )
-        throw new Error('root changed');
+      this.assertPreparedRootStat(root);
     } catch {
       throw new NotebookError('recovery_required');
     }
+  }
+
+  private assertPreparedRootStat(root: {
+    readonly dev: number;
+    readonly ino: number;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+  }): void {
+    if (
+      !this.preparedReads ||
+      !root.isDirectory() ||
+      root.isSymbolicLink() ||
+      root.dev !== this.preparedReads.device ||
+      root.ino !== this.preparedReads.inode
+    ) {
+      throw new NotebookError('recovery_required');
+    }
+  }
+
+  /** Asynchronously verifies the prepared repository root without synchronous stat on Main (MT-04). */
+  async assertPreparedRootAsync(): Promise<void> {
+    if (!this.preparedReads) return;
+    try {
+      const root = await lstat(this.repositoryPath);
+      this.assertPreparedRootStat(root);
+    } catch (error) {
+      if (error instanceof NotebookError) throw error;
+      throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+        cause: error,
+      });
+    }
+  }
+
+  /** Returns a fresh notebook handle bound to a just-verified async repository stat for one synchronous projection. */
+  withVerifiedPreparedRoot(root: {
+    readonly dev: number;
+    readonly ino: number;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+  }): KnowledgeNotebook {
+    this.assertPreparedRootStat(root);
+    const verified = new KnowledgeNotebook({
+      repositoryPath: this.repositoryPath,
+      ...(this.selectedRevision ? { selectedRevision: this.selectedRevision } : {}),
+    });
+    if (this.preparedReads) verified.preparedReads = this.preparedReads;
+    verified.rootVerifiedAsync = true;
+    return verified;
   }
 
   /** Git selects the published commit. A synchronous callback may only reuse it while the same ref is in place. */

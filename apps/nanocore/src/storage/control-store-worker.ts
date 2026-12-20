@@ -8833,28 +8833,6 @@ function receive(value: unknown, privateResultPort = false): void {
       respondEarly(failure(valueReq.id, code));
       return;
     }
-    if (
-      valueReq.operation === 'core-sharing' &&
-      valueReq.input.command === 'workspace.membership.query'
-    ) {
-      flush(owner);
-      if (owner.poisoned) {
-        respondEarly(failure(valueReq.id, 'unavailable'));
-        return;
-      }
-      if (owner.scopeDb?.scope !== 'core') {
-        respondEarly(failure(valueReq.id, 'precondition'));
-        return;
-      }
-      respondEarly({
-        version: CONTROL_WORKER_VERSION,
-        id: valueReq.id,
-        status: 'ok',
-        operation: 'core-sharing',
-        result: applyControlCoreSharing(owner.scopeDb, valueReq.input),
-      });
-      return;
-    }
     const value = valueReq;
     if (
       value.operation === 'write' ||

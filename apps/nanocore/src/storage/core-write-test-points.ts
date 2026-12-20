@@ -8,18 +8,26 @@ import {
   type CoreWriteDecisionTransitionEvent,
   type CoreWriteDecisionTransitionState,
   type CoreWriteEntryObservation,
+  type CoreWriteEntryQueueSnapshot,
+  type CoreWriteEntryRuntimeObservation,
+  type CoreWriteHostIdentitySnapshot,
   type CoreWriteWorkerCounters,
   isFrozenPayloadRetainedInternal,
+  readCoreWriteEntryQueueSnapshotInternal,
   readCoreWriteWorkerCountersInternal,
   resetCoreWriteWorkerCountersInternal,
   subscribeCoreWriteDecisionTransitions,
   subscribeCoreWriteEntryObserver,
+  subscribeCoreWriteEntryRuntimeObserver,
 } from './core-write-test-seams.js';
 
 export type {
   CoreWriteDecisionTransitionEvent,
   CoreWriteDecisionTransitionState,
   CoreWriteEntryObservation,
+  CoreWriteEntryQueueSnapshot,
+  CoreWriteEntryRuntimeObservation,
+  CoreWriteHostIdentitySnapshot,
   CoreWriteWorkerCounters,
 };
 
@@ -70,4 +78,22 @@ export function armFrozenPayloadRetention(): () => void {
  */
 export function isFrozenPayloadRetained(originalKey: CoreWriteOriginalKey): boolean {
   return isFrozenPayloadRetainedInternal(originalKey);
+}
+
+/**
+ * Observes immutable plain-data entry queue/backing scalar transitions and writer host lifecycle
+ * transitions (`host-started`, `host-exited`), including lazily started workers. Returns a disposer.
+ */
+export function observeCoreWriteEntryRuntime(
+  listener: (event: CoreWriteEntryRuntimeObservation) => void
+): () => void {
+  return subscribeCoreWriteEntryRuntimeObserver(listener);
+}
+
+/**
+ * Reads an immutable plain-data snapshot of current entry queue/backing totals and live writer
+ * host identities (`hostIndex`, `hostIncarnation`, `threadId`), or `null` when no entry is active.
+ */
+export function readCoreWriteEntryQueueSnapshot(): CoreWriteEntryQueueSnapshot | null {
+  return readCoreWriteEntryQueueSnapshotInternal();
 }

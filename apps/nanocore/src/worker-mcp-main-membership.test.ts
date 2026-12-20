@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { hasRegisteredWorkspaceMembershipReader } from './auth/workspace-membership-context.js';
 import { closeRetrievalServices } from './retrieval-service.js';
 import { OPENKIT_WORK_MCP_ID } from './runtime/openkit-work-mcp.js';
@@ -128,13 +128,22 @@ describe('worker-mcp-routes Main-thread Workspace membership loading', () => {
   it('keeps unavailable Workspace membership as a fail-closed refusal on tools/call even for a deployment administrator', async () => {
     const fixture = await createMainThreadMcpFixture({ memberKind: 'admin' });
     const client = getControlStoreWorkerClient();
-    const originalCoreSharing = client.coreSharing.bind(client);
-    client.coreSharing = async (database, input) => {
-      if (input.command === 'workspace.membership.query') {
-        return { kind: 'membership-snapshots', value: [] };
+    const originalReadCore = client.readCoreSnapshotAtRoot.bind(client);
+    const spy = vi.spyOn(client, 'readCoreSnapshotAtRoot').mockImplementation((async (
+      dataRoot: string,
+      queryName: Parameters<typeof client.readCoreSnapshotAtRoot>[1],
+      params: Parameters<typeof client.readCoreSnapshotAtRoot>[2],
+      timeoutMs?: number
+    ) => {
+      if (queryName === 'core.workspace-authority-read') {
+        const reply = await originalReadCore(dataRoot, queryName, params, timeoutMs);
+        if (reply.state === 'value') {
+          return { ...reply, value: { snapshots: [] } };
+        }
+        return reply;
       }
-      return await originalCoreSharing(database, input);
-    };
+      return await originalReadCore(dataRoot, queryName, params, timeoutMs);
+    }) as typeof client.readCoreSnapshotAtRoot);
     try {
       expect(hasRegisteredWorkspaceMembershipReader()).toBe(false);
 
@@ -163,7 +172,7 @@ describe('worker-mcp-routes Main-thread Workspace membership loading', () => {
       );
       expect(fixture.captureArtifact).not.toHaveBeenCalled();
     } finally {
-      client.coreSharing = originalCoreSharing;
+      spy.mockRestore();
       fixture.close();
     }
   });

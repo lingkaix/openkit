@@ -63,27 +63,42 @@ async function execute(dataRoot: string, request: MembershipMainRequest) {
   const selector = { mode: 'workspace', workspaceId, memberUserIds: [userId] } as const;
   const readRole = () => resolveWorkspaceMembershipRelation(core, workspaceId, userId);
   const client = getControlStoreWorkerClient();
-  const sharing = client.coreSharing.bind(client);
+  const originalReadCore = client.readCoreSnapshotAtRoot;
   const failure = new Error('Injected refusal of the exact Workspace membership query.');
   let failNext = false;
   let injected = false;
   let requests = 0;
   const generations: number[] = [];
-  client.coreSharing = async (...args) => {
-    if (args[1].command !== 'workspace.membership.query') return await sharing(...args);
-    if (args[1].targetWorkspaceId !== workspaceId)
+  const forwardReadCore = originalReadCore as (
+    root: string,
+    queryName: string,
+    params: unknown,
+    timeoutMs?: number
+  ) => Promise<{ state: string; value?: unknown }>;
+  (client as { readCoreSnapshotAtRoot: typeof originalReadCore }).readCoreSnapshotAtRoot = (async (
+    root: string,
+    queryName: string,
+    params: unknown,
+    timeoutMs?: number
+  ) => {
+    if (queryName !== 'core.workspace-authority-read') {
+      return await forwardReadCore(root, queryName, params, timeoutMs);
+    }
+    const input = params as { targetWorkspaceId?: string };
+    if (input.targetWorkspaceId !== workspaceId)
       throw new Error('Membership query selected a different Workspace.');
     requests += 1;
     if (failNext) {
       injected = true;
       throw failure;
     }
-    const reply = await sharing(...args);
-    if (reply.kind === 'membership-snapshots') {
-      for (const snapshot of reply.value) generations.push(snapshot.generation);
+    const reply = await forwardReadCore(root, queryName, params, timeoutMs);
+    if (reply.state === 'value') {
+      const value = reply.value as { snapshots: readonly { generation: number }[] };
+      for (const snapshot of value.snapshots) generations.push(snapshot.generation);
     }
     return reply;
-  };
+  }) as typeof originalReadCore;
   try {
     const result = await withWorkerWorkspaceMembership(core, selector, async () => {
       if (!request.failRecheck) return { role: readRole() };
@@ -99,7 +114,8 @@ async function execute(dataRoot: string, request: MembershipMainRequest) {
     });
     return { ...result, registered, generations, requests, injected, outsideRole: readRole() };
   } finally {
-    client.coreSharing = sharing;
+    (client as { readCoreSnapshotAtRoot: typeof originalReadCore }).readCoreSnapshotAtRoot =
+      originalReadCore;
     core.sqlite.close();
   }
 }

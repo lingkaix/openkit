@@ -359,6 +359,17 @@ function buildWorkspaceWorkSections(
   };
 }
 
+/** Pre-computed off-Main Workspace dashboard projection verified on the Storage Read Worker (MT-05). */
+export interface WorkspaceDashboardPreloadedProjection {
+  readonly workspace: Omit<ReturnType<FsStore['getWorkspace']>, 'counts'>;
+  readonly visibleThreadCount: number;
+  readonly visibleOutputArtifactCount: number;
+  readonly recentThreads: readonly Thread[];
+  readonly activeWork: WorkspaceDashboardResponse['activeWork'];
+  readonly recentCompletions: WorkspaceDashboardResponse['recentCompletions'];
+  readonly attentionNeeded: WorkspaceDashboardResponse['attentionNeeded'];
+}
+
 /** Reads the existing Workspace dashboard after primary admission; audience filtering includes current administrator eligibility. */
 export function readWorkspaceDashboard(input: {
   knowledgeEntryCount: number;
@@ -369,9 +380,41 @@ export function readWorkspaceDashboard(input: {
   actor: import('./auth/identity.js').Actor;
   workspaceId: string;
   administratorEligible: boolean;
+  preloadedProjection?: WorkspaceDashboardPreloadedProjection | undefined;
 }) {
   const { store, coreDb, runtimeConfigManager, actor, workspaceId, administratorEligible } = input;
   try {
+    const { resources } = input;
+    const snapshot = runtimeConfigManager.current();
+    const providerCount = snapshot.providerRegistry.list().length;
+    const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, actor.userId);
+    if (input.preloadedProjection) {
+      const counts = {
+        knowledgeEntryCount: input.knowledgeEntryCount,
+        threadCount: input.preloadedProjection.visibleThreadCount,
+        artifactCount: input.preloadedProjection.visibleOutputArtifactCount,
+      };
+      return WorkspaceDashboardResponseSchema.parse({
+        workspace: { ...input.preloadedProjection.workspace, counts },
+        counts: {
+          ...counts,
+          providerCount,
+        },
+        defaultContext: {
+          agentId: defaultAgentId,
+        },
+        agentHealth: resources.agents.map((agent) => ({
+          agentId: agent.id,
+          status: agent.health.status,
+          message: agent.health.message,
+          checkedAt: agent.health.checkedAt,
+        })),
+        recentThreads: [...input.preloadedProjection.recentThreads],
+        activeWork: [...input.preloadedProjection.activeWork],
+        recentCompletions: [...input.preloadedProjection.recentCompletions],
+        attentionNeeded: [...input.preloadedProjection.attentionNeeded],
+      });
+    }
     const approvalDecisionAuthorized =
       coreDb === undefined ||
       (actor !== undefined &&
@@ -386,14 +429,10 @@ export function readWorkspaceDashboard(input: {
           mutating: true,
           policyOperation: 'turn.run',
         }));
-    const { resources } = input;
     const threads = store
       .listThreads(workspaceId)
       .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible))
       .sort((left, right) => compareCodeUnits(right.updatedAt, left.updatedAt));
-    const snapshot = runtimeConfigManager.current();
-    const providerCount = snapshot.providerRegistry.list().length;
-    const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, actor.userId);
     const workspaceArtifacts = listOutputArtifacts(
       store,
       coreDb,

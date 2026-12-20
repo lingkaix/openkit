@@ -763,9 +763,16 @@
             "registerWorkspaceMembershipWriter",
             "requireWorkspaceMembershipWriter",
             "resolveAllWorkspaceMembershipSnapshots",
+            "resolveWorkspaceAuthoritySnapshot",
             "resolveWorkspaceMembershipSnapshot",
             "runWithWorkspaceMembershipContext",
             "workspaceRegistry",
+            "WorkspaceAuthorityActorInput",
+            "WorkspaceAuthorityCoreSnapshot",
+            "WorkspaceAuthorityRegistryFact",
+            "WorkspaceAuthorityUserFact",
+            "WorkspaceAuthorityWorkerQueryInput",
+            "WorkspaceAuthorityWorkerQueryResult",
             "WorkspaceInvitationRowData",
             "WorkspaceMemberRowData",
             "WorkspaceMembershipReadContext",
@@ -795,6 +802,7 @@
             "readWorkspaceInvitationRowsFromSqlite",
             "readWorkspaceMembershipRowsFromSqlite",
             "readWorkspaceMembershipSnapshotInWorker",
+            "readWorkspaceAuthorityInWorker",
             "reconcileRestoredWorkspaceMembershipInDb",
             "registerWorkspaceMembershipNativeWorker",
             "removeWorkspaceMemberInWorkspaceDb",
@@ -886,7 +894,7 @@
         {
           "id": "P05",
           "path": "apps/nanocore/src/auth/policy-port.ts",
-          "exports": ["PolicyPort"]
+          "exports": ["PolicyPort", "evaluateThreadVisibility", "readThreadPolicyFacts"]
         },
         {
           "id": "P95",
@@ -1837,7 +1845,10 @@
             "readNativeProduct",
             "readNativeThreadItem",
             "readNativeThreadTurnPages",
-            "readNativeTurnWriteHead"
+            "readNativeTurnWriteHead",
+            "readWorkspaceProductProjectionInWorker",
+            "WorkspaceProductProjectionInput",
+            "WorkspaceProductProjectionResult"
           ]
         },
         {
@@ -3088,6 +3099,12 @@
     },
     {
       "from": "Database",
+      "to": "Identity",
+      "importers": ["apps/nanocore/src/storage/core-write-c2a-read-worker.ts"],
+      "targets": ["apps/nanocore/src/auth/workspace-membership-native.ts"]
+    },
+    {
+      "from": "Database",
       "to": "Policy",
       "importers": ["apps/nanocore/src/storage/core-write-lifecycle.ts"],
       "targets": ["apps/nanocore/src/storage/runtime-policy-publication.ts"]
@@ -3095,7 +3112,10 @@
     {
       "from": "Database",
       "to": "Workspace",
-      "importers": ["apps/nanocore/src/storage/core-write-entry.ts"],
+      "importers": [
+        "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts"
+      ],
       "targets": ["apps/nanocore/src/storage/workspace-file-records.ts"]
     },
     {

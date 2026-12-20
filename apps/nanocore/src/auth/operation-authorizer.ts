@@ -70,6 +70,10 @@ import {
 } from './access-token-store.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
+import {
+  resolveWorkspaceAuthoritySnapshot,
+  type WorkspaceAuthorityCoreSnapshot,
+} from './identity-port.js';
 import type { PublicOperationAccess } from './operation-access.js';
 import { withWorkerWorkspaceMembership } from './workspace-membership-worker-read.js';
 
@@ -200,6 +204,124 @@ export function isWorkspaceOperationAuthorized(
   return authorizeWorkspace(coreDb, actor, workspaceId, access) !== null;
 }
 
+function authoritySnapshotFor(coreDb: CoreDb): WorkspaceAuthorityCoreSnapshot | undefined {
+  return resolveWorkspaceAuthoritySnapshot(coreDb.dataRoot);
+}
+
+function isUserActiveFromAuthority(
+  coreDb: CoreDb,
+  authority: WorkspaceAuthorityCoreSnapshot | undefined,
+  userId: string
+): boolean {
+  if (authority && Object.hasOwn(authority.users, userId)) {
+    return authority.users[userId]!.active;
+  }
+  return isCanonicalUserActive(coreDb, userId);
+}
+
+function readTokenFromAuthority(
+  coreDb: CoreDb,
+  authority: WorkspaceAuthorityCoreSnapshot | undefined,
+  tokenId: string
+): OpenKitAccessTokenRecord | null {
+  if (authority && Object.hasOwn(authority.tokensById, tokenId)) {
+    return authority.tokensById[tokenId]!;
+  }
+  if (authority?.actor?.kind === 'token' && authority.actor.tokenId === tokenId) {
+    return null;
+  }
+  return getOpenKitAccessTokenRecord(coreDb, tokenId);
+}
+
+function readTokenLineageFromAuthority(
+  coreDb: CoreDb,
+  authority: WorkspaceAuthorityCoreSnapshot | undefined,
+  token: OpenKitAccessTokenRecord,
+  now: Date
+): { issuers: OpenKitAccessTokenRecord[]; terminalUserId: string | null } | null {
+  if (!authority?.actor || !Object.hasOwn(authority.tokensById, token.tokenId)) {
+    return readCurrentOpenKitAccessTokenLineage(coreDb, token, now);
+  }
+  if (token.runSubject || (token.scope === 'user' && !token.principalRef)) return null;
+  if (token.principalRef?.delegation) {
+    if (token.scope !== 'server-admin' || token.principalRef.id !== token.tokenId) return null;
+  } else if (token.principalRef) {
+    const root = authority.tokensById[token.principalRef.id] ?? null;
+    if (
+      token.scope === 'server-admin' ||
+      !root ||
+      root.principalRef?.id !== token.principalRef.id ||
+      root.ownerUserId !== token.ownerUserId
+    )
+      return null;
+  }
+  const issuers: OpenKitAccessTokenRecord[] = [];
+  const visited = new Set<string>();
+  let current = token;
+  let delegatedOwner: string | null = null;
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (
+      visited.has(current.tokenId) ||
+      !isUserActiveFromAuthority(coreDb, authority, current.ownerUserId) ||
+      !evaluateOpenKitAccessTokenUsability(current, now).usable
+    )
+      return null;
+    visited.add(current.tokenId);
+    if (current.principalRef?.delegation === 'operations') {
+      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId)
+        return null;
+      delegatedOwner = current.ownerUserId;
+    }
+    const issuer = current.issuerRef;
+    if (!issuer) {
+      if (delegatedOwner) return { issuers, terminalUserId: delegatedOwner };
+      return token.principalRef ? null : { issuers, terminalUserId: null };
+    }
+    if (issuer.kind === 'user')
+      return isUserActiveFromAuthority(coreDb, authority, issuer.id)
+        ? { issuers, terminalUserId: issuer.id }
+        : null;
+    const next = authority.tokensById[issuer.id] ?? null;
+    if (!next) return null;
+    issuers.push(next);
+    current = next;
+  }
+  return null;
+}
+
+function resolveSessionAdminTokenFromAuthority(
+  coreDb: CoreDb,
+  authority: WorkspaceAuthorityCoreSnapshot | undefined,
+  ownerUserId: string,
+  now: Date
+): string | null {
+  const user =
+    authority && Object.hasOwn(authority.users, ownerUserId)
+      ? authority.users[ownerUserId]
+      : undefined;
+  if (
+    user &&
+    !user.defaultServerAdminTokenUnsupported &&
+    user.ownedServerAdminTokens !== undefined
+  ) {
+    if (!user.active) return null;
+    const usable = user.ownedServerAdminTokens.filter(
+      (token) =>
+        evaluateOpenKitAccessTokenUsability(token, now).usable &&
+        readTokenLineageFromAuthority(coreDb, authority, token, now) !== null
+    );
+    if (usable.length === 0) return null;
+    if (
+      user.defaultServerAdminTokenId &&
+      usable.some((token) => token.tokenId === user.defaultServerAdminTokenId)
+    ) {
+      return user.defaultServerAdminTokenId;
+    }
+    return usable[0]?.tokenId ?? null;
+  }
+  return resolveSessionDeploymentAdminTokenId(coreDb, ownerUserId, now);
+}
+
 /** Reads retained human eligibility facts without presenting a credential for a live effect. */
 function currentServerPolicyAuthorEligibility(
   coreDb: CoreDb,
@@ -207,6 +329,17 @@ function currentServerPolicyAuthorEligibility(
   now = Date.now()
 ): boolean {
   if (!Number.isFinite(now)) return false;
+  const authority = authoritySnapshotFor(coreDb);
+  const userFact =
+    authority && Object.hasOwn(authority.users, humanId) ? authority.users[humanId] : undefined;
+  if (userFact) {
+    if (!userFact.kind || !['local', 'human'].includes(userFact.kind)) return false;
+    return (
+      userFact.active &&
+      (userFact.kind === 'local' ||
+        resolveSessionAdminTokenFromAuthority(coreDb, authority, humanId, new Date(now)) !== null)
+    );
+  }
   const author = coreDb.sqlite.prepare('SELECT kind FROM users WHERE id = ?').get(humanId) as
     | { kind: string }
     | undefined;
@@ -801,18 +934,19 @@ function readCurrentClientAuthorityInputs(
   mutating: boolean,
   now: Date
 ) {
+  const authority = authoritySnapshotFor(coreDb);
   const token =
     actor.kind === 'token' && actor.tokenId
-      ? getOpenKitAccessTokenRecord(coreDb, actor.tokenId)
+      ? readTokenFromAuthority(coreDb, authority, actor.tokenId)
       : null;
   if (!token?.principalRef || token.principalRef.delegation) return null;
-  const lineage = readCurrentOpenKitAccessTokenLineage(coreDb, token, now);
+  const lineage = readTokenLineageFromAuthority(coreDb, authority, token, now);
   const issuerChain = lineage?.terminalUserId
     ? [
         ...lineage.issuers.map((issuer) => ({
           principal: accessTokenActor(issuer),
           active:
-            isCanonicalUserActive(coreDb, issuer.ownerUserId) &&
+            isUserActiveFromAuthority(coreDb, authority, issuer.ownerUserId) &&
             evaluateOpenKitAccessTokenUsability(issuer, now).usable,
           input: readProductAuthorizationInput(
             coreDb,
@@ -841,7 +975,7 @@ function readCurrentClientAuthorityInputs(
           );
           return {
             principal: { kind: 'user' as const, id: issuerUserId },
-            active: isCanonicalUserActive(coreDb, issuerUserId),
+            active: isUserActiveFromAuthority(coreDb, authority, issuerUserId),
             // Retained actual issuer authority is not the caller's presented credential;
             // the caller's independent current User/Token Kernel remains mandatory.
             input: {
@@ -855,7 +989,7 @@ function readCurrentClientAuthorityInputs(
                 ),
                 credential: {
                   kind: 'retained-author' as const,
-                  current: isCanonicalUserActive(coreDb, issuerUserId),
+                  current: isUserActiveFromAuthority(coreDb, authority, issuerUserId),
                   workspaceBound: true,
                   readOnly: false,
                 },
@@ -896,6 +1030,7 @@ function readProductAuthorizationInput(
   mutating = false,
   now = new Date()
 ): ProductPolicyInput {
+  const authority = authoritySnapshotFor(coreDb);
   const administrator = isCurrentDeploymentAdministrator(coreDb, actor, now);
   const currentTarget: ProductAccessTarget =
     target.kind === 'workspace'
@@ -918,7 +1053,7 @@ function readProductAuthorizationInput(
                     ownerActive:
                       !!row &&
                       ['deleted', 'active'].includes(row.status) &&
-                      isCanonicalUserActive(coreDb, row.owner_user_id),
+                      isUserActiveFromAuthority(coreDb, authority, row.owner_user_id),
                     originalOwner: row?.owner_user_id === actor.userId,
                   };
                 })(),
@@ -929,7 +1064,7 @@ function readProductAuthorizationInput(
         ? {
             kind: 'user',
             ...(target.userId !== undefined ? { userId: target.userId } : {}),
-            active: isCanonicalUserActive(coreDb, target.userId ?? actor.userId),
+            active: isUserActiveFromAuthority(coreDb, authority, target.userId ?? actor.userId),
             ...(target.userId === undefined && actor.selfMemoryAccess
               ? { memory: actor.selfMemoryAccess }
               : {}),
@@ -944,7 +1079,7 @@ function readProductAuthorizationInput(
   return {
     facts: {
       userId: actor.userId,
-      activeUser: isCanonicalUserActive(coreDb, actor.userId),
+      activeUser: isUserActiveFromAuthority(coreDb, authority, actor.userId),
       administrator,
       credential: {
         kind: actor.kind,
@@ -1257,6 +1392,14 @@ export function isUsablePresentedServerAdminToken(
 }
 
 function readPresentedAuthSession(coreDb: CoreDb, sessionId: string) {
+  const authority = authoritySnapshotFor(coreDb);
+  if (
+    authority?.actor?.kind === 'session' &&
+    authority.actor.sessionId === sessionId &&
+    authority.presentedSession !== undefined
+  ) {
+    return authority.presentedSession ?? undefined;
+  }
   return coreDb.sqlite
     .prepare('SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?')
     .get(sessionId) as { userId: string; expiresAt: number } | undefined;
@@ -1278,12 +1421,13 @@ export function isUsablePresentedCredential(
   actor: Actor,
   now = new Date()
 ): boolean {
+  const authority = authoritySnapshotFor(coreDb);
   if (actor.kind === 'session' && actor.sessionId) {
     const session = readPresentedAuthSession(coreDb, actor.sessionId);
     return (
       session?.userId === actor.userId &&
       session.expiresAt > now.getTime() &&
-      isCanonicalUserActive(coreDb, actor.userId)
+      isUserActiveFromAuthority(coreDb, authority, actor.userId)
     );
   }
   if (actor.kind !== 'token') {
@@ -1292,16 +1436,16 @@ export function isUsablePresentedCredential(
   if (!actor.tokenId || !actor.tokenScope) {
     return false;
   }
-  if (!isCanonicalUserActive(coreDb, actor.userId)) {
+  if (!isUserActiveFromAuthority(coreDb, authority, actor.userId)) {
     return false;
   }
-  const token = getOpenKitAccessTokenRecord(coreDb, actor.tokenId);
+  const token = readTokenFromAuthority(coreDb, authority, actor.tokenId);
   return (
     token?.ownerUserId === actor.userId &&
     token.scope === actor.tokenScope &&
     (actor.tokenWorkspaceIds ?? []).every((id) => token.workspaceIds.includes(id)) &&
     evaluateOpenKitAccessTokenUsability(token, now).usable &&
-    readCurrentOpenKitAccessTokenLineage(coreDb, token, now) !== null
+    readTokenLineageFromAuthority(coreDb, authority, token, now) !== null
   );
 }
 
@@ -1313,6 +1457,14 @@ export function isUsablePresentedCredential(
  * @returns True only for an active registry row.
  */
 function isActiveRegisteredWorkspace(coreDb: CoreDb, workspaceId: string): boolean {
+  const authority = authoritySnapshotFor(coreDb);
+  if (
+    authority?.workspacesComplete &&
+    (authority.mode === 'all' || authority.targetWorkspaceId === workspaceId)
+  ) {
+    const row = authority.workspaces[workspaceId];
+    return Boolean(row && row.status === 'active' && row.lifecycleState !== 'deleted');
+  }
   const row = coreDb.sqlite
     .prepare(
       "SELECT 1 FROM workspace_registry WHERE workspace_id = ? AND status = 'active' AND lifecycle_state <> 'deleted'"
@@ -1332,6 +1484,31 @@ export function isCurrentDeploymentAdministrator(
   actor: Actor,
   now = new Date()
 ): boolean {
+  const authority = authoritySnapshotFor(coreDb);
+  if (
+    authority?.actor &&
+    authority.actor.kind === actor.kind &&
+    authority.actor.userId === actor.userId
+  ) {
+    if (!isUserActiveFromAuthority(coreDb, authority, actor.userId)) return false;
+    if (actor.kind === 'local') return true;
+    if (actor.kind === 'session') {
+      if (!actor.adminTokenId) return false;
+      if (authority.actor.adminTokenId === actor.adminTokenId) {
+        return resolveSessionAdminTokenFromAuthority(coreDb, authority, actor.userId, now) !== null;
+      }
+    }
+    if (actor.kind === 'token' && authority.actor.tokenId === actor.tokenId) {
+      const token = actor.tokenId ? readTokenFromAuthority(coreDb, authority, actor.tokenId) : null;
+      return Boolean(
+        token?.ownerUserId === actor.userId &&
+          token.scope === 'server-admin' &&
+          actor.tokenScope === 'server-admin' &&
+          evaluateOpenKitAccessTokenUsability(token, now).usable &&
+          readTokenLineageFromAuthority(coreDb, authority, token, now) !== null
+      );
+    }
+  }
   try {
     requireCurrentDeploymentAdmin(coreDb, actor, now);
     return true;

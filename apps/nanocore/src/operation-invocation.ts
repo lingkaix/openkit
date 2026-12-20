@@ -69,8 +69,23 @@ function resolveOperationMembershipSelector(
     fields.invitationId.length <= 128
       ? fields.invitationId
       : undefined;
+  const actorAuthority =
+    entry.kind === 'public' || entry.kind === 'coordinator'
+      ? {
+          kind: entry.actor.kind,
+          userId: entry.actor.userId,
+          ...(entry.actor.sessionId ? { sessionId: entry.actor.sessionId } : {}),
+          ...(entry.actor.tokenId ? { tokenId: entry.actor.tokenId } : {}),
+          ...(entry.actor.tokenScope ? { tokenScope: entry.actor.tokenScope } : {}),
+          ...(entry.actor.tokenWorkspaceIds
+            ? { tokenWorkspaceIds: [...entry.actor.tokenWorkspaceIds] }
+            : {}),
+          ...(entry.actor.adminTokenId ? { adminTokenId: entry.actor.adminTokenId } : {}),
+        }
+      : undefined;
   const selection = {
     memberUserIds,
+    ...(actorAuthority && { actor: actorAuthority }),
     ...(invitationId && { invitationId }),
     ...(id === 'workspace.my-invitation-list' && actorId && { inviteeUserId: actorId }),
     ...(id === 'workspace.member-list' && { listMembers: true }),

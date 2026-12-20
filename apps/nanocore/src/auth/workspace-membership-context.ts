@@ -1,8 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/protocol/retained';
+import type {
+  WorkspaceInvitation,
+  WorkspaceMember,
+  WorkspaceRegistryStatus,
+} from '@openkit/protocol/retained';
 import { asc, eq } from 'drizzle-orm';
 import type { WorkspaceDb } from '../storage/lifecycle-commit-p03.js';
 import { workspaceInvitations, workspaceMembers } from '../storage/schema/workspace-membership.js';
+import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 
 /** Durable Workspace DB row shape for one membership record. */
 export interface WorkspaceMemberRowData {
@@ -51,11 +56,80 @@ export interface WorkspaceMembershipSelection {
   readonly listInvitations?: boolean | undefined;
 }
 
-/** Request-scoped Worker-fetched membership snapshots bound via AsyncLocalStorage. */
+/** Minimal serializable actor reference passed to the read worker for current authority facts. */
+export interface WorkspaceAuthorityActorInput {
+  readonly kind: 'local' | 'session' | 'token';
+  readonly userId: string;
+  readonly sessionId?: string | undefined;
+  readonly tokenId?: string | undefined;
+  readonly tokenScope?: string | undefined;
+  readonly tokenWorkspaceIds?: readonly string[] | undefined;
+  readonly adminTokenId?: string | undefined;
+}
+
+/** Core `workspace_registry` facts captured on the read worker in the same Core snapshot. */
+export interface WorkspaceAuthorityRegistryFact {
+  readonly workspaceId: string;
+  readonly ownerUserId: string;
+  readonly status: WorkspaceRegistryStatus;
+  readonly lifecycleState: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+  readonly generation: number | null;
+  readonly deleteAfter: 0 | 1;
+  readonly revision: number;
+}
+
+/** Core canonical user and server-admin token facts captured on the read worker. */
+export interface WorkspaceAuthorityUserFact {
+  readonly active: boolean;
+  readonly kind: string | null;
+  readonly personalWorkspaceId?: string | null | undefined;
+  readonly ownedServerAdminTokens?: readonly OpenKitAccessTokenRecord[] | undefined;
+  readonly defaultServerAdminTokenId?: string | null | undefined;
+  readonly defaultServerAdminTokenUnsupported?: boolean | undefined;
+}
+
+/** Single-decision Core authority facts read off Main alongside generation-pinned membership snapshots. */
+export interface WorkspaceAuthorityCoreSnapshot {
+  readonly dataRoot: string;
+  readonly mode: 'workspace' | 'all';
+  readonly targetWorkspaceId?: string | undefined;
+  readonly workspaces: Readonly<Record<string, WorkspaceAuthorityRegistryFact>>;
+  readonly workspacesComplete: boolean;
+  readonly activeWorkspaceIds?: readonly string[] | undefined;
+  readonly actor?: WorkspaceAuthorityActorInput | undefined;
+  readonly presentedSession?:
+    | {
+        readonly userId: string;
+        readonly expiresAt: number;
+      }
+    | null
+    | undefined;
+  readonly users: Readonly<Record<string, WorkspaceAuthorityUserFact>>;
+  readonly tokensById: Readonly<Record<string, OpenKitAccessTokenRecord>>;
+}
+
+/** Typed parameters for the off-Main `core.workspace-authority-read` snapshot query. */
+export interface WorkspaceAuthorityWorkerQueryInput {
+  readonly mode: 'workspace' | 'all';
+  readonly selection: WorkspaceMembershipSelection;
+  readonly targetWorkspaceId?: string | undefined;
+  readonly afterWorkspaceId?: string | undefined;
+  readonly actor?: WorkspaceAuthorityActorInput | undefined;
+}
+
+/** Typed result of one page of the off-Main `core.workspace-authority-read` snapshot query. */
+export interface WorkspaceAuthorityWorkerQueryResult {
+  readonly snapshots: readonly WorkspaceMembershipSnapshot[];
+  readonly nextWorkspaceId?: string | undefined;
+  readonly authority?: WorkspaceAuthorityCoreSnapshot | undefined;
+}
+
+/** Request-scoped Worker-fetched membership & Core authority snapshots bound via AsyncLocalStorage. */
 export interface WorkspaceMembershipReadContext {
   readonly dataRoot: string;
   readonly selection: WorkspaceMembershipSelection | undefined;
   snapshots: ReadonlyMap<string, WorkspaceMembershipSnapshot> | undefined;
+  authority: WorkspaceAuthorityCoreSnapshot | undefined;
 }
 
 /** Worker-side synchronous reader registered only in the Storage Worker or offline test-support. */
@@ -175,7 +249,13 @@ let registeredWriter: WorkspaceMembershipSyncWriter | null = null;
 export async function runWithWorkspaceMembershipContext<T>(
   dataRoot: string,
   targetWorkspaceId: string | undefined,
-  load: () => Promise<WorkspaceMembershipSnapshot[]>,
+  load: () => Promise<
+    | readonly WorkspaceMembershipSnapshot[]
+    | {
+        readonly snapshots: readonly WorkspaceMembershipSnapshot[];
+        readonly authority?: WorkspaceAuthorityCoreSnapshot | undefined;
+      }
+  >,
   fn: () => Promise<T> | T,
   selection?: WorkspaceMembershipSelection
 ): Promise<T> {
@@ -183,8 +263,16 @@ export async function runWithWorkspaceMembershipContext<T>(
   // Nested operations can share a Workspace but have different actors and row selections.
   const rechecking = selection && parent?.dataRoot === dataRoot && parent.selection === selection;
   if (rechecking && parent.snapshots) parent.snapshots = new Map();
+  if (rechecking) parent.authority = undefined;
+  const loaded = await load();
+  const rawSnapshots = Array.isArray(loaded)
+    ? loaded
+    : (loaded as { readonly snapshots: readonly WorkspaceMembershipSnapshot[] }).snapshots;
+  const authority = Array.isArray(loaded)
+    ? undefined
+    : (loaded as { readonly authority?: WorkspaceAuthorityCoreSnapshot | undefined }).authority;
   const snapshots = new Map<string, WorkspaceMembershipSnapshot>();
-  for (const snapshot of await load()) {
+  for (const snapshot of rawSnapshots) {
     if (
       snapshot.dataRoot === dataRoot &&
       (!targetWorkspaceId || snapshot.workspaceId === targetWorkspaceId)
@@ -192,12 +280,22 @@ export async function runWithWorkspaceMembershipContext<T>(
       snapshots.set(snapshot.workspaceId, snapshot);
   }
   if (rechecking && parent.snapshots) parent.snapshots = snapshots;
-  const context: WorkspaceMembershipReadContext = { dataRoot, selection, snapshots };
+  if (rechecking) parent.authority = authority;
+  const context: WorkspaceMembershipReadContext = { dataRoot, selection, snapshots, authority };
   try {
     return await requestMembershipStorage.run(context, fn);
   } finally {
     context.snapshots = undefined;
+    context.authority = undefined;
   }
+}
+
+/** Returns the active request-scoped Core authority snapshot for `dataRoot`, if one is bound. */
+export function resolveWorkspaceAuthoritySnapshot(
+  dataRoot: string
+): WorkspaceAuthorityCoreSnapshot | undefined {
+  const context = requestMembershipStorage.getStore();
+  return context?.dataRoot === dataRoot ? context.authority : undefined;
 }
 
 /** Closes the registered Worker read handle on generation switch or mutation. */

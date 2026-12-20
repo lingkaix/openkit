@@ -1,4 +1,4 @@
-import { lstatSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { KnowledgeNotebook, NotebookRevision } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
@@ -103,7 +103,7 @@ export async function prepareWorkspaceNotebookRead(input: {
     ownerScope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
   };
   if (input.pageIds === undefined) {
-    const root = lstatSync(sourceNotebookRoot(owner), { throwIfNoEntry: false });
+    const root = await lstat(sourceNotebookRoot(owner)).catch(() => undefined);
     if (!root?.isDirectory() || root.isSymbolicLink()) throw new NotebookError('recovery_required');
   }
   const { sources: selectedSources, ...selected } = await notebook.readRevisionWithSourcesAsync(
@@ -140,7 +140,7 @@ export async function prepareWorkspaceNotebookRead(input: {
       selected,
       ...selectedHead,
     };
-  const root = lstatSync(sourceNotebookRoot(owner), { throwIfNoEntry: false });
+  const root = await lstat(sourceNotebookRoot(owner)).catch(() => undefined);
   if (!root?.isDirectory() || root.isSymbolicLink()) throw new NotebookError('recovery_required');
   if (!sourceContent) throw new NotebookError('recovery_required');
   const sources = new Map(

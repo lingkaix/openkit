@@ -255,6 +255,10 @@ export interface ResolveWorkspaceKnowledgeReferenceProofsStepsInput
   /** Exact content from this already loaded synchronous boundary, with no authority grant. */
   readonly notebookRead?: WorkspaceNotebookRead | undefined;
   readonly requirePreparedMatch?: boolean | undefined;
+  /** Workspace metadata already verified on the Storage Read Worker in this admitted turn (MT-05). */
+  readonly verifiedWorkspaceMetadata?:
+    | { readonly id: string; readonly importedFrom?: unknown }
+    | undefined;
 }
 
 export function resolveWorkspaceKnowledgeReferenceProofs(
@@ -309,20 +313,29 @@ function* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
   const referenceProofs = new Map<string, KnowledgePageReferenceProof>();
   const dataRoot = input.store.getDataRoot();
   if (!dataRoot) return referenceProofs;
-  const knowledgeBaseId = readDefaultKnowledgeBaseId({
-    dataRoot,
-    scope: { kind: 'workspace', workspaceId: input.workspaceId },
-  });
-  const pageScopeId = `page/workspace/${input.workspaceId}/${knowledgeBaseId}`;
-  if (!input.workspaceDb) throw new NotebookError('recovery_required');
   const workspaceRoot = join(dataRoot, 'workspaces', input.workspaceId);
-  const selection = readWorkspaceNotebookSelection({
-    workspaceDb: input.workspaceDb,
-    workspaceRoot,
-    knowledgeBaseId,
-    preparedSelection: input.notebookRead?.selection,
-    ...(input.requirePreparedMatch ? { requirePreparedMatch: true } : {}),
-  });
+  const verifiedSelection =
+    input.notebookRead?.selection.verifiedAsync &&
+    input.notebookRead.selection.workspaceRoot === workspaceRoot
+      ? input.notebookRead.selection
+      : undefined;
+  const knowledgeBaseId = verifiedSelection
+    ? verifiedSelection.head.knowledgeBaseId
+    : readDefaultKnowledgeBaseId({
+        dataRoot,
+        scope: { kind: 'workspace', workspaceId: input.workspaceId },
+      });
+  const pageScopeId = `page/workspace/${input.workspaceId}/${knowledgeBaseId}`;
+  if (!verifiedSelection && !input.workspaceDb) throw new NotebookError('recovery_required');
+  const selection =
+    verifiedSelection ??
+    readWorkspaceNotebookSelection({
+      workspaceDb: input.workspaceDb,
+      workspaceRoot,
+      knowledgeBaseId,
+      preparedSelection: input.notebookRead?.selection,
+      ...(input.requirePreparedMatch ? { requirePreparedMatch: true } : {}),
+    });
   const notebook = selection.notebook;
   const prepared = currentWorkspaceNotebookRead(input.notebookRead, workspaceRoot, selection);
   const revision =
@@ -358,7 +371,11 @@ function* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
       const work = yield* verifyWorkHistory(
         sourceReferences,
         // Import evidence remains read-only history, never a decision for another publication.
-        Boolean(input.store.getWorkspace(input.workspaceId).importedFrom)
+        Boolean(
+          input.verifiedWorkspaceMetadata?.id === input.workspaceId
+            ? input.verifiedWorkspaceMetadata.importedFrom
+            : input.store.getWorkspace(input.workspaceId).importedFrom
+        )
       );
       const verified = new Set(work.verifiedExternalReferences);
       for (const reference of sourceReferences) {

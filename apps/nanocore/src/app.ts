@@ -2151,7 +2151,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       actor: { kind: 'user', id: actor.userId },
       dataRoot,
       userId: actor.userId,
-      workspaceIds: store.listWorkspaces().map((workspace) => workspace.id),
+      workspaceIds: store.listAdmittedWorkspaceIds(),
       runtimeConfigManager,
       readRuntimeConfigStatus: () => runtimeConfigManager.status(),
       revokeProviderSecret: async (secretRef) => {

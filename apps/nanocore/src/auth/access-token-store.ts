@@ -736,7 +736,7 @@ export function listOwnedServerAdminTokenRecords(
  * @returns Stored token id, or null when missing or malformed.
  * @throws When the retained setting has an unsupported format.
  */
-function readDefaultServerAdminTokenId(coreDb: CoreDb, ownerUserId: string): string | null {
+export function readDefaultServerAdminTokenId(coreDb: CoreDb, ownerUserId: string): string | null {
   const row = coreDb.sqlite
     .prepare('SELECT schema_version AS schemaVersion, value FROM server_settings WHERE key = ?')
     .get(defaultServerAdminTokenSettingKey(ownerUserId)) as

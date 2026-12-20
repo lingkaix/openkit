@@ -1100,25 +1100,39 @@ function assertWorkspaceLineage(workspaceId: string, actual: string | null): voi
   if (actual !== workspaceId) throw accessDenied();
 }
 
+/** Refuses a registered Workspace whose canonical database disappeared and reasserts admission (MT-05). */
+export function refuseMissingWorkspaceDatabase(
+  dataRoot: string,
+  store: FsStore,
+  workspaceId: string
+): never {
+  refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'database' });
+  store.assertWorkspacePublicationAcknowledged(workspaceId);
+  throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
+}
+
 /** Projects only the candidate set already admitted by the unique Workspace authorizer. */
 export function readAuthorizedWorkspaces(
   coreDb: CoreDb,
   store: FsStore,
   actor: Actor,
   workspaceIds: readonly string[],
-  knowledgeCounts?: ReadonlyMap<string, number>
+  knowledgeCounts?: ReadonlyMap<string, number>,
+  preloadedWorkspaces?: ReadonlyMap<string, ReturnType<FsStore['getWorkspace']>>
 ) {
   try {
     return ListAuthorizedWorkspacesResponseSchema.parse({
       items: workspaceIds.map((workspaceId) =>
         AuthorizedWorkspaceSummarySchema.parse({
           ...readAuthorizedWorkspaceRelation(coreDb, actor, workspaceId),
-          workspace: store.getWorkspace(
-            workspaceId,
-            knowledgeCounts?.has(workspaceId)
-              ? { knowledgeEntryCount: knowledgeCounts.get(workspaceId)! }
-              : undefined
-          ),
+          workspace:
+            preloadedWorkspaces?.get(workspaceId) ??
+            store.getWorkspace(
+              workspaceId,
+              knowledgeCounts?.has(workspaceId)
+                ? { knowledgeEntryCount: knowledgeCounts.get(workspaceId)! }
+                : undefined
+            ),
         })
       ),
     });

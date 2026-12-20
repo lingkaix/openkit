@@ -175,6 +175,7 @@ export function createTaskConversationOperationImplementations(
           actor: publicOperationActor(context),
           coreDb: dependencies.coreDb,
           repositoryWorkspaceDb: dependencies.repositoryWorkspaceDb!,
+          recheckAdmission: context.recheckAdmission,
         });
       } catch (error) {
         if (

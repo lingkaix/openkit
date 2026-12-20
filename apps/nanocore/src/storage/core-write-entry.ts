@@ -135,8 +135,12 @@ import {
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
 import {
+  bindCoreWriteEntryRuntimeSnapshot,
   bindCoreWriteTestSeams,
+  type CoreWriteEntryQueueSnapshot,
   emitCoreWriteEntryObservation,
+  emitCoreWriteEntryRuntimeObservation,
+  hasCoreWriteEntryRuntimeObservers,
   recordCoreWriteWorkerCountersDelta,
   trackFrozenPayloadRetention,
 } from './core-write-test-seams.js';
@@ -854,6 +858,58 @@ export function createCoreWriteEntry<
       testSeamsController.notifyCoreSnapshot(message.request.queryName);
   });
 
+  const collectRuntimeQueueScalars = () => {
+    let maxInputBytes = 0;
+    let totalInputBytes = 0;
+    let maxMaterialBytes = 0;
+    let totalMaterialBytes = 0;
+    for (const entry of backing.values()) {
+      if (entry.inputBytes > maxInputBytes) maxInputBytes = entry.inputBytes;
+      totalInputBytes += entry.inputBytes;
+      if (entry.materialBytes > maxMaterialBytes) maxMaterialBytes = entry.materialBytes;
+      totalMaterialBytes += entry.materialBytes;
+    }
+    let maxOutstandingPerDatabase = 0;
+    let outstandingTotal = 0;
+    for (const count of outstanding.values()) {
+      if (count > maxOutstandingPerDatabase) maxOutstandingPerDatabase = count;
+      outstandingTotal += count;
+    }
+    return {
+      maxInputBytes,
+      totalInputBytes,
+      maxMaterialBytes,
+      totalMaterialBytes,
+      maxOutstandingPerDatabase,
+      outstandingTotal,
+      pendingNativeRequests: pending.size,
+    };
+  };
+
+  const emitRuntimeQueueSample = (source: 'outstanding' | 'pending' | 'backing'): void => {
+    if (!hasCoreWriteEntryRuntimeObservers()) return;
+    emitCoreWriteEntryRuntimeObservation({
+      kind: 'queue-sample',
+      source,
+      ...collectRuntimeQueueScalars(),
+    });
+  };
+
+  const readRuntimeQueueSnapshot = (): CoreWriteEntryQueueSnapshot => ({
+    ...collectRuntimeQueueScalars(),
+    liveHosts: hosts.flatMap((host) =>
+      host.worker && !host.terminated && host.worker.threadId > 0
+        ? [
+            {
+              hostIndex: host.index,
+              hostIncarnation: host.incarnation,
+              threadId: host.worker.threadId,
+            },
+          ]
+        : []
+    ),
+  });
+
   const adjustBacking = (
     database: string | undefined,
     inputDelta: number,
@@ -867,12 +923,14 @@ export function createCoreWriteEntry<
       if (inputBytes === 0 && materialBytes === 0) entries.delete(database);
       else entries.set(database, { inputBytes, materialBytes });
     }
+    emitRuntimeQueueSample('backing');
   };
 
   const releaseOutstanding = (database: string): void => {
     const remaining = (outstanding.get(database) ?? 1) - 1;
     if (remaining <= 0) outstanding.delete(database);
     else outstanding.set(database, remaining);
+    emitRuntimeQueueSample('outstanding');
   };
 
   const ticketCoversDatabase = (
@@ -1745,6 +1803,7 @@ export function createCoreWriteEntry<
     },
   });
   const unbindTestSeams = bindCoreWriteTestSeams(testSeamsController);
+  const unbindRuntimeSnapshot = bindCoreWriteEntryRuntimeSnapshot(readRuntimeQueueSnapshot);
 
   const allocateCommandId = (): number => {
     const seeded = testSeamsController.consumeSeededCommandId();
@@ -2039,6 +2098,7 @@ export function createCoreWriteEntry<
     const entry = pending.get(id);
     if (entry === undefined) return;
     pending.delete(id);
+    emitRuntimeQueueSample('pending');
     entry.settlement?.resolve();
     releasePiggybackedReceiptAcks(entry, false);
     entry.productPublication?.detach();
@@ -2658,10 +2718,23 @@ export function createCoreWriteEntry<
       );
     }
     const hostIncarnation = host.incarnation;
+    const workerThreadId = host.worker.threadId;
+    emitCoreWriteEntryRuntimeObservation({
+      kind: 'host-started',
+      hostIndex: host.index,
+      hostIncarnation,
+      threadId: workerThreadId,
+    });
     host.worker.on('message', (value: unknown) => receive(value, host));
     host.worker.on('messageerror', () => fail(host));
     host.worker.on('error', () => fail(host));
     host.worker.on('exit', () => {
+      emitCoreWriteEntryRuntimeObservation({
+        kind: 'host-exited',
+        hostIndex: host.index,
+        hostIncarnation,
+        threadId: workerThreadId,
+      });
       nanoHostResultPorts.get(host)?.close();
       fail(host);
       for (const [id, entry] of pending) {
@@ -3899,6 +3972,7 @@ export function createCoreWriteEntry<
         }
         pending.set(id, entry);
         handedToPending = true;
+        emitRuntimeQueueSample('pending');
         emitCoreWriteEntryObservation({
           kind: 'enqueue',
           operation: entry.request.operation,
@@ -3910,6 +3984,7 @@ export function createCoreWriteEntry<
         });
         if (database !== undefined && !borrowed) {
           outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
+          emitRuntimeQueueSample('outstanding');
         }
         if (publicationGuard && cancelUnposted) {
           publicationAbort = addAbortListener(publicationGuard.signal, cancelUnposted);
@@ -4948,6 +5023,7 @@ export function createCoreWriteEntry<
       }
       armedWorkerSeamMessages.clear();
       testSeamsController.dispose();
+      unbindRuntimeSnapshot();
       unbindTestSeams();
       connectionRegistry.clear();
       publicationBarrierByDataRoot.clear();
@@ -4960,6 +5036,7 @@ export function createCoreWriteEntry<
       }
       backupTickets.clear();
       backing.clear();
+      emitRuntimeQueueSample('backing');
     }
   };
 
@@ -5258,6 +5335,7 @@ export function createCoreWriteEntry<
     outstandingCount: (database) => outstanding.get(database) ?? 0,
     incrementOutstanding: (database) => {
       outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
+      emitRuntimeQueueSample('outstanding');
     },
     releaseOutstanding,
     pendingTurnPublications,
@@ -5349,14 +5427,91 @@ export function createCoreWriteEntry<
       const deadline = deadlineFromTimeoutMs(5_000);
       if (snapshotOwner(queryName) !== 'workspace')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      const { database, opening } = await workspaceReadOpening(dataRoot, workspaceId, { deadline });
-      return reader.readSnapshot({
-        commandClass: 'read',
-        databaseKey: database,
-        expectedOpeningGeneration: opening.openingGeneration,
-        queryName,
-        params,
-        deadline,
+      const scope = deps.nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+      const wsPath = scope.path;
+      const wsKey = `workspace:${wsPath}`;
+      // Never open or initialize a Workspace writer on a read (e.g. capture-fenced or cold reads).
+      while (!deps.openings.has(wsKey) && hasConflictingBackupTicket([wsKey]))
+        await waitForDatabaseHoldReleased(wsKey, { deadline });
+      const existing = deps.openings.get(wsKey);
+      if (existing) {
+        if (!existing.acknowledged)
+          await awaitSupervised(
+            existing.promise.catch(() => undefined),
+            { deadline }
+          );
+        const reattach = hosts[existing.hostIndex]!.reattachPromise;
+        if (existing.acknowledged && reattach)
+          await awaitSupervised(
+            reattach.catch(() => false),
+            { deadline }
+          );
+        if (!existing.acknowledged || deps.openings.get(wsKey) !== existing)
+          return {
+            state: 'unavailable',
+            kind: 'not-open',
+            reason: 'Workspace opening is not available.',
+          };
+        return reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey: wsKey,
+          expectedOpeningGeneration: existing.openingGeneration,
+          queryName,
+          params,
+          deadline,
+        });
+      }
+      const statResult = await lstat(wsPath, { bigint: true }).catch(
+        (error: NodeJS.ErrnoException) => error
+      );
+      if (statResult instanceof Error) {
+        if (statResult.code === 'ENOENT') {
+          return {
+            state: 'unavailable',
+            kind: 'not-open',
+            reason: 'missing',
+          };
+        }
+        return {
+          state: 'unavailable',
+          kind: 'recovery-required',
+          reason: 'Workspace database file is unreadable.',
+        };
+      }
+      const resolvedWsPath = await realpath(wsPath).catch(() => undefined);
+      if (
+        !statResult.isFile() ||
+        statResult.isSymbolicLink() ||
+        statResult.nlink !== 1n ||
+        resolvedWsPath !== wsPath
+      ) {
+        return {
+          state: 'unavailable',
+          kind: 'recovery-required',
+          reason: 'Workspace database file is missing or replaced.',
+        };
+      }
+      const identity = `${statResult.dev}:${statResult.ino}`;
+      const openingGeneration = 1 as OpeningGeneration;
+      const transientKey = `cold-read:${wsKey}:${identity}:${++nextColdReadId}`;
+      return submitRead({
+        kind: 'snapshot',
+        trackDatabaseKey: wsKey,
+        opening: {
+          databaseKey: transientKey,
+          path: resolvedWsPath,
+          identity,
+          openingGeneration,
+          dataRoot,
+        },
+        request: {
+          commandClass: 'read',
+          databaseKey: transientKey,
+          expectedOpeningGeneration: openingGeneration,
+          queryName,
+          params,
+          deadline,
+        },
       });
     },
     async readNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
@@ -5434,23 +5589,30 @@ export function createCoreWriteEntry<
           deadline,
         });
       }
-      const physical = deps.readPhysicalDatabaseIdentity(corePath);
-      if (!physical.file.isFile() || physical.file.nlink !== 1 || physical.path !== corePath) {
+      const file = await lstat(corePath, { bigint: true }).catch(() => undefined);
+      const resolvedCorePath = file ? await realpath(corePath).catch(() => undefined) : undefined;
+      if (
+        !file?.isFile() ||
+        file.isSymbolicLink() ||
+        file.nlink !== 1n ||
+        resolvedCorePath !== corePath
+      ) {
         return {
           state: 'unavailable',
           kind: 'recovery-required',
           reason: 'Core database file is missing or replaced.',
         };
       }
+      const identity = `${file.dev}:${file.ino}`;
       const openingGeneration = 1 as OpeningGeneration;
-      const transientKey = `cold-read:${coreKey}:${physical.identity}:${++nextColdReadId}`;
+      const transientKey = `cold-read:${coreKey}:${identity}:${++nextColdReadId}`;
       return submitRead({
         kind: 'snapshot',
         trackDatabaseKey: coreKey,
         opening: {
           databaseKey: transientKey,
-          path: physical.path,
-          identity: physical.identity,
+          path: resolvedCorePath,
+          identity,
           openingGeneration,
           dataRoot,
         },

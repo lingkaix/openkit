@@ -292,7 +292,20 @@ export function registerRetainedOperationRoutes(input: {
         const actor = context.get('actor');
         const invitationId = context.req.param('invitationId');
         const selection = {
-          ...(actor && { memberUserIds: [actor.userId] }),
+          ...(actor && {
+            memberUserIds: [actor.userId],
+            actor: {
+              kind: actor.kind,
+              userId: actor.userId,
+              ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+              ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+              ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+              ...(actor.tokenWorkspaceIds
+                ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] }
+                : {}),
+              ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+            },
+          }),
           ...(invitationId && invitationId.length <= 128 && { invitationId }),
         };
         if (route.access.resolver === 'authorized-workspace-set')
@@ -465,7 +478,20 @@ async function authorizeGatewayOperation(
 
   const authorized = await withWorkerWorkspaceMembership(
     coreDb,
-    { mode: 'workspace', workspaceId, memberUserIds: [actor.userId] },
+    {
+      mode: 'workspace',
+      workspaceId,
+      memberUserIds: [actor.userId],
+      actor: {
+        kind: actor.kind,
+        userId: actor.userId,
+        ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+        ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+        ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+        ...(actor.tokenWorkspaceIds ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] } : {}),
+        ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+      },
+    },
     () => authorizeWorkspace(coreDb, actor, workspaceId, access)
   );
   if (!authorized) {

@@ -80,25 +80,31 @@ async function invokeDuringMidLoadWorkspaceQuery<T>(
   expect(hasRegisteredWorkspaceMembershipReader()).toBe(false);
 
   const client = getControlStoreWorkerClient();
-  const originalCoreSharing = client.coreSharing.bind(client);
+  const originalReadCore = client.readCoreSnapshotAtRoot.bind(client);
   const loadedSnapshot = deferred();
   const proceed = deferred();
   let pausedOnce = false;
 
-  const spy = vi.spyOn(client, 'coreSharing').mockImplementation(async (database, command) => {
-    const reply = await originalCoreSharing(database, command);
+  const spy = vi.spyOn(client, 'readCoreSnapshotAtRoot').mockImplementation((async (
+    dataRoot: string,
+    queryName: Parameters<typeof client.readCoreSnapshotAtRoot>[1],
+    params: Parameters<typeof client.readCoreSnapshotAtRoot>[2],
+    timeoutMs?: number
+  ) => {
+    const reply = await originalReadCore(dataRoot, queryName, params, timeoutMs);
     if (
       !pausedOnce &&
-      command.command === 'workspace.membership.query' &&
-      command.mode === 'workspace' &&
-      command.targetWorkspaceId === targetWorkspaceId
+      queryName === 'core.workspace-authority-read' &&
+      (params as { mode?: string; targetWorkspaceId?: string }).mode === 'workspace' &&
+      (params as { mode?: string; targetWorkspaceId?: string }).targetWorkspaceId ===
+        targetWorkspaceId
     ) {
       pausedOnce = true;
       loadedSnapshot.resolve();
       await proceed.promise;
     }
     return reply;
-  });
+  }) as typeof client.readCoreSnapshotAtRoot);
 
   const readPromise = read();
   try {

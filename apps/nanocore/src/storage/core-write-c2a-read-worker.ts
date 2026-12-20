@@ -1,7 +1,15 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
+import {
+  StagedWorkspaceReviewReaderSchema,
+  WorkspaceChangeSetReaderSchema,
+  WorkspaceSyncReviewItemSchema,
+  WorkspaceSyncReviewPatchPayloadSchema,
+  workspaceSyncReviewPatchBytes,
+} from '@openkit/protocol/retained';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -9,6 +17,7 @@ import {
   registerWorkspaceMembershipReader,
   workspaceMemberReadColumns,
 } from '../auth/workspace-membership-context.js';
+import { readWorkspaceAuthorityInWorker } from '../auth/workspace-membership-native.js';
 import { evaluateLiveWorkspaceCaptureAbandonState } from '../bootstrap/workspace-recovery.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import {
@@ -114,7 +123,12 @@ import {
 import { readOriginalTurnRun } from './turn-launch-records.js';
 import { userProductQueries } from './user-memory-records.js';
 import { readControlWorkObservationTurnBinding } from './work-observations.js';
-import { AgentEnvironmentSnapshotReadError } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotReadError,
+  readWorkspaceProductProjectionInWorker,
+  type WorkspaceProductProjectionInput,
+  type WorkspaceProductProjectionResult,
+} from './workspace-file-records.js';
 
 const userQueries = {
   'user.statement-uses': (
@@ -253,6 +267,24 @@ export type OwnerReadQueries = {
       ? Readonly<Args>
       : never;
     readonly result: ReturnType<OwnerQueries[Name]>;
+  };
+} & {
+  readonly 'core.workspace-authority-read': {
+    readonly params: Parameters<typeof readWorkspaceAuthorityInWorker>[1];
+    readonly result: ReturnType<typeof readWorkspaceAuthorityInWorker>;
+  };
+  readonly 'workspace.knowledge-head-row': {
+    readonly params: { readonly workspaceId: string; readonly knowledgeBaseId: string };
+    readonly result: {
+      readonly workspaceId: string;
+      readonly knowledgeBaseId: string;
+      readonly recordJson: string;
+      readonly unambiguous: number;
+    } | null;
+  };
+  readonly 'workspace.product-projection': {
+    readonly params: WorkspaceProductProjectionInput;
+    readonly result: WorkspaceProductProjectionResult;
   };
 };
 
@@ -742,6 +774,189 @@ function executeSnapshot(
       })
     );
   }
+  if (request.queryName === 'workspace.knowledge-head-row') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.knowledge-head-row']['params'];
+    const root = opening.dataRoot;
+    if (
+      !root ||
+      typeof params?.workspaceId !== 'string' ||
+      params.workspaceId.length === 0 ||
+      typeof params?.knowledgeBaseId !== 'string' ||
+      params.knowledgeBaseId.length === 0 ||
+      opening.path !== workspaceDbPath(root, params.workspaceId)
+    ) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid Workspace knowledge head binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const row = drizzle(sqlite).get<{
+          workspaceId: string;
+          knowledgeBaseId: string;
+          recordJson: string;
+          unambiguous: number;
+        }>(sql`
+          SELECT workspace_id AS workspaceId,
+                 knowledge_base_id AS knowledgeBaseId,
+                 record_json AS recordJson,
+                 NOT EXISTS (
+                   SELECT 1 FROM json_tree(record_json)
+                   WHERE fullkey IN (
+                     '$.schemaVersion',
+                     '$.requiredFeatures',
+                     '$.workspaceId',
+                     '$.knowledgeBaseId',
+                     '$.notebookCommit',
+                     '$.schemaContent',
+                     '$.schemaContent.byteLength',
+                     '$.schemaContent.mediaType',
+                     '$.schemaContent.reference',
+                     '$.schemaContent.reference.knowledgeBaseId',
+                     '$.schemaContent.reference.contentDigest',
+                     '$.schemaContent.reference.range',
+                     '$.schemaContent.reference.availability',
+                     '$.schemaContent.reference.locator',
+                     '$.schemaContent.reference.locator.mount',
+                     '$.schemaContent.reference.locator.path',
+                     '$.schemaContent.reference.locator.ownerScope',
+                     '$.schemaContent.reference.locator.ownerScope.kind',
+                     '$.schemaContent.reference.locator.ownerScope.workspaceId'
+                   )
+                   GROUP BY fullkey HAVING count(*) > 1
+                 ) AS unambiguous
+          FROM knowledge_notebook_heads
+          WHERE knowledge_base_id = ${params.knowledgeBaseId}
+        `);
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: row ?? null,
+        };
+      }
+    );
+  }
+  if (request.queryName === 'workspace.product-projection') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.product-projection']['params'];
+    const root = opening.dataRoot;
+    if (
+      !root ||
+      typeof params?.workspaceId !== 'string' ||
+      params.workspaceId.length === 0 ||
+      opening.path !== workspaceDbPath(root, params.workspaceId)
+    ) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid Workspace product projection binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const reviewArtifactIds = new Set<string>();
+        if (params.viewer?.artifactOrigins && params.viewer.artifactOrigins.length > 0) {
+          const db = drizzle(sqlite);
+          const reviewRows = db.all<{
+            schemaVersion: unknown;
+            review_id: string;
+            workspace_id: string;
+            change_set_id: string;
+            artifact_id: string;
+            status: string;
+            payload_json: string;
+            patch_payload_json: string | null;
+            created_at: string;
+            updated_at: string;
+          }>(sql`
+            SELECT schema_version AS schemaVersion,
+                   review_id,
+                   workspace_id,
+                   change_set_id,
+                   artifact_id,
+                   status,
+                   payload_json,
+                   patch_payload_json,
+                   created_at,
+                   updated_at
+            FROM staged_workspace_reviews
+            WHERE workspace_id = ${params.workspaceId}
+            ORDER BY updated_at ASC, review_id ASC
+          `);
+          for (const row of reviewRows) {
+            const review = StagedWorkspaceReviewReaderSchema.parse(
+              readRetainedV1(row, () => JSON.parse(row.payload_json)) as unknown
+            );
+            const changeSetRow = db.get<{
+              schemaVersion: unknown;
+              payload_json: string;
+            }>(sql`
+              SELECT schema_version AS schemaVersion, payload_json
+              FROM workspace_change_sets
+              WHERE workspace_id = ${row.workspace_id} AND change_set_id = ${review.changeSetId}
+            `);
+            if (!changeSetRow) {
+              throw new Error(
+                `Workspace change set not found: ${row.workspace_id}/${review.changeSetId}`
+              );
+            }
+            const changeSet = WorkspaceChangeSetReaderSchema.parse(
+              readRetainedV1(changeSetRow, () => JSON.parse(changeSetRow.payload_json)) as unknown
+            );
+            const patchPayload = row.patch_payload_json
+              ? WorkspaceSyncReviewPatchPayloadSchema.parse(
+                  JSON.parse(row.patch_payload_json) as unknown
+                )
+              : null;
+            const parsedItem = WorkspaceSyncReviewItemSchema.parse({
+              artifactId: row.artifact_id,
+              changeSet,
+              patchPayload,
+              review,
+            });
+            if (
+              parsedItem.review.workspaceId !== parsedItem.changeSet.workspaceId ||
+              parsedItem.review.changeSetId !== parsedItem.changeSet.id ||
+              Boolean(parsedItem.changeSet.patch) !== Boolean(parsedItem.patchPayload)
+            ) {
+              throw new Error(
+                `Workspace synchronization review lineage conflict: ${parsedItem.review.id}`
+              );
+            }
+            if (parsedItem.changeSet.patch && parsedItem.patchPayload) {
+              const raw = workspaceSyncReviewPatchBytes(parsedItem.patchPayload);
+              const digest = `sha256:${createHash('sha256').update(raw).digest('hex')}`;
+              if (
+                parsedItem.changeSet.patch.digest !== parsedItem.patchPayload.digest ||
+                parsedItem.changeSet.patch.bytes !== parsedItem.patchPayload.bytes ||
+                parsedItem.patchPayload.digest !== digest ||
+                parsedItem.patchPayload.bytes !== raw.length
+              ) {
+                throw new Error(
+                  `Workspace synchronization review patch digest mismatch: ${parsedItem.review.id}`
+                );
+              }
+            }
+            reviewArtifactIds.add(parsedItem.artifactId);
+          }
+        }
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: readWorkspaceProductProjectionInWorker(root, sqlite, params, reviewArtifactIds),
+        };
+      }
+    );
+  }
   if (request.queryName === 'workspace.control-package') {
     const params = request.params as CoreWriteReadQueryMap['workspace.control-package']['params'];
     return runInVerifiedShortSnapshot(
@@ -902,6 +1117,28 @@ function executeSnapshot(
           value: releaseSteps(db, params),
         };
       }
+    );
+  }
+  if (request.queryName === 'core.workspace-authority-read') {
+    const params =
+      request.params as CoreWriteReadQueryMap['core.workspace-authority-read']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== coreDbPath(root)) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid Core workspace authority binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value' as const,
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: readWorkspaceAuthorityInWorker(bindCoreSqlite(sqlite, root), params),
+      })
     );
   }
   if (request.queryName === 'core.workspace-capture-abandon-state') {

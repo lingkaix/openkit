@@ -12,7 +12,9 @@ import {
   projectWorkspaceMemberRow,
   requireWorkspaceMembershipWriter,
   resolveAllWorkspaceMembershipSnapshots,
+  resolveWorkspaceAuthoritySnapshot,
   resolveWorkspaceMembershipSnapshot,
+  type WorkspaceAuthorityRegistryFact,
   type WorkspaceMembershipReceiptInput,
 } from './auth/identity-port.js';
 import {
@@ -182,8 +184,42 @@ export type RecoverWorkspaceAccessResult =
   | { kind: 'revision_conflict'; recovery: WorkspaceAccessRecoveryState }
   | { kind: 'workspace_access_denied' };
 
+function authorityWorkspaceRow(
+  coreDb: CoreDb,
+  workspaceId: string
+): WorkspaceAuthorityRegistryFact | null | undefined {
+  const authority = resolveWorkspaceAuthoritySnapshot(coreDb.dataRoot);
+  if (
+    !authority?.workspacesComplete ||
+    (authority.mode !== 'all' && authority.targetWorkspaceId !== workspaceId)
+  ) {
+    return undefined;
+  }
+  return authority.workspaces[workspaceId] ?? null;
+}
+
+function isUserActiveWithAuthority(coreDb: CoreDb, userId: string): boolean {
+  const authority = resolveWorkspaceAuthoritySnapshot(coreDb.dataRoot);
+  if (authority && Object.hasOwn(authority.users, userId)) {
+    return authority.users[userId]!.active;
+  }
+  return isCanonicalUserActive(coreDb, userId);
+}
+
 /** Resolves the exact admitted Workspace generation for active non-deleted Workspaces. */
 function resolveVisibleGeneration(coreDb: CoreDb, workspaceId: string): number | null {
+  const authorityRow = authorityWorkspaceRow(coreDb, workspaceId);
+  if (authorityRow !== undefined) {
+    if (
+      !authorityRow ||
+      authorityRow.lifecycleState === 'deleted' ||
+      authorityRow.lifecycleState === 'restoring' ||
+      authorityRow.generation === null
+    ) {
+      return null;
+    }
+    return authorityRow.generation;
+  }
   const fact = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
   if (!fact || fact.state === 'deleted' || fact.state === 'restoring' || fact.generation === null) {
     return null;
@@ -831,6 +867,17 @@ export function getWorkspaceRegistryLifecycleFact(
   coreDb: CoreDb,
   workspaceId: string
 ): WorkspaceRegistryLifecycleFact | null {
+  const authorityRow = authorityWorkspaceRow(coreDb, workspaceId);
+  if (authorityRow !== undefined) {
+    return authorityRow
+      ? {
+          workspaceId: authorityRow.workspaceId,
+          ownerUserId: authorityRow.ownerUserId,
+          registryRevision: authorityRow.revision,
+          status: authorityRow.status,
+        }
+      : null;
+  }
   const row = coreDb.sqlite
     .prepare(
       `SELECT workspace_id, owner_user_id, status, revision
@@ -870,6 +917,18 @@ export function getWorkspaceRegistryFact(
   coreDb: CoreDb,
   workspaceId: string
 ): WorkspaceRegistryFact | null {
+  const authorityRow = authorityWorkspaceRow(coreDb, workspaceId);
+  if (authorityRow !== undefined) {
+    return authorityRow &&
+      authorityRow.status === 'active' &&
+      authorityRow.lifecycleState !== 'deleted'
+      ? {
+          workspaceId: authorityRow.workspaceId,
+          ownerUserId: authorityRow.ownerUserId,
+          registryRevision: authorityRow.revision,
+        }
+      : null;
+  }
   const row = coreDb.sqlite
     .prepare(
       `SELECT workspace_id, owner_user_id, revision
@@ -955,7 +1014,7 @@ export function resolveWorkspaceMembershipRelation(
   userId: string,
   dependencyFailure?: 'throw'
 ): WorkspaceMembershipRelation | null {
-  if (!isCanonicalUserActive(coreDb, userId)) {
+  if (!isUserActiveWithAuthority(coreDb, userId)) {
     return null;
   }
   const registry = getWorkspaceRegistryFact(coreDb, workspaceId);
@@ -995,6 +1054,10 @@ export function listRegisteredWorkspaceIds(coreDb: CoreDb): string[] {
 
 /** Lists every active Workspace registry id in stable identifier order. */
 export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
+  const authority = resolveWorkspaceAuthoritySnapshot(coreDb.dataRoot);
+  if (authority?.mode === 'all' && authority.workspacesComplete && authority.activeWorkspaceIds) {
+    return [...authority.activeWorkspaceIds];
+  }
   const rows = coreDb.sqlite
     .prepare(
       `SELECT workspace_id
@@ -1008,7 +1071,7 @@ export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
 
 /** Lists active Workspace IDs for which the caller holds a live active membership in Workspace DB. */
 export function listActiveWorkspaceIdsForActor(coreDb: CoreDb, userId: string): string[] {
-  if (!isCanonicalUserActive(coreDb, userId)) {
+  if (!isUserActiveWithAuthority(coreDb, userId)) {
     return [];
   }
   const result: string[] = [];

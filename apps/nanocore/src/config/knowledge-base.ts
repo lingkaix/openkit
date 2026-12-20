@@ -1,5 +1,6 @@
-import { existsSync, lstatSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { constants, existsSync, lstatSync } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import {
   type KnowledgeMount,
   KnowledgeMountsSchema,
@@ -86,6 +87,31 @@ export function readDefaultKnowledgeBaseId(input: KnowledgeBaseOwner): string {
     return KnowledgeBaseIdSchema.parse(readBinding(owner, readCanonicalTextFile(owner.path)));
   } catch {
     throw new NotebookError('recovery_required');
+  }
+}
+
+/** Reads the exact established default ID asynchronously via a no-follow regular-file descriptor (MT-04). */
+export async function readDefaultKnowledgeBaseIdAsync(input: KnowledgeBaseOwner): Promise<string> {
+  try {
+    const owner = configurationOwner(input);
+    const canonicalPath = resolve(owner.path);
+    const handle = await open(
+      canonicalPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+    try {
+      const fileStat = await handle.stat();
+      if (!fileStat.isFile()) {
+        throw new NotebookError('recovery_required');
+      }
+      const source = await handle.readFile('utf8');
+      return KnowledgeBaseIdSchema.parse(readBinding(owner, source));
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (error instanceof NotebookError) throw error;
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
   }
 }
 

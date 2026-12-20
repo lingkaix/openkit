@@ -89,6 +89,7 @@ export class HumanAttentionReadError extends Error {
 export async function readHumanAttention(
   input: BuildHumanAttentionRowsInput & {
     repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
+    recheckAdmission?: (() => Promise<void>) | undefined;
   }
 ) {
   let workspaceDb: WorkspaceDb | undefined;
@@ -101,6 +102,9 @@ export async function readHumanAttention(
           [input.workspaceId]
         )
       : undefined;
+    // Refresh Core authority facts after awaiting the NanoHost snapshot so a caller who lost
+    // deployment-admin mid-request never receives admin-projected attention rows (MT-03).
+    await input.recheckAdmission?.();
     workspaceDb = input.coreDb ? input.repositoryWorkspaceDb(input.workspaceId) : undefined;
     // The timeline owns its enclosing authority check. attention.list decides here after the snapshot.
     const administratorEligible =
@@ -115,6 +119,7 @@ export async function readHumanAttention(
       ),
     });
   } catch (error) {
+    if (error instanceof Error && error.name === 'OperationError') throw error;
     throw new HumanAttentionReadError(publishedErrorMessage(error));
   } finally {
     workspaceDb?.sqlite.close();

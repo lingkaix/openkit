@@ -11,6 +11,7 @@ import type { Actor } from './auth/identity.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
+  isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import { isThreadVisible } from './auth/thread-visibility.js';
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
@@ -32,16 +33,25 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { borrowAdmittedWorkspaceReadDb, type CoreDb } from './storage/db.js';
+import type { CoreDb } from './storage/db.js';
+import type {
+  WorkspaceProductProjectionInput,
+  WorkspaceProductProjectionResult,
+} from './storage/workspace-file-records.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
-import { runWorkspaceInitialization } from './storage/workspace-owner-records.js';
+import {
+  quickChatWorkspaceIdForUser,
+  runWorkspaceInitialization,
+} from './storage/workspace-owner-records.js';
 import {
   publishWorkspaceOwnerMembership,
   reserveWorkspaceOwnerMembership,
 } from './workspace-membership.js';
+import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
 import {
   readAuthorizedWorkspaceRelation,
   readAuthorizedWorkspaces,
+  refuseMissingWorkspaceDatabase,
 } from './workspace-sharing-operations.js';
 
 /** Existing persistence and receipt owners used by Workspace commands. */
@@ -56,17 +66,112 @@ function notebookTarget(
   { store, coreDb }: WorkspaceCommandDependencies,
   workspaceId: string,
   actor: Actor,
-  dataRoot: string
+  dataRoot: string,
+  verifiedWorkspaceMetadata?: { readonly id: string; readonly importedFrom?: unknown }
 ) {
   return {
     dataRoot,
     workspaceId,
+    ...(verifiedWorkspaceMetadata ? { verifiedWorkspaceMetadata } : {}),
     access: {
       store,
       coreDb,
       actor: { kind: 'user' as const, id: actor.userId },
       requestActor: actor,
     },
+  };
+}
+
+/** Reads verified Workspace metadata and bounded product projections on the Storage Read Worker (MT-05). */
+async function readWorkspaceProductProjectionAsync(
+  dependencies: WorkspaceCommandDependencies,
+  dataRoot: string,
+  input: WorkspaceProductProjectionInput
+): Promise<Extract<WorkspaceProductProjectionResult, { readonly kind: 'ready' }>> {
+  const { store, coreDb } = dependencies;
+  store.assertWorkspacePublicationAcknowledged(input.workspaceId);
+  const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    input.workspaceId,
+    'workspace.product-projection',
+    input
+  );
+  if (
+    (reply.state === 'unavailable' && reply.reason === 'missing') ||
+    (reply.state === 'value' && reply.value.kind === 'missing')
+  ) {
+    if (coreDb && getWorkspaceRegistryLifecycleFact(coreDb, input.workspaceId)) {
+      refuseMissingWorkspaceDatabase(dataRoot, store, input.workspaceId);
+    }
+    throw new StoreRecordNotFoundError(`Workspace not found: ${input.workspaceId}`);
+  }
+  if (reply.state !== 'value' || reply.value.kind !== 'ready') {
+    throw new Error(`Workspace product projection is unavailable (${reply.state}).`);
+  }
+  return reply.value;
+}
+
+function buildViewerProjectionInput(
+  dependencies: WorkspaceCommandDependencies,
+  dataRoot: string,
+  workspaceId: string,
+  actor: Actor,
+  administratorEligible: boolean,
+  mode: 'read' | 'dashboard'
+): NonNullable<WorkspaceProductProjectionInput['viewer']> {
+  const { store, coreDb } = dependencies;
+  let policy: ReturnType<FsStore['getWorkspaceResourceAccess']> | null = null;
+  let policyUnavailable = false;
+  try {
+    policy = store.getWorkspaceResourceAccess(workspaceId);
+  } catch {
+    policyUnavailable = true;
+  }
+  const artifacts = store.listArtifacts(workspaceId);
+  const artifactOrigins = artifacts.map((artifact) => ({
+    id: artifact.id,
+    originKind: artifact.origin.kind,
+    threadId: artifact.threadId,
+    turnId: artifact.turnId,
+    originThreadId: artifact.origin.kind === 'turn-output' ? artifact.origin.threadId : null,
+    originTurnId: artifact.origin.kind === 'turn-output' ? artifact.origin.turnId : null,
+    updatedAt: artifact.updatedAt,
+    summary: artifact.summary,
+  }));
+  const personalWorkspaceId = quickChatWorkspaceIdForUser(actor.userId, dataRoot);
+  if (mode === 'read') {
+    return {
+      userId: actor.userId,
+      administratorEligible,
+      personalWorkspaceId,
+      policy,
+      hasPolicyProjection: true,
+      policyUnavailable,
+      artifactOrigins,
+    };
+  }
+  const approvalDecisionAuthorized =
+    coreDb === undefined ||
+    isWorkspaceOperationAuthorized(coreDb, actor, workspaceId, {
+      mutating: true,
+      policyOperation: 'approval.respond',
+    });
+  const turnDecisionAuthorized =
+    coreDb === undefined ||
+    isWorkspaceOperationAuthorized(coreDb, actor, workspaceId, {
+      mutating: true,
+      policyOperation: 'turn.run',
+    });
+  return {
+    userId: actor.userId,
+    administratorEligible,
+    personalWorkspaceId,
+    policy,
+    hasPolicyProjection: true,
+    policyUnavailable,
+    approvalDecisionAuthorized,
+    turnDecisionAuthorized,
+    artifactOrigins,
   };
 }
 
@@ -78,13 +183,9 @@ async function prepareInventory(target: ReturnType<typeof notebookTarget>) {
   };
 }
 
-/** Share one live, admitted reader for the synchronous pin and its reference proofs. */
+/** Consumes an already asynchronously verified inventory without synchronous Main SQLite head reads. */
 function inventoryCount(prepared: Awaited<ReturnType<typeof prepareInventory>>) {
-  const workspaceDb = borrowAdmittedWorkspaceReadDb(prepared.dataRoot, prepared.workspaceId);
-  return readAuthorizedWorkspaceNotebookPages({
-    ...prepared,
-    access: { ...prepared.access, workspaceDb },
-  }).pages.length;
+  return readAuthorizedWorkspaceNotebookPages(prepared).pages.length;
 }
 
 /** Projects current viewer-visible counts without rewriting retained history. */
@@ -302,16 +403,53 @@ export function createWorkspaceOperationImplementations(
   };
   const administrator = (context: AdmittedOperationContext) =>
     isCurrentDeploymentAdministrator(dependencies.coreDb!, publicOperationActor(context));
-  const prepareRead = async (workspaceId: string, context: AdmittedOperationContext) => {
+  const prepareRead = async (
+    workspaceId: string,
+    context: AdmittedOperationContext,
+    projectionMode: 'metadata' | 'read' | 'dashboard'
+  ) => {
     const actor = publicOperationActor(context);
     const { store } = workspaceDependencies;
     const root = store.getDataRoot();
-    if (!root) return { actor, prepared: undefined };
+    if (!root) return { actor, prepared: undefined, projection: undefined };
+    const initialProjection = await readWorkspaceProductProjectionAsync(
+      workspaceDependencies,
+      root,
+      { workspaceId, mode: 'metadata' }
+    );
     const prepared = await prepareInventory(
-      notebookTarget(workspaceDependencies, workspaceId, actor, root)
+      notebookTarget(workspaceDependencies, workspaceId, actor, root, initialProjection.metadata)
     );
     await context.recheckAdmission?.();
-    return { actor, prepared };
+    const administratorEligible = administrator(context);
+    const projectionInput: WorkspaceProductProjectionInput =
+      projectionMode === 'metadata'
+        ? { workspaceId, mode: 'metadata' }
+        : {
+            workspaceId,
+            mode: projectionMode,
+            viewer: buildViewerProjectionInput(
+              workspaceDependencies,
+              root,
+              workspaceId,
+              actor,
+              administratorEligible,
+              projectionMode
+            ),
+          };
+    const [verifiedNotebookRead, projection] = await Promise.all([
+      prepareAuthorizedWorkspaceNotebookRead(prepared, 'verify'),
+      readWorkspaceProductProjectionAsync(workspaceDependencies, root, projectionInput),
+    ]);
+    return {
+      actor,
+      prepared: {
+        ...prepared,
+        verifiedWorkspaceMetadata: projection.metadata,
+        notebookRead: verifiedNotebookRead,
+      },
+      projection,
+    };
   };
   return {
     'workspace.create': (input, context) =>
@@ -324,20 +462,30 @@ export function createWorkspaceOperationImplementations(
       ),
     'workspace.read': async ({ workspaceId }, context) => {
       try {
-        const { actor, prepared } = await prepareRead(workspaceId, context);
+        const { actor, prepared, projection } = await prepareRead(workspaceId, context, 'read');
         const knowledgeEntryCount = prepared
           ? inventoryCount(prepared)
           : workspaceDependencies.store.getWorkspaceResources(workspaceId).knowledge.length;
         const relation = readAuthorizedWorkspaceRelation(dependencies.coreDb!, actor, workspaceId);
+        const workspaceRecord = projection
+          ? WorkspaceRecordSchema.parse({
+              ...projection.metadata,
+              counts: {
+                knowledgeEntryCount,
+                threadCount: projection.visibleThreadCount ?? 0,
+                artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
+              },
+            })
+          : projectWorkspace(
+              workspaceDependencies.store,
+              dependencies.coreDb,
+              workspaceId,
+              actor,
+              administrator(context),
+              knowledgeEntryCount
+            );
         return {
-          ...projectWorkspace(
-            workspaceDependencies.store,
-            dependencies.coreDb,
-            workspaceId,
-            actor,
-            administrator(context),
-            knowledgeEntryCount
-          ),
+          ...workspaceRecord,
           ownerUserId: relation.ownerUserId,
           membershipStatus: relation.membershipStatus,
           accessCause: relation.accessCause,
@@ -386,10 +534,15 @@ export function createWorkspaceOperationImplementations(
       ),
     'workspace.dashboard': async ({ workspaceId }, context) => {
       try {
-        const { actor, prepared } = await prepareRead(workspaceId, context);
+        const { actor, prepared, projection } = await prepareRead(
+          workspaceId,
+          context,
+          'dashboard'
+        );
         const resources = workspaceDependencies.store.getWorkspaceResources(
           workspaceId,
-          prepared?.notebookRead.selection
+          prepared?.notebookRead.selection,
+          projection?.metadata.id
         );
         return readWorkspaceDashboard({
           workspaceId,
@@ -399,6 +552,19 @@ export function createWorkspaceOperationImplementations(
           knowledgeEntryCount: prepared ? inventoryCount(prepared) : resources.knowledge.length,
           runtimeConfigManager: dependencies.runtimeConfigManager!,
           administratorEligible: administrator(context),
+          ...(projection?.dashboard
+            ? {
+                preloadedProjection: {
+                  workspace: projection.metadata,
+                  visibleThreadCount: projection.visibleThreadCount ?? 0,
+                  visibleOutputArtifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
+                  recentThreads: projection.dashboard.recentThreads,
+                  activeWork: [...projection.dashboard.activeWork],
+                  recentCompletions: [...projection.dashboard.recentCompletions],
+                  attentionNeeded: [...projection.dashboard.attentionNeeded],
+                },
+              }
+            : {}),
         });
       } catch (error) {
         if (error instanceof StoreRecordNotFoundError)
@@ -428,7 +594,15 @@ export function createWorkspaceOperationImplementations(
             })
           )
             return;
-          return prepareInventory(target);
+          const initialProjection = await readWorkspaceProductProjectionAsync(
+            workspaceDependencies,
+            dataRoot,
+            { workspaceId, mode: 'metadata' }
+          );
+          return prepareInventory({
+            ...target,
+            verifiedWorkspaceMetadata: initialProjection.metadata,
+          });
         };
         const prepared = [];
         // Bound Git children without serializing every Workspace on the request path.
@@ -444,6 +618,17 @@ export function createWorkspaceOperationImplementations(
                         mode: 'workspace',
                         workspaceId: target.workspaceId,
                         memberUserIds: [actor.userId],
+                        actor: {
+                          kind: actor.kind,
+                          userId: actor.userId,
+                          ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+                          ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+                          ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+                          ...(actor.tokenWorkspaceIds
+                            ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] }
+                            : {}),
+                          ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+                        },
                       },
                       () => prepare(target)
                     )
@@ -455,17 +640,63 @@ export function createWorkspaceOperationImplementations(
         const current = new Set(
           context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : []
         );
+        const retained = prepared.filter((entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry && current.has(entry.workspaceId))
+        );
+        const verified = [];
+        // Bound verification fan-out to stay well within the 64-read client cap while preserving order.
+        for (let offset = 0; offset < retained.length; offset += 4) {
+          verified.push(
+            ...(await Promise.all(
+              retained.slice(offset, offset + 4).map(async (entry) => {
+                const [notebookRead, projection] = await Promise.all([
+                  prepareAuthorizedWorkspaceNotebookRead(entry, 'verify'),
+                  readWorkspaceProductProjectionAsync(workspaceDependencies, dataRoot, {
+                    workspaceId: entry.workspaceId,
+                    mode: 'list',
+                  }),
+                ]);
+                return {
+                  ...entry,
+                  verifiedWorkspaceMetadata: projection.metadata,
+                  notebookRead,
+                  projection,
+                };
+              })
+            ))
+          );
+        }
+        // Recheck current membership after the final await so a Workspace removed during
+        // verification is never disclosed (A-IDN-24, A-IDN-28).
+        await context.recheckAdmission?.();
+        const finalAuthorized = new Set(
+          context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : []
+        );
+        const admitted = verified.filter((entry) => finalAuthorized.has(entry.workspaceId));
         const knowledgeCounts = new Map<string, number>();
-        for (const entry of prepared) {
-          if (!entry || !current.has(entry.workspaceId)) continue;
-          knowledgeCounts.set(entry.workspaceId, inventoryCount(entry));
+        const preloadedWorkspaces = new Map<string, ReturnType<FsStore['getWorkspace']>>();
+        for (const entry of admitted) {
+          const knowledgeEntryCount = inventoryCount(entry);
+          knowledgeCounts.set(entry.workspaceId, knowledgeEntryCount);
+          preloadedWorkspaces.set(
+            entry.workspaceId,
+            WorkspaceRecordSchema.parse({
+              ...entry.projection.metadata,
+              counts: {
+                knowledgeEntryCount,
+                threadCount: entry.projection.totalThreadCount ?? 0,
+                artifactCount: store.listArtifacts(entry.workspaceId).length,
+              },
+            })
+          );
         }
         return readAuthorizedWorkspaces(
           dependencies.coreDb!,
           store,
           actor,
           [...knowledgeCounts.keys()],
-          knowledgeCounts
+          knowledgeCounts,
+          preloadedWorkspaces
         );
       } catch (error) {
         if (error instanceof StoreRecordNotFoundError)
@@ -473,9 +704,14 @@ export function createWorkspaceOperationImplementations(
         throw error;
       }
     },
-    'workspace.resources': async (input) => {
+    'workspace.resources': async (input, context) => {
       try {
-        return await dependencies.store!.getWorkspaceResources(input.workspaceId);
+        const { prepared, projection } = await prepareRead(input.workspaceId, context, 'metadata');
+        return dependencies.store!.getWorkspaceResources(
+          input.workspaceId,
+          prepared?.notebookRead.selection,
+          projection?.metadata.id
+        );
       } catch (error) {
         if (error instanceof StoreRecordNotFoundError)
           throw new OperationError('not_found', error.message, 404, { cause: error });

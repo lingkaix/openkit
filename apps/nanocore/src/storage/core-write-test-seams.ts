@@ -516,3 +516,108 @@ export function isFrozenPayloadRetainedInternal(originalKey: CoreWriteOriginalKe
   }
   return alive;
 }
+
+/** Plain-data live writer host identity snapshot for read-only observation (zero Worker handles). */
+export interface CoreWriteHostIdentitySnapshot {
+  readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+  readonly hostIncarnation: string;
+  readonly threadId: number;
+}
+
+/** Plain-data snapshot of entry queue/backing totals and live writer hosts (zero Map handles). */
+export interface CoreWriteEntryQueueSnapshot {
+  readonly maxInputBytes: number;
+  readonly totalInputBytes: number;
+  readonly maxMaterialBytes: number;
+  readonly totalMaterialBytes: number;
+  readonly maxOutstandingPerDatabase: number;
+  readonly outstandingTotal: number;
+  readonly pendingNativeRequests: number;
+  readonly liveHosts: readonly CoreWriteHostIdentitySnapshot[];
+}
+
+/** Immutable plain-data runtime observation emitted at entry-owned state changes and host lifecycle transitions. */
+export type CoreWriteEntryRuntimeObservation =
+  | {
+      readonly kind: 'queue-sample';
+      readonly source: 'outstanding' | 'pending' | 'backing';
+      readonly maxInputBytes: number;
+      readonly totalInputBytes: number;
+      readonly maxMaterialBytes: number;
+      readonly totalMaterialBytes: number;
+      readonly maxOutstandingPerDatabase: number;
+      readonly outstandingTotal: number;
+      readonly pendingNativeRequests: number;
+    }
+  | {
+      readonly kind: 'host-started' | 'host-exited';
+      readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+      readonly hostIncarnation: string;
+      readonly threadId: number;
+    };
+
+const entryRuntimeObserverListeners = new Set<(event: CoreWriteEntryRuntimeObservation) => void>();
+let activeRuntimeSnapshotBinding: {
+  readonly token: symbol;
+  readonly read: () => CoreWriteEntryQueueSnapshot;
+} | null = null;
+
+/** Fast check avoiding scalar aggregation when no runtime load observer is attached. */
+export function hasCoreWriteEntryRuntimeObservers(): boolean {
+  return entryRuntimeObserverListeners.size > 0;
+}
+
+/** Internal subscription backing `core-write-test-points.ts`. */
+export function subscribeCoreWriteEntryRuntimeObserver(
+  listener: (event: CoreWriteEntryRuntimeObservation) => void
+): () => void {
+  entryRuntimeObserverListeners.add(listener);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    entryRuntimeObserverListeners.delete(listener);
+  };
+}
+
+/** Emits a deeply frozen entry runtime observation when at least one test observer is attached. */
+export function emitCoreWriteEntryRuntimeObservation(
+  event: CoreWriteEntryRuntimeObservation
+): void {
+  if (entryRuntimeObserverListeners.size === 0) return;
+  const frozenEvent = Object.freeze({ ...event });
+  for (const listener of entryRuntimeObserverListeners) {
+    try {
+      listener(frozenEvent);
+    } catch {
+      // Read-only test observer errors must never alter production behavior.
+    }
+  }
+}
+
+/** Binds the active entry's read-only queue/host snapshot reader; returns a token-pinned disposer. */
+export function bindCoreWriteEntryRuntimeSnapshot(
+  read: () => CoreWriteEntryQueueSnapshot
+): () => void {
+  const token = Symbol('core-write-entry-runtime-snapshot');
+  activeRuntimeSnapshotBinding = { token, read };
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (activeRuntimeSnapshotBinding?.token === token) {
+      activeRuntimeSnapshotBinding = null;
+    }
+  };
+}
+
+/** Reads an immutable snapshot of existing entry queue/backing totals and live host identities. */
+export function readCoreWriteEntryQueueSnapshotInternal(): CoreWriteEntryQueueSnapshot | null {
+  const binding = activeRuntimeSnapshotBinding;
+  if (!binding) return null;
+  const snapshot = binding.read();
+  return Object.freeze({
+    ...snapshot,
+    liveHosts: Object.freeze(snapshot.liveHosts.map((host) => Object.freeze({ ...host }))),
+  });
+}
