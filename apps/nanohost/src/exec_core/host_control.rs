@@ -1577,6 +1577,9 @@ impl HostControl {
                 for id in withdrawn_ids {
                     // U7: lock-free atomic revocation flag on kernel-accepted withdrawal (zero mutex/I/O).
                     self.revoke_object_material_flag(&id);
+                    #[cfg(test)]
+                    let _ = super::test_points::ON_WITHDRAWAL
+                        .try_with(|observe| observe(&id, &self.driver_index));
                 }
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }

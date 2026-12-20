@@ -2,31 +2,16 @@
 
 use crate::boundary_tests::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use crate::epoch_runtime::EpochCoordinator;
-use std::cell::Cell;
 use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 const TICK: Duration = Duration::from_millis(10);
 const STALL_LIMIT: Duration = Duration::from_millis(100);
-
-tokio::task_local! {
-    static POLL_SENDS: Cell<Option<(Instant, Duration)>>;
-}
-
-/// Timestamp the actual H2 body sends separately from Core ingress.
-pub(crate) fn note_poll_send() {
-    let _ = POLL_SENDS.try_with(|sends| {
-        let now = Instant::now();
-        let gap = sends
-            .get()
-            .map_or(Duration::ZERO, |(last, max)| max.max(now - last));
-        sends.set(Some((now, gap)));
-    });
-}
 
 /// Millisecond buckets through the limit, plus overflow. Keep the exact maxima.
 struct LoopProbe {
@@ -131,8 +116,8 @@ async fn exercise_pull() {
     let (entered, manifest) = tokio::sync::oneshot::channel();
     let (digest, _registry_lock, _registry) =
         crate::workers::session_registry(delay, entered).await;
-    let (mut coordinator, _) = EpochCoordinator::admitted_collection_fixture(&host_root).await;
-    let reads = coordinator.fixture_sibling_stop(&host_root);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&host_root);
+    let reads = coordinator.fixture_empty_stop_daemon(&host_root);
     coordinator.fixture_invalidation_reports(&host_root);
     let image_probe = host_root.join("image-probe");
     std::fs::write(
@@ -142,23 +127,32 @@ async fn exercise_pull() {
     .unwrap();
     std::fs::set_permissions(&image_probe, std::fs::Permissions::from_mode(0o700)).unwrap();
     coordinator.fixture_image_probe(image_probe);
-    coordinator.fixture_storage_layout =
-        Some(crate::durable_store::tests::prepared_layout(&digest));
+    coordinator
+        .persistent_volumes_handle()
+        .set_fixture_prepared_layout(crate::durable_store::tests::prepared_layout(&digest));
+    let (run, unused_id, _gateway) =
+        super::epoch_rebuild_tests::slow_pull_sibling(&mut coordinator, &host_root).await;
+    let sibling_id = run["id"].as_str().unwrap().to_owned();
+    let setup = serde_json::json!({"digest":digest,"spec":run["spec"]}).to_string();
 
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
-    let mut peer = AppPeer::start(&core, &root.0, "nanohost-slow-pull-peer.ts", Some(&digest));
+    let mut peer = AppPeer::start(&core, &root.0, "nanohost-slow-pull-peer.ts", Some(&setup));
     let address = peer
         .read_with_timeout("native listener", Duration::from_secs(90))
         .await;
     // Wake Core from the registry, even if the session owner is blocked. The first
     // private daemon census is downstream of Stop closing the sibling's ingress.
     let mut pipe = peer.process.stdin.take().unwrap();
+    let triggered = Arc::new(OnceLock::new());
+    let armed = triggered.clone();
     let sibling = tokio::spawn(async move {
         manifest.await.unwrap();
         let sent = Instant::now();
+        let baseline = reads.load(std::sync::atomic::Ordering::Relaxed);
+        armed.set(sent).unwrap();
         pipe.write_all(b"manifest\n").await.unwrap();
         let census = tokio::time::timeout(Duration::from_secs(1), async {
-            while reads.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            while reads.load(std::sync::atomic::Ordering::Relaxed) == baseline {
                 tokio::time::sleep(TICK).await;
             }
         })
@@ -173,6 +167,22 @@ async fn exercise_pull() {
         coordinator,
         None,
         Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+    );
+    // Run this read on the session stack, including time waiting for HostControl.
+    let lookup = Arc::new(OnceLock::new());
+    let observed_lookup = lookup.clone();
+    let query = unused_id.clone();
+    let host = crate::exec_core::test_points::ON_WITHDRAWAL.scope(
+        Box::new(move |id, index| {
+            if id == sibling_id {
+                let sent = triggered.get().expect("sibling withdrawn before manifest");
+                let (status, record) = index.lookup(&query);
+                observed_lookup
+                    .set((query.clone(), status, record.is_some(), sent.elapsed()))
+                    .expect("sibling withdrawn twice");
+            }
+        }),
+        host,
     );
     let mut probe = LoopProbe::new();
     let (report, ended, end) = {
@@ -204,27 +214,30 @@ async fn exercise_pull() {
     assert_eq!(report["commands"], 1);
     assert_eq!(report["results"], 1);
     assert!(report["elapsedMs"].as_f64().unwrap() >= delay.as_secs_f64() * 1000.0);
-    assert_eq!(
-        report["status"], 204,
-        "Core must accept the original result"
-    );
+    assert_eq!(report["status"], 204, "Core must accept session readiness");
     assert_eq!(report["readyAtResult"], true);
     assert_eq!(report["outcome"], "prepared");
     assert!(ended.is_none());
     assert_eq!(report["stop"], "deleted");
-    assert_eq!(report["receipt"], "absent");
+    let (key, status, present, elapsed) = lookup.get().expect("missing sibling receipt lookup");
+    eprintln!("H1 receipt={status} present={present} elapsed={elapsed:?}");
+    assert_eq!(key, &unused_id);
+    assert_eq!(*status, "absent");
+    assert!(!present);
+    assert!(
+        stop_started,
+        "no fresh sibling Stop census within one second"
+    );
     assert!(send_gap <= Duration::from_secs(10));
     assert!(report["maxGapMs"].as_f64().unwrap() <= 10_000.0);
     if !delay.is_zero() {
-        assert!(stop_started, "no sibling Stop census in the first second");
         let manifest = report["manifestAtMs"].as_f64().unwrap();
-        let receipt = report["receiptMs"].as_f64().unwrap();
+        let receipt = elapsed.as_secs_f64() * 1000.0;
         let stop = report["stopMs"].as_f64().unwrap();
         assert!(receipt <= 1000.0);
         // Handoff precedes manifest entry. Both replies must arrive before
         // even the earliest possible end of the registry delay.
         assert!(manifest >= 0.0 && manifest + stop.max(receipt) < delay.as_secs_f64() * 1000.0);
-        assert!(report["receipts"].as_u64().unwrap() > 0);
         assert!(report["polls"].as_u64().unwrap() > 0);
         assert!(probe.longest_poll <= STALL_LIMIT);
         assert!(probe.max_delay <= STALL_LIMIT);

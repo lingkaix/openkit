@@ -643,6 +643,11 @@ fn poll_sends_slot() -> &'static Mutex<Option<(tokio::time::Instant, std::time::
     POLL_SENDS.get_or_init(|| Mutex::new(None))
 }
 
+tokio::task_local! {
+    /// Read the session owner's live index only on a kernel-accepted withdrawal.
+    pub(crate) static ON_WITHDRAWAL: Box<dyn Fn(&str, &super::ReceiptIndexSnapshot) + Send + Sync>;
+}
+
 pub(crate) fn note_poll_send() {
     let mut guard = poll_sends_slot().lock().unwrap_or_else(|e| e.into_inner());
     let now = tokio::time::Instant::now();

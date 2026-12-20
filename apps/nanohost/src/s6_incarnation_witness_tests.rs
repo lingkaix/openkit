@@ -297,6 +297,7 @@ pub(super) struct GatewayFaultConfig {
     pub(super) foreign_ready: Option<String>,
     /// If true, `ForwardTcp` sends the first authenticated shim `/worker-control/harness/poll` over nested H2.
     pub(super) drive_initial_shim_poll: bool,
+    initial_poll_body: Option<bytes::Bytes>,
 }
 
 type GatewayCallRecord = (String, String, HashMap<String, String>);
@@ -525,7 +526,13 @@ pub(super) async fn start_stock_gateway_peer(
                                 .lock()
                                 .unwrap()
                                 .push((method, String::new(), HashMap::new()));
-                            let drive_poll = faults_req.lock().unwrap().drive_initial_shim_poll;
+                            let (drive_poll, poll_body) = {
+                                let config = faults_req.lock().unwrap();
+                                (
+                                    config.drive_initial_shim_poll,
+                                    config.initial_poll_body.clone(),
+                                )
+                            };
                             let mut body = req.into_body();
                             let Ok(mut stream) = respond.send_response(
                                 http::Response::builder()
@@ -591,8 +598,9 @@ pub(super) async fn start_stock_gateway_peer(
                                         .header("content-type", "application/json")
                                         .body(())
                                         .unwrap();
-                                    let payload =
-                                        bytes::Bytes::from_static(br#"{"schemaVersion":2}"#);
+                                    let payload = poll_body.unwrap_or_else(|| {
+                                        bytes::Bytes::from_static(br#"{"schemaVersion":2}"#)
+                                    });
                                     if let Ok((resp_fut, mut send_stream)) =
                                         send_req.send_request(request, false)
                                     {
@@ -827,6 +835,39 @@ fn standing(create: Value, epoch: &str) -> Value {
     spec["sandboxBindingRef"] = open["sandboxBindingRef"].clone();
     spec["sandboxIntegrationBindingRef"] = open["sandboxIntegrationBindingRef"].clone();
     object
+}
+
+/// Share the standing Sandbox and scripted Gateway with the native H1 session witness.
+pub(crate) async fn slow_pull_sibling(
+    coordinator: &mut EpochCoordinator,
+    root: &std::path::Path,
+) -> (Value, String, impl Drop + use<>) {
+    coordinator.fixture_storage_layout = Some(stored_layout());
+    test_store(&root.join("volumes"))
+        .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
+        .unwrap();
+    let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
+        drive_initial_shim_poll: true,
+        initial_poll_body: Some(bytes::Bytes::from(
+            json!({
+                "schemaVersion": 2,
+                "releaseIdentity": {"sourceCommit": "a".repeat(40), "releaseTag": null}
+            })
+            .to_string(),
+        )),
+        ..Default::default()
+    })
+    .await;
+    coordinator.fixture_gateway(sdk);
+    let create = create_command_for(coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
+    let unused = create_command_for(coordinator, VECTOR_SBXI, VECTOR_SBXI, 2, "storage-one", 2);
+    let unused_id = unused["requestId"].as_str().unwrap().to_owned();
+    assert_ne!(create["requestId"], unused_id);
+    (
+        standing(create, coordinator.physical_epoch()),
+        unused_id,
+        gateway,
+    )
 }
 
 fn absent(mut entry: Value) -> Value {
