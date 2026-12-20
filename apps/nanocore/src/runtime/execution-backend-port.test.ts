@@ -59,6 +59,7 @@ import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.
 import { WorkerControlGateway } from './worker-control-gateway.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
+import * as workerTurnFailure from './worker-turn-failure.js';
 
 /** Semantic correlation at the four-operation port; physical proof is deliberately opaque. */
 interface Correlation {
@@ -791,6 +792,7 @@ describe('execution backend port through real Core coordination', () => {
             reopened.push(trackReader(reader));
           return reader;
         });
+      const hold = vi.spyOn(workerTurnFailure, 'acceptedWorkerFinalCloseoutHold');
       const readAttemptStatus = executionAttempts.readWorkerAttemptStatus;
       const observed: { exception?: unknown; openAtThrow?: boolean } = {};
       const classification = vi
@@ -829,8 +831,24 @@ describe('execution backend port through real Core coordination', () => {
         expect(f.executor.isTurnExecutionActive(entry.turnId)).toBe(true);
         f.db.sqlite.close();
         f.settleSubmitResponse();
-        await expect(execution).rejects.toThrow('Core attempt owner is unavailable.');
-        await expect(execution).rejects.toBe(observed.exception);
+        const failure = await execution.then(
+          () => {
+            throw new Error('Expected the held failure close to reject.');
+          },
+          (error: unknown) => error
+        );
+        expect(failure).toBeInstanceOf(AggregateError);
+        if (!(failure instanceof AggregateError)) throw new Error('Expected a held failure close.');
+        expect(failure.message).toBe('Core Worker failure close is held.');
+        expect(failure.errors).toHaveLength(2);
+        expect(hold).toHaveBeenCalledBefore(classification);
+        const primary = hold.mock.calls[0]?.[0];
+        expect(primary).toBeInstanceOf(Error);
+        expect(primary).not.toBe(observed.exception);
+        expect(failure.errors[0]).toBe(primary);
+        expect(failure.cause).toBe(primary);
+        expect(failure.errors[1]).toBe(observed.exception);
+        expect(observed.exception).toMatchObject({ message: 'Core attempt owner is unavailable.' });
         expect(reopened).toHaveLength(1);
         expect(observed.openAtThrow).toBe(true);
         expect(completeTurn).not.toHaveBeenCalled();
@@ -847,6 +865,7 @@ describe('execution backend port through real Core coordination', () => {
           close.mockRestore();
         }
         classification.mockRestore();
+        hold.mockRestore();
         open.mockRestore();
         completeTurn.mockRestore();
         start.mockRestore();

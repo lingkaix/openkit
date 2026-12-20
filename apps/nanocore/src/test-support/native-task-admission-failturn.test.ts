@@ -10,7 +10,7 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { currentAdmittedTestNanoHostOwner } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './demo-store.js';
 import { testEntityId } from './entity-ids.js';
@@ -128,8 +128,9 @@ describe('failTurn not-ready NanoHost read', () => {
       for (const binding of harness.values())
         if (binding.turnId === lineage.turnId) binding.state = 'completed';
 
-    const worker = getControlStoreWorkerClient();
-    vi.spyOn(worker, 'readAdmittedNanoHost').mockReturnValue({
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    if (!owner) throw new Error('Expected the admitted NanoHost owner.');
+    const read = vi.spyOn(owner, 'readSnapshot').mockResolvedValue({
       state: 'unavailable',
       owner: 'nanohost',
       reason: 'recovery-required',
@@ -150,6 +151,7 @@ describe('failTurn not-ready NanoHost read', () => {
         (error: unknown) => error
       );
       await new Promise((resolve) => setImmediate(resolve));
+      expect(read).toHaveBeenCalledWith('nanohost.worker-final', [lineage]);
       expect(unhandled, 'unhandled rejections').toEqual([]);
       expect(reported).toBeInstanceOf(Error);
       expect((reported as Error).message).toBe('NanoHost fixture read: recovery-required');

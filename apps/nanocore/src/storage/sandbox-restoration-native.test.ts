@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, expect, it } from 'vitest';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { FsStore } from '../lib/store.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import {
@@ -69,12 +70,39 @@ async function fixture(capture = false, drain = true, idle = false) {
   handles.push(db);
   applyMigrations(db);
   const ownerUserId = ensureLocalUser(db);
-  const workspaceId = testEntityId('ws', 'restore-workspace');
+  const store = capture ? new FsStore({ dataRoot: root }) : undefined;
+  const workspaceId = store
+    ? (await store.createWorkspace('Restore capture')).id
+    : testEntityId('ws', 'restore-workspace');
   const threadId = testEntityId('th', 'restore-thread');
   const turnId = testEntityId('tu', 'restore-turn');
   const launchId = testEntityId('launch', 'restore-session');
   const attemptId = testEntityId('attempt', 'restore-attempt');
+  if (store) {
+    await store.createThread(workspaceId, 'Capture owner', threadId);
+    await store.createTurn(
+      workspaceId,
+      threadId,
+      'Exercise admission restoration without a physical effect.',
+      { kind: 'user', id: ownerUserId },
+      null,
+      { turnId }
+    );
+    await shutdownControlStoreWorkerClient();
+  }
   recordWorkspaceOwnerMembership({ coreDb: db, workspaceId, ownerUserId });
+  if (capture) {
+    const configRoot = join(root, 'workspaces', workspaceId, 'config');
+    mkdirSync(configRoot, { recursive: true });
+    writeFileSync(
+      join(configRoot, 'workspace.jsonc'),
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: { name: 'Restore capture', policy: { mediation: EMPTY_POLICY_DOCUMENT } },
+      })
+    );
+    await createRuntimeConfigManager({ dataRoot: root }).bindNativePolicyPublication(db);
+  }
   const target = await recordTestNativeRuntimeTarget(db, 'restore-target', {
     identityId: 'restore-target',
     allocationAt: timestamp,
@@ -168,35 +196,27 @@ async function fixture(capture = false, drain = true, idle = false) {
     const authorizeContributors: NonNullable<
       Parameters<typeof createAndReserveWorkerStorageAttachment>[1]
     >['authorizeContributors'] = async (contributors) => {
-      const authorizedContributorRefs = contributors
-        .filter(
-          (contributor) =>
-            contributor.workspaceId === workspaceId && contributor.responsibleUserId === ownerUserId
-        )
-        .map((contributor) => contributor.contributorRef);
-      return {
-        authorizedContributorRefs,
-        proof: {
-          lineage: {
-            workspaceId,
-            threadId,
-            turnId,
-            launchId,
-            packageSnapshotId,
-            agentId: 'restore-fixture-agent',
-            triggerActor: { kind: 'user', id: ownerUserId },
-          },
-          policy: EMPTY_POLICY_DOCUMENT,
-          attemptId,
-          digest: policyDigest({
-            lineage: { workspaceId, threadId, turnId },
-            workspaceKind: 'general',
-            threads: [],
-            policy: EMPTY_POLICY_DOCUMENT,
-            contributors,
-          }),
+      const result = await owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+        workspaceId,
+        {
+          workspaceId,
+          threadId,
+          turnId,
+          launchId,
+          packageSnapshotId,
+          agentId: 'restore-agent',
+          triggerActor: { kind: 'user', id: ownerUserId },
         },
-      };
+        EMPTY_POLICY_DOCUMENT,
+        contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+          workspaceId,
+          threadId,
+          contributorRef,
+        })),
+      ]);
+      if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+      expect(result.value.proof).toMatchObject({ attemptId });
+      return result.value;
     };
     const reserved = await createAndReserveWorkerStorageAttachment(
       db,
