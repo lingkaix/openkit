@@ -30,6 +30,8 @@ import { serverStoragePath } from './db.js';
 
 // Reuse the real SQLite Worker and hold only
 // its genuine post-commit completion ACK. No fake SQL result or reply is made.
+// The current communication owner is docs/core/communication.md: these cases witness its
+// attempt completion lifecycle through the real worker seam.
 const fault = vi.hoisted(() => ({
   hold: false,
   arrived: undefined as (() => void) | undefined,

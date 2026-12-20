@@ -39,6 +39,8 @@ import { isControlWorkerRequest } from './control-store-worker-protocol.js';
 import { serverStoragePath } from './db.js';
 
 // Real Worker/SQLite throughout: only hold or corrupt its genuine committed claim ACK.
+// The current communication owner is docs/core/communication.md: these cases witness its
+// attention claim lifecycle through the real worker seam.
 const fault = vi.hoisted(() => ({
   hold: false,
   arrived: undefined as (() => void) | undefined,
