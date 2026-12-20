@@ -1006,6 +1006,85 @@ describe('pending requests', () => {
     }
   });
 
+  it('skips Pending publication and Workspace Host open for a proved-empty Workspace at boot', async () => {
+    const { coreDb, store, dataRoot } = await openPendingApp();
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const checkDb = openWorkspaceDb(dataRoot, workspaceId);
+    const initialRows = checkDb.sqlite
+      .prepare('SELECT request_id FROM pending_requests WHERE workspace_id = ?')
+      .all(workspaceId);
+    checkDb.sqlite.close();
+    expect(initialRows).toEqual([]);
+    await shutdownControlStoreWorkerClient();
+
+    const openedHandles: Array<{ workspaceId: string; sqlite: { readonly open: boolean } }> = [];
+    const openWorkspace = vi.fn((id: string) => {
+      const db = openWorkspaceDb(dataRoot, id);
+      openedHandles.push({ workspaceId: id, sqlite: db.sqlite });
+      return db;
+    });
+    const publishSpy = vi.spyOn(store, 'publishPendingPlan');
+    const client = getControlStoreWorkerClient();
+    const openSpy = vi.spyOn(client, 'open');
+    const pendingSpy = vi.spyOn(client, 'pendingCommand');
+    try {
+      await recoverPendingRequestsAtBoot(store, { openWorkspace });
+      expect(openedHandles.map((entry) => entry.workspaceId)).toContain(workspaceId);
+      for (const entry of openedHandles) expect(entry.sqlite.open).toBe(false);
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+      expect(publishSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(pendingSpy).not.toHaveBeenCalled();
+    } finally {
+      publishSpy.mockRestore();
+      openSpy.mockRestore();
+      pendingSpy.mockRestore();
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('still fails association validation at boot for an orphan pending-actor Turn with zero pending rows', async () => {
+    const { coreDb, store, dataRoot } = await openPendingApp();
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const threadId = 'th_00000000-0000-7000-8000-000000000001';
+    await store.createTurn(
+      workspaceId,
+      threadId,
+      'Orphan pending-actor Turn',
+      {
+        kind: 'system',
+        id: 'nanocore-pending-request',
+        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      },
+      null
+    );
+    const checkDb = openWorkspaceDb(dataRoot, workspaceId);
+    const initialRows = checkDb.sqlite
+      .prepare('SELECT request_id FROM pending_requests WHERE workspace_id = ?')
+      .all(workspaceId);
+    checkDb.sqlite.close();
+    expect(initialRows).toEqual([]);
+    await shutdownControlStoreWorkerClient();
+
+    const openedHandles: Array<{ workspaceId: string; sqlite: { readonly open: boolean } }> = [];
+    const openWorkspace = vi.fn((id: string) => {
+      const db = openWorkspaceDb(dataRoot, id);
+      openedHandles.push({ workspaceId: id, sqlite: db.sqlite });
+      return db;
+    });
+    const publishSpy = vi.spyOn(store, 'publishPendingPlan');
+    try {
+      await recoverPendingRequestsAtBoot(store, { openWorkspace });
+      expect(openedHandles.map((entry) => entry.workspaceId)).toContain(workspaceId);
+      for (const entry of openedHandles) expect(entry.sqlite.open).toBe(false);
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
+      expect(publishSpy.mock.calls.filter(([id]) => id === workspaceId)).toHaveLength(0);
+    } finally {
+      publishSpy.mockRestore();
+      coreDb.sqlite.close();
+    }
+  });
+
   it('does not settle or publish a contradictory request at boot', async () => {
     const { coreDb, store, dataRoot } = await openPendingApp();
     const turn = await store.createTurn(

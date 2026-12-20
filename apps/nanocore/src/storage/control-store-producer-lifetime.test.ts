@@ -10,7 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
-import { recoverPendingRequestsAtBoot } from '../runtime/pending-request-flow.js';
+import {
+  raiseRecordedPendingRequest,
+  recoverPendingRequestsAtBoot,
+} from '../runtime/pending-request-flow.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { controlWorkerRequest } from '../test-support/control-native-transport.js';
@@ -265,6 +268,47 @@ describe('registered native producer lifetime during shutdown', () => {
 
   it('drains explicitly registered Pending boot recovery across its native scope ACK', async () => {
     const f = await fixture();
+    const thread = await f.store.createThread(f.workspace.id, 'Boot drain');
+    const turn = await f.store.createTurn(
+      f.workspace.id,
+      thread.id,
+      'Pending boot drain',
+      { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+      null
+    );
+    const now = new Date().toISOString();
+    const requestItemId = deriveEntityId('it', ['boot-drain', turn.id]);
+    await f.store.createItem({
+      id: requestItemId,
+      owner: { kind: 'workspace', workspaceId: f.workspace.id },
+      threadId: thread.id,
+      turnId: turn.id,
+      type: 'approval-request',
+      status: 'completed',
+      approvalRequestId: 'ap_boot_drain',
+      title: 'Boot drain check',
+      description: 'Exercise Pending boot recovery drain across scope ACK.',
+      kind: 'permission',
+      createdAt: now,
+      completedAt: now,
+    });
+    await raiseRecordedPendingRequest(f.store, f.db.sqlite, {
+      requestId: 'ap_boot_drain',
+      requestItemId,
+      workspaceId: f.workspace.id,
+      threadId: thread.id,
+      raisingTurnId: turn.id,
+      kind: 'approval',
+      requesterKind: 'person',
+      responsibleUserId: FIXTURE_LOCAL_USER_ID,
+      approval: {
+        kind: 'permission',
+        title: 'Boot drain check',
+        description: 'Exercise Pending boot recovery drain across scope ACK.',
+      },
+      governedIntent: { operation: 'boot-drain' },
+      now,
+    });
     await f.client.close(f.database);
     const gate = holdReply('open');
     const boot = observe(
@@ -279,8 +323,10 @@ describe('registered native producer lifetime during shutdown', () => {
     gate.release();
     expect(await boot).toMatchObject({ status: 'ok' });
     expect(await shutdown).toMatchObject({ status: 'ok' });
-    expect(f.db.sqlite.prepare('SELECT * FROM pending_requests').all()).toEqual([]);
-    expect(f.db.sqlite.prepare('SELECT * FROM control_turns').all()).toEqual([]);
+    expect(f.db.sqlite.prepare('SELECT request_id, state FROM pending_requests').all()).toEqual([
+      { request_id: 'ap_boot_drain', state: 'pending' },
+    ]);
+    expect(f.db.sqlite.prepare('SELECT id FROM control_turns').all()).toEqual([{ id: turn.id }]);
   });
 
   it('drains an explicitly registered local terminal producer across its scope ACK', async () => {

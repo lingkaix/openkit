@@ -774,7 +774,7 @@ export async function recoverPendingRequestsAtBoot(
       async () => {
         const workspace = store.getWorkspace(workspaceId);
         const db = dependencies.openWorkspace(workspace.id);
-        let plan: PendingBootPlan;
+        let plan: PendingBootPlan | null;
         walkLoadHistory.set(db.sqlite, {});
         try {
           plan = await planPendingBootWalk(store, dependencies, db.sqlite, workspace.id);
@@ -782,6 +782,7 @@ export async function recoverPendingRequestsAtBoot(
           walkLoadHistory.delete(db.sqlite);
           db.sqlite.close();
         }
+        if (!plan) return;
         await store.withPendingPlanBodies(async (ownBody) => {
           // One grouped decision carries the whole dependent walk.
           const groups: ControlPendingPlanGroup[] = [];
@@ -848,7 +849,7 @@ async function planPendingBootWalk(
   dependencies: PendingAdmissionDependencies,
   sqlite: import('better-sqlite3').Database,
   workspaceId: string
-): Promise<PendingBootPlan> {
+): Promise<PendingBootPlan | null> {
   const now = new Date().toISOString();
   const inputs = controlPendingPlanInputs(sqlite, workspaceId, null);
   assertPendingAssociations(store, sqlite, workspaceId);
@@ -1033,6 +1034,15 @@ async function planPendingBootWalk(
       census = census.map((record) => delivered.get(record.requestId) ?? record);
     }
   }
+  if (
+    readable.length === 0 &&
+    groups.length === 1 &&
+    settlement.length === 1 &&
+    sources.length === 0 &&
+    tail.length === 0 &&
+    publishedTurns.size === 0
+  )
+    return null;
   return { groups, tail, turns: publishedTurns, inputs };
 }
 
