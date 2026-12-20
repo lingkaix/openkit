@@ -129,7 +129,7 @@ impl Drop for S6Root {
 }
 
 /// Derives the authoritative v1 `nh-` name through `BoundAddress` without duplicating its hash.
-pub(super) fn v1_address_for(sbxi: &'static str) -> String {
+pub(super) fn v1_address_for(sbxi: &str) -> String {
     let scope = ProviderScope {
         gateway: "s6-witness-gateway",
         workspace: "default",
@@ -1129,6 +1129,8 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                                 "volumeRef": volume_ref,
                             }));
                         }
+                        let sandbox_id = msg["sandboxId"].as_str().unwrap();
+                        let locator = v1_address_for(sandbox_id);
                         let meta_path = assoc_dir.join("identity.json");
                         fs::write(
                             &meta_path,
@@ -1147,7 +1149,7 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                                 "state": "attached",
                                 "attachment": {
                                     "generation": storage["attachmentGeneration"],
-                                    "sandboxId": msg["sandboxId"],
+                                    "sandboxId": locator,
                                 },
                                 "targets": targets_meta,
                             }))
