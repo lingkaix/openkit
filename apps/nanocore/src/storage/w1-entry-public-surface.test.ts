@@ -522,7 +522,7 @@ const srcRoot = fileURLToPath(new URL('../', import.meta.url));
 const mainRoot = 'index.ts';
 const workerRoots = [
   'storage/control-store-worker.ts',
-  'storage/core-write-c2a-read-worker.ts',
+  'storage/core-write-c2a-read-worker-entry.ts',
   'storage/workspace-backup-worker.ts',
   'storage/control-store-pending-plan-worker.ts',
 ];

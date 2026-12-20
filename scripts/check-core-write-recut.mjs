@@ -20,6 +20,7 @@ const client = 'storage/control-store-worker-client.ts';
 const entry = 'storage/core-write-entry.ts';
 const worker = 'storage/control-store-worker.ts';
 const reader = 'storage/core-write-c2a-read-worker.ts';
+const readerEntry = 'storage/core-write-c2a-read-worker-entry.ts';
 const receipt = 'storage/core-write-receipts.ts';
 const receiptWrites = 'storage/receipt-table-writes.ts';
 const decide = 'storage/desired-object-decide.ts';
@@ -173,7 +174,7 @@ const privateModules = new Set([
 ]);
 const workerRoots = [
   worker,
-  reader,
+  readerEntry,
   'storage/workspace-backup-worker.ts',
   'storage/control-store-pending-plan-worker.ts',
 ];
@@ -1604,6 +1605,7 @@ function examples() {
       .join('\n');
   const green = new Map([
     [client, stub(client)],
+    [readerEntry, "import './core-write-c2a-read-worker.js';"],
     [
       reader,
       'import type { Command } from "./control-store-worker-protocol.js"; port.postMessage(reply);',
