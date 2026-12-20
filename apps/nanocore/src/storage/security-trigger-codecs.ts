@@ -279,15 +279,3 @@ export class SecurityTriggerRefusal extends Error {
     super(SECURITY_TRIGGER_REFUSALS[code].message);
   }
 }
-export const ControlSecurityTriggerRefusalSchema = z
-  .object({
-    operation: z.literal('security-trigger'),
-    code: z.enum(['forbidden', 'recovery_required', 'unsupported_retained_format']),
-    message: z.string(),
-    status: z.number(),
-  })
-  .strict()
-  .refine((value) => {
-    const fixed = SECURITY_TRIGGER_REFUSALS[value.code];
-    return value.message === fixed.message && value.status === fixed.status;
-  });

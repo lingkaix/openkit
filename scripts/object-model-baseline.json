@@ -252,7 +252,6 @@
     "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerClient.bindNanoHostOwner.prepareNanoHostBackend|BackendSessionRefusal|7eb0bba266035801": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerClient.executionAttempt|ExecutionAttemptRefusal|9c519a0b20d738ea": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerClient.executionAttempt|ExecutionAttemptRefusal|b6d5ae309316429f": 1,
-    "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerClient.securityTrigger|SecurityTriggerRefusal|ce0868fe1ff2421d": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerClient.workspaceCapture|PreservedWorkspaceCaptureRefusal|13f3f95e9e6c8056": 1,
     "apps/nanocore/src/storage/control-store-worker.ts|requireNanoHostMaterialization|BackendSessionRefusal|2369421b71cbadc4": 1,
     "apps/nanocore/src/storage/control-store-worker.ts|requireNanoHostMaterialization|BackendSessionRefusal|8a8c528cab8bb8c2": 1,

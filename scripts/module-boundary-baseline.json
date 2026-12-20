@@ -3892,10 +3892,6 @@
       "apps/nanocore/src/storage/resolved-agent-setup-codecs.ts|ControlResolvedAgentSetupResult": 1,
       "apps/nanocore/src/storage/runtime-policy-publication.ts|RuntimePolicyPublicationInputSchema": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts|ControlScopedNotebookSqlInput": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTrigger": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTriggerResult": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTriggerSchema": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|SecurityTriggerRefusal": 1,
       "apps/nanocore/src/storage/server-admin-token-default-codecs.ts|ControlServerAdminTokenDefault": 1,
       "apps/nanocore/src/storage/server-work-command.ts|ServerWorkCommandBinding": 1,
       "apps/nanocore/src/storage/server-work-evidence.ts|publishContainmentEvidenceHandoff": 1,
@@ -3939,8 +3935,6 @@
       "apps/nanocore/src/storage/workspace-reactivation-codecs.ts|ControlRecoverySourceReactivationInputSchema": 1,
       "apps/nanocore/src/storage/workspace-recovery-cli.ts|WorkspaceRecoveryCliReport": 1,
       "apps/nanocore/src/storage/workspace-recovery-decision-codecs.ts|ControlWorkspaceRecoveryDecision": 1,
-      "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetPreparationInput": 1,
-      "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetPreparationInputSchema": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetRegistrationInput": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetRegistrationInputSchema": 1,
       "apps/nanocore/src/storage/workspace-review-codecs.ts|ControlWorkspaceReviewDecision": 1,
@@ -4068,9 +4062,6 @@
       "apps/nanocore/src/storage/runtime-target-codecs.ts|ControlRuntimeTargetRefusalSchema": 1,
       "apps/nanocore/src/storage/runtime-target-codecs.ts|ControlRuntimeTargetResultSchema": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts|ControlScopedNotebookSqlInput": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTrigger": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTriggerRefusalSchema": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|ControlSecurityTriggerResult": 1,
       "apps/nanocore/src/storage/server-admin-token-default-codecs.ts|ControlServerAdminTokenDefault": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerCallAdmission": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerWorkIntent": 1,
@@ -4117,7 +4108,6 @@
       "apps/nanocore/src/storage/workspace-recovery-decision-codecs.ts|ControlWorkspaceRecoveryDecision": 1,
       "apps/nanocore/src/storage/workspace-recovery-decision-codecs.ts|ControlWorkspaceRecoveryDecisionRefusalSchema": 1,
       "apps/nanocore/src/storage/workspace-recovery-decision-codecs.ts|ControlWorkspaceRecoveryDecisionResultSchema": 1,
-      "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetPreparationInput": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetRegistrationInput": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetRegistrationRefusalSchema": 1,
       "apps/nanocore/src/storage/workspace-review-codecs.ts|ControlWorkspaceReviewDecision": 1,
@@ -4386,9 +4376,6 @@
       "apps/nanocore/src/storage/runtime-policy-publication.ts|NativeRuntimePolicyPublication": 1,
       "apps/nanocore/src/storage/runtime-policy-publication.ts|createNativeRuntimePolicyPublication": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-native.ts|applyScopedNotebookSqlInDb": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|SECURITY_TRIGGER_REFUSALS": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts|SecurityTriggerRefusal": 1,
-      "apps/nanocore/src/storage/security-trigger-native.ts|applySecurityTriggerInDb": 1,
       "apps/nanocore/src/storage/thread-read-membership-codecs.ts|THREAD_READ_RECEIPT_INVALID": 1,
       "apps/nanocore/src/storage/thread-read-membership-codecs.ts|ThreadReadItemIdsSchema": 1,
       "apps/nanocore/src/storage/thread-read-membership-native.ts|applyControlThreadReadReceipt": 1,
@@ -4435,10 +4422,8 @@
       "apps/nanocore/src/storage/workspace-recovery-decision-native.ts|applyWorkspaceRecoveryDecisionInDb": 1,
       "apps/nanocore/src/storage/workspace-recovery-error.ts|WorkspaceRecoveryError": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts|ControlRecoveryTargetRegistrationRefusalSchema": 1,
-      "apps/nanocore/src/storage/workspace-recovery-target-native.ts|applyControlRecoveryTargetPreparation": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-native.ts|applyControlRecoveryTargetRegistration": 1,
       "apps/nanocore/src/storage/workspace-recovery-target-native.ts|applyWorkspaceRestorePublicationInDb": 1,
-      "apps/nanocore/src/storage/workspace-recovery-target-native.ts|prepareControlRecoveryTargetPreparation": 1,
       "apps/nanocore/src/storage/workspace-review-codecs.ts|WORKSPACE_REVIEW_REFUSALS": 1,
       "apps/nanocore/src/storage/workspace-review-codecs.ts|WorkspaceReviewDecisionRefusal": 1,
       "apps/nanocore/src/storage/workspace-review-finish.ts|applyWorkspaceReviewFinishInDb": 1,
@@ -5220,14 +5205,10 @@
       "apps/nanocore/src/storage/immutable-content-read.ts|readImmutableContentBytes": 1,
       "apps/nanocore/src/storage/workspace-capture-protection.ts|inspectCapture": 1
     },
-    "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|fileContentSchema": 1
-    },
     "apps/nanocore/src/storage/workspace-recovery-target-native.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
       "apps/nanocore/src/scheduler-records.ts|cancelSchedulerAdmissionEntry": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlWorkspaceRestorePublication": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1
+      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlWorkspaceRestorePublication": 1
     },
     "apps/nanocore/src/storage/workspace-restore.ts": {
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
@@ -7859,7 +7840,6 @@
       "apps/nanocore/src/storage/resolved-agent-setup-codecs.ts": 1,
       "apps/nanocore/src/storage/runtime-policy-publication.ts": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts": 1,
       "apps/nanocore/src/storage/server-admin-token-default-codecs.ts": 1,
       "apps/nanocore/src/storage/server-work-command.ts": 1,
       "apps/nanocore/src/storage/server-work-evidence.ts": 1,
@@ -7940,7 +7920,6 @@
       "apps/nanocore/src/storage/runtime-policy-publication.ts": 1,
       "apps/nanocore/src/storage/runtime-target-codecs.ts": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts": 1,
       "apps/nanocore/src/storage/server-admin-token-default-codecs.ts": 1,
       "apps/nanocore/src/storage/server-work-port.ts": 1,
       "apps/nanocore/src/storage/thread-read-membership-codecs.ts": 1,
@@ -8066,8 +8045,6 @@
       "apps/nanocore/src/storage/resolved-agent-setup-native.ts": 1,
       "apps/nanocore/src/storage/runtime-policy-publication.ts": 1,
       "apps/nanocore/src/storage/scoped-notebook-sql-native.ts": 1,
-      "apps/nanocore/src/storage/security-trigger-codecs.ts": 1,
-      "apps/nanocore/src/storage/security-trigger-native.ts": 1,
       "apps/nanocore/src/storage/server-work-intents.ts": 1,
       "apps/nanocore/src/storage/thread-read-membership-codecs.ts": 1,
       "apps/nanocore/src/storage/thread-read-membership-native.ts": 1,
@@ -8531,9 +8508,6 @@
     },
     "apps/nanocore/src/storage/workspace-recovery-journal.ts": {
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
-    },
-    "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts": {
       "apps/nanocore/src/storage/control-store-product-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-recovery-target-native.ts": {

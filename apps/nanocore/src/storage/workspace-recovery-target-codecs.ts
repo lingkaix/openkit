@@ -1,7 +1,6 @@
 import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { WorkspaceBackupIdSchema, WorkspaceSnapshotReportSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { fileContentSchema } from './control-store-product-records.js';
 import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';
 
 /** Original target selection; the native owner rereads its complete retained admission proof. */
@@ -30,64 +29,6 @@ export const ControlRecoveryTargetRegistrationInputSchema = z.strictObject({
 /** Finite original target-registration intent, never executable SQL or a file publication grant. */
 export type ControlRecoveryTargetRegistrationInput = z.infer<
   typeof ControlRecoveryTargetRegistrationInputSchema
->;
-const targetAuthority = {
-  admissionId: ControlRecoveryTargetRegistrationInputSchema.shape.admissionId,
-  workspaceId: ControlRecoveryTargetRegistrationInputSchema.shape.workspaceId,
-  authority: ControlRecoveryTargetRegistrationInputSchema.shape.authority,
-  deletedRecovery: ControlRecoveryTargetRegistrationInputSchema.shape.deletedRecovery,
-};
-const targetSelection = {
-  ...targetAuthority,
-  expectedRevision: ControlRecoveryTargetRegistrationInputSchema.shape.expectedRevision,
-  proofHash: ControlRecoveryTargetRegistrationInputSchema.shape.proofHash,
-};
-const sourceAuthority = {
-  admissionId: WorkspaceBackupIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  authority: z.strictObject({ mode: z.literal('source'), actor: ControlCoreSharingActorSchema }),
-};
-const sourceSelection = {
-  ...sourceAuthority,
-  expectedRevision: targetSelection.expectedRevision,
-  proofHash: targetSelection.proofHash,
-  file: fileContentSchema,
-};
-/** Original Core effects remain separate around candidate preparation and durable retirement. */
-export const ControlRecoveryTargetPreparationInputSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    ...sourceAuthority,
-    kind: z.literal('source-prepare'),
-    file: fileContentSchema,
-  }),
-  z.strictObject({ ...sourceSelection, kind: z.literal('source-finish') }),
-  z.strictObject({ ...sourceSelection, kind: z.literal('source-abandon-preseal') }),
-  z.strictObject({ ...sourceSelection, kind: z.literal('source-abandon-final') }),
-  z.strictObject({
-    ...targetAuthority,
-    kind: z.literal('prepare'),
-    file: fileContentSchema,
-  }),
-  z.strictObject({
-    ...targetSelection,
-    kind: z.literal('proof'),
-    file: fileContentSchema,
-  }),
-  z.strictObject({ ...targetSelection, kind: z.literal('abandon') }),
-  z.strictObject({
-    ...targetSelection,
-    kind: z.literal('abandon-result'),
-    file: fileContentSchema,
-  }),
-]);
-/** Closed lifecycle input; the file selection never grants a caller-selected root. */
-export type ControlRecoveryTargetPreparationInput = z.infer<
-  typeof ControlRecoveryTargetPreparationInputSchema
->;
-/** Source proof metadata shares the original bounded file carrier, never the complete proof on the wire. */
-export type ControlRecoverySourcePreparationInput = Extract<
-  ControlRecoveryTargetPreparationInput,
-  { authority: { mode: 'source' } }
 >;
 // Descriptive retained additions survive the native handoff; closed core values still refuse.
 const capture = WorkspaceSnapshotReportSchema.shape.capture.unwrap();
@@ -131,7 +72,7 @@ const recoveryCodes = [
 /** Only existing bounded owner refusals cross the native channel; SQL diagnostics never do. */
 export const ControlRecoveryTargetRegistrationRefusalSchema = z
   .strictObject({
-    operation: z.enum(['recovery-target-registration', 'recovery-target-preparation']),
+    operation: z.literal('recovery-target-registration'),
     code: z.enum([...recoveryCodes, 'deployment_admin_required', 'workspace_access_denied']),
     message: z.string(),
     status: z.union([z.literal(403), z.literal(409)]),

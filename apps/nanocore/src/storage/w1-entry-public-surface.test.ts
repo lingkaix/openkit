@@ -22,7 +22,6 @@ type NoWriteData =
   | 'closeServerOwner'
   | 'getOpeningRef'
   | 'revokeConnectionCommands'
-  | 'reattachIsolatedHost'
   | 'readHostCensus'
   | 'runWorkerCloseout'
   | 'tryFreezeWorkspace'
@@ -207,7 +206,6 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     bootstrapConsume: coreInput,
     bootstrapEnsure: coreInput,
     accessTokenLifecycle: coreInput,
-    securityTrigger: coreInput,
     serverAdminTokenDefault: coreInput,
     stageWorkspaceQueueInput: [root, input],
     standaloneAudit: coreInput,
@@ -245,7 +243,6 @@ it('[A2ii] every public write inspects descriptors in the first frame without in
     harnessLifecycle: dbInput,
     workerStorageBinding: dbInput,
     recoverySourceReactivation: dbInput,
-    recoveryTargetPreparation: dbInput,
     recoveryTargetRegistration: dbInput,
     workspaceDeletion: dbInput,
     coreSharing: dbInput,

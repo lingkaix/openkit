@@ -404,12 +404,6 @@ import {
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
 import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
-import {
-  type ControlSecurityTrigger,
-  type ControlSecurityTriggerResult,
-  ControlSecurityTriggerSchema,
-  SecurityTriggerRefusal,
-} from './security-trigger-codecs.js';
 import type { ControlServerAdminTokenDefault } from './server-admin-token-default-codecs.js';
 import type { ServerWorkCommandBinding } from './server-work-command.js';
 import type { publishContainmentEvidenceHandoff } from './server-work-evidence.js';
@@ -502,8 +496,6 @@ import {
 import type { WorkspaceRecoveryCliReport } from './workspace-recovery-cli.js';
 import type { ControlWorkspaceRecoveryDecision } from './workspace-recovery-decision-codecs.js';
 import {
-  type ControlRecoveryTargetPreparationInput,
-  ControlRecoveryTargetPreparationInputSchema,
   type ControlRecoveryTargetRegistrationInput,
   ControlRecoveryTargetRegistrationInputSchema,
 } from './workspace-recovery-target-codecs.js';
@@ -595,13 +587,6 @@ interface ControlRecoveryTargetRegistrationCall {
   readonly path: string;
   readonly identity: string;
 }
-/** Preparation uses the same Core/freeze binding with its distinct finite stage input. */
-interface ControlRecoveryTargetPreparationCall
-  extends Omit<ControlRecoveryTargetRegistrationCall, 'kind' | 'input'> {
-  readonly kind: 'recovery-target-preparation';
-  readonly input: ControlRecoveryTargetPreparationInput;
-  readonly assertCurrent: (() => void) | undefined;
-}
 const coreRetirementCall = Symbol('core-retirement-call');
 /** Binds process-local quarantine and drained admission to the exact native retirement publication. */
 interface ControlCoreRetirementCall {
@@ -640,7 +625,6 @@ type ControlFrozenNativeCall =
   | ControlCoreRetirementCall
   | ControlRecoverySourceReactivationCall
   | ControlRecoveryTargetRegistrationCall
-  | ControlRecoveryTargetPreparationCall
   | ControlRecoveryNativeCall
   | ControlWorkspaceDeletionCall
   | ControlWorkspaceLifecycleCall;
@@ -1010,7 +994,6 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
     case 'recovery-safety':
       return true;
     case 'recovery-target-registration':
-    case 'recovery-target-preparation':
     case 'recovery-source-reactivation':
       return true;
     case 'workspace-deletion':
@@ -1179,7 +1162,6 @@ type ControlStorePort = Pick<
   | 'bootstrapConsume'
   | 'bootstrapEnsure'
   | 'accessTokenLifecycle'
-  | 'securityTrigger'
   | 'serverAdminTokenDefault'
   | 'stageWorkspaceQueueInput'
   | 'standaloneAudit'
@@ -1218,7 +1200,6 @@ type ControlStorePort = Pick<
   | 'harnessLifecycle'
   | 'workerStorageBinding'
   | 'recoverySourceReactivation'
-  | 'recoveryTargetPreparation'
   | 'recoveryTargetRegistration'
   | 'workspaceDeletion'
   | 'coreSharing'
@@ -2610,11 +2591,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
     }
-    if (
-      'kind' in recovery &&
-      (recovery.kind === 'recovery-target-registration' ||
-        recovery.kind === 'recovery-target-preparation')
-    ) {
+    if ('kind' in recovery && recovery.kind === 'recovery-target-registration') {
       try {
         const physical =
           opening ?? ('database' in command ? this.#openings.get(command.database) : undefined);
@@ -2643,11 +2620,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           throw new Error('Target registration lifecycle binding is not current.');
       } catch {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      if (recovery.input.authority.mode === 'source') {
-        if (recovery.kind !== 'recovery-target-preparation' || !recovery.assertCurrent)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        recovery.assertCurrent();
       }
       return;
     }
@@ -8076,77 +8048,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     );
   }
 
-  /** Executes the closed Server security family on the existing exact Core FULL owner. */
-  async securityTrigger(
-    db: CoreDb,
-    input: ControlSecurityTrigger
-  ): Promise<ControlSecurityTriggerResult> {
-    input = freezeEntry(input);
-    return this.#runOperation(
-      async () => {
-        const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-        if (
-          db.scope !== 'core' ||
-          currentScopeLifetime(db)?.path !== scope.path ||
-          !ControlSecurityTriggerSchema.safeParse(input).success
-        )
-          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-        const database = `core:${scope.path}`;
-        const admitted = this.#openings.get(database);
-        try {
-          let reply: Success;
-          if (!admitted) {
-            reply = (
-              await Promise.all([
-                this.open({
-                  database,
-                  path: scope.path,
-                  dataRoot: db.dataRoot,
-                  create: false,
-                  initialize: 'core',
-                  productOwner: scope.owner,
-                  contentMount: scope.contentMount,
-                }),
-                this.#entry.execute({ operation: 'security-trigger', database, input }),
-              ])
-            )[1];
-          } else {
-            if (
-              admitted.command.path !== scope.path ||
-              admitted.command.dataRoot !== db.dataRoot ||
-              !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
-            )
-              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            reply = await this.#entry.execute({
-              operation: 'security-trigger',
-              database,
-              input,
-            });
-          }
-          if (reply.operation !== 'security-trigger')
-            throw new ControlStoreWorkerError('invalid-request', 'unknown');
-          return reply.result;
-        } catch (error) {
-          if (
-            error instanceof ControlStoreWorkerError &&
-            error.commit === 'not-committed' &&
-            error.domain?.operation === 'security-trigger'
-          )
-            throw new SecurityTriggerRefusal(
-              error.domain.code as ConstructorParameters<typeof SecurityTriggerRefusal>[0]
-            );
-          throw error;
-        }
-      },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      db
-    );
-  }
-
   /** Sets only this admitted owner's personal default through the existing Core FULL writer. */
   async serverAdminTokenDefault(
     db: CoreDb,
@@ -10185,35 +10086,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     };
     await this.#entry.execute(
       { operation: 'recovery-source-reactivation', database, input },
-      { recovery: call }
-    );
-  }
-
-  /** Publishes one original prepare/proof/abandon stage under its current Core lifecycle binding. */
-  async recoveryTargetPreparation(
-    database: string,
-    value: ControlRecoveryTargetPreparationInput,
-    freeze?: WorkspaceFrozenAdmission,
-    assertCurrent?: () => void
-  ): Promise<void> {
-    value = freezeEntry(value);
-    const input = ControlRecoveryTargetPreparationInputSchema.parse(value);
-    this.#assertAccepting();
-    const opening = this.#openings.get(database);
-    if (!opening || opening.identity === undefined)
-      throw new ControlStoreWorkerError('not-open', 'not-committed');
-    const call: ControlRecoveryTargetPreparationCall = {
-      kind: 'recovery-target-preparation',
-      [recoveryTargetRegistrationCall]: true,
-      assertCurrent,
-      freeze,
-      input,
-      command: opening.command,
-      path: opening.path,
-      identity: opening.identity,
-    };
-    await this.#entry.execute(
-      { operation: 'recovery-target-preparation', database, input },
       { recovery: call }
     );
   }

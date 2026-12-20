@@ -276,11 +276,6 @@ import {
   ControlRuntimeTargetResultSchema,
 } from './runtime-target-codecs.js';
 import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
-import type {
-  ControlSecurityTrigger,
-  ControlSecurityTriggerRefusalSchema,
-  ControlSecurityTriggerResult,
-} from './security-trigger-codecs.js';
 import type { ControlServerAdminTokenDefault } from './server-admin-token-default-codecs.js';
 import type {
   ServerCallAdmission,
@@ -365,7 +360,6 @@ import type {
   ControlWorkspaceRecoveryDecisionResultSchema,
 } from './workspace-recovery-decision-codecs.js';
 import type {
-  ControlRecoveryTargetPreparationInput,
   ControlRecoveryTargetRegistrationInput,
   ControlRecoveryTargetRegistrationRefusalSchema,
 } from './workspace-recovery-target-codecs.js';
@@ -1661,7 +1655,6 @@ export type ControlWorkerCommand =
       | { readonly operation: 'scoped-notebook-sql'; readonly input: ControlScopedNotebookSqlInput }
       | { readonly operation: 'workspace-apply-plan'; readonly input: ControlWorkspaceApplyPlan }
       | { readonly operation: 'automation-scanner'; readonly input: ControlAutomationScanner }
-      | { readonly operation: 'security-trigger'; readonly input: ControlSecurityTrigger }
       | {
           readonly operation: 'workspace-review-finish';
           readonly input: ControlWorkspaceReviewFinish;
@@ -1726,10 +1719,6 @@ export type ControlWorkerCommand =
           readonly operation: 'harness-lifecycle';
           readonly input: ControlHarnessLifecycleInput;
           readonly nanoHostAckPeer?: z.infer<typeof nanoHostCoreReadPeer>;
-        }
-      | {
-          readonly operation: 'recovery-target-preparation';
-          readonly input: ControlRecoveryTargetPreparationInput;
         }
       | {
           readonly operation: 'recovery-target-registration';
@@ -1921,7 +1910,6 @@ const nanoHostFirstSubmissionRefusalSchema = ControlExecutionAttemptRefusalSchem
 
 export type ControlWorkerDomainRefusal =
   | z.infer<typeof communicationOwnerRefusalSchema>
-  | z.infer<typeof ControlSecurityTriggerRefusalSchema>
   | z.infer<typeof ControlPrivateWorkspaceRefusalSchema>
   | OrdinaryControlWorkerDomainRefusal
   | z.infer<typeof ControlWorkspaceBaselineRefusalSchema>
@@ -2166,11 +2154,6 @@ export type ControlWorkerReply = {
     }
   | {
       readonly status: 'ok';
-      readonly operation: 'security-trigger';
-      readonly result: ControlSecurityTriggerResult;
-    }
-  | {
-      readonly status: 'ok';
       readonly operation: 'worker-storage-binding';
       readonly result: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
     }
@@ -2188,11 +2171,6 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'recovery-source-reactivation';
-      readonly result: null;
-    }
-  | {
-      readonly status: 'ok';
-      readonly operation: 'recovery-target-preparation';
       readonly result: null;
     }
   | {
@@ -2417,7 +2395,6 @@ const controlWorkerOperations = {
   'recovery-safety': true,
   'recovery-seal': true,
   'recovery-source-reactivation': true,
-  'recovery-target-preparation': true,
   'recovery-target-registration': true,
   'remote-mcp-audit': true,
   'repair-kernel': true,
@@ -2428,7 +2405,6 @@ const controlWorkerOperations = {
   'schema-application': true,
   'scoped-notebook-sql': true,
   'user-notebook-stage': true,
-  'security-trigger': true,
   'server-admin-token-default': true,
   'server-work-kernel': true,
   'server-work-owner': true,
@@ -2634,7 +2610,6 @@ const boundedInputOperations = new Set<ControlWorkerCommand['operation']>([
   'recovery-move-out',
   'recovery-safety',
   'recovery-source-reactivation',
-  'recovery-target-preparation',
   'recovery-target-registration',
   'remote-mcp-audit',
   'repair-kernel',
@@ -2642,7 +2617,6 @@ const boundedInputOperations = new Set<ControlWorkerCommand['operation']>([
   'runtime-target',
   'scoped-notebook-sql',
   'user-notebook-stage',
-  'security-trigger',
   'server-admin-token-default',
   'server-work-kernel',
   'worker-control-evidence',

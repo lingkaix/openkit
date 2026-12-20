@@ -3605,10 +3605,6 @@
         "owner": "Workspace",
         "files": ["workspace"]
       },
-      "recovery-target-preparation": {
-        "owner": "Workspace",
-        "files": ["core"]
-      },
       "recovery-target-registration": {
         "owner": "Workspace",
         "files": ["core"]
@@ -3639,10 +3635,6 @@
       },
       "scoped-notebook-sql": {
         "owner": "Knowledge",
-        "files": ["core"]
-      },
-      "security-trigger": {
-        "owner": "History",
         "files": ["core"]
       },
       "server-admin-token-default": {

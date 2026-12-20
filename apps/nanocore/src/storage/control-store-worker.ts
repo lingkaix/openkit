@@ -612,8 +612,6 @@ import {
   sealTaskParticipantIngress,
 } from './sandbox-participant-native.js';
 import { applyScopedNotebookSqlInDb } from './scoped-notebook-sql-native.js';
-import { SECURITY_TRIGGER_REFUSALS, SecurityTriggerRefusal } from './security-trigger-codecs.js';
-import { applySecurityTriggerInDb } from './security-trigger-native.js';
 import { readStagedServerWork } from './server-work-intents.js';
 import {
   type ControlStandaloneAuditInput,
@@ -695,10 +693,8 @@ import { applyWorkspaceRecoveryDecisionInDb } from './workspace-recovery-decisio
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { ControlRecoveryTargetRegistrationRefusalSchema } from './workspace-recovery-target-codecs.js';
 import {
-  applyControlRecoveryTargetPreparation,
   applyControlRecoveryTargetRegistration,
   applyWorkspaceRestorePublicationInDb,
-  prepareControlRecoveryTargetPreparation,
 } from './workspace-recovery-target-native.js';
 import {
   WORKSPACE_REVIEW_REFUSALS,
@@ -772,7 +768,6 @@ type WriteCommand = Extract<
       | 'worker-storage-binding'
       | 'workspace-apply-plan'
       | 'automation-scanner'
-      | 'security-trigger'
       | 'workspace-review-decision'
       | 'private-workspace'
       | 'workspace-review-finish'
@@ -823,7 +818,6 @@ type WriteCommand = Extract<
       | 'generative-presentation'
       | 'evaluation-candidate'
       | 'recovery-target-registration'
-      | 'recovery-target-preparation'
       | 'recovery-source-reactivation'
       | 'workspace-deletion'
       | 'core-sharing'
@@ -880,7 +874,6 @@ type WriteRequest = WriteCommand & {
   readonly preparedTerminal?: PreparedControlTerminal | undefined;
   readonly preparedRecoveryHistory?: PreparedControlRecoveryHistory | undefined;
   readonly preparedRecoverySafety?: PreparedControlRecoverySafety | undefined;
-  readonly preparedTargetProof?: ReturnType<typeof prepareControlRecoveryTargetPreparation>;
   readonly preparedProvenance?: Awaited<ReturnType<typeof prepareWorkerRuntimeProvenance>>;
   readonly preparedObservation?: ControlWorkObservationInput | undefined;
   readonly retainedProvenanceBytes?: number | undefined;
@@ -1139,7 +1132,7 @@ function domainRefusal(
     if (parsed.success) return parsed.data;
   }
   if (
-    (operation === 'recovery-target-registration' || operation === 'recovery-target-preparation') &&
+    operation === 'recovery-target-registration' &&
     (error instanceof WorkspaceRecoveryError || error instanceof OperationError)
   ) {
     const parsed = ControlRecoveryTargetRegistrationRefusalSchema.safeParse({
@@ -1305,10 +1298,6 @@ function domainRefusal(
       message: 'Unsupported retained record format.',
       status: 409,
     };
-  if (operation === 'security-trigger' && error instanceof SecurityTriggerRefusal) {
-    const fixed = SECURITY_TRIGGER_REFUSALS[error.code];
-    return { operation, code: error.code, message: fixed.message, status: fixed.status };
-  }
   if (
     operation === 'automation-scanner' &&
     (error instanceof AutomationMutationError || error instanceof AutomationRecordNotFoundError)
@@ -4246,8 +4235,6 @@ function complete(owner: OwnedDatabase, request: WriteRequest, result: ControlWo
     if (oldest !== undefined) owner.completedCommandIds.delete(oldest);
   }
   // Later barriers retain predecessor metadata until settlement, never this consumed file body.
-  if (request.operation === 'recovery-target-preparation')
-    Object.assign(request, { preparedTargetProof: undefined });
   try {
     request.preparedSchemaApplication?.close();
     // The grouped request owns its stage even when preparation never decoded the plan.
@@ -5622,17 +5609,6 @@ const transactionHandlers: {
       result,
     };
   },
-  'security-trigger'(owner, _sqlite, request) {
-    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-    const result = applySecurityTriggerInDb(owner.scopeDb, request.input);
-    return {
-      version: CONTROL_WORKER_VERSION,
-      id: request.id,
-      status: 'ok',
-      operation: 'security-trigger',
-      result,
-    };
-  },
   'automation-scanner'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
     const core =
@@ -5745,21 +5721,6 @@ const transactionHandlers: {
       id: request.id,
       status: 'ok',
       operation: 'recovery-source-reactivation',
-      result: null,
-    };
-  },
-  'recovery-target-preparation'(owner, _sqlite, request) {
-    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-    applyControlRecoveryTargetPreparation(
-      owner.scopeDb,
-      request.input,
-      request.preparedTargetProof
-    );
-    return {
-      version: CONTROL_WORKER_VERSION,
-      id: request.id,
-      status: 'ok',
-      operation: 'recovery-target-preparation',
       result: null,
     };
   },
@@ -8938,7 +8899,6 @@ function receive(value: unknown, privateResultPort = false): void {
       value.operation === 'worker-storage-binding' ||
       value.operation === 'workspace-apply-plan' ||
       value.operation === 'automation-scanner' ||
-      value.operation === 'security-trigger' ||
       value.operation === 'workspace-review-decision' ||
       value.operation === 'private-workspace' ||
       value.operation === 'workspace-review-finish' ||
@@ -8970,7 +8930,6 @@ function receive(value: unknown, privateResultPort = false): void {
       value.operation === 'worker-control-heartbeat' ||
       value.operation === 'worker-control-record' ||
       value.operation === 'recovery-target-registration' ||
-      value.operation === 'recovery-target-preparation' ||
       value.operation === 'recovery-source-reactivation' ||
       value.operation === 'workspace-deletion' ||
       value.operation === 'core-sharing' ||
@@ -9009,12 +8968,10 @@ function receive(value: unknown, privateResultPort = false): void {
           ...(v101 ? { v101 } : {}),
           barrier:
             // A stopping/R8 intent fences preparation until its FULL commit.
-            value.operation === 'security-trigger' ||
             (value.operation === 'server-work-owner' &&
               value.mutation.kind === 'stage-knowledge') ||
             value.operation === 'runtime-policy-publication' ||
             value.operation === 'recovery-target-registration' ||
-            value.operation === 'recovery-target-preparation' ||
             value.operation === 'workspace-capture' ||
             value.operation === 'recovery-source-reactivation' ||
             value.operation === 'app-kernel' ||
@@ -9083,7 +9040,6 @@ function receive(value: unknown, privateResultPort = false): void {
           let preparedTerminal: PreparedControlTerminal | undefined;
           let preparedRecoveryHistory: PreparedControlRecoveryHistory | undefined;
           let preparedRecoverySafety: PreparedControlRecoverySafety | undefined;
-          let preparedTargetProof: ReturnType<typeof prepareControlRecoveryTargetPreparation>;
           let preparedProvenance:
             | Awaited<ReturnType<typeof prepareWorkerRuntimeProvenance>>
             | undefined;
@@ -9320,14 +9276,6 @@ function receive(value: unknown, privateResultPort = false): void {
                 owner.scopeDb,
                 value.input,
                 value.content
-              );
-            }
-            if (value.operation === 'recovery-target-preparation') {
-              await prepareAfterPredecessors(owner, queued, earlier);
-              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-              preparedTargetProof = prepareControlRecoveryTargetPreparation(
-                owner.scopeDb,
-                value.input
               );
             }
             if (value.operation === 'recovery-history') {
@@ -9580,7 +9528,6 @@ function receive(value: unknown, privateResultPort = false): void {
               itemPublication,
               preparedTerminal,
               preparedRecoverySafety,
-              preparedTargetProof,
               preparedRecoveryHistory,
               preparedObservation,
               retainedProvenanceBytes,

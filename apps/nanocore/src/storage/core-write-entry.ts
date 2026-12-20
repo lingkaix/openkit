@@ -625,7 +625,6 @@ export interface CoreWriteEntry<
     | { readonly success: false };
   pinInspectionConnection(dataRoot: string, targetId: string): HostTenureBinding | null;
   revokeConnectionCommands(connectionId: string): number;
-  reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
   pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'];
   readHostCensus: CoreWriteClientPort['readHostCensus'];
@@ -2622,36 +2621,6 @@ export function createCoreWriteEntry<
     return task;
   };
 
-  const reattachIsolatedHost = async (
-    hostIndex: CoreWriteHostIndex,
-    databaseKey = ''
-  ): Promise<boolean> => {
-    const host = hosts[hostIndex];
-    if (!host) return false;
-    const previousIncarnation = host.incarnation;
-    await reconciler.awaitWorkerExit(previousIncarnation);
-    const injectedFailure = testSeamsController.consumeReattachFailure({
-      hostIndex,
-      failedHostIncarnation: previousIncarnation,
-      databaseKey,
-    });
-    if (injectedFailure !== null) {
-      reconciler.markHostReattachFailed(hostIndex);
-      return false;
-    }
-    host.incarnationSeq += 1;
-    const nextIncarnation = `host-${hostIndex}#${host.incarnationSeq}`;
-    const nextExited = Promise.withResolvers<void>();
-    host.incarnation = nextIncarnation;
-    host.failed = false;
-    host.worker = undefined;
-    host.terminated = false;
-    host.exited = nextExited;
-    host.exitedByIncarnation.set(nextIncarnation, { exited: nextExited, terminated: false });
-    reconciler.markHostReattached(hostIndex, previousIncarnation);
-    return true;
-  };
-
   const startWorker = (host: WriterHost): Worker => {
     if (host.worker) return host.worker;
     const resultChannel = host === hosts[0] ? new MessageChannel() : undefined;
@@ -2837,8 +2806,7 @@ export function createCoreWriteEntry<
         writer.operation === 'close' ||
         writer.operation === 'write' ||
         writer.operation === 'private-workspace' ||
-        writer.operation === 'recovery-target-registration' ||
-        writer.operation === 'recovery-target-preparation'
+        writer.operation === 'recovery-target-registration'
       );
     }
     return footprintCovers(reader, writer.database);
@@ -5353,7 +5321,6 @@ export function createCoreWriteEntry<
       );
     },
     revokeConnectionCommands,
-    reattachIsolatedHost,
     bindAdmittedNanoHostOwnerV2,
     pumpNativeHandoffOutbox,
     readHostCensus,

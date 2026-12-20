@@ -3175,13 +3175,6 @@ export async function invokeWorkspaceRecoveryOperation<T>(operation: () => Promi
   } catch (error) {
     if (error instanceof WorkspaceRecoveryError || error instanceof WorkspaceBackupBundleError)
       throw new OperationError(error.code, error.message, 409, { cause: error });
-    if (
-      error instanceof ControlStoreWorkerError &&
-      error.domain?.operation === 'recovery-target-preparation'
-    )
-      throw new OperationError(error.domain.code, error.domain.message, error.domain.status, {
-        cause: error,
-      });
     throw error;
   }
 }

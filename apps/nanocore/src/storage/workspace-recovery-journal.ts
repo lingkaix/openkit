@@ -877,15 +877,6 @@ export function finishRecoveryExecution(
   });
 }
 
-/** Candidate proof advancement keeps its original admission revision. */
-export function reviseRecoveryProof(
-  core: CoreDb,
-  owned: RecoveryExecution,
-  proof: RecoveryProof
-): void {
-  recordRecoveryState(core, { ...owned, proof });
-}
-
 /** Every explicit source revocation advances the original domain revision, including a retry. */
 export function revokeRecoveryExecution(core: CoreDb, owned: RecoveryExecution): void {
   recordRecoveryState(core, { ...owned, state: 'abandoned', revision: owned.revision + 1 });
