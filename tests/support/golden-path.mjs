@@ -13,11 +13,14 @@ import {
   fetchWithCaptureRetry,
 } from '../../packages/core-client/src/capture-retry.ts';
 import { PROTOCOL_VERSION } from '../../packages/protocol/src/common/version.ts';
+import { loopbackAppServer } from '../../scripts/docker/loopback-app-server.mjs';
 import { execute, redact, save, scan } from '../../scripts/release-safety.mjs';
 
 const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
 const evidence = `${root}-evidence`;
-const appOrigin = 'http://127.0.0.1:18080';
+const appPort = 18080;
+const appServer = loopbackAppServer(appPort);
+const appOrigin = appServer.publicBaseUrl;
 const hostOrigin = 'http://127.0.0.1:18081';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
@@ -470,7 +473,7 @@ async function install(providerPort) {
   const config = {
     schemaVersion: 1,
     mode: 'server',
-    server: { publicBaseUrl: appOrigin },
+    server: appServer,
     defaults: { defaultAgentId: 'agent_pi' },
     nanohost: {
       bind: { host: '127.0.0.1', port: 18081 },
@@ -535,9 +538,7 @@ async function install(providerPort) {
       '--env',
       'OPENKIT_CORE_MODE=server',
       '--env',
-      'CADDY_HTTP_PORT=18080',
-      '--env',
-      `BETTER_AUTH_URL=${appOrigin}`,
+      `CADDY_HTTP_PORT=${appPort}`,
       '--env',
       'BETTER_AUTH_SECRET',
       goldenAppImage(),

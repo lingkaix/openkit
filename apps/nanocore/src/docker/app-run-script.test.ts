@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -19,13 +20,18 @@ import {
   OpenKitConfigSchema,
   ProviderProfileSchema,
 } from '@openkit/config-schema';
-import { describe, expect, it } from 'vitest';
+import { allocateEntityId } from '@openkit/protocol';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { createBetterAuth } from '../auth/better-auth.js';
+import { ensureServerBootstrapToken } from '../auth/bootstrap-token.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import {
   dataRootInventory,
   retainedV010CoreBytes,
 } from '../storage/test-support/data-root-admission.js';
-import { initializeTestCore } from '../test-support/store.js';
+import { createApp } from '../test-support/app.js';
+import { createTestCoreDb, disposeTestStore, initializeTestCore } from '../test-support/store.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const appRunScript = join(repoRoot, 'scripts', 'docker', 'run-app.sh');
@@ -124,6 +130,62 @@ describe('app run script', () => {
     expect(() =>
       InternalRoleProfilesConfigSchema.parse(JSON.parse(internalRoleProfiles))
     ).not.toThrow();
+  });
+
+  // Public bootstrap.consume and Web email sign-in use the helper's published origin.
+  it('admits the bootstrap owner from the fresh App origin and refuses another origin', async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-app-sign-in-'));
+    expect(runSeedOnly(dataRoot, [], { OPENKIT_APP_PORT: '' }).status).toBe(0);
+    const coreDb = createTestCoreDb(dataRoot);
+    onTestFinished(() => disposeTestStore(dataRoot, coreDb));
+    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
+    await runtimeConfigManager.bindNativePolicyPublication(coreDb);
+    const auth = createBetterAuth(coreDb, {
+      mode: 'server',
+      env: { BETTER_AUTH_SECRET: randomUUID() },
+      openKitConfig: runtimeConfigManager.current().openKitConfig,
+    });
+    const app = createApp({ dataRoot, coreDb, mode: 'server', auth, runtimeConfigManager });
+    const origin = 'http://127.0.0.1:7080';
+    const send = (path: string, init: RequestInit) =>
+      app.fetch(new Request(origin + path, init), {
+        incoming: { socket: { remoteAddress: '127.0.0.1' } },
+      });
+    const credentials = { email: 'owner@example.invalid', password: randomUUID() };
+    const ownerUserId = allocateEntityId('usr');
+    const consumed = await send('/api/app/operations/bootstrap.consume', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...credentials,
+        displayName: 'Owner',
+        ownerUserId,
+        token: ensureServerBootstrapToken(coreDb)!.token,
+        tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    });
+    expect(consumed.status).toBe(201);
+
+    const signIn = (origin: string) =>
+      send('/api/auth/sign-in/email', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin },
+        body: JSON.stringify(credentials),
+      });
+    const refused = await signIn('http://127.0.0.1:7081');
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).code).toBe('cors_origin_forbidden');
+    expect(refused.headers.has('set-cookie')).toBe(false);
+
+    const signedIn = await signIn(origin);
+    expect(signedIn.status).toBe(200);
+    const cookie = signedIn.headers
+      .getSetCookie()
+      .map((value) => value.split(';')[0])
+      .join('; ');
+    const session = await send('/api/auth/get-session', { headers: { cookie, origin } });
+    expect(session.status).toBe(200);
+    expect((await session.json())?.user?.id).toBe(ownerUserId);
   });
 
   it('does not copy a process-env provider secret into workspace-owned state', async () => {
@@ -431,9 +493,10 @@ exit 99
       expect(result.status, output).toBe(0);
       const args = readFileSync(argvPath, 'utf8').split('\0').filter(Boolean);
       expect(args).toContain('OPENKIT_CORE_MODE=server');
-      const authOriginIndex = args.indexOf('BETTER_AUTH_URL=http://127.0.0.1:18099');
-      expect(authOriginIndex).toBeGreaterThan(0);
-      expect(args[authOriginIndex - 1]).toBe('--env');
+      expect(args).toContain('127.0.0.1:18099:8080');
+      expect(args.some((arg) => /^BETTER_AUTH_URL(?:=|$)/.test(arg))).toBe(false);
+      const config = JSON.parse(readFileSync(join(dataRoot, 'config', 'server.jsonc'), 'utf8'));
+      expect(config.server.publicBaseUrl).toBe('http://127.0.0.1:18099');
       const signingNameIndex = args.indexOf('BETTER_AUTH_SECRET');
       expect(signingNameIndex).toBeGreaterThan(0);
       expect(args[signingNameIndex - 1]).toBe('--env');

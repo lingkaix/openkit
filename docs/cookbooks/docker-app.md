@@ -34,7 +34,9 @@ The v0.2.0 image requires the frozen Core baseline identity. Install on a fresh 
 
 ## Run
 
-Before starting server mode, supply a stable deployment-specific `BETTER_AUTH_SECRET` with at least 32 characters after trimming. The helper loads it from its existing private environment file or the calling shell and forwards its name to Docker, without putting its value in arguments. Keep the same secret across restarts. Set `BETTER_AUTH_URL` or `server.publicBaseUrl` to the browser origin; the helper supplies its published loopback origin automatically. Bootstrap establishes administrator access; it does not replace this signing-secret prerequisite.
+Before starting server mode, supply a stable deployment-specific `BETTER_AUTH_SECRET` with at least 32 characters after trimming. The helper loads it from its existing private environment file or the calling shell and forwards its name to Docker, without putting its value in arguments. Keep the same secret across restarts. Bootstrap also requires this signing secret.
+
+On first run the helper writes `server.publicBaseUrl` in `config/server.jsonc` using the published loopback port (`OPENKIT_APP_PORT`, default `7080`). Open the exact address printed by the helper. For an existing Data Root or a changed port, set `server.publicBaseUrl` to the browser origin before starting the App. The helper preserves existing configuration.
 
 For the standard local dogfooding setup, use the repo-level helper:
 
@@ -56,8 +58,10 @@ If you use several Provider accounts, give each Provider file its own `secretRef
 
 Existing app provider entries that still contain inline credential fields such as `apiKey` fail clearly and must be changed to `secretRef`.
 
+For the direct Docker command below, set `server.publicBaseUrl` to `http://127.0.0.1:8080` in `/tmp/openkit-data/config/server.jsonc` first.
+
 ```bash
-docker run --rm -it --env BETTER_AUTH_SECRET --env BETTER_AUTH_URL=http://localhost:8080 -p 8080:8080 -v /tmp/openkit-data:/data/openkit openkit/app:dev
+docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 -v /tmp/openkit-data:/data/openkit openkit/app:dev
 ```
 
 Explicit local mode confines Caddy to container loopback. Published Docker ports do not expose that listener; use server mode for access from outside the container. TLS does not authorize a non-loopback local NanoCore bind.

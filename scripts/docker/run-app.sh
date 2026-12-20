@@ -62,12 +62,13 @@ require_command() {
 }
 
 seed_data_root() {
-  APP_DATA_ROOT="${DATA_ROOT}" APP_REPO_ROOT="${REPO_ROOT}" node <<'NODE'
+  APP_PUBLIC_PORT="${PORT}" APP_DATA_ROOT="${DATA_ROOT}" APP_REPO_ROOT="${REPO_ROOT}" node <<'NODE'
 const fs = require('fs');
 const path = require('path');
 
 const dataRoot = process.env.APP_DATA_ROOT;
 const repoRoot = process.env.APP_REPO_ROOT;
+const { loopbackAppServer } = require(path.join(repoRoot, 'scripts/docker/loopback-app-server.mjs'));
 const { parse, printParseErrorCode } = require(path.join(
   repoRoot,
   'apps',
@@ -134,6 +135,7 @@ function serverConfig() {
     {
       schemaVersion: 1,
       mode: 'server',
+      server: loopbackAppServer(process.env.APP_PUBLIC_PORT),
       defaults: {
         defaultAgentId: 'agent_codex_host',
       },
@@ -336,7 +338,6 @@ chmod 700 "${DATA_ROOT}.backups"
 docker_env_args=(
   --env OPENKIT_CORE_MODE=server
   --env BETTER_AUTH_SECRET
-  --env "BETTER_AUTH_URL=http://127.0.0.1:${PORT}"
   --env OPENKIT_DATA_ROOT=/data/openkit
 )
 
