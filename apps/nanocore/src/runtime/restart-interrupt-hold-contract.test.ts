@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempts.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
@@ -114,9 +115,127 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     await stopChild(again.child);
     expect(await readRestartInterruptHoldFacts(seeded)).toEqual(afterFirst);
   }, 240_000);
+
+  it('refuses a concurrent boot on the held root and settles only across a proved exit', async () => {
+    // The predecessor boots on a root with no open attempts, so its own boot recovery has
+    // nothing to settle. The unfinished work is written only afterwards, inside the live
+    // root: exactly the rows a crash strands. While the predecessor owns the root the
+    // attempt is unfinished — proved through the retained records, not the process — and
+    // only the next boot may transition it.
+    const infra = await seedHeldInfrastructure();
+    const server = await startServer(infra.dataRoot);
+    await insertHeldAttemptRows(infra, { now: () => new Date().toISOString() });
+
+    const unfinished = await readRestartInterruptHoldFacts({
+      dataRoot: infra.dataRoot,
+      effectedAttemptId: infra.effectedAttemptId,
+      noEffectAttemptId: infra.noEffectAttemptId,
+      tokenId: infra.tokenId,
+      storageRef: infra.storageRef,
+    });
+    expect(unfinished.effected).toMatchObject({
+      phase: 'open',
+      terminalCause: null,
+      operationId: infra.operationId,
+    });
+    expect(unfinished.token).toMatchObject({ status: 'active' });
+
+    // A second process on the same root while the predecessor lives never serves:
+    // the instance lock is the production fence that makes settlement without the
+    // predecessor impossible. A signal alone would prove no exit; this probe proves
+    // the fence exists before the exit proof below.
+    const concurrent = await probeConcurrentBoot(infra.dataRoot);
+    expect(concurrent.refused, concurrent.output).toBe(true);
+
+    // The predecessor exit is proved, not signalled: stopChildWithProof resolves only on
+    // the exit event, and the proof carries the exit code or signal.
+    const proof = await stopChildWithProof(server.child);
+    expect(proof.exited).toBe(true);
+
+    // Only now may settlement happen: the successor boot is the first recovery that
+    // finds these rows, and it must interrupt the turn and hold the attempt.
+    const successor = await startServer(infra.dataRoot);
+    const settled = await operation(successor.baseUrl, 'turn.read', {
+      workspaceId: infra.workspaceId,
+      threadId: infra.heldThreadId,
+      turnId: infra.heldTurnId,
+    });
+    expect(settled.status, JSON.stringify(settled.body)).toBe(200);
+    expect(settled.body).toMatchObject({ id: infra.heldTurnId, status: 'interrupted' });
+    await stopChild(successor.child);
+    const facts = await readRestartInterruptHoldFacts({
+      dataRoot: infra.dataRoot,
+      effectedAttemptId: infra.effectedAttemptId,
+      noEffectAttemptId: infra.noEffectAttemptId,
+      tokenId: infra.tokenId,
+      storageRef: infra.storageRef,
+    });
+    expect(facts.effected).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'restart-interrupted',
+      bindingRef: infra.bindingRef,
+    });
+    expect(facts.binding).toEqual(unfinished.binding);
+  }, 240_000);
+
+  it('keeps the interrupted turn, closing attempt and binding unchanged across maintenance', async () => {
+    const seeded = await seedHeldRoot();
+    const server = await startServer(seeded.dataRoot);
+    const before = await readRestartInterruptHoldFacts(seeded);
+    expect(before.effected).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'restart-interrupted',
+    });
+
+    // Scheduler attempt maintenance ticks every 30 seconds in the production entry point.
+    // A blind wait cannot prove the pass ran: with the timer disabled the same comparison
+    // would still pass. The positive observation is a control attempt injected into the
+    // live root — open, preparation-expired, never effectual — which only a maintenance
+    // pass can transition (scheduler-restart-recovery.ts preparation-deadline close, a
+    // maintenance-only path the boot recovery never runs: boot holds every open attempt).
+    // Once the control closes, the pass has happened; the held records must then be
+    // byte-identical, because maintenance never inspects or cancels a held attempt.
+    const control = await injectLiveControlAttempt(seeded);
+    const closed = await waitForLiveAttemptClosed(seeded.dataRoot, control.attemptId, 70_000);
+    expect(closed.terminalCause).toBe('preparation-deadline');
+
+    const turn = await operation(server.baseUrl, 'turn.read', {
+      workspaceId: seeded.workspaceId,
+      threadId: seeded.heldThreadId,
+      turnId: seeded.heldTurnId,
+    });
+    expect(turn.status, JSON.stringify(turn.body)).toBe(200);
+    expect(turn.body).toMatchObject({ id: seeded.heldTurnId, status: 'interrupted' });
+    expect(await readRestartInterruptHoldFacts(seeded)).toEqual(before);
+    await stopChild(server.child);
+  }, 240_000);
 });
 
-async function seedHeldRoot() {
+interface HeldInfra {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly ownerUserId: string;
+  readonly heldThreadId: string;
+  readonly heldTurnId: string;
+  readonly quietThreadId: string;
+  readonly noEffectTurnId: string;
+  readonly controlThreadId: string;
+  readonly controlTurnId: string;
+  readonly launchId: string;
+  readonly bindingRef: string;
+  readonly operationId: string;
+  readonly tokenId: string;
+  readonly effectedAttemptId: string;
+  readonly noEffectAttemptId: string;
+  readonly storageRef: string;
+}
+
+/**
+ * Seeds the root with the Workspace, Threads, Turns, storage binding and residents a held
+ * restart needs — everything except the execution attempts and the run token, which
+ * insertHeldAttemptRows adds either before the first boot or inside a live root.
+ */
+async function seedHeldInfrastructure(): Promise<HeldInfra> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restart-hold-'));
   roots.push(dataRoot);
   const coreDb = createTestCoreDb(dataRoot);
@@ -136,28 +255,22 @@ async function seedHeldRoot() {
     { turnId: heldTurnId }
   );
   const quietThread = await store.createThread(workspaceId, 'No-effect work');
+  const controlThread = await store.createThread(workspaceId, 'Maintenance control work');
+  const controlTurnId = allocateEntityId('tu');
+  await store.createTurn(
+    workspaceId,
+    controlThread.id,
+    'Maintenance control preparation',
+    { kind: 'user', id: userId },
+    null,
+    { turnId: controlTurnId }
+  );
   const launchId = testEntityId('launch', 'restart-hold');
   const bindingRef = `binding_${heldTurnId}`;
   const operationId = `operation_${heldTurnId}`;
-  const now = () => '2026-07-05T00:00:02.000Z';
-  const effected = recordTestExecutionAttempt(coreDb, {
-    entry: admission(coreDb, workspaceId, 'held', heldThread.id, heldTurnId),
-    attemptId: allocateEntityId('attempt'),
-    launchId,
-    inputRef: `aepsnap_${heldTurnId}_${launchId}`,
-    bindingRef,
-    now,
-    operationId,
-  });
   const noEffectTurnId = allocateEntityId('tu');
-  const noEffect = recordTestExecutionAttempt(coreDb, {
-    entry: admission(coreDb, workspaceId, 'none', quietThread.id, noEffectTurnId),
-    attemptId: allocateEntityId('attempt'),
-    launchId: testEntityId('launch', 'restart-hold-none'),
-    inputRef: `aepsnap_${noEffectTurnId}_none`,
-    bindingRef: `binding_${noEffectTurnId}`,
-    now,
-  });
+  const effectedAttemptId = allocateEntityId('attempt');
+  const noEffectAttemptId = allocateEntityId('attempt');
   const target = await recordTestNativeRuntimeTarget(coreDb);
   const reserved = await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const created = createWorkerStorageBinding(
@@ -186,31 +299,88 @@ async function seedHeldRoot() {
       }
     );
   });
-  const tokenId = testEntityId('tok', 'restart-hold');
   closeFixtureCore(coreDb);
   await shutdownControlStoreWorkerClient();
-  await insertRestartHoldRunToken(dataRoot, {
-    tokenId,
+  return {
+    dataRoot,
+    workspaceId,
+    ownerUserId: userId,
+    heldThreadId: heldThread.id,
+    heldTurnId,
+    quietThreadId: quietThread.id,
+    noEffectTurnId,
+    controlThreadId: controlThread.id,
+    controlTurnId,
+    launchId,
+    bindingRef,
+    operationId,
+    tokenId: testEntityId('tok', 'restart-hold'),
+    effectedAttemptId,
+    noEffectAttemptId,
+    storageRef: reserved.storageRef,
+  };
+}
+
+/**
+ * Writes the two execution attempts and the run token through a fresh Core connection.
+ * Safe inside a live root: the connection waits out the server writer through the sqlite
+ * busy timeout, and the rows are exactly what a crash leaves behind.
+ */
+async function insertHeldAttemptRows(
+  infra: HeldInfra,
+  input: { readonly now: () => string }
+): Promise<void> {
+  const coreDb = createTestCoreDb(infra.dataRoot);
+  try {
+    recordTestExecutionAttempt(coreDb, {
+      entry: admission(coreDb, infra.workspaceId, 'held', infra.heldThreadId, infra.heldTurnId),
+      attemptId: infra.effectedAttemptId,
+      launchId: infra.launchId,
+      inputRef: `aepsnap_${infra.heldTurnId}_${infra.launchId}`,
+      bindingRef: infra.bindingRef,
+      now: input.now,
+      operationId: infra.operationId,
+    });
+    recordTestExecutionAttempt(coreDb, {
+      entry: admission(
+        coreDb,
+        infra.workspaceId,
+        'none',
+        infra.quietThreadId,
+        infra.noEffectTurnId
+      ),
+      attemptId: infra.noEffectAttemptId,
+      launchId: testEntityId('launch', 'restart-hold-none'),
+      inputRef: `aepsnap_${infra.noEffectTurnId}_none`,
+      bindingRef: `binding_${infra.noEffectTurnId}`,
+      now: input.now,
+    });
+  } finally {
+    closeFixtureCore(coreDb);
+    await shutdownControlStoreWorkerClient();
+  }
+  await insertRestartHoldRunToken(infra.dataRoot, {
+    tokenId: infra.tokenId,
     tokenHash: `sha256:${'ab'.repeat(32)}`,
     expiresAt: '2099-01-01T00:00:00.000Z',
-    issuedAt: '2026-07-05T00:00:00.000Z',
-    ownerUserId: userId,
+    issuedAt: input.now(),
+    ownerUserId: infra.ownerUserId,
     scope: 'workspace',
     workspaceIds: [],
-    issuerRef: { kind: 'user', id: userId },
+    issuerRef: { kind: 'user', id: infra.ownerUserId },
     runSubject: {
       kind: 'automation',
       id: testEntityId('auto', 'restart-hold'),
-      responsibleUserId: userId,
+      responsibleUserId: infra.ownerUserId,
       grants: [],
       lineage: {
-        workspaceId,
-        threadId: heldThread.id,
-        turnId: heldTurnId,
-        launchId,
-        packageSnapshotId: effected.inputRef!,
+        workspaceId: infra.workspaceId,
+        threadId: infra.heldThreadId,
+        turnId: infra.heldTurnId,
+        launchId: infra.launchId,
+        packageSnapshotId: `aepsnap_${infra.heldTurnId}_${infra.launchId}`,
       },
-      attemptId: effected.attemptId,
+      attemptId: infra.effectedAttemptId,
       planId: 'plan_restart_hold',
       grantId: 'grant_restart_hold',
       referenceId: 'reference_restart_hold',
@@ -218,24 +388,20 @@ async function seedHeldRoot() {
       receiptId: 'receipt_restart_hold',
     },
   });
+}
+
+async function seedHeldRoot() {
+  const infra = await seedHeldInfrastructure();
+  await insertHeldAttemptRows(infra, { now: () => '2026-07-05T00:00:02.000Z' });
   const persisted = await readRestartInterruptHoldFacts({
-    dataRoot,
-    effectedAttemptId: effected.attemptId,
-    noEffectAttemptId: noEffect.attemptId,
-    tokenId,
-    storageRef: reserved.storageRef,
+    dataRoot: infra.dataRoot,
+    effectedAttemptId: infra.effectedAttemptId,
+    noEffectAttemptId: infra.noEffectAttemptId,
+    tokenId: infra.tokenId,
+    storageRef: infra.storageRef,
   });
   return {
-    dataRoot,
-    heldThreadId: heldThread.id,
-    heldTurnId,
-    operationId,
-    bindingRef,
-    workspaceId,
-    effectedAttemptId: effected.attemptId,
-    noEffectAttemptId: noEffect.attemptId,
-    tokenId,
-    storageRef: reserved.storageRef,
+    ...infra,
     binding: persisted.binding,
     residents: persisted.residents,
   };
@@ -260,6 +426,65 @@ function admission(
     workspaceId,
     now: () => '2026-07-05T00:00:01.000Z',
   });
+}
+
+/**
+ * Writes the maintenance control attempt into the live root through a second Core
+ * connection: open, preparation-expired, never submitted and never effectual. Only a
+ * scheduler maintenance pass can transition it — the boot recovery path runs once at
+ * boot, before the row exists.
+ */
+async function injectLiveControlAttempt(
+  seeded: Awaited<ReturnType<typeof seedHeldRoot>>
+): Promise<{ readonly attemptId: string }> {
+  const coreDb = createTestCoreDb(seeded.dataRoot);
+  try {
+    const attempt = recordTestExecutionAttempt(coreDb, {
+      entry: admission(
+        coreDb,
+        seeded.workspaceId,
+        'control',
+        seeded.controlThreadId,
+        seeded.controlTurnId
+      ),
+      attemptId: allocateEntityId('attempt'),
+      launchId: testEntityId('launch', 'restart-hold-control'),
+      inputRef: `aepsnap_${seeded.controlTurnId}_control`,
+      bindingRef: `binding_${seeded.controlTurnId}`,
+      now: () => '2026-07-05T00:00:02.000Z',
+    });
+    return { attemptId: attempt.attemptId };
+  } finally {
+    closeFixtureCore(coreDb);
+    await shutdownControlStoreWorkerClient();
+  }
+}
+
+/**
+ * Polls the retained attempt row until the maintenance pass closes it or the bounded wait
+ * elapses. A missing close means the pass never ran — the positive observation fails.
+ */
+async function waitForLiveAttemptClosed(dataRoot: string, attemptId: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  let last: { phase: string; terminalCause: string | null } | undefined;
+  const coreDb = createTestCoreDb(dataRoot);
+  try {
+    while (Date.now() < deadline) {
+      const record = requireSchedulerExecutionAttempt(coreDb, attemptId);
+      last = { phase: record.phase, terminalCause: record.terminalCause };
+      if (record.phase === 'closed') return record;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1_500);
+        timer.unref?.();
+      });
+    }
+  } finally {
+    closeFixtureCore(coreDb);
+    await shutdownControlStoreWorkerClient();
+  }
+  throw new Error(
+    `control attempt not closed within ${timeoutMs} ms — no maintenance pass ran; last=${JSON.stringify(last)}`
+  );
 }
 
 async function startServer(dataRoot: string): Promise<{
@@ -369,6 +594,35 @@ async function operation(
     parsed = { raw: text };
   }
   return { body: parsed, status: response.status };
+}
+
+async function probeConcurrentBoot(dataRoot: string): Promise<{
+  output: string;
+  refused: boolean;
+}> {
+  const port = await findOpenPort();
+  const child = spawnServer(dataRoot, port);
+  const output = capture(child);
+  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      const deadline = AbortSignal.timeout(45_000);
+      deadline.addEventListener('abort', () => resolve({ code: null, signal: null }));
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    }
+  );
+  if (exit.code === null && exit.signal === null) {
+    // The probe never exited: it may be serving or hung — either way the fence failed.
+    await stopChild(child);
+    return { output: output(), refused: false };
+  }
+  const served = /App server is running on http:\/\//.test(output());
+  return { output: output(), refused: !served };
+}
+
+async function stopChildWithProof(child: ChildProcess): Promise<{ exited: boolean }> {
+  if (child.exitCode !== null || child.signalCode !== null) return { exited: true };
+  await stopChild(child);
+  return { exited: child.exitCode !== null || child.signalCode !== null };
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
