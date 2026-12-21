@@ -1035,6 +1035,7 @@ export function createNanoHostSessionDispatch(
             'NanoHost retirement inspection is not durably admitted in Core.'
           );
         }
+        return {};
       } else {
         await requireCurrentReadinessAsync(physicalReadiness);
       }

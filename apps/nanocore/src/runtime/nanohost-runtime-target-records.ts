@@ -63,7 +63,7 @@ export interface NanoHostRuntimeTargetRecord {
   readonly freshEmpty: boolean;
   /** Terminal Host fence, not a temporary lack of readiness. */
   readonly fenced?: true | undefined;
-  /** Current authenticated physical-incarnation witness; null while non-ready. */
+  /** Current authenticated physical-incarnation witness; null before first observation or when offline/fenced, retained while non-ready during Online post-restart reattachment. */
   readonly physicalEpoch: string | null;
   /** Durable pin of the first authenticated Host receipt store. */
   readonly receiptStoreId: string | null;

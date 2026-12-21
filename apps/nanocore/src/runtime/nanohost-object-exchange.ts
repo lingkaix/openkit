@@ -3300,6 +3300,20 @@ export function createNanoHostObjectExchange(
         `Storage spec operation ${spec.operation} does not match ${frozen.operation}.`
       );
     }
+    if (
+      frozen.retirementInspection &&
+      (frozen.operation !== 'storage.inspect' ||
+        frozen.retirementInspection.requestId !== frozen.objectId ||
+        frozen.retirementInspection.storageRef !== spec.storageRef ||
+        frozen.retirementInspection.attachmentGeneration !== spec.attachmentGeneration ||
+        frozen.retirementInspection.target.targetId !== targetId)
+    ) {
+      throw deps.createNotEnqueuedError(
+        frozen.operation,
+        frozen.objectId,
+        'NanoHost retirement inspection request disagrees with its admitted intent.'
+      );
+    }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     const recheckAfter = beforeDelivery ? await beforeDelivery() : undefined;
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
@@ -3321,15 +3335,39 @@ export function createNanoHostObjectExchange(
     }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
 
+    if (frozen.retirementInspection) {
+      // Single-admission invariant: admitRetirementInspectionInDb already committed the
+      // durable desired-object row; observe it directly without re-admitting want='run'.
+      const record = await readDesiredObject(targetId, frozen.objectId, entry.signal);
+      assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+      if (
+        !record ||
+        record.kind !== 'storage' ||
+        record.settlementMeta?.retirementInspection !== true ||
+        record.spec.operation !== 'inspect' ||
+        record.spec.storageRef !== frozen.retirementInspection.storageRef ||
+        record.spec.attachmentGeneration !== frozen.retirementInspection.attachmentGeneration ||
+        record.originEpochId !== frozen.retirementInspection.target.physicalEpoch
+      ) {
+        throw deps.createNotEnqueuedError(
+          frozen.operation,
+          frozen.objectId,
+          'NanoHost retirement inspection is not durably admitted in Core.'
+        );
+      }
+      return {
+        targetId,
+        objectId: frozen.objectId,
+        revision: record.desiredRevision,
+        status: committedStatusOf(record),
+      };
+    }
+
     // R3 / RB22: No Main-side pre-read short-circuit — every live Storage admission enters the
     // worker transaction so live connection tenure and receipt conflicts decide atomically.
-    const metaPayload: Record<string, unknown> | null =
-      frozen.retirementInspection || admission?.writerHold
-        ? {
-            ...(frozen.retirementInspection ? { retirementInspection: true } : {}),
-            ...(admission?.writerHold ? { writerHold: admission.writerHold } : {}),
-          }
-        : null;
+    const metaPayload: Record<string, unknown> | null = admission?.writerHold
+      ? { writerHold: admission.writerHold }
+      : null;
     const revision = await upsertDesiredObject(
       targetId,
       {
@@ -3414,6 +3452,29 @@ export function createNanoHostObjectExchange(
     const effectiveSignal = combinedController?.signal ?? request.signal;
 
     try {
+      const onRetirementTerminalRecord = request.retirementInspection
+        ? (record: StoredNanoHostDesiredObject) => {
+            if (
+              record.want === 'forget' &&
+              record.settledAt !== null &&
+              committedStatusOf(record) === null
+            ) {
+              return new NanoHostObjectExchangeError(
+                409,
+                'nanohost_object_absent',
+                'NanoHost retirement storage inspection was cancelled before exposure.'
+              );
+            }
+            if (record.want === 'absent') {
+              return new NanoHostObjectExchangeError(
+                503,
+                'nanohost_object_unknown',
+                'NanoHost retirement storage inspection was withdrawn after exposure without a committed terminal outcome.'
+              );
+            }
+            return null;
+          }
+        : undefined;
       const status = await waitForObjectStatus(
         admitted.targetId,
         admitted.objectId,
@@ -3422,7 +3483,8 @@ export function createNanoHostObjectExchange(
           observed.phase === 'failed' ||
           observed.phase === 'unknown' ||
           observed.phase === 'absent',
-        effectiveSignal
+        effectiveSignal,
+        onRetirementTerminalRecord
       );
       if (status.phase === 'succeeded') {
         return sanitizeStorageObjectResult(request.spec.operation, status.result);

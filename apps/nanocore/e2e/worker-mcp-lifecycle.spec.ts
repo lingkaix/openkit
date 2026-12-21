@@ -203,6 +203,7 @@ interface EffectCommand {
     packageSnapshotId: string;
     aepRef: string;
     contextRef: string;
+    resume?: { locator: string; digest: string } | null;
   };
 }
 interface ContextManifest {
@@ -376,6 +377,8 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       expectedMcpCalls: 2,
       retiringSandbox: {
         sandboxId: firstTurn.sandboxId,
+        incarnationId: firstTurn.incarnationId,
+        storage: firstTurn.storage,
         sandboxBindingRef: firstTurn.sandboxBindingRef,
         integrationBindingRef: firstTurn.integrationBindingRef,
       },
@@ -437,12 +440,36 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
           const target = NanoHostRuntimeTargetStatusResponseSchema.parse(sample);
           assert.equal(target.connectionGeneration, previousTarget.connectionGeneration + 1);
           assert.equal(target.ready, false);
-          assert.equal(target.physicalEpoch, null);
+          // Online Host retains its prior physical Epoch pending post-restart reattachment (docs/core/lifecycle-contract.json:64,411).
+          assert.equal(target.physicalEpoch, previousTarget.physicalEpoch);
           assert.equal(target.freshEmpty, false);
         }
       },
     });
     h2 = resources.h2 = secondPeer.h2;
+    assert.ok(firstTurn.nativeHandleDigest, 'The first Turn must record a ready handle digest.');
+    assert.ok(
+      siblingTurn.nativeHandleDigest,
+      'The sibling Turn must record a ready handle digest.'
+    );
+    assert.notEqual(
+      siblingTurn.launchId,
+      firstTurn.launchId,
+      'Sibling and original Turns must have distinct launch identities.'
+    );
+    const siblingDigest = siblingTurn.nativeHandleDigest;
+    const expectedResume = {
+      locator: firstTurn.launchId,
+      digest: firstTurn.nativeHandleDigest,
+    };
+    // Negative check: substituting only the sibling launchId fails even when digests coincide.
+    assert.throws(() =>
+      resolveModeledResumeDigest(
+        { locator: siblingTurn.launchId, digest: siblingDigest },
+        expectedResume
+      )
+    );
+    assert.throws(() => resolveModeledResumeDigest(null, expectedResume));
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken, ownerCookie },
       h2,
@@ -453,6 +480,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       callLog,
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
+      expectedResume,
       startupPredecessor: {
         incarnationId: siblingTurn.incarnationId,
         storage: siblingTurn.storage,
@@ -598,7 +626,87 @@ async function stopWorkerPeer(harness: NanoCoreHarness, closed: Promise<void>): 
   ]);
 }
 
+/** NanoHost stopped_writer_projection reports the attachment from the original Create. */
+function detachedWriter(storage: EffectCommand['storage']) {
+  return {
+    state: 'detached',
+    storageRef: storage.storageRef,
+    scopeDigest: storage.scopeDigest,
+    attachmentGeneration: storage.attachmentGeneration,
+  };
+}
+
+/** A-SBX-42 keeps the original writer held until inspection of that exact generation. */
+async function settleDetachedStorage(
+  h2: ClientHttp2Session,
+  command: EffectCommand,
+  storage: EffectCommand['storage']
+) {
+  assert.equal(command.storageRef, storage.storageRef);
+  assert.equal(command.attachmentGeneration, storage.attachmentGeneration);
+  await settleJsonEffect(h2, 'storage.inspect', {
+    requestId: command.requestId,
+    storageRef: storage.storageRef,
+    state: 'available',
+    attachment: null,
+    scopeDigest: storage.scopeDigest,
+    layoutDigest: storage.layoutDigest,
+    capacity: { availableBytes: 1024, totalBytes: 2048 },
+    targets: storage.targets.map(({ target, volumeRef }) => ({
+      target,
+      volumeRef,
+      initialized: true,
+    })),
+  });
+}
+
+/** Service the readback inside the existing Stop deadline. */
+async function pollDetachedStorage(h2: ClientHttp2Session, storage: EffectCommand['storage']) {
+  const inspecting = await pollEffect(h2, 'storage.inspect');
+  if (inspecting.status === 200) {
+    const command = parseJson(inspecting, 'retirement storage.inspect command');
+    await settleDetachedStorage(h2, command, storage);
+    return true;
+  }
+  assert.equal(
+    inspecting.status,
+    204,
+    responseFailure('retirement storage.inspect poll', inspecting)
+  );
+  return false;
+}
+
 /** Drives one real Turn to release using the already-authenticated fixture peer. */
+/** Resolves a modeled Harness session.open resume proof the way packages/worker-shim/src/harness.ts does. */
+function resolveModeledResumeDigest(
+  resume: EffectCommand['body']['resume'],
+  expected: { locator: string; digest: string } | undefined
+): string | null {
+  if (!expected) {
+    assert.equal(
+      resume ?? null,
+      null,
+      'Fresh session.open must not carry an unexpected resume request.'
+    );
+    return null;
+  }
+  assert.ok(
+    resume && typeof resume.locator === 'string' && typeof resume.digest === 'string',
+    'Expected resumed session.open to carry both locator and digest.'
+  );
+  assert.equal(
+    resume.locator,
+    expected.locator,
+    'Resumed session.open must name the exact predecessor launchId for this Thread.'
+  );
+  assert.equal(
+    resume.digest,
+    expected.digest,
+    'Resumed session.open must carry the exact recorded native handle digest.'
+  );
+  return resume.digest;
+}
+
 async function runPublicWorkerMcpTurn(input: {
   app: PublicApp;
   h2: ClientHttp2Session;
@@ -615,10 +723,13 @@ async function runPublicWorkerMcpTurn(input: {
   priorArtifact?: { artifactId: string; turnId: string };
   retiringSandbox?: {
     sandboxId: string;
+    incarnationId: string;
+    storage: EffectCommand['storage'];
     sandboxBindingRef: string;
     integrationBindingRef: string;
   };
   reusableHandle?: boolean;
+  expectedResume?: { locator: string; digest: string };
   startupPredecessor?: { incarnationId: string; storage: EffectCommand['storage'] };
 }) {
   const { app, h2, workspaceId, threadId, requestId, callLog, expectedMcpCalls } = input;
@@ -654,9 +765,15 @@ async function runPublicWorkerMcpTurn(input: {
     const retiring = input.retiringSandbox;
     let bridgeClosed = false;
     let sandboxDeleted = false;
+    let storageInspected = false;
     const retireDeadline = Date.now() + 30_000;
-    while (!sandboxDeleted && Date.now() < retireDeadline) {
+    while (!storageInspected && Date.now() < retireDeadline) {
       throwIfFailed(taskFailure);
+      if (sandboxDeleted) {
+        storageInspected = await pollDetachedStorage(h2, retiring.storage);
+        if (!storageInspected) await sleep(10);
+        continue;
+      }
       const collection = await pollEffect(h2, 'workspace.collect');
       if (collection.status === 200) {
         await settleEmptyWorkspaceCollection(h2, collection);
@@ -695,7 +812,9 @@ async function runPublicWorkerMcpTurn(input: {
         if (deleting.status === 200) {
           const command = parseJson(deleting, 'retire sandbox.delete command');
           assert.equal(command.sandboxId, retiring.sandboxId);
+          assert.equal(command.incarnationId, retiring.incarnationId);
           await settleJsonEffect(h2, 'sandbox.delete', {
+            writerObservation: detachedWriter(retiring.storage),
             requestId: command.requestId,
             sandboxId: command.sandboxId,
             state: 'deleted',
@@ -713,29 +832,14 @@ async function runPublicWorkerMcpTurn(input: {
     }
     assert.ok(bridgeClosed, 'Retiring Sandbox bridge.close was not dispatched.');
     assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
+    assert.ok(storageInspected, 'Retiring Sandbox storage.inspect was not dispatched.');
   }
   if (input.startupPredecessor) {
     // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
     const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
-    const storage = input.startupPredecessor.storage;
-    assert.equal(command.storageRef, storage.storageRef);
-    assert.equal(command.attachmentGeneration, storage.attachmentGeneration);
     assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
     assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
-    await settleJsonEffect(h2, 'storage.inspect', {
-      requestId: command.requestId,
-      storageRef: storage.storageRef,
-      state: 'available',
-      attachment: null,
-      scopeDigest: storage.scopeDigest,
-      layoutDigest: storage.layoutDigest,
-      capacity: { availableBytes: 1024, totalBytes: 2048 },
-      targets: storage.targets.map(({ target, volumeRef }) => ({
-        target,
-        volumeRef,
-        initialized: true,
-      })),
-    });
+    await settleDetachedStorage(h2, command, input.startupPredecessor.storage);
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
   assert.equal(image.command.imageReference, smokeImageDigest);
@@ -790,7 +894,7 @@ async function runPublicWorkerMcpTurn(input: {
   let environmentPackage: AgentEnvironmentPackage | null = null;
   const contextFiles = new Map<string, Buffer>();
   let importCount = 0;
-  const resumeDigest: string | null = null;
+  let resumeDigest: string | null = null;
   let started: EffectCommand | null = null;
   const startupDeadline = Date.now() + 30_000;
   while (!started && Date.now() < startupDeadline) {
@@ -846,6 +950,7 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
+        resumeDigest = resolveModeledResumeDigest(opened.body.resume, input.expectedResume);
         await settleHarness(h2, integrationBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
           nativeHandleDigest: resumeDigest,
@@ -1088,11 +1193,12 @@ async function runPublicWorkerMcpTurn(input: {
   );
   harnessOperations.push(inspected.operation);
   const reusableHandle = input.reusableHandle === true;
+  const inspectedHandleDigest = reusableHandle ? 'a'.repeat(64) : resumeDigest;
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
     cleanupState: 'clean',
-    nativeHandleDigest: reusableHandle ? 'a'.repeat(64) : resumeDigest,
-    nativeHandleState: reusableHandle || resumeDigest ? 'ready' : 'pending',
+    nativeHandleDigest: inspectedHandleDigest,
+    nativeHandleState: inspectedHandleDigest ? 'ready' : 'pending',
     state: !reusableHandle && resumeDigest ? 'failed' : 'open',
   });
 
@@ -1229,6 +1335,7 @@ async function runPublicWorkerMcpTurn(input: {
           assert.equal(command.sandboxId, sandboxId);
           assert.equal(command.incarnationId, incarnationId);
           await settleJsonEffect(h2, 'sandbox.delete', {
+            writerObservation: detachedWriter(sandbox.command.storage),
             requestId: command.requestId,
             sandboxId: command.sandboxId,
             incarnationId: command.incarnationId,
@@ -1246,6 +1353,7 @@ async function runPublicWorkerMcpTurn(input: {
           responseFailure('closeout sandbox.delete poll', deleting)
         );
       }
+      if (sandboxDeleted && (await pollDetachedStorage(h2, sandbox.command.storage))) continue;
 
       if (
         reusableHandle
@@ -1327,6 +1435,8 @@ async function runPublicWorkerMcpTurn(input: {
     physicalEpoch: input.physicalEpoch,
     storage: sandbox.command.storage,
     artifactId,
+    launchId: environmentPackage.scope.launchId,
+    nativeHandleDigest: inspectedHandleDigest,
   };
 }
 
