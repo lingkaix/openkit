@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished } from 'vitest';
+import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { FsStore } from '../lib/store.js';
@@ -314,13 +315,13 @@ it.each(readOperations)(
 it('keeps remote MCP Memory reads and writes available without local Turn lineage and marks those writes influenced (#740)', async () => {
   const f = await fixture(false);
   const token = createTestUserClient(f.coreDb, f.userId);
-  const request = async (operation: string, input: unknown) => {
+  const request = async (operation: string, input: unknown, secret = token.secret) => {
     const response = await f.app.request('http://127.0.0.1/mcp', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
-        authorization: `Bearer ${token.secret}`,
+        authorization: `Bearer ${secret}`,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
@@ -362,6 +363,9 @@ it('keeps remote MCP Memory reads and writes available without local Turn lineag
   });
   expect(memory.readRevision(saved.notebookRevision).metadata.externallyInfluenced).toBe(true);
   const base = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id);
+  expect(base.notebook.readRevision(base.head.notebookCommit).metadata.externallyInfluenced).toBe(
+    false
+  );
   const update = {
     workspaceId: f.workspace.id,
     requestId: randomUUID(),
@@ -369,7 +373,17 @@ it('keeps remote MCP Memory reads and writes available without local Turn lineag
     changes: [{ path: 'index.md', content: '---\nokf_version: "0.2"\n---\n# Remote navigation\n' }],
     summary: 'Remote model Notebook write',
   };
-  const refusal = await request('knowledge.notebook.update', update);
+  const fixedTokenId = allocateEntityId('tok');
+  const fixedWorkspaceToken = createOpenKitAccessTokenRecord(f.coreDb, {
+    tokenId: fixedTokenId,
+    ownerUserId: f.userId,
+    scope: 'workspace',
+    workspaceIds: [f.workspace.id],
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    principalRef: { kind: 'integration', id: fixedTokenId },
+    issuerRef: { kind: 'user', id: f.userId },
+  });
+  const refusal = await request('knowledge.notebook.update', update, fixedWorkspaceToken.secret);
   expect(refusal.isError).toBe(true);
   expect(JSON.parse(refusal.content[0].text)).toMatchObject({
     code: 'workspace_access_denied',
@@ -378,14 +392,35 @@ it('keeps remote MCP Memory reads and writes available without local Turn lineag
   expect(readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id).head.notebookCommit).toBe(
     base.head.notebookCommit
   );
-  const changed = await f.invoke('knowledge.notebook.update', update, {
-    kind: 'public',
-    actor: f.context.actor,
-    delivery: 'model',
-  });
-  expect(base.notebook.readRevision(changed.notebookRevision).metadata.externallyInfluenced).toBe(
-    true
+  const remoteChanged = await call('knowledge.notebook.update', update);
+  expect(
+    base.notebook.readRevision(remoteChanged.notebookRevision).metadata.externallyInfluenced
+  ).toBe(true);
+  const direct = await fixture(false);
+  const directBase = readTestWorkspaceNotebookSelection(direct.dataRoot, direct.workspace.id);
+  expect(
+    directBase.notebook.readRevision(directBase.head.notebookCommit).metadata.externallyInfluenced
+  ).toBe(false);
+  const changed = await direct.invoke(
+    'knowledge.notebook.update',
+    {
+      workspaceId: direct.workspace.id,
+      requestId: randomUUID(),
+      baseRevision: directBase.head.notebookCommit,
+      changes: [
+        { path: 'index.md', content: '---\nokf_version: "0.2"\n---\n# Direct model navigation\n' },
+      ],
+      summary: 'Direct model Notebook write',
+    },
+    {
+      kind: 'public',
+      actor: direct.context.actor,
+      delivery: 'model',
+    }
   );
+  expect(
+    directBase.notebook.readRevision(changed.notebookRevision).metadata.externallyInfluenced
+  ).toBe(true);
 });
 
 it('treats a retained Notebook revision with no reserved influence bit as influenced at model disclosure (#740)', async () => {
