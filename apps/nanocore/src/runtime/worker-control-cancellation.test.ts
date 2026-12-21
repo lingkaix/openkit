@@ -13,15 +13,10 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
-import {
-  readNanoHostPhysicalCleanupReceipt,
-  readNanoHostRecoveryLease,
-} from '../storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import {
-  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
@@ -34,7 +29,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
-import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
@@ -47,8 +42,7 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
-import { runSchedulerRestartRecovery } from './scheduler-restart-recovery.js';
-import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
+
 import {
   hashWorkerRouteToken,
   projectWorkerBinding,
@@ -182,19 +176,6 @@ async function createFixture() {
       coreDb = openCoreDb(dataRoot);
       gateway = createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage);
     },
-    /** Repeats index.ts startup order with both real recovery owners and the durable backend. */
-    async restartThroughStartup(input: RunNanoHostAttemptRecoveryInput) {
-      coreDb.sqlite.close();
-      coreDb = openCoreDb(dataRoot);
-      const fenced = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
-        kind: 'restart',
-        observedAt: new Date().toISOString(),
-      });
-      if (fenced.state !== 'ready') throw new Error(`Fixture restart: ${fenced.reason}`);
-      gateway = createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage);
-      await runSchedulerRestartRecovery(coreDb, input);
-      await classifyNanoHostAttemptsAfterRestart(coreDb, input);
-    },
     /** Reports readiness from the chosen physical Epoch after the control connection restarts. */
     async reconnectFreshTarget(physicalEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef') {
       const { runtimeTargetId } = await launchedBackend(this as Fixture);
@@ -279,166 +260,6 @@ async function launchedBackend(fixture: Fixture) {
   const backend = await readAdmittedBackendSession(fixture.coreDb, ATTEMPT_ID);
   if (!backend) throw new Error('Fixture backend session is absent.');
   return backend;
-}
-
-/** Supplies only effect ports; an unexpected callback cannot fabricate authority or cleanup success. */
-function recoveryPorts() {
-  const failEffect = async () => {
-    throw new Error('Backend effect is unavailable in this in-process test.');
-  };
-  const cleanupBackendSession =
-    vi.fn<RunNanoHostAttemptRecoveryInput['cleanupBackendSession']>(failEffect);
-  const prepareBackendCleanup = vi.fn<RunNanoHostAttemptRecoveryInput['prepareBackendCleanup']>();
-  const input = {
-    executionBackend: {
-      id: 'nanohost',
-      submit: vi.fn(failEffect),
-      inspect: vi.fn(failEffect),
-      cancel: vi.fn(failEffect),
-      release: vi.fn(failEffect),
-    },
-    cleanupBackendSession,
-    reconcileExecutions: async () => {},
-    prepareBackendCleanup,
-    restoreBackendSession: vi.fn(failEffect),
-    reconcileAcceptedFinalStatus: vi.fn(failEffect),
-    projectRecoveredTurn: vi.fn(failEffect),
-    now: () => new Date().toISOString(),
-  } satisfies RunNanoHostAttemptRecoveryInput;
-  return { input, cleanupBackendSession, prepareBackendCleanup };
-}
-
-/** Mounts the production Boot writers and configured physical cleanup owner on the fixture. */
-function bootRecovery(fixture: Fixture, ports: ReturnType<typeof recoveryPorts>) {
-  const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb);
-  if (!owner) throw new Error('Fixture has no admitted Boot recovery.');
-  const runtime = createConfiguredWorkerLifecycleRuntime({
-    env: {},
-    coreDb: fixture.coreDb,
-    store: fixture.store,
-    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-    nanoHostRecovery: {
-      owner: { state: 'ready', value: owner },
-      releaseTerminalScopes: owner.releaseTerminalScopes,
-      commitCloseout: owner.classifyRecovery,
-    },
-  });
-  const atContact: string[] = [];
-  const physical = vi.fn<typeof runtime.cleanupClaimedBackendSession>(
-    async (identity, carriage) => {
-      atContact.push((await launchedBackend(fixture)).state);
-      const lease = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)!.lease;
-      const { session, proof } = readTestEvidence(fixture.coreDb, (sqlite) =>
-        readNanoHostRecoveryLease(sqlite, lease)
-      );
-      const occurrence = proof.cleanupOccurrence;
-      if (
-        !occurrence ||
-        identity.backendSessionId !== session.backendSessionId ||
-        occurrence.physicalEpoch !== session.originPhysicalEpoch
-      )
-        throw new Error('The fixture has no exact original Stop claim.');
-      carriage.assertCurrent();
-      if (occurrence.firstOperation === 'bridge.close')
-        carriage.admit({ kind: 'bridge.close', requestId: occurrence.firstRequestId });
-      carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
-      return { kind: 'deleted', requestId: occurrence.deleteRequestId };
-    }
-  );
-  const recovery = bindBootNanoHostAttemptRecovery(
-    owner,
-    { coreDb: fixture.coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus },
-    {
-      isTurnExecutionActive: runtime.isTurnExecutionActive,
-      cleanupClaimedBackendSession: physical,
-      restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
-      inspectIdleCleanup: async () => null,
-      commitPhysicalTransition: owner.classifyRecovery,
-      commitOrphanAudit: owner.commitOrphanAudit,
-      commitOrphanRetirement: (mutation, audit) => owner.classifyRecovery({ ...mutation, audit }),
-    }
-  );
-  const cleanup = vi.spyOn(recovery, 'claimCleanup');
-  const input = {
-    ...ports.input,
-    firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
-    isTurnExecutionActive: runtime.isTurnExecutionActive,
-    admittedNanoHostRecovery: { state: 'ready', value: recovery },
-  } satisfies RunNanoHostAttemptRecoveryInput;
-  return { input, cleanup, physical, atContact };
-}
-
-/** Reads each deciding error in a maintenance pass without ignoring its rejection. */
-async function maintenanceFailures(fixture: Fixture, input: RunNanoHostAttemptRecoveryInput) {
-  const failure = await runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, input).then(
-    () => undefined,
-    (error: unknown) => error
-  );
-  expect(failure).toBeInstanceOf(AggregateError);
-  expect(failure).toMatchObject({ message: 'Native attempt recovery failed.' });
-  return (failure as AggregateError).errors.map((error: Error) => error.message);
-}
-
-/** Reads a receipt through the original lease and current admitted target. */
-async function physicalCleanupReceipt(fixture: Fixture) {
-  const lease = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)?.lease;
-  if (!lease) throw new Error('Fixture original lease is absent.');
-  const session = await readAdmittedBackendSession(fixture.coreDb, ATTEMPT_ID);
-  if (!session) throw new Error('Fixture backend session is absent.');
-  const target = await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.runtime-target', {
-    targetId: session.runtimeTargetId,
-  });
-  if (!target) throw new Error('Fixture RuntimeTarget is absent.');
-  return readTestEvidence(fixture.coreDb, (sqlite) =>
-    readNanoHostPhysicalCleanupReceipt(sqlite, lease, target)
-  );
-}
-
-/** Proves the original identity settled once and both passes preserve the same receipt. */
-async function _expectFirstCleanup(
-  fixture: Fixture,
-  boot: ReturnType<typeof bootRecovery>,
-  backend: Awaited<ReturnType<typeof launchedBackend>>
-) {
-  const first = await maintenanceFailures(fixture, boot.input);
-  expect(boot.cleanup).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      session: backend,
-      lease: readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)?.lease,
-    })
-  );
-  const { identity, target } = boot.cleanup.mock.calls[0]![0];
-  expect(identity).toEqual({
-    launchId: backend.launchId,
-    backendKind: backend.backendKind,
-    backendSessionId: backend.backendSessionId,
-    deploymentId: backend.deploymentId,
-    packageSnapshotId: backend.packageSnapshotId,
-    runtimeTargetId: backend.runtimeTargetId,
-    stagingDirectoryRef: backend.stagingDirectoryRef,
-    transientProviderInstanceId: backend.transientProviderInstanceId,
-  });
-  expect(boot.physical).toHaveBeenCalledExactlyOnceWith(
-    identity,
-    expect.objectContaining({ target })
-  );
-  expect(boot.atContact).toEqual(['cleanup-pending']);
-  const receipt = await physicalCleanupReceipt(fixture);
-  expect(receipt).toMatchObject({
-    cleanup: {
-      connectionGeneration: target.connectionGeneration,
-      physicalEpoch: target.physicalEpoch,
-      observedAt: expect.any(String),
-    },
-  });
-  await expect(boot.cleanup.mock.results[0]?.value).resolves.toMatchObject({
-    state: 'ready',
-    value: { observedAt: receipt?.observedAt },
-  });
-  expect(first).toEqual(['Backend effect is unavailable in this in-process test.']);
-  expect(await maintenanceFailures(fixture, boot.input)).toEqual(first);
-  expect(boot.physical).toHaveBeenCalledTimes(1);
-  expect(await physicalCleanupReceipt(fixture)).toEqual(receipt);
 }
 
 /** Composes the real HTTP parsers and bearer selection with the current durable gateway. */
