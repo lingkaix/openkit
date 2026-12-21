@@ -360,13 +360,14 @@ type SingleFileTxDecision<TEvidence, TResult> =
 
 /**
  * Pure single-file SQLite transaction runner for callers that do not write a
- * `lifecycle_original_commits` receipt row.
+ * `lifecycle_original_commits` receipt row. Only the outermost caller chooses the begin mode.
  */
 export function runSingleFileTransaction<TEvidence, TResult>(
   sqlite: Database.Database,
   readEvidence: (sqlite: Database.Database) => SingleFileTxDecision<TEvidence, TResult>,
   verifyGate: (evidence: TEvidence) => void,
-  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult
+  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult,
+  mode: 'default' | 'immediate' = 'default'
 ): TResult {
   const run = (): TResult => {
     const decision = readEvidence(sqlite);
@@ -379,5 +380,5 @@ export function runSingleFileTransaction<TEvidence, TResult>(
   if (sqlite.inTransaction) {
     return run();
   }
-  return sqlite.transaction(run)();
+  return sqlite.transaction(run)[mode]();
 }

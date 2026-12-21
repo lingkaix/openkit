@@ -681,11 +681,13 @@ export function withWorkspaceMembershipWriteTransaction<T>(
     busyTimeoutMs: 5000,
   });
   try {
+    // Reserve the writer before reading receipts so a schedule scan cannot block the upgrade.
     const result = runSingleFileTransaction(
       sqlite,
       () => ({ kind: 'proceed' as const, evidence: null }),
       () => {},
-      () => fn(sqlite)
+      () => fn(sqlite),
+      'immediate'
     );
     invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
     return result;
