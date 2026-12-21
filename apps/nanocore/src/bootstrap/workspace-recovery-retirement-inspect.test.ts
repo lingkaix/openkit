@@ -287,8 +287,10 @@ async function seedRealRetirementInspection(label: string) {
     const desired = await exchange.readDesiredSet(targetId);
     return `${desired.revision}:${desired.records.length}`;
   };
+  let harnessPollPending = false;
   const kickPump = (force = false) => {
     if (turn1Done) return;
+    harnessPollPending ||= force;
     if (pumpActive) {
       pumpDirty = true;
       return;
@@ -299,16 +301,16 @@ async function seedRealRetirementInspection(label: string) {
         do {
           pumpDirty = false;
           if (turn1Done) return;
-          if (!force) {
+          if (!harnessPollPending) {
             if (
               attempts.requireSchedulerExecutionAttempt(coreDb, turn1AttemptId).phase === 'closed'
             ) {
               turn1Done = true;
               break;
             }
-            if ((await readFp()) === lastFp) return;
+            if ((await readFp()) === lastFp) continue;
           }
-          force = false;
+          harnessPollPending = false;
           lastFp = await readFp();
           await host.exchange();
           for (const object of [...host.desired]) {
