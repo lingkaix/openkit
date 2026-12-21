@@ -57,6 +57,8 @@ const roots: string[] = [];
 /** Real-Boot fault fixture: one Workspace read refused in Main, keyed by its own SQL and stack. */
 export interface BootWalkFault {
   readonly workspaceId?: string;
+  /** Exact database file the fault scopes to when no workspaceId is given (for example the Core database). */
+  readonly database?: string;
   readonly fail?: string;
   readonly within?: string | readonly string[];
   readonly outside?: string | readonly string[];
@@ -65,6 +67,8 @@ export interface BootWalkFault {
   readonly miss?: boolean;
   readonly writer?: 'missing-head' | 'busy';
   readonly writerSql?: string;
+  /** Substring form of writerSql: matches any statement whose text contains it, reads and writes. */
+  readonly writerSqlIncludes?: string;
   readonly writerWithin?: string;
   readonly writerAfter?: number;
   readonly writerWatch?: boolean;
@@ -810,7 +814,12 @@ export async function stopServer(server: RunningServer): Promise<void> {
 export async function runUntilBootDecision(
   root: SeededRoot,
   fault?: BootWalkFault
-): Promise<{ exitCode: number | null; output: string; running: boolean }> {
+): Promise<{
+  exitCode: number | null;
+  output: string;
+  running: boolean;
+  signal: NodeJS.Signals | null;
+}> {
   for (let attempt = 1; attempt <= LISTENER_BIND_ATTEMPTS; attempt += 1) {
     const child = spawnServer(root, fault);
     const output = capture(child);
@@ -822,7 +831,12 @@ export async function runUntilBootDecision(
     const decision = await Promise.race([running, exited]);
     if (decision || !(await takenListener(child, output)) || attempt === LISTENER_BIND_ATTEMPTS) {
       if (decision) await stopChild(child);
-      return { exitCode: child.exitCode, output: output(), running: decision };
+      return {
+        exitCode: child.exitCode,
+        output: output(),
+        running: decision,
+        signal: child.signalCode,
+      };
     }
     await releaseFailedListener(child);
     await assignListenerPorts(root);
@@ -842,7 +856,9 @@ function spawnServer(root: SeededRoot, fault?: BootWalkFault): ChildProcess {
   if (fault) {
     env.OPENKIT_TEST_BOOT_WALK_FAULT = JSON.stringify({
       ...fault,
-      database: fault.workspaceId ? workspaceDbPath(root.dataRoot, fault.workspaceId) : undefined,
+      database: fault.workspaceId
+        ? workspaceDbPath(root.dataRoot, fault.workspaceId)
+        : fault.database,
     });
   }
   const child = spawn(

@@ -21,7 +21,8 @@
 //   Turn head: 'missing-head' observes no row (the writer's own precondition refusal), 'busy'
 //   throws SQLITE_BUSY (the writer's busy result). writerSql / writerWithin select another writer
 //   read (default the Turn head read inside prepareControlItemAppend); writerAfter counts the
-//   matching writer reads that still succeed first.
+//   matching writer reads that still succeed first. writerSqlIncludes matches a substring of the
+//   statement text instead of the whole text, and the same match covers statement.run writes.
 // - writerWatch: in the control-store writer thread, report (never refuse) the first table write
 //   that enters the named Workspace's database, so a case can require that no write began there.
 // - writerGoal: in the control-store writer thread, once the named Workspace's grouped Pending
@@ -97,35 +98,57 @@
       };
     }
     if (!fault.writer) return;
-    const get = statement.get;
+    // writerSql matches the whole statement text exactly; writerSqlIncludes matches any
+    // statement whose text carries the substring, so one exact write or read inside a large
+    // owner statement can be named. The same match covers statement.run: a write faulted at
+    // its own write statement is the failed write itself.
+    const sqlMatches = (text) =>
+      fault.writerSqlIncludes
+        ? text.includes(fault.writerSqlIncludes)
+        : text === (fault.writerSql ?? 'SELECT * FROM control_turns WHERE id=?');
     let writerPassed = 0;
-    statement.get = function (...args) {
-      const name = typeof this.database?.name === 'string' ? this.database.name : '';
-      if (
+    const writerHit = () => {
+      process.stderr.write(`[boot-walk-fault] hit ${fault.label}\n`);
+      // The writer hit names its operation, so a miscounted writerAfter shows which post it refused.
+      process.stderr.write(
+        `[boot-walk-fault] writer-stack ${stack()
+          .split('\n')
+          .slice(2, 14)
+          .map(
+            (frame) =>
+              frame
+                .trim()
+                .replace(/^at (async )?/, '')
+                .split(' (')[0]
+          )
+          .join(' < ')}\n`
+      );
+    };
+    const writerApplies = (statement1) => {
+      const name = typeof statement1.database?.name === 'string' ? statement1.database.name : '';
+      return (
         name === scoped &&
-        String(this.source) === (fault.writerSql ?? 'SELECT * FROM control_turns WHERE id=?') &&
+        sqlMatches(String(statement1.source)) &&
         stack().includes(fault.writerWithin ?? 'prepareControlItemAppend') &&
         writerPassed++ >= (fault.writerAfter ?? 0)
-      ) {
-        process.stderr.write(`[boot-walk-fault] hit ${fault.label}\n`);
-        // The writer hit names its operation, so a miscounted writerAfter shows which post it refused.
-        process.stderr.write(
-          `[boot-walk-fault] writer-stack ${stack()
-            .split('\n')
-            .slice(2, 14)
-            .map(
-              (frame) =>
-                frame
-                  .trim()
-                  .replace(/^at (async )?/, '')
-                  .split(' (')[0]
-            )
-            .join(' < ')}\n`
-        );
+      );
+    };
+    const get = statement.get;
+    statement.get = function (...args) {
+      if (writerApplies(this)) {
+        writerHit();
         if (fault.writer === 'missing-head') return undefined;
         throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
       }
       return get.apply(this, args);
+    };
+    const run = statement.run;
+    statement.run = function (...args) {
+      if (writerApplies(this)) {
+        writerHit();
+        throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      }
+      return run.apply(this, args);
     };
     return;
   }

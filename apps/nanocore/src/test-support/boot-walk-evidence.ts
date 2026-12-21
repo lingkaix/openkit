@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { readRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import type { FsStore } from '../lib/store.js';
 import { StoredGoalCardTaskV1Schema, StoredGoalV1Schema } from '../runtime/goal-retained-v1.js';
@@ -11,8 +12,11 @@ import {
   pendingRequestItemId,
   readPendingRequest,
 } from '../runtime/pending-requests.js';
+import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { openWorkspaceDb, type WorkspaceDb, workspaceDbPath } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
+import { StoredItemPayloadV1Schema } from '../storage/retained-work-items-v1.js';
+import { nativeProductScope, readNativeProductEntries } from '../storage/workspace-file-records.js';
 
 /** Retained evidence of one Workspace: file digests by path and committed row digests by table. */
 export interface WorkspaceEvidence {
@@ -214,6 +218,66 @@ export function readPendingRecords(dataRoot: string, workspaceId: string): Pendi
   } finally {
     sqlite.close();
   }
+}
+
+/**
+ * Counts the durable published outcomes of one exact original request identity: the retained
+ * entries whose Item id is one of the outcome publication ids derived from that request id. A
+ * republished outcome writes the same derived Item id into one more entry, so the count rises
+ * while the row's final status would not change.
+ */
+export function readPublishedOutcomeFacts(
+  dataRoot: string,
+  workspaceId: string,
+  requestId: string
+): { readonly decisions: number; readonly entries: number } {
+  const outcomeRoles = [
+    'decision',
+    'answer',
+    'disposition',
+    'disposition-status',
+    'ending',
+    'invalidation',
+  ] as const;
+  const ids = new Set(outcomeRoles.map((role) => pendingRequestItemId(requestId, role)));
+  const owner = { kind: 'workspace', workspaceId } as const;
+  // Every Turn id is enumerated through the owner read handle — the same query-only interface
+  // the production read workers use. No content is read at this step.
+  const handle = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), owner);
+  const turnIds: string[] = [];
+  try {
+    let afterTurnId = '';
+    for (;;) {
+      const turns = handle.list('turn', afterTurnId);
+      if (turns.length === 0) break;
+      for (const turn of turns) turnIds.push(turn.record.id as string);
+      afterTurnId = turnIds[turnIds.length - 1]!;
+    }
+  } finally {
+    handle.close();
+  }
+  // Every physical Item entry of every Turn is then read through the production native stream
+  // reader, which byte-verifies and lineage-checks every row before yielding it. Two counts
+  // fall out of the same pass:
+  // - entries: rows whose Item id is one of the outcome publication ids derived from the exact
+  //   original request id. A republished outcome under the derived id can only appear as one
+  //   more revision row — the ledger indexes force that shape — so this count sees it.
+  // - decisions: parsed approval-decision Items carrying the original request id, wherever the
+  //   publication pipeline or a policy grant placed them. The derived-id count above cannot see
+  //   a second decision written under a fresh Item id; this count is the only observation that
+  //   catches that form. Production itself classifies two such Items as two-resolutions
+  //   (runtime/pending-requests.ts).
+  const scope = nativeProductScope(dataRoot, owner);
+  let entries = 0;
+  let decisions = 0;
+  for (const turnId of turnIds) {
+    for (const entry of readNativeProductEntries(scope, turnId, 'item')) {
+      if (ids.has(entry.id)) entries += 1;
+      const item = readRetainedV1(entry.value, StoredItemPayloadV1Schema.parse);
+      if (item.type === 'approval-decision' && item.approvalRequestId === requestId) decisions += 1;
+    }
+  }
+  return { decisions, entries };
 }
 
 /** Reads one retained Pending record through the production record reader. */
