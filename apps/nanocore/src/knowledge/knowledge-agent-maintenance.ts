@@ -504,8 +504,20 @@ export async function prepareKnowledgeMaintenance(
           );
           let source = prior && { ...prior.source, workspaceId: input.workspaceId };
           if (!source) {
-            if (input.actor.kind !== 'user' && input.actor.kind !== 'agent')
-              throw new NotebookError('invalid_request');
+            const producer:
+              | (ActorRef & { readonly kind: 'user' | 'agent' | 'integration' })
+              | null =
+              input.actor.kind === 'user'
+                ? input.actor
+                : input.actor.kind === 'agent'
+                  ? { ...input.actor, kind: 'agent' }
+                  : input.actor.kind === 'integration' &&
+                      input.requestActor?.kind === 'token' &&
+                      input.requestActor.tokenScope === 'user' &&
+                      responsibleUserIdForActor(input.actor) === input.requestActor.userId
+                    ? { ...input.actor, kind: 'integration' }
+                    : null;
+            if (!producer) throw new NotebookError('invalid_request');
             const now = new Date().toISOString();
             const metadata = {
               id: allocateEntityId('ks'),
@@ -525,12 +537,11 @@ export async function prepareKnowledgeMaintenance(
                 owner: sourceOwner,
                 database: { kind: 'workspace', workspaceDb },
                 access,
-                producer:
-                  input.actor.kind === 'user' ? input.actor : { ...input.actor, kind: 'agent' },
+                producer,
                 requestId: randomUUID(),
                 commandInput: { maintenanceRequestId: input.requestId, source: metadata },
                 captureChannel: 'knowledge.source.register',
-                sourceTurnId: turn.id,
+                sourceTurnId: input.actor.kind === 'integration' ? null : turn.id,
                 revalidatePublication: () => {
                   // Capture advances its own SQL head before this post-ACK check. Its Source owner
                   // retains current admission; the editor snapshot is pinned afresh after capture.

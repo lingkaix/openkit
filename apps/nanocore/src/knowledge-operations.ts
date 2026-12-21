@@ -25,6 +25,7 @@ import {
   deriveEntityId,
   parseReferenceScope,
   parseReferenceUri,
+  responsibleUserIdForActor,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import {
@@ -428,12 +429,27 @@ export function createKnowledgeOperationImplementations(
   const withGovernedNotebook = async <T>(
     request: NotebookUpdate,
     context: AdmittedOperationContext,
-    run: (dependencies: NotebookPublicationDependencies) => T | Promise<T>
+    run: (dependencies: NotebookPublicationDependencies) => T | Promise<T>,
+    options?: {
+      readonly allowIntegration?: boolean;
+      readonly policyOperation?: 'knowledge.write' | 'knowledge.propose';
+    }
   ): Promise<T> => {
     const dataRoot = store.getDataRoot();
     const { runtimeConfigManager } = dependencies;
-    const actor = context.actorRef;
-    if (!coreDb || !dataRoot || !runtimeConfigManager || actor.kind !== 'user')
+    const rawActor = context.actorRef;
+    const requestActor = publicOperationActor(context);
+    const actor: (ActorRef & { readonly kind: 'user' | 'integration' }) | null =
+      rawActor.kind === 'user'
+        ? rawActor
+        : options?.allowIntegration === true &&
+            rawActor.kind === 'integration' &&
+            requestActor.kind === 'token' &&
+            requestActor.tokenScope === 'user' &&
+            responsibleUserIdForActor(rawActor) === requestActor.userId
+          ? { ...rawActor, kind: 'integration' }
+          : null;
+    if (!coreDb || !dataRoot || !runtimeConfigManager || !actor)
       throw new OperationError(
         'workspace_access_denied',
         'Notebook publication access denied.',
@@ -463,8 +479,9 @@ export function createKnowledgeOperationImplementations(
           scopeSchemaText: prepared.scopeSchemaText,
           preparedSelection: prepared,
           request,
-          requestActor: publicOperationActor(context),
+          requestActor,
           actor,
+          ...(options?.policyOperation ? { policyOperation: options.policyOperation } : {}),
           runtimeConfigManager,
         };
       };
@@ -803,8 +820,17 @@ export function createKnowledgeOperationImplementations(
           503
         );
       const requestActor = publicOperationActor(context);
-      const actor = context.actorRef;
-      if (actor.kind !== 'user')
+      const rawActor = context.actorRef;
+      const actor: (ActorRef & { readonly kind: 'user' | 'integration' }) | null =
+        rawActor.kind === 'user'
+          ? rawActor
+          : rawActor.kind === 'integration' &&
+              requestActor.kind === 'token' &&
+              requestActor.tokenScope === 'user' &&
+              responsibleUserIdForActor(rawActor) === requestActor.userId
+            ? { ...rawActor, kind: 'integration' }
+            : null;
+      if (!actor)
         throw new OperationError(
           'workspace_access_denied',
           'Notebook publication access denied.',
@@ -844,6 +870,7 @@ export function createKnowledgeOperationImplementations(
             workspaceDb,
             notebook,
             producer: actor,
+            actor,
             ...notebookOperationWritingContext(context),
             inflightCommands,
             ...publicationRevalidator,
@@ -856,7 +883,10 @@ export function createKnowledgeOperationImplementations(
           operation: 'knowledge.notebook.update',
           requestId: input.requestId,
           serviceRef: 'knowledge-store',
-          summary: 'Human Notebook update published.',
+          summary:
+            actor.kind === 'user'
+              ? 'Human Notebook update published.'
+              : 'Notebook update published.',
           usageSource: 'knowledge-notebook-update',
           workspaceId: input.workspaceId,
           ...(coreDb ? { coreDb } : {}),
@@ -1042,11 +1072,27 @@ export function createKnowledgeOperationImplementations(
           input: { ...commandInput, workspaceId },
           responseKind: 'knowledge_source',
           execute: async (receipt) => {
-            if (
-              !coreDb ||
-              !store.getDataRoot() ||
-              (actor.kind !== 'user' && actor.kind !== 'agent')
-            )
+            const requestActor = publicOperationActor(context);
+            const producer:
+              | (ActorRef & { readonly kind: 'user' | 'agent' | 'integration' })
+              | null =
+              actor.kind === 'user'
+                ? actor
+                : actor.kind === 'agent'
+                  ? { ...actor, kind: 'agent' }
+                  : actor.kind === 'integration' &&
+                      requestActor.kind === 'token' &&
+                      requestActor.tokenScope === 'user' &&
+                      responsibleUserIdForActor(actor) === requestActor.userId
+                    ? { ...actor, kind: 'integration' }
+                    : null;
+            if (!producer)
+              throw new OperationError(
+                WORKSPACE_ACCESS_DENIED.code,
+                WORKSPACE_ACCESS_DENIED.message,
+                WORKSPACE_ACCESS_DENIED.status
+              );
+            if (!coreDb || !store.getDataRoot())
               throw new OperationError(
                 'knowledge_source_unavailable',
                 'Knowledge Source publication is unavailable.',
@@ -1063,7 +1109,7 @@ export function createKnowledgeOperationImplementations(
                   },
                   database: { kind: 'workspace', workspaceDb },
                   access: current.access,
-                  producer: actor.kind === 'user' ? actor : { ...actor, kind: 'agent' },
+                  producer,
                   ...notebookOperationWritingContext(context),
                   requestId: commandInput.requestId,
                   commandInput: { ...commandInput, workspaceId },
@@ -1485,7 +1531,8 @@ export function createKnowledgeOperationImplementations(
                     await revalidateInfluence();
                     revalidatePublication();
                     return store.projectKnowledgeProposalDraft(workspaceId, proposal.id);
-                  }
+                  },
+                  { allowIntegration: true, policyOperation: 'knowledge.propose' }
                 );
               } finally {
                 release();
@@ -1551,7 +1598,8 @@ export function createKnowledgeOperationImplementations(
               } else {
                 owner.revalidate();
               }
-            }
+            },
+            { allowIntegration: true, policyOperation: 'knowledge.propose' }
           );
           const completedWorkReferences = proposal.sourceReferences.filter((reference) =>
             /^(?:turn|item|context-package):/.test(reference)
@@ -2003,26 +2051,34 @@ export function createKnowledgeOperationImplementations(
         changes: [{ path: input.path, content: input.content }],
         summary: input.summary,
       };
-      const publication = await withGovernedNotebook(request, context, (owner) => {
-        assertNotebookPageCommandIdentity('knowledge.notebook.create', input, owner);
-        if (owner.notebook.inspectRevision(input.baseRevision).entries[input.path])
-          throw new OperationError(
-            'conflict',
-            'Notebook page already exists at the selected base.',
-            409
+      const publication = await withGovernedNotebook(
+        request,
+        context,
+        (owner) => {
+          assertNotebookPageCommandIdentity('knowledge.notebook.create', input, owner);
+          if (owner.notebook.inspectRevision(input.baseRevision).entries[input.path])
+            throw new OperationError(
+              'conflict',
+              'Notebook page already exists at the selected base.',
+              409
+            );
+          return publishWorkspaceNotebook(
+            { ...owner, command: { name: 'knowledge.notebook.create', input } },
+            request
           );
-        return publishWorkspaceNotebook(
-          { ...owner, command: { name: 'knowledge.notebook.create', input } },
-          request
-        );
-      });
+        },
+        { allowIntegration: true }
+      );
       await recordKnowledgeGatewayUsage({
         authorityActor: context.actorRef,
         capabilityId: 'knowledge.notebook.create',
         operation: 'knowledge.notebook.create',
         requestId: input.requestId,
         serviceRef: 'knowledge-store',
-        summary: 'Human Notebook create published.',
+        summary:
+          context.actorRef.kind === 'user'
+            ? 'Human Notebook create published.'
+            : 'Notebook create published.',
         usageSource: 'knowledge-notebook-create',
         workspaceId: input.workspaceId,
         ...(coreDb ? { coreDb } : {}),

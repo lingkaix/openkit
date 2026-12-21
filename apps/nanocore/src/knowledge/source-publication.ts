@@ -56,7 +56,7 @@ export interface SourcePublication {
   readonly access: Omit<KnowledgeRetrievalAccess, 'store'> & {
     readonly store?: KnowledgeRetrievalAccess['store'];
   };
-  readonly producer: ActorRef & { readonly kind: 'user' | 'agent' };
+  readonly producer: ActorRef & { readonly kind: 'user' | 'agent' | 'integration' };
   readonly requestId: string;
   readonly commandInput: unknown;
   readonly captureChannel: string;
@@ -200,7 +200,12 @@ export async function publishCapturedSource(
     }
     if (
       !responsibleUserIdForActor(input.access.actor) ||
-      responsibleUserIdForActor(input.producer) !== responsibleUserIdForActor(input.access.actor)
+      responsibleUserIdForActor(input.producer) !== responsibleUserIdForActor(input.access.actor) ||
+      (input.producer.kind === 'integration' &&
+        (input.access.actor.kind !== 'integration' ||
+          input.producer.id !== input.access.actor.id ||
+          input.access.requestActor?.kind !== 'token' ||
+          input.access.requestActor.tokenScope !== 'user'))
     )
       throw new NotebookError('invalid_request');
     const source = SourceMetadataSchema.parse(sourceInput);

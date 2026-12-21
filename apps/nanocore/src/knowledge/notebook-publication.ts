@@ -102,8 +102,8 @@ export interface NotebookPublicationDependencies {
   readonly producer: ActorRef;
   /** Native writing context, never populated from Notebook content or model Tool arguments. */
   readonly sourceTurnId?: string | null;
-  /** Actual current human command actor, separate from the immutable candidate producer. */
-  readonly actor?: Extract<ActorRef, { kind: 'user' }>;
+  /** Actual current command actor, separate from the immutable candidate producer on Review. */
+  readonly actor?: ActorRef & { readonly kind: 'user' | 'integration' };
   /** Trusted current instruction/delegation facts; never supplied by a model or page. */
   readonly publicationAuthority?: Exclude<
     NotebookCommitMetadata['authority'],
@@ -614,13 +614,25 @@ async function publishAdmittedNotebook(
   const commandInput = dependencies.command?.input ?? request;
   const inputDigest = commandInputHash(commandInput);
   const actor =
-    dependencies.actor ?? (dependencies.producer.kind === 'user' ? dependencies.producer : null);
+    dependencies.actor ??
+    (dependencies.producer.kind === 'user'
+      ? dependencies.producer
+      : dependencies.producer.kind === 'integration'
+        ? { ...dependencies.producer, kind: 'integration' as const }
+        : null);
   if (
     !actor ||
-    (dependencies.producer.kind !== 'user' && dependencies.producer.kind !== 'agent') ||
+    (dependencies.producer.kind !== 'user' &&
+      dependencies.producer.kind !== 'agent' &&
+      dependencies.producer.kind !== 'integration') ||
+    (dependencies.reviewedCandidate && actor.kind !== 'user') ||
     (dependencies.producer.kind === 'agent' &&
       !dependencies.reviewedCandidate &&
-      (!dependencies.publicationAuthority || dependencies.producer.responsibleUserId !== actor.id))
+      (!dependencies.publicationAuthority ||
+        dependencies.producer.responsibleUserId !== actor.id)) ||
+    (dependencies.producer.kind === 'integration' &&
+      (!dependencies.producer.responsibleUserId ||
+        (!dependencies.reviewedCandidate && !isDeepStrictEqual(actor, dependencies.producer))))
   )
     throw new NotebookError('invalid_request');
   const scope: CommandRequestScope =
@@ -723,7 +735,7 @@ async function publishAdmittedNotebook(
                 path,
                 content,
                 ownerScope,
-                dependencies.producer.kind === 'agent' ? 'delegated' : 'user-authored'
+                dependencies.producer.kind === 'user' ? 'user-authored' : 'delegated'
               );
     }
     for (const [id, content] of Object.entries(dependencies.sourcePointers ?? {}))
@@ -913,7 +925,7 @@ async function publishAdmittedNotebook(
                   path,
                   content,
                   ownerScope,
-                  dependencies.producer.kind === 'agent' ? 'delegated' : 'user-authored'
+                  dependencies.producer.kind === 'user' ? 'user-authored' : 'delegated'
                 );
       }
       let validatePrepared:

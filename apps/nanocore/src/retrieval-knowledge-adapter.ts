@@ -318,7 +318,8 @@ export function knowledgePageDelegated(
   }
   // Native Review publishes the exact proposal commit; published ancestry proves that boundary without relabeling its bytes.
   return (
-    record.metadata.producer.kind === 'agent' &&
+    (record.metadata.producer.kind === 'agent' ||
+      record.metadata.producer.kind === 'integration') &&
     record.metadata.producer.responsibleUserId !== null &&
     (sourceScope !== 'user' ||
       record.metadata.producer.responsibleUserId === input.access.requestActor!.userId) &&

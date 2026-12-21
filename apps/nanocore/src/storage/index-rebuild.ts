@@ -663,7 +663,15 @@ async function retrieveNotebookSelection(
       'Knowledge pin is outside the selected source.',
       400
     );
-  if (!queryContext.threadId && (input.caller !== 'app-api' || input.access.actor.kind !== 'user'))
+  if (
+    !queryContext.threadId &&
+    (input.caller !== 'app-api' ||
+      (input.access.actor.kind !== 'user' &&
+        (input.access.actor.kind !== 'integration' ||
+          input.access.actor.responsibleUserId === null ||
+          input.access.requestActor?.kind !== 'token' ||
+          input.access.requestActor.tokenScope === 'server-admin')))
+  )
     throw new OperationError(
       'invalid_request',
       'This Knowledge caller requires querying Thread context.',

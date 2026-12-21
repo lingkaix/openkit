@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ActorRef } from '@openkit/protocol';
-import { workspaceIdForOwner } from '@openkit/protocol';
+import { responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
@@ -52,7 +52,9 @@ interface WorkspacePublicationAuthority {
   readonly requestActor?: Actor;
   /** Trusted Worker/schedule entry rechecks its existing admission instead of inventing a human session. */
   readonly currentAuthority?: () => void;
-  readonly actor: Extract<ActorRef, { kind: 'user' }>;
+  readonly actor: ActorRef & { readonly kind: 'user' | 'integration' };
+  /** Exact Workspace Policy right checked on live revalidation; defaults to direct Notebook write. */
+  readonly policyOperation?: 'knowledge.write' | 'knowledge.propose' | undefined;
   readonly notebook: KnowledgeNotebook;
   /** Immutable Source bodies prepared for this call; the complete live SQL head is checked before reuse. */
   readonly preparedSelection?: WorkspaceNotebookSelection | undefined;
@@ -65,7 +67,7 @@ interface WorkspacePublicationAuthority {
 export function assertWorkspaceNotebookWrite(
   input: Pick<
     WorkspacePublicationAuthority,
-    'coreDb' | 'requestActor' | 'currentAuthority' | 'actor'
+    'coreDb' | 'requestActor' | 'currentAuthority' | 'actor' | 'policyOperation'
   > & {
     readonly request: Pick<NotebookUpdate, 'workspaceId'>;
     readonly runtimeConfigManager?: Pick<RuntimeConfigManager, 'current'>;
@@ -73,7 +75,9 @@ export function assertWorkspaceNotebookWrite(
 ): void {
   const { workspaceId } = input.request;
   input.currentAuthority?.();
+  const responsibleUserId = responsibleUserIdForActor(input.actor);
   if (
+    !responsibleUserId ||
     ('runtimeConfigManager' in input &&
       isWorkspaceMutationGateClosed(
         getControlStoreWorkerClient(),
@@ -81,10 +85,10 @@ export function assertWorkspaceNotebookWrite(
         workspaceId
       )) ||
     (input.requestActor
-      ? input.actor.id !== input.requestActor.userId ||
+      ? responsibleUserId !== input.requestActor.userId ||
         !isWorkspaceOperationAuthorized(input.coreDb, input.requestActor, workspaceId, {
           mutating: true,
-          policyOperation: 'knowledge.write',
+          policyOperation: input.policyOperation ?? 'knowledge.write',
         })
       : !input.currentAuthority)
   )
@@ -286,7 +290,11 @@ function* readWorkspaceNotebookPublicationWithOwners(
     if (thread.visibility === 'workspace' && canDiscloseThreadToAudience(input.store, thread, null))
       return;
     // The personal Workspace has one fixed private audience under its existing owner-only membership contract.
-    if (workspace.kind === 'personal' && thread.privateOwnerUserId === input.actor.id) return;
+    if (
+      workspace.kind === 'personal' &&
+      thread.privateOwnerUserId === responsibleUserIdForActor(input.actor)
+    )
+      return;
     throw new OperationError(
       WORKSPACE_ACCESS_DENIED.code,
       'Notebook source disclosure denied.',
