@@ -6,7 +6,7 @@ import { parseSync } from 'vite';
 import { describe, expect, it } from 'vitest';
 
 /**
- * ia.md §4: words that never appear in daily UI copy.
+ * DESIGN.md §3.1: words that never appear in daily UI copy.
  * They stay allowed in Details (the Inspector) and Diagnostics, which show records as they are.
  */
 const BANNED: readonly { word: string; pattern: RegExp }[] = [
@@ -78,6 +78,9 @@ const CODE_ATTRIBUTES = new Set([
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcRoot = resolve(here, '..');
+const webRoot = resolve(here, '../..');
+const RETIRED_CITATION = ['ia', 'md'].join('.');
+const TEXT_FILE = /\.(?:[cm]?[jt]sx?|css|html|json|md|svg)$/;
 
 type Node = { type?: unknown; start?: number; [key: string]: unknown };
 
@@ -156,7 +159,25 @@ function sourceFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-describe('daily UI copy (ia.md §4)', () => {
+/** Text files under `apps/web` that still name the retired design source. */
+function retiredCitationHits(dir: string, out: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules' || name === 'dist' || name === 'coverage') continue;
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) {
+      retiredCitationHits(path, out);
+    } else if (TEXT_FILE.test(name) && readFileSync(path, 'utf8').includes(RETIRED_CITATION)) {
+      out.push(relative(webRoot, path));
+    }
+  }
+  return out;
+}
+
+describe('daily UI copy (DESIGN.md §3.1)', () => {
+  it('names no retired design source under apps/web', () => {
+    expect(retiredCitationHits(webRoot)).toEqual([]);
+  });
+
   it('uses no banned word outside Details and Diagnostics', () => {
     const files = [
       ...sourceFiles(srcRoot).map((path) => relative(srcRoot, path)),

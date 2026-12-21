@@ -32,7 +32,7 @@ declare module 'react-aria-components' {
   }
 }
 
-/** The 20px mark for the brand row (ia.md §1: the 32px wordmark is gone). */
+/** The 20px mark for the brand row. */
 function BrandMark() {
   return (
     <img
@@ -110,7 +110,7 @@ export function newShortcutLabel(): string {
   return usesCommandKey() ? '⌘N' : '⌃N';
 }
 
-/** The Search row (ia.md §1a): the palette on desktop, the `/search` page on a phone. */
+/** The Search row (DESIGN.md §3.1). On desktop it opens the palette; on a phone it opens the `/search` page. */
 function SearchRow({ active }: { active: boolean }) {
   const palette = useSearchPalette();
   return (
@@ -138,7 +138,7 @@ const FILTERS: { id: ThreadTypeFilter; label: string }[] = [
   { id: 'goal', label: 'Goals' },
 ];
 
-/** The group ⋯ menu (ia.md §1): Workspace places, new work here, and the type filter. */
+/** The group ⋯ menu (DESIGN.md §3.1): Workspace places, new work here, and the type filter. */
 function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[] {
   const places = surfacesInGroup('workspace-compact', kind);
   return [
@@ -175,7 +175,7 @@ function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[
 }
 
 /**
- * Workspace groups (ia.md §1): one Thread list each. The selected Workspace is first and
+ * Workspace groups (DESIGN.md §3.1): one Thread list each. The selected Workspace is first and
  * open; the others follow alphabetically, closed, and load their Threads when opened.
  */
 function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void }) {
@@ -294,7 +294,7 @@ export interface SidebarProps {
 }
 
 /**
- * Left sidebar (DESIGN.md §3.1, ia.md §1), 240px. The phone drawer holds the same content.
+ * Left sidebar (DESIGN.md §3.1), 240px. The phone drawer holds the same content.
  *
  * Top: New (the only creation entry), Search, Needs you, Personal Assistant, Artifacts,
  * Knowledge and Automations. Then one group per Workspace, each with one Thread list, and

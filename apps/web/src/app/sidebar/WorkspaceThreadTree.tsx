@@ -57,7 +57,7 @@ function currentThreadRoute(pathname: string): string | null {
   return match ? `/w/${match[1]}/t/${match[2]}` : null;
 }
 
-/** The one trailing indicator (ia.md §1): attention dot, unread count, or a quiet spinner. */
+/** The one trailing indicator (DESIGN.md §3.1): attention dot, unread count, or a quiet spinner. */
 function Indicator({ indicator }: { indicator: ThreadIndicator }) {
   if (indicator.kind === 'needs-you') {
     return (
@@ -86,7 +86,7 @@ function Indicator({ indicator }: { indicator: ThreadIndicator }) {
 }
 
 /**
- * One Workspace's Threads as a navigation tree (ia.md §1).
+ * One Workspace's Threads as a navigation tree (DESIGN.md §3.1).
  *
  * One list for every type: the glyph tells the type, and a Task sits under its Goal by
  * `thread.parentThreadId`. Each row is a link, so the open Thread is `aria-current="page"`,
@@ -185,7 +185,7 @@ export function WorkspaceThreadTree({
                   <Icon name={GLYPH[row.activity] ?? 'info'} />
                   <span className="min-w-0 flex-1 truncate">{name}</span>
                 </Link>
-                {/* The full name and state, and "via <parent>" for a flattened row (ia.md §1). */}
+                {/* The full name and state, and "via <parent>" for a flattened row (DESIGN.md §3.1). */}
                 <Tooltip
                   placement={wide ? 'right top' : 'bottom start'}
                   className="flex max-h-[100vh] min-w-0 flex-col overflow-hidden break-all"

@@ -71,7 +71,7 @@ export function searchShortcutLabel(): string {
 }
 
 /**
- * Owns the Search palette and its ⌃K / ⌘K shortcut for the whole shell (ia.md §1a).
+ * Owns the Search palette and its ⌃K / ⌘K shortcut for the whole shell (DESIGN.md §3.1).
  *
  * Desktop opens a centered 640px dialog; a phone opens the full-screen `/search` page.
  */

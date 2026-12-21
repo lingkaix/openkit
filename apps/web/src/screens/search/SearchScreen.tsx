@@ -16,7 +16,7 @@ import { useWorkspaceStore } from '../workspace-store';
 
 const ALL = 'all';
 
-/** Result types the page filters by (ia.md §1a). */
+/** Result types the page filters by. */
 const TYPE_OPTIONS: { id: string; label: string; groups: readonly SearchGroupId[] }[] = [
   { id: ALL, label: 'All types', groups: ['thread', 'artifact', 'knowledge'] },
   { id: 'thread', label: 'Threads', groups: ['thread'] },
@@ -43,7 +43,7 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 }
 
 /**
- * `/search?q=`: full results with snippets and the matched words highlighted (ia.md §1a).
+ * `/search?q=` (DESIGN.md §3.1): full results with snippets and the matched words highlighted.
  *
  * The query, Workspace and type filters live in the URL, so a search can be shared and
  * reloaded. Results come from `app.search` only; it carries no time, so there is no time

@@ -18,7 +18,7 @@ export type ThreadRouteMode =
   | { mode: null; failed: boolean; retry: () => void };
 
 /**
- * The activity a Thread route visit opens with (ia.md §2: one route, the page adapts).
+ * The activity a Thread route visit opens with (DESIGN.md §3.1: one route, the page adapts).
  *
  * The opener's hint wins (a sidebar row, a redirected `/tasks/` link, a new Goal), then the
  * navigation row. Navigation is paged, so a Thread absent from the loaded rows is looked up on

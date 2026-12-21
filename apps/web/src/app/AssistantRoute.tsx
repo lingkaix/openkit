@@ -15,7 +15,7 @@ import {
 import { useCoreClient } from './core-client';
 
 /**
- * `/assistant`: the Personal Assistant (ia.md §0, G6).
+ * `/assistant`: the Personal Assistant (DESIGN.md §3.1).
  *
  * It is the private Assistant Timeline of the caller's personal Workspace: the owned, actively
  * joined `personal` row of `workspace.list`. The documented `thread.create` opener (name

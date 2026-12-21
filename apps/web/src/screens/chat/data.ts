@@ -327,7 +327,7 @@ export function useConversationTargets(workspaceId: string | null, threadId?: st
 export type ThreadActivity = ConversationNavigationResponse['items'][number]['activity'];
 
 /**
- * Builds the one Thread route (ia.md §2) that retains the Thread's owning Workspace.
+ * Builds the one Thread route (DESIGN.md §3.1) that retains the Thread's owning Workspace.
  * Chat, Task and Goal share it; the page adapts to the Thread's activity.
  *
  * @param workspaceId Workspace that owns the Thread.

@@ -77,10 +77,10 @@ function PhoneNav({ drawerOpen, onMore }: { drawerOpen: boolean; onMore: () => v
  * the shell. Below 800px the sidebar is gone. Five buttons sit on the bottom:
  * Needs you, Assistant, Knowledge, Artifacts, and More. Each label stays on one line
  * so a 390px bar cannot break a word. More opens the drawer, which holds the same
- * content as the desktop sidebar (ia.md §1). The bar
+ * content as the desktop sidebar (DESIGN.md §3.1). The bar
  * hides while a composer field is focused.
  * The global disconnected banner sits above the work area (§9.12). Search is the
- * sidebar Search row and ⌃K / ⌘K anywhere (ia.md §1a), never a pinned main-view strip.
+ * sidebar Search row and ⌃K / ⌘K anywhere (DESIGN.md §3.1), never a pinned main-view strip.
  */
 export function AppShell() {
   const persistentNav = usePersistentNavigation();

@@ -13,7 +13,7 @@ export type Tier = 'A' | 'B' | 'C';
 /**
  * Where a surface appears in the sidebar; `route-only` surfaces are reached in-context.
  * `primary` rows sit in the sidebar's top block; `workspace-compact` places are listed in
- * each Workspace group's ⋯ menu (ia.md §1).
+ * each Workspace group's ⋯ menu (DESIGN.md §3.1).
  */
 export type NavGroup =
   | 'primary'
@@ -173,7 +173,7 @@ export const SURFACES: Surface[] = [
   },
   // Tier A — reached in-context (route-only)
   {
-    // One Thread route for Chat, Task and Goal (ia.md §2); /chat/, /tasks/, /goals/ redirect.
+    // One Thread route for Chat, Task and Goal (DESIGN.md §3.1); /chat/, /tasks/, /goals/ redirect.
     id: 'thread',
     title: 'Thread',
     path: '/w/:workspaceId/t/:threadId',

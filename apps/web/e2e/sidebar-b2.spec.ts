@@ -4,7 +4,7 @@ import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js'
 
 /**
  * WEB-UX B2: the sidebar is one creation control, a top block, and one Thread list per
- * Workspace group, with a Task nested under its Goal (ia.md §1).
+ * Workspace group, with a Task nested under its Goal (DESIGN.md §3.1).
  *
  * The isolated simulator cannot admit a Goal Task without a coordinator run, and
  * conversation.navigation lists only Threads with activity. So the three Threads are created on
@@ -178,7 +178,7 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
   await expect(nav).toBeVisible();
   expect((await nav.boundingBox())?.width).toBe(240);
 
-  // Top block order (ia.md §1).
+  // Top block order (DESIGN.md §3.1).
   const top = nav.getByRole('button', {
     name: /^(New|Search|Needs you|Personal Assistant|Artifacts|Knowledge|Automations)\b/,
   });

@@ -1030,7 +1030,7 @@ function register_p2_nav_behavior_test_tsx_1() {
 
       await user.click(within(navigation).getByRole('button', { name: 'More' }));
       const drawer = await screen.findByRole('dialog');
-      // The drawer holds the same content as the desktop sidebar (ia.md §1).
+      // The drawer holds the same content as the desktop sidebar (DESIGN.md §3.1).
       expect(within(drawer).getByRole('button', { name: /^Needs you/ })).toBeVisible();
       for (const name of ['New', 'Search', 'Personal Assistant', 'Artifacts', 'Knowledge']) {
         expect(within(drawer).getByRole('button', { name })).toBeVisible();

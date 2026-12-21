@@ -167,7 +167,7 @@ function rowOf(link: HTMLElement) {
 
 beforeEach(() => useWorkspaceStore.setState({ currentWorkspaceId: WS }));
 
-describe('B2 sidebar structure (ia.md §1)', () => {
+describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
   it('lists New, Search, Needs you, Personal Assistant, Artifacts, Knowledge, Automations in order', async () => {
     renderSidebar();
     const nav = await primaryNavigation();

@@ -3,10 +3,10 @@ import type { ConversationNavigationResponse } from '@openkit/app-api-schemas';
 /** One conversation.navigation row: the Thread record, its activity, state and unread count. */
 export type ConversationRow = ConversationNavigationResponse['items'][number];
 
-/** Which Thread types a Workspace group shows (ia.md §1, group ⋯ menu "Show"). */
+/** Which Thread types a Workspace group shows (DESIGN.md §3.1, group ⋯ menu "Show"). */
 export type ThreadTypeFilter = 'all' | 'chat' | 'task' | 'goal';
 
-/** A visible row with at most one level of children (ia.md §1 nesting). */
+/** A visible row with at most one level of children (DESIGN.md §3.1 nesting). */
 export interface ThreadNode {
   readonly row: ConversationRow;
   /** Name of the direct parent when this row was flattened under a higher ancestor. */
@@ -28,7 +28,7 @@ export function threadRowName(row: ConversationRow): string {
 }
 
 /**
- * Nests visible rows by `thread.parentThreadId`, one level deep (ia.md §1).
+ * Nests visible rows by `thread.parentThreadId`, one level deep (DESIGN.md §3.1).
  *
  * - A child renders under its visible parent in the same list.
  * - A deeper descendant flattens under its top visible ancestor and keeps the name of
@@ -69,7 +69,7 @@ export function nestThreadRows(rows: readonly ConversationRow[]): ThreadNode[] {
     .map((row) => ({ row, via: null, children: children.get(row.thread.id) ?? [] }));
 }
 
-/** The one trailing indicator a row shows, by priority (ia.md §1). */
+/** The one trailing indicator a row shows, by priority (DESIGN.md §3.1). */
 export type ThreadIndicator =
   | { readonly kind: 'needs-you' }
   | { readonly kind: 'unread'; readonly count: number }
@@ -127,5 +127,5 @@ export function threadRowDescription(
   return `${threadActivityLabel(row.activity)} · ${status}${unread}${via ? ` · via ${via}` : ''}`;
 }
 
-/** Top-level rows a group shows before "Show more" (ia.md §1). */
+/** Top-level rows a group shows before "Show more" (DESIGN.md §3.1). */
 export const GROUP_PAGE_ROWS = 15;

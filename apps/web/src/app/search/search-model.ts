@@ -1,7 +1,7 @@
 import type { AppSearchHit } from '../../screens/operations/data';
 import { type NavGroup, SURFACES } from '../surfaces';
 
-/** One palette or search-page result type (ia.md §1a). */
+/** One palette or search-page result type. */
 export type SearchGroupId = 'thread' | 'workspace' | 'artifact' | 'knowledge' | 'setting';
 
 /** One openable result. `snippet` is matched message text when the hit is an Item. */
