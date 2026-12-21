@@ -509,7 +509,7 @@ async function completeImagePull(
 // Owner: docs/core/lifecycle-contract.json H1/P1 and docs/core/nanohost-object-contract.json image-acquire bounds.
 describe('Worker environment preparation Host-loss acceptance witness', () => {
   it('settles a pull abandoned by confirmed lease-expiry Host loss as recovery-required without redispatching', async () => {
-    const f = await createPreparationFixture({ hostLeaseTtlMs: 500 });
+    const f = await createPreparationFixture({ hostLeaseTtlMs: 1_000 });
     const { objectId, handle } = await startPreparation(f);
 
     await vi.waitFor(
@@ -557,11 +557,13 @@ describe('Worker environment preparation Host-loss acceptance witness', () => {
   });
 
   it('control: healthy Syncs during a slow pull do not fail preparation early', async () => {
-    const f = await createPreparationFixture({ hostLeaseTtlMs: 400 });
+    const f = await createPreparationFixture({ hostLeaseTtlMs: 2_000 });
     const { objectId, handle, peer } = await startPreparation(f);
 
-    for (let index = 0; index < 6; index += 1) {
-      await delay(90);
+    // 14 x 200 ms = 2,800 ms of healthy renewal Syncs against a 2,000 ms setup lease:
+    // the pull deliberately outlives the original lease, so a broken renewal fails here.
+    for (let index = 0; index < 14; index += 1) {
+      await delay(200);
       await peer.sync([attemptingAcquire(objectId)]);
     }
     const observed = await readPreparation(f, handle);
