@@ -176,10 +176,9 @@ async function openAttempt(core: Core) {
 
 type Verdict = { readonly value: unknown } | { readonly error: unknown } | 'pending';
 
-/**
- * Starts one cancellable exchange call. `verdict()` returns its settled outcome, or 'pending'
- * when it has not settled after the I/O already completed; a pending call is then cancelled.
- */
+type CloseObservation = 'await-settlement' | 'allow-pending';
+
+/** Observe one call without losing a rejection while the Host sends its status. */
 function observe(call: (signal: AbortSignal) => Promise<unknown>) {
   const abort = new AbortController();
   let outcome: Verdict = 'pending';
@@ -194,7 +193,13 @@ function observe(call: (signal: AbortSignal) => Promise<unknown>) {
     }
   );
   return {
-    async verdict(): Promise<Verdict> {
+    async verdict(observation: CloseObservation): Promise<Verdict> {
+      // A completed Sync can still leave the caller's storage read in flight.
+      if (observation === 'await-settlement') {
+        await settled;
+        return outcome;
+      }
+      // Only the residue and queued Stop cases allow the call to keep waiting.
       for (let turn = 0; turn < 20 && outcome === 'pending'; turn += 1)
         await new Promise<void>((resolve) => setImmediate(resolve));
       const seen = outcome;
@@ -211,7 +216,10 @@ function observe(call: (signal: AbortSignal) => Promise<unknown>) {
  * Runs a Sandbox, starts its idle bridge.close, lets the Host report `closeStatus` for it and
  * loses the close reply. A reopened Core then recovers the close from the durable status.
  */
-async function recoverAfterLostClose(closeStatus: (incarnationId: string) => HostObjectStatus) {
+async function recoverAfterLostClose(
+  closeStatus: (incarnationId: string) => HostObjectStatus,
+  observation: CloseObservation
+) {
   const core = await openCore();
   const host = {};
   const live = openExchange(core, host);
@@ -262,9 +270,9 @@ async function recoverAfterLostClose(closeStatus: (incarnationId: string) => Hos
       host,
       sync(core, 3, running.revision, [closeStatus(incarnationId)])
     );
-    // One more unchanged Sync gives every waiter a further committed read of the same status.
+    // Report the same status again without advancing the close.
     await live.exchange(host, sync(core, 4, reported.revision, [closeStatus(incarnationId)]));
-    const liveResult = await lostClose.verdict();
+    const liveResult = await lostClose.verdict(observation);
     const beforeRecovery = await readDesired(core, incarnationId);
 
     // The close reply is lost. A reopened Core recovers the close from the durable status;
@@ -285,7 +293,7 @@ async function recoverAfterLostClose(closeStatus: (incarnationId: string) => Hos
       })
     );
     await reopened.exchange(host, sync(core, 5, reported.revision, [closeStatus(incarnationId)]));
-    const recovered = await recovery.verdict();
+    const recovered = await recovery.verdict(observation);
     const afterRecovery = await readDesired(core, incarnationId);
     return { live: liveResult, recovered, consumed, beforeRecovery, afterRecovery, incarnationId };
   } finally {
@@ -324,7 +332,10 @@ describe('RC3 B9 bridge.close recovery uses the live closure verdict', () => {
   ] as const)(
     'B9 (bridge closure verdict, live = recovery): a lost bridge.close reply with a durable %s status recovers with the live verdict (refused or still waiting), never closed: no completed journal step and no release',
     async (_variant, status, liveVerdict) => {
-      const run = await recoverAfterLostClose(status);
+      const run = await recoverAfterLostClose(
+        status,
+        liveVerdict === 'pending' ? 'allow-pending' : 'await-settlement'
+      );
       // Live close does not accept this status as closure (X closeSandboxBridge): on main it
       // refuses unknown and keeps waiting on failed with residue present.
       expect(run.live).toEqual(liveVerdict);
@@ -350,7 +361,7 @@ describe('RC3 B9 bridge.close recovery uses the live closure verdict', () => {
       startedAtMs: 0,
       deadlineMs: 0,
     });
-    const run = await recoverAfterLostClose(stopping);
+    const run = await recoverAfterLostClose(stopping, 'allow-pending');
     // Deciding assertion: refused or still waiting, never closed.
     expect([REFUSED, 'pending']).toContainEqual(run.recovered);
     expect(run.consumed).toEqual([]);
@@ -371,7 +382,7 @@ describe('RC3 B9 bridge.close recovery uses the live closure verdict', () => {
       startedAtMs: 0,
       deadlineMs: 0,
     });
-    const run = await recoverAfterLostClose(releasing);
+    const run = await recoverAfterLostClose(releasing, 'await-settlement');
     const closed = { sandboxId: run.incarnationId, state: 'closed' };
     expect(run.live).toEqual({ value: closed });
     expect(run.recovered).toEqual({ value: closed });
