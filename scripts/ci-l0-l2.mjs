@@ -33,6 +33,7 @@ export function shardPlan(root = process.cwd()) {
         'check:convergence',
         'check:lifecycle-contract',
         'check:omni-validate',
+        'check:test-types',
         'lint',
         'typecheck',
         'build',

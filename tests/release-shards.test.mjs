@@ -44,7 +44,7 @@ test('execution inventory refuses missing and repeated files or cases', () => {
   );
 });
 
-test('the twenty-job plan preserves every owner and all seven static tasks', () => {
+test('the twenty-job plan preserves every owner and all eight static tasks', () => {
   const owners = testOwners(process.cwd());
   const plan = shardPlan();
   assert.equal(plan.length, 20);
@@ -61,6 +61,7 @@ test('the twenty-job plan preserves every owner and all seven static tasks', () 
     'check:lifecycle-contract',
     'check:omni-validate',
     'check:repo',
+    'check:test-types',
     'lint',
     'typecheck',
   ]);
