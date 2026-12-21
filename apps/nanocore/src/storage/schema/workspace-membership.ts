@@ -86,10 +86,12 @@ export const workspaceInvitations = sqliteTable(
     invitationId: text('invitation_id').primaryKey(),
     /** Workspace receiving the invited member. */
     workspaceId: text('workspace_id').notNull(),
-    /** Existing canonical user invited to the Workspace. */
-    inviteeUserId: text('invitee_user_id').notNull(),
+    /** Existing canonical user invited to the Workspace, or null for an unredeemed link invitation. */
+    inviteeUserId: text('invitee_user_id'),
     /** Existing canonical user who created the invitation. */
     inviterUserId: text('inviter_user_id').notNull(),
+    /** SHA-256 hex digest of the one-time invitation code when created as a link; raw code is never stored. */
+    codeDigest: text('code_digest'),
     /** Durable invitation lifecycle state. */
     status: text('status', { enum: ['pending', 'accepted', 'declined', 'revoked'] })
       .$type<WorkspaceInvitationStatus>()
@@ -122,7 +124,10 @@ export const workspaceInvitations = sqliteTable(
     ),
     uniqueIndex('workspace_invitations_pending_idx')
       .on(table.workspaceId, table.inviteeUserId)
-      .where(sql`${table.status} = 'pending'`),
+      .where(sql`${table.status} = 'pending' AND ${table.inviteeUserId} IS NOT NULL`),
+    uniqueIndex('workspace_invitations_code_digest_idx')
+      .on(table.codeDigest)
+      .where(sql`${table.codeDigest} IS NOT NULL`),
     check(
       'workspace_invitations_status_check',
       sql`${table.status} IN ('pending', 'accepted', 'declined', 'revoked')`
@@ -130,6 +135,10 @@ export const workspaceInvitations = sqliteTable(
     check(
       'workspace_invitations_revision_check',
       sql`typeof(${table.revision}) = 'integer' AND ${table.revision} > 0`
+    ),
+    check(
+      'workspace_invitations_target_check',
+      sql`${table.inviteeUserId} IS NOT NULL OR (${table.codeDigest} IS NOT NULL AND ${table.status} IN ('pending', 'revoked'))`
     ),
     check(
       'workspace_invitations_terminal_check',

@@ -2969,6 +2969,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   app.use('/api/*', authMiddleware);
   app.use('/v1/*', browserCors);
   app.use('/v1/*', authMiddleware);
+  app.use('/mcp', async (c, next) => {
+    await next();
+    c.res.headers.set('Cache-Control', 'no-store');
+  });
   app.use('/mcp', browserCors);
   app.use('/mcp', authMiddleware);
 

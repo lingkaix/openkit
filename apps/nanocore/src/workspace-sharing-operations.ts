@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import type { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
   ListAuthorizedWorkspacesResponseSchema,
@@ -18,6 +19,7 @@ import {
   DisableUserResponseSchema,
   LeaveWorkspaceRequestSchema,
   RecoverWorkspaceAccessRequestSchema,
+  RedeemWorkspaceInvitationRequestSchema,
   RemoveWorkspaceMemberRequestSchema,
   type RetireQuarantinedWorkspaceRequest,
   RetireQuarantinedWorkspaceRequestSchema,
@@ -38,6 +40,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import type { DisabledCanonicalUser } from './auth/user-lifecycle.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { refuseScope, scopeAdmissionFailures } from './bootstrap/readiness.js';
 import type { CommandRequestRecord, CommandRequestScope, FsStore } from './lib/store.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
@@ -76,12 +79,14 @@ import {
 } from './storage/workspace-lifecycle-receipts.js';
 import { quickChatWorkspaceIdForUser } from './storage/workspace-owner-records.js';
 import {
+  type ControlCoreSharingResult,
   ControlCoreSharingSchema,
   type CoreSharingDraft,
 } from './storage/workspace-sharing-codecs.js';
 import {
   getWorkspaceAccessRecoveryState,
   getWorkspaceInvitation,
+  getWorkspaceInvitationByCodeDigest,
   getWorkspaceMember,
   getWorkspaceRegistryFact,
   getWorkspaceRegistryLifecycleFact,
@@ -89,6 +94,60 @@ import {
   listWorkspaceInvitations,
   listWorkspaceMembers,
 } from './workspace-sharing.js';
+
+const WORKSPACE_INVITATION_LINK_PATH = '/invite/workspace';
+const WORKSPACE_INVITATION_CODE_DOMAIN = 'openkit/workspace-invite-code/v1\0';
+const WORKSPACE_INVITATION_CODE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const WORKSPACE_INVITATION_MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+
+function generateWorkspaceInvitationCode(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+function hashWorkspaceInvitationCode(code: string): string {
+  return createHash('sha256').update(WORKSPACE_INVITATION_CODE_DOMAIN).update(code).digest('hex');
+}
+
+function parseWorkspaceInvitationCode(request: {
+  readonly code?: string | undefined;
+  readonly link?: string | undefined;
+}): string {
+  if (request.code !== undefined) {
+    if (!WORKSPACE_INVITATION_CODE_PATTERN.test(request.code)) {
+      throw new OperationError('invalid_request', 'Invitation code is invalid.', 400);
+    }
+    return request.code;
+  }
+  const rawLink = request.link;
+  if (!rawLink || rawLink.includes('#')) {
+    throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
+  }
+  let url: URL;
+  try {
+    url = rawLink.startsWith('/') ? new URL(rawLink, 'https://invite.invalid') : new URL(rawLink);
+  } catch (error) {
+    throw new OperationError('invalid_request', 'Invitation link is invalid.', 400, {
+      cause: error,
+    });
+  }
+  if (
+    (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== WORKSPACE_INVITATION_LINK_PATH
+  ) {
+    throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
+  }
+  const entries = [...url.searchParams.entries()];
+  if (entries.length !== 1 || entries[0]?.[0] !== 'code') {
+    throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
+  }
+  const code = entries[0][1];
+  if (!WORKSPACE_INVITATION_CODE_PATTERN.test(code)) {
+    throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
+  }
+  return code;
+}
 
 /** Runs one Workspace-owned sharing command with in-flight collapse while delegating durable receipt authority to the Workspace DB transaction on the Storage Worker. */
 async function runWorkspaceSharingIdempotentCommand<T>(options: {
@@ -99,6 +158,7 @@ async function runWorkspaceSharingIdempotentCommand<T>(options: {
     | 'workspace.invitation.accept'
     | 'workspace.invitation.decline'
     | 'workspace.invitation.revoke'
+    | 'workspace.invitation.redeem'
     | 'workspace.member.remove'
     | 'workspace.leave';
   readonly requestId: string;
@@ -142,13 +202,13 @@ async function runWorkspaceSharingIdempotentCommand<T>(options: {
 }
 
 /** Submits only a complete Core sharing tuple after existing public admission and readonly preparation. */
-async function executeCoreSharing<T>(
+async function executeCoreSharingRaw(
   coreDb: CoreDb,
   store: FsStore,
   draft: CoreSharingDraft,
   receipt: IdempotentCommandReceipt,
   recheck?: () => Promise<void>
-): Promise<T> {
+): Promise<ControlCoreSharingResult> {
   const snapshot = structuredClone(draft);
   const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
   // The new User tuple must use the supplied Main connection's exact physical Core before any open/post.
@@ -224,6 +284,25 @@ async function executeCoreSharing<T>(
       'The command outcome cannot be proven from its current durable owners.',
       409
     );
+  return result;
+}
+
+/** Submits only a complete Core sharing tuple and returns its typed domain value. */
+async function executeCoreSharing<T>(
+  coreDb: CoreDb,
+  store: FsStore,
+  draft: CoreSharingDraft,
+  receipt: IdempotentCommandReceipt,
+  recheck?: () => Promise<void>
+): Promise<T> {
+  const result = await executeCoreSharingRaw(coreDb, store, draft, receipt, recheck);
+  if (result.kind === 'membership-reconciled') {
+    throw new OperationError(
+      'recovery_required',
+      'The command outcome cannot be proven from its current durable owners.',
+      409
+    );
+  }
   return result.value as T;
 }
 
@@ -281,27 +360,118 @@ export function createWorkspaceSharingOperationImplementations(
             'Inviting by User ID requires an administrator.',
             403
           );
+        if (request.expiresAt !== undefined) {
+          const parsed = Date.parse(request.expiresAt);
+          const nowMs = Date.now();
+          if (
+            !Number.isFinite(parsed) ||
+            parsed <= nowMs ||
+            parsed > nowMs + WORKSPACE_INVITATION_MAX_LIFETIME_MS
+          ) {
+            throw new OperationError(
+              'invalid_request',
+              'Invitation expiry must be in the future and within seven days.',
+              400
+            );
+          }
+        }
         requireShareableWorkspace(coreDb, workspaceId);
-        const invitation = await runWorkspaceSharingIdempotentCommand({
+        const linkMode =
+          request.delivery === 'link' || (!request.inviteeEmail && !request.inviteeUserId);
+        const created = await runWorkspaceSharingIdempotentCommand({
           command: 'workspace.invitation.create',
-          execute: (receipt) =>
-            executeCoreSharing<WorkspaceInvitation>(
+          execute: async (receipt) => {
+            // Generate the one-time code inside the single committing execution so concurrent
+            // duplicate callers share the committed link while durable replays omit it.
+            const rawCode = linkMode ? generateWorkspaceInvitationCode() : undefined;
+            const codeDigest = rawCode ? hashWorkspaceInvitationCode(rawCode) : undefined;
+            const raw = await executeCoreSharingRaw(
               coreDb,
               store,
               {
                 command: 'workspace.invitation.create',
                 actor: publicOperationActor(context),
                 workspaceId,
+                ...(codeDigest ? { codeDigest } : {}),
                 request,
               },
               receipt,
               context.recheckAdmission
-            ),
+            );
+            if (raw.kind !== 'invitation') throw recoveryRequired();
+            return {
+              invitation: raw.value,
+              ...(rawCode && !raw.replayed
+                ? { inviteLink: `${WORKSPACE_INVITATION_LINK_PATH}?code=${rawCode}` }
+                : {}),
+            };
+          },
           inflightCommands,
           input: request,
           requestId: request.requestId,
           responseKind: 'workspace_invitation',
           scope: { ...CORE_RECEIPT_OWNER, actorId, targetWorkspaceId: workspaceId },
+          store,
+        });
+        return WorkspaceInvitationMutationResponseSchema.parse(created);
+      } catch (error) {
+        throwSharingError(error);
+      }
+    },
+
+    'workspace.invitation-redeem': async (value, context) => {
+      try {
+        const coreDb = requireCoreDb(input.coreDb);
+        const store = input.store!;
+        const actor = publicOperationActor(context);
+        const actorId = actor.userId;
+        const request = RedeemWorkspaceInvitationRequestSchema.parse(
+          Object.fromEntries(
+            Object.entries(value).filter(([key]) =>
+              Object.hasOwn(RedeemWorkspaceInvitationRequestSchema.shape, key)
+            )
+          )
+        );
+        const rawCode = parseWorkspaceInvitationCode(request);
+        const codeDigest = hashWorkspaceInvitationCode(rawCode);
+        const resolvedWorkspaceId =
+          request.workspaceId ??
+          (await withWorkerWorkspaceMembership(
+            coreDb,
+            { mode: 'all', codeDigest },
+            () => getWorkspaceInvitationByCodeDigest(coreDb, codeDigest)?.workspaceId
+          ));
+        const nativeRequest = {
+          requestId: request.requestId,
+          ...(request.workspaceId ? { workspaceId: request.workspaceId } : {}),
+          codeDigest,
+        };
+        const invitation = await runWorkspaceSharingIdempotentCommand({
+          command: 'workspace.invitation.redeem',
+          execute: (receipt) =>
+            executeCoreSharing<WorkspaceInvitation>(
+              coreDb,
+              store,
+              {
+                command: 'workspace.invitation.redeem',
+                actor,
+                ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+                codeDigest,
+                request: nativeRequest,
+              },
+              receipt,
+              context.recheckAdmission
+            ),
+          inflightCommands,
+          input: nativeRequest,
+          requestId: request.requestId,
+          responseKind: 'workspace_invitation',
+          scope: {
+            ...CORE_RECEIPT_OWNER,
+            actorId,
+            ...(resolvedWorkspaceId ? { targetWorkspaceId: resolvedWorkspaceId } : {}),
+            codeDigest,
+          },
           store,
         });
         return WorkspaceInvitationMutationResponseSchema.parse({ invitation });

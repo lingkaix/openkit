@@ -1569,9 +1569,13 @@
     "workspace.invitation-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2dc16aa814253e6e786bdabd7c2b6502cbc39a5f5fd6553a6b742903310e81f0"
+      "digest": "sha256:a8f48c87a6a225bfbaae2c1530a689e34cdfac79b545918c0afaa4c953e6c955"
     },
     "workspace.invitation-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "workspace.invitation-redeem": {
       "stability": "release-coupled",
       "state": "active"
     },

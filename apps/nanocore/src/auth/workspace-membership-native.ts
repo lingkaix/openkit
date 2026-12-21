@@ -69,11 +69,11 @@ const sharingReceiptCommands = [
   'workspace.invitation.accept',
   'workspace.invitation.decline',
   'workspace.invitation.revoke',
+  'workspace.invitation.redeem',
   'workspace.member.remove',
   'workspace.leave',
   'workspace.access.recover',
 ];
-const sharingReceiptParameters = sharingReceiptCommands.map(() => '?').join(', ');
 
 interface CachedWorkspaceReader {
   readonly generation: number;
@@ -222,10 +222,12 @@ export function readWorkspaceMembershipSnapshotInWorker(
       selection === undefined
         ? readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId)
         : readSelectedInvitationRows(sqlite, workspaceId, selection);
-    // Accept rechecks the selected invitation's current inviter authority.
+    // Accept and redeem recheck the selected invitation's current inviter authority.
     const inviterUserId = selection?.invitationId
       ? invitations.find((row) => row.invitation_id === selection.invitationId)?.inviter_user_id
-      : undefined;
+      : selection?.codeDigest
+        ? invitations.find((row) => row.code_digest === selection.codeDigest)?.inviter_user_id
+        : undefined;
     const members =
       selection === undefined
         ? readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId)
@@ -290,13 +292,14 @@ function readSelectedInvitationRows(
   workspaceId: string,
   selection: WorkspaceMembershipSelection
 ): WorkspaceInvitationRowData[] {
-  const { inviteeUserId, invitationId, listInvitations } = selection;
-  if (!listInvitations && !inviteeUserId && !invitationId) return [];
+  const { inviteeUserId, invitationId, codeDigest, listInvitations } = selection;
+  if (!listInvitations && !inviteeUserId && !invitationId && !codeDigest) return [];
   const matches = listInvitations
     ? undefined
     : or(
         inviteeUserId ? eq(workspaceInvitations.inviteeUserId, inviteeUserId) : undefined,
-        invitationId ? eq(workspaceInvitations.invitationId, invitationId) : undefined
+        invitationId ? eq(workspaceInvitations.invitationId, invitationId) : undefined,
+        codeDigest ? eq(workspaceInvitations.codeDigest, codeDigest) : undefined
       );
   const rows = drizzle(sqlite)
     .select(workspaceInvitationReadColumns)
@@ -889,7 +892,11 @@ export function admitWorkspaceMemberInWorkspaceDb(
 }
 
 export type WorkspaceInvitationWriteResult =
-  | { readonly kind: 'created'; readonly invitation: WorkspaceInvitation }
+  | {
+      readonly kind: 'created';
+      readonly invitation: WorkspaceInvitation;
+      readonly replayed?: boolean;
+    }
   | {
       readonly kind: 'accepted';
       readonly invitation: WorkspaceInvitation;
@@ -928,7 +935,18 @@ export function writeWorkspaceInvitationInWorkspaceDb(
         readonly action: 'create';
         readonly workspaceId: string;
         readonly inviterUserId: string;
-        readonly inviteeUserId: string;
+        readonly inviteeUserId: string | null;
+        readonly codeDigest?: string | null | undefined;
+        readonly expiresAt?: Date | undefined;
+        readonly now: Date;
+        readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+      }
+    | {
+        readonly action: 'redeem';
+        readonly workspaceId: string;
+        readonly ownerUserId: string;
+        readonly codeDigest: string;
+        readonly callerUserId: string;
         readonly now: Date;
         readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
       }
@@ -985,12 +1003,13 @@ export function writeWorkspaceInvitationInWorkspaceDb(
       }
       const projectedInv = projectWorkspaceInvitationRow(replayedInv, input.now);
       if (input.action === 'create') {
-        return { kind: 'created', invitation: projectedInv };
+        return { kind: 'created', invitation: projectedInv, replayed: true };
       }
-      if (input.action === 'accept') {
+      if (input.action === 'accept' || input.action === 'redeem') {
+        const memberUserId = input.action === 'accept' ? input.inviteeUserId : input.callerUserId;
         const replayedMember = wsSqlite
           .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(input.workspaceId, input.inviteeUserId) as WorkspaceMemberRowData | undefined;
+          .get(input.workspaceId, memberUserId) as WorkspaceMemberRowData | undefined;
         if (!replayedMember) {
           throw new Error('Workspace accept receipt points to a missing member.');
         }
@@ -1008,13 +1027,24 @@ export function writeWorkspaceInvitationInWorkspaceDb(
   }
 
   if (input.action === 'create') {
-    const existingMember = wsSqlite
-      .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-      .get(input.workspaceId, input.inviteeUserId) as { status: string } | undefined;
-    if (existingMember?.status === 'active') {
+    if (input.inviteeUserId !== null) {
+      const existingMember = wsSqlite
+        .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+        .get(input.workspaceId, input.inviteeUserId) as { status: string } | undefined;
+      if (existingMember?.status === 'active') {
+        return { kind: 'denied' };
+      }
+      revokePendingWorkspaceInvitation(wsSqlite, input.workspaceId, input.inviteeUserId, input.now);
+    }
+    const maxExpiresAtMs = input.now.getTime() + INVITATION_LIFETIME_MS;
+    const resolvedExpiresAtMs = input.expiresAt ? input.expiresAt.getTime() : maxExpiresAtMs;
+    if (
+      !Number.isFinite(resolvedExpiresAtMs) ||
+      resolvedExpiresAtMs <= input.now.getTime() ||
+      resolvedExpiresAtMs > maxExpiresAtMs
+    ) {
       return { kind: 'denied' };
     }
-    revokePendingWorkspaceInvitation(wsSqlite, input.workspaceId, input.inviteeUserId, input.now);
     const invitationId = allocateEntityId('inv');
     verifyObjectFactGate({
       ownerModule: 'Identity',
@@ -1023,19 +1053,20 @@ export function writeWorkspaceInvitationInWorkspaceDb(
       versionEvidence: { kind: 'initial', existingRowPresent: false },
       liveAuthority: true,
     });
-    const expiresAt = new Date(input.now.getTime() + INVITATION_LIFETIME_MS).toISOString();
+    const expiresAt = new Date(resolvedExpiresAtMs).toISOString();
     wsSqlite
       .prepare(
         `INSERT INTO workspace_invitations (
-          invitation_id, workspace_id, invitee_user_id, inviter_user_id, status,
+          invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest, status,
           expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
       )
       .run(
         invitationId,
         input.workspaceId,
         input.inviteeUserId,
         input.inviterUserId,
+        input.codeDigest ?? null,
         expiresAt,
         nowIso,
         nowIso
@@ -1047,6 +1078,87 @@ export function writeWorkspaceInvitationInWorkspaceDb(
       .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
       .get(invitationId) as WorkspaceInvitationRowData;
     return { kind: 'created', invitation: projectWorkspaceInvitationRow(row, input.now) };
+  }
+
+  if (input.action === 'redeem') {
+    const existing = wsSqlite
+      .prepare('SELECT * FROM workspace_invitations WHERE workspace_id = ? AND code_digest = ?')
+      .get(input.workspaceId, input.codeDigest) as WorkspaceInvitationRowData | undefined;
+    if (!existing) return { kind: 'denied' };
+    if (existing.invitee_user_id !== null && existing.invitee_user_id !== input.callerUserId) {
+      return { kind: 'denied' };
+    }
+    const existingMember = wsSqlite
+      .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+      .get(input.workspaceId, input.callerUserId) as { status: string } | undefined;
+    if (existingMember?.status === 'active') {
+      return { kind: 'denied' };
+    }
+    const projected = projectWorkspaceInvitationRow(existing, input.now);
+    if (projected.effectiveStatus !== 'pending') {
+      return { kind: 'denied' };
+    }
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${existing.invitation_id}`,
+      versionEvidence: {
+        kind: 'revision',
+        expected: existing.revision,
+        actual: existing.revision,
+      },
+      liveAuthority: true,
+    });
+    const changed = wsSqlite
+      .prepare(
+        `UPDATE workspace_invitations
+         SET status = 'accepted',
+             invitee_user_id = ?,
+             accepted_at = ?,
+             revision = revision + 1,
+             updated_at = ?
+         WHERE invitation_id = ? AND workspace_id = ? AND code_digest = ?
+           AND status = 'pending' AND julianday(expires_at) > julianday(?)
+           AND (invitee_user_id IS NULL OR invitee_user_id = ?)
+           AND revision = ?`
+      )
+      .run(
+        input.callerUserId,
+        nowIso,
+        nowIso,
+        existing.invitation_id,
+        input.workspaceId,
+        input.codeDigest,
+        nowIso,
+        input.callerUserId,
+        existing.revision
+      );
+    if (changed.changes !== 1) {
+      return { kind: 'denied' };
+    }
+    const admitted = admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+      workspaceId: input.workspaceId,
+      userId: input.callerUserId,
+      ownerUserId: input.ownerUserId,
+      invitationId: existing.invitation_id,
+      nowIso,
+      allowRejoin: true,
+      revokePendingInvites: true,
+    });
+    if (input.receipt) {
+      recordWorkspaceCommandReceiptInDb(wsSqlite, {
+        ...input.receipt,
+        responseId: existing.invitation_id,
+      });
+    }
+    const row = wsSqlite
+      .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+      .get(existing.invitation_id) as WorkspaceInvitationRowData;
+    return {
+      kind: 'accepted',
+      invitation: projectWorkspaceInvitationRow(row, input.now),
+      member: admitted.member,
+    };
   }
 
   if (input.action === 'accept') {
@@ -1381,10 +1493,12 @@ export function reconcileRestoredWorkspaceMembershipInDb(
       candidateSqlite
         .prepare(
           `INSERT INTO workspace_invitations (
-            invitation_id, workspace_id, invitee_user_id, inviter_user_id, status,
+            invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest, status,
             expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(invitation_id) DO UPDATE SET
+            invitee_user_id = excluded.invitee_user_id,
+            code_digest = excluded.code_digest,
             status = excluded.status,
             expires_at = excluded.expires_at,
             accepted_at = excluded.accepted_at,
@@ -1398,6 +1512,7 @@ export function reconcileRestoredWorkspaceMembershipInDb(
           pred.workspace_id,
           pred.invitee_user_id,
           pred.inviter_user_id,
+          pred.code_digest ?? null,
           pred.status,
           pred.expires_at,
           pred.accepted_at,

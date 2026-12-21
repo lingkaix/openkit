@@ -1158,8 +1158,9 @@ CREATE TABLE `artifact_version_heads` (
 CREATE TABLE `workspace_invitations` (
   `invitation_id` text PRIMARY KEY NOT NULL,
   `workspace_id` text NOT NULL,
-  `invitee_user_id` text NOT NULL,
+  `invitee_user_id` text,
   `inviter_user_id` text NOT NULL,
+  `code_digest` text,
   `status` text NOT NULL,
   `expires_at` text NOT NULL,
   `accepted_at` text,
@@ -1170,6 +1171,7 @@ CREATE TABLE `workspace_invitations` (
   `updated_at` text NOT NULL,
   CONSTRAINT `workspace_invitations_status_check` CHECK (`status` IN ('pending', 'accepted', 'declined', 'revoked')),
   CONSTRAINT `workspace_invitations_revision_check` CHECK (typeof(`revision`) = 'integer' AND `revision` > 0),
+  CONSTRAINT `workspace_invitations_target_check` CHECK (`invitee_user_id` IS NOT NULL OR (`code_digest` IS NOT NULL AND `status` IN ('pending', 'revoked'))),
   CONSTRAINT `workspace_invitations_terminal_check` CHECK (
     (`status` = 'pending' AND `accepted_at` IS NULL AND `declined_at` IS NULL AND `revoked_at` IS NULL)
     OR (`status` = 'accepted' AND `accepted_at` IS NOT NULL AND `declined_at` IS NULL AND `revoked_at` IS NULL)
@@ -1202,7 +1204,11 @@ CREATE INDEX `workspace_invitations_invitee_idx` ON `workspace_invitations` (`in
 --> statement-breakpoint
 CREATE UNIQUE INDEX `workspace_invitations_pending_idx`
   ON `workspace_invitations` (`workspace_id`, `invitee_user_id`)
-  WHERE `status` = 'pending';
+  WHERE `status` = 'pending' AND `invitee_user_id` IS NOT NULL;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `workspace_invitations_code_digest_idx`
+  ON `workspace_invitations` (`code_digest`)
+  WHERE `code_digest` IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX `workspace_invitations_workspace_idx` ON `workspace_invitations` (`workspace_id`, `status`, `created_at`);
 --> statement-breakpoint

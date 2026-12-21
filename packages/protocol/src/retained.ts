@@ -276,6 +276,8 @@ export {
   NonPendingWorkspaceInvitationSchema,
   type RecoverWorkspaceAccessRequest,
   RecoverWorkspaceAccessRequestSchema,
+  type RedeemWorkspaceInvitationRequest,
+  RedeemWorkspaceInvitationRequestSchema,
   type RemoveWorkspaceMemberRequest,
   RemoveWorkspaceMemberRequestSchema,
   type RetireQuarantinedWorkspaceRequest,

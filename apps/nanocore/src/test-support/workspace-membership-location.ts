@@ -72,8 +72,12 @@ export function createPlacementTestInvite(
       })
     )
     .immediate();
-  if (result.kind !== 'created') throw new Error('Expected the original P04 invitation.');
-  return result.invitation;
+  if (result.kind !== 'created' || !result.invitation.inviteeUserId)
+    throw new Error('Expected the original P04 invitation.');
+  return {
+    ...result.invitation,
+    inviteeUserId: result.invitation.inviteeUserId as `usr_${string}`,
+  };
 }
 
 /** Attempts precisely this invitation through P04, without creating a synthetic member row. */
@@ -83,13 +87,15 @@ export function acceptPlacementTestInvite(
   expectedRevision = invite.revision,
   now?: Date
 ) {
+  if (!invite.inviteeUserId) throw new Error('Expected a targeted P04 invitation.');
+  const inviteeUserId = invite.inviteeUserId;
   return coreDb.sqlite
     .transaction(() =>
       acceptWorkspaceInvitation({
         coreDb,
         workspaceId: invite.workspaceId,
         invitationId: invite.invitationId,
-        inviteeUserId: invite.inviteeUserId,
+        inviteeUserId,
         expectedRevision,
         ...(now ? { now } : {}),
       })

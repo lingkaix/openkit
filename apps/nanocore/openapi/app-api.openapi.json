@@ -118,6 +118,7 @@
     "workspace.my-invitation-accept": "release-coupled",
     "workspace.my-invitation-decline": "release-coupled",
     "workspace.invitation-revoke": "release-coupled",
+    "workspace.invitation-redeem": "release-coupled",
     "workspace.member-remove": "release-coupled",
     "workspace.leave": "release-coupled",
     "workspace.ownership-transfer": "release-coupled",
@@ -5937,7 +5938,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Invite an existing canonical user to the Workspace.",
+        "summary": "Create a targeted or one-time link invitation to the Workspace.",
         "security": [
           {
             "bearerAuth": []
@@ -5969,7 +5970,7 @@
         },
         "responses": {
           "201": {
-            "description": "Invite an existing canonical user to the Workspace.",
+            "description": "Create a targeted or one-time link invitation to the Workspace.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6207,6 +6208,67 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.invitation-revoke.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.invitation-redeem": {
+      "post": {
+        "operationId": "workspace.invitation-redeem",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Redeem a one-time Workspace invitation link for the authenticated User.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.invitation-redeem.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Redeem a one-time Workspace invitation link for the authenticated User.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.invitation-redeem.output"
                 }
               }
             }
@@ -49786,8 +49848,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -49852,8 +49921,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -50052,8 +50128,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -50129,6 +50212,16 @@
             "type": "string",
             "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "link"
+            ]
+          },
+          "expiresAt": {
+            "type": "string",
+            "minLength": 1
+          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -50157,8 +50250,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -50223,8 +50323,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -50423,8 +50530,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -50479,6 +50593,10 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -50512,8 +50630,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -50578,8 +50703,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -50778,8 +50910,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -50880,8 +51019,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -50946,8 +51092,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51146,8 +51299,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51202,6 +51362,10 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -51247,8 +51411,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51313,8 +51484,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51513,8 +51691,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51569,6 +51754,10 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -51619,8 +51808,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51685,8 +51881,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51885,8 +52088,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -51941,6 +52151,403 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "invitation"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.invitation-redeem.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "link": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
+      "workspace.invitation-redeem.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "invitation": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "invitationId": {
+                    "type": "string",
+                    "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviteeUserId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "inviterUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "effectiveStatus": {
+                    "type": "string",
+                    "const": "pending"
+                  },
+                  "acceptedAt": {
+                    "type": "null"
+                  },
+                  "declinedAt": {
+                    "type": "null"
+                  },
+                  "revokedAt": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "invitationId",
+                  "workspaceId",
+                  "inviteeUserId",
+                  "inviterUserId",
+                  "expiresAt",
+                  "revision",
+                  "createdAt",
+                  "updatedAt",
+                  "effectiveStatus",
+                  "acceptedAt",
+                  "declinedAt",
+                  "revokedAt"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "invitationId": {
+                    "type": "string",
+                    "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviteeUserId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "inviterUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "effectiveStatus": {
+                    "type": "string",
+                    "const": "expired"
+                  },
+                  "acceptedAt": {
+                    "type": "null"
+                  },
+                  "declinedAt": {
+                    "type": "null"
+                  },
+                  "revokedAt": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "invitationId",
+                  "workspaceId",
+                  "inviteeUserId",
+                  "inviterUserId",
+                  "expiresAt",
+                  "revision",
+                  "createdAt",
+                  "updatedAt",
+                  "effectiveStatus",
+                  "acceptedAt",
+                  "declinedAt",
+                  "revokedAt"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "invitationId": {
+                    "type": "string",
+                    "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviteeUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviterUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "effectiveStatus": {
+                    "type": "string",
+                    "const": "accepted"
+                  },
+                  "acceptedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "declinedAt": {
+                    "type": "null"
+                  },
+                  "revokedAt": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "invitationId",
+                  "workspaceId",
+                  "inviteeUserId",
+                  "inviterUserId",
+                  "expiresAt",
+                  "revision",
+                  "createdAt",
+                  "updatedAt",
+                  "effectiveStatus",
+                  "acceptedAt",
+                  "declinedAt",
+                  "revokedAt"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "invitationId": {
+                    "type": "string",
+                    "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviteeUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviterUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "effectiveStatus": {
+                    "type": "string",
+                    "const": "declined"
+                  },
+                  "acceptedAt": {
+                    "type": "null"
+                  },
+                  "declinedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revokedAt": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "invitationId",
+                  "workspaceId",
+                  "inviteeUserId",
+                  "inviterUserId",
+                  "expiresAt",
+                  "revision",
+                  "createdAt",
+                  "updatedAt",
+                  "effectiveStatus",
+                  "acceptedAt",
+                  "declinedAt",
+                  "revokedAt"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "invitationId": {
+                    "type": "string",
+                    "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "inviteeUserId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "inviterUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "effectiveStatus": {
+                    "type": "string",
+                    "const": "revoked"
+                  },
+                  "acceptedAt": {
+                    "type": "null"
+                  },
+                  "declinedAt": {
+                    "type": "null"
+                  },
+                  "revokedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "invitationId",
+                  "workspaceId",
+                  "inviteeUserId",
+                  "inviterUserId",
+                  "expiresAt",
+                  "revision",
+                  "createdAt",
+                  "updatedAt",
+                  "effectiveStatus",
+                  "acceptedAt",
+                  "declinedAt",
+                  "revokedAt"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -187820,6 +188427,16 @@
           "inviteeUserId": {
             "type": "string",
             "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "link"
+            ]
+          },
+          "expiresAt": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -187963,8 +188580,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -188029,8 +188653,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -188229,8 +188860,15 @@
                       "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "inviteeUserId": {
-                      "type": "string",
-                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "inviterUserId": {
                       "type": "string",
@@ -189238,8 +189876,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -189304,8 +189949,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -189504,8 +190156,15 @@
                     "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "inviteeUserId": {
-                    "type": "string",
-                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "inviterUserId": {
                     "type": "string",
@@ -189560,6 +190219,10 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "inviteLink": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -190922,5 +191585,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:77f26e57f0677a74647acb751b262ff4ebd0aa719deae1d36c4237927b1d51eb"
+  "x-openkit-source-digest": "sha256:d103b30f96ab6d3dc131db30f98b2ddb7f4f7931a46f02e294f48f5e3067c15d"
 }

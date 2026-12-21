@@ -1864,6 +1864,20 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'workspace',
     },
   },
+  'workspace.invitation-redeem': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'invitation.respond',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'workspace',
+      group: 'workspace',
+    },
+  },
   'workspace.member-remove': {
     binding: 'json',
     scope: {

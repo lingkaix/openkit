@@ -1,4 +1,9 @@
-import { UserIdSchema, WorkspaceIdSchema, WorkspaceRecordSchema } from '@openkit/protocol';
+import {
+  RequestIdSchema,
+  UserIdSchema,
+  WorkspaceIdSchema,
+  WorkspaceRecordSchema,
+} from '@openkit/protocol';
 import {
   AcceptWorkspaceInvitationRequestSchema,
   AuthorizedWorkspaceSummarySchema,
@@ -34,6 +39,8 @@ const actor = z
 /** Existing authenticated actor wire facts, shared by Core lifecycle tuples. */
 export { actor as ControlCoreSharingActorSchema };
 
+const codeDigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
 const receipt = z
   .object({
     key: z.string().min(1),
@@ -42,6 +49,7 @@ const receipt = z
       'workspace.invitation.accept',
       'workspace.invitation.decline',
       'workspace.invitation.revoke',
+      'workspace.invitation.redeem',
       'workspace.member.remove',
       'workspace.leave',
       'workspace.ownership.transfer',
@@ -90,7 +98,23 @@ export const ControlCoreSharingSchema = z.discriminatedUnion('command', [
       ...common,
       command: z.literal('workspace.invitation.create'),
       workspaceId: WorkspaceIdSchema,
+      codeDigest: codeDigestSchema.optional(),
       request: CreateWorkspaceInvitationRequestSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...common,
+      command: z.literal('workspace.invitation.redeem'),
+      workspaceId: WorkspaceIdSchema.optional(),
+      codeDigest: codeDigestSchema,
+      request: z
+        .object({
+          requestId: RequestIdSchema,
+          workspaceId: WorkspaceIdSchema.optional(),
+          codeDigest: codeDigestSchema,
+        })
+        .strict(),
     })
     .strict(),
   z
@@ -183,7 +207,13 @@ export const ControlCoreSharingResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('membership-reconciled'),
   }),
   z.strictObject({ kind: z.literal('retirement'), value: WorkspaceRetirementResponseSchema }),
-  z.object({ kind: z.literal('invitation'), value: WorkspaceInvitationSchema }).strict(),
+  z
+    .object({
+      kind: z.literal('invitation'),
+      value: WorkspaceInvitationSchema,
+      replayed: z.boolean().optional(),
+    })
+    .strict(),
   z.object({ kind: z.literal('member'), value: WorkspaceMemberSchema }).strict(),
   z.object({ kind: z.literal('workspace'), value: AuthorizedWorkspaceSummarySchema }).strict(),
   z.object({ kind: z.literal('recovery'), value: WorkspaceAccessRecoveryStateSchema }).strict(),
@@ -283,6 +313,14 @@ export const ControlCoreSharingRefusalSchema = z.union([
       ...refusalBase,
       code: z.literal('invalid_request'),
       message: z.literal('The retained record could not be read.'),
+      status: z.literal(400),
+    })
+    .strict(),
+  z
+    .object({
+      ...refusalBase,
+      code: z.literal('invalid_request'),
+      message: z.literal('Invitation expiry must be in the future and within seven days.'),
       status: z.literal(400),
     })
     .strict(),

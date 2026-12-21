@@ -73,7 +73,10 @@ export const ListWorkspaceInvitationsResponseSchema = z
 
 /** Response returned after one invitation mutation. */
 export const WorkspaceInvitationMutationResponseSchema = z
-  .object({ invitation: WorkspaceInvitationSchema })
+  .object({
+    invitation: WorkspaceInvitationSchema,
+    inviteLink: z.string().min(1).optional(),
+  })
   .strict();
 
 /** Response returned after one membership mutation. */

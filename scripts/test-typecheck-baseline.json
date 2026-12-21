@@ -1,7 +1,7 @@
 {
   "kind": "openkit-test-typecheck-baseline/v1",
   "packages": {
-    "apps/nanocore": 3365,
+    "apps/nanocore": 3364,
     "packages/app-api-schemas": 14,
     "packages/config-schema": 51,
     "packages/core-client": 11,

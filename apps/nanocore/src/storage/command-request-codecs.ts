@@ -65,6 +65,7 @@ export type CommandRequestName =
   | 'workspace.invitation.accept'
   | 'workspace.invitation.decline'
   | 'workspace.invitation.revoke'
+  | 'workspace.invitation.redeem'
   | 'workspace.member.remove'
   | 'workspace.leave'
   | 'workspace.ownership.transfer'

@@ -59,13 +59,25 @@ interface WorkspaceMutationInput {
   workspaceReceipt?: WorkspaceMembershipReceiptInput;
 }
 
-/** Input for creating one registered-user invitation. */
+/** Input for creating one Workspace invitation (targeted user or one-time link). */
 export type CreateWorkspaceInvitationInput = WorkspaceMutationInput & {
   /** Fresh common-authorizer result consumed in this synchronous command transaction. */
   authorization: PolicyDecision;
   /** Exact active member creating the invitation. */
   inviterUserId: string;
-} & ({ inviteeEmail: string } | { inviteeUserId: string });
+  /** Optional SHA-256 digest of a one-time invitation link code. */
+  codeDigest?: string | null | undefined;
+  /** Optional explicit expiry (must be in the future and within seven days). */
+  expiresAt?: Date | undefined;
+} & ({ inviteeEmail: string } | { inviteeUserId: string } | { linkOnly: true });
+
+/** Input for redeeming one one-time Workspace invitation link code. */
+export interface RedeemWorkspaceInvitationInput extends WorkspaceMutationInput {
+  /** SHA-256 digest of the presented one-time link code. */
+  codeDigest: string;
+  /** Canonical active user redeeming the link. */
+  callerUserId: string;
+}
 
 /** Input for one invitee-owned invitation transition. */
 export interface InviteeInvitationTransitionInput extends WorkspaceMutationInput {
@@ -149,9 +161,9 @@ export interface CompleteWorkspaceDeletionInput extends WorkspaceMutationInput {
   expectedRegistryRevision: number;
 }
 
-/** Result of creating one registered-user invitation. */
+/** Result of creating one Workspace invitation. */
 export type CreateWorkspaceInvitationResult =
-  | { kind: 'created'; invitation: WorkspaceInvitation }
+  | { kind: 'created'; invitation: WorkspaceInvitation; replayed?: boolean }
   | { kind: 'invitee_unavailable' }
   | { kind: 'workspace_access_denied' };
 
@@ -384,22 +396,31 @@ export function createWorkspaceInvitation(
   if (generation === null) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  let inviteeUserId: string | undefined;
-  if ('inviteeUserId' in input) {
-    if (isCanonicalUserActive(input.coreDb, input.inviteeUserId))
-      inviteeUserId = input.inviteeUserId;
+  let inviteeUserId: string | null = null;
+  if ('linkOnly' in input && input.linkOnly) {
+    if (!input.codeDigest) {
+      return WORKSPACE_SHARING_ACCESS_DENIED;
+    }
+    inviteeUserId = null;
   } else {
-    const normalizedEmail = input.inviteeEmail.trim().toLowerCase();
-    const candidates = input.coreDb.sqlite
-      .prepare("SELECT id FROM users WHERE lower(trim(email)) = ? AND status = 'active'")
-      .all(normalizedEmail) as Array<{ id: string }>;
-    if (candidates.length === 1) inviteeUserId = candidates[0]?.id;
-  }
-  if (!inviteeUserId) {
-    return { kind: 'invitee_unavailable' };
-  }
-  if (resolveWorkspaceMembershipRelation(input.coreDb, input.workspaceId, inviteeUserId)) {
-    return { kind: 'invitee_unavailable' };
+    let resolvedInvitee: string | undefined;
+    if ('inviteeUserId' in input) {
+      if (isCanonicalUserActive(input.coreDb, input.inviteeUserId))
+        resolvedInvitee = input.inviteeUserId;
+    } else if ('inviteeEmail' in input) {
+      const normalizedEmail = input.inviteeEmail.trim().toLowerCase();
+      const candidates = input.coreDb.sqlite
+        .prepare("SELECT id FROM users WHERE lower(trim(email)) = ? AND status = 'active'")
+        .all(normalizedEmail) as Array<{ id: string }>;
+      if (candidates.length === 1) resolvedInvitee = candidates[0]?.id;
+    }
+    if (!resolvedInvitee) {
+      return { kind: 'invitee_unavailable' };
+    }
+    if (resolveWorkspaceMembershipRelation(input.coreDb, input.workspaceId, resolvedInvitee)) {
+      return { kind: 'invitee_unavailable' };
+    }
+    inviteeUserId = resolvedInvitee;
   }
   const now = input.now ?? new Date();
   const created = requireWorkspaceMembershipWriter().writeInvitation(
@@ -410,14 +431,55 @@ export function createWorkspaceInvitation(
       workspaceId: input.workspaceId,
       inviterUserId: input.inviterUserId,
       inviteeUserId,
+      ...(input.codeDigest !== undefined ? { codeDigest: input.codeDigest } : {}),
+      ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
       now,
       ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
     }
   );
   if (created.kind !== 'created') {
-    return { kind: 'invitee_unavailable' };
+    return inviteeUserId === null
+      ? WORKSPACE_SHARING_ACCESS_DENIED
+      : { kind: 'invitee_unavailable' };
   }
-  return { kind: 'created', invitation: created.invitation };
+  return {
+    kind: 'created',
+    invitation: created.invitation,
+    ...(created.replayed ? { replayed: true } : {}),
+  };
+}
+
+/**
+ * Redeems one pending unexpired invitation link by code digest and admits or reactivates the caller.
+ */
+export function redeemWorkspaceInvitation(
+  input: RedeemWorkspaceInvitationInput
+): WorkspaceInvitationTransitionResult {
+  requireOuterTransaction(input.coreDb);
+  if (!isCanonicalUserActive(input.coreDb, input.callerUserId)) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (!registry || generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const now = input.now ?? new Date();
+  const res = requireWorkspaceMembershipWriter().writeInvitation(
+    input.coreDb.dataRoot,
+    generation,
+    {
+      action: 'redeem',
+      workspaceId: input.workspaceId,
+      ownerUserId: registry.ownerUserId,
+      codeDigest: input.codeDigest,
+      callerUserId: input.callerUserId,
+      now,
+      ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+    }
+  );
+  if (res.kind === 'created' || res.kind === 'denied') return WORKSPACE_SHARING_ACCESS_DENIED;
+  return res;
 }
 
 /**
@@ -966,6 +1028,33 @@ export function getWorkspaceInvitation(
       invitationId,
     });
     const found = snapshot?.invitations.find((inv) => inv.invitation_id === invitationId);
+    if (found) return projectWorkspaceInvitationRow(found, now);
+  }
+  return null;
+}
+
+/** Reads one safe invitation projection by link code digest from the selected or visible Workspace DBs. */
+export function getWorkspaceInvitationByCodeDigest(
+  coreDb: CoreDb,
+  codeDigest: string,
+  workspaceId?: string,
+  now = new Date()
+): WorkspaceInvitation | null {
+  const targets =
+    workspaceId !== undefined
+      ? (() => {
+          const generation = resolveVisibleGeneration(coreDb, workspaceId);
+          return generation === null ? [] : [{ workspaceId, generation }];
+        })()
+      : listVisibleWorkspaceGenerations(coreDb);
+  for (const target of targets) {
+    const snapshot = resolveWorkspaceMembershipSnapshot(
+      coreDb.dataRoot,
+      target.workspaceId,
+      target.generation,
+      { codeDigest }
+    );
+    const found = snapshot?.invitations.find((inv) => inv.code_digest === codeDigest);
     if (found) return projectWorkspaceInvitationRow(found, now);
   }
   return null;

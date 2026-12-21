@@ -228,8 +228,6 @@ const identity = definitions(
 );
 const delegable = definitions(
   'user.registration-invite',
-  'workspace.invitation-create',
-  'workspace.invitation-revoke',
   'vault.server-mcp-secret-create',
   'vault.server-mcp-secret-rotate',
   'vault.server-mcp-secret-revoke',
@@ -357,11 +355,26 @@ export function entryClasses({
       classes.push(['decision', human || modelRole === 'coordinator']);
     }
     if (decisions.has(operationId)) classes.push(['decision', human]);
-    if (operationId === 'workspace.my-invitation-accept') {
-      // The invitation owner independently verifies the exact invitee for User credentials.
+    if (
+      operationId === 'workspace.my-invitation-accept' ||
+      operationId === 'workspace.invitation-redeem'
+    ) {
+      // The invitation owner independently verifies the exact invitee or one-time link for User credentials.
       classes.push([
         'invitation',
         human || authorizedAgent || (actor?.kind === 'token' && actor.tokenScope === 'user'),
+      ]);
+    }
+    if (
+      operationId === 'workspace.invitation-create' ||
+      operationId === 'workspace.invitation-revoke'
+    ) {
+      // Administrator bearers still need explicit operations delegation; Workspace members rely on membership.manage.
+      classes.push([
+        'delegation',
+        human ||
+          authorizedAgent ||
+          (actor?.kind === 'token' && actor.tokenScope !== 'server-admin'),
       ]);
     }
     if (delegable.has(operationId)) classes.push(['delegation', human || authorizedAgent]);

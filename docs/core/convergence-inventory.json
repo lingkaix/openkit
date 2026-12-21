@@ -165,8 +165,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workspaceMembers",
           "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
-          "lineStart": 164,
-          "lineEnd": 164
+          "lineStart": 173,
+          "lineEnd": 173
         }
       ],
       "tests": [

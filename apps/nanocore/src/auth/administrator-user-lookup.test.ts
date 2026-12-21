@@ -3,9 +3,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCoreClient } from '@openkit/core-client';
-import { CreateWorkspaceInvitationRequestSchema } from '@openkit/protocol/retained';
 import { expect, it, onTestFinished } from 'vitest';
 import { createApp, createLoopbackAppFetch } from '../test-support/app.js';
+import { operationRequest } from '../test-support/operation-request.js';
 import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { createPlacementTestAccount } from '../test-support/workspace-membership-location.js';
@@ -25,8 +25,10 @@ async function fixture() {
       headers: { authorization: `Bearer ${secret}` },
     }).operations;
   return {
+    app,
     coreDb,
     client,
+    operator,
     admin: client(operator.token.secret),
     target: createPlacementTestAccount(coreDb),
   };
@@ -83,15 +85,44 @@ it('keeps lookup and invitation by ID out of a User delegate even in its own Wor
   ).toBe(false);
 });
 
-it('refuses an invitation with no recipient or competing recipient selectors', async () => {
-  const { target } = await fixture();
-  const requestId = randomUUID();
-  expect(CreateWorkspaceInvitationRequestSchema.safeParse({ requestId }).success).toBe(false);
+it('accepts an untargeted link invitation and refuses competing recipient selectors', async () => {
+  const { admin, app, client, operator, target } = await fixture();
+  const issued = await admin['token.create']({
+    scope: 'user',
+    expiresAt: '2099-01-01T00:00:00.000Z',
+  });
+  const user = client(issued.token);
+  const workspace = await user['workspace.create']({ requestId: randomUUID(), name: 'Reports' });
+
+  const created = await user['workspace.invitation-create']({
+    workspaceId: workspace.id,
+    requestId: randomUUID(),
+  });
+  expect(created.invitation).toMatchObject({
+    inviteeUserId: null,
+    effectiveStatus: 'pending',
+  });
+  expect(created.inviteLink).toMatch(/^\/invite\/workspace\?code=[A-Za-z0-9_-]{16,128}$/);
+
+  const competing = await app.request(
+    ...operationRequest(
+      'workspace.invitation-create',
+      { workspaceId: workspace.id },
+      {
+        headers: { authorization: `Bearer ${operator.token.secret}` },
+        body: JSON.stringify({
+          requestId: randomUUID(),
+          inviteeUserId: target.userId,
+          inviteeEmail: target.email,
+        }),
+      }
+    )
+  );
+  expect(competing.status).toBe(400);
+  expect(await competing.json()).toMatchObject({ code: 'invalid_request' });
   expect(
-    CreateWorkspaceInvitationRequestSchema.safeParse({
-      requestId,
-      inviteeUserId: target.userId,
-      inviteeEmail: target.email,
-    }).success
-  ).toBe(false);
+    (await admin['workspace.invitation-list']({ workspaceId: workspace.id })).items.map(
+      (invitation) => invitation.invitationId
+    )
+  ).toEqual([created.invitation.invitationId]);
 });

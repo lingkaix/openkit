@@ -390,7 +390,7 @@ function WorkspaceMembers({
                           <tr key={JSON.stringify([invitation.invitationId, invitation.revision])}>
                             <td className="min-w-0 py-3 pr-3">
                               <p className="text-sm font-bold text-fg-strong">
-                                {invitation.inviteeUserId}
+                                {invitation.inviteeUserId ?? 'Invitation link'}
                               </p>
                               <div className="mt-1 flex items-center gap-2">
                                 <StatusLight
@@ -413,7 +413,7 @@ function WorkspaceMembers({
                               <td className="py-3 text-right">
                                 <ConfirmAction
                                   label="Revoke invitation"
-                                  message={`Revoke the invitation for ${invitation.inviteeUserId}?`}
+                                  message={`Revoke the invitation for ${invitation.inviteeUserId ?? 'this link'}?`}
                                   pending={paused || management.revokeInvitation.isPending}
                                   onConfirm={() =>
                                     management.revokeInvitation.mutate({

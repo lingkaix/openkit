@@ -32,10 +32,12 @@ import {
   declineWorkspaceInvitation,
   getWorkspaceAccessRecoveryState,
   getWorkspaceInvitation,
+  getWorkspaceInvitationByCodeDigest,
   getWorkspaceMember,
   getWorkspaceRegistryFact,
   leaveWorkspace,
   recoverWorkspaceAccess,
+  redeemWorkspaceInvitation,
   removeWorkspaceMember,
   revokeWorkspaceInvitation,
   transferWorkspaceOwnership,
@@ -65,6 +67,7 @@ type WorkspaceOnlySharing = Extract<
       | 'workspace.invitation.accept'
       | 'workspace.invitation.decline'
       | 'workspace.invitation.revoke'
+      | 'workspace.invitation.redeem'
       | 'workspace.member.remove'
       | 'workspace.leave';
   }
@@ -77,6 +80,7 @@ function isWorkspaceOnlySharingCommand(command: ControlCoreSharing['command']): 
     command === 'workspace.invitation.accept' ||
     command === 'workspace.invitation.decline' ||
     command === 'workspace.invitation.revoke' ||
+    command === 'workspace.invitation.redeem' ||
     command === 'workspace.member.remove' ||
     command === 'workspace.leave'
   );
@@ -92,6 +96,7 @@ function workspaceSharingReceiptScope(
     workspaceId,
     actorId,
     ...('invitationId' in input ? { targetInvitationId: input.invitationId } : {}),
+    ...(input.command === 'workspace.invitation.redeem' ? { codeDigest: input.codeDigest } : {}),
     ...('memberUserId' in input ? { targetUserId: input.memberUserId } : {}),
   };
 }
@@ -128,9 +133,11 @@ function readPriorWorkspaceSharingReceipt(
   readonly responseJson: string | null;
 } | null {
   const targetWorkspaceId =
-    'workspaceId' in input
-      ? input.workspaceId
-      : getWorkspaceInvitation(db, input.invitationId)?.workspaceId;
+    input.command === 'workspace.invitation.redeem'
+      ? (input.workspaceId ?? getWorkspaceInvitationByCodeDigest(db, input.codeDigest)?.workspaceId)
+      : 'workspaceId' in input
+        ? input.workspaceId
+        : getWorkspaceInvitation(db, input.invitationId)?.workspaceId;
   if (!targetWorkspaceId) return null;
   const lifecycle = readWorkspaceLifecycle(db.sqlite, targetWorkspaceId);
   if (!lifecycle || lifecycle.generation === null) return null;
@@ -316,6 +323,7 @@ const sharingAuditSummaries: Record<WorkspaceOnlySharing['command'], string> = {
   'workspace.invitation.accept': 'Workspace invitation accepted.',
   'workspace.invitation.decline': 'Workspace invitation declined.',
   'workspace.invitation.revoke': 'Workspace invitation revoked.',
+  'workspace.invitation.redeem': 'Workspace invitation link redeemed.',
   'workspace.member.remove': 'Workspace member removed.',
   'workspace.leave': 'Workspace member left.',
 };
@@ -337,13 +345,17 @@ function settleSharingAudit(
       : `workspace-member:${workspaceId}:${result.value.userId}`;
   if (hasSharingAudit(db, action, actorId, requestId, resource, workspaceId)) return;
   const resourceRevision =
-    'expectedRevision' in input.request ? input.request.expectedRevision + 1 : 1;
+    'expectedRevision' in input.request
+      ? input.request.expectedRevision + 1
+      : action === 'workspace.invitation.redeem'
+        ? result.value.revision
+        : 1;
   if (result.value.revision < resourceRevision) return recovery();
   const subjectId =
     result.kind === 'member'
       ? result.value.userId
       : action === 'workspace.invitation.create' || action === 'workspace.invitation.revoke'
-        ? result.value.inviteeUserId
+        ? (result.value.inviteeUserId ?? undefined)
         : undefined;
   audit(db, {
     action,
@@ -378,15 +390,22 @@ function replay(
     case 'workspace.invitation.create':
     case 'workspace.invitation.accept':
     case 'workspace.invitation.decline':
-    case 'workspace.invitation.revoke': {
+    case 'workspace.invitation.revoke':
+    case 'workspace.invitation.redeem': {
       const invitation = getWorkspaceInvitation(db, id);
       if (!invitation) return recovery();
       if (
         ('invitationId' in input && invitation.invitationId !== input.invitationId) ||
-        ('workspaceId' in input && invitation.workspaceId !== input.workspaceId)
+        ('workspaceId' in input &&
+          input.workspaceId !== undefined &&
+          invitation.workspaceId !== input.workspaceId)
       )
         return recovery();
-      return { kind: 'invitation', value: invitation };
+      return {
+        kind: 'invitation',
+        value: invitation,
+        ...(input.command === 'workspace.invitation.create' ? { replayed: true } : {}),
+      };
     }
     case 'workspace.member.remove':
     case 'workspace.leave': {
@@ -489,6 +508,7 @@ export function applyControlCoreSharing(
     'workspace.invitation.accept': 'workspace.my-invitation-accept',
     'workspace.invitation.decline': 'workspace.my-invitation-decline',
     'workspace.invitation.revoke': 'workspace.invitation-revoke',
+    'workspace.invitation.redeem': 'workspace.invitation-redeem',
     'workspace.member.remove': 'workspace.member-remove',
     'workspace.ownership.transfer': 'workspace.ownership-transfer',
     'workspace.access.recover': 'workspace.access-recover',
@@ -511,8 +531,11 @@ export function applyControlCoreSharing(
   const expectedScope: Record<string, string> = {
     coreId: 'server',
     actorId,
-    ...('workspaceId' in input ? { targetWorkspaceId: input.workspaceId } : {}),
+    ...('workspaceId' in input && input.workspaceId
+      ? { targetWorkspaceId: input.workspaceId }
+      : {}),
     ...('invitationId' in input ? { targetInvitationId: input.invitationId } : {}),
+    ...(input.command === 'workspace.invitation.redeem' ? { codeDigest: input.codeDigest } : {}),
     ...('memberUserId' in input ? { targetUserId: input.memberUserId } : {}),
   };
   if (
@@ -554,6 +577,12 @@ export function applyControlCoreSharing(
         'invitation.respond',
         true
       ).effect !== 'allow'
+    )
+      return denied();
+  } else if (command === 'workspace.invitation.redeem') {
+    if (
+      evaluateProductAuthorization(db, actor, { kind: 'user' }, 'invitation.respond', true)
+        .effect !== 'allow'
     )
       return denied();
   } else if (command === 'workspace.leave') {
@@ -636,19 +665,89 @@ export function applyControlCoreSharing(
   switch (command) {
     case 'workspace.invitation.create': {
       requireNoAudit(db, command, actorId, request.requestId, undefined, input.workspaceId);
+      const linkMode =
+        input.request.delivery === 'link' ||
+        (!input.request.inviteeEmail && !input.request.inviteeUserId);
+      if (linkMode && !input.codeDigest) throw new ControlProductPreconditionError();
+      let expiresAt: Date | undefined;
+      if (input.request.expiresAt !== undefined) {
+        const parsed = Date.parse(input.request.expiresAt);
+        const nowMs = Date.now();
+        if (
+          !Number.isFinite(parsed) ||
+          parsed <= nowMs ||
+          parsed > nowMs + 7 * 24 * 60 * 60 * 1000
+        ) {
+          throw new OperationError(
+            'invalid_request',
+            'Invitation expiry must be in the future and within seven days.',
+            400
+          );
+        }
+        expiresAt = new Date(parsed);
+      }
       const created = createWorkspaceInvitation({
         coreDb: db,
         inviterUserId: actorId,
         authorization: authorization(input.workspaceId),
         workspaceId: input.workspaceId,
+        ...(input.codeDigest ? { codeDigest: input.codeDigest } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
         ...(input.request.inviteeUserId
           ? { inviteeUserId: input.request.inviteeUserId }
-          : { inviteeEmail: input.request.inviteeEmail! }),
+          : input.request.inviteeEmail
+            ? { inviteeEmail: input.request.inviteeEmail }
+            : { linkOnly: true as const }),
         workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
       });
       if (created.kind !== 'created') return domainFailure(created);
       const invitation = created.invitation;
-      result = { kind: 'invitation', value: invitation };
+      result = {
+        kind: 'invitation',
+        value: invitation,
+        ...(created.replayed ? { replayed: true } : {}),
+      };
+      break;
+    }
+    case 'workspace.invitation.redeem': {
+      const current = getWorkspaceInvitationByCodeDigest(db, input.codeDigest, input.workspaceId);
+      if (!current) return denied();
+      if (input.workspaceId && current.workspaceId !== input.workspaceId) return denied();
+      const registry = getWorkspaceRegistryFact(db, current.workspaceId);
+      if (
+        !registry ||
+        current.workspaceId === quickChatWorkspaceIdForUser(registry.ownerUserId, db.dataRoot)
+      )
+        return denied();
+      requireNoAudit(
+        db,
+        command,
+        actorId,
+        request.requestId,
+        `workspace-invitation:${current.invitationId}`,
+        current.workspaceId
+      );
+      if (
+        !currentWorkspaceAuthority(
+          db,
+          current.workspaceId,
+          { kind: 'user', id: current.inviterUserId },
+          'membership.manage',
+          true,
+          undefined,
+          { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
+        )
+      )
+        return denied();
+      const transitioned = redeemWorkspaceInvitation({
+        coreDb: db,
+        workspaceId: current.workspaceId,
+        codeDigest: input.codeDigest,
+        callerUserId: actorId,
+        workspaceReceipt: workspaceReceiptFor(current.workspaceId, input),
+      });
+      if (transitioned.kind !== 'accepted') return domainFailure(transitioned);
+      result = { kind: 'invitation', value: transitioned.invitation };
       break;
     }
     case 'workspace.invitation.accept':
@@ -678,6 +777,7 @@ export function applyControlCoreSharing(
         return denied();
       let transitioned: ReturnType<typeof acceptWorkspaceInvitation>;
       if (command === 'workspace.invitation.accept') {
+        if (!current.inviteeUserId) return denied();
         if (
           !currentWorkspaceAuthority(
             db,
@@ -698,7 +798,8 @@ export function applyControlCoreSharing(
           expectedRevision: input.request.expectedRevision,
           workspaceReceipt: workspaceReceiptFor(current.workspaceId, input),
         });
-      } else if (command === 'workspace.invitation.decline')
+      } else if (command === 'workspace.invitation.decline') {
+        if (!current.inviteeUserId) return denied();
         transitioned = declineWorkspaceInvitation({
           coreDb: db,
           invitationId: input.invitationId,
@@ -707,7 +808,7 @@ export function applyControlCoreSharing(
           expectedRevision: input.request.expectedRevision,
           workspaceReceipt: workspaceReceiptFor(current.workspaceId, input),
         });
-      else
+      } else
         transitioned = revokeWorkspaceInvitation({
           coreDb: db,
           invitationId: input.invitationId,

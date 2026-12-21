@@ -729,6 +729,7 @@ describe('database setup', () => {
         'workspace_id',
         'invitee_user_id',
         'inviter_user_id',
+        'code_digest',
         'status',
         'expires_at',
         'accepted_at',
@@ -1170,6 +1171,7 @@ describe('database setup', () => {
           .all()
           .map((row) => (row as { name: string }).name)
       ).toEqual([
+        'workspace_invitations_code_digest_idx',
         'workspace_invitations_invitee_idx',
         'workspace_invitations_pending_idx',
         'workspace_invitations_workspace_idx',

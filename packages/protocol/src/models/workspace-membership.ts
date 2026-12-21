@@ -99,7 +99,7 @@ export const WorkspaceMemberSchema = z.union([
 const WorkspaceInvitationBaseSchema = z.object({
   invitationId: InvitationIdSchema,
   workspaceId: WorkspaceIdSchema,
-  inviteeUserId: UserIdSchema,
+  inviteeUserId: UserIdSchema.nullable(),
   inviterUserId: UserIdSchema,
   expiresAt: TimestampSchema,
   revision: WorkspaceRevisionSchema,
@@ -125,6 +125,7 @@ const ExpiredWorkspaceInvitationSchema = WorkspaceInvitationBaseSchema.extend({
 
 /** Accepted invitation projection. */
 const AcceptedWorkspaceInvitationSchema = WorkspaceInvitationBaseSchema.extend({
+  inviteeUserId: UserIdSchema,
   effectiveStatus: z.literal('accepted'),
   acceptedAt: TimestampSchema,
   declinedAt: z.null(),
@@ -133,6 +134,7 @@ const AcceptedWorkspaceInvitationSchema = WorkspaceInvitationBaseSchema.extend({
 
 /** Declined invitation projection. */
 const DeclinedWorkspaceInvitationSchema = WorkspaceInvitationBaseSchema.extend({
+  inviteeUserId: UserIdSchema,
   effectiveStatus: z.literal('declined'),
   acceptedAt: z.null(),
   declinedAt: TimestampSchema,
@@ -199,15 +201,29 @@ export const WorkspaceDeletionPhaseSchema = z.enum([
 /** Response returned after one canonical user is disabled. */
 export const DisableUserResponseSchema = z.object({ user: UserLifecycleSummarySchema }).strict();
 
-/** An administrator may use an exact User ID instead of the existing email selector. */
+/** Creates a targeted or one-time link Workspace invitation; User ID selection stays administrator-only. */
 export const CreateWorkspaceInvitationRequestSchema = z
   .strictObject({
     requestId: RequestIdSchema,
     inviteeEmail: z.string().email().optional(),
     inviteeUserId: UserIdSchema.optional(),
+    delivery: z.enum(['link']).optional(),
+    expiresAt: TimestampSchema.optional(),
   })
-  .refine((value) => (value.inviteeEmail === undefined) !== (value.inviteeUserId === undefined), {
-    message: 'Provide exactly one invitee.',
+  .refine((value) => !(value.inviteeEmail !== undefined && value.inviteeUserId !== undefined), {
+    message: 'Provide at most one invitee.',
+  });
+
+/** Redeems one Workspace invitation link carrying a one-time code for the authenticated User. */
+export const RedeemWorkspaceInvitationRequestSchema = z
+  .strictObject({
+    requestId: RequestIdSchema,
+    workspaceId: WorkspaceIdSchema.optional(),
+    code: z.string().min(1).max(256).optional(),
+    link: z.string().min(1).max(1024).optional(),
+  })
+  .refine((value) => (value.code === undefined) !== (value.link === undefined), {
+    message: 'Provide exactly one of code or link.',
   });
 
 /** Shared request body for one invitation terminal transition. */
@@ -327,6 +343,10 @@ export type DisableUserResponse = z.infer<typeof DisableUserResponseSchema>;
 /** Request that creates one Workspace invitation. */
 export type CreateWorkspaceInvitationRequest = z.infer<
   typeof CreateWorkspaceInvitationRequestSchema
+>;
+/** Request that redeems one Workspace invitation link. */
+export type RedeemWorkspaceInvitationRequest = z.infer<
+  typeof RedeemWorkspaceInvitationRequestSchema
 >;
 /** Request that accepts one pending Workspace invitation. */
 export type AcceptWorkspaceInvitationRequest = z.infer<

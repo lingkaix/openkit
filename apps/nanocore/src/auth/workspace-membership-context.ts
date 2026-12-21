@@ -26,8 +26,9 @@ export interface WorkspaceMemberRowData {
 export interface WorkspaceInvitationRowData {
   readonly invitation_id: string;
   readonly workspace_id: string;
-  readonly invitee_user_id: string;
+  readonly invitee_user_id: string | null;
   readonly inviter_user_id: string;
+  readonly code_digest: string | null;
   readonly status: 'pending' | 'accepted' | 'declined' | 'revoked';
   readonly expires_at: string;
   readonly accepted_at: string | null;
@@ -52,6 +53,7 @@ export interface WorkspaceMembershipSelection {
   readonly memberUserIds?: readonly string[] | undefined;
   readonly inviteeUserId?: string | undefined;
   readonly invitationId?: string | undefined;
+  readonly codeDigest?: string | undefined;
   readonly listMembers?: boolean | undefined;
   readonly listInvitations?: boolean | undefined;
 }
@@ -166,7 +168,18 @@ export interface WorkspaceMembershipSyncWriter {
           readonly action: 'create';
           readonly workspaceId: string;
           readonly inviterUserId: string;
-          readonly inviteeUserId: string;
+          readonly inviteeUserId: string | null;
+          readonly codeDigest?: string | null | undefined;
+          readonly expiresAt?: Date | undefined;
+          readonly now: Date;
+          readonly receipt?: WorkspaceMembershipReceiptInput;
+        }
+      | {
+          readonly action: 'redeem';
+          readonly workspaceId: string;
+          readonly ownerUserId: string;
+          readonly codeDigest: string;
+          readonly callerUserId: string;
           readonly now: Date;
           readonly receipt?: WorkspaceMembershipReceiptInput;
         }
@@ -198,7 +211,11 @@ export interface WorkspaceMembershipSyncWriter {
           readonly receipt?: WorkspaceMembershipReceiptInput;
         }
   ):
-    | { readonly kind: 'created'; readonly invitation: WorkspaceInvitation }
+    | {
+        readonly kind: 'created';
+        readonly invitation: WorkspaceInvitation;
+        readonly replayed?: boolean;
+      }
     | {
         readonly kind: 'accepted';
         readonly invitation: WorkspaceInvitation;
@@ -442,6 +459,7 @@ export const workspaceInvitationReadColumns = {
   workspace_id: workspaceInvitations.workspaceId,
   invitee_user_id: workspaceInvitations.inviteeUserId,
   inviter_user_id: workspaceInvitations.inviterUserId,
+  code_digest: workspaceInvitations.codeDigest,
   status: workspaceInvitations.status,
   expires_at: workspaceInvitations.expiresAt,
   accepted_at: workspaceInvitations.acceptedAt,

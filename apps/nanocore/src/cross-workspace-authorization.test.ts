@@ -159,6 +159,11 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.my-invitation-accept', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.my-invitation-decline', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.invitation-revoke', 'skipped', 'fixture too heavy for slice 1'],
+  [
+    'workspace.invitation-redeem',
+    'skipped',
+    'one-time invitation-link fixture is too heavy for slice 1',
+  ],
   ['workspace.member-remove', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.leave', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.ownership-transfer', 'skipped', 'fixture too heavy for slice 1'],

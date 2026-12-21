@@ -135,12 +135,12 @@
     },
     {
       "family": "Core identity, authentication and membership",
-      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorLocation": "`server/db/core.sqlite`; `W/db/workspace.sqlite` (`workspace_members`, `workspace_invitations`)",
       "predecessorOwner": "I; pre-reset multi-user Workspace owner; pre-reset remote auth credential bootstrap owner",
       "class": "canonical authority, including externally encoded authentication values",
-      "versionMarkerOrIdentity": "J(core) for scalar/library encodings; OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
-      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; SQL identity/scope/lifecycle validators remain closed",
-      "fixtureSources": "C/auth/{identity,access-token-store}.test.ts; C/storage/migrate.test.ts",
+      "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; C/auth/workspace-membership-native.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
+      "fixtureSources": "C/auth/{identity,access-token-store}.test.ts; C/storage/migrate.test.ts; C/workspace-invitation-link-mcp.test.ts",
       "gapOrLimit": "No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
     },
     {

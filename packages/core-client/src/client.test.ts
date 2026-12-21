@@ -173,7 +173,6 @@ function workspaceInvitation() {
     invitationId: 'inv_01890f3e-0000-7000-8000-000000000071',
     inviteeUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
     inviterUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
-
     revision: 1,
     revokedAt: null,
     updatedAt: timestamp,
