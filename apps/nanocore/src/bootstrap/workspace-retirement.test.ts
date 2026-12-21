@@ -2,15 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import {
-  cpSync,
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -58,6 +50,10 @@ import {
 } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import {
+  type RetainedTreeSnapshot,
+  snapshotRetainedFileBytes,
+} from '../test-support/retained-tree.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { getWorkspaceMember } from '../workspace-sharing.js';
@@ -82,16 +78,13 @@ afterEach(async () => {
 });
 
 /** Captures every file in a fixture with no links; comparison includes additions and removals. */
-function bytes(root: string): Record<string, string> {
-  return Object.fromEntries(
-    readdirSync(root, { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => {
-        const path = join(entry.parentPath, entry.name);
-        return [path.slice(root.length), readFileSync(path).toString('base64')];
-      })
-      .sort(([left], [right]) => left!.localeCompare(right!))
-  );
+function bytes(root: string): RetainedTreeSnapshot {
+  return snapshotRetainedFileBytes(root);
+}
+
+/** Exact file equality reports bounded digests instead of rendering retained SQLite bytes. */
+function expectBytes(root: string, expected: RetainedTreeSnapshot): void {
+  expect(expected.compare(root)).toBeNull();
 }
 
 /** Creates trusted registry identity before damaging only its Workspace authority. */
@@ -455,9 +448,9 @@ describe('retired registry consumers and retained Core migration', () => {
         } finally {
           rmSync(observerRoot, { recursive: true, force: true });
           expect(
-            bytes(targetRoot),
+            beforeObservation.compare(targetRoot),
             'status observation must preserve every source path and byte'
-          ).toEqual(beforeObservation);
+          ).toBeNull();
         }
       };
       if (fault === 'records') expect(readCallStatus()).toBe('running');
@@ -523,8 +516,8 @@ describe('retired registry consumers and retained Core migration', () => {
         expect(readCallStatus()).toBe(status === 'retired' ? 'running' : 'unknown');
       if (fault === 'missing')
         expect(existsSync(workspaceDbPath(f.dataRoot, f.workspaceId))).toBe(false);
-      if (status === 'retired') expect(bytes(targetRoot)).toEqual(before);
-      else expect(bytes(targetRoot)).not.toEqual(before);
+      if (status === 'retired') expectBytes(targetRoot, before);
+      else expect(before.compare(targetRoot)).not.toBeNull();
     },
     40000
   );
@@ -585,7 +578,7 @@ describe('retired registry consumers and retained Core migration', () => {
       expect(store.listWorkspaces().map((workspace) => workspace.id)).not.toContain(f.workspaceId);
       expect(store.getWorkspace(f.siblingId).id).toBe(f.siblingId);
       expect(() => dbOwner.openWorkspaceDb(f.dataRoot, f.workspaceId)).toThrow();
-      expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(tree);
+      expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), tree);
       if (fault === 'missing')
         expect(existsSync(workspaceDbPath(f.dataRoot, f.workspaceId))).toBe(false);
       const restarted = appOwner.createApp({
@@ -636,7 +629,7 @@ describe('retired registry consumers and retained Core migration', () => {
       expect(recovery.status).toBe(501);
       const archived = await retry('workspace.archive', { workspaceId: f.workspaceId });
       expect([403, 409]).toContain(archived.status);
-      expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(tree);
+      expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), tree);
       expect((await retry('workspace.member-list', { workspaceId: f.siblingId })).status).toBe(200);
     },
     20000
@@ -667,7 +660,7 @@ describe('retired registry consumers and retained Core migration', () => {
     ).toEqual([]);
     expect(memory.run).not.toHaveBeenCalled();
     expect(f.store.listWorkspaces().map(({ id }) => id)).toEqual(scopes);
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(home);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), home);
     expect(
       f.coreDb.sqlite
         .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
@@ -752,7 +745,7 @@ describe('retired registry consumers and retained Core migration', () => {
     await posted.mock.contexts[post]!.terminate();
     await expect(original.result).rejects.toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(publication).not.toHaveBeenCalled();
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), retired);
     releaseCommit();
     posted.mockRestore();
     await shutdownControlStoreWorkerClient();
@@ -772,7 +765,7 @@ describe('retired registry consumers and retained Core migration', () => {
     publication.mockRestore();
     expect(readReservation()).toEqual(reservation);
     assertUnpublished();
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), retired);
 
     await shutdownControlStoreWorkerClient();
     await f.gateway.close();
@@ -819,7 +812,7 @@ describe('retired registry consumers and retained Core migration', () => {
         .get(f.workspaceId)
     ).toEqual({ status: 'retired', revision: f.request.expectedRegistryRevision + 1 });
     expect(existsSync(workspaceDbPath(f.dataRoot, f.workspaceId))).toBe(false);
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), retired);
   });
 
   it('replaces only terminally retired personal homes and routes private native maintenance through the durable successor', async () => {
@@ -894,7 +887,7 @@ describe('retired registry consumers and retained Core migration', () => {
     );
     expect(memory.run).toHaveBeenCalledTimes(1);
     expect(notebook.readRevision(notebook.publishedRevision())).toEqual(originalMemory);
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), retired);
     expect(existsSync(workspaceDbPath(f.dataRoot, f.workspaceId))).toBe(false);
 
     // A successor can itself retire; this must not fall back to either reserved identity.
@@ -954,8 +947,8 @@ describe('retired registry consumers and retained Core migration', () => {
       ).toEqual({ status: 'retired', revision: revision + 1 });
       expect(existsSync(workspaceDbPath(f.dataRoot, id))).toBe(false);
     }
-    expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
-    expect(bytes(join(f.dataRoot, 'workspaces', successorId))).toEqual(successorBytes);
+    expectBytes(join(f.dataRoot, 'workspaces', f.workspaceId), retired);
+    expectBytes(join(f.dataRoot, 'workspaces', successorId), successorBytes);
     expect(store.getWorkspace(f.siblingId).id).toBe(f.siblingId);
   }, 20000);
 });

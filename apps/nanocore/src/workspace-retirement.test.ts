@@ -5,12 +5,8 @@ import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   linkSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -69,6 +65,7 @@ import { recordTestExecutionAttempt } from './test-support/execution-attempt.js'
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
+import { type RetainedTreeSnapshot, snapshotRetainedTree } from './test-support/retained-tree.js';
 import {
   setTestNanoHostSandboxSlots,
   testVolumeAllocation,
@@ -94,28 +91,13 @@ afterEach(async () => {
 });
 
 /** Inventories every entry without following links; inode identity detects replacement and hard-link loss. */
-function retainedTree(root: string): unknown[] {
-  if (!existsSync(root)) return [];
-  const entries: unknown[] = [];
-  const visit = (relative: string) => {
-    const path = join(root, relative);
-    const stat = lstatSync(path);
-    entries.push({
-      relative,
-      mode: stat.mode,
-      ino: stat.ino,
-      nlink: stat.nlink,
-      value: stat.isSymbolicLink()
-        ? readlinkSync(path)
-        : stat.isFile()
-          ? readFileSync(path).toString('base64')
-          : null,
-    });
-    if (stat.isDirectory())
-      for (const name of readdirSync(path).sort()) visit(join(relative, name));
-  };
-  visit('.');
-  return entries;
+function retainedTree(root: string): RetainedTreeSnapshot {
+  return snapshotRetainedTree(root);
+}
+
+/** Exact tree equality reports bounded digests instead of rendering retained SQLite bytes. */
+function expectRetainedTree(root: string, expected: RetainedTreeSnapshot): void {
+  expect(expected.compare(root)).toBeNull();
 }
 
 /** Composes native HTTP, current credentials, real Core, file Store and the existing mutation gate. */
@@ -594,7 +576,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
         (row) => (row as { command_name: string }).command_name === OPERATION
       )
     ).toHaveLength(1);
-    expect(retainedTree(f.workspaceRoot)).toEqual(retained);
+    expectRetainedTree(f.workspaceRoot, retained);
     expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)).toBe(
       true
     );
@@ -675,7 +657,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
         expect(registry(f)).toEqual(before.registry);
         expect(rows(f, 'audit_events')).toEqual(before.audit);
         expect(rows(f, 'idempotency_requests')).toEqual(before.receipts);
-        expect(retainedTree(f.workspaceRoot)).toEqual(retained);
+        expectRetainedTree(f.workspaceRoot, retained);
         expect(
           getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)
         ).toBe(true);
@@ -771,7 +753,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       expect(
         getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)
       ).toBe(true);
-      expect(retainedTree(f.workspaceRoot)).toEqual(retained);
+      expectRetainedTree(f.workspaceRoot, retained);
       await selectedWorker!.terminate();
       await expectRefused(await pending, 409, 'recovery_required');
       expect(
@@ -787,7 +769,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       expect(registry(f)).toEqual(tuple.registry);
       expect(rows(f, 'audit_events')).toEqual(tuple.audit);
       expect(rows(f, 'idempotency_requests')).toEqual(tuple.receipts);
-      expect(retainedTree(f.workspaceRoot)).toEqual(retained);
+      expectRetainedTree(f.workspaceRoot, retained);
       expect(
         getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)
       ).toBe(true);
@@ -858,7 +840,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
         'recovery_required'
       );
       expect(registry(f)).toEqual(before);
-      expect(retainedTree(f.workspaceRoot)).toEqual(tree);
+      expectRetainedTree(f.workspaceRoot, tree);
       expect(
         existsSync(join(f.dataRoot, 'server', 'exports', 'workspace-deletions', f.workspaceId))
       ).toBe(false);
@@ -890,8 +872,8 @@ describe('retained-only quarantine retirement: native operation and Core authori
       expect(submit).not.toHaveBeenCalled();
       expect(release).not.toHaveBeenCalled();
       expect(runtime()).toEqual(beforeRuntime);
-      expect(retainedTree(f.workspaceRoot)).toEqual(tree);
-      expect(retainedTree(join(f.dataRoot, 'server', 'exports'))).toEqual(exports);
+      expectRetainedTree(f.workspaceRoot, tree);
+      expectRetainedTree(join(f.dataRoot, 'server', 'exports'), exports);
       expect(rows(f, 'workspace_members')).toEqual(members);
       expect(rows(f, 'workspace_invitations')).toEqual(invitations);
       await expectRetired(f, response);
@@ -943,7 +925,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       const tree = retainedTree(f.workspaceRoot);
       await expectRefused(await f.call(OPERATION, f.request), 409, 'recovery_required');
       expect(registry(f)).toEqual(before);
-      expect(retainedTree(f.workspaceRoot)).toEqual(tree);
+      expectRetainedTree(f.workspaceRoot, tree);
       expect(
         getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)
       ).toBe(false);
@@ -991,7 +973,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       );
       expect(registry(f)).toEqual(before);
       expect(rows(f, 'idempotency_requests')).toEqual(receipts);
-      expect(retainedTree(f.workspaceRoot)).toEqual(tree);
+      expectRetainedTree(f.workspaceRoot, tree);
     }
   );
 

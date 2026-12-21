@@ -12,6 +12,8 @@ The stock Stop peer sends modeled server idle Delete results through the authent
 
 - `b5-boot-recovery.ts` owns the shared attributed-Boot real-server fixture for the split B5 recovery tests. Each test file owns case selection and cleanup through `cleanupB5BootRecovery`; the fixture supplies no test expectation beyond the existing server lifecycle and evidence helpers.
 
+- `retained-tree.ts` owns exact retained-tree and ordinary-file byte comparison for source-preservation tests. `snapshotRetainedTree` keeps the full-entry oracle (type, mode, inode, link count, link target and bytes); `snapshotRetainedFileBytes` keeps the narrower ordinary-file byte oracle. Both compare exact bytes internally, while mismatch text is bounded to the path, size, SHA-256 digest, metadata and first differing offset. Callers assert the `compare` result instead of using `toEqual` on byte-bearing objects.
+
 - `nanocore-app.ts`, `capability-ledger.ts`, `quick-chat.ts`, and `workspace-membership.ts` are shared re-export boundaries for test fixtures. They centralize cross-module owner imports and re-export the exact owner symbols without adding behavior.
 
 - `demo-store.ts` imports an empty Demo conversation. Tests that continue retained shared Assistant history call `retainSharedAssistantTurn` for that exact Thread, or explicitly call `retainDemoSharedConversation` when their legacy Demo history has an empty completed reply; unrelated inventory, ordering, revision and refusal fixtures remain empty. New Assistant requests use the canonical private Timeline.

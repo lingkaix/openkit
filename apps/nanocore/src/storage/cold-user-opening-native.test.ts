@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
@@ -35,6 +35,10 @@ import {
 } from '../test-support/control-worker-observation.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  type RetainedTreeSnapshot,
+  snapshotRetainedFileBytes,
+} from '../test-support/retained-tree.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { readUserEvidence, withUserEvidence } from '../test-support/user-read-evidence.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -691,22 +695,8 @@ it('rechecks a genuinely revoked credential after native User initialization bef
   expect(fault.sqlErrors).toEqual([]);
 });
 /** Exact surviving synthetic fixture bytes, keyed by canonical relative pathname. */
-function retainedTree(root: string): Array<[string, Buffer]> {
-  if (!existsSync(root)) return [];
-  const rows: Array<[string, Buffer]> = [];
-  const visit = (directory: string) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) visit(path);
-      else if (entry.isFile()) rows.push([relative(root, path), readFileSync(path)]);
-      else
-        throw new Error(
-          'Synthetic surviving authority tree must contain only ordinary files/directories.'
-        );
-    }
-  };
-  visit(root);
-  return rows.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+function retainedTree(root: string): RetainedTreeSnapshot {
+  return snapshotRetainedFileBytes(root, { rejectNonFiles: true });
 }
 for (const survivor of ['Notebook', 'Source', 'default-KB-binding'] as const) {
   it(`refuses to initialize a missing established User DB when only its ${survivor} proof survives`, async () => {
@@ -779,7 +769,7 @@ for (const survivor of ['Notebook', 'Source', 'default-KB-binding'] as const) {
     const keptRoot =
       survivor === 'Notebook' ? memoryRoot : survivor === 'Source' ? sourcesRoot : dirname(config);
     const before = retainedTree(keptRoot);
-    expect(before.length).toBeGreaterThan(0);
+    expect(before.entries.length).toBeGreaterThan(0);
     expect(existsSync(fault.userPath)).toBe(false);
     expect(existsSync(memoryRoot)).toBe(survivor === 'Notebook' || survivor === 'Source');
     expect(existsSync(sourcesRoot)).toBe(survivor === 'Source');
@@ -799,7 +789,7 @@ for (const survivor of ['Notebook', 'Source', 'default-KB-binding'] as const) {
     expect(fault.createdOnMain).toBe(0);
     expect(fault.nativeOpened).toBe(0);
     expect(fault.handles).toEqual([]);
-    expect(retainedTree(keptRoot)).toEqual(before);
+    expect(before.compare(keptRoot)).toBeNull();
   });
 }
 it('retains native User initialization after a genuinely lost opening ACK without replacement or automatic repost', async () => {

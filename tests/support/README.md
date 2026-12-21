@@ -8,7 +8,7 @@ This directory contains repository-level support with current consumers in more 
 
 `openshell-worker-policy.json` captures the non-secret native policy produced by the former NanoCore renderer. NanoHost uses those unchanged bytes to characterize its local rendering of Core-owned typed intent and admission into the current OpenShell SDK type.
 
-`vitest-global-setup.mjs` isolates worker temporary files for one invocation. Teardown checks the original root's device and inode and preserves replacement directories and symlinks. Run its replacement regressions with `node --test --test-name-pattern='teardown preserves a caller replacement' tests/vitest-temporary-directory.test.mjs`.
+`vitest-global-setup.mjs` isolates worker temporary files for one invocation. Teardown checks the original root's device and inode and preserves replacement directories and symlinks; reclamation also runs synchronously on the process exit path and on SIGINT, SIGTERM and SIGHUP. All active setups coordinate through one process-wide registry, so a second setup never counts as an independent exit owner and the original termination is restored exactly once when no outside listener owns it. Run its replacement regressions with `node --test --test-name-pattern='teardown preserves a caller replacement' tests/vitest-temporary-directory.test.mjs`.
 
 Keep support dependency-light, deterministic, and limited to demonstrated reuse. Add behavior tests at the owning consumer layer instead of creating a support-only mirror suite.
 

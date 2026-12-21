@@ -35,8 +35,8 @@ test('finds synchronous native calls through named, namespace, require and local
     6
   );
   assert.deepEqual(
-    Object.keys(sites)
-      .map((k) => k.split('\t')[1])
+    Object.entries(sites)
+      .flatMap(([key, count]) => Array.from({ length: count }, () => key.split('\t')[1]))
       .sort(),
     [
       'child_process:execFileSync',
@@ -62,7 +62,20 @@ test('also refuses native CPU compression, key derivation and blocking waits', (
   assert.equal(Object.keys(sites).length, 3);
 });
 
-test('formatting and comments preserve sites; duplicate calls spend separate allowances', () => {
+test('argument edits inside an existing synchronous call preserve its site identity', () => {
+  const call = (argument) =>
+    `import {readFileSync} from 'node:fs'; export function load() { return readFileSync(${argument}); }`;
+  const original = mainSyncApiSites('a.ts', call('first'));
+  assert.deepEqual(mainSyncApiSites('a.ts', call('second')), original);
+  const twice = mainSyncApiSites(
+    'a.ts',
+    "import {readFileSync} from 'node:fs'; export function load() { readFileSync(first); return readFileSync(second); }"
+  );
+  assert.equal(Object.keys(twice).length, 1);
+  assert.equal(Object.values(twice)[0], 2);
+});
+
+test('formatting and comments preserve sites; duplicate calls increase the operation allowance', () => {
   const source = "import {readFileSync as read} from 'fs'; read(file);";
   const original = mainSyncApiSites('a.ts', source);
   assert.deepEqual(
@@ -141,7 +154,7 @@ test('the checked-in allowance has a closed version and positive integral counts
   const allowance = JSON.parse(
     readFileSync(new URL('../scripts/main-sync-api-allowlist.json', import.meta.url), 'utf8')
   );
-  assert.equal(allowance.schemaVersion, 1);
+  assert.equal(allowance.schemaVersion, 2);
   assert.equal(allowance.entrypoint, 'apps/nanocore/src/index.ts');
   assert.ok(
     Object.values(allowance.sites).every((count) => Number.isSafeInteger(count) && count > 0)
@@ -154,7 +167,7 @@ test('CLI refuses new calls and count growth without rewriting its allowance', (
   const script = fileURLToPath(new URL('../scripts/validate-main-sync-apis.mjs', import.meta.url));
   const source = "import {execSync} from 'node:child_process'; execSync(command);";
   const allowance = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     entrypoint: 'apps/nanocore/src/index.ts',
     sites: mainSyncApiSites('apps/nanocore/src/index.ts', source),
   };
@@ -168,6 +181,9 @@ test('CLI refuses new calls and count growth without rewriting its allowance', (
     writeFileSync(path, JSON.stringify(allowance));
     put(source);
     assert.equal(run().status, 0);
+    put(source.replace('execSync(command)', 'execSync(otherCommand)'));
+    assert.equal(run().status, 0);
+    put(source);
     const original = readFileSync(path, 'utf8');
     put(`${source}execSync(command);`);
     assert.equal(run('--refresh-shrink').status, 1);

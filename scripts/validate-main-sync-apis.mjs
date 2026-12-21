@@ -19,7 +19,6 @@ import {
 } from './validate-storage-access.mjs';
 
 const entrypoint = 'apps/nanocore/src/index.ts';
-const printer = ts.createPrinter({ removeComments: true });
 const literal = (node) => (node && ts.isStringLiteralLike(node) ? node.text : undefined);
 const moduleKind = (name) =>
   /^(?:node:)?fs$/.test(name)
@@ -62,8 +61,9 @@ function bound(path, text) {
   return { source, origin };
 }
 
-/** Counts normalized exact call expressions, including duplicate occurrences. Call-site identity is
- * owner, file, enclosing operation and call (M3). */
+/** Counts synchronous API uses, including duplicate occurrences. Call-site identity is owner, file,
+ * enclosing operation and API kind (M3); argument or formatting edits inside an existing call do not
+ * spend a new allowance. */
 export function mainSyncApiSites(path, text, { owner } = {}, parsed = bound(path, text)) {
   const { source, origin } = parsed,
     sites = {};
@@ -84,8 +84,7 @@ export function mainSyncApiSites(path, text, { owner } = {}, parsed = bound(path
         /^(?:fs|crypto|zlib):.*Sync$/.test(kind ?? '') ||
         /^child_process:(?:execSync|execFileSync|spawnSync)$/.test(kind ?? '')
       ) {
-        const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const identity = `${owner ?? ''}\n${enclosingOperation(node)}\n${expression}`;
+        const identity = `${owner ?? ''}\n${enclosingOperation(node)}`;
         const key = `${path}\t${kind}\t${createHash('sha256').update(identity).digest('hex')}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }
@@ -279,7 +278,7 @@ function main() {
     typeof allowance !== 'object' ||
     Array.isArray(allowance) ||
     Object.keys(allowance).sort().join(',') !== 'entrypoint,schemaVersion,sites' ||
-    allowance.schemaVersion !== 1 ||
+    allowance.schemaVersion !== 2 ||
     allowance.entrypoint !== entrypoint ||
     !allowance.sites ||
     typeof allowance.sites !== 'object' ||
