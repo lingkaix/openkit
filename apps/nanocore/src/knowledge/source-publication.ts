@@ -558,6 +558,15 @@ export async function publishCapturedSource(
         },
       });
       await audit(input.captureChannel);
+      if (database.kind === 'server' && input.receipt) {
+        // Settle the completed capture before checking current authority for the readback.
+        const { responseKind, ...record } = input.receipt;
+        await store.commitScopedNotebookStage(database.coreDb, {
+          kind: 'receipt',
+          receipt: { ...record, response: { kind: responseKind, id: source.id } },
+        });
+        admit(true);
+      }
       const published = await notebook.preparePublishedRead({ paths: [] });
       admit();
       return readSourcePointers(input.owner, undefined, undefined, published).get(source.id)!;

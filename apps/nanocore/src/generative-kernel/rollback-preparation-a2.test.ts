@@ -17,6 +17,9 @@ vi.mock('@openkit/storage', async (original) => {
   return {
     ...storage,
     copyVerifiedFile: async (input: Parameters<typeof storage.copyVerifiedFile>[0]) => {
+      if (input.destinationPath === undefined) {
+        throw new Error('Rollback preparation must copy to a candidate path.');
+      }
       if (hooks.copyMode === 'partial-unlink-eio') {
         writeFileSync(input.destinationPath, 'partial-bytes');
         unlinkSync(input.destinationPath);

@@ -1647,8 +1647,11 @@ async function runIdleDeleteDeliveryWindowControl(window: 'window-a' | 'window-b
       const set = await exchange.readDesiredSet(f.targetId);
       return `${set.revision}:${set.records.length}`;
     };
+    // Harness activity need not change the desired set. Keep its poll pending across awaits.
+    let harnessPollPending = false;
     const kickPump = (force = false) => {
       if (stopPump) return;
+      harnessPollPending ||= force;
       if (pumpActive) {
         pumpDirty = true;
         return;
@@ -1659,8 +1662,8 @@ async function runIdleDeleteDeliveryWindowControl(window: 'window-a' | 'window-b
           do {
             pumpDirty = false;
             if (stopPump) return;
-            if (!force && (await readFp()) === lastFp) return;
-            force = false;
+            if (!harnessPollPending && (await readFp()) === lastFp) continue;
+            harnessPollPending = false;
             lastFp = await readFp();
             await f.host.exchange();
             for (const object of [...f.host.desired]) {

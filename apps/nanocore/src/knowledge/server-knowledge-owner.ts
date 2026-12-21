@@ -193,6 +193,7 @@ export async function registerServerKnowledgeSource(
           requestId: command.requestId,
           commandInput: { ownerScope: scope.ownerScope, ...command },
           captureChannel: OPERATION,
+          receipt,
           revalidatePublication: () => {
             owner(input, 'knowledge.write');
           },
@@ -212,14 +213,8 @@ export async function registerServerKnowledgeSource(
         },
         Buffer.from(command.content)
       );
-      const result = { ...pointer.source, ownerScope: scope.ownerScope };
-      const { responseKind, ...originalReceipt } = receipt;
-      await input.store.commitScopedNotebookStage(input.coreDb, {
-        kind: 'receipt',
-        receipt: { ...originalReceipt, response: { kind: responseKind, id: pointer.source.id } },
-      });
       owner(input);
-      return result;
+      return { ...pointer.source, ownerScope: scope.ownerScope };
     },
   });
 }

@@ -31,7 +31,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { getCoreWriteTestSeams } from './core-write-test-seams.js';
-import { openCoreDb, workspaceDbPath } from './db.js';
+import { openCoreDb, openWorkspaceReadDb, workspaceDbPath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
 async function admitCaptureProof() {
@@ -130,6 +130,7 @@ async function admitCaptureProof() {
   return {
     before,
     check,
+    root,
     workspaceDatabase: `workspace:${workspaceDbPath(root, workspaceId)}`,
     workspaceId,
   };
@@ -172,42 +173,22 @@ function holdWorkspaceCaptureLookup() {
 }
 
 it('an in-flight Workspace close refuses a capture proof admitted during its file lookup', async () => {
-  const { before, check, workspaceDatabase, workspaceId } = await admitCaptureProof();
+  const { before, check, root, workspaceDatabase, workspaceId } = await admitCaptureProof();
   const lookup = holdWorkspaceCaptureLookup();
-  // Workspace close skips the worker queue. A paused journal keeps that close in
-  // its drain so the lookup is released while close() is still unsettled.
+  // Close must drain this caller-owned reader. A queued journal can be overtaken by close.
   const retainedDuringHold = Promise.withResolvers<string>();
   let countRetainedReads = false;
   const stopObserving = getCoreWriteTestSeams().observeCoreSnapshot((read) => {
     if (countRetainedReads && read.queryName.startsWith('core.retained-capture-'))
       retainedDuringHold.resolve(read.queryName);
   });
-  let pause: ReturnType<ReturnType<typeof getCoreWriteTestSeams>['pauseWorkerAt']> | undefined;
-  let heldWrite: Promise<unknown> | undefined;
+  let reader: ReturnType<typeof openWorkspaceReadDb> | undefined;
   try {
     const during = check();
     await lookup.lookupEntered.promise;
     const client = getControlStoreWorkerClient();
-    pause = getCoreWriteTestSeams().pauseWorkerAt('before-dequeue', {
-      operation: 'journal',
-      databaseKey: workspaceDatabase,
-    });
-    heldWrite = client
-      .journal(workspaceDatabase, {
-        kind: 'aep-snapshot-read-named',
-        workspaceId,
-        launchId: 'held-close',
-        snapshotId: 'held-close',
-      })
-      .then(
-        () => undefined,
-        () => undefined
-      );
-    let writeHeld = false;
-    void pause.reached.then(() => {
-      writeHeld = true;
-    });
-    await vi.waitFor(() => expect(writeHeld).toBe(true), { interval: 10, timeout: 10_000 });
+    reader = openWorkspaceReadDb(root, workspaceId);
+    expect(reader.sqlite.open).toBe(true);
     expect(lookup.held()).toBe(true);
     let closeSettled = false;
     const closing = client.close(workspaceDatabase);
@@ -235,9 +216,8 @@ it('an in-flight Workspace close refuses a capture proof admitted during its fil
     if (overlap.kind === 'closed')
       throw new Error('Workspace close finished before the retained-capture read.');
     expect(closeSettled).toBe(false);
-    pause.release();
+    reader.sqlite.close();
     const [proof, close] = await Promise.allSettled([during, closing]);
-    await heldWrite;
     expect(close.status).toBe('fulfilled');
     expect(proof.status).toBe('rejected');
     if (proof.status !== 'rejected') return;
@@ -254,8 +234,7 @@ it('an in-flight Workspace close refuses a capture proof admitted during its fil
   } finally {
     lookup.restore();
     stopObserving();
-    pause?.release();
-    await heldWrite?.catch(() => undefined);
+    if (reader?.sqlite.open) reader.sqlite.close();
   }
 }, 60_000);
 

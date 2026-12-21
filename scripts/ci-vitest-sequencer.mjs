@@ -9,6 +9,7 @@ export const nanoCoreSoloFiles = Object.freeze([]);
 // Only these single-case files move from CI coverage partitions to the serial latency job.
 export const nanoCoreLatencyFiles = Object.freeze([
   'src/storage/join-r1-latency.test.ts',
+  'src/storage/join-session-plan-latency.test.ts',
   'src/storage/s5-v4-main-loop-p99-latency.test.ts',
   'src/runtime/host-exchange-latency.test.ts',
 ]);
