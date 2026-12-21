@@ -2538,12 +2538,7 @@ describe('first-release worker faults (real Core crossings)', () => {
       const cancellation = order === 'cancellation final still eligible';
       const schedulerFault = Promise.withResolvers<never>();
       // Hold the first completion read until this schedule arms the fault on a running Turn.
-      const readGate =
-        order === 'close refused' ||
-        order === 'close times out before commit' ||
-        order === 'close commits but ACK is lost'
-          ? Promise.withResolvers<void>()
-          : undefined;
+      const readGate = schedulerWrites ? undefined : Promise.withResolvers<void>();
       let unavailable = false;
       let readsRefused = 0;
       const wait = records.waitForWorkerControlFinalStatus;
