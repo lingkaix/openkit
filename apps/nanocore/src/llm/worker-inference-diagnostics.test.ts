@@ -22,6 +22,7 @@ import {
   WorkerRawOutputBudgetExceededError,
 } from '../runtime/worker-raw-output.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { ControlWorkerReply } from '../storage/control-store-worker-protocol.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -45,7 +46,7 @@ vi.mock('../auth/operation-authorizer.js', async (importOriginal) => ({
 
 const streamWriter = vi.hoisted(() => ({
   commits: undefined as SharedArrayBuffer | undefined,
-  holdReply: undefined as ((value: unknown, release: () => void) => boolean) | undefined,
+  holdReply: undefined as ((reply: ControlWorkerReply, release: () => void) => boolean) | undefined,
 }));
 
 // Count actual outer COMMITs that change raw proof; attribution commits are not raw batches.
@@ -947,9 +948,15 @@ it('coalesces a pending same-call burst and releases only each immutable covered
   const allText = first + burst.join('');
   const finalBytes = Buffer.byteLength(allText);
   const held: { frontier: number; release: () => void }[] = [];
-  streamWriter.holdReply = (value, release) => {
-    const reply = value as { status?: unknown; operation?: unknown };
+  streamWriter.holdReply = (reply, release) => {
     if (reply.status !== 'ok' || reply.operation !== 'capability') return false;
+    // A queued attribution reply can arrive after a later raw commit is already visible.
+    if (
+      reply.result === null ||
+      typeof reply.result !== 'object' ||
+      !('rawOutputBytes' in reply.result)
+    )
+      return false;
     const frontier = f.rawOutput().rawOutputBytes;
     if (frontier <= (held.at(-1)?.frontier ?? 0)) return false;
     held.push({ frontier, release });
@@ -1088,8 +1095,7 @@ it('flushes the exact crossing prefix before native stop and rejects the next so
   );
   const held: (() => void)[] = [];
   const crossingReply = Promise.withResolvers<void>();
-  streamWriter.holdReply = (value, release) => {
-    const reply = value as { status?: unknown; operation?: unknown };
+  streamWriter.holdReply = (reply, release) => {
     if (reply.status !== 'ok' || reply.operation !== 'capability' || held.length) return false;
     const proof = f.ledgerCalls()[0]?.extensions?.['openkit.worker/rawOutput'] as
       | { byteLength?: number }
@@ -1181,8 +1187,7 @@ it('admits a same-Turn sibling while a committed native admission ACK is held', 
     );
   });
   let heldB: { callId: string; release: () => void } | undefined;
-  streamWriter.holdReply = (value, release) => {
-    const reply = value as { status?: unknown; operation?: unknown };
+  streamWriter.holdReply = (reply, release) => {
     if (heldB || reply.status !== 'ok' || reply.operation !== 'capability') return false;
     const calls = f.ledgerCalls();
     if (calls.length !== 1 || calls[0]!.status !== 'running') return false;
