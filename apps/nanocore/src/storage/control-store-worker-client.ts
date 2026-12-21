@@ -2900,6 +2900,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const parent = this.#openings.get(`workspace:${workspaceDbPath(dataRoot, workspaceId)}`);
       const capture = parent?.captureReads;
       if (!this.isWorkspaceCaptureActive(dataRoot, workspaceId, 'capture-read')) {
+        // Acquisition can fence ordinary OPEN before capture grants a read generation.
+        // Preserve the pre-drain window and leave recovery closures to native admission.
+        if (
+          this.isWorkspaceCaptureActive(dataRoot, workspaceId) &&
+          this.isWorkspaceMutationClosed(dataRoot, workspaceId, 'capture')
+        )
+          throw new ControlStoreWorkerError('busy', 'not-committed');
         await this.#openFrozen(command);
         await this.#assertExistingAppReadReadyAsync(dataRoot, workspaceId, appId);
         return;
