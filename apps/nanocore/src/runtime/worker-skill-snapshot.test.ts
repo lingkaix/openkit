@@ -23,19 +23,48 @@ import {
   setWorkspaceSkillPin,
   skillSnapshotPath,
 } from '../catalog/resource-catalog.js';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
+import type { FsStore } from '../lib/store.js';
+import { ProviderRegistry } from '../providers/registry.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createTestAgentSetup } from '../test-support/agent-environment.js';
-import { createDemoStore, createDemoWorkspaceForUser } from '../test-support/demo-store.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import {
+  createTestAgentSetup,
+  createTestGatewayConfig,
+} from '../test-support/agent-environment.js';
+import {
+  createDemoStore,
+  createDemoWorkspaceForUser,
+  DEMO_THREAD_ID,
+  DEMO_WORKSPACE_ID,
+} from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  createNativeFactoryCoreDb,
+  originalLaunch,
+  publishFactoryAdmission,
+  readFactoryWorkspaceBindings,
+} from '../test-support/native-factory-admission.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
-import { disposeTestStore } from '../test-support/store.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { closeTestCoreDb, createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import type { readResidentWorker } from './nanohost-attempt-records.js';
 import {
   prepareNanoHostContextPackageImports,
   type WorkerGovernanceBackend,
 } from './worker-governance-backend.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
+import type { listWorkerStorageBindings } from './worker-storage-bindings.js';
 
 const SKILL_BODY = Buffer.from(
   '---\nname: repo-guidelines\ndescription: Repository guidance.\n---\nRead supporting.bin and run.sh.\n'
@@ -573,5 +602,187 @@ describe('exact retained Worker Skill delivery', () => {
     ).rejects.toThrow(CatalogIntegrityError);
     expect(backendCall).not.toHaveBeenCalled();
     expect(store.getTurnLineage(turn)?.launchId).toBeNull();
+  });
+});
+
+describe('post-preview Skill corruption before materialization', () => {
+  it('rejects a selected Skill corrupted after preview before materialization eviction or effects', async () => {
+    const coreDb = await createNativeFactoryCoreDb('openkit-skill-post-preview-');
+    const dataRoot = coreDb.dataRoot;
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot });
+    const workspaceDb = createTestWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const threadId = DEMO_THREAD_ID;
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+    let manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(dataRoot),
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'Skill fixture',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => ({ ...configuration, agentManifests: [manifest] }),
+    });
+    const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
+    const registration = vi.spyOn(native.workerControlGateway, 'registerSession');
+    const launchId = testEntityId('launch', 'as_skill_pre_effect');
+    let resident: ReturnType<typeof readResidentWorker>;
+    let storage: ReturnType<typeof listWorkerStorageBindings> = [];
+    let originalTurn: ReturnType<FsStore['getTurnById']> | undefined;
+    let history: ReturnType<typeof requireAgentEnvironmentPackageSnapshot> | undefined;
+    const storageScope = { workspaceId, authorizeContributor: () => true };
+    try {
+      for (const label of ['resident', 'corrupt', 'reuse']) {
+        manifest = { ...manifest, skills: label === 'corrupt' ? [{ id: 'repo-guidelines' }] : [] };
+        const attemptId = testEntityId('attempt', `skill_pre_effect_${label}`);
+        const turnId = testEntityId('tu', `skill_pre_effect_${label}`);
+        const entry = await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          queueEntryId: `queue:${attemptId}`,
+          requestId: testEntityId('tu', `request_skill_pre_effect_${label}`).slice(3),
+          requestedAgentId: manifest.id,
+          workspaceId,
+          threadId,
+          turnId,
+          text: 'Use selected Skill',
+          triggerActor: { kind: 'user', id: ownerUserId },
+        });
+        await publishFactoryAdmission(store, entry);
+        const admission = {
+          attemptId,
+          launchId,
+          candidateLaunchId: testEntityId('launch', `skill_pre_effect_${label}`),
+        };
+        if (label === 'resident') admission.candidateLaunchId = launchId;
+        if (label === 'corrupt') {
+          const { version } = importWorkspaceSkill({
+            activate: true,
+            createdAt: '2026-10-17T00:00:00.000Z',
+            dataRoot,
+            displayName: 'Repo guidelines',
+            expectedRevision: 0,
+            producer: entry.triggerActor,
+            tree: [
+              {
+                kind: 'file',
+                path: 'SKILL.md',
+                contentBase64: Buffer.from(
+                  '---\nname: repo-guidelines\ndescription: Repository guidance.\n---\nRead this Skill.\n'
+                ).toString('base64'),
+              },
+            ],
+            workspaceId,
+          });
+          const snapshot = skillSnapshotPath(
+            dataRoot,
+            workspaceId,
+            'repo-guidelines',
+            version.digest
+          );
+          const corruptContent = 'corrupt after preview: private-skill-content-r570';
+          let previewed = false;
+          let beforeEffects = native.effects.length;
+          const prepare = native.executor.prepareLaunchForTurn!.bind(native.executor);
+          const postPreviewCorruption = vi
+            .spyOn(native.executor, 'prepareLaunchForTurn')
+            .mockImplementation(async (...args) => {
+              const preview = await prepare(...args);
+              expect(preview.replacementRequired).toBe(true);
+              expect(preview.currentResident?.id).toBe(resident!.id);
+              previewed = true;
+              beforeEffects = native.effects.length;
+              commands.mockClear();
+              registration.mockClear();
+              writeFileSync(join(snapshot, 'SKILL.md'), corruptContent);
+              return preview;
+            });
+          try {
+            await expect(native.admitTurn(entry, admission)).rejects.toThrow();
+          } finally {
+            postPreviewCorruption.mockRestore();
+          }
+          expect(previewed).toBe(true);
+          const failed = store.getTurnById(turnId);
+          expect(failed).toMatchObject({
+            status: 'failed',
+            error: { code: 'worker_preparation_failed' },
+          });
+          expect(failed.error?.message).toMatch(/Skill|snapshot|integrity|digest|inventory/i);
+          const publicFailure = JSON.stringify(failed.error);
+          for (const privateValue of [dataRoot, snapshot, corruptContent])
+            expect(publicFailure.includes(privateValue)).toBe(false);
+          expect(native.effects.slice(beforeEffects).map((effect) => effect.kind)).toEqual([]);
+          expect(commands.mock.calls.length).toBe(0);
+          expect(registration.mock.calls.length).toBe(0);
+          expect(native.executor.inputs).toEqual(['Use selected Skill']);
+          expect(
+            await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])
+          ).toEqual(resident);
+          expect(store.getTurnLineage(failed)?.launchId).toBeNull();
+          expect(await readFactoryWorkspaceBindings(coreDb, storageScope.workspaceId)).toEqual(
+            storage.map((binding) => ({ ...binding, updatedAt: expect.any(String) }))
+          );
+          expect(store.getTurnById(originalTurn!.id)).toEqual(originalTurn);
+          expect(
+            requireAgentEnvironmentPackageSnapshot(workspaceDb, workspaceId, history!.snapshotId)
+          ).toEqual(history);
+          continue;
+        }
+        const admitted = await native.admitTurn(entry, admission);
+        try {
+          await admitted.complete();
+          expect(store.getTurnById(turnId).status).toBe('completed');
+          expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
+          if (label === 'resident') {
+            resident = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry]);
+            originalTurn = structuredClone(store.getTurnById(turnId));
+            history = requireAgentEnvironmentPackageSnapshot(
+              workspaceDb,
+              workspaceId,
+              admitted.pkg.snapshotId
+            );
+            expect(resident).toMatchObject({
+              id: launchId,
+              occupiedTurnId: null,
+              nativeHandleDigest: expect.any(String),
+              retainedStorage: expect.any(Object),
+            });
+            storage = await readFactoryWorkspaceBindings(coreDb, storageScope.workspaceId);
+            expect(storage.length).toBeGreaterThan(0);
+          } else {
+            expect(
+              await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])
+            ).toMatchObject({
+              occupiedTurnId: null,
+              id: resident!.id,
+            });
+            expect(
+              commands.mock.calls.filter(([command]) => command.operation === 'session.open').length
+            ).toBe(0);
+          }
+        } finally {
+          await admitted.cleanup();
+        }
+      }
+    } finally {
+      commands.mockRestore();
+      registration.mockRestore();
+      await native.restore();
+      closeTestCoreDb(workspaceDb);
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
   });
 });

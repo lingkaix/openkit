@@ -1,18 +1,24 @@
+// openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { prepareCommunicationOwner } from '../app.js';
 import { claimAttentionAttemptInDb, enqueueAttentionInDb } from '../notifications/attention.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { initializeTestCore } from '../test-support/store.js';
 import {
   observePublishedCommunicationAttention,
   sendCommunicationAttention,
 } from './communication-attention.js';
+import { communicationOwner } from './communication-owner.js';
 import { readCommunicationBinding } from './communication-pairing-native.js';
 import {
   applyCommunicationWriterCommand,
@@ -20,6 +26,12 @@ import {
   CommunicationWriterReplySchema,
 } from './communication-writer.js';
 import { configureOwnedSqlite } from './control-store.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { openCoreDb, serverStoragePath } from './db.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
 
 const now = Date.parse('2026-11-20T10:00:00.000Z');
 const userId = allocateEntityId('usr');
@@ -357,4 +369,71 @@ describe('communication Attention writer', () => {
       sqlite.prepare('SELECT count(*) FROM notification_delivery_attempts').pluck().get()
     ).toBe(0);
   });
+});
+
+it('replays a Communication Attention selector beyond the ordinary worker metadata limit', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-communication-')));
+  ensureLayout(root);
+  initializeTestCore(root);
+  const coreDb = openCoreDb(root);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const localUserId = ensureLocalUser(coreDb);
+  const writer = getControlStoreWorkerClient();
+  const corePath = coreDbPath(root);
+  await writer.open({
+    database: `core:${corePath}`,
+    path: corePath,
+    create: false,
+    initialize: 'core',
+    productOwner: { kind: 'server' },
+    dataRoot: root,
+  });
+  const kernel = writer.communicationKernel(coreDb);
+  const input = { coreDb, mode: 'local' as const };
+  expect(existsSync(serverStoragePath(root, 'communication'))).toBe(false);
+  await expect(writer.provisionServerOwner(root, communicationOwner)).resolves.toEqual({
+    state: 'ready',
+    owner: 'communication',
+  });
+  const bound = await prepareCommunicationOwner({ ...input, kernel });
+  if (bound.state !== 'ready') throw new Error(`Communication binding failed: ${bound.reason}`);
+  const binding = bound.value;
+  const reopen = () => prepareCommunicationOwner({ ...input, kernel });
+
+  const requestId = `apr_${'"\\\n\u0000\uFEFF😀'.repeat(110_000)}`;
+  expect(Buffer.byteLength(requestId)).toBeGreaterThan(1_048_576);
+  const selection = {
+    source: {
+      kind: 'approval-request' as const,
+      workspaceId: allocateEntityId('ws'),
+      threadId: allocateEntityId('th'),
+      requestId,
+    },
+    recipientUserId: localUserId,
+  };
+  const enqueue = (owner: typeof binding) =>
+    owner.withProducer(() => owner.owners.attention.enqueue(selection));
+  const [original, concurrent] = await Promise.all([enqueue(binding), enqueue(binding)]);
+  if (original.state !== 'ready' || original.value.state !== 'ready')
+    throw new Error('Expected the exact large Attention enqueue to be ready.');
+  if (concurrent.state !== 'ready' || concurrent.value.state !== 'ready')
+    throw new Error('Expected the exact concurrent enqueue to be ready.');
+  expect(original.value.value.id).toBe(concurrent.value.value.id);
+  expect(sha256CanonicalJson(original.value.value.source)).toBe(
+    sha256CanonicalJson(selection.source)
+  );
+  await writer.closeServerOwner(root, 'communication');
+  const again = await reopen();
+  if (again.state !== 'ready') throw new Error('Expected Communication to reopen.');
+  const replay = await enqueue(again.value);
+  if (replay.state !== 'ready' || replay.value.state !== 'ready')
+    throw new Error('Expected the exact large selector to replay.');
+  expect(replay.value.value.id).toBe(original.value.value.id);
+  expect(sha256CanonicalJson(replay.value.value.source)).toBe(
+    sha256CanonicalJson(selection.source)
+  );
 });

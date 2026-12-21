@@ -21,6 +21,7 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
   readAdmittedNanoHostNamed,
   readAdmittedResidentWorker,
@@ -49,6 +50,10 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import {
+  FakeWorkerGovernanceBackend,
+  interruptibleBackend,
+} from '../test-support/worker-governance-executor.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { interruptProductTurn } from '../turn-routes.js';
 import * as attempts from './execution-attempt-records.js';
@@ -878,5 +883,107 @@ describe('worker turn interrupt evidence and refusal boundaries', () => {
       await shutdownControlStoreWorkerClient();
       closeTestCoreDb(coreDb);
     }
+  });
+
+  it('interrupts a NanoHost Turn only through its materialized Harness session', async () => {
+    const coreDb = await createNativeFactoryCoreDb('openkit-interrupt-harness-only-');
+    createdRoots.push(coreDb.dataRoot);
+    try {
+      const workerControlGateway = new WorkerControlGateway({
+        now: () => '2026-08-12T00:00:00.000Z',
+      });
+      const owner = currentAdmittedTestNanoHostOwner(coreDb);
+      const runtime = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        ...(owner ? { nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }) } : {}),
+        readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot),
+        env: {},
+        workerControlGateway,
+      });
+      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+      const turn = await store.createTurn(
+        'ws_00000000-0000-7000-8000-000000000001',
+        'th_00000000-0000-7000-8000-000000000001',
+        'Interrupt the configured worker',
+        { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        null,
+        {
+          turnId: testEntityId('tu', 'turn_factory_interrupt'),
+          status: 'pending',
+          executorKind: 'worker',
+          agentId: 'agent_codex_host',
+        }
+      );
+      const launchId = testEntityId('launch', 'as_factory_interrupt');
+      const packageSnapshotId = 'aepsnap_factory_interrupt';
+      admitTestWorkerTurn(store, turn, launchId, {
+        environmentPackageSnapshotId: packageSnapshotId,
+        retainedStorage: {
+          storageRef: testEntityId('wst', turn.id),
+          workSlotRef: 'worker',
+          attachmentGeneration: 1,
+        },
+      });
+      const priorPackageSnapshotId = `${packageSnapshotId}_prior`;
+      const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
+      workerControlGateway.registerSession({
+        scope: {
+          launchId,
+          requestId: null,
+          threadId: turn.threadId,
+          turnId: turn.id,
+          workspaceId,
+        },
+        snapshotId: priorPackageSnapshotId,
+      } as AgentEnvironmentPackage);
+      workerControlGateway.registerSession({
+        scope: {
+          launchId,
+          requestId: null,
+          threadId: turn.threadId,
+          turnId: turn.id,
+          workspaceId,
+        },
+        snapshotId: packageSnapshotId,
+      } as AgentEnvironmentPackage);
+
+      await expect(
+        runtime.turnExecutor.interruptTurn(store, turn.id, {
+          requestId: 'req_factory_interrupt',
+        })
+      ).rejects.toThrow('Turn has no live worker attempt');
+
+      // No worker command queue exists to fall back to.
+      for (const snapshotId of [priorPackageSnapshotId, packageSnapshotId]) {
+        expect(workerControlGateway.getSessionSnapshot(snapshotId)).not.toHaveProperty('commands');
+      }
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+    }
+  });
+
+  it('advertises interrupts only with the worker-control gateway and a backend interrupt channel', () => {
+    const backend = new FakeWorkerGovernanceBackend();
+    const interruptible = interruptibleBackend();
+    const withoutGateway = new WorkerGovernanceTurnExecutor({
+      now: () => new Date().toISOString(),
+      backend: interruptible,
+    });
+    const withoutChannel = new WorkerGovernanceTurnExecutor({
+      now: () => new Date().toISOString(),
+      backend,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    const withBoth = new WorkerGovernanceTurnExecutor({
+      now: () => new Date().toISOString(),
+      backend: interruptible,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+
+    expect(withoutGateway.capabilities.interrupts).toBe(false);
+    expect(withoutChannel.capabilities.interrupts).toBe(false);
+    expect(withBoth.capabilities.interrupts).toBe(true);
   });
 });

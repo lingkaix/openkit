@@ -26,6 +26,7 @@ import {
 import { commandRequestExpiresAt, commandRequestKey, FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type * as attemptActionOwners from '../scheduler-records.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
@@ -36,13 +37,18 @@ import {
   currentAdmittedTestNanoHostOwner,
   readAdmittedBackendSession,
   readAdmittedNanoHostNamed,
+  readAdmittedResidentEvidenceSnapshot,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
-import { createDemoWorkspaceForUser } from '../test-support/demo-store.js';
+import {
+  createDemoStore,
+  createDemoWorkspaceForUser,
+  DEMO_WORKSPACE_ID,
+} from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -55,6 +61,12 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import {
+  admitFactoryNativeEnvironment,
+  createNativeFactoryCoreDb,
+  publishFactoryAdmission,
+  readFactoryStorageBinding,
+} from '../test-support/native-factory-admission.js';
 import {
   createNativeTaskAdmissionFixture,
   publishNativeTaskFixturePolicy,
@@ -82,6 +94,7 @@ import {
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import * as harnessRecords from './nanohost-harness.js';
 import type {
   NanoHostSessionDispatch,
@@ -1146,4 +1159,352 @@ describe('worker resident supply replacement and resumed session.open proof', ()
     await expect(launch).rejects.toThrow('session.open result is incompatible');
     expect(recordedDigests).toEqual([]);
   });
+
+  // Four durable admissions need the same runner budget as adjacent lifecycle fixtures.
+  it('dispatches distinct Thread Sandboxes when OpenCode returns after DeepSeek eviction', async () => {
+    const coreDb = await createNativeFactoryCoreDb('openkit-supply-eviction-');
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+    const manifests = ['opencode', 'deepseek'].map(
+      (adapter) =>
+        createTestAgentSetup({
+          adapter,
+          agentId: `agent_${adapter}`,
+          requiredCapabilities: ['trusted-worker-inference-relay'],
+        }).manifest
+    );
+    for (const manifest of manifests) await admitFactoryNativeEnvironment(coreDb, manifest);
+    const readRuntimeConfig = () =>
+      createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        agentManifests: manifests,
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Thread eviction',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
+          },
+        ]),
+      });
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+    const commands: { operation: string; launchId: unknown }[] = [];
+    const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
+    const received = vi
+      .spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
+      .mockImplementation(async (command) => {
+        const wire = await accept(command);
+        commands.push({ operation: wire.operation, launchId: wire.body.launchId });
+        return wire;
+      });
+    try {
+      let previousSandbox: unknown;
+      let previousSession: string | undefined;
+      const sandboxIds: unknown[] = [];
+      for (const [index, agent] of [0, 1, 0, 1].entries()) {
+        const manifest = manifests[agent]!;
+        const thread = await store.createThread(workspaceId, `Replacement ${index}`);
+        const attemptId = testEntityId('attempt', `eviction_owner_${index}`);
+        const launchId = testEntityId('launch', `eviction_owner_${index}`);
+        const entry = await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          queueEntryId: `queue:${attemptId}`,
+          requestId: testEntityId('tu', `eviction_request_${index}`).slice(3),
+          requestedAgentId: manifest.id,
+          workspaceId,
+          threadId: thread.id,
+          turnId: testEntityId('tu', `eviction_turn_${index}`),
+          text: 'Complete a reusable Turn',
+          triggerActor: { kind: 'user', id: ownerUserId },
+        });
+        await publishFactoryAdmission(store, entry);
+        const before = native.effects.length;
+        const beforeCommands = commands.length;
+        const admitted = await native.admitTurn(entry, {
+          attemptId,
+          launchId,
+          candidateLaunchId: launchId,
+        });
+        try {
+          const start = [
+            { operation: 'session.open', launchId },
+            { operation: 'turn.start', launchId },
+          ];
+          expect(commands.slice(beforeCommands)).toEqual(
+            index === 0
+              ? start
+              : [{ operation: 'session.close', launchId: previousSession }, ...start]
+          );
+          previousSession = launchId;
+          const placement = native.effects.slice(before);
+          const physical = placement.filter(({ kind }) =>
+            ['bridge.close', 'sandbox.delete', 'sandbox.create'].includes(kind)
+          );
+          expect(physical.map(({ kind }) => kind)).toEqual(
+            index === 0 ? ['sandbox.create'] : ['bridge.close', 'sandbox.delete', 'sandbox.create']
+          );
+          if (index > 0) {
+            expect(physical[0]!.input.sandboxId).toBe(previousSandbox);
+            expect(physical[1]!.input.sandboxId).toBe(previousSandbox);
+            const retirement = placement.filter(
+              ({ kind, input }) =>
+                (kind === 'workspace.collect' && input.mode === 'capture') ||
+                [
+                  'bridge.close',
+                  'sandbox.delete',
+                  'image.acquire',
+                  'image.inspect',
+                  'sandbox.create',
+                ].includes(kind)
+            );
+            expect(retirement.map(({ kind }) => kind)).toEqual([
+              'workspace.collect',
+              'bridge.close',
+              'sandbox.delete',
+              'image.acquire',
+              'image.inspect',
+              'sandbox.create',
+            ]);
+          }
+          previousSandbox = physical.at(-1)!.input.sandboxId;
+          expect(previousSandbox).toEqual(expect.any(String));
+          expect(sandboxIds).not.toContain(previousSandbox);
+          sandboxIds.push(previousSandbox);
+          const beforeCloseout = native.effects.length;
+          const beforeInspection = commands.length;
+          await admitted.complete();
+          expect(commands.slice(beforeInspection)).toEqual([
+            { operation: 'session.inspect', launchId },
+          ]);
+          expect(store.getTurnById(entry.turnId).status).toBe('completed');
+          expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBe(launchId);
+          const closed = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+          expect(closed).toMatchObject({
+            phase: 'closed',
+            terminalCause: expect.any(String),
+            outcomeRef: `turn:${entry.turnId}:completed`,
+            fenceRef: expect.any(String),
+          });
+          expect(
+            native.effects.slice(beforeCloseout).some(({ kind }) => kind === 'sandbox.delete')
+          ).toBe(false);
+          const resident = await readAdmittedNanoHostNamed(coreDb, 'nanohost.resident-worker', [
+            entry,
+          ]);
+          expect(resident).toMatchObject({
+            id: launchId,
+            runId: attemptId,
+            state: 'claimed',
+            occupiedTurnId: null,
+          });
+          const snapshot = await readAdmittedResidentEvidenceSnapshot(coreDb, undefined);
+          const bindingRow = (snapshot.runtimeBindings as Array<Record<string, unknown>>).find(
+            (row) => row.launch_id === launchId && row.run_occurrence_id === attemptId
+          );
+          expect(bindingRow).toMatchObject({
+            participant_state: 'claimed',
+            cleanup_state: 'clean',
+            occupied_turn_id: null,
+            occupied_attempt_id: null,
+          });
+        } finally {
+          await admitted.cleanup();
+        }
+      }
+    } finally {
+      received.mockRestore();
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+      rmSync(coreDb.dataRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('retires the original writer after a refused warm member close without replay', async () => {
+    const coreDb = await createNativeFactoryCoreDb('openkit-supply-warm-close-');
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const ownerUserId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+    const thread = await store.createThread(workspaceId, 'Warm close fallback');
+    const models = ['openai/gpt-5.2', 'openai/gpt-5.4'];
+    let logicalModelId = models[0]!;
+    const readRuntimeConfig = () => {
+      const privateRoute = { providerProfileId: 'agent-openrouter', providerModel: logicalModelId };
+      return createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        agentManifests: [
+          createTestAgentSetup({
+            logicalModelId,
+            privateRoute,
+            imageRef: `sha256:${'a'.repeat(64)}`,
+            requiredCapabilities: ['trusted-worker-inference-relay'],
+          }).manifest,
+        ],
+        gatewayConfig: createTestGatewayConfig({ logicalModelId, privateRoute }),
+        providerRegistry: new ProviderRegistry([
+          { id: 'agent-openrouter', displayName: 'Warm close fallback', kind: 'local', models },
+        ]),
+      });
+    };
+    await admitFactoryNativeEnvironment(coreDb, readRuntimeConfig().agentManifests[0]!);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+    const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
+    const results = vi.spyOn(native.runtime, 'acceptNanoHostHarnessResult');
+    const enteredDelete = Promise.withResolvers<NanoHostSessionEffectRequest>();
+    const allowDelete = Promise.withResolvers<void>();
+    const stopExchange = native.sessionDispatch.objectExchange!;
+    const stopSandbox = stopExchange.stopSandboxObject.bind(stopExchange);
+    const holdDelete = vi
+      .spyOn(stopExchange, 'stopSandboxObject')
+      .mockImplementation(async (request) => {
+        const reply = await stopSandbox(request);
+        enteredDelete.resolve({
+          kind: 'sandbox.delete',
+          requestId: request.deleteRequestId,
+          input: {
+            incarnationId: request.incarnationId,
+            sandboxId: request.sandboxId,
+            originPhysicalEpoch: request.originPhysicalEpoch,
+          },
+        });
+        await allowDelete.promise;
+        return reply;
+      });
+    const joins: Array<() => Promise<void>> = [];
+    const admit = async (label: string) => {
+      const manifest = readRuntimeConfig().agentManifests[0]!;
+      await admitFactoryNativeEnvironment(coreDb, manifest);
+      const attemptId = testEntityId('attempt', `warm_close_fallback_${label}`);
+      const launchId = testEntityId('launch', `warm_close_fallback_${label}`);
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:${attemptId}`,
+        requestId: testEntityId('tu', `warm_close_fallback_request_${label}`).slice(3),
+        requestedAgentId: manifest.id,
+        workspaceId,
+        threadId: thread.id,
+        turnId: testEntityId('tu', `warm_close_fallback_turn_${label}`),
+        text: `Run ${label} with the selected model.`,
+        triggerActor: { kind: 'user', id: ownerUserId },
+      });
+      await publishFactoryAdmission(store, entry);
+      const admitted = await native.admitTurn(entry, {
+        attemptId,
+        launchId,
+        candidateLaunchId: launchId,
+      });
+      joins.push(admitted.cleanup);
+      return admitted;
+    };
+    let c: ReturnType<typeof admit> | undefined;
+    try {
+      const a = await admit('a');
+      await a.complete();
+      const anchor = (await readAdmittedBackendSession(coreDb, a.attempt.attemptId))!;
+      const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
+      const original = native.effects.find(({ kind }) => kind === 'sandbox.create')!;
+      const storage = (await readAdmittedNanoHostNamed(coreDb, 'nanohost.sandbox-storage', [
+        anchor.sandboxBindingRef,
+      ]))!;
+      const readResident = () =>
+        readAdmittedNanoHostNamed(coreDb, 'nanohost.resident-worker', [
+          { workspaceId, threadId: anchor.threadId },
+        ]);
+      const physical = () =>
+        native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind));
+      native.peerFaults.closeRefusal = 'conflict';
+      logicalModelId = models[1]!;
+      await expect(admit('b')).rejects.toThrow();
+      expect(physical()).toEqual([]);
+      expect(await readResident()).toMatchObject({
+        incarnationId,
+        state: 'closing',
+      });
+      native.peerFaults.closeRefusal = undefined;
+      logicalModelId = models[0]!;
+      c = admit('c');
+      const cut = await Promise.race([
+        enteredDelete.promise,
+        c.then(
+          () => 'admitted',
+          () => 'refused'
+        ),
+      ]);
+      if (typeof cut === 'string') throw new Error(`C ${cut} before the original physical Delete.`);
+      const close = commands.mock.calls
+        .map(([command]) => command)
+        .filter(({ operation }) => operation === 'session.close');
+      expect(close).toHaveLength(1);
+      expect(results.mock.calls.map(([result]) => result)).toContainEqual(
+        expect.objectContaining({
+          operationId: close[0]!.operationId,
+          disposition: 'refused',
+          body: { reasonCode: 'conflict' },
+        })
+      );
+      expect(
+        physical().map(({ kind, input }) => [kind, input.incarnationId, input.sandboxId])
+      ).toEqual([
+        ['bridge.close', incarnationId, original.input.sandboxId],
+        ['sandbox.delete', incarnationId, original.input.sandboxId],
+      ]);
+      expect(cut).toMatchObject({
+        kind: 'sandbox.delete',
+        input: { incarnationId, sandboxId: original.input.sandboxId },
+      });
+      expect(
+        (
+          await readAdmittedNanoHostNamed(coreDb, 'nanohost.close-sandbox', [
+            anchor.sandboxBindingRef,
+          ])
+        )?.drainState
+      ).toBe('draining');
+      expect(await readResident()).toMatchObject({
+        incarnationId,
+        state: 'closing',
+      });
+      expect(await readFactoryStorageBinding(coreDb, storage.storageRef)).toMatchObject({
+        state: 'attached',
+        attachmentGeneration: storage.attachmentGeneration,
+        currentSandboxBindingRef: anchor.sandboxBindingRef,
+      });
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      allowDelete.resolve();
+      const successor = await c;
+      expect(
+        await readAdmittedNanoHostNamed(coreDb, 'nanohost.disposed-unused', [
+          anchor.sandboxBindingRef,
+          anchor.attemptId,
+        ])
+      ).toBe(true);
+      expect(successor.attempt.disposition).toBe('accepted');
+      const creates = native.effects.filter(({ kind }) => kind === 'sandbox.create');
+      expect(creates).toHaveLength(2);
+      expect(creates[1]!.input.incarnationId).not.toBe(incarnationId);
+      expect(
+        physical().map(({ kind, input }) => [kind, input.incarnationId, input.sandboxId])
+      ).toEqual([
+        ['bridge.close', incarnationId, original.input.sandboxId],
+        ['sandbox.delete', incarnationId, original.input.sandboxId],
+      ]);
+      expect(
+        commands.mock.calls.filter(([command]) => command.operation === 'session.close')
+      ).toHaveLength(1);
+    } finally {
+      allowDelete.resolve();
+      await c?.catch(() => undefined);
+      for (const join of joins.reverse()) await join();
+      holdDelete.mockRestore();
+      results.mockRestore();
+      commands.mockRestore();
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+      rmSync(coreDb.dataRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

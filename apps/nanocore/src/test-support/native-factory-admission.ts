@@ -8,8 +8,10 @@ import {
 } from '@openkit/config-schema';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { commandRequestExpiresAt, commandRequestKey, type FsStore } from '../lib/store.js';
+import type { ExecutionBackend } from '../runtime/execution-backend.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
+import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { workerStorageDefaultWorkSlotRef } from '../runtime/worker-storage-bindings.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
@@ -263,6 +265,23 @@ export function cloneFactoryDataRoot(source: string, prefix = 'openkit-native-fa
   rmSync(dest, { recursive: true, force: true });
   cpSync(source, dest, { recursive: true });
   return dest;
+}
+
+/** Narrows a public ExecutionBackend to WorkerGovernanceBackend after verifying its runtime methods. */
+export function requireWorkerGovernanceBackend(
+  backend: ExecutionBackend | null | undefined
+): WorkerGovernanceBackend {
+  if (
+    !backend ||
+    typeof (backend as Partial<WorkerGovernanceBackend>).planSession !== 'function' ||
+    typeof (backend as Partial<WorkerGovernanceBackend>).materialize !== 'function' ||
+    typeof (backend as Partial<WorkerGovernanceBackend>).collectWorkspaceChanges !== 'function' ||
+    typeof (backend as Partial<WorkerGovernanceBackend>).cleanupSession !== 'function' ||
+    typeof (backend as Partial<WorkerGovernanceBackend>).prepareHarnessContinuity !== 'function'
+  ) {
+    throw new Error('Expected WorkerGovernanceBackend on turnExecutor.executionBackend.');
+  }
+  return backend as WorkerGovernanceBackend;
 }
 
 /** Builds the outside log the next cold runtime must already contain. */

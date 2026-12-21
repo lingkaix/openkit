@@ -4,7 +4,7 @@ import { relative, sep } from 'node:path';
 
 const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', import.meta.url)));
 export const nanoCorePartitionCount = 12;
-export const nanoCoreSoloFiles = Object.freeze(['src/runtime/turn-executor-factory.test.ts']);
+export const nanoCoreSoloFiles = Object.freeze([]);
 
 // Only these single-case files move from CI coverage partitions to the serial latency job.
 export const nanoCoreLatencyFiles = Object.freeze([
@@ -44,10 +44,10 @@ function requiredFile(files, root, path) {
   return matches[0];
 }
 
-/** Keep the indivisible floor file alone, then balance every other discovered file once. */
-function nanoCorePartitions(files, root, count, duration) {
-  const solo = nanoCoreSoloFiles.map((path) => requiredFile(files, root, path));
-  const fixed = new Set(nanoCoreSoloFiles);
+/** Keep any configured solo floor files alone, then balance every other discovered file once. */
+export function nanoCorePartitions(files, root, count, duration, soloPaths = nanoCoreSoloFiles) {
+  const solo = soloPaths.map((path) => requiredFile(files, root, path));
+  const fixed = new Set(soloPaths);
   const ordinary = files.filter((file) => !fixed.has(modulePath(root, file)));
   return [...solo.map((file) => [file]), ...balanceFiles(ordinary, count - solo.length, duration)];
 }

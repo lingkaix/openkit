@@ -1,7 +1,27 @@
+import { rmSync } from 'node:fs';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { loadRuntimeConfig } from '../config/runtime-config.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  testNanoHostRecoveryJoins,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import {
+  createNativeFactoryCoreDb,
+  requireWorkerGovernanceBackend,
+} from '../test-support/native-factory-admission.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { TEST_NANOHOST_PHYSICAL_EPOCH } from '../test-support/stock-nanohost-peer.js';
+import { closeTestCoreDb } from '../test-support/store.js';
 import { nanoHostSandboxCompatibilityKey } from './nanohost-compatibility.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
+import { WorkerControlGateway } from './worker-control-gateway.js';
+import { openShellFilesystemGrantsFromPackagePolicy } from './worker-governance-backend.js';
+import { workerStorageDefaultWorkSlotRef } from './worker-storage-bindings.js';
 
 const packageFor = (
   turnId: string,
@@ -189,5 +209,101 @@ describe('Sandbox compatibility with unprovable required inputs', () => {
     next.workspace.inputs[0]!.source.pathRef =
       `threads/${next.scope.threadId}/turns/${next.scope.turnId}/context-package`;
     expect(nanoHostSandboxCompatibilityKey(first)).toBe(nanoHostSandboxCompatibilityKey(next));
+  });
+
+  it('isolates unproved co-residency while retaining static inputs and private Context namespaces', async () => {
+    const coreDb = await createNativeFactoryCoreDb('openkit-nanohost-compat-');
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+      rmSync(coreDb.dataRoot, { recursive: true, force: true });
+    });
+    await recordTestNativeRuntimeTarget(coreDb, 'target_factory_compatibility', {
+      identityId: 'identity_factory_compatibility',
+      deploymentId: 'deployment_factory_compatibility',
+      physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+    });
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    const runtime = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb,
+      ...(owner ? { nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }) } : {}),
+      readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot),
+      env: {},
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    const backend = requireWorkerGovernanceBackend(runtime.turnExecutor.executionBackend);
+    const plannedPackageFor = (
+      turnId: string,
+      overrides: {
+        readonly actorId?: string;
+        readonly mountLabel?: string;
+        readonly sensitivity?: string;
+      } = {}
+    ): AgentEnvironmentPackage => {
+      const pkg = packageFor(turnId, overrides);
+      return {
+        ...pkg,
+        extensions: {
+          ...pkg.extensions,
+          openkit: {
+            workerStorage: {
+              workSlotRef: workerStorageDefaultWorkSlotRef(
+                'ws_00000000-0000-7b28-a22f-e9264be03c98',
+                `${testEntityId('th', `thread-${turnId}`)}`
+              ),
+            },
+          },
+        },
+      } as AgentEnvironmentPackage;
+    };
+    const planFor = async (environmentPackage: AgentEnvironmentPackage) =>
+      (await backend.planSession(environmentPackage)).backendSessionId;
+    const keyFor = async (environmentPackage: AgentEnvironmentPackage) =>
+      nanoHostIncarnationIdFromBackendSessionId(await planFor(environmentPackage));
+    const baselinePackage = plannedPackageFor('a');
+    const baseline = await keyFor(baselinePackage);
+
+    expect(await keyFor(plannedPackageFor('b'))).not.toBe(baseline);
+    expect(await planFor(plannedPackageFor('b'))).not.toBe(await planFor(baselinePackage));
+    expect(
+      await keyFor(plannedPackageFor('a', { actorId: 'usr_00000000-0000-7de9-993f-8088d6e797b7' }))
+    ).not.toBe(baseline);
+    expect(await keyFor(plannedPackageFor('a', { mountLabel: 'secondary' }))).not.toBe(baseline);
+    expect(await keyFor(plannedPackageFor('a', { sensitivity: 'restricted' }))).not.toBe(baseline);
+    expect(
+      await keyFor({ ...baselinePackage, resources: { cpu: { limitMillicores: 1000 } } })
+    ).not.toBe(baseline);
+    expect(
+      await keyFor({
+        ...baselinePackage,
+        runtime: { ...baselinePackage.runtime, process: { user: 'worker' } },
+      })
+    ).not.toBe(baseline);
+
+    expect(openShellFilesystemGrantsFromPackagePolicy(baselinePackage)).toEqual([
+      { access: 'read-only', path: '/openkit/sessions' },
+    ]);
+    for (const change of [
+      (value: AgentEnvironmentPackage) => {
+        value.policy.filesystem!.rules[0] = {
+          access: 'read-only',
+          id: 'other-rule',
+          workerPath: value.workspace.inputs[0]!.target,
+        };
+      },
+      (value: AgentEnvironmentPackage) => {
+        value.workspace.generatedFiles[0]!.target = value.workspace.inputs[0]!.target;
+      },
+      (value: AgentEnvironmentPackage) => {
+        value.workspace.inputs[0]!.source.pathRef = `other/${value.scope.turnId}`;
+      },
+    ]) {
+      const first = plannedPackageFor('a');
+      const second = plannedPackageFor('b');
+      change(first);
+      change(second);
+      expect(await keyFor(first)).not.toBe(await keyFor(second));
+    }
   });
 });

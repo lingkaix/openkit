@@ -4,13 +4,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalJsonText } from '@openkit/protocol';
+import { Worker } from 'node:worker_threads';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { prepareNanoHostOwner } from '../app.js';
 import {
+  inspectCoreHarnessConsumption,
   readCoreHarnessConsumption,
   recordCoreHarnessConsumption,
 } from '../runtime/core-journal-records.js';
@@ -38,8 +41,18 @@ import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { setTestNanoHostSandboxSlots } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import { openCoreDb } from './db.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { openCoreDb, openCoreReadDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import { postedCommand } from './test-support/control-store-pool.fixture.js';
+import { readNanoHostHarnessInstanceIds } from './test-support/control-store-worker-client.fixture.js';
+import {
+  nanoHostReady,
+  nanoHostTarget,
+  nanoHostUnknownKernel,
+  nanoHostWorkerFixture,
+  prepareNanoHostTarget,
+} from './test-support/nanohost-worker-client.fixture.js';
 
 const timestamp = '2026-11-20T00:00:00.000Z';
 const physicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
@@ -667,4 +680,234 @@ it('8-05b: unretained Host and Workspace references do not release the original 
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ launchId: session.launchId });
   });
+});
+
+function seedReadyNanoHostSandbox(
+  path: string,
+  epoch: string,
+  fixture: { id: string; binding: string; integration: string }
+) {
+  const native = new Database(path, { fileMustExist: true });
+  try {
+    expect(
+      native
+        .prepare(`INSERT INTO sandbox_runtime_records (
+    sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+    sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+    max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
+    drain_state, cleanup_state, created_at, updated_at, idle_expires_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared-worker',
+    2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?, ?)`)
+        .run(
+          fixture.id,
+          nanoHostTarget.targetId,
+          epoch,
+          fixture.binding,
+          fixture.integration,
+          'd'.repeat(64),
+          `sha256:${'c'.repeat(64)}`,
+          nanoHostReady.observedAt,
+          nanoHostReady.observedAt,
+          '2026-11-21T00:05:00.000Z'
+        ).changes
+    ).toBe(1);
+  } finally {
+    native.close();
+  }
+}
+
+it('lets exact RuntimeTarget and Harness polls proceed while completion awaits serving FULL', async () => {
+  const f = await nanoHostWorkerFixture();
+  for (const target of [nanoHostTarget, nanoHostReady]) {
+    const original = await prepareNanoHostTarget(f.owner, target);
+    await expect(
+      f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, original)
+    ).resolves.toMatchObject({
+      state: 'ready',
+    });
+  }
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
+  onTestFinished(() => posted.mockRestore());
+  const poll = () =>
+    f.owner.harnessTurnLifecycle.dispatch({
+      sandboxIntegrationBindingRef: 'sandbox-integration',
+    });
+  seedReadyNanoHostSandbox(f.path, nanoHostReady.physicalEpoch, {
+    id: 'sandbox-original',
+    binding: 'sandbox-binding',
+    integration: 'sandbox-integration',
+  });
+  const completed = vi.fn();
+  const pause = getCoreWriteTestSeams().pauseWorkerAt('after-commit-before-reply', {
+    databaseKey: f.database,
+    operation: 'nanohost-owner',
+  });
+  onTestFinished(() => pause.disarm());
+  const writing = f.owner.harnessLifecycle({
+    kind: 'runtime.create',
+    adapterId: 'codex',
+    adapterVersion: 'fixture',
+    harnessBindingRef: 'harness-binding',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    harnessInstanceId: 'harness-original',
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    originPhysicalEpoch: nanoHostReady.physicalEpoch,
+    runtimeTargetId: nanoHostTarget.targetId,
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxCompatibilityKey: 'd'.repeat(64),
+    sandboxIntegrationBindingRef: 'sandbox-integration',
+    sandboxRuntimeId: 'sandbox-original',
+    timestamp: nanoHostTarget.observedAt,
+  });
+  const observed = writing.then(completed);
+  try {
+    await Promise.race([pause.reached, observed]);
+    expect(completed).not.toHaveBeenCalled();
+    await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
+      state: 'ready',
+      value: { connectionGeneration: 1, ready: true },
+    });
+    expect(readNanoHostHarnessInstanceIds(f.path)).toEqual(['harness-original']);
+    await expect(poll()).resolves.toBeNull();
+    expect(completed).not.toHaveBeenCalled();
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+  await expect(writing).resolves.toBeUndefined();
+  await observed;
+  expect(completed).toHaveBeenCalledTimes(1);
+  await expect(poll()).resolves.toBeNull();
+  expect(posted.mock.calls.map(([frame]) => postedCommand(frame))).not.toContainEqual(
+    expect.objectContaining({
+      operation: 'nanohost-owner',
+      mutation: expect.objectContaining({
+        kind: 'harness-turn-lifecycle',
+        input: expect.objectContaining({ kind: 'operation.dispatch' }),
+      }),
+    })
+  );
+});
+
+it('commits the original Core idle close receipt before the Native FULL acknowledgement', async () => {
+  const f = await nanoHostWorkerFixture();
+  const core = openCoreReadDb(f.root);
+  try {
+    await f.writer.closeServerOwner(f.root, 'nanohost');
+    const selected = await prepareNanoHostOwner(core, f.serving);
+    if (selected.state !== 'ready') throw new Error('Expected the admitted NanoHost owner.');
+    const { owner } = selected.value;
+    const { harnessTurnLifecycle: lifecycle } = owner;
+    for (const target of [nanoHostTarget, nanoHostReady]) {
+      const original = await prepareNanoHostTarget(owner, target);
+      await expect(
+        owner.transitionRuntimeTarget(nanoHostUnknownKernel, original)
+      ).resolves.toMatchObject({ state: 'ready' });
+    }
+
+    const now = new Date().toISOString();
+    const harnessBindingRef = 'idle-close-harness-binding';
+    const harnessInstanceId = 'idle-close-harness';
+    const sandboxIntegrationBindingRef = 'idle-close-integration';
+    seedReadyNanoHostSandbox(f.path, nanoHostReady.physicalEpoch, {
+      id: 'idle-close-sandbox',
+      binding: 'idle-close-sandbox-binding',
+      integration: sandboxIntegrationBindingRef,
+    });
+    await owner.harnessLifecycle({
+      kind: 'runtime.create',
+      adapterId: 'codex',
+      adapterVersion: 'fixture',
+      harnessBindingRef,
+      harnessCompatibilityKey: 'b'.repeat(64),
+      harnessInstanceId,
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      originPhysicalEpoch: nanoHostReady.physicalEpoch,
+      runtimeTargetId: nanoHostTarget.targetId,
+      sandboxBindingRef: 'idle-close-sandbox-binding',
+      sandboxCompatibilityKey: 'd'.repeat(64),
+      sandboxIntegrationBindingRef,
+      sandboxRuntimeId: 'idle-close-sandbox',
+      timestamp: now,
+    });
+    const consumer = {
+      workspaceId: allocateEntityId('ws'),
+      threadId: allocateEntityId('th'),
+      launchId: allocateEntityId('launch'),
+      harnessHandleId: 'idle-close-agent-session',
+    };
+    await owner.harnessLifecycle({
+      kind: 'session-binding.open',
+      ...consumer,
+      bindingCompatibilityKey: 'e'.repeat(64),
+      effectiveSetupGeneration: 1,
+      harnessInstanceId,
+      timestamp: now,
+    });
+    const request = {
+      harnessInstanceId,
+      operation: 'session.close' as const,
+      body: {
+        launchId: consumer.launchId,
+        harnessHandleId: consumer.harnessHandleId,
+      },
+      timestamp: now,
+    };
+    const slot = await owner.readSnapshot('nanohost.core-harness-slot', [
+      harnessSlotRequest(request),
+    ]);
+    if (slot.state !== 'ready') throw new Error('Expected the original idle close.');
+    const prepared = prepareNanoHostHarnessOperation(request, slot.value);
+    await lifecycle.queue({ ...request, prepared });
+    const dispatched = await lifecycle.dispatch({ sandboxIntegrationBindingRef });
+    expect(dispatched).toMatchObject({ operation: 'session.close' });
+    if (!dispatched) throw new Error('Expected the original idle close dispatch.');
+    const result = {
+      schemaVersion: 2 as const,
+      harnessInstanceId,
+      operationId: dispatched.operationId,
+      sequence: dispatched.sequence,
+      disposition: 'succeeded' as const,
+      body: { state: 'closed', privateState: 'absent', childState: 'absent' },
+    };
+    const key = {
+      harnessBindingRef,
+      operationId: result.operationId,
+      sequence: result.sequence,
+      resultFingerprint: sha256CanonicalJson(result),
+    };
+    const settlementInput = { sandboxIntegrationBindingRef, timestamp: now, result };
+    expect(inspectCoreHarnessConsumption(core, key)).toBeNull();
+
+    const pause = getCoreWriteTestSeams().pauseWorkerAt('after-commit-before-reply', {
+      databaseKey: f.database,
+      operation: 'nanohost-owner',
+    });
+    onTestFinished(() => pause.disarm());
+    const settlement = lifecycle.settle(settlementInput);
+    // An unexpected refusal must still release the Native pause handle.
+    void settlement.catch(() => undefined);
+    const receipt = { consumer: canonicalJsonText(consumer), acknowledgedAt: now };
+    try {
+      await pause.reached;
+      expect(inspectCoreHarnessConsumption(core, key)).toEqual(receipt);
+    } finally {
+      pause.release();
+      pause.disarm();
+    }
+    await expect(settlement).resolves.toBe('settled');
+    const replayClock = new Date(Date.parse(now) + 1000).toISOString();
+    await expect(lifecycle.settle({ ...settlementInput, timestamp: replayClock })).resolves.toBe(
+      'replayed'
+    );
+    await lifecycle.acknowledge({
+      result,
+      harnessBindingRef,
+      consumerReceipt: receipt.consumer,
+      timestamp: replayClock,
+    });
+    expect(inspectCoreHarnessConsumption(core, key)).toEqual(receipt);
+  } finally {
+    core.sqlite.close();
+  }
 });

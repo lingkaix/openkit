@@ -4,15 +4,26 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Worker as NativeWorker } from 'node:worker_threads';
 import { Worker } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
+  readNanoHostEpochFenceRecord,
+  vaultEpochMayAuthorizeWriter,
+} from './command-request-records.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { openCoreDb, openCoreReadDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import {
   fenceNanoHostEpochBeforeSuccessor,
+  type NanoHostRuntimeTargetEpochKernel,
   prepareNanoHostEpochInvalidation,
   transitionNanoHostRuntimeTarget,
   vaultEpochFenceOccurrence,
@@ -22,7 +33,23 @@ import type {
   NanoHostEpochReceipt,
   NanoHostStore,
 } from './nanohost-port.js';
-import { type StorageResult, storageRequestId } from './storage-owner.js';
+import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
+import { type StorageResult, storageReceipt, storageRequestId } from './storage-owner.js';
+import { postedCommand, trackPostedWorkers } from './test-support/control-store-pool.fixture.js';
+import {
+  nanoHostAck,
+  nanoHostHeld,
+  nanoHostIntent,
+  nanoHostKernelHeld,
+  nanoHostPlacement,
+  nanoHostReaders,
+  nanoHostReady,
+  nanoHostReceipt,
+  nanoHostTarget,
+  nanoHostUnknownKernel,
+  nanoHostWorkerFixture,
+  prepareNanoHostTarget,
+} from './test-support/nanohost-worker-client.fixture.js';
 
 /** Stock canonical physical Epochs. Same vectors as the native environment and S6 witnesses. */
 const EPOCH_B = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
@@ -1401,5 +1428,575 @@ describe('native no-Turn epoch fence', () => {
     } finally {
       await worker.terminate();
     }
+  });
+});
+
+// TARGET-FREEZE-1211 D1/H1: Core restart detaches the transport without retiring an Online Host.
+function seedReadySandbox(
+  path: string,
+  epoch: string,
+  fixture?: { id: string; binding: string; integration: string }
+) {
+  const id = fixture?.id ?? allocateEntityId('sbxi');
+  const native = new Database(path, { fileMustExist: true });
+  try {
+    expect(
+      native
+        .prepare(`INSERT INTO sandbox_runtime_records (
+    sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+    sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+    max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
+    drain_state, cleanup_state, created_at, updated_at, idle_expires_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared-worker',
+    2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?, ?)`)
+        .run(
+          id,
+          nanoHostTarget.targetId,
+          epoch,
+          fixture?.binding ?? `binding-${id}`,
+          fixture?.integration ?? `integration-${id}`,
+          'd'.repeat(64),
+          `sha256:${'c'.repeat(64)}`,
+          nanoHostReady.observedAt,
+          nanoHostReady.observedAt,
+          '2026-11-21T00:05:00.000Z'
+        ).changes
+    ).toBe(1);
+  } finally {
+    native.close();
+  }
+  return id;
+}
+
+function observeRestart(path: string, epoch: string, id: string) {
+  const read = () => {
+    const db = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      return {
+        host: db
+          .prepare(
+            'SELECT physical_epoch,lifecycle_state,ready,reattach_pending FROM nanohost_runtime_targets WHERE target_id=?'
+          )
+          .get(nanoHostTarget.targetId),
+        sandbox: db
+          .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+          .get(id),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const before = read();
+  const online = { physical_epoch: epoch, lifecycle_state: 'Online' };
+  expect(before.host).toMatchObject({ ...online, ready: 1 });
+  expect(before.sandbox).toMatchObject({
+    lifecycle_state: 'open',
+    origin_physical_epoch: epoch,
+    runtime_target_id: nanoHostTarget.targetId,
+  });
+  return () =>
+    expect(read()).toEqual({
+      host: { ...online, ready: 0, reattach_pending: 1 },
+      sandbox: before.sandbox,
+    });
+}
+
+describe('NanoHost owner worker epoch invalidation', () => {
+  it('keeps the Online Host and Sandbox without a fence receipt on Core-only restart', async () => {
+    const f = await nanoHostWorkerFixture();
+    const core = openCoreReadDb(f.root);
+    try {
+      const kernel = f.writer.nanoHostEpochKernel(core);
+      const deploymentId = readDataRootLayoutMarker(f.root).deploymentId;
+      const allocation = await prepareNanoHostTarget(f.owner, { ...nanoHostTarget, deploymentId });
+      await expect(f.owner.transitionRuntimeTarget(kernel, allocation)).resolves.toMatchObject({
+        state: 'ready',
+        value: { connectionGeneration: 1, ready: false },
+      });
+      const readiness = await prepareNanoHostTarget(f.owner, { ...nanoHostReady, deploymentId });
+      await expect(f.owner.transitionRuntimeTarget(kernel, readiness)).resolves.toMatchObject({
+        state: 'ready',
+        value: { connectionGeneration: 1, ready: true },
+      });
+
+      const placement = { ...nanoHostPlacement, deploymentId };
+      await expect(kernel.reserveHolderIntent(placement)).resolves.toEqual(nanoHostKernelHeld);
+
+      const id = seedReadySandbox(f.path, nanoHostReady.physicalEpoch);
+      const assertUnchanged = observeRestart(f.path, nanoHostReady.physicalEpoch, id);
+      const restart = await prepareNanoHostTarget(f.owner, {
+        kind: 'restart',
+        observedAt: '2026-11-21T00:00:01.000Z',
+      });
+      expect(restart.retirement).toBeNull();
+      const reserveHolderIntent = vi.fn(kernel.reserveHolderIntent);
+      const checked = { ...kernel, reserveHolderIntent };
+      const closed = await f.owner.transitionRuntimeTarget(checked, restart);
+      expect(closed).toMatchObject({ state: 'ready', value: { ready: false } });
+      assertUnchanged();
+      await expect(f.owner.transitionRuntimeTarget(checked, restart)).resolves.toEqual(closed);
+      assertUnchanged();
+      expect(reserveHolderIntent).not.toHaveBeenCalled();
+      const requestId = storageRequestId(vaultEpochFenceOccurrence(placement));
+      expect(await f.owner.readEpochInvalidation(requestId)).toEqual({
+        state: 'ready',
+        value: null,
+      });
+      await f.writer.closeServerOwner(f.root, 'nanohost');
+      expect(
+        core.sqlite
+          .prepare(
+            "SELECT count(*) FROM idempotency_requests WHERE command_name='fence-vault-epoch'"
+          )
+          .pluck()
+          .get()
+      ).toBe(0);
+    } finally {
+      core.sqlite.close();
+    }
+  });
+
+  it.each([
+    'same Epoch',
+    'new Epoch',
+    'foreign holder',
+    'covered pending',
+    'covered active',
+    'overlap',
+  ] as const)(
+    'applies the real restart twice (%s)',
+    async (cut) => {
+      const f = await nanoHostWorkerFixture();
+      const core = openCoreReadDb(f.root);
+      try {
+        const kernel = f.writer.nanoHostEpochKernel(core);
+        const deploymentId = readDataRootLayoutMarker(f.root).deploymentId;
+        const target = { ...nanoHostTarget, deploymentId };
+        const first = { ...nanoHostReady, deploymentId };
+        const second = {
+          ...first,
+          observedAt: '2026-11-21T00:05:02.000Z',
+          connectionGeneration: 2,
+          physicalEpoch:
+            cut === 'new Epoch'
+              ? 'hepoch_019af584-0001-7abc-8123-456789abcdef'
+              : first.physicalEpoch,
+        };
+        let owner = f.owner;
+        const transition = async (input: ControlRuntimeTargetInput) =>
+          owner.transitionRuntimeTarget(kernel, await prepareNanoHostTarget(owner, input));
+        const restart = async (epoch: string, sandboxId: string, observedAt: string) => {
+          const assertUnchanged = observeRestart(f.path, epoch, sandboxId);
+          await f.writer.closeServerOwner(f.root, 'nanohost');
+          const reopened = await f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving);
+          if (reopened.state !== 'ready') throw new Error('Expected the reopened Native owner.');
+          owner = reopened.value;
+          const prepared = await prepareNanoHostTarget(owner, { kind: 'restart', observedAt });
+          expect(prepared.retirement).toBeNull();
+          const result = await owner.transitionRuntimeTarget(kernel, prepared);
+          assertUnchanged();
+          return result;
+        };
+        const snapshots = () =>
+          core.sqlite
+            .prepare(`SELECT request_key, response_json FROM idempotency_requests
+          WHERE command_name='fence-vault-epoch' ORDER BY request_key`)
+            .all();
+        const original = { ...nanoHostPlacement, deploymentId };
+        const originalHolder = allocateEntityId('vault');
+        const writerAt = (
+          holder: string,
+          state: 'pending' | 'active' | 'fenced',
+          generation: string
+        ) =>
+          JSON.stringify({
+            schemaVersion: 1,
+            mode: 'gateway',
+            generation: 1,
+            holder,
+            state,
+            placement: { ...original, generation },
+          });
+        const fixtureCore = <T>(apply: (db: ReturnType<typeof openCoreDb>) => T): T => {
+          const writable = openCoreDb(f.root);
+          try {
+            return writable.sqlite.transaction(() => apply(writable)).immediate();
+          } finally {
+            writable.sqlite.close();
+          }
+        };
+        const insertWriter = (id: string, json: string) =>
+          fixtureCore(
+            (db) =>
+              db.sqlite
+                .prepare(`INSERT INTO vault_references
+            (reference_id, owner_scope, display_name, secret_kind, backend_kind, status, current_version, created_at, updated_at, credential_writer_json)
+            VALUES (?, 'server', 'Epoch fixture holder', 'provider-api-key', 'encrypted-file', 'active', 1, ?, ?, ?)`)
+                .run(id, first.observedAt, first.observedAt, json).changes
+          );
+        expect(
+          insertWriter(originalHolder, writerAt('held-by-original-fence', 'pending', '1'))
+        ).toBe(1);
+        await expect(transition(target)).resolves.toMatchObject({ state: 'ready' });
+        await expect(transition(first)).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        const originalId = seedReadySandbox(f.path, first.physicalEpoch);
+        await expect(
+          restart(first.physicalEpoch, originalId, first.observedAt)
+        ).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
+        const retained = snapshots();
+        expect(retained).toHaveLength(0);
+        expect(vaultEpochMayAuthorizeWriter(core, original)).toBe(false);
+        expect(vaultEpochMayAuthorizeWriter(core, { ...original, generation: '2' })).toBe(false);
+        if (cut === 'new Epoch') {
+          // Retire the first Epoch by a real H1 trigger before admitting the replacement.
+          await expect(
+            transition({
+              kind: 'lease-expired',
+              targetId: target.targetId,
+              observedAt: '2026-11-21T00:05:00.000Z',
+            })
+          ).resolves.toMatchObject({
+            state: 'ready',
+            value: { ready: false, physicalEpoch: null, connectionGeneration: 1 },
+          });
+        }
+        await expect(
+          transition({ ...target, observedAt: '2026-11-21T00:05:01.000Z' })
+        ).resolves.toMatchObject({
+          state: 'ready',
+          value: { connectionGeneration: 2 },
+        });
+        const attached = { freshEmpty: false, liveSandboxes: [originalId], liveMounts: [] };
+        await expect(
+          transition(cut === 'new Epoch' ? second : { ...second, ...attached })
+        ).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        if (cut === 'foreign holder') {
+          // An already-fenced row on another generation still belongs to the census.
+          expect(
+            insertWriter(
+              allocateEntityId('vault'),
+              writerAt('fixture-uncovered-holder', 'fenced', '7')
+            )
+          ).toBe(1);
+        } else if (cut === 'covered pending' || cut === 'covered active') {
+          const state = cut === 'covered pending' ? 'pending' : 'active';
+          expect(
+            fixtureCore(
+              (db) =>
+                db.sqlite
+                  .prepare(
+                    'UPDATE vault_references SET credential_writer_json=? WHERE reference_id=?'
+                  )
+                  .run(writerAt('held-by-original-fence', state, '1'), originalHolder).changes
+            )
+          ).toBe(1);
+        } else if (cut === 'overlap') {
+          const occurrence = vaultEpochFenceOccurrence({ ...original, generation: '2' });
+          const subject = {
+            runtimeTargetId: original.runtimeTargetId,
+            physicalEpoch: original.physicalEpoch,
+            holderReceiptIds: [],
+          };
+          const intent = {
+            ...occurrence,
+            requestId: storageRequestId(occurrence),
+            expectedGeneration: '2',
+            target: subject,
+            inputDigest: sha256CanonicalJson(subject),
+          };
+          fixtureCore((db) => {
+            db.sqlite
+              .prepare(`INSERT INTO idempotency_requests
+              (schema_version, request_key, command_name, request_id, scope_json, input_hash,
+               response_kind, response_id, response_json, created_at, expires_at)
+              VALUES (1, ?, 'fence-vault-epoch', ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, ?, ?, NULL)`)
+              .run(
+                intent.requestId,
+                intent.requestId,
+                intent.inputDigest,
+                original.runtimeTargetId,
+                JSON.stringify({ state: 'reserved', intent }),
+                first.observedAt
+              );
+            expect(readNanoHostEpochFenceRecord(db, intent.requestId)).toEqual({
+              state: 'reserved',
+              intent,
+            });
+          });
+        }
+        const beforeClose = snapshots();
+        expect(beforeClose).toHaveLength(cut === 'new Epoch' || cut === 'overlap' ? 1 : 0);
+        const currentId =
+          cut === 'new Epoch' ? seedReadySandbox(f.path, second.physicalEpoch) : originalId;
+        const closed = await restart(second.physicalEpoch, currentId, second.observedAt);
+        expect(closed).toMatchObject({
+          state: 'ready',
+          value: { ready: false, connectionGeneration: 2 },
+        });
+        await expect(owner.readRuntimeTarget(target.targetId)).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: false, connectionGeneration: 2 },
+        });
+        expect(snapshots()).toEqual(beforeClose);
+        await expect(
+          transition({ ...target, observedAt: second.observedAt })
+        ).resolves.toMatchObject({
+          state: 'ready',
+          value: { connectionGeneration: 3 },
+        });
+        await expect(
+          transition({
+            ...second,
+            ...attached,
+            liveSandboxes: [currentId],
+            connectionGeneration: 3,
+          })
+        ).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        expect(vaultEpochMayAuthorizeWriter(core, { ...original, generation: '3' })).toBe(false);
+      } finally {
+        core.sqlite.close();
+      }
+    },
+    90_000
+  );
+
+  it('holds a live epoch until exact applied coverage and rejects retired storage and target generations', async () => {
+    const f = await nanoHostWorkerFixture();
+    const firstAllocation = await prepareNanoHostTarget(f.owner, nanoHostTarget);
+    const postMessage = Worker.prototype.postMessage;
+    const posted = vi.spyOn(Worker.prototype, 'postMessage');
+    let first: Awaited<ReturnType<typeof f.owner.transitionRuntimeTarget>>;
+    try {
+      // A valid wire tuple with a different acknowledged OPEN id cannot mutate this file.
+      posted.mockImplementationOnce(function (this: NativeWorker, frame: unknown) {
+        if (!isCoreWriteWireCommandEnvelope(frame)) throw new Error('Missing write envelope');
+        const message = postedCommand(frame);
+        if (message?.operation !== 'nanohost-owner')
+          throw new Error('Expected a real NanoHost owner request.');
+        return postMessage.call(this, {
+          ...frame,
+          command: { ...message, openingRequestId: message.openingRequestId + 1 },
+        });
+      });
+      await expect(
+        f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, firstAllocation)
+      ).resolves.toEqual(nanoHostHeld);
+      first = await f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, firstAllocation);
+      expect(first).toMatchObject({
+        state: 'ready',
+        value: { connectionGeneration: 1, ready: false },
+      });
+      expect(postedCommand(posted.mock.calls.at(-1)?.[0])).toMatchObject({
+        operation: 'nanohost-owner',
+        mutation: { kind: 'runtime-target', input: firstAllocation },
+      });
+      posted.mockClear();
+      await expect(
+        f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, firstAllocation)
+      ).resolves.toEqual(first);
+      await expect(
+        f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, {
+          ...firstAllocation,
+          input: { ...nanoHostTarget, observedAt: '2026-11-21T00:00:01.000Z' },
+        })
+      ).resolves.toEqual(nanoHostHeld);
+      expect(posted.mock.calls.filter(([frame]) => isCoreWriteWireCommandEnvelope(frame))).toEqual(
+        []
+      );
+    } finally {
+      posted.mockRestore();
+    }
+    const firstReady = await prepareNanoHostTarget(f.owner, nanoHostReady);
+    await expect(
+      f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, firstReady)
+    ).resolves.toMatchObject({
+      state: 'ready',
+      value: { ready: true, physicalEpoch: nanoHostPlacement.physicalEpoch },
+    });
+    const readinessBeforeRetirement = await prepareNanoHostTarget(f.owner, nanoHostReady);
+
+    const expiry = await prepareNanoHostTarget(f.owner, {
+      kind: 'lease-expired',
+      observedAt: '2026-11-21T00:05:00.000Z',
+      targetId: nanoHostTarget.targetId,
+    });
+    expect(expiry.retirement).toEqual(nanoHostPlacement);
+    await expect(
+      f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, expiry)
+    ).resolves.toMatchObject({
+      state: 'ready',
+      value: { connectionGeneration: 1, ready: false, physicalEpoch: null },
+    });
+    const successor = await prepareNanoHostTarget(f.owner, {
+      ...nanoHostTarget,
+      observedAt: '2026-11-21T00:05:01.000Z',
+    });
+    expect(successor.retirement).toEqual(nanoHostPlacement);
+    let applied = false;
+    const kernel: NanoHostRuntimeTargetEpochKernel = {
+      ...nanoHostUnknownKernel,
+      async reserveHolderIntent(input) {
+        expect(input).toEqual(nanoHostPlacement);
+        await expect(f.owner.readPendingEpochRetirement()).resolves.toEqual({
+          state: 'ready',
+          value: nanoHostPlacement,
+        });
+        return { state: 'ready', value: nanoHostIntent };
+      },
+      async inspectNanoHostEpochFence(input) {
+        expect(input).toEqual(nanoHostIntent);
+        return {
+          state: 'ready',
+          value: applied ? { state: 'settled', receipt: nanoHostReceipt } : { state: 'unknown' },
+        };
+      },
+    };
+    await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(
+      nanoHostKernelHeld
+    );
+    await expect(f.owner.readEpochInvalidation(nanoHostIntent.requestId)).resolves.toEqual({
+      state: 'ready',
+      value: nanoHostIntent,
+    });
+    const partialReceipt = storageReceipt(nanoHostIntent, {
+      disposition: 'applied',
+      result: { fencedHolderReceiptIds: ['holder-a'] },
+    });
+    await expect(f.owner.settleEpochInvalidation(partialReceipt)).resolves.toEqual(nanoHostHeld);
+    await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(
+      nanoHostKernelHeld
+    );
+    applied = true;
+    const successorResult = await f.owner.transitionRuntimeTarget(kernel, successor);
+    expect(successorResult).toMatchObject({
+      state: 'ready',
+      value: { connectionGeneration: 2, ready: false },
+    });
+    await expect(
+      f.owner.settleEpochInvalidation({
+        ...nanoHostReceipt,
+        receiptDigest: 'divergent-receipt',
+      })
+    ).resolves.toEqual(nanoHostHeld);
+    await expect(f.owner.readPendingEpochRetirement()).resolves.toEqual({
+      state: 'ready',
+      value: null,
+    });
+    await expect(
+      f.owner.transitionRuntimeTarget(kernel, readinessBeforeRetirement)
+    ).resolves.toEqual(nanoHostHeld);
+    await expect(f.owner.prepareRuntimeTarget(nanoHostReady, crypto.randomUUID())).resolves.toEqual(
+      nanoHostHeld
+    );
+    await expect(f.owner.beginEpochRetirement(nanoHostPlacement)).resolves.toEqual(nanoHostHeld);
+
+    const closing = f.writer.closeServerOwner(f.root, 'nanohost');
+    expect(await f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toEqual(nanoHostHeld);
+    await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(nanoHostHeld);
+    await closing;
+    const reopened = await f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving);
+    if (reopened.state !== 'ready')
+      throw new Error('Expected the retained NanoHost owner to reopen.');
+    expect(await f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toEqual(nanoHostHeld);
+    await expect(f.owner.transitionRuntimeTarget(kernel, successor)).resolves.toEqual(nanoHostHeld);
+    expect(await reopened.value.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
+      state: 'ready',
+      value: { connectionGeneration: 2, ready: false },
+    });
+    await expect(
+      reopened.value.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
+    ).resolves.toEqual(successorResult);
+
+    const successorReady = await prepareNanoHostTarget(reopened.value, {
+      ...nanoHostReady,
+      observedAt: '2026-11-21T00:05:02.000Z',
+      connectionGeneration: 2,
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+    });
+    await expect(
+      reopened.value.transitionRuntimeTarget(kernel, successorReady)
+    ).resolves.toMatchObject({ state: 'ready', value: { connectionGeneration: 2, ready: true } });
+    const coreReader = new Database(f.corePath, { readonly: true, fileMustExist: true });
+    try {
+      const table = coreReader
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
+        .pluck()
+        .get('nanohost_runtime_targets');
+      if (table !== undefined) {
+        expect(
+          coreReader.prepare('SELECT COUNT(*) FROM "nanohost_runtime_targets"').pluck().get()
+        ).toBe(0);
+      }
+    } finally {
+      coreReader.close();
+    }
+  });
+
+  it('holds a successor when the original local settlement commits but loses its ACK', async () => {
+    const workers = trackPostedWorkers();
+    const f = await nanoHostWorkerFixture();
+    const allocation = await prepareNanoHostTarget(f.owner, nanoHostTarget);
+    await f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, allocation);
+    const ready = await prepareNanoHostTarget(f.owner, nanoHostReady);
+    await f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, ready);
+    const successor = await prepareNanoHostTarget(f.owner, nanoHostTarget);
+    await expect(f.owner.beginEpochRetirement(nanoHostPlacement)).resolves.toEqual(nanoHostAck);
+    await expect(f.owner.stageEpochInvalidation(nanoHostIntent)).resolves.toEqual(nanoHostAck);
+
+    const seams = getCoreWriteTestSeams();
+    const pause = seams.pauseWorkerAt('after-commit-before-reply', {
+      databaseKey: f.database,
+      operation: 'nanohost-owner',
+    });
+    onTestFinished(() => pause.disarm());
+    const settlement = f.owner.settleEpochInvalidation(nanoHostReceipt);
+    try {
+      const paused = await pause.reached;
+      await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
+        state: 'ready',
+        value: { ready: false, connectionGeneration: 1 },
+      });
+      const read = new Database(f.path, { readonly: true, fileMustExist: true });
+      try {
+        const row = read
+          .prepare(
+            'SELECT connection_generation, vault_epoch_fence_json FROM nanohost_runtime_targets'
+          )
+          .get() as { connection_generation: number; vault_epoch_fence_json: string };
+        expect(row.connection_generation).toBe(1);
+        expect(JSON.parse(row.vault_epoch_fence_json).receipt).toEqual(nanoHostReceipt);
+      } finally {
+        read.close();
+      }
+      await workers.workerFor(paused.databaseKey, paused.commandId).terminate();
+      await seams.awaitWorkerExit(paused.hostIncarnation);
+    } finally {
+      pause.release();
+      pause.disarm();
+      workers.restore();
+    }
+    await expect(settlement).resolves.toEqual(nanoHostHeld);
+    await expect(f.owner.readEpochInvalidation(nanoHostIntent.requestId)).resolves.toEqual({
+      state: 'ready',
+      value: nanoHostIntent,
+    });
+    await expect(
+      f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, successor)
+    ).resolves.toEqual(nanoHostHeld);
+    await expect(
+      f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving)
+    ).resolves.toMatchObject({ state: 'ready' });
+    await vi.waitFor(async () => expect(await f.writer.checkpoint(f.coreKey)).toBeDefined(), {
+      timeout: 5000,
+    });
   });
 });

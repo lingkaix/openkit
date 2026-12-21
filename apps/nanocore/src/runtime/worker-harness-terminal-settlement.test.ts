@@ -12,7 +12,7 @@ import {
   planSessionWorkspaceMaterialization,
   type SessionWorkspaceMaterializationPlan,
 } from '@openkit/config-schema';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -44,6 +44,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { requireWorkerGovernanceBackend } from '../test-support/native-factory-admission.js';
 import { publishNativeTaskFixturePolicy } from '../test-support/native-task-admission.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -87,10 +88,13 @@ import {
 } from './execution-attempt-records.js';
 import {
   bindSchedulerExecutionAttemptSession,
+  closeSchedulerExecutionAttemptWithFence,
   createSchedulerExecutionAttempt as createSchedulerExecutionAttemptAsync,
   finalizeSchedulerExecutionAttemptInput,
+  markSchedulerExecutionAttemptClosing,
 } from './execution-attempts.js';
 import { commandInputHash } from './idempotent-command.js';
+import * as harnessRecords from './nanohost-harness.js';
 import { openNanoHostHarnessHandle } from './nanohost-harness.js';
 import type {
   NanoHostSessionDispatch,
@@ -108,6 +112,7 @@ import type {
 } from './worker-governance-backend.js';
 import { prepareWorkerTurnJournalIntents } from './worker-governance-turn-executor.js';
 import { workerStorageDefaultWorkSlotRef } from './worker-storage-bindings.js';
+import { workerTurnTerminalPublication } from './worker-turn-failure.js';
 
 describe('worker Harness terminal settlement and unrecorded proof preservation', () => {
   it.each([
@@ -1465,4 +1470,668 @@ describe('worker Harness terminal settlement and unrecorded proof preservation',
     },
     60_000
   );
+
+  async function prepareTerminalInspectionSession(options: {
+    readonly label: string;
+    readonly proved: string | null;
+    readonly resume: string | null;
+    readonly bindRecorder: boolean;
+  }) {
+    const dataRoot = mkdtempSync(join(tmpdir(), `openkit-term-inspect-${options.label}-`));
+    const coreDb = createTestCoreDb(dataRoot);
+    await openTestNativeCore(coreDb);
+    const userId = ensureLocalUser(coreDb);
+    const workspaceId = testEntityId('ws', `ws_term_${options.label}`);
+    const threadId = testEntityId('th', `th_term_${options.label}`);
+    const launchId = testEntityId('launch', `as_term_${options.label}`);
+    const turnId1 = testEntityId('tu', `tu_term_${options.label}_1`);
+    const attemptId1 = testEntityId('attempt', `att_term_${options.label}_1`);
+    const sandboxBindingRef = `binding_term_${options.label}`;
+    const store = new FsStore({ dataRoot });
+    const demo = createDemoWorkspaceForUser(userId);
+    await store.importWorkspaceSnapshot({
+      workspace: {
+        ...demo.workspace,
+        id: workspaceId,
+        counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+      },
+      threads: [{ ...demo.thread, id: threadId, owner: { kind: 'workspace', workspaceId } }],
+      turns: [],
+      knowledge: [],
+      itemRevisions: [],
+      artifacts: [],
+      turnEvents: [],
+      ...notebookImportFixture({
+        knowledge: [],
+        userId,
+        instructionReference: `term-inspect:${options.label}`,
+      }),
+    });
+    await shutdownControlStoreWorkerClient();
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
+    await shutdownControlStoreWorkerClient();
+    await openTestNativeCore(coreDb);
+
+    const setup = createTestAgentSetup({ adapter: 'codex' });
+    const nativeEnv = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+    const target = await recordTestNativeRuntimeTarget(coreDb, `target_term_${options.label}`, {
+      identityId: `identity_term_${options.label}`,
+      deploymentId,
+      physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+    });
+    const buildRuntimeConfig = () =>
+      createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(dataRoot),
+        agentManifests: [setup.manifest],
+      });
+    await publishNativeTaskFixturePolicy(coreDb, buildRuntimeConfig());
+
+    let integrationRef = '';
+    const effects: NanoHostSessionEffectRequest[] = [];
+    const peerEffect = async (request: NanoHostSessionEffectRequest): Promise<unknown> => {
+      effects.push(request);
+      if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
+      if (request.kind === 'image.inspect') return standardNanoHostImageInspection(request);
+      if (request.kind === 'sandbox.create') {
+        return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
+      }
+      if (request.kind === 'bridge.open') {
+        const incarnationId = String(request.input.incarnationId);
+        const sandboxIdentity = createHash('sha256')
+          .update(`${incarnationId}\0${attemptId1}`)
+          .digest('hex')
+          .slice(0, 24);
+        integrationRef = `integration-binding-${sandboxIdentity}`;
+        return { accepted: true, integrationReady: true, state: 'open' };
+      }
+      if (request.kind === 'bridge.close') return { state: 'closed' };
+      if (request.kind === 'sandbox.delete') {
+        return stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
+      }
+      if (request.kind === 'workspace.collect') {
+        return request.input.mode === 'baseline'
+          ? {
+              requestId: request.requestId,
+              outcome: 'baseline',
+              head: {
+                tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+                manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+              },
+            }
+          : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+      }
+      if (request.kind === 'reference.import') return { state: 'imported' };
+      throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
+    };
+    const sessionDispatch: NanoHostSessionDispatch = {
+      effect: async (requestOrConnection, carriedRequest) =>
+        peerEffect(carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest)),
+      objectExchange: createModeledNanoHostObjectExchange({
+        effect: peerEffect,
+        sharedLifecycle: {
+          coreDb,
+          storage: nativeEnv.value,
+          targetId: target.targetId,
+          identityId: target.identityId,
+          deploymentId,
+          physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+          connectionGeneration: target.connectionGeneration,
+          receiptStoreId: target.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+          reportCleanupStatus: true,
+        },
+      }),
+      async poll() {
+        return null;
+      },
+      async result() {},
+      async route() {
+        throw new Error('Unexpected semantic route.');
+      },
+    };
+    const wsDb = createTestWorkspaceDb(dataRoot, workspaceId);
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(wsDb);
+      closeTestCoreDb(coreDb);
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+
+    const runtime = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb,
+      store,
+      fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
+      nanoHostRecovery: testNanoHostRecoveryJoins(nativeEnv),
+      readRuntimeConfig: buildRuntimeConfig,
+      env: {},
+      nanoHostSessionDispatch: sessionDispatch,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    const backend = requireWorkerGovernanceBackend(runtime.turnExecutor.executionBackend);
+    const settleNext = async (
+      expectedOperation: string,
+      body: Record<string, unknown>,
+      disposition: 'succeeded' | 'refused' = 'succeeded'
+    ) => {
+      let command = integrationRef
+        ? await dispatchNanoHostHarnessOperation(coreDb, {
+            sandboxIntegrationBindingRef: integrationRef,
+          })
+        : null;
+      for (let i = 0; !command && i < 160; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (integrationRef) {
+          command = await dispatchNanoHostHarnessOperation(coreDb, {
+            sandboxIntegrationBindingRef: integrationRef,
+          });
+        }
+      }
+      if (!command || command.operation !== expectedOperation) {
+        throw new Error(
+          `Expected queued ${expectedOperation} Harness command, got ${command?.operation ?? 'none'}.`
+        );
+      }
+      await runtime.acceptNanoHostHarnessCommand(command);
+      const result = {
+        body,
+        disposition,
+        harnessInstanceId: command.harnessInstanceId,
+        operationId: command.operationId,
+        schemaVersion: 2 as const,
+        sequence: command.sequence,
+      };
+      await settleNanoHostHarnessOperation(coreDb, {
+        result,
+        sandboxIntegrationBindingRef: integrationRef,
+        timestamp: '2026-09-06T00:00:01.000Z',
+      });
+      await runtime.acceptNanoHostHarnessResult(result);
+      return command;
+    };
+
+    const workSlotRef = workerStorageDefaultWorkSlotRef(workspaceId, threadId);
+    const triggerActor = { kind: 'user' as const, id: userId };
+    const prepareTurn = async (
+      turnId: string,
+      attemptId: string,
+      snapshotId: string,
+      reuseBackendSessionId?: string
+    ) => {
+      const turnInput = `Terminal inspect ${snapshotId}`;
+      const turn = await store.createTurn(workspaceId, threadId, turnInput, triggerActor, null, {
+        turnId,
+        status: 'pending',
+        agentId: setup.manifest.id,
+        executorKind: 'worker',
+        captureCoverage: { scope: 'server', value: 'off' },
+        agentAdmission: {
+          threadId,
+          scopeKind: 'chat',
+          scopeRef: threadId,
+          originalKey: `chat:${turnId}`,
+        },
+      });
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:${attemptId}`,
+        requestId: null,
+        requestedAgentId: setup.manifest.id,
+        workspaceId,
+        threadId,
+        turnId,
+        text: turnInput,
+        triggerActor,
+      });
+      const resolved = await resolveAgentEnvironmentPackage({
+        coreDb,
+        agentSetup: setup,
+        backend: { kind: 'openshell' },
+        captureCoverage: { scope: 'server', value: 'off' },
+        createdAt: '2026-09-06T00:00:00.000Z',
+        launchId,
+        requestId: null,
+        triggerActor,
+        turn,
+        turnInput,
+        workspaceCwd: '/workspace',
+        workspaceRoots: [],
+      });
+      delete resolved.runtime.environment;
+      const environmentPackage: AgentEnvironmentPackage = AgentEnvironmentPackageSchema.parse({
+        ...resolved,
+        snapshotId,
+        extensions: {
+          ...resolved.extensions,
+          openkit: {
+            ...(resolved.extensions.openkit as Record<string, unknown>),
+            workerStorage: { workSlotRef },
+          },
+        },
+      });
+      await withWorkerWorkspaceMembership(
+        coreDb,
+        { mode: 'workspace', workspaceId, listMembers: true },
+        async () => {
+          const created = await createSchedulerExecutionAttemptAsync(coreDb, {
+            attemptId,
+            entry,
+            preparationInput: { admission: entry },
+            now: () => new Date().toISOString(),
+          });
+          await bindSchedulerExecutionAttemptSession(coreDb, {
+            attemptId: created.attemptId,
+            launchId,
+            now: () => new Date().toISOString(),
+          });
+          await finalizeSchedulerExecutionAttemptInput(coreDb, {
+            attemptId: created.attemptId,
+            inputRef: environmentPackage.snapshotId,
+            bindingRef: sandboxBindingRef,
+            now: () => new Date().toISOString(),
+          });
+        }
+      );
+      const plannedRaw = await backend.planSession(environmentPackage);
+      const planned = reuseBackendSessionId
+        ? { ...plannedRaw, backendSessionId: reuseBackendSessionId }
+        : plannedRaw;
+      await recordAgentEnvironmentPackageSnapshot(wsDb, {
+        environmentPackage,
+        createdAt: environmentPackage.createdAt,
+      });
+      const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
+      const journalIntents = await prepareWorkerTurnJournalIntents(
+        wsDb,
+        environmentPackage,
+        attempt,
+        {
+          backendKind: planned.backendKind,
+          targetId: planned.runtimeTargetId,
+          allocationRef: attempt.bindingRef,
+        }
+      );
+      await store.updateTurn(turnId, { agentId: setup.manifest.id }, { journalIntents });
+      await recordWorkerBackendSessionMaterializing(coreDb, {
+        identity: planned,
+        backendVersion: '0.0.99',
+        backendLineage: {
+          kind: 'reference',
+          imageRef:
+            environmentPackage.runtime.image.kind === 'reference'
+              ? environmentPackage.runtime.image.ref
+              : `sha256:${'a'.repeat(64)}`,
+        },
+        lineage: { workspaceId, threadId, turnId },
+        sandboxBindingRef,
+      });
+      return { entry, environmentPackage, planned };
+    };
+
+    const recordedDigests: string[] = [];
+    const recordedStorages: unknown[] = [];
+    const turn1 = await prepareTurn(turnId1, attemptId1, `snapshot_term_${options.label}_1`);
+    const mat1 = await backend.materialize(turn1.environmentPackage, {
+      sandboxBindingRef,
+      dataRoot,
+      workspaceRoots: [],
+    });
+    if (options.bindRecorder && options.resume === null) {
+      await backend.bindNativeHandleRecorder?.(
+        turn1.environmentPackage.snapshotId,
+        (digest, storage) => {
+          recordedDigests.push(digest);
+          recordedStorages.push(storage);
+        }
+      );
+    }
+    const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+    const markHandedOff = async (attemptId: string) => {
+      const currentSession = await readAdmittedBackendSession(coreDb, attemptId);
+      if (currentSession?.state === 'materializing') {
+        await transitionWorkerBackendSessionState(coreDb, {
+          attemptId,
+          fromState: 'materializing',
+          toState: 'materialized',
+        });
+      }
+      if (currentSession && currentSession.workspaceHandoffState !== 'complete') {
+        await owner.backendSession({ kind: 'handoff', attemptId });
+      }
+    };
+    await markHandedOff(attemptId1);
+
+    const openLaunch = backend.prepareLaunch(mat1, wsDb);
+    await settleNext('session.open', {
+      maxActiveTurns: 20,
+      nativeHandleDigest: options.proved,
+      nativeHandleState: options.proved ? 'ready' : 'pending',
+      state: 'open',
+    });
+    await openLaunch;
+
+    let activeTurn = turn1;
+    let activeAttemptId = attemptId1;
+    if (options.resume !== null) {
+      // Carry nativeResume onto a second Turn sharing the unproved pending binding.
+      const closingAttempt1 = await markSchedulerExecutionAttemptClosing(coreDb, {
+        attemptId: attemptId1,
+        cause: 'worker-failed',
+        outcomeRef: `turn:${turnId1}:failed`,
+        now: () => new Date().toISOString(),
+      });
+      await closeSchedulerExecutionAttemptWithFence(coreDb, {
+        correlation: schedulerExecutionCorrelation(closingAttempt1),
+        fenceRef: `fence:${attemptId1}`,
+        proof: {
+          terminalHandoff: true,
+          output: true,
+          evidence: true,
+          outsideWorkspaceCollection: true,
+          integrationDrain: true,
+          routesRevoked: true,
+        },
+        now: () => new Date().toISOString(),
+      });
+      await store.completeTurn(
+        turnId1,
+        {
+          status: 'failed',
+          error: {
+            code: 'worker_failed',
+            message: 'Initial unproved Turn ended without completion.',
+          },
+          completedAt: new Date().toISOString(),
+        },
+        {
+          ...(await workerTurnTerminalPublication(
+            { dataRoot, workspaceId },
+            turnId1,
+            'failed',
+            attemptId1
+          )),
+          requestId: null,
+          stopReason: 'error',
+        }
+      );
+      const turnId2 = testEntityId('tu', `tu_term_${options.label}_2`);
+      const attemptId2 = testEntityId('attempt', `att_term_${options.label}_2`);
+      const turn2 = await prepareTurn(
+        turnId2,
+        attemptId2,
+        `snapshot_term_${options.label}_2`,
+        turn1.planned.backendSessionId
+      );
+      await backend.materialize(turn2.environmentPackage, {
+        sandboxBindingRef,
+        dataRoot,
+        workspaceRoots: [],
+        nativeResume: {
+          digest: options.resume,
+          locator: testEntityId('launch', 'as_factory_predecessor'),
+        },
+      });
+      if (options.bindRecorder) {
+        await backend.bindNativeHandleRecorder?.(
+          turn2.environmentPackage.snapshotId,
+          (digest, storage) => {
+            recordedDigests.push(digest);
+            recordedStorages.push(storage);
+          }
+        );
+      }
+      await markHandedOff(attemptId2);
+      activeTurn = turn2;
+      activeAttemptId = attemptId2;
+    }
+
+    if (options.resume === null) {
+      retainPreparedTestNanoHostSubmission(coreDb, {
+        admission: activeTurn.entry,
+        attemptId: activeAttemptId,
+        targetId: target.targetId,
+        generation: String(target.connectionGeneration),
+        observedAt: new Date().toISOString(),
+        authorityRefs: [
+          activeTurn.entry.queueEntryId,
+          commandInputHash({
+            runtimeTargetId: target.targetId,
+            identityId: target.identityId,
+            deploymentId,
+            physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+            connectionGeneration: target.connectionGeneration,
+            workspaceId,
+            threadId,
+            launchId,
+          }),
+        ],
+      });
+      const submissionAttempt = requireSchedulerExecutionAttempt(coreDb, activeAttemptId);
+      const submitTurn = backend.submit({
+        ...schedulerExecutionCorrelation(submissionAttempt),
+        deadline: submissionAttempt.deadline!,
+      });
+      await settleNext('turn.start', {
+        nativeHandleDigest: options.proved,
+        nativeHandleState: options.proved ? 'ready' : 'pending',
+        state: 'started',
+      });
+      await submitTurn;
+    }
+
+    const storageBinding = (await readAdmittedNanoHostNamed(coreDb, 'nanohost.sandbox-storage', [
+      sandboxBindingRef,
+    ]))!;
+    recordedDigests.length = 0;
+    recordedStorages.length = 0;
+    const queue = vi.spyOn(harnessRecords, 'queueNanoHostHarnessOperation');
+    onTestFinished(() => {
+      queue.mockRestore();
+    });
+    return {
+      coreDb,
+      backend,
+      effects,
+      get operations() {
+        return queue.mock.calls.map(([, input]) => input.operation);
+      },
+      recordedDigests,
+      recordedStorages,
+      expectedStorage: {
+        attachmentGeneration: storageBinding.attachmentGeneration,
+        storageRef: storageBinding.storageRef,
+        workSlotRef,
+      },
+      sandboxBindingRef,
+      snapshotId: activeTurn.environmentPackage.snapshotId,
+      identity: activeTurn.planned,
+      settleNext,
+    };
+  }
+
+  it.each([
+    {
+      expected: true,
+      inspection: { cleanupState: 'clean', digest: 'a'.repeat(64), state: 'open' },
+      name: 'keeps a proved binding reusable after an unsuccessful later Turn',
+      proved: 'a'.repeat(64),
+      recorded: ['a'.repeat(64)],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: 'b'.repeat(64), state: 'open' },
+      name: 'refuses reuse when the handle digest changed',
+      proved: 'a'.repeat(64),
+      recorded: [],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: null, state: 'open' },
+      name: 'refuses reuse of a first Turn that ended without completion or proof',
+      proved: null,
+      recorded: [],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: 'c'.repeat(64), state: 'open' },
+      name: 'records the proof of a first Turn that ended without completion but refuses reuse',
+      proved: null,
+      recorded: ['c'.repeat(64)],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'pending', digest: 'a'.repeat(64), state: 'failed' },
+      name: 'refuses reuse of a failed binding',
+      proved: 'a'.repeat(64),
+      recorded: ['a'.repeat(64)],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: 'd'.repeat(64), state: 'failed' },
+      name: 'records the ready proof of a failed first binding and refuses reuse',
+      proved: null,
+      recorded: ['d'.repeat(64)],
+      resume: null,
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: 'b'.repeat(64), state: 'open' },
+      name: 'refuses a ready proof that disagrees with the carried resume digest',
+      proved: null,
+      recorded: [],
+      resume: 'a'.repeat(64),
+    },
+    {
+      expected: false,
+      inspection: { cleanupState: 'clean', digest: 'a'.repeat(64), state: 'open' },
+      name: 'records a first ready proof that agrees with the carried resume and refuses reuse without completion',
+      proved: null,
+      recorded: ['a'.repeat(64)],
+      resume: 'a'.repeat(64),
+    },
+    {
+      expected: 'throws',
+      inspection: { cleanupState: 'pending', digest: 'a'.repeat(64), state: 'active' },
+      name: 'rejects an inspection that has not reached the Turn barrier',
+      proved: 'a'.repeat(64),
+      recorded: ['a'.repeat(64)],
+      resume: null,
+    },
+  ] as const)(
+    'terminal inspection $name',
+    async ({ expected, inspection, name, proved, recorded, resume }) => {
+      const slug = createHash('sha256').update(name).digest('hex').slice(0, 12);
+      const fixture = await prepareTerminalInspectionSession({
+        label: slug,
+        proved,
+        resume,
+        bindRecorder: true,
+      });
+
+      const collect = fixture.backend.collectWorkspaceChanges(fixture.snapshotId, true);
+      void collect.catch(() => undefined);
+      await fixture.settleNext('session.inspect', {
+        childState: 'running',
+        cleanupState: inspection.cleanupState,
+        nativeHandleDigest: inspection.digest,
+        nativeHandleState: inspection.digest ? 'ready' : 'pending',
+        state: inspection.state,
+      });
+
+      if (expected === 'throws') {
+        await expect(collect).rejects.toThrow('terminal session inspection is incompatible');
+      } else {
+        await collect;
+      }
+
+      // Any exact ready proof reaches the AgentSession owner whether or not reuse follows.
+      expect(fixture.recordedDigests).toEqual(recorded);
+      expect(fixture.recordedStorages).toEqual(recorded.map(() => fixture.expectedStorage));
+      // Inspection alone never closes the binding; closeout decides that from reusability.
+      expect(fixture.operations).toEqual(['session.inspect']);
+
+      const expectedProof = recorded.at(-1) ?? proved;
+      const liveBinding = (
+        fixture.backend as unknown as {
+          sessions: Map<
+            string,
+            {
+              sharedHarness: {
+                bindings: Map<string, { nativeHandleDigest: string | null }>;
+              };
+            }
+          >;
+        }
+      ).sessions
+        .get(fixture.snapshotId)
+        ?.sharedHarness.bindings.get(fixture.identity.launchId);
+      expect(liveBinding?.nativeHandleDigest).toBe(expectedProof);
+      if (resume === null) {
+        const replayedProofs: string[] = [];
+        const replayedStorages: unknown[] = [];
+        await fixture.backend.bindNativeHandleRecorder?.(fixture.snapshotId, (digest, storage) => {
+          replayedProofs.push(digest);
+          replayedStorages.push(storage);
+        });
+        expect(replayedProofs).toEqual(expectedProof === null ? [] : [expectedProof]);
+        expect(replayedStorages).toEqual(expectedProof === null ? [] : [fixture.expectedStorage]);
+      }
+
+      if (expected === 'throws') {
+        // Active-barrier refusal leaves terminal inspection pending so a retry still dispatches.
+        const retryCollect = fixture.backend.collectWorkspaceChanges(fixture.snapshotId, true);
+        void retryCollect.catch(() => undefined);
+        await fixture.settleNext('session.inspect', {
+          childState: 'running',
+          cleanupState: inspection.cleanupState,
+          nativeHandleDigest: inspection.digest,
+          nativeHandleState: inspection.digest ? 'ready' : 'pending',
+          state: inspection.state,
+        });
+        await expect(retryCollect).rejects.toThrow('terminal session inspection is incompatible');
+        expect(fixture.operations).toEqual(['session.inspect', 'session.inspect']);
+      } else {
+        // Completed inspection returns early without dispatching a second session.inspect.
+        await fixture.backend.collectWorkspaceChanges(fixture.snapshotId, true);
+        expect(fixture.operations).toEqual(['session.inspect']);
+        const beforeCleanupEffects = fixture.effects.length;
+        await fixture.backend.cleanupSession(fixture.identity);
+        const cleanupKinds = fixture.effects
+          .slice(beforeCleanupEffects)
+          .map((effect) => effect.kind);
+        if (expected) {
+          expect(cleanupKinds).not.toContain('bridge.close');
+          expect(cleanupKinds).not.toContain('sandbox.delete');
+        } else {
+          expect(cleanupKinds).toContain('bridge.close');
+          expect(cleanupKinds).toContain('sandbox.delete');
+        }
+      }
+    },
+    60_000
+  );
+
+  it('refuses terminal inspection before dispatch when the AgentSession recorder is absent', async () => {
+    const fixture = await prepareTerminalInspectionSession({
+      label: 'missing_recorder',
+      proved: null,
+      resume: null,
+      bindRecorder: false,
+    });
+
+    await expect(fixture.backend.collectWorkspaceChanges(fixture.snapshotId, true)).rejects.toThrow(
+      'NanoHost terminal inspection requires its AgentSession recorder before dispatch.'
+    );
+    expect(fixture.operations).toEqual([]);
+    // Refusal before dispatch leaves terminal inspection pending rather than completed.
+    await expect(fixture.backend.collectWorkspaceChanges(fixture.snapshotId, true)).rejects.toThrow(
+      'NanoHost terminal inspection requires its AgentSession recorder before dispatch.'
+    );
+    expect(fixture.operations).toEqual([]);
+  }, 60_000);
 });

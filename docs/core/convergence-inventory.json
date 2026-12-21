@@ -346,8 +346,8 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/server-work-call.test.ts",
-          "lineStart": 309,
-          "lineEnd": 309,
+          "lineStart": 380,
+          "lineEnd": 380,
           "name": "S4P W8 — enforces single server contact CAS, inspect-original replay on duplicate contact, and prevents receipt recording from granting another contact while keeping sibling calls untouched"
         },
         {
@@ -504,9 +504,9 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/storage/control-store-worker-client.test.ts",
-          "lineStart": 1587,
-          "lineEnd": 1587,
+          "path": "apps/nanocore/src/storage/nanohost-serving-local.test.ts",
+          "lineStart": 619,
+          "lineEnd": 619,
           "name": "places rejected Worker evidence only on the admitted Native owner and holds retired openings"
         }
       ]
@@ -1409,10 +1409,10 @@
           "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
         },
         {
-          "path": "apps/nanocore/src/storage/control-store-worker-client.test.ts",
-          "lineStart": 2319,
-          "lineEnd": 2319,
-          "name": "S5-EPOCH-G1 applies the real restart twice"
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 1567,
+          "lineEnd": 1567,
+          "name": "applies the real restart twice"
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",

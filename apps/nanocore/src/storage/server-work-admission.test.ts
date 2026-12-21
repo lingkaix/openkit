@@ -1,12 +1,15 @@
+// openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { Worker as NativeWorker } from 'node:worker_threads';
 import { Worker } from 'node:worker_threads';
 import {
   allocateEntityId,
+  type Item,
   PROTOCOL_VERSION,
   ThreadSchema,
   TurnSchema,
@@ -16,10 +19,35 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { openTestServerWork } from '../test-support/server-work-store.js';
+import { initializeTestCore } from '../test-support/store.js';
 import { commandRequestKey } from './command-request-records.js';
 import { frameControlScalarText } from './control-store-input.js';
-import { storageRequestId } from './storage-owner.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { openCoreDb, openCoreReadDb, serverStoragePath } from './db.js';
+import { coreDbPath, ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import { readServerCallUsageIds } from './server-work-call.js';
+import {
+  inspectServerWorkContainmentEvidence,
+  publishContainmentEvidenceHandoff,
+} from './server-work-evidence.js';
+import {
+  isServerWorkPublished,
+  readServerWorkIntent,
+  readServerWorkLocalReceipt,
+  readStagedServerWork,
+} from './server-work-intents.js';
+import type { ServerCallAdmission, ServerWorkIntent } from './server-work-port.js';
+import { serverWorkStorageDescriptor } from './server-work-schema.js';
+import { storageReceipt, storageRequestId } from './storage-owner.js';
+import { postedCommand } from './test-support/control-store-pool.fixture.js';
 
 it('publishes the original Server Turn and its exact input once after a lost kernel ACK', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-server-admission-'));
@@ -551,3 +579,294 @@ it('publishes the original Server Turn and its exact input once after a lost ker
     rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+async function serverWorkWorkerFixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-server-work-')));
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    rmSync(root, { recursive: true, force: true });
+  });
+  ensureLayout(root);
+  const path = serverStoragePath(root, 'server-work');
+  const writer = getControlStoreWorkerClient();
+  const corePath = coreDbPath(root);
+  await writer.open({
+    database: `core:${corePath}`,
+    path: corePath,
+    create: true,
+    initialize: 'core',
+    productOwner: { kind: 'server' },
+    dataRoot: root,
+  });
+  await expect(writer.bindServerWorkOwner(root)).resolves.toEqual({
+    state: 'unavailable',
+    owner: 'server-work',
+    reason: 'missing',
+  });
+  expect(existsSync(path)).toBe(false);
+  await expect(writer.provisionServerOwner(root, serverWorkStorageDescriptor)).resolves.toEqual({
+    state: 'ready',
+    owner: 'server-work',
+  });
+  await writer.closeServerOwner(root, 'server-work');
+  return { writer, root, corePath };
+}
+
+function originalServerCall(occurrenceKey = 'original-call') {
+  const actor = { kind: 'system', id: 'fixture-actor', responsibleUserId: null } as const;
+  const callId = allocateEntityId('cap');
+  const payload = JSON.stringify({
+    kind: 'server-admit',
+    callId,
+    now: '2026-11-21T00:00:00.000Z',
+    context: {
+      owner: { kind: 'server' },
+      authorityActor: actor,
+      capabilityId: 'llm.responses',
+      family: 'llm',
+      operation: 'responses.create',
+      redactionClass: 'metadata-only',
+    },
+  });
+  const occurrence = {
+    deploymentId: 'fixture-deployment',
+    sourceOwner: 'server-work',
+    verb: 'admit-call',
+    occurrenceKey,
+  } as const;
+  const intent: ServerCallAdmission = {
+    ...occurrence,
+    requestId: storageRequestId(occurrence),
+    expectedGeneration: null,
+    inputDigest: frameControlScalarText(payload).digest,
+    target: {
+      actor,
+      callId,
+      credentialRef: null,
+      recordRef: 'fixture-draft',
+      routeRef: 'fixture-pinned-route',
+      budgetRef: null,
+      threadId: null,
+      turnId: null,
+    },
+  };
+  const decision = {
+    disposition: 'applied',
+    result: { decisionRef: 'fixture-core-audit' },
+  } as const;
+  return { intent, payload, decision, receipt: storageReceipt(intent, decision) };
+}
+
+const serverWorkReaders = {
+  readServerCallUsageIds,
+  inspectServerWorkContainmentEvidence,
+  publishContainmentEvidenceHandoff,
+  readServerWorkIntent,
+  readServerWorkLocalReceipt,
+  readStagedServerWork,
+  isServerWorkPublished,
+};
+const serverWorkDisabled = { state: 'unavailable', owner: 'server-work', reason: 'disabled' };
+
+it('inspects the original in Core while Server work is closed and refuses a foreign deployment', async () => {
+  const f = await serverWorkWorkerFixture();
+  const db = openCoreReadDb(f.root);
+  try {
+    const kernel = f.writer.serverWorkKernel(db);
+    const { intent } = originalServerCall();
+    const current = {
+      ...intent,
+      deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
+    };
+    const foreign = { ...intent, deploymentId: allocateEntityId('dep') };
+    await expect(
+      kernel.inspectServerWork({ ...current, requestId: storageRequestId(current) })
+    ).resolves.toEqual({ state: 'ready', value: { state: 'absent' } });
+    await expect(
+      kernel.inspectServerWork({ ...foreign, requestId: storageRequestId(foreign) })
+    ).resolves.toEqual({ state: 'ready', value: { state: 'conflict' } });
+    await expect(
+      kernel.decideServerWork({ ...current, requestId: storageRequestId(current) })
+    ).resolves.toEqual({
+      state: 'unavailable',
+      owner: 'control-kernel',
+      reason: 'recovery-required',
+    });
+  } finally {
+    db.sqlite.close();
+  }
+});
+
+it.each([
+  { length: 8, backing: 'inline' },
+  { length: 80_000, backing: 'file-backed' },
+])(
+  'retries a public $backing Server Turn completion after loss of the Core FULL ACK',
+  async ({ length, backing }) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-server-terminal-')));
+    initializeTestCore(root);
+    const core = openCoreDb(root);
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      if (core.sqlite.open) core.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const actor = { kind: 'user' as const, id: ensureLocalUser(core) };
+    const opening = await openTestServerWork(core);
+    let terminal: ServerWorkIntent | undefined;
+    const workersByCommand = new Map<string, NativeWorker>();
+    const post = Worker.prototype.postMessage;
+    const capture = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: NativeWorker,
+      ...args: Parameters<NativeWorker['postMessage']>
+    ) {
+      const frame = args[0];
+      if (isCoreWriteWireCommandEnvelope(frame)) {
+        const command = frame.command as { database?: string };
+        if (typeof command.database === 'string' && typeof frame.id === 'number') {
+          workersByCommand.set(`${command.database}\u0000${frame.id}`, this);
+        }
+      }
+      const message = postedCommand(frame);
+      if (
+        message?.operation === 'server-work-kernel' &&
+        message.input.kind === 'decide' &&
+        message.input.intent.verb === 'settle-turn'
+      ) {
+        terminal = message.input.intent;
+      }
+      return post.apply(this, args);
+    });
+    const seams = getCoreWriteTestSeams();
+    let pause: ReturnType<typeof seams.pauseWorkerAt> | undefined;
+    let turnId: string;
+    let item: Item;
+    let completion: { readonly status: 'completed'; readonly completedAt: string };
+    try {
+      const thread = await opening.store.createServerThread(
+        'Native Server terminal',
+        undefined,
+        undefined,
+        { actor, credentialRef: null }
+      );
+      const turn = await opening.store.createServerTurn(thread.id, 'Original Server work.', actor);
+      turnId = turn.id;
+      item = await opening.store.createServerItem({
+        id: allocateEntityId('it'),
+        owner: thread.owner,
+        threadId: thread.id,
+        turnId: turn.id,
+        type: 'assistant-message',
+        text: 'a'.repeat(length),
+        status: 'completed',
+        createdAt: turn.startedAt!,
+        completedAt: turn.startedAt!,
+      });
+      completion = { status: 'completed', completedAt: new Date().toISOString() };
+      pause = seams.pauseWorkerAt('after-commit-before-reply', {
+        databaseKey: `core:${coreDbPath(root)}`,
+        operation: 'server-work-kernel',
+      });
+      const completing = opening.store.completeTurn(turn.id, completion);
+      const result = completing.then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      const paused = await Promise.race([
+        pause.reached,
+        result.then(() => {
+          throw new Error('Terminal returned before the original Core FULL commit.');
+        }),
+      ]);
+      expect(terminal).toMatchObject({ verb: 'settle-turn', target: { turnId } });
+      expect((await opening.store.getServerTurnById(turnId)).status).toBe('running');
+      expect(
+        core.sqlite
+          .prepare("SELECT count(*) FROM audit_events WHERE action = 'server-work.settle-turn'")
+          .pluck()
+          .get()
+      ).toBe(1);
+      const targetWorker = workersByCommand.get(`${paused.databaseKey}\u0000${paused.commandId}`);
+      if (!targetWorker) {
+        throw new Error(`No posted worker recorded for ${paused.databaseKey}#${paused.commandId}.`);
+      }
+      await targetWorker.terminate();
+      await seams.awaitWorkerExit(paused.hostIncarnation);
+      expect(await result).toHaveProperty('error');
+    } finally {
+      capture.mockRestore();
+      pause?.release();
+      pause?.disarm();
+    }
+    expect(terminal).toBeDefined();
+    await shutdownControlStoreWorkerClient();
+    const reopened = await openTestServerWork(core);
+    const staged = await reopened.store
+      .getServerWorkProducts()
+      .read('server-work.staged', [terminal!.requestId]);
+    expect(staged?.intent).toEqual(terminal);
+    expect(staged?.receipt).toBeNull();
+    const [terminalDraft] = JSON.parse(staged!.payload).entries;
+    expect(Boolean(terminalDraft.publication)).toBe(backing === 'file-backed');
+    const readTurn = () => reopened.store.getServerTurnById(turnId!);
+    const retry = () => reopened.store.completeTurn(turnId!, completion!);
+    await expect(
+      reopened.store.completeTurn(turnId!, { ...completion!, status: 'interrupted' })
+    ).rejects.toThrow();
+    const originalItem = item!;
+    if (originalItem.type !== 'assistant-message') throw new Error('Expected the retained Item.');
+    await expect(
+      reopened.store.completeTurn(turnId!, completion!, {
+        items: [{ ...originalItem, text: `b${'a'.repeat(length - 1)}` }],
+      })
+    ).rejects.toThrow();
+    expect((await readTurn()).status).toBe('running');
+    expect(await reopened.store.getServerTurnTranscript(turnId!)).toEqual([]);
+    const completed = await retry();
+    await expect(retry()).resolves.toEqual(completed);
+    expect(await readTurn()).toEqual(completed);
+    expect(completed).toMatchObject({ status: 'completed', items: [item!] });
+    expect(
+      (await reopened.store.getServerTurnTranscript(turnId!)).map((event) => event.event)
+    ).toEqual(['turn.completed']);
+    expect(
+      (
+        await reopened.store
+          .getServerWorkProducts()
+          .read('server-work.staged', [terminal!.requestId])
+      )?.receipt
+    ).toMatchObject({
+      intent: terminal,
+      disposition: 'applied',
+    });
+    expect(
+      core.sqlite
+        .prepare("SELECT count(*) FROM audit_events WHERE action = 'server-work.settle-turn'")
+        .pluck()
+        .get()
+    ).toBe(1);
+  }
+);
+
+it('opens existing-only and gates missing Core bindings before posting', async () => {
+  const f = await serverWorkWorkerFixture();
+  const bound = await f.writer.bindServerWorkOwner(f.root, serverWorkReaders);
+  if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
+  onTestFinished(() => posted.mockRestore());
+  const { intent, payload, receipt } = originalServerCall();
+  await expect(bound.value.stage(intent, payload)).resolves.toEqual(serverWorkDisabled);
+  await expect(bound.value.claimCallContact(receipt)).resolves.toEqual(serverWorkDisabled);
+  await expect(bound.value.publishContainment('fixture-original-containment')).resolves.toEqual({
+    state: 'unavailable',
+    owner: 'control-kernel',
+    reason: 'disabled',
+  });
+  expect(posted.mock.calls.some(([message]) => message.operation === 'server-work-owner')).toBe(
+    false
+  );
+  await expect(bound.value.readStaged(intent.requestId)).resolves.toEqual({
+    state: 'ready',
+    value: null,
+  });
+});

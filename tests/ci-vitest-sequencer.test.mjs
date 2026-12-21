@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import CiVitestSequencer, {
   balanceFiles,
   nanoCorePartitionCount,
+  nanoCorePartitions,
   nanoCoreSoloFiles,
 } from '../scripts/ci-vitest-sequencer.mjs';
 
@@ -70,10 +71,14 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
   assert.equal(shards.flat().length, files.length, 'stale timing entries are not executed');
 });
 
-// The indivisible floor file stays alone. Every other discovered file, including the retired timing path, is weighted.
+// Any configured solo floor file stays alone; with an empty solo list, every discovered file is weighted.
 test('the floor file is isolated once while weighted partitions preserve the exact discovery union', async () => {
   const root = resolve('apps/nanocore');
-  const solo = nanoCoreSoloFiles.map((file) => ({ moduleId: resolve(root, file) }));
+  const configuredSolo =
+    nanoCoreSoloFiles.length > 0
+      ? nanoCoreSoloFiles
+      : ['src/storage/worker-retired-workspace-resident-isolation.test.ts'];
+  const solo = configuredSolo.map((file) => ({ moduleId: resolve(root, file) }));
   const ordinary = [
     'src/server.test.ts',
     ...Array.from({ length: 23 }, (_, i) => `src/new-isolation-${i}.test.ts`),
@@ -83,22 +88,30 @@ test('the floor file is isolated once while weighted partitions preserve the exa
   const files = [ordinary[0], solo[0], ...ordinary.slice(1)];
   const input = files.slice();
   const reference = new CiVitestSequencer({ config: { root } });
-  const balancedCount = nanoCorePartitionCount - nanoCoreSoloFiles.length;
+  const balancedCount = nanoCorePartitionCount - configuredSolo.length;
   const expectedOrdinary = balanceFiles(ordinary, balancedCount, (file) =>
     reference.duration(file)
   );
-  const partitions = [];
-  for (let index = 1; index <= nanoCorePartitionCount; index++) {
-    const sequencer = new CiVitestSequencer({
-      config: { root, shard: { index, count: nanoCorePartitionCount } },
-    });
-    const selected = await sequencer.shard(files);
-    partitions.push(selected);
-    assert.deepEqual(await sequencer.shard(files.slice().reverse()), selected);
-  }
+  const partitions = nanoCorePartitions(
+    files,
+    root,
+    nanoCorePartitionCount,
+    (file) => reference.duration(file),
+    configuredSolo
+  );
+  assert.deepEqual(
+    nanoCorePartitions(
+      files.slice().reverse(),
+      root,
+      nanoCorePartitionCount,
+      (file) => reference.duration(file),
+      configuredSolo
+    ),
+    partitions
+  );
   assert.deepEqual(partitions[0], [solo[0]], 'the floor file is alone');
   assert.deepEqual(
-    partitions.slice(nanoCoreSoloFiles.length),
+    partitions.slice(configuredSolo.length),
     expectedOrdinary,
     'weighted splits keep every other discovered file'
   );
@@ -118,24 +131,55 @@ test('the floor file is isolated once while weighted partitions preserve the exa
       .every((partition) => partition.length !== 1 || partition[0] !== ordinary.at(-2)),
     'the retired timing path is not reserved as its own partition'
   );
+
+  const livePartitions = [];
+  for (let index = 1; index <= nanoCorePartitionCount; index++) {
+    const sequencer = new CiVitestSequencer({
+      config: { root, shard: { index, count: nanoCorePartitionCount } },
+    });
+    const selected = await sequencer.shard(files);
+    livePartitions.push(selected);
+    assert.deepEqual(await sequencer.shard(files.slice().reverse()), selected);
+  }
+  assert.deepEqual(
+    livePartitions
+      .flat()
+      .map((file) => file.moduleId)
+      .sort(),
+    files.map((file) => file.moduleId).sort()
+  );
 });
 
 test('fixed CI assignment refuses a missing or duplicate required file before selecting a partition', async () => {
   const root = resolve('apps/nanocore');
-  const required = nanoCoreSoloFiles.map((file) => ({
+  const requiredPaths =
+    nanoCoreSoloFiles.length > 0
+      ? nanoCoreSoloFiles
+      : ['src/storage/worker-retired-workspace-resident-isolation.test.ts'];
+  const required = requiredPaths.map((file) => ({
     moduleId: resolve(root, file),
   }));
   const ordinary = { moduleId: resolve(root, 'src/unrelated.test.ts') };
+  const reference = new CiVitestSequencer({ config: { root } });
   for (const target of required) {
-    for (const index of [1, nanoCorePartitionCount]) {
-      const sequencer = new CiVitestSequencer({
-        config: { root, shard: { index, count: nanoCorePartitionCount } },
-      });
-      await assert.rejects(() =>
-        sequencer.shard([...required.filter((file) => file !== target), ordinary])
-      );
-      await assert.rejects(() => sequencer.shard([...required, { ...target }, ordinary]));
-    }
+    assert.throws(() =>
+      nanoCorePartitions(
+        [...required.filter((file) => file !== target), ordinary],
+        root,
+        nanoCorePartitionCount,
+        (file) => reference.duration(file),
+        requiredPaths
+      )
+    );
+    assert.throws(() =>
+      nanoCorePartitions(
+        [...required, { ...target }, ordinary],
+        root,
+        nanoCorePartitionCount,
+        (file) => reference.duration(file),
+        requiredPaths
+      )
+    );
   }
 });
 

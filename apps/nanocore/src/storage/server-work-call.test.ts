@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+// openkit-test-platform: posix
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,11 +9,81 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import type { ControlKernelStore } from './control-kernel-port.js';
 import { frameControlScalarText } from './control-store-input.js';
-import { admitServerWorkCall } from './server-work-call.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { serverStoragePath } from './db.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
+import { admitServerWorkCall, readServerCallUsageIds } from './server-work-call.js';
+import {
+  inspectServerWorkContainmentEvidence,
+  publishContainmentEvidenceHandoff,
+} from './server-work-evidence.js';
+import {
+  isServerWorkPublished,
+  readServerWorkIntent,
+  readServerWorkLocalReceipt,
+  readStagedServerWork,
+} from './server-work-intents.js';
 import type { ServerCallAdmission, ServerWorkIntent } from './server-work-port.js';
+import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import { storageReceipt, storageRequestId } from './storage-owner.js';
+import { trackPostedWorkers } from './test-support/control-store-pool.fixture.js';
+
+// Retains the A10 storage-owner observation of the actual writer connection's synchronous=FULL pragma.
+const writerSyncProbe = vi.hoisted(() => ({
+  active: undefined as { path: string; values: Int32Array } | undefined,
+}));
+
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  return {
+    ...actual,
+    Worker: class ObservedWorker extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (
+          writerSyncProbe.active !== undefined &&
+          typeof options?.workerData?.hostIndex === 'number'
+        ) {
+          const entry = options?.eval
+            ? String(filename)
+            : `import(${JSON.stringify(String(filename))});`;
+          const prelude = `
+            const {workerData} = require('node:worker_threads');
+            const Database = require(workerData.databaseModule);
+            const exec = Database.prototype.exec;
+            Database.prototype.exec = function(sql) {
+              const result = exec.call(this, sql);
+              if (/^COMMIT$/i.test(sql) && this.name === workerData.syncTargetPath) {
+                let synchronous = -1;
+                try { synchronous = Number(this.pragma('synchronous', { simple: true })); } catch {}
+                Atomics.store(workerData.syncValues, 0, synchronous);
+              }
+              return result;
+            };
+          `;
+          super(prelude + entry, {
+            ...options,
+            eval: true,
+            workerData: {
+              ...options.workerData,
+              databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+              syncTargetPath: writerSyncProbe.active.path,
+              syncValues: writerSyncProbe.active.values,
+            },
+          });
+          return;
+        }
+        super(filename, options);
+      }
+    },
+  };
+});
 
 const occurrence = {
   deploymentId: 'test-deployment',
@@ -451,3 +522,206 @@ it('S4P W8 — enforces single server contact CAS, inspect-original replay on du
     rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+it('covers fresh, replayed and lost FULL Call claims', async () => {
+  const workers = trackPostedWorkers();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-server-work-call-')));
+  ensureLayout(root);
+  const path = serverStoragePath(root, 'server-work');
+  const corePath = coreDbPath(root);
+  const syncValues = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(syncValues, 0, -1);
+  writerSyncProbe.active = { path, values: syncValues };
+  onTestFinished(async () => {
+    writerSyncProbe.active = undefined;
+    workers.restore();
+    await shutdownControlStoreWorkerClient();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const writer = getControlStoreWorkerClient();
+  await writer.open({
+    database: `core:${corePath}`,
+    path: corePath,
+    create: true,
+    initialize: 'core',
+    productOwner: { kind: 'server' },
+    dataRoot: root,
+  });
+  await expect(writer.bindServerWorkOwner(root)).resolves.toEqual({
+    state: 'unavailable',
+    owner: 'server-work',
+    reason: 'missing',
+  });
+  expect(existsSync(path)).toBe(false);
+  await expect(writer.provisionServerOwner(root, serverWorkStorageDescriptor)).resolves.toEqual({
+    state: 'ready',
+    owner: 'server-work',
+  });
+  await writer.closeServerOwner(root, 'server-work');
+
+  const serverWorkReaders = {
+    readServerCallUsageIds,
+    inspectServerWorkContainmentEvidence,
+    publishContainmentEvidenceHandoff,
+    readServerWorkIntent,
+    readServerWorkLocalReceipt,
+    readStagedServerWork,
+    isServerWorkPublished,
+  };
+  const serverWorkHeld = {
+    state: 'unavailable',
+    owner: 'server-work',
+    reason: 'recovery-required',
+  };
+  const serverWorkAck = { state: 'ready', value: undefined };
+  const originalServerCall = (occurrenceKey = 'original-call') => {
+    const callActor = { kind: 'system', id: 'fixture-actor', responsibleUserId: null } as const;
+    const callId = allocateEntityId('cap');
+    const body = JSON.stringify({
+      kind: 'server-admit',
+      callId,
+      now: '2026-11-21T00:00:00.000Z',
+      context: {
+        owner: { kind: 'server' },
+        authorityActor: callActor,
+        capabilityId: 'llm.responses',
+        family: 'llm',
+        operation: 'responses.create',
+        redactionClass: 'metadata-only',
+      },
+    });
+    const occ = {
+      deploymentId: 'fixture-deployment',
+      sourceOwner: 'server-work',
+      verb: 'admit-call',
+      occurrenceKey,
+    } as const;
+    const callIntent: ServerCallAdmission = {
+      ...occ,
+      requestId: storageRequestId(occ),
+      expectedGeneration: null,
+      inputDigest: frameControlScalarText(body).digest,
+      target: {
+        actor: callActor,
+        callId,
+        credentialRef: null,
+        recordRef: 'fixture-draft',
+        routeRef: 'fixture-pinned-route',
+        budgetRef: null,
+        threadId: null,
+        turnId: null,
+      },
+    };
+    const decision = {
+      disposition: 'applied',
+      result: { decisionRef: 'fixture-core-audit' },
+    } as const;
+    return {
+      intent: callIntent,
+      payload: body,
+      decision,
+      receipt: storageReceipt(callIntent, decision),
+    };
+  };
+
+  const firstCall = originalServerCall();
+  const originalReceiptIds = new Set<string>();
+  const inspectServerWork: ControlKernelStore['inspectServerWork'] = async (original) => ({
+    state: 'ready',
+    value: originalReceiptIds.has(original.requestId)
+      ? { state: 'settled', receipt: storageReceipt(original, firstCall.decision) }
+      : { state: 'unknown' },
+  });
+  const bound = await writer.bindServerWorkOwner(root, serverWorkReaders, {
+    inspectServerWork,
+  });
+  if (bound.state !== 'ready') throw new Error('Expected admitted Server work.');
+  const divergent: ServerWorkIntent = { ...firstCall.intent, verb: 'settle-usage' };
+  await expect(bound.value.stage(divergent, firstCall.payload)).resolves.toEqual(serverWorkHeld);
+  await expect(bound.value.stage(firstCall.intent, firstCall.payload)).resolves.toEqual({
+    state: 'ready',
+    value: firstCall.intent,
+  });
+  await expect(bound.value.readStaged(firstCall.intent.requestId)).resolves.toEqual({
+    state: 'ready',
+    value: { intent: firstCall.intent, payload: firstCall.payload, receipt: null },
+  });
+  await expect(bound.value.settle(firstCall.receipt)).resolves.toEqual(serverWorkHeld);
+  await expect(bound.value.claimCallContact(firstCall.receipt)).resolves.toEqual(serverWorkHeld);
+  originalReceiptIds.add(firstCall.intent.requestId);
+  await expect(
+    bound.value.settle({ ...firstCall.receipt, receiptDigest: `sha256:${'f'.repeat(64)}` })
+  ).resolves.toEqual(serverWorkHeld);
+  await expect(bound.value.settle(firstCall.receipt)).resolves.toEqual(serverWorkAck);
+
+  const seams = getCoreWriteTestSeams();
+  const serverWorkKey = `server-owner:${path}`;
+  const firstPause = seams.pauseWorkerAt('after-commit-before-reply', {
+    databaseKey: serverWorkKey,
+    operation: 'server-work-owner',
+  });
+  onTestFinished(() => firstPause.disarm());
+  let acknowledged = false;
+  const claim = bound.value.claimCallContact(firstCall.receipt).then((result) => {
+    acknowledged = true;
+    return result;
+  });
+  try {
+    await firstPause.reached;
+    expect(acknowledged).toBe(false);
+    expect(Atomics.load(syncValues, 0)).toBe(2);
+  } finally {
+    firstPause.release();
+    firstPause.disarm();
+  }
+  await expect(claim).resolves.toEqual({ state: 'ready', value: { state: 'claimed-now' } });
+  await writer.closeServerOwner(root, 'server-work');
+  const reopened = await writer.bindServerWorkOwner(root, serverWorkReaders, {
+    inspectServerWork,
+  });
+  if (reopened.state !== 'ready') throw new Error('Expected retained Server work.');
+  await expect(reopened.value.claimCallContact(firstCall.receipt)).resolves.toEqual({
+    state: 'ready',
+    value: { state: 'inspect-original' },
+  });
+
+  const lost = originalServerCall('lost-contact-ack');
+  originalReceiptIds.add(lost.intent.requestId);
+  await expect(reopened.value.stage(lost.intent, lost.payload)).resolves.toEqual({
+    state: 'ready',
+    value: lost.intent,
+  });
+  await expect(reopened.value.settle(lost.receipt)).resolves.toEqual(serverWorkAck);
+  const lostPause = seams.pauseWorkerAt('after-commit-before-reply', {
+    databaseKey: serverWorkKey,
+    operation: 'server-work-owner',
+  });
+  onTestFinished(() => lostPause.disarm());
+  const lostClaim = reopened.value.claimCallContact(lost.receipt);
+  try {
+    const paused = await lostPause.reached;
+    const read = new Database(path, {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      expect(
+        read
+          .prepare('SELECT contact_claimed FROM server_work_intents WHERE request_id = ?')
+          .pluck()
+          .get(lost.intent.requestId)
+      ).toBe(1);
+    } finally {
+      read.close();
+    }
+    await workers.workerFor(paused.databaseKey, paused.commandId).terminate();
+    await seams.awaitWorkerExit(paused.hostIncarnation);
+  } finally {
+    lostPause.release();
+    lostPause.disarm();
+  }
+  await expect(lostClaim).resolves.toEqual({
+    state: 'ready',
+    value: { state: 'inspect-original' },
+  });
+});

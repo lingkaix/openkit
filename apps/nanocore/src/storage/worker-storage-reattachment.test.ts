@@ -1,4 +1,6 @@
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -16,7 +18,10 @@ import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js
 import { runSchedulerDispatchLoop } from '../runtime/scheduler-dispatch-loop.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import * as factoryOwners from '../runtime/turn-executor-factory.js';
-import type { WorkerGovernanceBackend } from '../runtime/worker-governance-turn-executor.js';
+import {
+  type WorkerGovernanceBackend,
+  WorkerGovernanceTurnExecutor,
+} from '../runtime/worker-governance-turn-executor.js';
 import {
   type getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
@@ -37,7 +42,11 @@ import {
 } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  ensureLocalUser,
+  FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
+} from '../test-support/local-user.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import {
   createNativeFactoryCoreDb,
   originalLaunch,
@@ -47,6 +56,16 @@ import {
   threadProof,
 } from '../test-support/native-factory-admission.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import {
+  createAssignedTurn,
+  DEFAULT_WORKER_THREAD_ID,
+  DEFAULT_WORKER_WORKSPACE_ID,
+  FakeWorkerGovernanceBackend,
+  openTestWorkspaceDb,
+  recordEarlierWorkerRun,
+  reportedLaunch,
+} from '../test-support/worker-governance-executor.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { CoreSchedulerInput } from './control-store-admission-codecs.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -900,5 +919,103 @@ describe('worker selected storage reattachment and startup failure handling', ()
       }
     },
     60_000
+  );
+
+  it.each(['missing', 'fresh', 'different-storage', 'different-slot'])(
+    'refuses continuation before planning or effects when attachment choice is $0',
+    async (violation) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-governance-choice-'));
+      const coreDb = createTestCoreDb(dataRoot);
+      ensureLocalUser(coreDb);
+      onTestFinished(async () => {
+        await shutdownControlStoreWorkerClient();
+        closeTestCoreDb(coreDb);
+        rmSync(dataRoot, { force: true, recursive: true });
+      });
+
+      const store = await createDemoStore({ dataRoot });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        ownerUserId: LOCAL_USER_ID,
+        workspaceId: DEFAULT_WORKER_WORKSPACE_ID,
+      });
+      const predecessorId = testEntityId('launch', 'as_choice_predecessor');
+      const retainedStorage = {
+        storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
+        workSlotRef: 'slot-exact',
+      };
+      const predecessor = await recordEarlierWorkerRun(coreDb, store, predecessorId, {
+        digest: 'a'.repeat(64),
+        storage: retainedStorage,
+      });
+      if (violation === 'missing') {
+        const db = openTestWorkspaceDb(coreDb);
+        try {
+          expect(
+            db.sqlite
+              .prepare(
+                "UPDATE lifecycle_original_commits SET intent_json=json_remove(intent_json,'$.launch.retainedStorage') WHERE request_id=? AND edge_id='T1' AND object_name='Turn'"
+              )
+              .run(predecessor.turnId).changes
+          ).toBe(1);
+        } finally {
+          closeTestCoreDb(db);
+        }
+      }
+      const backend = new FakeWorkerGovernanceBackend();
+      const inspect = vi.fn(async () => 'absent' as const);
+      Object.assign(backend, { prepareHarnessContinuity: inspect });
+      const executor = new WorkerGovernanceTurnExecutor({
+        now: () => new Date().toISOString(),
+        backend,
+        coreDb,
+        readNanoHostEnvironment: (
+          await admitTestNativeEnvironmentForRoot(coreDb, createTestAgentSetup().manifest)
+        ).value.owner.readSnapshot,
+      });
+      const turn = await createAssignedTurn(
+        store,
+        DEFAULT_WORKER_WORKSPACE_ID,
+        DEFAULT_WORKER_THREAD_ID,
+        'Continue'
+      );
+      const workerStorageChoice =
+        violation === 'missing'
+          ? undefined
+          : violation === 'fresh'
+            ? { kind: 'fresh' as const, goalId: null, taskId: null }
+            : {
+                kind: 'selected' as const,
+                purpose: 'work' as const,
+                goalId: null,
+                taskId: null,
+                expectedRevision: 7,
+                storageRef:
+                  violation === 'different-storage'
+                    ? 'wst_00000000-0000-72b5-8dfe-61bf01a36ec3'
+                    : retainedStorage.storageRef,
+                reuseWorkSlotRef:
+                  violation === 'different-slot' ? 'different' : retainedStorage.workSlotRef,
+              };
+      await expect(
+        executor.prepareLaunchForTurn(store, {
+          agentSetup: createTestAgentSetup(),
+          freshLaunchId: testEntityId('launch', 'as_choice_next'),
+          requestId: null,
+          turn,
+          turnInput: 'Continue',
+          workspaceCwd: null,
+          workspaceRoots: [],
+          ...(workerStorageChoice ? { workerStorageChoice } : {}),
+        })
+      ).rejects.toMatchObject({
+        code: violation === 'missing' ? 'recovery_required' : 'worker_storage_choice_conflict',
+      });
+      expect(inspect).not.toHaveBeenCalled();
+      expect(backend.calls).toEqual([]);
+      if (violation !== 'missing') {
+        expect(reportedLaunch(coreDb, turn.threadId)?.nativeHandleDigest).toBe('a'.repeat(64));
+      }
+    }
   );
 });

@@ -1,18 +1,26 @@
-import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+// openkit-test-platform: posix
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { prepareCommunicationOwner } from '../app.js';
+import { auditEventFromRow } from '../audit-events.js';
+import { openCommunicationDiscordChannel } from '../channels/discord-owner.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { initializeTestCore } from '../test-support/store.js';
 import {
   readCommunicationDisclosure,
   writeCommunicationDisclosureInDb,
 } from './communication-disclosure-native.js';
+import { requireChannelStorage } from './communication-inbound.js';
 import { communicationOwner } from './communication-owner.js';
 import {
   issuePairingChallengeInDb,
@@ -33,7 +41,16 @@ import type {
 } from './communication-port.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
 import { configureOwnedSqlite } from './control-store.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { openCoreDb, serverStoragePath } from './db.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
 import { storageRequestId } from './storage-owner.js';
+import { postedCommand, trackPostedWorkers } from './test-support/control-store-pool.fixture.js';
+import { readCommunicationPairingAuditEvents } from './test-support/control-store-worker-client.fixture.js';
 
 const alice = allocateEntityId('usr');
 const bob = allocateEntityId('usr');
@@ -451,4 +468,228 @@ describe('communication pairing owner', () => {
       reader.close();
     }
   });
+});
+
+async function signedCommunicationWorkerFixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-communication-')));
+  ensureLayout(root);
+  initializeTestCore(root);
+  const coreDb = openCoreDb(root);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const userId = ensureLocalUser(coreDb);
+  const writer = getControlStoreWorkerClient();
+  const corePath = coreDbPath(root);
+  const coreOpen = {
+    database: `core:${corePath}`,
+    path: corePath,
+    create: false,
+    initialize: 'core' as const,
+    productOwner: { kind: 'server' as const },
+    dataRoot: root,
+  };
+  await writer.open(coreOpen);
+
+  const kernel = writer.communicationKernel(coreDb);
+  const input = { coreDb, mode: 'local' as const };
+  await expect(prepareCommunicationOwner(input)).resolves.toEqual({
+    state: 'unavailable',
+    owner: 'control-kernel',
+    reason: 'missing',
+  });
+  expect(existsSync(serverStoragePath(root, 'communication'))).toBe(false);
+  await expect(writer.provisionServerOwner(root, communicationOwner)).resolves.toEqual({
+    state: 'ready',
+    owner: 'communication',
+  });
+  const bound = await prepareCommunicationOwner({ ...input, kernel });
+  if (bound.state !== 'ready') throw new Error(`Communication binding failed: ${bound.reason}`);
+  const binding = bound.value;
+  const actor = { kind: 'local' as const, userId };
+  const applicationId = '123456789012345678';
+  const externalAccountId = '223456789012345678';
+  const keys = generateKeyPairSync('ed25519');
+  const publicKey = keys.publicKey
+    .export({ type: 'spki', format: 'der' })
+    .subarray(-32)
+    .toString('hex');
+  const compose = (owner: typeof binding, ownerKernel: typeof kernel) =>
+    requireChannelStorage(
+      openCommunicationDiscordChannel({
+        storage: owner.owners.communication.storage,
+        deploymentId: owner.owners.deploymentId,
+        kernel: ownerKernel,
+        applicationId,
+        publicKey,
+        appBaseUrl: 'https://openkit.invalid',
+        requestLink: () => null,
+        resolveActor: (candidate) => (candidate === userId ? actor : null),
+        inspectPending: () => {
+          throw new Error('Pairing must not inspect a Pending Request.');
+        },
+        inspectPendingDecision: () => null,
+        invoke: async () => {
+          throw new Error('Pairing must not post a Pending Request.');
+        },
+      })
+    );
+  const channel = compose(binding, kernel);
+  const run = async <Value>(effect: () => Promise<Value>) =>
+    requireChannelStorage(await binding.withProducer(effect));
+  const { challenge } = await run(() => channel.beginPairing(actor));
+  const body = Buffer.from(
+    JSON.stringify({
+      id: '123456789012345679',
+      application_id: applicationId,
+      type: 2,
+      version: 1,
+      context: 1,
+      channel: { id: '323456789012345678', type: 1 },
+      user: { id: externalAccountId },
+      data: {
+        id: '423456789012345678',
+        type: 1,
+        name: 'openkit',
+        options: [
+          { name: 'pair', type: 1, options: [{ name: 'challenge', type: 3, value: challenge }] },
+        ],
+      },
+    })
+  );
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = sign(
+    null,
+    Buffer.concat([Buffer.from(timestamp), body]),
+    keys.privateKey
+  ).toString('hex');
+  const signedPair = { body, timestamp, signature };
+  const pair = () => run(() => channel.handleSignedInteraction(signedPair));
+  return {
+    root,
+    writer,
+    binding,
+    coreDb,
+    kernel,
+    userId,
+    coreOpen,
+    actor,
+    channel,
+    compose,
+    externalAccountId,
+    pair,
+    run,
+    signedPair,
+  };
+}
+
+it('pairs and unbinds a signed DM through both native owners and relays each original Audit once', async () => {
+  const { actor, binding, channel, coreDb, externalAccountId, pair, root, run, userId } =
+    await signedCommunicationWorkerFixture();
+
+  await expect(pair()).resolves.toMatchObject({
+    data: { content: expect.stringContaining('paired') },
+  });
+  expect(
+    requireChannelStorage(await binding.owners.communication.storage.readBinding(userId))
+  ).toMatchObject({
+    externalAccountId,
+  });
+  await expect(pair()).resolves.toMatchObject({
+    data: { content: expect.stringContaining('already handled') },
+  });
+  await run(() => channel.revoke(actor));
+  expect(
+    requireChannelStorage(await binding.owners.communication.storage.readBinding(userId))
+  ).toBeNull();
+  const originalEvents = readCommunicationPairingAuditEvents(root);
+  expect(originalEvents).toHaveLength(2);
+  await vi.waitFor(() => {
+    const entries = coreDb.sqlite
+      .prepare(
+        "SELECT action FROM audit_events WHERE action IN ('channel.pairing.bind', 'channel.pairing.unbind') ORDER BY action"
+      )
+      .pluck()
+      .all();
+    expect(entries).toEqual(['channel.pairing.bind', 'channel.pairing.unbind']);
+    const readEvent = coreDb.sqlite.prepare('SELECT * FROM audit_events WHERE audit_event_id = ?');
+    for (const original of originalEvents) {
+      expect(auditEventFromRow(readEvent.get(original.id))).toEqual(original);
+    }
+  });
+});
+
+it('keeps a signed DM read-only on replay after the Core FULL reservation ACK is lost', async () => {
+  const workers = trackPostedWorkers();
+  const fixture = await signedCommunicationWorkerFixture();
+  const seams = getCoreWriteTestSeams();
+  const pause = seams.pauseWorkerAt('after-commit-before-reply', {
+    databaseKey: fixture.coreOpen.database,
+    operation: 'communication-kernel',
+  });
+  onTestFinished(() => pause.disarm());
+  const first = fixture.pair();
+  const reservations = () =>
+    fixture.coreDb.sqlite
+      .prepare("SELECT count(*) FROM idempotency_requests WHERE command_name = 'channel.inbound'")
+      .pluck()
+      .get();
+  try {
+    const paused = await pause.reached;
+    expect(reservations()).toBe(1);
+    expect(
+      requireChannelStorage(
+        await fixture.binding.owners.communication.storage.readBinding(fixture.userId)
+      )
+    ).toBeNull();
+    await workers.workerFor(paused.databaseKey, paused.commandId).terminate();
+    await seams.awaitWorkerExit(paused.hostIncarnation);
+  } finally {
+    pause.release();
+    pause.disarm();
+    workers.restore();
+  }
+  await expect(first).resolves.toMatchObject({
+    data: { content: expect.stringContaining('Inspect') },
+  });
+
+  await shutdownControlStoreWorkerClient();
+  const writer = getControlStoreWorkerClient();
+  await writer.open(fixture.coreOpen);
+  const kernel = writer.communicationKernel(fixture.coreDb);
+  const reopened = requireChannelStorage(
+    await prepareCommunicationOwner({
+      coreDb: fixture.coreDb,
+      mode: 'local',
+      kernel,
+    })
+  );
+  const channel = fixture.compose(reopened, kernel);
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
+  try {
+    const reply = requireChannelStorage(
+      await reopened.withProducer(() => channel.handleSignedInteraction(fixture.signedPair))
+    );
+    expect(reply).toMatchObject({ data: { content: expect.stringContaining('Inspect') } });
+    expect(
+      posted.mock.calls
+        .map(([frame]) => postedCommand(frame))
+        .filter((request) => request?.operation === 'communication-kernel')
+        .map((request) => request.input.kind)
+    ).toEqual(['inspect']);
+  } finally {
+    posted.mockRestore();
+  }
+  expect(reservations()).toBe(1);
+  expect(
+    requireChannelStorage(await reopened.owners.communication.storage.readBinding(fixture.userId))
+  ).toBeNull();
+  expect(
+    fixture.coreDb.sqlite
+      .prepare("SELECT count(*) FROM audit_events WHERE action = 'channel.pairing.bind'")
+      .pluck()
+      .get()
+  ).toBe(0);
 });

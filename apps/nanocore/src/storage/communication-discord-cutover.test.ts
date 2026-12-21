@@ -1,5 +1,6 @@
+// openkit-test-platform: posix
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,8 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { prepareCommunicationOwner } from '../app.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import type { DiscordPendingView, DiscordReply } from '../channels/discord-interaction.js';
 import {
@@ -16,6 +18,8 @@ import {
   openCommunicationDiscordChannel,
 } from '../channels/discord-owner.js';
 import { OperationError } from '../operation-error-core.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { initializeTestCore } from '../test-support/store.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import {
   type CommunicationDiscordWrites,
@@ -23,6 +27,7 @@ import {
   type WithPairingAuthority,
 } from './communication-discord.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
+import { communicationOwner } from './communication-owner.js';
 import {
   readCommunicationBinding,
   readCommunicationBindingForAccount,
@@ -38,6 +43,12 @@ import {
 import type { ControlKernelStore } from './control-kernel-port.js';
 import { configureOwnedSqlite } from './control-store.js';
 import { commandInputHash } from './control-store-input.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { openCoreDb, serverStoragePath } from './db.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
 
 const now = Date.parse('2026-11-20T10:00:00Z');
 const deploymentId = 'dm-cutover-fixture';
@@ -1225,5 +1236,67 @@ describe('communication owner Discord DM cutover', () => {
       'channel_authority_unavailable'
     );
     expect(f.invoke).not.toHaveBeenCalled();
+  });
+});
+
+it('reads the live Communication expiry policy in the real writer after the retention drain', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-communication-')));
+  ensureLayout(root);
+  initializeTestCore(root);
+  const coreDb = openCoreDb(root);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const userId = ensureLocalUser(coreDb);
+  const writer = getControlStoreWorkerClient();
+  const corePath = coreDbPath(root);
+  await writer.open({
+    database: `core:${corePath}`,
+    path: corePath,
+    create: false,
+    initialize: 'core',
+    productOwner: { kind: 'server' },
+    dataRoot: root,
+  });
+  const kernel = writer.communicationKernel(coreDb);
+  const input = { coreDb, mode: 'local' as const };
+  expect(existsSync(serverStoragePath(root, 'communication'))).toBe(false);
+  await expect(writer.provisionServerOwner(root, communicationOwner)).resolves.toEqual({
+    state: 'ready',
+    owner: 'communication',
+  });
+  const bound = await prepareCommunicationOwner({ ...input, kernel });
+  if (bound.state !== 'ready') throw new Error(`Communication binding failed: ${bound.reason}`);
+  const binding = bound.value;
+
+  const actor = { kind: 'local' as const, userId };
+  const { communication } = binding.owners;
+  const selection = { kind: 'expire' as const };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const oldProducer = binding.withProducer(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  await entered.promise;
+  binding.setExpiryAgeMs(1_000);
+  const retained = communication.runRetention(actor, randomUUID(), selection);
+  try {
+    binding.setExpiryAgeMs(undefined);
+  } finally {
+    release.resolve();
+  }
+  await oldProducer;
+  await expect(retained).resolves.toEqual({
+    state: 'unavailable',
+    owner: 'communication',
+    reason: 'disabled',
+  });
+  binding.setExpiryAgeMs(1_000);
+  await expect(communication.runRetention(actor, randomUUID(), selection)).resolves.toMatchObject({
+    state: 'ready',
+    value: { challenges: 0, auditEventId: expect.any(String) },
   });
 });

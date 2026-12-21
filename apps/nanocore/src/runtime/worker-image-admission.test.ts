@@ -1,34 +1,54 @@
 // Contract: docs/core/runtime-model.md and docs/core/sandbox.md: Worker image inspection
 // validates the declared retained /openkit/threads root and release identity compatibility
 // before any Sandbox or storage effects occur, and cleanupSession emits no extra effects.
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { createDefaultWorkerControlGateway } from '../app.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadRuntimeConfig } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
+import { ProviderRegistry } from '../providers/registry.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
+  readAdmittedBackendSession,
   readAdmittedSandboxRuntimeRecords,
+  reopenAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
-import { createTestAgentSetup } from '../test-support/agent-environment.js';
-import { createDemoWorkspaceForUser } from '../test-support/demo-store.js';
+import {
+  createTestAgentSetup,
+  createTestGatewayConfig,
+} from '../test-support/agent-environment.js';
+import {
+  createDemoStore,
+  createDemoWorkspaceForUser,
+  DEMO_THREAD_ID,
+  DEMO_WORKSPACE_ID,
+} from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { nanoHostObjectExchangeFromEffects } from '../test-support/nanohost-object-adapter.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import {
+  admitFactoryNativeEnvironment,
+  createNativeFactoryCoreDb,
+  publishFactoryAdmission,
+  readFactoryWorkspaceBindings,
+} from '../test-support/native-factory-admission.js';
 import { publishNativeTaskFixturePolicy } from '../test-support/native-task-admission.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  createModeledNanoHostObjectExchange,
   TEST_CREATE_RECEIPT_STORE_ID,
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
@@ -54,6 +74,7 @@ import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
+import { runSchedulerDispatchLoop } from './scheduler-dispatch-loop.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import { WorkerControlGateway } from './worker-control-gateway.js';
@@ -377,6 +398,144 @@ describe('worker image admission and release compatibility', () => {
       await backend.cleanupSession(await backend.planSession(environmentPackage));
       expect(effects.map((effect) => effect.kind)).toEqual(expectedEffects);
       expect(await readAdmittedSandboxRuntimeRecords(coreDb, targetId)).toEqual([]);
+    }
+  );
+
+  it.each(['failure', 'mismatch'] as const)(
+    'acquires an exact local digest before inspection and stops when acquisition fails (%s)',
+    async (acquisitionResult) => {
+      const coreDb = await createNativeFactoryCoreDb(`openkit-image-acquire-${acquisitionResult}-`);
+      const effects: NanoHostSessionEffectRequest[] = [];
+      const localDigest = `sha256:${'d'.repeat(64)}`;
+      const suffix =
+        acquisitionResult === 'failure' ? 'factory_newest_lease' : `acquire_${acquisitionResult}`;
+      const turnId = testEntityId('tu', `turn_${suffix}`);
+      const attemptId = testEntityId('attempt', `lease_${suffix}`);
+      const launchId = testEntityId('launch', `as_${suffix}`);
+      const setup = createTestAgentSetup({
+        imageRef: localDigest,
+        requiredCapabilities: ['trusted-worker-inference-relay'],
+      });
+      setup.manifest.runtime.image = { kind: 'reference', pullPolicy: 'never', ref: localDigest };
+      const ownerUserId = ensureLocalUser(coreDb);
+      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+      await recordTestNativeRuntimeTarget(coreDb);
+      await admitFactoryNativeEnvironment(coreDb, setup.manifest);
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:${attemptId}`,
+        requestId: testEntityId('tu', `request_${suffix}`).slice(3),
+        requestedAgentId: setup.manifest.id,
+        threadId: DEMO_THREAD_ID,
+        turnId,
+        text: 'Acquire the exact local image.',
+        triggerActor: { kind: 'user', id: ownerUserId },
+        workspaceId: DEMO_WORKSPACE_ID,
+      });
+      await publishFactoryAdmission(store, entry);
+      let preparationObserved = false;
+      const nativeStorage = await reopenAdmittedTestNanoHost(coreDb);
+      const peerEffect = async (request: NanoHostSessionEffectRequest) => {
+        effects.push(request);
+        if (request.kind === 'image.acquire') {
+          const original = requireSchedulerExecutionAttempt(coreDb, attemptId);
+          expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(launchId);
+          expect(await readAdmittedBackendSession(coreDb, attemptId)).toMatchObject({
+            turnId,
+            launchId,
+          });
+          // Scheduler Admission And Launch: the original preparation excludes a second grant.
+          expect(() =>
+            recordTestExecutionAttempt(coreDb, {
+              entry,
+              attemptId: testEntityId('attempt', `duplicate_${suffix}`),
+              launchId,
+              inputRef: original.inputRef!,
+              bindingRef: original.bindingRef!,
+              sessionCompatibilityKey: 'duplicate-refused',
+              now: () => new Date().toISOString(),
+            })
+          ).toThrow('no longer dispatchable');
+          preparationObserved = true;
+          if (acquisitionResult === 'failure') throw new Error('exact local image is unavailable');
+          return {
+            digest: `sha256:${'e'.repeat(64)}`,
+          };
+        }
+        if (request.kind === 'image.inspect') return standardNanoHostImageInspection(request);
+        if (request.kind === 'sandbox.create') throw new Error('Sandbox creation reached');
+        throw new Error(`Unexpected image trial effect: ${request.kind}`);
+      };
+      const runtime = createConfiguredWorkerLifecycleRuntime({
+        nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
+        readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot),
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        store,
+        env: {},
+        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 1_000_000_000n),
+        workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage),
+        nanoHostSessionDispatch: {
+          effect: async (requestOrConnection, carried) =>
+            peerEffect(carried ?? (requestOrConnection as NanoHostSessionEffectRequest)),
+          objectExchange: createModeledNanoHostObjectExchange({ effect: peerEffect }),
+          poll: async () => null,
+          async result() {},
+          async route() {
+            throw new Error('Unexpected semantic route.');
+          },
+        },
+      });
+      const dispatch = () =>
+        runSchedulerDispatchLoop({
+          coreDb,
+          store,
+          turnExecutor: runtime.turnExecutor,
+          executionBackend: runtime.turnExecutor.executionBackend!,
+          agentManifests: [setup.manifest],
+          gatewayConfig: createTestGatewayConfig(),
+          maxDispatches: 1,
+          createAttemptId: () => attemptId,
+          createLaunchId: () => launchId,
+          providerRegistry: new ProviderRegistry([
+            {
+              id: 'agent-openrouter',
+              displayName: 'Image fixture',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        });
+      try {
+        const failure = await dispatch().catch((error: unknown) => error);
+        const messages = (error: unknown): string[] =>
+          error instanceof AggregateError
+            ? [error.message, ...error.errors.flatMap(messages)]
+            : [error instanceof Error ? error.message : String(error)];
+        expect(failure).toBeInstanceOf(Error);
+        expect(
+          preparationObserved,
+          'The real native preparation must reach image acquisition.'
+        ).toBe(true);
+        expect(messages(failure)).toContain(
+          acquisitionResult === 'failure'
+            ? 'exact local image is unavailable'
+            : 'NanoHost local image acquisition returned a different digest.'
+        );
+        // NanoHost Image Acquisition And Build forbids inspection/create after refusal or mismatch.
+        expect(effects.map((effect) => effect.kind)).toEqual(['image.acquire']);
+        const anchor = (await readAdmittedBackendSession(coreDb, attemptId))!;
+        expect(anchor).toMatchObject({ turnId, launchId, attemptId });
+        expect(effects[0]?.input).toMatchObject({
+          imageReference: localDigest,
+        });
+        expect(await readFactoryWorkspaceBindings(coreDb, entry.workspaceId)).toEqual([]);
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        closeTestCoreDb(coreDb);
+        rmSync(coreDb.dataRoot, { recursive: true, force: true });
+      }
     }
   );
 });

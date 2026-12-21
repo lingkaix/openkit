@@ -152,7 +152,6 @@ export async function readAdmittedSandboxRuntimeRecords(
 
 /**
  * Reads the resident Worker of one thread through the admitted named snapshot.
- * Replaces `readAdmittedTestNanoHost(core, (sqlite) => readResidentWorker(sqlite, scope))`.
  */
 export async function readAdmittedResidentWorker(
   coreDb: Pick<CoreDb, 'dataRoot'>,
@@ -619,23 +618,6 @@ export async function readAdmittedWorkerTokenBinding(
   return readTestEvidence(coreDb, (sqlite) =>
     resolveAdmittedNanoHostWorkerBinding(coreDb, sqlite, projectWorkerBinding(input), now)
   );
-}
-
-/**
- * The callback reader is not an admitted owner read.
- * A zero-argument callback is the readiness fence; callers use `assertAdmittedNanoHostReady`.
- * A callback that needs rows needs a named snapshot.
- */
-export function readAdmittedTestNanoHost<Value>(
-  coreDb: Pick<CoreDb, 'dataRoot'>,
-  query: (sqlite: Database.Database) => Value
-): Value {
-  const owner = currentAdmittedTestNanoHostOwner(coreDb);
-  if (!owner) throw new Error('NanoHost fixture read: missing');
-  if (query.length === 0) {
-    throw new Error('NanoHost fixture read: await assertAdmittedNanoHostReady.');
-  }
-  throw new Error('NanoHost fixture read requires a named snapshot.');
 }
 
 /**

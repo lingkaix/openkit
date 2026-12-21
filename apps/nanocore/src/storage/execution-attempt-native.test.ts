@@ -2,9 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import {
+  createSchedulerExecutionAttempt as createSchedulerExecutionAttemptRecord,
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
@@ -37,8 +38,11 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { type CoreDb, openCoreDb } from './db.js';
+import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { trackPostedWorkers } from './test-support/control-store-pool.fixture.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const roots: string[] = [];
@@ -631,4 +635,92 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
   await markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'restart-native-recovery' });
   const closing = await readAdmittedLease(db, attemptId, lineage);
   expect(closing).toMatchObject({ phase: 'closing', recoveryState: null });
+});
+
+it('reopens and exactly replays an execution-attempt transition after its FULL reply is lost', async () => {
+  const workers = trackPostedWorkers();
+  const root = mkdtempSync(join(tmpdir(), 'control-attempt-lost-ack-'));
+  roots.push(root);
+  ensureLayout(root);
+  const coreDb = openCoreDb(root);
+  dbs.push(coreDb);
+  applyMigrations(coreDb);
+  const ownerUserId = ensureLocalUser(coreDb);
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const entry = createSchedulerAdmissionEntry(coreDb, {
+    queueEntryId: 'queue-attempt-lost-ack',
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    workspaceId,
+    threadId: 'th_00000000-0000-7000-8000-000000000001',
+    turnId: 'tu_00000000-0000-7000-8000-000000000001',
+    inputRef: schedulerFixtureInput(
+      workspaceId,
+      'tu_00000000-0000-7000-8000-000000000001',
+      'Retain one exact attempt transition across a lost FULL reply.'
+    ),
+    requestedAgentId: 'agent_worker',
+  });
+  const attempt = createSchedulerExecutionAttemptRecord(coreDb, {
+    entry,
+    attemptId: 'attempt_00000000-0000-7000-8000-000000000001',
+    preparationInput: { admission: entry },
+    now: () => '2026-11-01T00:05:00.000Z',
+  });
+  const scope = nativeProductScope(root, { kind: 'server' });
+  const database = `core:${scope.path}`;
+  let client = getControlStoreWorkerClient();
+  await client.open({
+    database,
+    path: scope.path,
+    dataRoot: root,
+    create: false,
+    initialize: 'core',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+  const command = {
+    kind: 'bind-session' as const,
+    attemptId: attempt.attemptId,
+    launchId: 'launch_00000000-0000-7000-8000-000000000001',
+    observedAt: '2026-11-01T00:05:01.000Z',
+  };
+  const seams = getCoreWriteTestSeams();
+  const pause = seams.pauseWorkerAt('after-commit-before-reply', {
+    databaseKey: database,
+    operation: 'execution-attempt',
+  });
+  onTestFinished(() => pause.disarm());
+  const original = client.executionAttempt(database, command).catch((error: unknown) => error);
+  let committed: ReturnType<typeof requireSchedulerExecutionAttempt>;
+  try {
+    const paused = await pause.reached;
+    committed = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    expect(committed).toMatchObject({
+      launchId: command.launchId,
+      updatedAt: command.observedAt,
+    });
+    await workers.workerFor(paused.databaseKey, paused.commandId).terminate();
+    await seams.awaitWorkerExit(paused.hostIncarnation);
+  } finally {
+    pause.release();
+    pause.disarm();
+    workers.restore();
+  }
+  await expect(original).resolves.toMatchObject({ code: 'unavailable', commit: 'unknown' });
+
+  await shutdownControlStoreWorkerClient();
+  client = getControlStoreWorkerClient();
+  await client.open({
+    database,
+    path: scope.path,
+    dataRoot: root,
+    create: false,
+    initialize: 'core',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+  await expect(client.executionAttempt(database, command)).resolves.toEqual(committed);
+  expect(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId)).toEqual(committed);
 });
