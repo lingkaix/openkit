@@ -28,11 +28,16 @@ import { fileURLToPath } from 'node:url';
 
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempts.js';
+import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  readStoppedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
   closeFixtureCore,
@@ -123,22 +128,36 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     // attempt is unfinished — proved through the retained records, not the process — and
     // only the next boot may transition it.
     const infra = await seedHeldInfrastructure();
+    // The binding snapshot is taken while the root is stopped: readStoppedTestNanoHost
+    // checks only the parent's owner map, so a read through it is valid only when no
+    // child owns the root. Both binding reads in this case happen stopped — here before
+    // the first boot, and in the final facts after the successor stops.
+    const bindingBefore = bindingSnapshot(
+      await readStoppedTestNanoHost({ dataRoot: infra.dataRoot }, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: infra.storageRef })
+      )
+    );
+    expect(bindingBefore).not.toBeNull();
     const server = await startServer(infra.dataRoot);
     await insertHeldAttemptRows(infra, { now: () => new Date().toISOString() });
 
-    const unfinished = await readRestartInterruptHoldFacts({
-      dataRoot: infra.dataRoot,
-      effectedAttemptId: infra.effectedAttemptId,
-      noEffectAttemptId: infra.noEffectAttemptId,
-      tokenId: infra.tokenId,
-      storageRef: infra.storageRef,
-    });
-    expect(unfinished.effected).toMatchObject({
-      phase: 'open',
-      terminalCause: null,
-      operationId: infra.operationId,
-    });
-    expect(unfinished.token).toMatchObject({ status: 'active' });
+    // The live read is limited to the Core facts — attempt phase and token, plain
+    // retained SELECTs that no owner channel mediates.
+    const coreDb = createTestCoreDb(infra.dataRoot);
+    try {
+      const unfinished = requireSchedulerExecutionAttempt(coreDb, infra.effectedAttemptId);
+      expect(unfinished).toMatchObject({
+        phase: 'open',
+        terminalCause: null,
+        operationId: infra.operationId,
+      });
+      expect(getOpenKitAccessTokenRecord(coreDb, infra.tokenId)).toMatchObject({
+        status: 'active',
+      });
+    } finally {
+      closeFixtureCore(coreDb);
+      await shutdownControlStoreWorkerClient();
+    }
 
     // A second process on the same root while the predecessor lives never serves:
     // the instance lock is the production fence that makes settlement without the
@@ -175,14 +194,32 @@ describe('convergence_d3_restart_interrupt_hold', () => {
       terminalCause: 'restart-interrupted',
       bindingRef: infra.bindingRef,
     });
-    expect(facts.binding).toEqual(unfinished.binding);
+    expect(facts.binding).toEqual(bindingBefore);
   }, 240_000);
 
   it('keeps the interrupted turn, closing attempt and binding unchanged across maintenance', async () => {
     const seeded = await seedHeldRoot();
+    // The binding and the persisted Sandbox and Harness rows compare only
+    // stopped-to-stopped: both read channels are stopped-root helpers, valid with no
+    // child owning the root. Boot must not create or rewrite resident rows, so the
+    // whole set — binding plus resident counts — must be invariant from the stopped
+    // seed to the stopped end of the case. This snapshot is taken before the first
+    // boot; the comparison after the server stops at the end.
+    const stoppedBefore = await readRestartInterruptHoldFacts({
+      dataRoot: seeded.dataRoot,
+      effectedAttemptId: seeded.effectedAttemptId,
+      noEffectAttemptId: seeded.noEffectAttemptId,
+      tokenId: seeded.tokenId,
+      storageRef: seeded.storageRef,
+    });
+    expect(stoppedBefore.binding).not.toBeNull();
     const server = await startServer(seeded.dataRoot);
-    const before = await readRestartInterruptHoldFacts(seeded);
-    expect(before.effected).toMatchObject({
+
+    // Settlement happened at boot, before listen. The maintenance comparison for the
+    // Core facts runs live-to-live: attempt phase and token are plain retained SELECTs
+    // that no owner channel mediates, so a live read is valid for them.
+    const factsBefore = await readLiveCoreFacts(seeded);
+    expect(factsBefore.effected).toMatchObject({
       phase: 'closing',
       terminalCause: 'restart-interrupted',
     });
@@ -191,8 +228,10 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     // A blind wait cannot prove the pass ran: with the timer disabled the same comparison
     // would still pass. The positive observation is a control attempt injected into the
     // live root — open, preparation-expired, never effectual — which only a maintenance
-    // pass can transition (scheduler-restart-recovery.ts preparation-deadline close, a
-    // maintenance-only path the boot recovery never runs: boot holds every open attempt).
+    // pass can transition (scheduler-restart-recovery.ts preparation-deadline close).
+    // Boot does not hold every open attempt: it closes an admitted attempt whose absence
+    // of effects is proved and holds the rest — but either way it settles at boot, before
+    // the control row exists, so a post-listen transition can only come from maintenance.
     // Once the control closes, the pass has happened; the held records must then be
     // byte-identical, because maintenance never inspects or cancels a held attempt.
     const control = await injectLiveControlAttempt(seeded);
@@ -206,8 +245,21 @@ describe('convergence_d3_restart_interrupt_hold', () => {
     });
     expect(turn.status, JSON.stringify(turn.body)).toBe(200);
     expect(turn.body).toMatchObject({ id: seeded.heldTurnId, status: 'interrupted' });
-    expect(await readRestartInterruptHoldFacts(seeded)).toEqual(before);
+    expect(await readLiveCoreFacts(seeded)).toEqual(factsBefore);
     await stopChild(server.child);
+    // Stopped-to-stopped: the binding must be byte-identical, and the resident check
+    // observes exactly per-table row counts of the Sandbox and Harness tables across
+    // boot and maintenance. A row appearing or vanishing fails the comparison; a
+    // rewrite that keeps the counts is not detected.
+    const stoppedAfter = await readRestartInterruptHoldFacts({
+      dataRoot: seeded.dataRoot,
+      effectedAttemptId: seeded.effectedAttemptId,
+      noEffectAttemptId: seeded.noEffectAttemptId,
+      tokenId: seeded.tokenId,
+      storageRef: seeded.storageRef,
+    });
+    expect(stoppedAfter.binding).toEqual(stoppedBefore.binding);
+    expect(stoppedAfter.residents).toEqual(stoppedBefore.residents);
   }, 240_000);
 });
 
@@ -228,6 +280,61 @@ interface HeldInfra {
   readonly effectedAttemptId: string;
   readonly noEffectAttemptId: string;
   readonly storageRef: string;
+}
+
+/**
+ * Reads the restart-hold Core facts — attempt phases and token — through plain retained
+ * SELECTs. Valid on a live root: no owner channel mediates these reads. The binding is
+ * deliberately absent here; it compares only through stopped-root snapshots.
+ */
+async function readLiveCoreFacts(seeded: {
+  readonly dataRoot: string;
+  readonly effectedAttemptId: string;
+  readonly noEffectAttemptId: string;
+  readonly tokenId: string;
+}) {
+  const coreDb = createTestCoreDb(seeded.dataRoot);
+  try {
+    const effected = requireSchedulerExecutionAttempt(coreDb, seeded.effectedAttemptId);
+    const noEffect = requireSchedulerExecutionAttempt(coreDb, seeded.noEffectAttemptId);
+    const token = getOpenKitAccessTokenRecord(coreDb, seeded.tokenId);
+    if (!token) throw new Error('Restart-hold run token is missing.');
+    return {
+      effected: {
+        phase: effected.phase,
+        terminalCause: effected.terminalCause,
+        operationId: effected.operationId,
+        bindingRef: effected.bindingRef,
+      },
+      noEffect: {
+        phase: noEffect.phase,
+        disposition: noEffect.disposition,
+        operationId: noEffect.operationId,
+        terminalCause: noEffect.terminalCause,
+      },
+      token: { status: token.status, revokedAt: token.revokedAt },
+    };
+  } finally {
+    closeFixtureCore(coreDb);
+    await shutdownControlStoreWorkerClient();
+  }
+}
+
+/** The three binding fields the restart must not rewrite, in the helper's comparison shape. */
+function bindingSnapshot(
+  binding: {
+    readonly state: string;
+    readonly revision: number;
+    readonly attachmentGeneration: number;
+  } | null
+) {
+  return binding
+    ? {
+        state: binding.state,
+        revision: binding.revision,
+        attachmentGeneration: binding.attachmentGeneration,
+      }
+    : null;
 }
 
 /**
