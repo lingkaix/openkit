@@ -2433,9 +2433,9 @@ describe('S39 bounded delivery and publication refusal', () => {
         });
         const admission = new FileStorageAdmission(root, () => 0n);
         const release = vi.fn();
-        const realReserve = admission.reserve.bind(admission);
-        vi.spyOn(admission, 'reserve').mockImplementation((writes) => {
-          const reservation = realReserve(writes);
+        const realReserve = admission.reserveAsync.bind(admission);
+        vi.spyOn(admission, 'reserveAsync').mockImplementation(async (writes, options) => {
+          const reservation = await realReserve(writes, options);
           return {
             ...reservation,
             release() {

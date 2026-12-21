@@ -7,11 +7,19 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ZipFile } from 'yauzl';
 import { FileStorageAdmission, type FileStorageReservation } from './file-admission.js';
+import { ArtifactPayloadCleanupError } from './file-payload.js';
 import { stageZipSnapshot, ZipExtractionBudget } from './zip-snapshot.js';
+
+const fsHooks = vi.hoisted(() => ({
+  defaultOpen: undefined as undefined | typeof import('node:fs/promises').open,
+  defaultRm: undefined as undefined | typeof import('node:fs/promises').rm,
+}));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, open: vi.fn(actual.open) };
+  fsHooks.defaultOpen = actual.open;
+  fsHooks.defaultRm = actual.rm;
+  return { ...actual, open: vi.fn(actual.open), rm: vi.fn(actual.rm) };
 });
 
 /** Frozen parser bytes and expected dispositions prepared before production implementation. */
@@ -32,6 +40,9 @@ const roots: Array<{ root: string; reservation?: FileStorageReservation }> = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.mocked(open).mockReset();
+  if (fsHooks.defaultOpen) vi.mocked(open).mockImplementation(fsHooks.defaultOpen);
+  vi.mocked(rm).mockReset();
+  if (fsHooks.defaultRm) vi.mocked(rm).mockImplementation(fsHooks.defaultRm);
   await Promise.all(
     roots.splice(0).map(async ({ root, reservation }) => {
       await rm(root, { recursive: true, force: true });
@@ -316,5 +327,81 @@ describe('bounded ZIP folder snapshots', () => {
       stageZipSnapshot({ ...state, budget: new ZipExtractionBudget(controller.signal) })
     ).rejects.toThrow();
     expect(await readdir(join(state.root, 'workspaces'))).toEqual(['workspace']);
+  });
+
+  it('A5: removes extraction staging when source handle close fails after physical close and preserves all causes on cleanup failure', async () => {
+    const state = await fixture('valid-file');
+    const realOpen = fsHooks.defaultOpen!;
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) === state.archivePath) {
+        const realClose = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+          await realClose();
+          throw new Error('EIO: zip source close failed');
+        });
+      }
+      return handle;
+    });
+
+    await expect(stageZipSnapshot(state)).rejects.toThrow('EIO: zip source close failed');
+    expect(await readdir(join(state.root, 'workspaces', '.staging'))).toEqual([]);
+
+    // When both handle close and stage removal fail, ArtifactPayloadCleanupError preserves all causes.
+    const state2 = await fixture('valid-file');
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) === state2.archivePath) {
+        const realClose = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+          await realClose();
+          throw new Error('EIO: zip source close failed again');
+        });
+      }
+      return handle;
+    });
+    const realRm = fsHooks.defaultRm!;
+    vi.mocked(rm).mockImplementation(async (...args) => {
+      if (String(args[0]).includes('/zip-')) {
+        throw new Error('EACCES: stage removal denied');
+      }
+      return realRm(...args);
+    });
+
+    const caught = await stageZipSnapshot(state2).catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(ArtifactPayloadCleanupError);
+    const cleanupError = caught as ArtifactPayloadCleanupError;
+    const aggregate = cleanupError.cause as AggregateError;
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    expect(aggregate.errors.map((cause) => (cause instanceof Error ? cause.message : ''))).toEqual(
+      expect.arrayContaining(['EIO: zip source close failed again', 'EACCES: stage removal denied'])
+    );
+  });
+
+  it('A5/B1: preserves secondary source close failure alongside primary error when stage removal succeeds without signaling unproved cleanup', async () => {
+    const state = await fixture('valid-file');
+    const realOpen = fsHooks.defaultOpen!;
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) === state.archivePath) {
+        vi.spyOn(handle, 'stat').mockRejectedValueOnce(new Error('source metadata failed'));
+        const realClose = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+          await realClose();
+          throw new Error('source close failed');
+        });
+      }
+      return handle;
+    });
+
+    const caught = await stageZipSnapshot(state).catch((error: unknown) => error);
+    expect(await readdir(join(state.root, 'workspaces', '.staging'))).toEqual([]);
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect(caught).not.toBeInstanceOf(ArtifactPayloadCleanupError);
+    expect(
+      (caught as AggregateError).errors.map((cause) =>
+        cause instanceof Error ? cause.message : ''
+      )
+    ).toEqual(['source metadata failed', 'source close failed']);
   });
 });

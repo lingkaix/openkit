@@ -1,4 +1,8 @@
-import { type NativeFilePermissions, writeCanonicalFileAtomic } from '@openkit/storage';
+import {
+  type NativeFilePermissions,
+  writeCanonicalFileAtomic,
+  writeCanonicalFileAtomicAsync,
+} from '@openkit/storage';
 import { FileStorageAdmission, type FileStorageReservation } from './artifacts/file-admission.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 
@@ -82,4 +86,92 @@ export function writeFileAtomic(
   const byteLength = typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
   const reservation = reserveCanonicalFileWrite(byteLength);
   writeCanonicalFileAtomic(path, content, byteLength, reservation, mode, publication);
+}
+
+/** Explicit async capacity admission input; never uses module-global state across awaits. */
+export type AsyncCanonicalWriteAdmission =
+  | FileStorageAdmission
+  | FileStorageReservation
+  | {
+      readonly path: string;
+      readonly admission?: Pick<FileStorageAdmission, 'reserveAsync'>;
+      readonly priority?: 'ordinary' | 'control';
+      readonly signal?: AbortSignal;
+    };
+
+/** Reserves pending serialized bytes asynchronously using an explicit admission owner or prepared sub-claim. */
+export async function reserveCanonicalFileWriteAsync(
+  byteLength: number,
+  admission?: AsyncCanonicalWriteAdmission,
+  signal?: AbortSignal
+): Promise<FileStorageReservation | undefined> {
+  signal?.throwIfAborted();
+  if (!Number.isSafeInteger(byteLength) || byteLength < 0)
+    throw new Error('Canonical write length is invalid.');
+  if (!admission) return undefined;
+  if ('path' in admission) {
+    const effectiveSignal = admission.signal ?? signal;
+    effectiveSignal?.throwIfAborted();
+    const owner =
+      admission.admission ??
+      new FileStorageAdmission(admission.path, () => BigInt(DEFAULT_FILE_RESERVE_BYTES));
+    const priority = admission.priority ?? 'control';
+    return await owner.reserveAsync(
+      priority === 'control'
+        ? {
+            stagingBytes: 0n,
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes: BigInt(byteLength),
+          }
+        : {
+            stagingBytes: BigInt(byteLength),
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes: 65_536n,
+          },
+      effectiveSignal ? { priority, signal: effectiveSignal } : priority
+    );
+  }
+  if ('reserveAsync' in admission) {
+    return await admission.reserveAsync(
+      {
+        stagingBytes: BigInt(byteLength),
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: 65_536n,
+      },
+      signal ? { signal } : 'ordinary'
+    );
+  }
+  if (admission.consumePrepared) {
+    return admission.consumePrepared(byteLength);
+  }
+  return admission;
+}
+
+/** Writes complete bytes durably off-loop through a same-directory temporary file with explicit reservation ownership. */
+export async function writeFileAtomicAsync(
+  path: string,
+  content: string | Uint8Array,
+  options: {
+    readonly admission?: AsyncCanonicalWriteAdmission;
+    readonly mode?: number | NativeFilePermissions;
+    readonly publication?: 'replace' | 'create';
+    readonly signal?: AbortSignal;
+  } = {}
+): Promise<void> {
+  const { admission, mode, publication = 'replace', signal } = options;
+  signal?.throwIfAborted();
+  const byteLength = typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
+  const reservation = await reserveCanonicalFileWriteAsync(byteLength, admission, signal);
+  await writeCanonicalFileAtomicAsync(
+    path,
+    content,
+    byteLength,
+    reservation,
+    mode,
+    publication,
+    signal
+  );
 }

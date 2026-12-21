@@ -1,19 +1,20 @@
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   createPrivateTree,
   ensureTreeDirectory,
   movePrivateTree,
   removePrivateTree,
   syncTreeDirectory,
+  verifyCanonicalFileAsync,
   writePrivateTreeMetadata,
 } from '@openkit/storage';
 import { z } from 'zod';
 import type { FileStorageAdmission } from './file-admission.js';
 import { ArtifactPayloadCleanupError } from './file-payload.js';
-import { artifactFilePayloadPath, verifyArtifactFilePayload } from './file-records.js';
+import { artifactFilePayloadPath } from './file-records.js';
 import {
   MAX_ZIP_EXPANDED_BYTES,
   stageZipSnapshot,
@@ -65,6 +66,14 @@ interface ArtifactFolderSnapshot {
   readonly representationDigest: string;
 }
 
+/** Internal signal routing corrupt/mismatched cache refusals through descriptor cleanup and final authorization checks. */
+class CorruptFolderCacheError extends Error {
+  constructor(message = 'The folder cache is inconsistent.') {
+    super(message);
+    this.name = 'CorruptFolderCacheError';
+  }
+}
+
 /** Reuses a complete exact-source cache, or explicitly extracts and atomically publishes one. No original, Artifact record, Review, Item or command receipt changes. */
 export async function ensureArtifactFolderSnapshot(input: {
   readonly source: ArtifactFolderSource;
@@ -73,12 +82,20 @@ export async function ensureArtifactFolderSnapshot(input: {
   readonly signal?: AbortSignal;
 }): Promise<ArtifactFolderSnapshot> {
   const ready = await readArtifactFolderSnapshot(input);
-  if (ready) return ready;
+  if (ready) {
+    input.signal?.throwIfAborted();
+    input.assertAuthorized();
+    return ready;
+  }
   input.assertAuthorized();
-  const cacheRoot = folderCacheRoot(input.source);
+  const cacheRoot = resolve(folderCacheRoot(input.source));
   let pending = inflight.get(cacheRoot);
   if (!pending) {
-    pending = buildSnapshot(input);
+    // Re-check inside the exclusive per-cacheRoot slot before reservation or destructive replacement
+    // so a delayed miss from outside cannot remove a winner published while it waited.
+    pending = Promise.resolve().then(
+      async () => (await readArtifactFolderSnapshot(input)) ?? buildSnapshot(input)
+    );
     inflight.set(cacheRoot, pending);
     void pending
       .finally(() => {
@@ -100,11 +117,22 @@ export async function readArtifactFolderSnapshot(input: {
 }): Promise<ArtifactFolderSnapshot | null> {
   input.signal?.throwIfAborted();
   input.assertAuthorized();
-  verifyArtifactFilePayload({ ...input.source, version: input.source.artifactVersion });
+  const payloadPath = artifactFilePayloadPath(
+    input.source.workspaceRoot,
+    input.source.artifactId,
+    input.source.artifactVersion
+  );
+  await verifyCanonicalFileAsync(
+    payloadPath,
+    { byteLength: input.source.byteLength, contentDigest: input.source.contentDigest },
+    5,
+    input.signal
+  );
   const cacheRoot = folderCacheRoot(input.source);
   const signal = input.signal
     ? AbortSignal.any([input.signal, AbortSignal.timeout(30_000)])
     : AbortSignal.timeout(30_000);
+  let snapshot: ArtifactFolderSnapshot;
   try {
     await assertDirectory(dirname(cacheRoot));
     await assertDirectory(cacheRoot);
@@ -115,19 +143,45 @@ export async function readArtifactFolderSnapshot(input: {
     );
     let bytes: Buffer;
     try {
-      const metadata = await file.stat();
-      if (!metadata.isFile() || metadata.nlink !== 1 || metadata.size > MAX_MANIFEST_BYTES)
-        return null;
-      bytes = Buffer.alloc(metadata.size + 1);
+      const metadata = await file.stat({ bigint: true });
+      if (
+        !metadata.isFile() ||
+        metadata.nlink !== 1n ||
+        metadata.size < 0n ||
+        metadata.size > BigInt(MAX_MANIFEST_BYTES)
+      )
+        throw new CorruptFolderCacheError();
+      const expectedLength = Number(metadata.size);
+      bytes = Buffer.allocUnsafe(expectedLength);
       let offset = 0;
-      while (offset < bytes.length) {
+      while (offset < expectedLength) {
         signal.throwIfAborted();
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset);
-        if (!bytesRead) break;
+        const { bytesRead } = await file.read(
+          bytes,
+          offset,
+          Math.min(65_536, expectedLength - offset),
+          offset
+        );
+        if (!bytesRead) throw new CorruptFolderCacheError();
         offset += bytesRead;
       }
-      if (offset !== metadata.size) return null;
-      bytes = bytes.subarray(0, offset);
+      const trailing = Buffer.allocUnsafe(1);
+      const eof = await file.read(trailing, 0, 1, expectedLength);
+      const after = await file.stat({ bigint: true });
+      const selected = await lstat(manifestPath, { bigint: true });
+      if (
+        eof.bytesRead !== 0 ||
+        offset !== expectedLength ||
+        after.size !== metadata.size ||
+        after.mtimeNs !== metadata.mtimeNs ||
+        after.ctimeNs !== metadata.ctimeNs ||
+        after.nlink !== 1n ||
+        !selected.isFile() ||
+        selected.isSymbolicLink() ||
+        selected.dev !== metadata.dev ||
+        selected.ino !== metadata.ino
+      )
+        throw new CorruptFolderCacheError();
     } finally {
       await file.close();
     }
@@ -139,36 +193,41 @@ export async function readArtifactFolderSnapshot(input: {
       manifest.artifactVersion !== input.source.artifactVersion ||
       manifest.contentDigest !== input.source.contentDigest
     )
-      return null;
+      throw new CorruptFolderCacheError();
     const root = join(cacheRoot, 'tree');
     await assertDirectory(root);
     const expected = new Map<string, 'file' | 'directory'>();
     for (const directory of manifest.directories) {
       assertRelativePath(directory);
-      if (expected.has(directory)) return null;
+      if (expected.has(directory)) throw new CorruptFolderCacheError();
       expected.set(directory, 'directory');
     }
     let expandedBytes = 0;
     for (const entry of manifest.files) {
       signal.throwIfAborted();
       assertRelativePath(entry.relativePath);
-      if (expected.has(entry.relativePath)) return null;
+      if (expected.has(entry.relativePath)) throw new CorruptFolderCacheError();
       expected.set(entry.relativePath, 'file');
       expandedBytes += entry.byteLength;
-      if (expandedBytes > MAX_ZIP_EXPANDED_BYTES) return null;
+      if (expandedBytes > MAX_ZIP_EXPANDED_BYTES) throw new CorruptFolderCacheError();
     }
     await verifyTree(root, '', expected, signal);
-    if (expected.size) return null;
+    if (expected.size) throw new CorruptFolderCacheError();
     for (const entry of manifest.files) {
       signal.throwIfAborted();
+      const entryPath = join(root, entry.relativePath);
       const handle = await open(
-        join(root, entry.relativePath),
+        entryPath,
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
       );
       try {
-        const metadata = await handle.stat();
-        if (!metadata.isFile() || metadata.nlink !== 1 || metadata.size !== entry.byteLength)
-          return null;
+        const metadata = await handle.stat({ bigint: true });
+        if (
+          !metadata.isFile() ||
+          metadata.nlink !== 1n ||
+          metadata.size !== BigInt(entry.byteLength)
+        )
+          throw new CorruptFolderCacheError();
         const hash = createHash('sha256');
         let actual = 0;
         const stream = createReadStream('', {
@@ -179,18 +238,29 @@ export async function readArtifactFolderSnapshot(input: {
         });
         for await (const chunk of stream) {
           actual += (chunk as Buffer).length;
-          if (actual > entry.byteLength) return null;
+          if (actual > entry.byteLength) throw new CorruptFolderCacheError();
           hash.update(chunk as Buffer);
         }
-        if (actual !== entry.byteLength || `sha256:${hash.digest('hex')}` !== entry.contentDigest)
-          return null;
+        const after = await handle.stat({ bigint: true });
+        const selected = await lstat(entryPath, { bigint: true });
+        if (
+          actual !== entry.byteLength ||
+          after.size !== metadata.size ||
+          after.mtimeNs !== metadata.mtimeNs ||
+          after.ctimeNs !== metadata.ctimeNs ||
+          after.nlink !== 1n ||
+          !selected.isFile() ||
+          selected.isSymbolicLink() ||
+          selected.dev !== metadata.dev ||
+          selected.ino !== metadata.ino ||
+          `sha256:${hash.digest('hex')}` !== entry.contentDigest
+        )
+          throw new CorruptFolderCacheError();
       } finally {
         await handle.close();
       }
     }
-    signal.throwIfAborted();
-    input.assertAuthorized();
-    return {
+    snapshot = {
       root,
       files: manifest.files,
       directories: manifest.directories,
@@ -203,19 +273,25 @@ export async function readArtifactFolderSnapshot(input: {
     input.assertAuthorized();
     return null;
   }
+  signal.throwIfAborted();
+  input.assertAuthorized();
+  return snapshot;
 }
 
 /** Reserves the complete extraction forecast before reading a parser entry. */
 async function buildSnapshot(
   input: Parameters<typeof ensureArtifactFolderSnapshot>[0]
 ): Promise<ArtifactFolderSnapshot> {
-  const reservation = input.admission.reserve({
-    stagingBytes: 0n,
-    extractionBytes: BigInt(MAX_ZIP_EXPANDED_BYTES),
-    derivativeBytes: BigInt(MAX_MANIFEST_BYTES) + 1_073_741_824n,
-    publicationBytes: 0n,
-  });
   const budget = new ZipExtractionBudget(input.signal);
+  const reservation = await input.admission.reserveAsync(
+    {
+      stagingBytes: 0n,
+      extractionBytes: BigInt(MAX_ZIP_EXPANDED_BYTES),
+      derivativeBytes: BigInt(MAX_MANIFEST_BYTES) + 1_073_741_824n,
+      publicationBytes: 0n,
+    },
+    { signal: budget.signal }
+  );
   let staged: Awaited<ReturnType<typeof stageZipSnapshot>> | undefined;
   let stageRoot: string | undefined;
   let envelope: string | undefined;
@@ -267,14 +343,27 @@ async function buildSnapshot(
     }
     await syncTreeDirectory(join(envelope, 'tree'));
     await syncTreeDirectory(envelope);
+    const destination = folderCacheRoot(input.source);
+    const payloadPath = artifactFilePayloadPath(
+      input.source.workspaceRoot,
+      input.source.artifactId,
+      input.source.artifactVersion
+    );
+    await ensureTreeDirectory(dirname(destination));
     budget.signal.throwIfAborted();
     input.assertAuthorized();
-    verifyArtifactFilePayload({ ...input.source, version: input.source.artifactVersion });
+    await verifyCanonicalFileAsync(
+      payloadPath,
+      { byteLength: input.source.byteLength, contentDigest: input.source.contentDigest },
+      5,
+      budget.signal
+    );
     budget.signal.throwIfAborted();
-    reservation.assertAvailable();
-    const destination = folderCacheRoot(input.source);
-    await ensureTreeDirectory(dirname(destination));
+    await reservation.assertAvailableAsync();
+    budget.signal.throwIfAborted();
+    input.assertAuthorized();
     await removePrivateTree(destination);
+    await reservation.assertAvailableAsync();
     budget.signal.throwIfAborted();
     input.assertAuthorized();
     await movePrivateTree(envelope, destination);

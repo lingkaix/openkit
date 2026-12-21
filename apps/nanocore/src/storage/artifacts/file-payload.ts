@@ -21,8 +21,12 @@ export interface StagedArtifactPayload {
 /** A failed capture whose occupied staging could not be proved removed. */
 export class ArtifactPayloadCleanupError extends Error {
   /** Retains private diagnostic causes without exposing source bytes in the message. */
-  constructor(causes: readonly unknown[]) {
-    super('Artifact payload staging requires cleanup.', { cause: new AggregateError(causes) });
+  constructor(causes: readonly unknown[], options?: { readonly cause?: unknown }) {
+    const allCauses =
+      options?.cause !== undefined && !causes.includes(options.cause)
+        ? [...causes, options.cause]
+        : [...causes];
+    super('Artifact payload staging requires cleanup.', { cause: new AggregateError(allCauses) });
     this.name = 'ArtifactPayloadCleanupError';
   }
 }

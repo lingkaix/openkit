@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { closeSync, openSync, writeSync } from 'node:fs';
+import fsPromises, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { publishImmutableProductJson } from './immutable-content.js';
+import { readImmutableContentBytesAsync } from './immutable-content-read.js';
 
 const value = { kind: 'test' };
 const bytes = JSON.stringify(value);
@@ -21,6 +24,8 @@ describe('P02 private bootstrap publication', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -51,5 +56,55 @@ describe('P02 private bootstrap publication', () => {
       'cause.message',
       'Immutable content winner digest does not match.'
     );
+  });
+
+  it('reads exact published immutable bytes off-loop via readImmutableContentBytesAsync', async () => {
+    const published = await publish();
+    const readBack = await readImmutableContentBytesAsync(
+      mount,
+      { kind: 'server' },
+      { reference: published.reference, byteLength: Buffer.byteLength(bytes) },
+      1024
+    );
+    expect(Buffer.from(readBack).toString('utf8')).toBe(bytes);
+  });
+
+  it('R1 A2: refuses a whole-object readImmutableContentBytesAsync when one byte is appended after initial stat', async () => {
+    const published = await publish();
+    const targetPath = join(mount.root, relativePath);
+    const realOpen = fsPromises.open.bind(fsPromises);
+    let appended = false;
+    vi.spyOn(fsPromises, 'open').mockImplementation((async (...args) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) === targetPath && !appended) {
+        const realRead = handle.read.bind(handle);
+        handle.read = (async (...readArgs: Parameters<typeof realRead>) => {
+          if (!appended) {
+            appended = true;
+            const { chmodSync } = await import('node:fs');
+            chmodSync(targetPath, 0o600);
+            const fd = openSync(targetPath, 'a');
+            try {
+              writeSync(fd, Buffer.from('!'));
+            } finally {
+              closeSync(fd);
+            }
+          }
+          return realRead(...readArgs);
+        }) as typeof handle.read;
+      }
+      return handle;
+    }) as typeof fsPromises.open);
+    syncBuiltinESMExports();
+
+    await expect(
+      readImmutableContentBytesAsync(
+        mount,
+        { kind: 'server' },
+        { reference: published.reference, byteLength: Buffer.byteLength(bytes) },
+        1024
+      )
+    ).rejects.toThrow('Control product immutable size is recovery_required.');
+    expect(appended).toBe(true);
   });
 });

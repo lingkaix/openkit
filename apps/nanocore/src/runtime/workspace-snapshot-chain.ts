@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   LaunchIdSchema,
@@ -14,10 +15,10 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import {
-  assertCanonicalDirectory,
+  assertCanonicalDirectoryAsync,
   ensureCanonicalDirectoryAsync,
   publishCanonicalPathAsync,
-  readCanonicalFile,
+  readCanonicalFileAsync,
   syncCanonicalDirectoryAsync,
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
@@ -806,7 +807,7 @@ export async function readRawWorkspaceCapture(
       throw error;
     });
     if (!metadata) return null;
-    assertCanonicalDirectory(path);
+    await assertCanonicalDirectoryAsync(path);
   }
   if (!isDeepStrictEqual((await readdir(root)).sort(), ['collection.json', 'complete']))
     throw new Error('Workspace capture source inventory conflicts.');
@@ -814,7 +815,7 @@ export async function readRawWorkspaceCapture(
   const metadata = await lstat(metadataPath);
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 65_536)
     throw new Error('Workspace capture source metadata is invalid.');
-  const bytes = readCanonicalFile(metadataPath);
+  const bytes = await readCanonicalFileAsync(metadataPath, metadata.size);
   if (bytes.length > 65_536) throw new Error('Workspace capture source metadata is too large.');
   const source = readRetainedV1(
     JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)),
@@ -826,10 +827,10 @@ export async function readRawWorkspaceCapture(
   const file = await lstat(candidatePath);
   if (!file.isFile() || file.isSymbolicLink() || file.size !== source.result.byteLength)
     throw new Error('Workspace capture source candidate size conflicts.');
-  const candidate = readCanonicalFile(candidatePath);
+  const candidate = await readCanonicalFileAsync(candidatePath, source.result.byteLength);
   if (
     candidate.length !== source.result.byteLength ||
-    `sha256:${createHash('sha256').update(candidate).digest('hex')}` !== source.result.sha256
+    (await captureDigest(candidate)) !== source.result.sha256
   )
     throw new Error('Workspace capture source candidate digest conflicts.');
   return { ...source, candidate };
@@ -854,40 +855,42 @@ export async function preserveRawWorkspaceCapture(input: {
   });
   if (
     staged.bytes.length !== source.result.byteLength ||
-    `sha256:${createHash('sha256').update(staged.bytes).digest('hex')}` !== source.result.sha256
+    (await captureDigest(staged.bytes)) !== source.result.sha256
   )
     throw new Error('Workspace capture source contradicts its verified export.');
   const serialized = Buffer.from(JSON.stringify(writeRetainedV1(source)));
   if (serialized.length > 65_536 || !input.admission)
     throw new Error('Workspace capture metadata capacity is unavailable.');
-  const reservation = input.admission.reserve({
+  const reservation = await input.admission.reserveAsync({
     stagingBytes: BigInt(serialized.length),
     extractionBytes: 0n,
     derivativeBytes: 0n,
     publicationBytes: 65_536n,
   });
   let acknowledged = false;
+  let wroteMetadata = false;
   const finishCapture = beginWorkspaceCaptureWrite(input.dataRoot, input.identity);
   try {
     if (existing) {
       if (
         !isDeepStrictEqual(existing.result, source.result) ||
-        !isDeepStrictEqual(existing.candidate, staged.bytes)
+        !(await buffersEqualChunked(existing.candidate, staged.bytes))
       )
         throw new Error('Workspace capture source replay conflicts.');
       await syncCanonicalTreeAsync(root);
       await syncCanonicalDirectoryAsync(dirname(root));
     } else {
       await ensureCanonicalDirectoryAsync(dirname(root));
-      assertCanonicalDirectory(dirname(staged.path));
+      await assertCanonicalDirectoryAsync(dirname(staged.path));
       if (!isDeepStrictEqual((await readdir(dirname(staged.path))).sort(), ['complete']))
         throw new Error('Workspace capture staging inventory conflicts.');
+      wroteMetadata = true;
       await writeFile(join(dirname(staged.path), 'collection.json'), serialized, {
         flag: 'wx',
         mode: 0o600,
       });
       reservation.recordWritten(serialized.length);
-      reservation.assertAvailable();
+      await reservation.assertAvailableAsync();
       try {
         await publishCanonicalPathAsync(dirname(staged.path), root);
       } catch (error) {
@@ -895,22 +898,44 @@ export async function preserveRawWorkspaceCapture(input: {
         if (
           !winner ||
           !isDeepStrictEqual(winner.result, source.result) ||
-          !isDeepStrictEqual(winner.candidate, staged.bytes)
+          !(await buffersEqualChunked(winner.candidate, staged.bytes))
         )
           throw error;
         await syncCanonicalTreeAsync(root);
         await syncCanonicalDirectoryAsync(dirname(root));
       }
     }
-    reservation.assertAvailable();
+    await reservation.assertAvailableAsync();
     acknowledged = true;
     return { ...source, candidate: staged.bytes };
   } finally {
     finishCapture();
-    if (acknowledged) {
+    if (acknowledged || !wroteMetadata) {
       reservation.release();
     }
   }
+}
+
+/** Computes a SHA-256 digest in bounded 64 KiB slices with cooperative event-loop yields. */
+async function captureDigest(bytes: Buffer): Promise<string> {
+  const hash = createHash('sha256');
+  for (let offset = 0; offset < bytes.length; offset += 65_536) {
+    hash.update(bytes.subarray(offset, offset + 65_536));
+    if (offset + 65_536 < bytes.length) await yieldToIo();
+  }
+  return `sha256:${hash.digest('hex')}`;
+}
+
+/** Compares two buffers for byte equality in bounded 64 KiB slices with cooperative yields. */
+async function buffersEqualChunked(left: Buffer, right: Buffer): Promise<boolean> {
+  if (left.length !== right.length) return false;
+  for (let offset = 0; offset < left.length; offset += 65_536) {
+    if (!left.subarray(offset, offset + 65_536).equals(right.subarray(offset, offset + 65_536))) {
+      return false;
+    }
+    if (offset + 65_536 < left.length) await yieldToIo();
+  }
+  return true;
 }
 
 type CaptureAnchor = Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'packageSnapshotId'>;

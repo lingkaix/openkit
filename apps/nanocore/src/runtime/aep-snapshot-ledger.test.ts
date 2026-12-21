@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { publishedErrorMessage } from '../api-errors.js';
 import { workerInputWithKnowledgeOverview } from '../context/worker-overview-input.js';
 import { OperationError } from '../operation-error.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -31,8 +32,11 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import {
   importAgentEnvironmentPackageSnapshots,
+  importAgentEnvironmentPackageSnapshotsAsync,
   listExportableAgentEnvironmentPackageSnapshots,
+  readAgentEnvironmentPackageSnapshotInventoryAsync,
   recordAgentEnvironmentPackageSnapshot,
+  recordAgentEnvironmentPackageSnapshotAsync,
   requireAgentEnvironmentPackageSnapshot,
   snapshotDigest,
 } from './aep-snapshot-ledger.js';
@@ -1440,6 +1444,60 @@ describe('AEP snapshot ledger', () => {
     }
   });
 
+  it('A3: rejects a linked session directory on async replay and import just as canonical inventory does', async () => {
+    const workspaceDb = createWorkspaceDb();
+    const environmentPackage = await createEnvironmentPackage();
+    const admission = new FileStorageAdmission(workspaceDb.dataRoot, () => 0n);
+
+    try {
+      const record = await recordAgentEnvironmentPackageSnapshotAsync(
+        workspaceDb,
+        {
+          createdAt: '2026-07-06T00:00:01.000Z',
+          environmentPackage,
+        },
+        admission
+      );
+      const path = snapshotPath(workspaceDb, environmentPackage);
+      const retainedBytes = readFileSync(path);
+      const sessionRoot = dirname(dirname(path));
+      const linkedSessionTarget = join(
+        dirname(dirname(sessionRoot)),
+        'aep-session-async-symlink-target'
+      );
+
+      rmSync(sessionRoot, { recursive: true, force: true });
+      mkdirSync(join(linkedSessionTarget, 'aep-snapshots'), { recursive: true });
+      writeFileSync(
+        join(linkedSessionTarget, 'aep-snapshots', `${environmentPackage.snapshotId}.json`),
+        retainedBytes
+      );
+      symlinkSync(linkedSessionTarget, sessionRoot, 'dir');
+
+      await expect(
+        readAgentEnvironmentPackageSnapshotInventoryAsync(
+          workspaceDb,
+          environmentPackage.scope.launchId
+        )
+      ).rejects.toThrow();
+      await expect(
+        recordAgentEnvironmentPackageSnapshotAsync(
+          workspaceDb,
+          {
+            createdAt: '2026-07-06T00:00:01.000Z',
+            environmentPackage,
+          },
+          admission
+        )
+      ).rejects.toThrow();
+      await expect(
+        importAgentEnvironmentPackageSnapshotsAsync(workspaceDb, [record], admission)
+      ).rejects.toThrow();
+    } finally {
+      workspaceDb.sqlite.close();
+    }
+  });
+
   it('is idempotent for the same snapshot and rejects conflicting content for the same id', async () => {
     const workspaceDb = createWorkspaceDb();
     const environmentPackage = await createEnvironmentPackage();
@@ -1465,6 +1523,68 @@ describe('AEP snapshot ledger', () => {
           environmentPackage: conflictingPackage,
         })
       ).toThrow();
+    } finally {
+      workspaceDb.sqlite.close();
+    }
+  });
+
+  it('records, replays, imports, and inventories AEP snapshots off-loop with create-only conflict refusal', async () => {
+    const workspaceDb = createWorkspaceDb();
+    const environmentPackage = await createEnvironmentPackage();
+    const admission = new FileStorageAdmission(workspaceDb.dataRoot, () => 0n);
+
+    try {
+      expect(
+        await readAgentEnvironmentPackageSnapshotInventoryAsync(
+          workspaceDb,
+          environmentPackage.scope.launchId
+        )
+      ).toBeNull();
+
+      const conflictingPackage = AgentEnvironmentPackageSchema.parse({
+        ...environmentPackage,
+        scope: { ...environmentPackage.scope, requestId: 'req_async_conflict' },
+      });
+
+      const [firstResult, secondResult] = await Promise.allSettled([
+        recordAgentEnvironmentPackageSnapshotAsync(
+          workspaceDb,
+          { createdAt: '2026-07-06T00:00:01.000Z', environmentPackage },
+          admission
+        ),
+        recordAgentEnvironmentPackageSnapshotAsync(
+          workspaceDb,
+          { createdAt: '2026-07-06T00:00:01.000Z', environmentPackage: conflictingPackage },
+          admission
+        ),
+      ]);
+      const fulfilled = [firstResult, secondResult].filter((r) => r.status === 'fulfilled');
+      const rejected = [firstResult, secondResult].filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+
+      const winner = (
+        fulfilled[0] as PromiseFulfilledResult<
+          Awaited<ReturnType<typeof recordAgentEnvironmentPackageSnapshotAsync>>
+        >
+      ).value;
+      // Identical async replay and import succeed and preserve winner bytes.
+      const replay = await recordAgentEnvironmentPackageSnapshotAsync(
+        workspaceDb,
+        { createdAt: '2026-07-06T00:00:02.000Z', environmentPackage: winner.snapshot },
+        admission
+      );
+      expect(replay).toEqual(winner);
+      await expect(
+        importAgentEnvironmentPackageSnapshotsAsync(workspaceDb, [winner], admission)
+      ).resolves.toBeUndefined();
+
+      expect(
+        await readAgentEnvironmentPackageSnapshotInventoryAsync(
+          workspaceDb,
+          environmentPackage.scope.launchId
+        )
+      ).toEqual([`${environmentPackage.snapshotId}.json`]);
     } finally {
       workspaceDb.sqlite.close();
     }

@@ -4,7 +4,12 @@ import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
-import { createPrivateTree, makePrivateTreeDirectory, removePrivateTree } from '@openkit/storage';
+import {
+  createPrivateTree,
+  makePrivateTreeDirectory,
+  removePrivateFileAsync,
+  removePrivateTree,
+} from '@openkit/storage';
 import { extract, pack } from 'tar-stream';
 import type { FileStorageAdmission } from '../artifacts/file-admission.js';
 import {
@@ -90,40 +95,77 @@ export async function stageKnowledgePackage(
       )
         throw new Error('Invalid Knowledge package archive member.');
       paths.add(key);
-      const reservation = admission.reserve({
+      const reservation = await admission.reserveAsync({
         stagingBytes: BigInt(size),
         extractionBytes: 0n,
         derivativeBytes: 0n,
         publicationBytes: 65_536n,
       });
+      let target: string | undefined;
+      let file: Awaited<ReturnType<typeof open>> | undefined;
+      let opened = false;
+      let settled = false;
+      let cleanupUnproved = false;
       try {
-        const target = join(directory, path);
+        target = join(directory, path);
         await makePrivateTreeDirectory(directoryEntry ? target : dirname(target));
         if (directoryEntry) {
           for await (const _chunk of stream) throw new Error('Package directory has bytes.');
+          settled = true;
         } else {
-          const file = await open(
+          file = await open(
             target,
             constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
             0o600
           );
+          opened = true;
           let written = 0;
+          for await (const chunk of stream) {
+            if (!(chunk instanceof Uint8Array)) throw new Error('Invalid package byte chunk.');
+            written += chunk.byteLength;
+            if (written > size) throw new Error('Package member exceeds its declared size.');
+            await reservation.assertAvailableAsync();
+            await file.writeFile(chunk);
+            reservation.recordWritten(chunk.byteLength);
+          }
+          if (written !== size) throw new Error('Package member is truncated.');
+          const closing = file;
+          file = undefined;
+          await closing.close();
+          settled = true;
+        }
+      } catch (error) {
+        const failureCauses: unknown[] = [error];
+        if (file !== undefined) {
+          const closing = file;
+          file = undefined;
           try {
-            for await (const chunk of stream) {
-              if (!(chunk instanceof Uint8Array)) throw new Error('Invalid package byte chunk.');
-              written += chunk.byteLength;
-              if (written > size) throw new Error('Package member exceeds its declared size.');
-              reservation.assertAvailable();
-              await file.writeFile(chunk);
-              reservation.recordWritten(chunk.byteLength);
-            }
-            if (written !== size) throw new Error('Package member is truncated.');
-          } finally {
-            await file.close();
+            await closing.close();
+          } catch (closeError) {
+            failureCauses.push(closeError);
           }
         }
+        if (opened && !settled && target !== undefined) {
+          try {
+            await removePrivateFileAsync(target);
+          } catch (cleanupError) {
+            cleanupUnproved = true;
+            failureCauses.push(cleanupError);
+            throw new AggregateError(failureCauses, 'Knowledge package staging requires cleanup.', {
+              cause: cleanupError,
+            });
+          }
+        }
+        if (failureCauses.length > 1) {
+          throw new AggregateError(
+            failureCauses,
+            error instanceof Error ? error.message : 'Knowledge package staging failed.',
+            { cause: error }
+          );
+        }
+        throw error;
       } finally {
-        reservation.release();
+        if (!cleanupUnproved) reservation.release();
       }
     }
     await feeding;

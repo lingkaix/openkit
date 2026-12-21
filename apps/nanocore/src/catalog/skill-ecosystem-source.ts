@@ -2,14 +2,19 @@ import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { crc32, createGunzip } from 'node:zlib';
-import type { SkillVersionRecord } from '@openkit/config-schema';
-import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
+import {
+  hashOpenKitTreeEntriesAsync,
+  type OpenKitTreeEntry,
+  type SkillVersionRecord,
+} from '@openkit/config-schema';
+import { createPrivateTree, removePrivateTree } from '@openkit/storage';
 import { extract } from 'tar-stream';
 import { Agent, fetch } from 'undici';
 import { fromBufferPromise } from 'yauzl';
-import { type CatalogTreeFile, validateCatalogTree } from './catalog-tree.js';
+import type { CatalogTreeFile } from './catalog-tree.js';
 import { discoverEcosystemSkills } from './skill-discovery.js';
 import {
   parseSkillImportSource,
@@ -26,12 +31,53 @@ export interface AcquiredSkillSupply {
   readonly sourceSubpath?: string | null;
 }
 
-/** Acquires remote sources only; a local path must be staged by the caller before upload. */
-export async function acquireRemoteEcosystemSkill(input: {
+const SKILL_SLICE_BYTES = 65_536;
+// Multiple of 3 bytes (49,152 raw -> 65,536 base64 chars) so sliced base64 encoding has zero mid-stream padding.
+const BASE64_SLICE_BYTES = 49_152;
+
+/** Encodes raw bytes to canonical base64 in bounded slices with cooperative event-loop yields and incremental concatenation (no full-result Array.join or Buffer.concat on Main). */
+async function encodeBase64BoundedAsync(bytes: Uint8Array): Promise<string> {
+  if (bytes.byteLength === 0) return '';
+  const buffer = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buffer.byteLength <= BASE64_SLICE_BYTES) return buffer.toString('base64');
+  let encoded = '';
+  for (let offset = 0; offset < buffer.byteLength; offset += BASE64_SLICE_BYTES) {
+    encoded += buffer.subarray(offset, offset + BASE64_SLICE_BYTES).toString('base64');
+    if (offset + BASE64_SLICE_BYTES < buffer.byteLength) await yieldToIo();
+  }
+  return encoded;
+}
+
+/** Validates already-decoded raw entries with implied ancestor directories and hashes them off-loop in bounded 64 KiB slices. */
+async function hashCatalogTreeBuffersAsync(
+  rawEntries: readonly OpenKitTreeEntry[]
+): Promise<string> {
+  const entries: OpenKitTreeEntry[] = [...rawEntries];
+  const directories = new Set(
+    entries.filter((entry) => entry.kind === 0).map((entry) => entry.path)
+  );
+  const snapshot = [...entries];
+  for (const entry of snapshot) {
+    const segments = entry.path.split('/');
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      const path = segments.slice(0, depth).join('/');
+      if (!directories.has(path)) {
+        directories.add(path);
+        entries.push({ kind: 0, path });
+      }
+    }
+  }
+  return await hashOpenKitTreeEntriesAsync(entries);
+}
+
+async function acquireRemoteEcosystemSkillWithDigest(input: {
   readonly source: string;
   readonly sourceSubpath?: string | undefined;
   readonly sourceSkillName?: string | undefined;
-}): Promise<AcquiredSkillSupply> {
+  readonly includeEncodedTree: boolean;
+}): Promise<{ readonly supply: AcquiredSkillSupply; readonly digest: string }> {
   const parsed = parseSkillImportSource(input.source);
   if (parsed.kind === 'local') throw new SkillSourceInputError();
   const subpath =
@@ -48,25 +94,43 @@ export async function acquireRemoteEcosystemSkill(input: {
       ...parsed,
       subpath: subpath ?? parsed.subpath,
       skillName: input.sourceSkillName ?? parsed.skillName,
+      includeEncodedTree: input.includeEncodedTree,
     });
     return {
-      tree: acquired.tree,
-      sourceCommit: acquired.sourceCommit,
-      sourceLocator: `${acquired.source}${parsed.ref === null ? '' : `#${encodeURIComponent(parsed.ref)}`}`,
-      sourceSubpath: acquired.subpath || null,
+      digest: acquired.digest,
+      supply: {
+        tree: acquired.tree,
+        sourceCommit: acquired.sourceCommit,
+        sourceLocator: `${acquired.source}${parsed.ref === null ? '' : `#${encodeURIComponent(parsed.ref)}`}`,
+        sourceSubpath: acquired.subpath || null,
+      },
     };
   }
   const acquired = await acquireDownloadedEcosystemSkill({
     ...parsed,
     ...(subpath === undefined ? {} : { subpath }),
     ...(input.sourceSkillName === undefined ? {} : { skillName: input.sourceSkillName }),
+    includeEncodedTree: input.includeEncodedTree,
   });
   return {
-    tree: acquired.tree,
-    sourceCommit: null,
-    sourceLocator: acquired.source,
-    sourceSubpath: acquired.subpath || null,
+    digest: acquired.digest,
+    supply: {
+      tree: acquired.tree,
+      sourceCommit: null,
+      sourceLocator: acquired.source,
+      sourceSubpath: acquired.subpath || null,
+    },
   };
+}
+
+/** Acquires remote sources only; a local path must be staged by the caller before upload. */
+export async function acquireRemoteEcosystemSkill(input: {
+  readonly source: string;
+  readonly sourceSubpath?: string | undefined;
+  readonly sourceSkillName?: string | undefined;
+}): Promise<AcquiredSkillSupply> {
+  return (await acquireRemoteEcosystemSkillWithDigest({ ...input, includeEncodedTree: true }))
+    .supply;
 }
 
 /** Observes the retained source without importing bytes, changing provenance or moving selection. */
@@ -80,13 +144,14 @@ export async function checkEcosystemSkillUpdate(version: SkillVersionRecord) {
   };
   if (!version.provenance.sourceLocator) return unavailable;
   try {
-    const acquired = await acquireRemoteEcosystemSkill({
-      source: version.provenance.sourceLocator,
-      ...(version.provenance.sourceSubpath === null
-        ? {}
-        : { sourceSubpath: version.provenance.sourceSubpath }),
-    });
-    const observedDigest = validateCatalogTree(acquired.tree).digest;
+    const { supply: acquired, digest: observedDigest } =
+      await acquireRemoteEcosystemSkillWithDigest({
+        source: version.provenance.sourceLocator,
+        ...(version.provenance.sourceSubpath === null
+          ? {}
+          : { sourceSubpath: version.provenance.sourceSubpath }),
+        includeEncodedTree: false,
+      });
     const observedCommit = acquired.sourceCommit ?? null;
     return {
       ...original,
@@ -110,7 +175,9 @@ const execFileAsync = promisify(execFile);
  * become retained catalog authority; only the returned complete staged tree may be published.
  */
 async function acquireGitEcosystemSkill(
-  source: Extract<SkillImportSource, { kind: 'git' }>
+  source: Extract<SkillImportSource, { kind: 'git' }> & {
+    readonly includeEncodedTree: boolean;
+  }
 ): Promise<{
   readonly name: string;
   readonly source: string;
@@ -119,7 +186,7 @@ async function acquireGitEcosystemSkill(
   readonly digest: string;
   readonly tree: readonly CatalogTreeFile[];
 }> {
-  const directory = createPrivateTreeSync(tmpdir(), 'openkit-catalog-git-');
+  const directory = await createPrivateTree(tmpdir(), 'openkit-catalog-git-');
   try {
     const git = async (args: readonly string[], maxBuffer = 2 * 1024 * 1024): Promise<Buffer> =>
       (
@@ -190,22 +257,29 @@ async function acquireGitEcosystemSkill(
     const selected = candidates[0]!;
     const prefix = selected.subpath ? `${selected.subpath}/` : '';
     const tree: CatalogTreeFile[] = [];
+    const rawEntries: OpenKitTreeEntry[] = [];
     let bytes = 0;
     for (const entry of entries) {
       if (!entry.path.startsWith(prefix) || entry.path === selected.subpath) continue;
       const path = entry.path.slice(prefix.length);
-      if (tree.length >= 1_024) throw new SkillSourceInputError();
-      if (entry.mode === '040000' && entry.type === 'tree') tree.push({ path, kind: 'directory' });
-      else if (['100644', '100755'].includes(entry.mode) && entry.type === 'blob') {
+      if (rawEntries.length >= 1_024) throw new SkillSourceInputError();
+      if (entry.mode === '040000' && entry.type === 'tree') {
+        rawEntries.push({ path, kind: 0 });
+        if (source.includeEncodedTree) tree.push({ path, kind: 'directory' });
+      } else if (['100644', '100755'].includes(entry.mode) && entry.type === 'blob') {
         const content = await git(['cat-file', 'blob', entry.object], 16 * 1024 * 1024 - bytes + 1);
         bytes += content.byteLength;
         if (bytes > 16 * 1024 * 1024) throw new SkillSourceInputError();
-        tree.push({
-          path,
-          kind: 'file',
-          executable: entry.mode === '100755',
-          contentBase64: content.toString('base64'),
-        });
+        const executable = entry.mode === '100755';
+        rawEntries.push({ path, kind: executable ? 2 : 1, content });
+        if (source.includeEncodedTree) {
+          tree.push({
+            path,
+            kind: 'file',
+            executable,
+            contentBase64: await encodeBase64BoundedAsync(content),
+          });
+        }
       } else throw new SkillSourceInputError();
     }
     return {
@@ -214,12 +288,12 @@ async function acquireGitEcosystemSkill(
       sourceCommit: commit,
       subpath: selected.subpath,
       tree,
-      digest: validateCatalogTree(tree).digest,
+      digest: await hashCatalogTreeBuffersAsync(rawEntries),
     };
   } catch {
     throw new SkillSourceInputError();
   } finally {
-    removePrivateTreeSync(directory);
+    await removePrivateTree(directory);
   }
 }
 
@@ -234,6 +308,7 @@ async function acquireDownloadedEcosystemSkill(
   input: Extract<SkillImportSource, { kind: 'download' }> & {
     readonly subpath?: string;
     readonly skillName?: string;
+    readonly includeEncodedTree: boolean;
   }
 ): Promise<{
   readonly name: string;
@@ -257,21 +332,25 @@ async function acquireDownloadedEcosystemSkill(
       throw new SkillSourceInputError();
     }
     const reader = response.body.getReader();
-    const chunks: Buffer[] = [];
+    const downloadBuffer = Buffer.allocUnsafe(MAX_DOWNLOAD_BYTES);
     let size = 0;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        size += value.byteLength;
-        if (size > MAX_DOWNLOAD_BYTES) throw new SkillSourceInputError();
-        chunks.push(Buffer.from(value));
+        if (size + value.byteLength > MAX_DOWNLOAD_BYTES) throw new SkillSourceInputError();
+        for (let offset = 0; offset < value.byteLength; offset += SKILL_SLICE_BYTES) {
+          const slice = value.subarray(offset, offset + SKILL_SLICE_BYTES);
+          downloadBuffer.set(slice, size);
+          size += slice.byteLength;
+          if (offset + SKILL_SLICE_BYTES < value.byteLength) await yieldToIo();
+        }
       }
     } finally {
       await reader.cancel();
       reader.releaseLock();
     }
-    const bytes = Buffer.concat(chunks, size);
+    const bytes = downloadBuffer.subarray(0, size);
     let staged: readonly StagedSkillArchiveEntry[];
     if (bytes.subarray(0, 2).equals(Buffer.from('PK')))
       staged = await readSkillArchive(bytes, 'zip');
@@ -311,24 +390,37 @@ async function acquireDownloadedEcosystemSkill(
     const selected = candidates[0]!;
     const subpath = selected.subpath;
     const prefix = subpath ? `${subpath}/` : '';
-    const tree: CatalogTreeFile[] = staged
-      .filter((entry) => entry.path.startsWith(prefix) && entry.path !== subpath)
-      .map((entry) =>
-        entry.kind === 'directory'
-          ? { path: entry.path.slice(prefix.length), kind: 'directory' }
-          : {
-              path: entry.path.slice(prefix.length),
-              kind: 'file',
-              executable: entry.executable,
-              contentBase64: entry.content.toString('base64'),
-            }
-      );
+    const tree: CatalogTreeFile[] = [];
+    const rawEntries: OpenKitTreeEntry[] = [];
+    for (const entry of staged) {
+      if (!entry.path.startsWith(prefix) || entry.path === subpath) continue;
+      const relativePath = entry.path.slice(prefix.length);
+      if (entry.kind === 'directory') {
+        rawEntries.push({ path: relativePath, kind: 0 });
+        if (input.includeEncodedTree) tree.push({ path: relativePath, kind: 'directory' });
+      } else {
+        rawEntries.push({
+          path: relativePath,
+          kind: entry.executable ? 2 : 1,
+          content: entry.content,
+        });
+        if (input.includeEncodedTree) {
+          tree.push({
+            path: relativePath,
+            kind: 'file',
+            executable: entry.executable,
+            contentBase64: await encodeBase64BoundedAsync(entry.content),
+          });
+        }
+      }
+      await yieldToIo();
+    }
     return {
       name: selected.name,
       source: source.source,
       subpath,
       tree,
-      digest: validateCatalogTree(tree).digest,
+      digest: await hashCatalogTreeBuffersAsync(rawEntries),
     };
   } catch {
     throw new SkillSourceInputError();
@@ -374,17 +466,29 @@ async function readSkillArchive(
     }
     return path;
   };
-  const readContent = async (stream: AsyncIterable<unknown>, expected: number) => {
-    const chunks: Buffer[] = [];
+  const readContent = async (
+    stream: AsyncIterable<unknown>,
+    expected: number,
+    expectedCrc32?: number
+  ) => {
+    const output = Buffer.allocUnsafe(expected);
     let actual = 0;
+    let checksum = 0;
     for await (const chunk of stream) {
       if (!(chunk instanceof Uint8Array)) throw new SkillSourceInputError();
-      actual += chunk.byteLength;
-      if (actual > expected) throw new SkillSourceInputError();
-      chunks.push(Buffer.from(chunk));
+      if (actual + chunk.byteLength > expected) throw new SkillSourceInputError();
+      for (let offset = 0; offset < chunk.byteLength; offset += SKILL_SLICE_BYTES) {
+        const slice = chunk.subarray(offset, offset + SKILL_SLICE_BYTES);
+        if (expectedCrc32 !== undefined) checksum = crc32(slice, checksum);
+        output.set(slice, actual);
+        actual += slice.byteLength;
+        await yieldToIo();
+      }
     }
     if (actual !== expected) throw new SkillSourceInputError();
-    return Buffer.concat(chunks, actual);
+    if (expectedCrc32 !== undefined && checksum !== expectedCrc32)
+      throw new SkillSourceInputError();
+    return output;
   };
 
   if (format === 'zip') {
@@ -419,14 +523,14 @@ async function readSkillArchive(
         const kind = directory ? 'directory' : 'file';
         const path = reserve(entry.fileName, kind, entry.uncompressedSize);
         const stream = await archive.openReadStreamPromise(entry);
-        const content = await readContent(stream, entry.uncompressedSize);
-        if (crc32(content) !== entry.crc32) throw new SkillSourceInputError();
+        const content = await readContent(stream, entry.uncompressedSize, entry.crc32);
         entries.push({
           path,
           kind,
           executable: !directory && (mode & 0o111) !== 0,
           content,
         });
+        await yieldToIo();
       }
     } finally {
       archive.close();
@@ -488,6 +592,7 @@ async function readSkillArchive(
         executable: kind === 'file' && ((header.mode ?? 0) & 0o111) !== 0,
         content: await readContent(stream, header.size ?? 0),
       });
+      await yieldToIo();
     }
     await feeding;
     return entries;

@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  lstat as lstatAsync,
+  readdir as readdirAsync,
+  realpath as realpathAsync,
+} from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -32,9 +37,17 @@ import {
   WorkspaceMaterializationRecordSchema,
 } from '@openkit/protocol/retained';
 import {
+  assertCanonicalDirectoryAsync,
   assertContextPackageFileProof,
+  assertContextPackageFileProofAsync,
   createDirectoryExclusive,
-  publishContextPackageMember,
+  createDirectoryExclusiveAsync,
+  publishContextPackageMemberAsync,
+  readCanonicalFileAsync,
+  readCanonicalTextFileAsync,
+  removePrivateTreeStrict,
+  syncCanonicalDirectoryAsync,
+  syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { z } from 'zod';
@@ -1094,6 +1107,57 @@ export function createWorkerContextPackageFiles(
   };
 }
 
+const contextPackageRootOwners = new Map<string, Promise<void>>();
+
+/** Waits for an active owner slot or rejects immediately on caller abort without releasing the active owner. */
+async function waitForOwnerOrAbort(active: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    await active;
+    return;
+  }
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      active,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Exclusive per-packageRoot physical owner (Form 4) held through unmarked cleanup, creation, member writes, marker rename, and parent syncs. */
+async function withContextPackageRootOwner<T>(
+  canonicalPackageRoot: string,
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>
+): Promise<T> {
+  for (;;) {
+    signal?.throwIfAborted();
+    const active = contextPackageRootOwners.get(canonicalPackageRoot);
+    if (!active) break;
+    await waitForOwnerOrAbort(active, signal);
+  }
+  signal?.throwIfAborted();
+  let release!: () => void;
+  const slot = new Promise<void>((resolveSlot) => {
+    release = resolveSlot;
+  });
+  contextPackageRootOwners.set(canonicalPackageRoot, slot);
+  try {
+    return await work();
+  } finally {
+    if (contextPackageRootOwners.get(canonicalPackageRoot) === slot) {
+      contextPackageRootOwners.delete(canonicalPackageRoot);
+    }
+    release();
+  }
+}
+
 /** Verifies current source identities and retains exact delivered projections through shared capacity admission. */
 export async function writeWorkerContextPackageFiles(
   workspaceRoot: string,
@@ -1106,7 +1170,7 @@ export async function writeWorkerContextPackageFiles(
   }
 ): Promise<void> {
   options.signal?.throwIfAborted();
-  assertCanonicalDirectory(workspaceRoot);
+  await assertCanonicalDirectoryAsync(workspaceRoot);
   const rootParts = [
     'threads',
     packageFiles.threadId,
@@ -1115,144 +1179,183 @@ export async function writeWorkerContextPackageFiles(
     'context-package',
   ];
   for (const value of rootParts) assertSafeWorkspacePathSegment(value, 'Context Package directory');
-  const tracePath = join(workspaceRoot, ...rootParts.slice(0, -1), 'context-package.json');
-  if (existsSync(tracePath)) {
-    // A retained trace fences every historical byte: verify it, never rebuild it from current inputs.
-    workerContextPackageRoot(workspaceRoot, packageFiles.threadId, packageFiles.turnId);
-    const trace = parseWorkerContextPackageTrace(
-      JSON.parse(readCanonicalTextFile(tracePath)),
-      readCanonicalPackageFile(
-        workerContextPackageRoot(workspaceRoot, packageFiles.threadId, packageFiles.turnId),
-        'package.json',
-        16_777_216
-      )
-    );
-    if (
-      trace.workspaceId !== packageFiles.workspaceId ||
-      trace.threadId !== packageFiles.threadId ||
-      trace.turnId !== packageFiles.turnId ||
-      !isDeepStrictEqual(trace.fileInventory, packageFiles.fileInventory) ||
-      verifyPackageFiles(workspaceRoot, trace) !== packageFiles.packageRootDigest
-    )
-      throw new Error('Worker Context Package retained publication conflict.');
-    return;
-  }
-  const packageRoot = join(workspaceRoot, ...rootParts);
-  if (lstatSync(packageRoot, { throwIfNoEntry: false })) {
-    canonicalWorkspaceDirectory(workspaceRoot, rootParts, false);
-    if (!lstatSync(join(packageRoot, 'package.json'), { throwIfNoEntry: false })) {
-      // No commit marker exists. These are unfinished derived files, not retained delivery history.
-      rmSync(packageRoot, { recursive: true });
-      syncCanonicalDirectory(dirname(packageRoot));
-    }
-  }
-  const directories = new Set<string>();
-  for (const entry of packageFiles.fileInventory) {
-    const parts = [...rootParts, ...safeRelativePathSegments(entry.path).slice(0, -1)];
-    for (let index = 1; index <= parts.length; index++)
-      directories.add(join(workspaceRoot, ...parts.slice(0, index)));
-  }
-  const missingDirectories: string[] = [];
-  for (const directory of directories) {
-    if (lstatSync(directory, { throwIfNoEntry: false })) assertCanonicalDirectory(directory);
-    else missingDirectories.push(directory);
-  }
-  // Reserve directory overhead before any mkdir; replay with no new directory needs no directory capacity.
-  const directoryReservation = missingDirectories.length
-    ? options.admission.reserve({
-        stagingBytes: 0n,
-        extractionBytes: 0n,
-        derivativeBytes: 0n,
-        publicationBytes: BigInt(missingDirectories.length) * 65_536n,
-      })
-    : undefined;
-  try {
-    directoryReservation?.assertAvailable();
-    const root = workerContextPackageRoot(
-      workspaceRoot,
-      packageFiles.threadId,
-      packageFiles.turnId,
-      true
-    );
-    const pathFor = (relative: string): string => {
-      const parts = safeRelativePathSegments(relative);
-      return join(canonicalWorkspaceDirectory(root, parts.slice(0, -1), true), parts.at(-1)!);
-    };
-    // First admission verifies current original and representation identities without retaining extra copies.
-    // Exact replay verifies only the accepted delivered files and never repairs history from current sources.
-    for (const source of packageFiles.sourceFileInputs ?? []) {
-      if (
-        source.projection.kind !== 'descriptor' &&
-        source.projection.representationId !== 'original-utf8' &&
-        !source.openRepresentation
-      )
-        throw new Error('Worker Context Package representation supplier is unavailable.');
-      await verifySourceStream(
-        source,
-        source.open,
-        source.originalDigest,
-        source.byteLength,
-        options.signal,
-        source.projection.representationId === 'original-utf8'
+  const canonicalPackageRoot = resolve(await realpathAsync(workspaceRoot), ...rootParts);
+  await withContextPackageRootOwner(canonicalPackageRoot, options.signal, async () => {
+    options.signal?.throwIfAborted();
+    const tracePath = join(workspaceRoot, ...rootParts.slice(0, -1), 'context-package.json');
+    if (await lstatOrNullAsync(tracePath)) {
+      // A retained trace fences every historical byte: verify it, never rebuild it from current inputs.
+      const existingRoot = await workerContextPackageRootAsync(
+        workspaceRoot,
+        packageFiles.threadId,
+        packageFiles.turnId
       );
-      if (source.openRepresentation) {
-        await verifySourceStream(
-          source,
-          source.openRepresentation,
-          source.projection.representationDigest,
-          source.projection.representationByteLength,
-          options.signal,
-          true
-        );
-      }
+      const trace = parseWorkerContextPackageTrace(
+        JSON.parse(await readCanonicalTextFileAsync(tracePath, options.signal)),
+        await readCanonicalPackageFileAsync(
+          existingRoot,
+          'package.json',
+          16_777_216,
+          options.signal
+        )
+      );
+      if (
+        trace.workspaceId !== packageFiles.workspaceId ||
+        trace.threadId !== packageFiles.threadId ||
+        trace.turnId !== packageFiles.turnId ||
+        !isDeepStrictEqual(trace.fileInventory, packageFiles.fileInventory) ||
+        (await verifyPackageFilesAsync(workspaceRoot, trace, options.signal)) !==
+          packageFiles.packageRootDigest
+      )
+        throw new Error('Worker Context Package retained publication conflict.');
+      return;
     }
-    for (const file of [...packageFiles.files].sort(
-      (a, b) => Number(a.path === 'package.json') - Number(b.path === 'package.json')
-    )) {
-      const startedAt = performance.now();
-      try {
+    const packageRoot = join(workspaceRoot, ...rootParts);
+    if (await lstatOrNullAsync(packageRoot)) {
+      await canonicalWorkspaceDirectoryAsync(workspaceRoot, rootParts, false);
+      if (!(await lstatOrNullAsync(join(packageRoot, 'package.json')))) {
+        // No commit marker exists. These are unfinished derived files, not retained delivery history.
         options.signal?.throwIfAborted();
         options.assertCurrent?.();
-        const path = pathFor(file.path);
-        if (existsSync(path)) {
-          assertContextPackageFileProof(path, inventoryEntry(file));
-          syncCanonicalTree(path);
-          syncCanonicalDirectory(dirname(path));
-          continue;
-        }
-        const reservation = options.admission.reserve({
-          stagingBytes: 0n,
-          extractionBytes: 0n,
-          derivativeBytes: 0n,
-          publicationBytes: BigInt(file.bytes.byteLength) + 65_536n,
-        });
-        publishContextPackageMember(path, file, reservation);
-      } finally {
-        try {
-          const durationMs = performance.now() - startedAt;
-          if (durationMs >= 100) {
-            console.error(
-              JSON.stringify({
-                stage: 'context-member-publish',
-                durationMs: Math.round(durationMs),
-                timestamp: new Date().toISOString(),
-                workspaceId: packageFiles.workspaceId,
-                threadId: packageFiles.threadId,
-                turnId: packageFiles.turnId,
-              })
-            );
-          }
-        } catch {
-          // Diagnostics must not change the owning operation.
+        await removePrivateTreeStrict(packageRoot);
+        await syncCanonicalDirectoryAsync(dirname(packageRoot));
+      }
+    }
+    options.signal?.throwIfAborted();
+    const directories = new Set<string>();
+    for (const entry of packageFiles.fileInventory) {
+      const parts = [...rootParts, ...safeRelativePathSegments(entry.path).slice(0, -1)];
+      for (let index = 1; index <= parts.length; index++)
+        directories.add(join(workspaceRoot, ...parts.slice(0, index)));
+    }
+    const missingDirectories: string[] = [];
+    for (const directory of directories) {
+      if (await lstatOrNullAsync(directory)) await assertCanonicalDirectoryAsync(directory);
+      else missingDirectories.push(directory);
+    }
+    // Reserve directory overhead before any mkdir; replay with no new directory needs no directory capacity.
+    const directoryReservation = missingDirectories.length
+      ? await options.admission.reserveAsync(
+          {
+            stagingBytes: 0n,
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes: BigInt(missingDirectories.length) * 65_536n,
+          },
+          options.signal ? { signal: options.signal } : 'ordinary'
+        )
+      : undefined;
+    try {
+      await directoryReservation?.assertAvailableAsync();
+      options.signal?.throwIfAborted();
+      options.assertCurrent?.();
+      const root = await workerContextPackageRootAsync(
+        workspaceRoot,
+        packageFiles.threadId,
+        packageFiles.turnId,
+        true
+      );
+      const pathForAsync = async (relative: string): Promise<string> => {
+        const parts = safeRelativePathSegments(relative);
+        return join(
+          await canonicalWorkspaceDirectoryAsync(root, parts.slice(0, -1), true),
+          parts.at(-1)!
+        );
+      };
+      // First admission verifies current original and representation identities without retaining extra copies.
+      // Exact replay verifies only the accepted delivered files and never repairs history from current sources.
+      for (const source of packageFiles.sourceFileInputs ?? []) {
+        if (
+          source.projection.kind !== 'descriptor' &&
+          source.projection.representationId !== 'original-utf8' &&
+          !source.openRepresentation
+        )
+          throw new Error('Worker Context Package representation supplier is unavailable.');
+        await verifySourceStream(
+          source,
+          source.open,
+          source.originalDigest,
+          source.byteLength,
+          options.signal,
+          source.projection.representationId === 'original-utf8'
+        );
+        if (source.openRepresentation) {
+          await verifySourceStream(
+            source,
+            source.openRepresentation,
+            source.projection.representationDigest,
+            source.projection.representationByteLength,
+            options.signal,
+            true
+          );
         }
       }
-      await yieldToIo(undefined, { signal: options.signal });
+      for (const file of [...packageFiles.files].sort(
+        (a, b) => Number(a.path === 'package.json') - Number(b.path === 'package.json')
+      )) {
+        const startedAt = performance.now();
+        try {
+          if (file.path === 'package.json') {
+            // Persist every directory entry in the chain (deepest to shallowest) before opening the readiness marker.
+            const parentsToSync = [...new Set([...directories].map((dir) => dirname(dir)))].sort(
+              (a, b) => b.length - a.length
+            );
+            for (const parent of parentsToSync) {
+              options.signal?.throwIfAborted();
+              await syncCanonicalDirectoryAsync(parent);
+            }
+          }
+          options.signal?.throwIfAborted();
+          options.assertCurrent?.();
+          const path = await pathForAsync(file.path);
+          if (await lstatOrNullAsync(path)) {
+            await assertContextPackageFileProofAsync(path, inventoryEntry(file), options.signal);
+            await syncCanonicalTreeAsync(path);
+            await syncCanonicalDirectoryAsync(dirname(path));
+            continue;
+          }
+          const reservation = await options.admission.reserveAsync(
+            {
+              stagingBytes: 0n,
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: BigInt(file.bytes.byteLength) + 65_536n,
+            },
+            options.signal ? { signal: options.signal } : 'ordinary'
+          );
+          await publishContextPackageMemberAsync(
+            path,
+            file,
+            reservation,
+            options.signal,
+            options.assertCurrent
+          );
+        } finally {
+          try {
+            const durationMs = performance.now() - startedAt;
+            if (durationMs >= 100) {
+              console.error(
+                JSON.stringify({
+                  stage: 'context-member-publish',
+                  durationMs: Math.round(durationMs),
+                  timestamp: new Date().toISOString(),
+                  workspaceId: packageFiles.workspaceId,
+                  threadId: packageFiles.threadId,
+                  turnId: packageFiles.turnId,
+                })
+              );
+            }
+          } catch {
+            // Diagnostics must not change the owning operation.
+          }
+        }
+        await yieldToIo(undefined, { signal: options.signal });
+      }
+    } finally {
+      // This forecast has no private staged bytes; created directories remain occupied in filesystem capacity.
+      directoryReservation?.release();
     }
-    for (const directory of missingDirectories) syncCanonicalDirectory(dirname(directory));
-  } finally {
-    // This forecast has no private staged bytes; created directories remain occupied in filesystem capacity.
-    directoryReservation?.release();
-  }
+  });
 }
 
 /** Verifies a bounded current source stream without creating a historical retention copy. */
@@ -2234,9 +2337,128 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
   return trace;
 }
 
-/** Verifies all package bytes and returns the derived package-root digest. */
-function verifyPackageFiles(workspaceRoot: string, trace: WorkerContextPackageTrace): string {
-  return completeWorkerContextSteps(verifyPackageFilesSteps(workspaceRoot, trace));
+/** Verifies all package bytes asynchronously and returns the derived package-root digest. */
+async function verifyPackageFilesAsync(
+  workspaceRoot: string,
+  trace: WorkerContextPackageTrace,
+  signal?: AbortSignal
+): Promise<string> {
+  const startedAt = performance.now();
+  try {
+    const packageRoot = await workerContextPackageRootAsync(
+      workspaceRoot,
+      trace.threadId,
+      trace.turnId
+    );
+    const actualPaths = await listPackageFilePathsAsync(
+      packageRoot,
+      trace.fileInventory.map((entry) => entry.path),
+      signal
+    );
+    if (
+      !isDeepStrictEqual(
+        actualPaths,
+        trace.fileInventory.map((entry) => entry.path)
+      )
+    ) {
+      throw new Error('Worker Context Package file inventory mismatch.');
+    }
+    for (const entry of trace.fileInventory) {
+      await assertContextPackageFileProofAsync(
+        join(packageRoot, ...safeRelativePathSegments(entry.path)),
+        entry,
+        signal
+      );
+      await yieldToIo(undefined, { signal });
+    }
+    for (const entry of [
+      ...trace.materialSelections,
+      ...trace.knowledgeSelections,
+      ...(trace.sourceFiles ?? []),
+    ]) {
+      if (entry.projection) {
+        assertProjection(
+          entry.projection,
+          await readCanonicalPackageFileAsync(
+            packageRoot,
+            entry.packagePath,
+            entry.projection.byteLength,
+            signal
+          )
+        );
+      }
+      await yieldToIo(undefined, { signal });
+    }
+    const manifestBytes = await readCanonicalPackageFileAsync(
+      packageRoot,
+      'package.json',
+      16_777_216,
+      signal
+    );
+    const originalManifest = JSON.parse(manifestBytes.toString('utf8'));
+    const parsedManifest = WorkerContextPackageManifestSchema.safeParse(originalManifest);
+    if (
+      !parsedManifest.success ||
+      manifestBytes.toString('utf8') !== canonicalJsonText(originalManifest)
+    ) {
+      throw new Error('Worker Context Package manifest is malformed.');
+    }
+    const manifest = parsedManifest.data;
+    if (
+      manifest.contextPackageId !== trace.contextPackageId ||
+      manifest.workspaceId !== trace.workspaceId ||
+      manifest.threadId !== trace.threadId ||
+      manifest.turnId !== trace.turnId ||
+      manifest.workerRequestItemId !== trace.workerRequestItemId ||
+      manifest.workerRequestDigest !== trace.workerRequestDigest ||
+      !isDeepStrictEqual(manifest.includedItemIds, trace.includedItemIds) ||
+      !isDeepStrictEqual(manifest.knowledgeSelections, trace.knowledgeSelections) ||
+      !isDeepStrictEqual(manifest.materialSelections, trace.materialSelections) ||
+      !isDeepStrictEqual(manifest.sourceFiles, trace.sourceFiles) ||
+      !isDeepStrictEqual(manifest.reporting, trace.reporting) ||
+      !isDeepStrictEqual(
+        manifest.fileInventory,
+        trace.fileInventory.filter((entry) => entry.path !== 'package.json')
+      )
+    ) {
+      throw new Error('Worker Context Package manifest mismatch.');
+    }
+    const instructions = await readCanonicalPackageFileAsync(
+      packageRoot,
+      'instructions.md',
+      undefined,
+      signal
+    );
+    if (sha256(instructions) !== trace.workerRequestDigest) {
+      throw new Error('Worker Context Package instructions digest mismatch.');
+    }
+    return sha256(
+      Buffer.from(
+        canonicalJsonText(
+          workerContextPackageDeliveryInventory(trace.fileInventory, trace.sourceFiles)
+        ),
+        'utf8'
+      )
+    );
+  } finally {
+    try {
+      const durationMs = performance.now() - startedAt;
+      if (durationMs >= 100) {
+        console.error(
+          JSON.stringify({
+            stage: 'context-verify',
+            durationMs: Math.round(durationMs),
+            timestamp: new Date().toISOString(),
+            workspaceId: trace.workspaceId,
+            threadId: trace.threadId,
+            turnId: trace.turnId,
+          })
+        );
+      }
+    } catch {
+      // Diagnostics must not change the owning operation.
+    }
+  }
 }
 
 /** Verifies the same complete inventory and byte proofs, yielding only between original contributions. */
@@ -2647,6 +2869,104 @@ function canonicalWorkspaceDirectory(
     assertCanonicalDirectory(current);
   }
   return current;
+}
+
+async function lstatOrNullAsync(path: string) {
+  try {
+    return await lstatAsync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function workerContextPackageRootAsync(
+  workspaceRoot: string,
+  threadId: string,
+  turnId: string,
+  create = false
+): Promise<string> {
+  return await canonicalWorkspaceDirectoryAsync(
+    workspaceRoot,
+    ['threads', threadId, 'turns', turnId, 'context-package'],
+    create
+  );
+}
+
+async function canonicalWorkspaceDirectoryAsync(
+  root: string,
+  segments: readonly string[],
+  create: boolean
+): Promise<string> {
+  await assertCanonicalDirectoryAsync(root);
+  let current = root;
+  for (const segment of segments) {
+    assertSafeWorkspacePathSegment(segment, 'Workspace path segment');
+    current = join(current, segment);
+    const metadata = await lstatOrNullAsync(current);
+    if (!metadata) {
+      if (!create) {
+        throw new Error('Worker Context Package directory is unavailable.');
+      }
+      await createDirectoryExclusiveAsync(current, 0o777);
+    }
+    await assertCanonicalDirectoryAsync(current);
+  }
+  return current;
+}
+
+async function readCanonicalPackageFileAsync(
+  packageRoot: string,
+  relativePath: string,
+  maxByteLength?: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const segments = safeRelativePathSegments(relativePath);
+  const path = join(packageRoot, ...segments);
+  if (maxByteLength !== undefined) {
+    const { size } = await lstatAsync(path);
+    if (size > maxByteLength) {
+      throw new Error('Worker Context Package metadata exceeds its byte bound.');
+    }
+    return await readCanonicalFileAsync(path, size, signal);
+  }
+  return await readCanonicalFileAsync(path, undefined, signal);
+}
+
+async function listPackageFilePathsAsync(
+  packageRoot: string,
+  expectedPaths: readonly string[],
+  signal?: AbortSignal
+): Promise<string[]> {
+  for (const path of expectedPaths) {
+    safeRelativePathSegments(path);
+  }
+  const files: string[] = [];
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    for (const entry of await readdirAsync(directory, { withFileTypes: true })) {
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const path = join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Worker Context Package contains a symbolic link: ${relativePath}.`);
+      }
+      if (entry.isDirectory()) {
+        if (!expectedPaths.some((expected) => expected.startsWith(`${relativePath}/`))) {
+          throw new Error(
+            `Worker Context Package contains an unexpected directory: ${relativePath}.`
+          );
+        }
+        await assertCanonicalDirectoryAsync(path);
+        await visit(path, relativePath);
+      } else if (entry.isFile()) {
+        files.push(relativePath);
+      } else {
+        throw new Error(`Worker Context Package contains an unsupported entry: ${relativePath}.`);
+      }
+      await yieldToIo(undefined, { signal });
+    }
+  };
+  await visit(packageRoot, '');
+  return files.sort((left, right) => compareCodeUnits(left, right));
 }
 
 /** Reads exact package bytes through canonical directory and no-link checks, with an independent metadata ceiling. */

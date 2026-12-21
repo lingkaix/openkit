@@ -15,9 +15,32 @@ import { FileStorageAdmission } from './file-admission.js';
 import { artifactFilePayloadPath } from './file-records.js';
 import { MAX_ZIP_EXPANDED_BYTES } from './zip-snapshot.js';
 
+const fsHooks = vi.hoisted(() => ({
+  onLstat: undefined as
+    | undefined
+    | ((
+        args: Parameters<typeof import('node:fs/promises').lstat>,
+        actual: typeof import('node:fs/promises').lstat
+      ) => Promise<unknown>),
+  defaultRm: undefined as undefined | typeof import('node:fs/promises').rm,
+  removedPaths: [] as string[],
+}));
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, rm: vi.fn(actual.rm) };
+  const wrappedRm: typeof actual.rm = (...args) => {
+    fsHooks.removedPaths.push(String(args[0]));
+    return actual.rm(...args);
+  };
+  fsHooks.defaultRm = wrappedRm;
+  return {
+    ...actual,
+    lstat: vi.fn((...args: Parameters<typeof actual.lstat>) => {
+      if (fsHooks.onLstat) return fsHooks.onLstat(args, actual.lstat);
+      return actual.lstat(...args);
+    }),
+    rm: vi.fn(wrappedRm),
+  };
 });
 
 const corpus = JSON.parse(
@@ -28,8 +51,11 @@ const corpus = JSON.parse(
 ) as { archives: Array<{ id: string; base64: string }> };
 const roots: string[] = [];
 afterEach(async () => {
+  fsHooks.onLstat = undefined;
+  fsHooks.removedPaths.length = 0;
   vi.restoreAllMocks();
   vi.mocked(rm).mockReset();
+  if (fsHooks.defaultRm) vi.mocked(rm).mockImplementation(fsHooks.defaultRm);
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -211,5 +237,88 @@ describe('source-version ZIP folder cache', () => {
     ).rejects.toThrow('revoked');
     expect(await readArtifactFolderSnapshot(state)).toBeNull();
     expect(await readFile(state.path)).toEqual(state.bytes);
+  });
+
+  it('A4: a delayed folder-cache miss reuses a winner published while the miss was held without deleting derived/zip-v1', async () => {
+    const state = await original('valid-file');
+    const derivedDir = join(dirname(state.path), 'derived');
+    const cacheDestination = join(derivedDir, 'zip-v1');
+
+    let firstMissEntered!: () => void;
+    const reachedFirstMiss = new Promise<void>((resolve) => {
+      firstMissEntered = resolve;
+    });
+    let releaseFirstMiss!: () => void;
+    const holdFirstMiss = new Promise<void>((resolve) => {
+      releaseFirstMiss = resolve;
+    });
+
+    let intercepted = false;
+    fsHooks.onLstat = async (args, actualLstat) => {
+      if (!intercepted && String(args[0]) === derivedDir) {
+        intercepted = true;
+        const missingError = await actualLstat(...args).catch((error) => error);
+        firstMissEntered();
+        await holdFirstMiss;
+        throw missingError;
+      }
+      return actualLstat(...args);
+    };
+
+    const delayedFirst = ensureArtifactFolderSnapshot(state);
+    try {
+      await reachedFirstMiss;
+      // Second caller publishes and verifies the complete winner while first caller's miss is held.
+      const winner = await ensureArtifactFolderSnapshot(state);
+      expect(winner.files).toHaveLength(1);
+      fsHooks.removedPaths.length = 0;
+
+      // Release the delayed miss; it must re-check inside inflight and reuse the winner without deleting it.
+      releaseFirstMiss();
+      const firstResult = await delayedFirst;
+
+      expect(firstResult.root).toBe(winner.root);
+      expect(firstResult.representationDigest).toBe(winner.representationDigest);
+      expect(fsHooks.removedPaths).not.toContain(cacheDestination);
+      const stillValid = await readArtifactFolderSnapshot(state);
+      expect(stillValid?.representationDigest).toBe(winner.representationDigest);
+    } finally {
+      releaseFirstMiss();
+      await Promise.allSettled([delayedFirst]);
+    }
+  });
+
+  it('B4: corrupt cache refusals and ready-hit returns enforce final authorization instead of swallowing authority loss', async () => {
+    const state = await original('valid-file');
+    const published = await ensureArtifactFolderSnapshot(state);
+
+    // Ready hit on ensureArtifactFolderSnapshot must still enforce final authorization AFTER readArtifactFolderSnapshot returns.
+    let checks = 0;
+    await expect(
+      ensureArtifactFolderSnapshot({
+        ...state,
+        assertAuthorized: () => {
+          checks += 1;
+          if (checks >= 3) throw new Error('revoked-on-ready-hit');
+        },
+      })
+    ).rejects.toThrow('revoked-on-ready-hit');
+    expect(checks).toBe(3);
+
+    // Corrupt inventory.json refusal must run descriptor cleanup and enforce final authorization rather than returning null.
+    const manifestPath = join(dirname(published.root), 'inventory.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(manifestPath, JSON.stringify({ ...manifest, artifactId: 'ar_wrong' }));
+
+    let corruptChecks = 0;
+    await expect(
+      readArtifactFolderSnapshot({
+        ...state,
+        assertAuthorized: () => {
+          corruptChecks += 1;
+          if (corruptChecks >= 2) throw new Error('revoked-on-corrupt-refusal');
+        },
+      })
+    ).rejects.toThrow('revoked-on-corrupt-refusal');
   });
 });

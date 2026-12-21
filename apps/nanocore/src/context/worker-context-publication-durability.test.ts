@@ -457,22 +457,18 @@ describe('uncommitted native Context Package files', () => {
       import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
       const { workspaceRoot, input } = JSON.parse(fs.readFileSync(0, 'utf8'));
-      const descriptors = new Map();
-      const open = fs.openSync;
-      const write = fs.writeSync;
-      const writeFile = fs.writeFileSync;
-      fs.openSync = (...args) => { const fd = open(...args); descriptors.set(fd, String(args[0])); return fd; };
-      fs.writeSync = (fd, bytes, offset, length, position) => {
-        if ((descriptors.get(fd) ?? '').includes('instructions.md')) {
-          write(fd, bytes, offset ?? 0, Math.min(length ?? bytes.byteLength, 7), position);
-          process.exit(77);
+      const { default: fsp } = await import('node:fs/promises');
+      const open = fsp.open;
+      fsp.open = async (...args) => {
+        const handle = await open(...args);
+        if (String(args[0]).endsWith('/instructions.md')) {
+          const write = handle.write.bind(handle);
+          handle.write = async (bytes, offset, length, position) => {
+            await write(bytes, offset, Math.min(7, length), position);
+            process.exit(77);
+          };
         }
-        return write(fd, bytes, offset, length, position);
-      };
-      fs.writeFileSync = (file, bytes, options) => {
-        const path = typeof file === 'number' ? descriptors.get(file) ?? '' : String(file);
-        if (path.includes('instructions.md')) { writeFile(file, Buffer.from(bytes).subarray(0, 7), options); process.exit(77); }
-        return writeFile(file, bytes, options);
+        return handle;
       };
       syncBuiltinESMExports();
       const { createWorkerContextPackageFiles, writeWorkerContextPackageFiles } = await import(${JSON.stringify(new URL('./worker-context-package.ts', import.meta.url).href)});

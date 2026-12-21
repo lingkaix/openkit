@@ -295,8 +295,7 @@ runtime/workspace-source-admission.ts 1060d0544bc616bf a2fae6f6a5baec5a 36f11b5e
 runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a51d2010 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 16e869f7fe2e2094 03eaaaefd8f8b197 03eaaaefd8f8b197 | The command owner classifies the original error using an operation-specific fallback.
 server-thread-operations.ts 2143ee27fc97fd88 6a59d1b8ea4c5028 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 skill-candidate-artifact.ts 5a70b7b9b3cec906 24707c526e899ed4 24707c526e899ed4 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
-storage/artifacts/artifact-version-records.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/artifacts/zip-snapshot.ts e2bef7a026a05b7c 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
+storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
 storage/control-store-capability.ts 5227d4c8a3399e34 | The capability boundary reconstructs its typed refusal from the published message.
 storage/control-store-checkpoints.ts 4dc437dec7dbe212 | Interrupted Worker retry preserves the checkpoint recovery classification.
 storage/control-store-products.ts 98b9e64520eb0afc | The item delta protocol identifies the affected Turn in its refusal.

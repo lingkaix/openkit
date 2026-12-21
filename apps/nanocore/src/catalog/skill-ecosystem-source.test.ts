@@ -1,8 +1,12 @@
 import { createServer, type Server } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { type Header, pack } from 'tar-stream';
-import { afterEach, describe, expect, it } from 'vitest';
-import { acquireRemoteEcosystemSkill } from './skill-ecosystem-source.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { validateCatalogTree } from './catalog-tree.js';
+import {
+  acquireRemoteEcosystemSkill,
+  checkEcosystemSkillUpdate,
+} from './skill-ecosystem-source.js';
 import { SkillSourceInputError } from './skill-source.js';
 
 const header = Buffer.from(
@@ -357,5 +361,131 @@ describe('remote ecosystem Skill acquisition', () => {
       )
     );
     await refusal(acquireRemoteEcosystemSkill({ source: fixture.url }));
+  });
+
+  it('A8: acquires and checks multi-chunk downloaded Skill archives with bounded base64 slices, zero full-result Array.join/Buffer.concat on Main, and no unused encoding on update checks', async () => {
+    // 196,609 bytes spans 5 slices of 49,152 raw bytes (65,536 base64 chars) and >3 slices of 64 KiB.
+    const largePayload = Buffer.alloc(196_609);
+    for (let i = 0; i < largePayload.length; i += 1) largePayload[i] = (i * 29 + 11) & 0xff;
+    const tarBytes = await tar([
+      { header: { name: 'repo/skills/large/SKILL.md' }, body: header },
+      { header: { name: 'repo/skills/large/references/blob.bin' }, body: largePayload },
+    ]);
+    const fixture = await serve(tarBytes);
+
+    const largeConcats: number[] = [];
+    const realConcat = Buffer.concat.bind(Buffer);
+    const concatSpy = vi.spyOn(Buffer, 'concat').mockImplementation((list, totalLength) => {
+      const result = totalLength === undefined ? realConcat(list) : realConcat(list, totalLength);
+      if (result.byteLength >= 65_536) largeConcats.push(result.byteLength);
+      return result;
+    });
+
+    const largeJoins: number[] = [];
+    const realArrayJoin = Array.prototype.join;
+    const joinSpy = vi.spyOn(Array.prototype, 'join').mockImplementation(function (
+      this: unknown[],
+      separator?: string
+    ) {
+      const result = realArrayJoin.call(this, separator);
+      if (
+        separator === '' &&
+        typeof this[0] === 'string' &&
+        this[0].length >= 65_536 &&
+        result.length >= 262_144
+      ) {
+        largeJoins.push(result.length);
+      }
+      return result;
+    });
+
+    let turns = 0;
+    let counting = true;
+    const tick = () => {
+      if (!counting) return;
+      turns += 1;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+
+    const base64Slices: Array<{ byteLength: number; turn: number }> = [];
+    let recordBase64 = true;
+    const realBufferToString = Buffer.prototype.toString;
+    const toStringSpy = vi.spyOn(Buffer.prototype, 'toString').mockImplementation(function (
+      this: Buffer,
+      encoding?: BufferEncoding,
+      start?: number,
+      end?: number
+    ) {
+      if (recordBase64 && encoding === 'base64') {
+        const sliceLen =
+          start === undefined && end === undefined
+            ? this.byteLength
+            : this.subarray(start, end).byteLength;
+        base64Slices.push({ byteLength: sliceLen, turn: turns });
+      }
+      return realBufferToString.call(this, encoding, start, end);
+    });
+
+    try {
+      const result = await acquireRemoteEcosystemSkill({
+        source: fixture.url,
+        sourceSubpath: 'repo/skills/large',
+      });
+      recordBase64 = false;
+
+      expect(largeConcats).toEqual([]);
+      expect(largeJoins).toEqual([]);
+      // Every base64 encoding slice on Main must be bounded <= 49,152 raw bytes and span distinct turns.
+      const largeMemberSlices = base64Slices.filter((slice) => slice.byteLength >= 4_096);
+      expect(largeMemberSlices.length).toBe(4);
+      expect(Math.max(...base64Slices.map((slice) => slice.byteLength))).toBeLessThanOrEqual(
+        49_152
+      );
+      expect(new Set(largeMemberSlices.map((slice) => slice.turn)).size).toBeGreaterThanOrEqual(4);
+
+      const blobEntry = result.tree.find((entry) => entry.path === 'references/blob.bin');
+      expect(blobEntry).toMatchObject({ kind: 'file', executable: false });
+      expect(
+        Buffer.from((blobEntry as { contentBase64: string }).contentBase64, 'base64').equals(
+          largePayload
+        )
+      ).toBe(true);
+
+      // Update check computes the exact same catalog digest from raw entries without encoding base64 or joining.
+      const expectedDigest = validateCatalogTree(result.tree).digest;
+      base64Slices.length = 0;
+      recordBase64 = true;
+      const update = await checkEcosystemSkillUpdate({
+        schemaVersion: 1,
+        skillId: 'sk_00000000-0000-7000-8000-000000000001',
+        version: '1.0.0',
+        digest: expectedDigest,
+        name: 'Plain Skill',
+        description: 'Keep original bytes.',
+        createdAt: '2026-12-21T00:00:00.000Z',
+        provenance: {
+          sourceKind: 'download',
+          sourceLocator: fixture.url,
+          sourceCommit: null,
+          sourceSubpath: 'repo/skills/large',
+          importedAt: '2026-12-21T00:00:00.000Z',
+          importedBy: { kind: 'user', id: 'usr_local' },
+        },
+        tree: [...result.tree],
+      } as unknown as Parameters<typeof checkEcosystemSkillUpdate>[0]);
+      recordBase64 = false;
+
+      expect(largeConcats).toEqual([]);
+      expect(largeJoins).toEqual([]);
+      expect(base64Slices).toEqual([]);
+      expect(update.status).toBe('unchanged');
+      expect(update.observedDigest).toBe(expectedDigest);
+    } finally {
+      counting = false;
+      toStringSpy.mockRestore();
+      joinSpy.mockRestore();
+      concatSpy.mockRestore();
+    }
   });
 });

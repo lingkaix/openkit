@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
@@ -50,5 +52,84 @@ export function readImmutableContentBytes(
     return bytes;
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Reads exact immutable bytes off-loop with whole-file EOF, stat, named-identity, and incremental SHA-256 verification. */
+export async function readImmutableContentBytesAsync(
+  mount: ControlProductContentMount,
+  owner: ControlProductOwner,
+  content: { readonly reference: unknown; readonly byteLength: number },
+  requiredByteCap: number,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  signal?.throwIfAborted();
+  const reference = ContentReferenceSchema.parse(content.reference);
+  const length = content.byteLength;
+  if (
+    reference.range !== null ||
+    reference.availability !== 'available' ||
+    reference.knowledgeBaseId !== mount.knowledgeBaseId ||
+    reference.locator.mount !== mount.mount ||
+    !isDeepStrictEqual(reference.locator.ownerScope, owner) ||
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    length > requiredByteCap
+  )
+    throw new Error('Control product immutable binding is recovery_required.');
+  const root = await realpath(mount.root);
+  if (root !== resolve(mount.root))
+    throw new Error('Control product immutable mount is recovery_required.');
+  const path = resolve(root, reference.locator.path);
+  const rel = relative(root, path);
+  if (
+    !rel ||
+    rel.startsWith('..') ||
+    isAbsolute(rel) ||
+    (await realpath(dirname(path))) !== dirname(path)
+  )
+    throw new Error('Control product immutable path is recovery_required.');
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.size !== BigInt(length))
+      throw new Error('Control product immutable size is recovery_required.');
+    const bytes = Buffer.allocUnsafe(length);
+    const hash = createHash('sha256');
+    let offset = 0;
+    while (offset < length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(
+        bytes,
+        offset,
+        Math.min(65_536, length - offset),
+        offset
+      );
+      if (bytesRead === 0) throw new Error('Control product immutable size is recovery_required.');
+      hash.update(bytes.subarray(offset, offset + bytesRead));
+      offset += bytesRead;
+    }
+    signal?.throwIfAborted();
+    const trailing = Buffer.allocUnsafe(1);
+    const eof = await handle.read(trailing, 0, 1, length);
+    const after = await handle.stat({ bigint: true });
+    const selected = await lstat(path, { bigint: true });
+    if (
+      eof.bytesRead !== 0 ||
+      offset !== length ||
+      before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs ||
+      before.ctimeNs !== after.ctimeNs ||
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== before.dev ||
+      selected.ino !== before.ino
+    )
+      throw new Error('Control product immutable size is recovery_required.');
+    if (`sha256:${hash.digest('hex')}` !== reference.contentDigest)
+      throw new Error('Control product immutable digest is recovery_required.');
+    return bytes;
+  } finally {
+    await handle.close();
   }
 }

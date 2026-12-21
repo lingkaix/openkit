@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Item, Turn } from '@openkit/protocol';
 import {
@@ -14,20 +14,26 @@ import {
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   assertCanonicalDirectory,
+  assertCanonicalDirectoryAsync,
   copyVerifiedFile,
   createPrivateTree,
   createPrivateTreeSync,
   ensureCanonicalDirectory,
   ensureTreeDirectory,
   measureCanonicalFile,
+  movePrivateTree,
   publishCanonicalPath,
   publishCanonicalPathAsync,
   publishDurableFile,
   readCanonicalFile,
+  readCanonicalFileAsync,
   readCanonicalPathIdentity,
   readCanonicalTextFile,
+  readCanonicalTextFileAsync,
   removePrivateTree,
   removePrivateTreeSync,
+  syncCanonicalTreeAsync,
+  syncTreeDirectory,
 } from '@openkit/storage';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
@@ -344,10 +350,10 @@ const requestPublications = new Map<
 const heldPublicationReservations = new Map<string, ReturnType<FileStorageAdmission['reserve']>>();
 const publications = new Map<string, Promise<ArtifactVersionRecord>>();
 
-function readStage(path: string, commit: ArtifactVersionCommit): void {
-  assertCanonicalDirectory(path);
+async function readStageAsync(path: string, commit: ArtifactVersionCommit): Promise<void> {
+  await assertCanonicalDirectoryAsync(path);
   const stored = ArtifactVersionCommitSchema.parse(
-    JSON.parse(readCanonicalTextFile(join(path, 'commit.json')))
+    JSON.parse(await readCanonicalTextFileAsync(join(path, 'commit.json')))
   );
   if (stored.inputHash !== commit.inputHash)
     throw new ArtifactAuthorityError(
@@ -466,17 +472,31 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
       : undefined);
   let candidate: string | undefined;
   let installed = false;
+  let installedIdentity: Awaited<ReturnType<typeof readCanonicalPathIdentity>> | undefined;
   let submitting = false;
   let retain = false;
+  let failureError: unknown;
+  let hasFailure = false;
   const cleanup = async () => {
     try {
+      if (retain && reservation) heldPublicationReservations.set(stage, reservation);
       if (candidate) await removePrivateTree(candidate);
       // Another process's same-key candidate is never removed on this request's refusal.
-      if (installed && !retain && !input.readAccepted()) await removePrivateTree(stage);
-      if (retain && reservation) heldPublicationReservations.set(stage, reservation);
-      else reservation?.release();
+      if (installed && !retain && !input.readAccepted()) {
+        const currentIdentity = await readCanonicalPathIdentity(stage);
+        if (!currentIdentity || !installedIdentity || currentIdentity !== installedIdentity) {
+          throw new Error(
+            `Artifact stage identity could not be verified before cleanup: ${stage}.`
+          );
+        }
+        await removePrivateTree(stage);
+        await syncTreeDirectory(stageParent);
+      }
+      if (!retain) reservation?.release();
     } catch (error) {
-      throw new ArtifactPayloadCleanupError([error]);
+      throw new ArtifactPayloadCleanupError(hasFailure ? [failureError, error] : [error], {
+        cause: error,
+      });
     }
   };
   try {
@@ -539,15 +559,22 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
       reservation?.recordWritten(metadataBytes);
       await publishDurableFile({ destinationPath: join(candidate, 'commit.json'), bytes: marker });
       reservation?.recordWritten(markerBytes);
+      await syncCanonicalTreeAsync(candidate);
+      const candidateIdentity = await readCanonicalPathIdentity(candidate);
       try {
-        await publishCanonicalPathAsync(candidate, stage);
+        await movePrivateTree(candidate, stage);
         installed = true;
+        installedIdentity = candidateIdentity;
+        candidate = undefined;
       } catch (error) {
         if (!['ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? ''))
           throw error;
       }
+      if (installed) {
+        await syncTreeDirectory(stageParent);
+      }
     }
-    readStage(stage, commit);
+    await readStageAsync(stage, commit);
     if (!installed) {
       const prior = input.readAccepted();
       if (prior) return await publishCommittedArtifactVersion(workspaceRoot, prior);
@@ -572,6 +599,8 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
     retain = false;
     return result;
   } catch (error) {
+    failureError = error;
+    hasFailure = true;
     if (
       submitting &&
       !(error instanceof Error && 'commit' in error && error.commit === 'not-committed')
@@ -587,13 +616,14 @@ async function verifyVersion(
   path: string,
   commit: ArtifactVersionCommit
 ): Promise<ArtifactVersionRecord> {
-  assertCanonicalDirectory(dirname(path));
-  const raw = JSON.parse(readCanonicalTextFile(path)) as {
+  await assertCanonicalDirectoryAsync(dirname(path));
+  const raw = JSON.parse(await readCanonicalTextFileAsync(path)) as {
     artifact?: { content?: { format?: unknown } };
     reference?: { artifactId?: string; version?: number; id?: string; turnId?: string };
   };
   const payloadPath = join(dirname(path), 'payload');
-  const payload = raw.artifact?.content?.format === 'file' ? null : readCanonicalFile(payloadPath);
+  const payload =
+    raw.artifact?.content?.format === 'file' ? null : await readCanonicalFileAsync(payloadPath);
   const record = parseArtifactVersionDescriptor(raw, payload);
   if (
     record.artifact.id !== commit.artifactId ||
@@ -622,16 +652,16 @@ async function publishCommittedArtifactVersion(
   commit: ArtifactVersionCommit
 ): Promise<ArtifactVersionRecord> {
   const path = artifactVersionRecordPath(workspaceRoot, commit.artifactId, commit.version);
-  const artifactRoot = dirname(dirname(dirname(path)));
+  const artifactRoot = resolve(dirname(dirname(dirname(path))));
   const stage = artifactRequestStageRoot(workspaceRoot, commit);
   const pending = publications.get(artifactRoot);
   const publish = async () => {
     const headPath = join(artifactRoot, 'artifact.json');
     const hasStage = Boolean(await readCanonicalPathIdentity(stage));
-    if (hasStage) readStage(stage, commit);
+    if (hasStage) await readStageAsync(stage, commit);
     const head = (await readCanonicalPathIdentity(headPath))
       ? readRetainedV1(
-          JSON.parse(readCanonicalTextFile(headPath)),
+          JSON.parse(await readCanonicalTextFileAsync(headPath)),
           (value) => value as { id: string; version: number; contentDigest: string }
         )
       : undefined;
@@ -665,7 +695,7 @@ async function publishCommittedArtifactVersion(
       if (head) {
         const previous = readRetainedV1(
           JSON.parse(
-            readCanonicalTextFile(
+            await readCanonicalTextFileAsync(
               artifactVersionRecordPath(workspaceRoot, commit.artifactId, commit.previousVersion)
             )
           ),

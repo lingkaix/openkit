@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash, Hash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -20,6 +21,8 @@ import {
   acceptWorkspaceCapture,
   authorizeWorkspaceBaselineInitialization,
   linkWorkspaceSnapshotReview,
+  preserveRawWorkspaceCapture,
+  readRawWorkspaceCapture,
   readWorkspaceBaselineIdentity,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
@@ -789,5 +792,150 @@ describe('native baseline owner deciding cases', () => {
       head: next,
       acceptedCommit: pinB,
     });
+  });
+
+  it('R2 B2: preserves, reads, and replays a multi-chunk raw capture using bounded 64 KiB slices across event-loop turns', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'raw-capture-chunked-'));
+    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+    const workspaceRoot = join(dataRoot, 'workspaces', identity.workspaceId);
+    mkdirSync(workspaceRoot, { recursive: true });
+    const admission = new FileStorageAdmission(dataRoot, () => 0n);
+
+    // 196,609 bytes spans 4 slices of 64 KiB (3 full + 1 trailing byte).
+    const candidateBytes = Buffer.alloc(196_609);
+    for (let i = 0; i < candidateBytes.length; i += 1) {
+      candidateBytes[i] = (i * 31 + 7) & 0xff;
+    }
+    const sha256 = `sha256:${createHash('sha256').update(candidateBytes).digest('hex')}`;
+    const captureIdentity: WorkspaceCollectionIdentity = {
+      ...identity,
+      collectionId: `turn-end-${'a'.repeat(64)}`,
+    };
+    const stagedDir = join(dataRoot, 'staging-1');
+    mkdirSync(stagedDir, { recursive: true });
+    const stagedPath = join(stagedDir, 'complete');
+    writeFileSync(stagedPath, candidateBytes);
+
+    let turns = 0;
+    let counting = true;
+    const tick = () => {
+      if (!counting) return;
+      turns += 1;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+
+    let activePhase: 'idle' | 'preserve' | 'read' | 'replay' = 'idle';
+    const hashObservations: Record<
+      'preserve' | 'read' | 'replay',
+      Array<{ byteLength: number; turn: number }>
+    > = { preserve: [], read: [], replay: [] };
+    const equalsObservations: Array<{ byteLength: number; turn: number }> = [];
+
+    const realHashUpdate = Hash.prototype.update;
+    const hashSpy = vi.spyOn(Hash.prototype, 'update').mockImplementation(function (
+      this: Hash,
+      data: Parameters<Hash['update']>[0],
+      inputEncoding?: Parameters<Hash['update']>[1]
+    ) {
+      if (activePhase !== 'idle' && ArrayBuffer.isView(data)) {
+        hashObservations[activePhase].push({ byteLength: data.byteLength, turn: turns });
+      }
+      return inputEncoding === undefined
+        ? realHashUpdate.call(this, data)
+        : realHashUpdate.call(this, data, inputEncoding);
+    });
+
+    const realBufferEquals = Buffer.prototype.equals;
+    const equalsSpy = vi.spyOn(Buffer.prototype, 'equals').mockImplementation(function (
+      this: Buffer,
+      other: Uint8Array
+    ) {
+      if (activePhase === 'replay') {
+        equalsObservations.push({ byteLength: this.byteLength, turn: turns });
+      }
+      return realBufferEquals.call(this, other);
+    });
+
+    const assertBoundedFullSlices = (
+      observations: ReadonlyArray<{ byteLength: number; turn: number }>,
+      label: string
+    ) => {
+      expect(
+        observations.length,
+        `${label}: expected candidate slice observations`
+      ).toBeGreaterThan(0);
+      const maxSlice = Math.max(...observations.map((entry) => entry.byteLength));
+      expect(maxSlice, `${label}: slice exceeded 64 KiB`).toBeLessThanOrEqual(65_536);
+      const fullSlices = observations.filter((entry) => entry.byteLength === 65_536);
+      expect(fullSlices.length, `${label}: expected 3 full 64 KiB slices`).toBeGreaterThanOrEqual(
+        3
+      );
+      const totalBytes = observations.reduce((sum, entry) => sum + entry.byteLength, 0);
+      expect(totalBytes, `${label}: expected full candidate bytes`).toBeGreaterThanOrEqual(
+        candidateBytes.byteLength
+      );
+      // The three full 64 KiB slices of the candidate must execute on distinct event-loop turns.
+      const distinctTurns = new Set(fullSlices.slice(0, 3).map((entry) => entry.turn));
+      expect(distinctTurns.size, `${label}: full slices must span distinct event-loop turns`).toBe(
+        3
+      );
+    };
+
+    try {
+      activePhase = 'preserve';
+      const preserved = await preserveRawWorkspaceCapture({
+        dataRoot,
+        identity: captureIdentity,
+        result: {
+          outcome: 'candidate',
+          sha256,
+          byteLength: candidateBytes.byteLength,
+          head: next,
+          previousHead: base,
+          acceptedBase: base,
+          unstable: false,
+        },
+        staged: { bytes: candidateBytes, path: stagedPath },
+        admission,
+      });
+      activePhase = 'idle';
+      expect(preserved.candidate.equals(candidateBytes)).toBe(true);
+      assertBoundedFullSlices(hashObservations.preserve, 'preserve captureDigest');
+
+      activePhase = 'read';
+      const readBack = await readRawWorkspaceCapture(dataRoot, captureIdentity);
+      activePhase = 'idle';
+      expect(readBack).not.toBeNull();
+      expect(readBack!.candidate.equals(candidateBytes)).toBe(true);
+      assertBoundedFullSlices(hashObservations.read, 'read captureDigest');
+
+      // Identical replay uses chunked digest AND chunked buffer comparison across turns.
+      activePhase = 'replay';
+      const replayed = await preserveRawWorkspaceCapture({
+        dataRoot,
+        identity: captureIdentity,
+        result: {
+          outcome: 'candidate',
+          sha256,
+          byteLength: candidateBytes.byteLength,
+          head: next,
+          previousHead: base,
+          acceptedBase: base,
+          unstable: false,
+        },
+        staged: { bytes: Buffer.from(candidateBytes), path: stagedPath },
+        admission,
+      });
+      activePhase = 'idle';
+      expect(replayed.candidate.equals(candidateBytes)).toBe(true);
+      assertBoundedFullSlices(hashObservations.replay, 'replay captureDigest');
+      assertBoundedFullSlices(equalsObservations, 'replay buffersEqualChunked');
+    } finally {
+      activePhase = 'idle';
+      counting = false;
+      hashSpy.mockRestore();
+      equalsSpy.mockRestore();
+    }
   });
 });

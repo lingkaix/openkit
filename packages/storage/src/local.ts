@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -2944,6 +2945,604 @@ function assertLayoutDirectory(path: string): void {
   if (!metadata.isDirectory()) {
     throw new Error(`DATA_ROOT layout path must be a directory: ${path}`);
   }
+}
+
+/**
+ * Creates a single canonical directory without creating parents or overwriting an existing entry.
+ *
+ * @param path Directory path beneath caller-verified canonical parents.
+ * @param mode Creation permissions, subject to the process umask.
+ */
+export async function createDirectoryExclusiveAsync(path: string, mode: number): Promise<void> {
+  await mkdir(path, { mode });
+}
+
+/**
+ * Verifies that one canonical path is a regular file rather than a link.
+ *
+ * @param path Canonical file path.
+ * @returns File metadata from `lstat`.
+ * @throws Error when the path is a symbolic link or not a regular file.
+ */
+export async function assertCanonicalRegularFileAsync(path: string): Promise<Stats> {
+  const metadata = await lstat(path);
+
+  if (metadata.isSymbolicLink()) {
+    throw new Error(`Canonical path must not be a symbolic link: ${path}.`);
+  }
+  if (!metadata.isFile()) {
+    throw new Error(`Canonical path must be a regular file: ${path}.`);
+  }
+  return metadata;
+}
+
+/**
+ * Verifies that one canonical path is a real directory rather than a link.
+ *
+ * @param path Canonical directory path.
+ * @throws Error when the path is a symbolic link or not a directory.
+ */
+export async function assertCanonicalDirectoryAsync(path: string): Promise<void> {
+  const metadata = await lstat(path);
+
+  if (metadata.isSymbolicLink()) {
+    throw new Error(`Canonical path must not be a symbolic link: ${path}.`);
+  }
+  if (!metadata.isDirectory()) {
+    throw new Error(`Canonical path must be a directory: ${path}.`);
+  }
+}
+
+/**
+ * Reads one canonical UTF-8 file through an exact no-follow regular-file verification.
+ *
+ * @param path Canonical file path.
+ * @param signal Optional cancellation signal.
+ * @param maxBytes Optional maximum byte ceiling enforced against opened size.
+ * @returns Complete UTF-8 file content.
+ */
+export async function readCanonicalTextFileAsync(
+  path: string,
+  signal?: AbortSignal,
+  maxBytes?: number
+): Promise<string> {
+  return (await readCanonicalFileAsync(path, undefined, signal, maxBytes)).toString('utf8');
+}
+
+/**
+ * Reads one canonical file through a held no-follow descriptor with exact-length, EOF, stat, and named-identity verification.
+ *
+ * @param path Canonical file path.
+ * @param expectedBytes Optional exact byte count of immutable caller-owned input; omitted uses opened size.
+ * @param signal Optional cancellation signal.
+ * @param maxBytes Optional maximum byte ceiling enforced against opened size.
+ * @returns Verified complete file bytes.
+ */
+export async function readCanonicalFileAsync(
+  path: string,
+  expectedBytes?: number,
+  signal?: AbortSignal,
+  maxBytes?: number
+): Promise<Buffer> {
+  signal?.throwIfAborted();
+  if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0))
+    throw new Error('Canonical input size must be a nonnegative safe integer.');
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0))
+    throw new Error('Canonical input byte bound must be a nonnegative safe integer.');
+  await assertCanonicalRegularFileAsync(path);
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    throwCanonicalLinkError(path, error);
+  }
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) {
+      throw new Error(`Canonical path must be a regular file: ${path}.`);
+    }
+    if (
+      before.size < 0n ||
+      before.size > BigInt(Number.MAX_SAFE_INTEGER) ||
+      before.size > BigInt(bufferConstants.MAX_LENGTH)
+    ) {
+      throw new Error('Canonical input size exceeds the representable byte bound.');
+    }
+    const length = expectedBytes ?? Number(before.size);
+    if (before.size !== BigInt(length)) {
+      throw new Error('Canonical input size does not match its immutable selection.');
+    }
+    if (maxBytes !== undefined && length > maxBytes) {
+      throw new Error('Canonical input size exceeds its allowed byte bound.');
+    }
+    const bytes = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(
+        bytes,
+        offset,
+        Math.min(65_536, length - offset),
+        offset
+      );
+      if (bytesRead === 0) throw new Error('Canonical input ended before its selected size.');
+      offset += bytesRead;
+    }
+    signal?.throwIfAborted();
+    const trailing = Buffer.allocUnsafe(1);
+    const eof = await handle.read(trailing, 0, 1, length);
+    if (eof.bytesRead !== 0) {
+      throw new Error('Canonical input changed while its selected bytes were read.');
+    }
+    const after = await handle.stat({ bigint: true });
+    const selected = await lstat(path, { bigint: true });
+    if (
+      before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs ||
+      before.ctimeNs !== after.ctimeNs ||
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== before.dev ||
+      selected.ino !== before.ino
+    ) {
+      throw new Error('Canonical input changed while its selected bytes were read.');
+    }
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Measures one regular file's exact size and SHA-256 digest without following links or materializing the full body. */
+export async function measureCanonicalFileAsync(
+  path: string,
+  signal?: AbortSignal
+): Promise<{ byteLength: number; contentDigest: string }> {
+  signal?.throwIfAborted();
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    throwCanonicalLinkError(path, error);
+  }
+  try {
+    const before = await handle.stat({ bigint: true });
+    const measured = await measureCanonicalFileHandleAsync(handle, signal);
+    const selected = await lstat(path, { bigint: true });
+    if (
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== before.dev ||
+      selected.ino !== before.ino
+    ) {
+      throw new Error('The canonical file changed during integrity verification.');
+    }
+    return measured;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Measures an open no-follow regular file handle using bounded positional chunks, EOF check, and before/after stat proof. */
+export async function measureCanonicalFileHandleAsync(
+  handle: FileHandle,
+  signal?: AbortSignal
+): Promise<{ byteLength: number; contentDigest: string }> {
+  signal?.throwIfAborted();
+  const before = await handle.stat({ bigint: true });
+  if (!before.isFile() || before.size < 0n || before.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error('The canonical file cannot be measured.');
+  }
+  const expectedSize = Number(before.size);
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(65_536);
+  let byteLength = 0;
+  while (byteLength < expectedSize) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await handle.read(
+      buffer,
+      0,
+      Math.min(buffer.byteLength, expectedSize - byteLength),
+      byteLength
+    );
+    if (bytesRead === 0) break;
+    byteLength += bytesRead;
+    hash.update(buffer.subarray(0, bytesRead));
+  }
+  signal?.throwIfAborted();
+  const trailing = Buffer.allocUnsafe(1);
+  const eof = await handle.read(trailing, 0, 1, expectedSize);
+  const after = await handle.stat({ bigint: true });
+  if (
+    eof.bytesRead !== 0 ||
+    BigInt(byteLength) !== before.size ||
+    before.size !== after.size ||
+    before.mtimeNs !== after.mtimeNs ||
+    before.ctimeNs !== after.ctimeNs
+  ) {
+    throw new Error('The canonical file changed during integrity verification.');
+  }
+  return { byteLength, contentDigest: `sha256:${hash.digest('hex')}` };
+}
+
+/** Verifies canonical parent directories and one unique regular file's exact size, named identity, and SHA-256 digest off-loop. */
+export async function verifyCanonicalFileAsync(
+  path: string,
+  expected: { readonly byteLength: number; readonly contentDigest: string },
+  parentLevels = 0,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
+  let parent = dirname(path);
+  for (let level = 0; level < parentLevels; level += 1) {
+    await assertCanonicalDirectoryAsync(parent);
+    parent = dirname(parent);
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    throwCanonicalLinkError(path, error);
+  }
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      !Number.isSafeInteger(expected.byteLength) ||
+      expected.byteLength < 0 ||
+      before.size !== BigInt(expected.byteLength)
+    ) {
+      throw new Error('The canonical file version is unavailable.');
+    }
+    const measured = await measureCanonicalFileHandleAsync(handle, signal);
+    const after = await handle.stat({ bigint: true });
+    const selected = await lstat(path, { bigint: true });
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      after.nlink !== 1n ||
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== before.dev ||
+      selected.ino !== before.ino ||
+      measured.byteLength !== expected.byteLength ||
+      measured.contentDigest !== expected.contentDigest
+    ) {
+      throw new Error('The canonical file version failed integrity verification.');
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** @internal Publishes one admitted package member asynchronously with exclusive creation, proof, and non-yielding authority checks immediately before open and marker rename. */
+export async function publishContextPackageMemberAsync(
+  path: string,
+  file: { readonly path: string; readonly bytes: Uint8Array },
+  reservation: {
+    assertAvailableAsync(): Promise<void>;
+    recordWritten(byteLength: number): void;
+    release(): void;
+  },
+  signal?: AbortSignal,
+  assertCurrent?: () => void
+): Promise<void> {
+  let handle: FileHandle | undefined;
+  let writePath: string | undefined;
+  let created = false;
+  let safeToRelease = true;
+  try {
+    writePath = file.path === 'package.json' ? join(dirname(path), '.package.json.tmp') : path;
+    await reservation.assertAvailableAsync();
+    signal?.throwIfAborted();
+    assertCurrent?.();
+    handle = await open(
+      writePath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600
+    );
+    created = true;
+    safeToRelease = false;
+    let written = 0;
+    const hash = createHash('sha256');
+    while (written < file.bytes.byteLength) {
+      signal?.throwIfAborted();
+      const sliceLength = Math.min(65_536, file.bytes.byteLength - written);
+      const { bytesWritten } = await handle.write(file.bytes, written, sliceLength);
+      if (!bytesWritten) throw new Error('Worker Context Package file write made no progress.');
+      hash.update(file.bytes.subarray(written, written + bytesWritten));
+      written += bytesWritten;
+      reservation.recordWritten(bytesWritten);
+    }
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await assertContextPackageFileProofAsync(
+      writePath,
+      {
+        byteLength: file.bytes.byteLength,
+        contentDigest: `sha256:${hash.digest('hex')}`,
+      },
+      signal
+    );
+    if (writePath !== path) {
+      signal?.throwIfAborted();
+      assertCurrent?.();
+      await rename(writePath, path);
+    }
+    await syncTreeDirectory(dirname(path));
+    safeToRelease = true;
+  } catch (error) {
+    if (handle !== undefined) {
+      await handle.close().catch(() => {});
+      handle = undefined;
+    }
+    if (created && writePath !== undefined) {
+      await rm(writePath, { force: true });
+      await syncTreeDirectory(dirname(path));
+      safeToRelease = true;
+    }
+    throw error;
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => {});
+    if (safeToRelease) reservation.release();
+  }
+}
+
+/** Verifies exact Context Package member bytes off-loop through one held no-follow descriptor and named identity check. */
+export async function assertContextPackageFileProofAsync(
+  path: string,
+  expected: { readonly byteLength: number; readonly contentDigest: string },
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    throwCanonicalLinkError(path, error);
+  }
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.nlink !== 1n) {
+      throw new Error('Worker Context Package file is not a unique regular file.');
+    }
+    const proof = await measureCanonicalFileHandleAsync(handle, signal);
+    const after = await handle.stat({ bigint: true });
+    const selected = await lstat(path, { bigint: true });
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      after.nlink !== 1n ||
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== before.dev ||
+      selected.ino !== before.ino ||
+      proof.byteLength !== expected.byteLength ||
+      proof.contentDigest !== expected.contentDigest
+    ) {
+      throw new Error('Worker Context Package file digest mismatch.');
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncCanonicalDirectoryInternalAsync(
+  path: string,
+  createEntry?: () => Promise<void>,
+  allowUnreadable = false
+): Promise<void> {
+  await assertCanonicalDirectoryAsync(path);
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (allowUnreadable && !createEntry && (code === 'EACCES' || code === 'EPERM')) return;
+    throw error;
+  }
+  try {
+    if (!(await handle.stat()).isDirectory()) {
+      throw new Error(`Canonical path must be a directory: ${path}.`);
+    }
+    if (createEntry) await createEntry();
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function ensureCanonicalDirectoryInternalAsync(
+  path: string,
+  mode = 0o700,
+  sync: CanonicalDirectorySync = 'acknowledge-existing'
+): Promise<void> {
+  const metadata = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+
+  if (metadata) {
+    await assertCanonicalDirectoryAsync(path);
+    if (sync !== 'created-entries') {
+      await syncCanonicalDirectoryInternalAsync(
+        dirname(path),
+        undefined,
+        sync === 'retry-creation'
+      );
+    }
+    return;
+  }
+
+  await ensureCanonicalDirectoryInternalAsync(dirname(path), mode, sync);
+  const createDirectory = async () => {
+    try {
+      await mkdir(path, { mode });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    await assertCanonicalDirectoryAsync(path);
+  };
+  const parent = dirname(path);
+  if (sync !== 'acknowledge-existing') {
+    await syncCanonicalDirectoryInternalAsync(parent, createDirectory);
+  } else {
+    await assertCanonicalDirectoryAsync(parent);
+    await createDirectory();
+    await syncCanonicalDirectoryInternalAsync(parent);
+  }
+}
+
+async function withPublicationDescriptorAsync<T>(
+  path: string,
+  flags: number,
+  mode?: number,
+  write?: (handle: FileHandle) => Promise<T>
+): Promise<T | undefined> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, flags, mode);
+  } catch (error) {
+    throwCanonicalLinkError(path, error);
+  }
+  try {
+    return write ? await write(handle) : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function linkStagedFileCreateOnlyAsync(
+  temporaryPath: string,
+  path: string,
+  onPublished: () => void
+): Promise<void> {
+  await link(temporaryPath, path);
+  onPublished();
+  try {
+    await rm(temporaryPath);
+  } catch (error) {
+    throw new CanonicalPublicationError(
+      `Temporary cleanup after link failed during publication acknowledgement: ${error instanceof Error ? error.message : 'I/O failure'}`,
+      error
+    );
+  }
+}
+
+/** @internal Publishes complete caller-admitted bytes asynchronously through a same-directory temporary file with explicit reservation ownership. */
+export async function writeCanonicalFileAtomicAsync(
+  path: string,
+  content: string | Uint8Array,
+  byteLength: number,
+  reservation:
+    | {
+        recordWritten(bytes: number): void;
+        assertAvailableAsync(): Promise<void>;
+        release(): void;
+      }
+    | undefined,
+  permissions: number | NativeFilePermissions | undefined,
+  publication: 'replace' | 'create',
+  signal?: AbortSignal
+): Promise<void> {
+  let temporaryPath: string | undefined;
+  let safeToRelease = false;
+  let attemptedOpen = false;
+  let temporaryOwned = false;
+  let published = false;
+  try {
+    const stagedPath = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+    temporaryPath = stagedPath;
+    signal?.throwIfAborted();
+    const native = typeof permissions === 'object';
+    await ensureCanonicalDirectoryInternalAsync(
+      dirname(path),
+      0o777,
+      native ? 'created-entries' : 'acknowledge-existing'
+    );
+    let mode = native ? permissions.copiedMode : permissions;
+    let owner: Pick<Stats, 'uid' | 'gid'> | undefined;
+    const exists =
+      (await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      })) !== undefined;
+    const writeFlags = constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    if (exists) {
+      const metadata = await assertCanonicalRegularFileAsync(path);
+      if (native) {
+        await withPublicationDescriptorAsync(path, writeFlags);
+        mode = metadata.mode & 0o7777;
+        if (publication === 'replace') owner = metadata;
+      }
+    }
+    signal?.throwIfAborted();
+    const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+    attemptedOpen = true;
+    await withPublicationDescriptorAsync(
+      stagedPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      owner ? 0o600 : (mode ?? (native ? 0o666 : 0o600)),
+      async (handle) => {
+        temporaryOwned = true;
+        let written = 0;
+        while (written < bytes.byteLength) {
+          signal?.throwIfAborted();
+          const sliceLength = Math.min(65_536, bytes.byteLength - written);
+          const { bytesWritten } = await handle.write(bytes, written, sliceLength);
+          if (!bytesWritten) throw new Error('Canonical atomic file write made no progress.');
+          written += bytesWritten;
+          reservation?.recordWritten(bytesWritten);
+        }
+        if (bytes.byteLength === 0 && byteLength === 0) {
+          reservation?.recordWritten(0);
+        }
+        if (owner) await handle.chown(owner.uid, owner.gid);
+        if (mode !== undefined) {
+          await handle.chmod(mode);
+          if (native && !exists) await withPublicationDescriptorAsync(stagedPath, writeFlags);
+        }
+        await handle.sync();
+      }
+    );
+    signal?.throwIfAborted();
+    if (publication === 'create') {
+      await linkStagedFileCreateOnlyAsync(stagedPath, path, () => {
+        published = true;
+      });
+    } else {
+      await rename(stagedPath, path);
+      published = true;
+    }
+    try {
+      await syncCanonicalDirectoryInternalAsync(dirname(path));
+    } catch (error) {
+      throw new CanonicalPublicationError(
+        `Directory sync after ${publication === 'create' ? 'link' : 'rename'} failed during publication acknowledgement: ${error instanceof Error ? error.message : 'I/O failure'}`,
+        error
+      );
+    }
+    await reservation?.assertAvailableAsync();
+    safeToRelease = true;
+  } catch (error) {
+    if (temporaryOwned && temporaryPath !== undefined && !published) {
+      await rm(temporaryPath, { force: true });
+      safeToRelease = true;
+    } else if (!attemptedOpen) {
+      safeToRelease = true;
+    }
+    throw error;
+  } finally {
+    if (safeToRelease) reservation?.release();
+  }
+}
+
+/** Removes one owned private file by exact path and syncs its parent directory before returning. */
+export async function removePrivateFileAsync(path: string): Promise<void> {
+  await unlink(path);
+  await syncCanonicalDirectoryInternalAsync(dirname(path));
 }
 
 /**

@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs, { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -144,13 +145,13 @@ async function stopDaemon(child: ChildProcess): Promise<void> {
 /** Records real scratch allocation because the acquisition result cannot reveal cleanup. */
 function observeScratchDirectories(): string[] {
   const directories: string[] = [];
-  const createDirectory = fs.mkdtempSync;
-  vi.spyOn(fs, 'mkdtempSync').mockImplementation((prefix, options) => {
-    const directory = createDirectory(prefix, options);
+  const createDirectory = fsPromises.mkdtemp.bind(fsPromises);
+  vi.spyOn(fsPromises, 'mkdtemp').mockImplementation((async (prefix, options) => {
+    const directory = await createDirectory(prefix, options);
     directories.push(directory.toString());
     roots.push(directory.toString());
     return directory;
-  });
+  }) as typeof fsPromises.mkdtemp);
   syncBuiltinESMExports();
   return directories;
 }

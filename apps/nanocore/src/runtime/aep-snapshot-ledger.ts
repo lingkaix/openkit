@@ -1,4 +1,11 @@
-import { syncCanonicalDirectory, syncCanonicalTree } from '@openkit/storage';
+import {
+  readCanonicalTextFileAsync,
+  syncCanonicalDirectory,
+  syncCanonicalDirectoryAsync,
+  syncCanonicalTree,
+  syncCanonicalTreeAsync,
+  writeCanonicalFileAtomicAsync,
+} from '@openkit/storage';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 
 export type {
@@ -21,13 +28,15 @@ import {
   redactAgentEnvironmentPackageSnapshot,
   type SessionWorkspaceMaterializationPlan,
 } from '@openkit/config-schema';
-import { writeRetainedV1 } from '@openkit/protocol';
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { z } from 'zod';
 import type { WorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   type AgentEnvironmentPackageSnapshotRecord,
   AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
   assertPathSegment,
   assertWorkspaceOwner,
   launchesRoot,
@@ -69,16 +78,16 @@ export interface RecordAgentEnvironmentPackageSnapshotInput {
  * @param input AEP snapshot input.
  * @returns Stored snapshot record.
  */
-export function recordAgentEnvironmentPackageSnapshot(
-  workspaceDb: WorkspaceDb,
+/** Prepares one validated, redacted AEP snapshot record without performing filesystem I/O. */
+function prepareSnapshotRecord(
+  workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
   input: RecordAgentEnvironmentPackageSnapshotInput
 ): AgentEnvironmentPackageSnapshotRecord {
-  let record: AgentEnvironmentPackageSnapshotRecord;
   try {
     const snapshot = AgentEnvironmentPackageSchema.parse(
       redactAgentEnvironmentPackageSnapshot(input.environmentPackage)
     );
-    record = validateSnapshotRecord(workspaceDb, {
+    return validateSnapshotRecord(workspaceDb, {
       snapshotId: snapshot.snapshotId,
       workspaceId: snapshot.scope.workspaceId,
       turnId: snapshot.scope.turnId,
@@ -95,7 +104,13 @@ export function recordAgentEnvironmentPackageSnapshot(
   } catch (cause) {
     throw new AgentEnvironmentSnapshotPreparationError(cause);
   }
+}
 
+export function recordAgentEnvironmentPackageSnapshot(
+  workspaceDb: WorkspaceDb,
+  input: RecordAgentEnvironmentPackageSnapshotInput
+): AgentEnvironmentPackageSnapshotRecord {
+  const record = prepareSnapshotRecord(workspaceDb, input);
   return writeSnapshotRecord(workspaceDb, record);
 }
 
@@ -495,4 +510,236 @@ function snapshotPath(workspaceDb: WorkspaceDb, launchId: string, snapshotId: st
   assertPathSegment(launchId, 'launch ID');
   assertPathSegment(snapshotId, 'snapshot id');
   return join(launchesRoot(workspaceDb), launchId, 'aep-snapshots', `${snapshotId}.json`);
+}
+
+function snapshotPathAtRoot(root: string, launchId: string, snapshotId: string): string {
+  assertPathSegment(launchId, 'launch ID');
+  assertPathSegment(snapshotId, 'snapshot id');
+  return join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
+}
+
+/** Walks the canonical AEP snapshot parent chain in order, refusing links and non-directories. */
+async function assertCanonicalSnapshotParentsAsync(
+  root: string,
+  launchId: string,
+  allowMissingPrefix: boolean
+): Promise<'present' | 'missing'> {
+  const directory = join(root, launchId, 'aep-snapshots');
+  for (const parent of [dirname(root), root, join(root, launchId), directory]) {
+    const entry = await lstatOrNullAsync(parent);
+    if (!entry) {
+      if (allowMissingPrefix) return 'missing';
+      throw new Error('Agent environment snapshot parent is not canonical.');
+    }
+    if (!entry.isDirectory()) {
+      throw new Error('Agent environment snapshot parent is not canonical.');
+    }
+  }
+  return 'present';
+}
+
+/** Off-loop async variant of {@link readAgentEnvironmentPackageSnapshotInventory}. */
+export async function readAgentEnvironmentPackageSnapshotInventoryAsync(
+  workspaceDb: WorkspaceSnapshotRootRef,
+  launchId: string
+): Promise<readonly string[] | null> {
+  assertPathSegment(launchId, 'launch ID');
+  const root =
+    'databasePath' in workspaceDb
+      ? launchesRootAtDatabasePath(workspaceDb.databasePath)
+      : launchesRoot(workspaceDb);
+  const status = await assertCanonicalSnapshotParentsAsync(root, launchId, true);
+  if (status === 'missing') return null;
+  const directory = join(root, launchId, 'aep-snapshots');
+  return (await readdirAsync(directory)).filter((name) => name.endsWith('.json')).sort();
+}
+
+/** Structural async file capacity reservation accepted by off-loop AEP snapshot writers. */
+export interface SnapshotFileReservation {
+  recordWritten(bytes: number): void;
+  assertAvailableAsync(): Promise<void>;
+  release(): void;
+  consumePrepared?(byteLength: number): SnapshotFileReservation;
+}
+
+/** Structural async file capacity owner accepted by off-loop AEP snapshot writers. */
+export interface SnapshotFileAdmission {
+  reserveAsync(
+    writes: {
+      readonly stagingBytes: bigint;
+      readonly extractionBytes: bigint;
+      readonly derivativeBytes: bigint;
+      readonly publicationBytes: bigint;
+    },
+    priorityOrOptions?:
+      | 'ordinary'
+      | 'control'
+      | { readonly priority?: 'ordinary' | 'control'; readonly signal?: AbortSignal }
+  ): Promise<SnapshotFileReservation>;
+}
+
+/** Off-loop async variant of {@link recordAgentEnvironmentPackageSnapshot} using create-only atomic publication and explicit capacity admission. */
+export async function recordAgentEnvironmentPackageSnapshotAsync(
+  workspaceDb: WorkspaceSnapshotRootRef,
+  input: RecordAgentEnvironmentPackageSnapshotInput,
+  admission?: SnapshotFileAdmission | SnapshotFileReservation,
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotRecord> {
+  const ownerRef: Pick<WorkspaceDb, 'workspaceId'> = { workspaceId: workspaceDb.workspaceId };
+  const root =
+    'databasePath' in workspaceDb
+      ? launchesRootAtDatabasePath(workspaceDb.databasePath)
+      : launchesRoot(workspaceDb);
+  const record = prepareSnapshotRecord(ownerRef, input);
+  return await writeSnapshotRecordAsync(ownerRef, root, record, admission, signal);
+}
+
+/** Off-loop async variant of {@link importAgentEnvironmentPackageSnapshots}. */
+export async function importAgentEnvironmentPackageSnapshotsAsync(
+  workspaceDb: WorkspaceSnapshotRootRef,
+  records: readonly AgentEnvironmentPackageSnapshotRecord[],
+  admission?: SnapshotFileAdmission | SnapshotFileReservation,
+  signal?: AbortSignal
+): Promise<void> {
+  const ownerRef: Pick<WorkspaceDb, 'workspaceId'> = { workspaceId: workspaceDb.workspaceId };
+  const root =
+    'databasePath' in workspaceDb
+      ? launchesRootAtDatabasePath(workspaceDb.databasePath)
+      : launchesRoot(workspaceDb);
+  for (const record of records) {
+    await writeSnapshotRecordAsync(
+      ownerRef,
+      root,
+      validateSnapshotRecord(ownerRef, record),
+      admission,
+      signal
+    );
+  }
+}
+
+function parseExactSnapshotRecord(
+  workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
+  raw: string,
+  launchId: string,
+  snapshotId: string
+): AgentEnvironmentPackageSnapshotReadRecord {
+  let parseFailure: unknown;
+  let hasParseFailure = false;
+  let record: AgentEnvironmentPackageSnapshotReadRecord | undefined;
+  try {
+    record = readRetainedV1(JSON.parse(raw), (value) => validateSnapshotRecord(workspaceDb, value));
+  } catch (cause) {
+    if (cause instanceof SyntaxError || cause instanceof z.ZodError || cause instanceof TypeError) {
+      parseFailure = cause;
+      hasParseFailure = true;
+    } else {
+      throw cause;
+    }
+  }
+  if (hasParseFailure) throw new AgentEnvironmentSnapshotReadError(parseFailure);
+  if (record!.launchId !== launchId || record!.snapshotId !== snapshotId) {
+    throw new Error(`Agent environment package snapshot path mismatch: ${snapshotId}`);
+  }
+  return record!;
+}
+
+async function readExactSnapshotRecordAsync(
+  workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
+  root: string,
+  path: string,
+  launchId: string,
+  snapshotId: string,
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotReadRecord> {
+  await assertCanonicalSnapshotParentsAsync(root, launchId, false);
+  const raw = await readCanonicalTextFileAsync(path, signal);
+  return parseExactSnapshotRecord(workspaceDb, raw, launchId, snapshotId);
+}
+
+async function writeSnapshotRecordAsync(
+  ownerRef: Pick<WorkspaceDb, 'workspaceId'>,
+  root: string,
+  record: AgentEnvironmentPackageSnapshotRecord,
+  admission?: SnapshotFileAdmission | SnapshotFileReservation,
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotRecord> {
+  const path = snapshotPathAtRoot(root, record.launchId, record.snapshotId);
+  const parentStatus = await assertCanonicalSnapshotParentsAsync(root, record.launchId, true);
+  if (parentStatus === 'present' && (await lstatOrNullAsync(path))) {
+    return await requireMatchingSnapshotRecordAsync(ownerRef, root, path, record, signal);
+  }
+  const serialized = `${JSON.stringify(
+    writeRetainedV1({
+      ...record,
+      snapshot: 'retainedSnapshot' in record ? record.retainedSnapshot : record.snapshot,
+    }),
+    null,
+    2
+  )}\n`;
+  const byteLength = Buffer.byteLength(serialized, 'utf8');
+  signal?.throwIfAborted();
+  const reservation = !admission
+    ? undefined
+    : 'reserveAsync' in admission
+      ? await admission.reserveAsync(
+          {
+            stagingBytes: BigInt(byteLength),
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes: 65_536n,
+          },
+          signal ? { signal } : 'ordinary'
+        )
+      : admission.consumePrepared
+        ? admission.consumePrepared(byteLength)
+        : admission;
+  try {
+    await writeCanonicalFileAtomicAsync(
+      path,
+      serialized,
+      byteLength,
+      reservation,
+      undefined,
+      'create',
+      signal
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    return await requireMatchingSnapshotRecordAsync(ownerRef, root, path, record, signal);
+  }
+  return await readExactSnapshotRecordAsync(
+    ownerRef,
+    root,
+    path,
+    record.launchId,
+    record.snapshotId,
+    signal
+  );
+}
+
+async function requireMatchingSnapshotRecordAsync(
+  ownerRef: Pick<WorkspaceDb, 'workspaceId'>,
+  root: string,
+  path: string,
+  expected: AgentEnvironmentPackageSnapshotRecord,
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotRecord> {
+  const existing = await readExactSnapshotRecordAsync(
+    ownerRef,
+    root,
+    path,
+    expected.launchId,
+    expected.snapshotId,
+    signal
+  );
+  if (
+    existing.contentDigest === expected.contentDigest &&
+    JSON.stringify(existing.retainedSnapshot) ===
+      JSON.stringify('retainedSnapshot' in expected ? expected.retainedSnapshot : expected.snapshot)
+  ) {
+    await syncCanonicalTreeAsync(path);
+    await syncCanonicalDirectoryAsync(dirname(path));
+    return existing;
+  }
+  throw new Error(`Agent environment package snapshot conflict: ${expected.snapshotId}`);
 }

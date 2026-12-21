@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setImmediate as yieldToIo } from 'node:timers/promises';
 
 /** Named digest format for bounded installed resource trees. */
 export const OPENKIT_TREE_DIGEST_FORMAT = 'openkit-tree-v1' as const;
@@ -58,6 +59,21 @@ export function hashOpenKitTreeEntries(
 ): string {
   const normalized = normalizeTreeEntries(entries, bounds);
   return hashNormalizedTree(normalized);
+}
+
+/**
+ * Hashes one already-validated bounded tree off-loop in 64 KiB slices with cooperative yields.
+ *
+ * @param entries Unordered tree entries.
+ * @param bounds Optional Skill-or-package limits.
+ * @returns `sha256:` digest identical to {@link hashOpenKitTreeEntries}.
+ */
+export async function hashOpenKitTreeEntriesAsync(
+  entries: readonly OpenKitTreeEntry[],
+  bounds: OpenKitTreeBounds = DEFAULT_BOUNDS
+): Promise<string> {
+  const normalized = normalizeTreeEntries(entries, bounds);
+  return await hashNormalizedTreeAsync(normalized);
 }
 
 /**
@@ -250,6 +266,33 @@ function hashNormalizedTree(entries: readonly OpenKitTreeEntry[]): string {
     const content = entry.kind === 0 ? Buffer.alloc(0) : (entry.content ?? Buffer.alloc(0));
     hash.update(u64(content.length));
     hash.update(content);
+  }
+  return `sha256:${hash.digest('hex')}`;
+}
+
+/**
+ * Hashes normalized entries with the exact `openkit-tree-v1` framing in 64 KiB slices with yields.
+ *
+ * @param entries Ordered validated entries.
+ * @returns `sha256:` digest.
+ */
+async function hashNormalizedTreeAsync(entries: readonly OpenKitTreeEntry[]): Promise<string> {
+  const hash = createHash('sha256');
+  hash.update(TREE_DOMAIN);
+  hash.update(Buffer.from([0]));
+  hash.update(u32(entries.length));
+  for (const entry of entries) {
+    const pathBytes = Buffer.from(entry.path, 'utf8');
+    hash.update(u32(pathBytes.length));
+    hash.update(pathBytes);
+    hash.update(Buffer.from([entry.kind]));
+    const content = entry.kind === 0 ? Buffer.alloc(0) : (entry.content ?? Buffer.alloc(0));
+    hash.update(u64(content.length));
+    for (let offset = 0; offset < content.length; offset += 65_536) {
+      hash.update(content.subarray(offset, offset + 65_536));
+      if (offset + 65_536 < content.length) await yieldToIo();
+    }
+    await yieldToIo();
   }
   return `sha256:${hash.digest('hex')}`;
 }

@@ -1,16 +1,18 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { type FileHandle, lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { crc32 } from 'node:zlib';
 import {
   createPrivateTree,
   ensureTreeDirectory,
   makePrivateTreeDirectory,
-  measureCanonicalFileDescriptor,
+  measureCanonicalFileHandleAsync,
   removePrivateTree,
   writePrivateTreeFile,
 } from '@openkit/storage';
-import { fromFdPromise, type ZipFile } from 'yauzl';
+import { fromRandomAccessReaderPromise, RandomAccessReader, type ZipFile } from 'yauzl';
 
 import type { FileStorageReservation } from './file-admission.js';
 import { ArtifactPayloadCleanupError } from './file-payload.js';
@@ -91,39 +93,70 @@ export async function stageZipSnapshot(input: {
   readonly expectedArchive?: { readonly byteLength: number; readonly contentDigest: string };
 }): Promise<StagedZipSnapshot> {
   input.budget.signal.throwIfAborted();
-  input.reservation.assertAvailable();
+  await input.reservation.assertAvailableAsync();
   const stagingParent = join(dirname(input.workspaceRoot), '.staging');
   await ensureTreeDirectory(stagingParent);
   const root = await createPrivateTree(stagingParent, 'zip-');
   const files: ZipSnapshotFile[] = [];
   const paths = new Map<string, { kind: 'file' | 'directory'; explicit: boolean }>();
   let archive: ZipFile | undefined;
-  let descriptor: number | undefined;
+  let handle: FileHandle | undefined;
+  let pendingCloseErrors: unknown[] = [];
+  const closeSources = async (): Promise<unknown[]> => {
+    const errors: unknown[] = [];
+    if (archive) {
+      const currentArchive = archive;
+      archive = undefined;
+      try {
+        currentArchive.close();
+      } catch (closeError) {
+        errors.push(closeError);
+      }
+    }
+    if (handle !== undefined) {
+      const currentHandle = handle;
+      handle = undefined;
+      try {
+        await currentHandle.close();
+      } catch (closeError) {
+        errors.push(closeError);
+      }
+    }
+    return errors;
+  };
   try {
-    descriptor = openSync(
+    handle = await open(
       input.archivePath,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
     );
-    const archiveMetadata = fstatSync(descriptor, { bigint: true });
-    if (!archiveMetadata.isFile() || archiveMetadata.nlink !== 1n)
+    const archiveMetadata = await handle.stat({ bigint: true });
+    if (
+      !archiveMetadata.isFile() ||
+      archiveMetadata.nlink !== 1n ||
+      archiveMetadata.size > BigInt(Number.MAX_SAFE_INTEGER)
+    )
       throw new Error('The ZIP source is not one regular file.');
     if (input.expectedArchive) {
-      const measured = measureCanonicalFileDescriptor(descriptor);
+      const measured = await measureCanonicalFileHandleAsync(handle, input.budget.signal);
       if (
         measured.byteLength !== input.expectedArchive.byteLength ||
         measured.contentDigest !== input.expectedArchive.contentDigest
       )
         throw new Error('The ZIP source integrity is inconsistent.');
     }
-    const sourceDescriptor = descriptor;
+    const sourceHandle = handle;
+    const totalSize = Number(archiveMetadata.size);
     input.budget.signal.throwIfAborted();
-    archive = await fromFdPromise(descriptor, {
-      autoClose: false,
-      lazyEntries: true,
-      strictFileNames: true,
-      validateEntrySizes: true,
-    });
-    descriptor = undefined; // The ZIP owner closes its descriptor from this point.
+    archive = await fromRandomAccessReaderPromise(
+      new FileHandleRandomAccessReader(sourceHandle),
+      totalSize,
+      {
+        autoClose: false,
+        lazyEntries: true,
+        strictFileNames: true,
+        validateEntrySizes: true,
+      }
+    );
     const directoryStart = zipDirectoryCursor(archive);
     // Cancellation can leave a pending central-directory read after iterator cleanup.
     archive.on('error', () => {});
@@ -200,23 +233,28 @@ export async function stageZipSnapshot(input: {
       await entries.return?.();
     }
     input.budget.signal.throwIfAborted();
-    input.reservation.assertAvailable();
-    assertZipDirectoryComplete(
-      sourceDescriptor,
-      archive,
-      directoryStart,
-      Number(archiveMetadata.size)
-    );
-    const after = fstatSync(sourceDescriptor, { bigint: true });
+    await input.reservation.assertAvailableAsync();
+    await assertZipDirectoryCompleteAsync(sourceHandle, archive, directoryStart, totalSize);
+    const after = await sourceHandle.stat({ bigint: true });
+    const selected = await lstat(input.archivePath, { bigint: true });
     if (
       after.dev !== archiveMetadata.dev ||
       after.ino !== archiveMetadata.ino ||
       after.size !== archiveMetadata.size ||
       after.nlink !== 1n ||
       after.mtimeNs !== archiveMetadata.mtimeNs ||
-      after.ctimeNs !== archiveMetadata.ctimeNs
+      after.ctimeNs !== archiveMetadata.ctimeNs ||
+      !selected.isFile() ||
+      selected.isSymbolicLink() ||
+      selected.dev !== archiveMetadata.dev ||
+      selected.ino !== archiveMetadata.ino
     )
       throw new Error('The ZIP source changed during extraction.');
+    const closeErrors = await closeSources();
+    if (closeErrors.length > 0) {
+      pendingCloseErrors = closeErrors.slice(1);
+      throw closeErrors[0];
+    }
     return {
       root,
       files,
@@ -226,15 +264,27 @@ export async function stageZipSnapshot(input: {
       remove: () => removeZipStage(root),
     };
   } catch (error) {
+    const closeErrors = [...pendingCloseErrors, ...(await closeSources())];
     try {
       await removeZipStage(root);
     } catch (cleanupError) {
-      throw new ArtifactPayloadCleanupError([error, cleanupError]);
+      const cleanupCauses =
+        cleanupError instanceof ArtifactPayloadCleanupError &&
+        cleanupError.cause instanceof AggregateError
+          ? cleanupError.cause.errors
+          : [cleanupError];
+      throw new ArtifactPayloadCleanupError([error, ...closeErrors, ...cleanupCauses], {
+        cause: cleanupError,
+      });
+    }
+    if (closeErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...closeErrors],
+        error instanceof Error ? error.message : 'ZIP staging failed.',
+        { cause: error }
+      );
     }
     throw error;
-  } finally {
-    archive?.close();
-    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -307,20 +357,66 @@ async function removeZipStage(root: string): Promise<void> {
   }
 }
 
+/** Bounded asynchronous reader backed by one held FileHandle; caller owns handle close. */
+class FileHandleRandomAccessReader extends RandomAccessReader {
+  constructor(private readonly handle: FileHandle) {
+    super();
+  }
+
+  override _readStreamForRange(start: number, end: number): Readable {
+    if (start >= end) return Readable.from([]);
+    let position = start;
+    const handle = this.handle;
+    return new Readable({
+      highWaterMark: 65_536,
+      read(size) {
+        const remaining = end - position;
+        if (remaining <= 0) {
+          this.push(null);
+          return;
+        }
+        const chunkLength = Math.min(size > 0 ? size : 65_536, remaining, 65_536);
+        const buf = Buffer.allocUnsafe(chunkLength);
+        const readAt = position;
+        position += chunkLength;
+        handle
+          .read(buf, 0, chunkLength, readAt)
+          .then(({ bytesRead }) => {
+            if (bytesRead === 0) {
+              this.destroy(new Error('The ZIP source ended unexpectedly.'));
+              return;
+            }
+            if (bytesRead < chunkLength) {
+              position = readAt + bytesRead;
+            }
+            this.push(buf.subarray(0, bytesRead));
+          })
+          .catch((error: unknown) => {
+            this.destroy(error instanceof Error ? error : new Error(String(error)));
+          });
+      },
+    });
+  }
+
+  override close(callback: (err: Error | null) => void): void {
+    callback(null);
+  }
+}
+
 /** Checks the consumed directory boundary because yauzl stops at the advertised count and ignores the directory size. This guard is specific to pinned yauzl 3.4.0; remove its cursor access only when the parser exposes an equivalent complete-directory proof. */
-function assertZipDirectoryComplete(
-  descriptor: number,
+async function assertZipDirectoryCompleteAsync(
+  handle: FileHandle,
   archive: ZipFile,
   start: number,
   fileSize: number
-): void {
+): Promise<void> {
   const end = zipDirectoryCursor(archive);
   const entries = archive.entriesRead;
   let trailer = end;
-  const signature = readZipHeader(descriptor, trailer, 4, fileSize).readUInt32LE();
+  const signature = (await readZipHeaderAsync(handle, trailer, 4, fileSize)).readUInt32LE();
   const zip64 = signature === 0x06064b50;
   if (zip64) {
-    const record = readZipHeader(descriptor, trailer, 56, fileSize);
+    const record = await readZipHeaderAsync(handle, trailer, 56, fileSize);
     const recordSize = record.readBigUInt64LE(4);
     if (
       recordSize < 44n ||
@@ -334,7 +430,7 @@ function assertZipDirectoryComplete(
     )
       throw new Error('The ZIP64 directory is inconsistent.');
     trailer = end + 12 + Number(recordSize);
-    const locator = readZipHeader(descriptor, trailer, 20, fileSize);
+    const locator = await readZipHeaderAsync(handle, trailer, 20, fileSize);
     if (
       locator.readUInt32LE(0) !== 0x07064b50 ||
       locator.readUInt32LE(4) !== 0 ||
@@ -344,7 +440,7 @@ function assertZipDirectoryComplete(
       throw new Error('The ZIP64 directory locator is inconsistent.');
     trailer += 20;
   }
-  const record = readZipHeader(descriptor, trailer, 22, fileSize);
+  const record = await readZipHeaderAsync(handle, trailer, 22, fileSize);
   if (
     record.readUInt32LE(0) !== 0x06054b50 ||
     record.readUInt16LE(4) !== 0 ||
@@ -374,13 +470,13 @@ function zipDirectoryCursor(archive: ZipFile): number {
   return cursor;
 }
 
-/** Reads at most one fixed trailer header; malformed offsets cannot allocate or read the archive body. */
-function readZipHeader(
-  descriptor: number,
+/** Reads at most one fixed trailer header asynchronously; malformed offsets cannot allocate or read the archive body. */
+async function readZipHeaderAsync(
+  handle: FileHandle,
   position: number,
   length: number,
   fileSize: number
-): Buffer {
+): Promise<Buffer> {
   if (
     !Number.isSafeInteger(fileSize) ||
     !Number.isSafeInteger(position) ||
@@ -391,9 +487,9 @@ function readZipHeader(
   const header = Buffer.alloc(length);
   let offset = 0;
   while (offset < length) {
-    const bytes = readSync(descriptor, header, offset, length - offset, position + offset);
-    if (!bytes) throw new Error('The ZIP directory is truncated.');
-    offset += bytes;
+    const { bytesRead } = await handle.read(header, offset, length - offset, position + offset);
+    if (!bytesRead) throw new Error('The ZIP directory is truncated.');
+    offset += bytesRead;
   }
   return header;
 }

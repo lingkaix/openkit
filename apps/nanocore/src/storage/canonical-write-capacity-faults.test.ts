@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { withCanonicalFileWriteAdmission, writeFileAtomic } from './canonical-write-capacity.js';
+import {
+  withCanonicalFileWriteAdmission,
+  writeFileAtomic,
+  writeFileAtomicAsync,
+} from './canonical-write-capacity.js';
 import { appendCanonicalTextFile } from './workspace-file-records.js';
 
 vi.mock('node:fs', async (original) => {
@@ -76,4 +80,85 @@ it('retains an incomplete append and its unused capacity under the existing reco
   ).toThrow('Synthetic append failure.');
   expect(readFileSync(f.target, 'utf8')).toBe('prior\nn');
   expect(() => f.admission.reserve(writes)).toThrow('capacity');
+});
+
+it('enforces explicit async write admission across overlapping calls and refuses oversized writes', async () => {
+  const f = fixture();
+  const second = join(f.root, 'second');
+
+  let firstHeld!: () => void;
+  const reachedHold = new Promise<void>((resolve) => {
+    firstHeld = resolve;
+  });
+  let releaseHold!: () => void;
+  const waitHold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+
+  const realReserveAsync = f.admission.reserveAsync.bind(f.admission);
+  let heldOnce = false;
+  vi.spyOn(f.admission, 'reserveAsync').mockImplementation(async (w, opts) => {
+    const reservation = await realReserveAsync(w, opts);
+    if (!heldOnce) {
+      heldOnce = true;
+      const realAssert = reservation.assertAvailableAsync.bind(reservation);
+      return {
+        ...reservation,
+        assertAvailableAsync: async () => {
+          firstHeld();
+          await waitHold;
+          return realAssert();
+        },
+      };
+    }
+    return reservation;
+  });
+
+  const firstWrite = writeFileAtomicAsync(f.target, 'new', { admission: f.admission });
+  void firstWrite.catch(() => {});
+  await reachedHold;
+
+  // While the first explicit reservation is held, a concurrent write must fail capacity admission.
+  await expect(
+    writeFileAtomicAsync(second, 'abc', { admission: f.admission, publication: 'create' })
+  ).rejects.toMatchObject({ code: 'storage_capacity_unavailable' });
+
+  releaseHold();
+  await expect(firstWrite).resolves.toBeUndefined();
+  expect(readFileSync(f.target, 'utf8')).toBe('new');
+
+  // After the first reservation releases, retrying the second write succeeds.
+  await expect(
+    writeFileAtomicAsync(second, 'abc', { admission: f.admission, publication: 'create' })
+  ).resolves.toBeUndefined();
+  expect(readFileSync(second, 'utf8')).toBe('abc');
+
+  // An oversized write exceeding available headroom is refused without touching disk.
+  await expect(
+    writeFileAtomicAsync(join(f.root, 'oversized'), 'abcd', {
+      admission: f.admission,
+      publication: 'create',
+    })
+  ).rejects.toMatchObject({ code: 'storage_capacity_unavailable' });
+});
+
+it('B1: reads option properties before reserving capacity so a getter failure leaks zero reservation', async () => {
+  const f = fixture();
+  const reserveSpy = vi.spyOn(f.admission, 'reserveAsync');
+  const failingOptions: {
+    admission: typeof f.admission;
+    mode?: number;
+  } = {
+    admission: f.admission,
+    get mode(): number {
+      throw new Error('Synthetic option getter failure.');
+    },
+  };
+
+  await expect(writeFileAtomicAsync(f.target, 'new', failingOptions)).rejects.toThrow(
+    'Synthetic option getter failure.'
+  );
+  expect(reserveSpy).not.toHaveBeenCalled();
+  const reservation = f.admission.reserve(writes);
+  reservation.release();
 });
