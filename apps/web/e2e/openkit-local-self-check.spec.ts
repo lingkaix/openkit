@@ -368,10 +368,12 @@ async function startTaskTurn(page: Page, threadId: string, input: string): Promi
     expect(snapshot.status).toBe('completed');
     expect(snapshot.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
     expect(
-      await page.getByText('Which summary tone should the simulator use?').count()
+      await page.getByRole('feed').getByText('Which summary tone should the simulator use?').count()
     ).toBeGreaterThan(0);
   }).toPass({ timeout: 15_000 });
-  await expect(page.getByText('Which summary tone should the simulator use?')).toBeVisible();
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toBeVisible();
   await expect(page.getByText("Couldn't send that message. Try again.")).toHaveCount(0);
   const turn = await getJson<{ status: string; contextPackageDigest: string | null }>(
     '/api/app/operations/turn.read',
@@ -833,12 +835,16 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   );
   // The answer response precedes the separate canonical Item refresh on a shared test host.
   await expect(page.getByText('You answered')).toHaveCount(1, { timeout: 15_000 });
-  await expect(page.getByText('Which summary tone should the simulator use?')).toHaveCount(0);
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toHaveCount(0);
 
   await waitForAnswerTurn(threadId, beforeAnswer);
   await stack.restartCore();
   await startTaskTurn(page, threadId, 'Use the exact queued second release revision.');
-  await expect(page.getByText('Which summary tone should the simulator use?')).toBeVisible();
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toBeVisible();
   await page.getByRole('textbox', { name: 'Tone' }).fill('Concise');
   const beforeSecondAnswer = await threadTurnIds(threadId);
   const secondAnswerResponse = page.waitForResponse(isQuestionAnswerResponse);
@@ -849,7 +855,9 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     `Second worker user-input response ${secondAnswer.status()}: ${await secondAnswer.text()}`
   ).toBe(true);
   await expect(page.getByText('You answered')).toHaveCount(2, { timeout: 15_000 });
-  await expect(page.getByText('Which summary tone should the simulator use?')).toHaveCount(0);
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toHaveCount(0);
 
   try {
     await waitForAnswerTurn(threadId, beforeSecondAnswer);
