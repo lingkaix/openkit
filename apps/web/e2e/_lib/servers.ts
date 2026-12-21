@@ -1,7 +1,16 @@
 import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { accessSync, constants, lstatSync, statSync } from 'node:fs';
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -490,17 +499,32 @@ async function bootstrapOwner(stack: IsolatedWebStack, owner: ServerBootstrapOwn
 /** One in-flight kernel build. A later stack waits for it instead of starting another. */
 let retrievalKernelPreflight: Promise<void> | null = null;
 
+const RETRIEVAL_KERNEL_EXECUTABLE_ENV = 'OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE';
+const RETRIEVAL_KERNEL_NO_BUILD_ENV = 'OPENKIT_RETRIEVAL_KERNEL_NO_BUILD';
+const PACKAGED_RETRIEVAL_KERNEL = '/usr/local/bin/retrieval-kernel';
+
 /**
  * The executable NanoCore resolves: a packaged binary, otherwise the workspace
  * debug build from `pnpm --filter @openkit/retrieval-kernel build`.
  */
-function retrievalKernelCandidates(): string[] {
-  return ['/usr/local/bin/retrieval-kernel', join(repoRoot, 'target', 'debug', 'retrieval-kernel')];
+function retrievalKernelCandidates(root = repoRoot): string[] {
+  return [PACKAGED_RETRIEVAL_KERNEL, join(root, 'target', 'debug', 'retrieval-kernel')];
+}
+
+/** True when the path is an executable regular file or a symlink to one. */
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** True when NanoCore can spawn the retrieval executable. */
-async function retrievalKernelReady(): Promise<boolean> {
-  for (const candidate of retrievalKernelCandidates()) {
+async function retrievalKernelReady(root = repoRoot): Promise<boolean> {
+  for (const candidate of retrievalKernelCandidates(root)) {
     try {
       await access(candidate);
       return true;
@@ -512,18 +536,69 @@ async function retrievalKernelReady(): Promise<boolean> {
 }
 
 /**
+ * Places an explicit retrieval executable where NanoCore already looks.
+ * NanoCore does not read OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE.
+ */
+async function adoptExplicitRetrievalKernel(explicit: string, root: string): Promise<void> {
+  const resolved = resolve(explicit);
+  if (!isExecutableFile(resolved)) {
+    throw new Error(
+      `${RETRIEVAL_KERNEL_EXECUTABLE_ENV} is set to ${resolved}, which is not an executable retrieval kernel. Isolated e2e cannot start.`
+    );
+  }
+  if (isExecutableFile(PACKAGED_RETRIEVAL_KERNEL)) return;
+  const workspaceBinary = join(root, 'target', 'debug', 'retrieval-kernel');
+  if (resolved === workspaceBinary || isExecutableFile(workspaceBinary)) return;
+  await mkdir(join(root, 'target', 'debug'), { recursive: true });
+  try {
+    await symlink(resolved, workspaceBinary);
+  } catch (error) {
+    if (
+      error !== null &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'EEXIST' &&
+      isExecutableFile(workspaceBinary)
+    )
+      return;
+    throw error;
+  }
+}
+
+function retrievalKernelNoBuild(env: NodeJS.ProcessEnv): boolean {
+  const value = env[RETRIEVAL_KERNEL_NO_BUILD_ENV];
+  return value === '1' || value === 'true';
+}
+
+/**
  * Builds the retrieval kernel once when isolated e2e has no executable.
  * A missing kernel makes task.start return 409 recovery_required.
  *
  * @throws {Error} When the existing package build fails or still produces no executable.
  */
-async function assertRetrievalKernel(): Promise<void> {
-  if (await retrievalKernelReady()) return;
+export async function assertRetrievalKernel({
+  root = repoRoot,
+  env = process.env,
+}: {
+  root?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<void> {
+  const explicit = env[RETRIEVAL_KERNEL_EXECUTABLE_ENV]?.trim();
+  if (explicit) {
+    await adoptExplicitRetrievalKernel(explicit, root);
+    return;
+  }
+  if (await retrievalKernelReady(root)) return;
+  if (retrievalKernelNoBuild(env)) {
+    throw new Error(
+      `Retrieval kernel executable is missing and ${RETRIEVAL_KERNEL_NO_BUILD_ENV} is set. Set ${RETRIEVAL_KERNEL_EXECUTABLE_ENV} to an executable retrieval-kernel path. Isolated e2e cannot start.`
+    );
+  }
   retrievalKernelPreflight ??= buildRetrievalKernel().finally(() => {
     retrievalKernelPreflight = null;
   });
   await retrievalKernelPreflight;
-  if (await retrievalKernelReady()) return;
+  if (await retrievalKernelReady(root)) return;
   throw new Error(
     'Retrieval kernel executable is missing after `pnpm --filter @openkit/retrieval-kernel build`. Isolated e2e cannot start.'
   );

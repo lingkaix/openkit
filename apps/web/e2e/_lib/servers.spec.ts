@@ -3,6 +3,7 @@
 import childProcess, { type ChildProcess, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   existsSync,
   promises as fsPromises,
@@ -11,6 +12,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -24,7 +26,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './capture-fence.js';
 import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
-import { assertNanoCoreBuilt, startIsolatedWebStack } from './servers.js';
+import { assertNanoCoreBuilt, assertRetrievalKernel, startIsolatedWebStack } from './servers.js';
 
 const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
 
@@ -397,6 +399,75 @@ test('accepts a recorded build in a Git-free copy nested inside an unrelated rep
       assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: nestedCopy })
     ).resolves.toBeUndefined();
   } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('uses an explicit retrieval kernel executable without starting a build', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-explicit-'));
+  const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+  const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+  try {
+    const explicit = join(root, 'provided-retrieval-kernel');
+    writeFileSync(explicit, '#!/bin/sh\nexit 0\n');
+    chmodSync(explicit, 0o755);
+    process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = explicit;
+    process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
+    await expect(assertRetrievalKernel({ root })).resolves.toBeUndefined();
+    expect(existsSync(join(root, 'target', 'debug', 'retrieval-kernel'))).toBe(true);
+  } finally {
+    if (previousExecutable === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = previousExecutable;
+    if (previousNoBuild === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = previousNoBuild;
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts a pre-existing retrieval kernel link', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-link-'));
+  const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+  const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+  try {
+    const explicit = join(root, 'provided-retrieval-kernel');
+    const linked = join(root, 'target', 'debug', 'retrieval-kernel');
+    writeFileSync(explicit, '#!/bin/sh\nexit 0\n');
+    chmodSync(explicit, 0o755);
+    mkdirSync(join(root, 'target', 'debug'), { recursive: true });
+    symlinkSync(explicit, linked);
+    process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = explicit;
+    process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
+    await expect(assertRetrievalKernel({ root })).resolves.toBeUndefined();
+    expect(existsSync(linked)).toBe(true);
+  } finally {
+    if (previousExecutable === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = previousExecutable;
+    if (previousNoBuild === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = previousNoBuild;
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('refuses a missing retrieval kernel in no-build mode with the path to provide', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-nobuild-'));
+  const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+  const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+  try {
+    delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+    process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
+    const failure = await assertRetrievalKernel({ root }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE');
+    expect((failure as Error).message).toContain('OPENKIT_RETRIEVAL_KERNEL_NO_BUILD');
+    expect(existsSync(join(root, 'target', 'debug', 'retrieval-kernel'))).toBe(false);
+  } finally {
+    if (previousExecutable === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = previousExecutable;
+    if (previousNoBuild === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = previousNoBuild;
     rmSync(root, { force: true, recursive: true });
   }
 });
