@@ -308,6 +308,7 @@ export async function admitOperation(
         ? accessTokenActor(token)
         : { kind: 'user' as const, id: entry.actor.userId };
   let scope: AdmittedOperationScope;
+  let isCurrentUserAuthorized: (() => boolean) | undefined;
   // Initial admission and later checks await the same denied-call publication before refusing.
   const assertExposureAvailable = async () => {
     if (
@@ -367,20 +368,20 @@ export async function admitOperation(
   let resolvedLineage: AdmittedOperationContext['resolvedLineage'];
   let mutationWorkspaceId: string | undefined;
   switch (definition.scope.kind) {
-    case 'user':
-      if (
-        entry.kind !== 'public' ||
-        !coreDb ||
-        !isCanonicalUserOperationAuthorized(
+    case 'user': {
+      if (entry.kind !== 'public' || !coreDb) throw denied();
+      const { actor } = entry;
+      isCurrentUserAuthorized = () =>
+        isCanonicalUserOperationAuthorized(
           coreDb,
-          entry.actor,
+          actor,
           definition.policyOperation,
           memory === 'create'
-        )
-      )
-        throw denied();
+        );
+      if (!isCurrentUserAuthorized()) throw denied();
       scope = { kind: 'user' };
       break;
+    }
     case 'server':
       if (entry.kind !== 'public') throw denied();
       if (!coreDb && entry.actor.kind !== 'local')
@@ -790,6 +791,7 @@ export async function admitOperation(
       ? { authentication: auditAuthenticationFromActor(entry.actor) }
       : {}),
     scope,
+    ...(isCurrentUserAuthorized && { isCurrentUserAuthorized }),
     delivery: entry.kind === 'public' ? (entry.delivery ?? 'human') : 'model',
     ...(resolvedLineage ? { resolvedLineage } : {}),
     observeSuccessStatus: (status) => {

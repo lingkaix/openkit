@@ -37,13 +37,13 @@ import {
 } from './session';
 
 /** Full-viewport account-state frame shown before the product shell is admitted. */
-function AccountFrame({ children }: { children: ReactNode }) {
+export function AccountFrame({ children }: { children: ReactNode }) {
   return (
     <main
       aria-label="Account access"
       className="flex min-h-dvh items-center justify-center bg-canvas px-6 py-8 text-fg"
     >
-      <div className="w-full max-w-sm">{children}</div>
+      <div className="min-w-0 w-full max-w-sm">{children}</div>
     </main>
   );
 }
@@ -60,10 +60,16 @@ function AccountChecking() {
 }
 
 /** Retryable protected-read failure that never guesses an authentication state. */
-function AccountReadFailure({ retry }: { retry: () => void }) {
+function AccountReadFailure({
+  retry,
+  message = "Couldn't check account access.",
+}: {
+  retry: () => void;
+  message?: string | undefined;
+}) {
   return (
     <AccountFrame>
-      <InlineAlert message="Couldn't check account access." onRetry={retry} />
+      <InlineAlert message={message} onRetry={retry} />
     </AccountFrame>
   );
 }
@@ -76,9 +82,11 @@ function AccountReadFailure({ retry }: { retry: () => void }) {
 export function AccountBoundary({
   children,
   registration = false,
+  readFailureMessage,
 }: {
   children: ReactNode;
   registration?: boolean;
+  readFailureMessage?: string | undefined;
 }) {
   const queryClient = useQueryClient();
   const admission = useAccountAdmission();
@@ -96,6 +104,7 @@ export function AccountBoundary({
   if (admission.isError) {
     return (
       <AccountReadFailure
+        message={readFailureMessage}
         retry={() => {
           void queryClient.resetQueries({ queryKey: accountAdmissionKey, exact: true });
         }}

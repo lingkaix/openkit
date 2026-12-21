@@ -67,7 +67,11 @@ import {
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
-import { nativeProductScope } from './storage/workspace-file-records.js';
+import {
+  nativeProductScope,
+  type WorkspaceProductProjectionInput,
+  type WorkspaceProductProjectionResult,
+} from './storage/workspace-file-records.js';
 import {
   accessDenied,
   CORE_RECEIPT_OWNER,
@@ -147,6 +151,66 @@ function parseWorkspaceInvitationCode(request: {
     throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
   }
   return code;
+}
+
+/** Reads verified Workspace metadata and bounded product projections on the Storage Read Worker (MT-05). */
+export async function readWorkspaceProductProjectionAsync(
+  dependencies: { store: FsStore; coreDb: CoreDb | undefined },
+  dataRoot: string,
+  input: WorkspaceProductProjectionInput
+): Promise<Extract<WorkspaceProductProjectionResult, { readonly kind: 'ready' }>> {
+  const { store, coreDb } = dependencies;
+  store.assertWorkspacePublicationAcknowledged(input.workspaceId);
+  const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    input.workspaceId,
+    'workspace.product-projection',
+    input
+  );
+  if (
+    (reply.state === 'unavailable' && reply.reason === 'missing') ||
+    (reply.state === 'value' && reply.value.kind === 'missing')
+  ) {
+    if (coreDb && getWorkspaceRegistryLifecycleFact(coreDb, input.workspaceId)) {
+      refuseMissingWorkspaceDatabase(dataRoot, store, input.workspaceId);
+    }
+    throw new StoreRecordNotFoundError(`Workspace not found: ${input.workspaceId}`);
+  }
+  if (reply.state !== 'value' || reply.value.kind !== 'ready') {
+    throw new Error(`Workspace product projection is unavailable (${reply.state}).`);
+  }
+  return reply.value;
+}
+
+function inviterCanManage(coreDb: CoreDb, invitation: WorkspaceInvitation) {
+  return currentWorkspaceAuthority(
+    coreDb,
+    invitation.workspaceId,
+    { kind: 'user', id: invitation.inviterUserId },
+    'membership.manage',
+    true,
+    undefined,
+    { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
+  );
+}
+
+/** Reject every unavailable offer before fetching either display name. */
+function eligibleOffer(coreDb: CoreDb, codeDigest: string, userId: string, workspaceId?: string) {
+  const offer = getWorkspaceInvitationByCodeDigest(coreDb, codeDigest, workspaceId);
+  if (
+    offer?.effectiveStatus !== 'pending' ||
+    (offer.inviteeUserId !== null && offer.inviteeUserId !== userId) ||
+    getControlStoreWorkerClient().isWorkspaceLifecycleClosed(coreDb.dataRoot, offer.workspaceId) ||
+    !inviterCanManage(coreDb, offer)
+  )
+    throw accessDenied();
+  return offer;
+}
+
+/** Display names can be absent or contain contact details. Neither case permits an ID fallback. */
+function invitationName(name: string | null | undefined, id: string) {
+  const text = name?.trim();
+  return text && text !== id && !text.includes('@') ? text : null;
 }
 
 /** Runs one Workspace-owned sharing command with in-flight collapse while delegating durable receipt authority to the Workspace DB transaction on the Storage Worker. */
@@ -231,19 +295,7 @@ async function executeCoreSharingRaw(
   await recheck?.();
   if (snapshot.command === 'workspace.invitation.accept') {
     const current = getWorkspaceInvitation(coreDb, snapshot.invitationId);
-    if (
-      !current ||
-      (current.effectiveStatus === 'pending' &&
-        !currentWorkspaceAuthority(
-          coreDb,
-          current.workspaceId,
-          { kind: 'user', id: current.inviterUserId },
-          'membership.manage',
-          true,
-          undefined,
-          { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
-        ))
-    )
+    if (!current || (current.effectiveStatus === 'pending' && !inviterCanManage(coreDb, current)))
       throw accessDenied();
   }
   const prepared = ControlCoreSharingSchema.parse({
@@ -414,6 +466,49 @@ export function createWorkspaceSharingOperationImplementations(
           store,
         });
         return WorkspaceInvitationMutationResponseSchema.parse(created);
+      } catch (error) {
+        throwSharingError(error);
+      }
+    },
+
+    'workspace.invitation-preview': async (value, context) => {
+      try {
+        const coreDb = requireCoreDb(input.coreDb);
+        const store = input.store!;
+        const actor = publicOperationActor(context);
+        const { userId } = actor;
+        const codeDigest = hashWorkspaceInvitationCode(value.code);
+        const { workspaceId } = await withWorkerWorkspaceMembership(
+          coreDb,
+          { mode: 'all', codeDigest },
+          () => eligibleOffer(coreDb, codeDigest, userId)
+        );
+        const { metadata } = await readWorkspaceProductProjectionAsync(
+          { coreDb, store },
+          coreDb.dataRoot,
+          { mode: 'metadata', workspaceId }
+        );
+        if (metadata.kind === 'personal' || metadata.status !== 'active') throw accessDenied();
+        // The offer or the session can change while the metadata read is in flight.
+        await context.recheckAdmission?.();
+        return await withWorkerWorkspaceMembership(
+          coreDb,
+          { mode: 'workspace', workspaceId, actor, codeDigest, memberUserIds: [userId] },
+          () => {
+            // Decide caller and offer together after the last worker wait.
+            if (!context.isCurrentUserAuthorized?.()) throw accessDenied();
+            const offer = eligibleOffer(coreDb, codeDigest, userId, workspaceId);
+            const inviter = lookupCanonicalUser(coreDb, { targetUserId: offer.inviterUserId });
+            return {
+              workspaceName: invitationName(metadata.name, workspaceId),
+              inviterName: invitationName(inviter?.displayName, offer.inviterUserId),
+              membershipStatus: getWorkspaceMember(coreDb, workspaceId, userId)?.status ?? null,
+              ...(offer.inviteeUserId === userId && {
+                addressedInvitation: { invitationId: offer.invitationId, revision: offer.revision },
+              }),
+            };
+          }
+        );
       } catch (error) {
         throwSharingError(error);
       }

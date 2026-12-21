@@ -54,6 +54,7 @@ export interface KeyedMembershipFixture {
         | 'workspace.member-list'
         | 'workspace.invitation-list'
         | 'workspace.invitation-create'
+        | 'workspace.invitation-preview'
         | 'workspace.my-invitation-accept'
         | 'workspace.my-invitation-decline'
         | 'workspace.member-remove'
@@ -68,7 +69,9 @@ export interface KeyedMembershipFixture {
  * Production Main-thread fixture without any registered synchronous membership reader so every
  * public keyed read exercises `withWorkerWorkspaceMembership` and `runWithWorkspaceMembershipContext`.
  */
-export async function createKeyedMembershipFixture(): Promise<KeyedMembershipFixture> {
+export async function createKeyedMembershipFixture(
+  callerExpiresAt?: Date
+): Promise<KeyedMembershipFixture> {
   if (hasRegisteredWorkspaceMembershipReader()) {
     throw new Error('Production Main-thread fixture must not register a synchronous reader.');
   }
@@ -112,7 +115,12 @@ export async function createKeyedMembershipFixture(): Promise<KeyedMembershipFix
   const outsiderUserId = outsiderSignup.user.id;
 
   const ownerSession = await authContext.internalAdapter.createSession(ownerUserId);
-  const callerSession = await authContext.internalAdapter.createSession(callerUserId);
+  const callerSession = await authContext.internalAdapter.createSession(
+    callerUserId,
+    false,
+    callerExpiresAt && { expiresAt: callerExpiresAt },
+    !!callerExpiresAt
+  );
   const otherMemberSession = await authContext.internalAdapter.createSession(otherMemberUserId);
 
   const ownerActor: Actor = { kind: 'session', userId: ownerUserId, sessionId: ownerSession!.id };
@@ -151,6 +159,7 @@ export async function createKeyedMembershipFixture(): Promise<KeyedMembershipFix
       'workspace.member-list': sharingOps['workspace.member-list'],
       'workspace.invitation-list': sharingOps['workspace.invitation-list'],
       'workspace.invitation-create': sharingOps['workspace.invitation-create'],
+      'workspace.invitation-preview': sharingOps['workspace.invitation-preview'],
       'workspace.my-invitation-accept': sharingOps['workspace.my-invitation-accept'],
       'workspace.my-invitation-decline': sharingOps['workspace.my-invitation-decline'],
       'workspace.member-remove': sharingOps['workspace.member-remove'],

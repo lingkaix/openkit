@@ -149,6 +149,64 @@ afterAll(async () => {
   await shutdownControlStoreWorkerClient();
 });
 
+it.each(['current', 'expired'])(
+  'A-POL-23 and A-POL-27 decide preview when the final offer read returns with session status %s',
+  async (state) => {
+    const expires = Date.now() + 60 * 60 * 1000;
+    const fixture = await createKeyedMembershipFixture(new Date(expires));
+    try {
+      const workspace = await fixture.createSharedWorkspace('Field studies');
+      const { inviteLink, invitation } = await fixture.invoke(
+        'workspace.invitation-create',
+        {
+          workspaceId: workspace.id,
+          requestId: randomUUID(),
+          delivery: 'link',
+          inviteeEmail: fixture.callerEmail,
+          expiresAt: new Date(expires + 60 * 60 * 1000).toISOString(),
+        },
+        { kind: 'public', actor: fixture.ownerActor }
+      );
+      const code = inviteLink!.split('=')[1]!;
+      const outcome = await invokeDuringMidLoadWorkspaceQuery(
+        workspace.id,
+        () =>
+          fixture.invoke(
+            'workspace.invitation-preview',
+            { code },
+            { kind: 'public', actor: fixture.callerActor }
+          ),
+        async () => {
+          // The offer stays pending on both sides of the session's exact expiry.
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.setSystemTime(state === 'expired' ? expires : expires - 1);
+        }
+      );
+      if (state === 'expired') {
+        expect(outcome.ok).toBe(false);
+        if (outcome.ok) return;
+        expect(outcome.status).toBe(401);
+        expect(outcome.code).toBe('core.auth.unauthenticated');
+        expect(JSON.stringify(outcome.error)).not.toMatch(
+          /workspaceName|inviterName|membershipStatus|addressedInvitation/
+        );
+      } else {
+        expect(expectOperationSuccess(outcome)).toMatchObject({
+          workspaceName: workspace.name,
+          membershipStatus: null,
+          addressedInvitation: {
+            invitationId: invitation.invitationId,
+            revision: invitation.revision,
+          },
+        });
+      }
+    } finally {
+      vi.useRealTimers();
+      await fixture.dispose();
+    }
+  }
+);
+
 // Owner: docs/core/policy.md (current user authority per effect), plan row fix-web-p2-1216.
 describe('FIX-WEB-P2 witness 3 (keyed reads during concurrent membership changes)', () => {
   it('(a1) keeps attention.list for personal Workspace P succeeding during mid-load invitation accept for W', async () => {

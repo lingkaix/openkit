@@ -1,5 +1,6 @@
 import {
   ApiErrorSchema,
+  InvitationIdSchema,
   RequestIdSchema,
   WorkspaceIdSchema,
   WorkspaceRecordSchema,
@@ -12,6 +13,8 @@ import {
   WorkspaceBackupIdSchema,
   WorkspaceInvitationSchema,
   WorkspaceMemberSchema,
+  WorkspaceMembershipStatusSchema,
+  WorkspaceRevisionSchema,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -70,6 +73,19 @@ export const ListWorkspaceMembersResponseSchema = z
 export const ListWorkspaceInvitationsResponseSchema = z
   .object({ items: z.array(WorkspaceInvitationSchema) })
   .strict();
+
+/** Only the addressee gets the reference for the existing decline operation. */
+export const WorkspaceInvitationPreviewResponseSchema = z.strictObject({
+  workspaceName: z.string().min(1).nullable(),
+  inviterName: z.string().min(1).nullable(),
+  membershipStatus: WorkspaceMembershipStatusSchema.nullable(),
+  addressedInvitation: z
+    .strictObject({
+      invitationId: InvitationIdSchema,
+      revision: WorkspaceRevisionSchema,
+    })
+    .optional(),
+});
 
 /** Response returned after one invitation mutation. */
 export const WorkspaceInvitationMutationResponseSchema = z

@@ -357,6 +357,7 @@ export function entryClasses({
     if (decisions.has(operationId)) classes.push(['decision', human]);
     if (
       operationId === 'workspace.my-invitation-accept' ||
+      operationId === 'workspace.invitation-preview' ||
       operationId === 'workspace.invitation-redeem'
     ) {
       // The invitation owner independently verifies the exact invitee or one-time link for User credentials.

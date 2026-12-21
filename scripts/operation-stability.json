@@ -1575,6 +1575,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "workspace.invitation-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.invitation-redeem": {
       "stability": "release-coupled",
       "state": "active"

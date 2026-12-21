@@ -84,6 +84,8 @@ export type AdmittedOperationContext = Exclude<
   readonly authentication?: AuditEvent['authentication'];
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */
   readonly recheckAdmission?: () => Promise<void>;
+  /** Re-evaluates the bound User policy synchronously against the current authority snapshot. */
+  readonly isCurrentUserAuthorized?: () => boolean;
   readonly scope: AdmittedOperationScope;
   readonly resolvedLineage?: {
     readonly workspaceId: string;

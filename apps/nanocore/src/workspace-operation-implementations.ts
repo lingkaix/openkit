@@ -36,10 +36,7 @@ import {
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
-import type {
-  WorkspaceProductProjectionInput,
-  WorkspaceProductProjectionResult,
-} from './storage/workspace-file-records.js';
+import type { WorkspaceProductProjectionInput } from './storage/workspace-file-records.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import {
   quickChatWorkspaceIdForUser,
@@ -49,11 +46,10 @@ import {
   publishWorkspaceOwnerMembership,
   reserveWorkspaceOwnerMembership,
 } from './workspace-membership.js';
-import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
 import {
   readAuthorizedWorkspaceRelation,
   readAuthorizedWorkspaces,
-  refuseMissingWorkspaceDatabase,
+  readWorkspaceProductProjectionAsync,
 } from './workspace-sharing-operations.js';
 
 /** Existing persistence and receipt owners used by Workspace commands. */
@@ -82,35 +78,6 @@ function notebookTarget(
       requestActor: actor,
     },
   };
-}
-
-/** Reads verified Workspace metadata and bounded product projections on the Storage Read Worker (MT-05). */
-async function readWorkspaceProductProjectionAsync(
-  dependencies: WorkspaceCommandDependencies,
-  dataRoot: string,
-  input: WorkspaceProductProjectionInput
-): Promise<Extract<WorkspaceProductProjectionResult, { readonly kind: 'ready' }>> {
-  const { store, coreDb } = dependencies;
-  store.assertWorkspacePublicationAcknowledged(input.workspaceId);
-  const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
-    dataRoot,
-    input.workspaceId,
-    'workspace.product-projection',
-    input
-  );
-  if (
-    (reply.state === 'unavailable' && reply.reason === 'missing') ||
-    (reply.state === 'value' && reply.value.kind === 'missing')
-  ) {
-    if (coreDb && getWorkspaceRegistryLifecycleFact(coreDb, input.workspaceId)) {
-      refuseMissingWorkspaceDatabase(dataRoot, store, input.workspaceId);
-    }
-    throw new StoreRecordNotFoundError(`Workspace not found: ${input.workspaceId}`);
-  }
-  if (reply.state !== 'value' || reply.value.kind !== 'ready') {
-    throw new Error(`Workspace product projection is unavailable (${reply.state}).`);
-  }
-  return reply.value;
 }
 
 function buildViewerProjectionInput(

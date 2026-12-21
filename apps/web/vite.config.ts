@@ -94,6 +94,8 @@ export default defineConfig({
     },
   },
   server: {
+    // Vite injects development scripts before the document's referrer policy.
+    headers: { 'Referrer-Policy': 'strict-origin' },
     // Isolated e2e must not open a Vite HMR websocket: Chromium reports
     // ERR_NETWORK_CHANGED for in-flight modules when that socket connects.
     ...(process.env.OPENKIT_WEB_E2E === '1'

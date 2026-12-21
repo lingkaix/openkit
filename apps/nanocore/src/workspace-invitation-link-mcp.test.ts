@@ -209,6 +209,56 @@ async function createInvitationLinkFixture() {
 }
 
 describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
+  it('A-IDN-20 previews the same offer over MCP and Web without deciding it or granting membership', async () => {
+    const f = await createInvitationLinkFixture();
+    const { inviteLink } = await f.ownerSessionClient['workspace.invitation-create']({
+      delivery: 'link',
+      workspaceId: f.workspaceA.id,
+    });
+    const code = inviteLink!.split('=')[1]!;
+    const preview = await f.mcpRead('workspace.invitation-preview', { code }, f.inviteeToken.token);
+    expect(preview.isError).toBe(false);
+    expect(preview.data).toEqual({
+      workspaceName: 'Shared Hub A',
+      inviterName: 'Owner Member',
+      membershipStatus: null,
+    });
+    expect(OPERATION_DEFINITIONS['workspace.invitation-preview'].inputSensitivity).toBe(
+      'secret stdin'
+    );
+    const web = await f.app.request(
+      ...operationRequest(
+        'workspace.invitation-preview',
+        { code },
+        {
+          headers: { 'x-test-session-user': f.inviteeId },
+        }
+      )
+    );
+    expect(web.status).toBe(200);
+    expect(web.headers.get('cache-control')).toBe('no-store');
+    expect(await web.json()).toEqual(preview.data);
+    expect(await f.ownerSessionClient['workspace.invitation-preview']({ code })).toMatchObject({
+      membershipStatus: 'active',
+    });
+    const scoped = await f.mcpRead(
+      'workspace.invitation-preview',
+      { code },
+      f.ownerWorkspaceToken.token
+    );
+    expect(scoped.isError).toBe(true);
+    expect(JSON.stringify(listServerAuditEvents(f.coreDb)).includes(code)).toBe(false);
+    const redeemed = await f.mcpOperation(
+      'workspace.invitation-redeem',
+      { code, requestId: randomUUID() },
+      f.inviteeToken.token
+    );
+    expect(redeemed.isError).toBe(false);
+    expect(
+      (await f.mcpRead('workspace.invitation-preview', { code }, f.inviteeToken.token)).isError
+    ).toBe(true);
+  });
+
   it('lets a member with membership.manage create a one-time link, refuses callers without it, preserves one-time secret hygiene, and admits the redeeming invitee', async () => {
     const f = await createInvitationLinkFixture();
     expect(OPERATION_DEFINITIONS['workspace.invitation-create'].returnsOneTimeSecret).toBe(false);
@@ -479,6 +529,12 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
         .map((item) => item.userId);
     };
 
+    const preview = (link: string, credential = f.outsiderToken.token) =>
+      f.mcpRead('workspace.invitation-preview', { code: link.split('=')[1] }, credential);
+    const unavailable = await preview(`code=${randomUUID()}`);
+    expect(unavailable.isError).toBe(true);
+    expect(unavailable.data).toMatchObject({ code: 'workspace_access_denied' });
+
     // 1. Expired link.
     const shortExpiry = new Date(Date.now() + 200).toISOString();
     const expiredCreate = await f.mcpOperation(
@@ -494,6 +550,7 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
     expect(expiredCreate.isError).toBeFalsy();
     const expiredLink = (expiredCreate.data as { inviteLink: string }).inviteLink;
     await wait(300);
+    expect(await preview(expiredLink)).toEqual(unavailable);
     const expiredRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
       { requestId: randomUUID(), link: expiredLink },
@@ -525,6 +582,7 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
       f.ownerToken.token
     );
     expect(revoked.isError).toBeFalsy();
+    expect(await preview(revocableData.inviteLink)).toEqual(unavailable);
     const revokedRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
       { requestId: randomUUID(), link: revocableData.inviteLink },
@@ -576,6 +634,7 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
     );
     expect(targetedCreate.isError).toBeFalsy();
     const targetedLink = (targetedCreate.data as { inviteLink: string }).inviteLink;
+    expect(await preview(targetedLink)).toEqual(unavailable);
     const wrongInviteeRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
       { requestId: randomUUID(), link: targetedLink },
@@ -587,6 +646,16 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
     });
     expect(await listMemberUserIds(f.workspaceA.id)).toEqual([f.ownerId]);
 
+    const { invitation } = targetedCreate.data as {
+      invitation: { invitationId: string; revision: number };
+    };
+    expect((await preview(targetedLink, f.inviteeToken.token)).data).toEqual({
+      workspaceName: 'Shared Hub A',
+      inviterName: 'Owner Member',
+      membershipStatus: null,
+      addressedInvitation: { invitationId: invitation.invitationId, revision: invitation.revision },
+    });
+
     // Intended invitee CAN redeem the targeted link.
     const intendedRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
@@ -597,6 +666,7 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
     expect(await listMemberUserIds(f.workspaceA.id)).toEqual([f.inviteeId, f.ownerId].sort());
 
     // 6. Already used link (outsider tries to reuse the already-redeemed link).
+    expect(await preview(targetedLink)).toEqual(unavailable);
     const usedRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
       { requestId: randomUUID(), link: targetedLink },
@@ -625,6 +695,7 @@ describe('Workspace invitation links through /mcp (HUB-U1-1221)', () => {
       requestId: randomUUID(),
     });
     expect(removed.member.status).toBe('removed');
+    expect(await preview(secondMemberLink)).toEqual(unavailable);
     const revokedInviterRedeem = await f.mcpOperation(
       'workspace.invitation-redeem',
       { requestId: randomUUID(), link: secondMemberLink },

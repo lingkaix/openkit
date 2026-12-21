@@ -118,6 +118,7 @@
     "workspace.my-invitation-accept": "release-coupled",
     "workspace.my-invitation-decline": "release-coupled",
     "workspace.invitation-revoke": "release-coupled",
+    "workspace.invitation-preview": "release-coupled",
     "workspace.invitation-redeem": "release-coupled",
     "workspace.member-remove": "release-coupled",
     "workspace.leave": "release-coupled",
@@ -6208,6 +6209,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.invitation-revoke.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.invitation-preview": {
+      "post": {
+        "operationId": "workspace.invitation-preview",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Preview an eligible Workspace invitation without joining.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.invitation-preview.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview an eligible Workspace invitation without joining.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.invitation-preview.output"
                 }
               }
             }
@@ -52159,6 +52210,88 @@
         },
         "required": [
           "invitation"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.invitation-preview.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.invitation-preview.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inviterName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "membershipStatus": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "active",
+                  "removed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "addressedInvitation": {
+            "type": "object",
+            "properties": {
+              "invitationId": {
+                "type": "string",
+                "pattern": "^inv_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "revision": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "invitationId",
+              "revision"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "workspaceName",
+          "inviterName",
+          "membershipStatus"
         ],
         "additionalProperties": false
       },
@@ -191585,5 +191718,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:d103b30f96ab6d3dc131db30f98b2ddb7f4f7931a46f02e294f48f5e3067c15d"
+  "x-openkit-source-digest": "sha256:0ba513a5f33e86bb22d85876c22fc5f9586a9af5eb1aa3df901e05760f5366b6"
 }
