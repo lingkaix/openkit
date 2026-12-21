@@ -1542,7 +1542,11 @@ describe('Worker environment operations', () => {
       requestId: '00000000-0000-4000-8000-000000000006',
       storageRef: fixture.binding.storageRef,
     } as const;
-    const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
+    // A dequeue pause lets the independent reservation run past the earlier command.
+    // Hold the shared Native writer inside that command until the Core token expires.
+    const pause = arm((s) =>
+      s.pauseWorkerAt('after-lock-before-handler', { operation: 'nanohost-owner' })
+    );
     const purge = observe(operations.purge({ actor, workspaceId: fixture.workspaceId }, input));
     try {
       await within(reserving.promise);
