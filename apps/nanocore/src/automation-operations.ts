@@ -4,7 +4,11 @@ import type {
 } from '@openkit/app-api-schemas';
 import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js';
 import { isThreadIdVisible } from './auth/thread-visibility.js';
-import { AutomationMutationError, AutomationRecordNotFoundError } from './lib/automation-store.js';
+import {
+  AutomationMutationError,
+  AutomationRecordNotFoundError,
+  AutomationScheduleUnavailableError,
+} from './lib/automation-store.js';
 import { StoreRecordNotFoundError } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type OperationImplementations, publicOperationActor } from './operation-contract.js';
@@ -21,19 +25,35 @@ export function createAutomationOperationImplementations(
     'automation.list': async (_input, context) => {
       const workspaceIds =
         context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : [];
-      requireWorkspaceRecords(workspaceIds);
-      return {
-        items: await store.listAuthorizedAutomations(workspaceIds),
-      };
+      // Authorization has already selected these Workspaces. Refuse a held fence
+      // before metadata reads; the store repeats the lease check before OPEN.
+      try {
+        store.refuseFencedScheduleRead(workspaceIds);
+        requireWorkspaceRecords(workspaceIds);
+        return {
+          items: await store.listAuthorizedAutomations(workspaceIds),
+        };
+      } catch (error) {
+        if (error instanceof AutomationScheduleUnavailableError)
+          throw new OperationError('unavailable', error.message, 503, { cause: error });
+        throw error;
+      }
     },
     'automation.history': async (input, context) => {
       await requireAdmittedSchedule(input.automationId, context);
-      const history = await store.listHistory(
-        input.automationId,
-        input.limit,
-        input.before,
-        context.resolvedLineage!.workspaceId
-      );
+      let history: Awaited<ReturnType<typeof store.listHistory>>;
+      try {
+        history = await store.listHistory(
+          input.automationId,
+          input.limit,
+          input.before,
+          context.resolvedLineage!.workspaceId
+        );
+      } catch (error) {
+        if (error instanceof AutomationScheduleUnavailableError)
+          throw new OperationError('unavailable', error.message, 503, { cause: error });
+        throw error;
+      }
       const items: AutomationHistoryResponse['items'] = history.items.map((entry) => {
         if (entry.kind === 'expired-range') return entry;
         const {

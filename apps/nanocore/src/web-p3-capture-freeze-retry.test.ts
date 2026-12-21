@@ -1,10 +1,15 @@
+import { resolve } from 'node:path';
 import { WorkspaceFreezeRefusalSchema } from '@openkit/app-api-schemas';
 import { afterAll, describe, expect, it } from 'vitest';
 import { captureRetryContext } from './auth/capture-retry-context.js';
+import { hasRegisteredWorkspaceMembershipReader } from './auth/workspace-membership-context.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { workspaceDbPath } from './storage/fs-layout.js';
+import { getRegisteredWorkspaceProductReader } from './storage/main-read-handles.js';
+import { operationRequest } from './test-support/operation-request.js';
 import { createCaptureFreezeHttpFixture } from './test-support/web-p3-capture-freeze-fixture.js';
 
 interface Deferred {
@@ -209,6 +214,74 @@ describe('WEB-P3 witness (row 77: capture-freeze retry headers during tryFreezeW
       } finally {
         await fixture2.dispose();
       }
+    } finally {
+      await fixture.dispose();
+    }
+  });
+});
+
+describe('automation.list during a held capture', () => {
+  it('does not open a Main Workspace reader for a cold fenced list', async () => {
+    const fixture = await createCaptureFreezeHttpFixture();
+    try {
+      expect(hasRegisteredWorkspaceMembershipReader()).toBe(false);
+      const threadResponse = await fixture.postThreadCreate();
+      expect(threadResponse.status, await threadResponse.clone().text()).toBe(200);
+      const threadId = ((await threadResponse.json()) as { id: string }).id;
+      const created = await fixture.app.request(
+        ...operationRequest('automation.create', {
+          workspaceId: fixture.workspaceId,
+          name: 'Held schedule',
+          intervalSeconds: 60,
+          threadId,
+          prompt: 'Work',
+        })
+      );
+      expect(created.status, await created.clone().text()).toBe(201);
+      const automationId = ((await created.json()) as { id: string }).id;
+      const list = () => fixture.app.request(...operationRequest('automation.list', {}));
+      const before = await list();
+      expect(before.status, await before.clone().text()).toBe(200);
+      const beforeBody = await before.json();
+      expect(beforeBody).toMatchObject({ items: [{ id: automationId }] });
+
+      const client = getControlStoreWorkerClient();
+      const workspaceFile = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
+      await client.close(`workspace:${workspaceFile}`);
+      const mainReader = () => getRegisteredWorkspaceProductReader(resolve(workspaceFile));
+      expect(mainReader()).toBeUndefined();
+
+      let resolveBlockers = () => {};
+      const blockers = new Promise<void>((resolveBlockersPromise) => {
+        resolveBlockers = resolveBlockersPromise;
+      });
+      const freezePromise = client.tryFreezeWorkspace(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        async () => {
+          await blockers;
+          return [];
+        }
+      );
+      try {
+        expect(client.isWorkspaceMutationClosed(fixture.dataRoot, fixture.workspaceId)).toBe(true);
+        const during = await list();
+        expect(during.status, await during.clone().text()).toBe(503);
+        await expect(during.json()).resolves.toMatchObject({
+          code: 'unavailable',
+          message: 'Workspace schedules are temporarily unavailable.',
+        });
+        expect(mainReader()).toBeUndefined();
+        expect(client.isWorkspaceMutationClosed(fixture.dataRoot, fixture.workspaceId)).toBe(true);
+      } finally {
+        resolveBlockers();
+        const freeze = await freezePromise;
+        if (freeze.status === 'frozen') freeze.release();
+      }
+
+      const after = await list();
+      expect(after.status, await after.clone().text()).toBe(200);
+      expect(await after.json()).toEqual(beforeBody);
     } finally {
       await fixture.dispose();
     }

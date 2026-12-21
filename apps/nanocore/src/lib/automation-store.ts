@@ -24,6 +24,14 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 
 export { AutomationMutationError, AutomationRecordNotFoundError };
 
+/** A fenced schedule read cannot run until capture releases the Workspace. */
+export class AutomationScheduleUnavailableError extends Error {
+  constructor() {
+    super('Workspace schedules are temporarily unavailable.');
+    this.name = 'AutomationScheduleUnavailableError';
+  }
+}
+
 type Auth = {
   readonly actor: Actor;
   readonly authentication: AuditEvent['authentication'];
@@ -62,7 +70,13 @@ export class AutomationStore {
     const { dataRoot } = this.coreDb;
     const client = getControlStoreWorkerClient();
     const release = enterWorkspaceMutationGate(client, dataRoot, workspaceId);
-    if (!release) throw new AutomationMutationError('Workspace mutations are fenced.');
+    if (!release) {
+      // Final lease check. The fence stays closed, so this read never opens the Workspace.
+      // Lineage and mutations keep their existing refusal.
+      if (command.action === 'list' || command.action === 'history')
+        throw new AutomationScheduleUnavailableError();
+      throw new AutomationMutationError('Workspace mutations are fenced.');
+    }
     try {
       const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
       const database = `workspace:${scope.path}`;
@@ -134,6 +148,16 @@ export class AutomationStore {
     const lineage = await this.getAutomationLineage(id);
     if (!lineage) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
     return lineage.workspaceId;
+  }
+  /** Refuses a held capture before any Workspace metadata read. Does not take the lease. */
+  refuseFencedScheduleRead(workspaceIds: readonly string[]): void {
+    const client = getControlStoreWorkerClient();
+    if (
+      workspaceIds.some((workspaceId) =>
+        client.isWorkspaceMutationClosed(this.coreDb.dataRoot, workspaceId)
+      )
+    )
+      throw new AutomationScheduleUnavailableError();
   }
   async listAuthorizedAutomations(workspaceIds: readonly string[]) {
     const ids = new Set(workspaceIds);
