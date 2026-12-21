@@ -4322,7 +4322,11 @@ export function reserveCoreIdleCleanupInDb(
         settlementMetaPatch:
           expectedKind === 'release'
             ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
-            : { stopMode: 'idle' },
+            : {
+                stopMode: 'idle',
+                bridgeCloseObligationRegistered: true,
+                deleteObligationRegistered: true,
+              },
       },
       desiredBridge.buildObligationHooks(
         db,

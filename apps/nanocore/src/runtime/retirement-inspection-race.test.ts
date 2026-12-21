@@ -17,7 +17,10 @@ import {
 import { FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
@@ -86,7 +89,8 @@ const POLL_BODY = { schemaVersion: 2, releaseIdentity: TEST_WORKER_RELEASE_IDENT
 
 interface V2ObserverHooks {
   onSubscribe?: () => void;
-  onReadDesiredObject?: (objectKey: string) => void;
+  onReadDesiredObject?: (objectKey: string, result: unknown) => Promise<void> | void;
+  onReadSnapshot?: (query: string, result: unknown) => Promise<void> | void;
 }
 
 /** Event-driven harness with real Core, Native, SessionDispatch, ObjectExchange, and HTTP/2 peer (zero sleeps). */
@@ -146,7 +150,10 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
             'objectKey' in params &&
             typeof (params as { objectKey?: unknown }).objectKey === 'string'
           ) {
-            v2Hooks.onReadDesiredObject?.((params as { objectKey: string }).objectKey);
+            await v2Hooks.onReadDesiredObject?.(
+              (params as { objectKey: string }).objectKey,
+              result
+            );
           }
           return result;
         },
@@ -160,6 +167,18 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
       onHarnessActivity?.();
       return result;
     };
+  if (v2Hooks?.onReadSnapshot) {
+    const origReadSnapshot = rawStorage.value.owner.readSnapshot;
+    const onReadSnapshot = v2Hooks.onReadSnapshot;
+    (rawStorage.value.owner as { readSnapshot: typeof origReadSnapshot }).readSnapshot = (async (
+      query: Parameters<typeof origReadSnapshot>[0],
+      params: Parameters<typeof origReadSnapshot>[1]
+    ) => {
+      const result = await origReadSnapshot.call(rawStorage.value.owner, query, params);
+      await onReadSnapshot(String(query), result);
+      return result;
+    }) as typeof origReadSnapshot;
+  }
   const storage = v2Hooks
     ? { state: 'ready' as const, value: { ...rawStorage.value, v2: wrappedV2 } }
     : rawStorage;
@@ -583,11 +602,19 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
 }
 
 /** Drives one real sibling Turn through eviction and stops as soon as the sibling's own image.acquire is emitted. */
-async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-before-forget') {
+async function runSiblingEvictionOrder(
+  order: 'forget-before-verify' | 'verify-before-forget' | 'early-exact-stop'
+) {
+  const isEarlyExactStop = order === 'early-exact-stop';
   const waiterParked = Promise.withResolvers<void>();
+  const absentSnapshotEntered = Promise.withResolvers<void>();
+  const releaseAbsentSnapshot = Promise.withResolvers<void>();
   let targetInspectId: string | undefined;
+  let targetIncarnationId: string | undefined;
   let sawInspectRead = false;
   let retirementWaiterSubscribed = false;
+  let peerReading = false;
+  let heldAbsentRead = false;
 
   const v2Hooks: V2ObserverHooks | undefined =
     order === 'verify-before-forget'
@@ -606,10 +633,40 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
             }
           },
         }
-      : undefined;
+      : isEarlyExactStop
+        ? {
+            // A1 snapshot gate: hold the first committed Absent snapshot returned to the
+            // bridge caller (works on both base :10067 and post-fix closeSandboxBridge),
+            // leaving Sync and peer reads unblocked.
+            async onReadDesiredObject(objectKey, result) {
+              if (
+                heldAbsentRead ||
+                peerReading ||
+                !targetIncarnationId ||
+                objectKey !== targetIncarnationId
+              ) {
+                return;
+              }
+              const observed = result as {
+                state?: string;
+                value?: { kind?: string; want?: string } | null;
+              };
+              if (
+                observed?.state === 'value' &&
+                observed.value?.kind === 'sandbox' &&
+                observed.value?.want === 'absent'
+              ) {
+                heldAbsentRead = true;
+                absentSnapshotEntered.resolve();
+                await releaseAbsentSnapshot.promise;
+              }
+            },
+          }
+        : undefined;
 
   const f = await setupPredecessorFixture(order, v2Hooks);
   targetInspectId = f.inspectRequestId;
+  targetIncarnationId = f.incarnationId;
   try {
     const exchange = f.nanoHostSessionDispatch.objectExchange!;
     const runStorageEntered = Promise.withResolvers<void>();
@@ -651,8 +708,16 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
       const idleRegistered = sandboxRow?.settlementMeta?.idleDeleteReceiptRequired === true ? 1 : 0;
       return `${desiredSet.revision}:${desiredSet.records.length}:${idleRegistered}`;
     };
+    const readDesiredForPeer = async (objectId: string) => {
+      peerReading = true;
+      try {
+        return await exchange.readDesiredObject(f.targetId, objectId);
+      } finally {
+        peerReading = false;
+      }
+    };
     const hasIdleDeleteRegistered = async () => {
-      const sandboxRow = await exchange.readDesiredObject(f.targetId, f.incarnationId);
+      const sandboxRow = await readDesiredForPeer(f.incarnationId);
       return sandboxRow?.settlementMeta?.idleDeleteReceiptRequired === true;
     };
     const kickEvictionPump = (force = false) => {
@@ -714,7 +779,15 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
                     },
                   ]);
                 }
-                if (!(await hasIdleDeleteRegistered())) continue;
+                if (isEarlyExactStop) {
+                  // Wait until the bridge caller has read the committed want='absent' snapshot
+                  // and is held before resuming, then settle exact_stop while no idle-delete
+                  // obligation is registered yet.
+                  await absentSnapshotEntered.promise;
+                  expect(await hasIdleDeleteRegistered()).toBe(false);
+                } else if (!(await hasIdleDeleteRegistered())) {
+                  continue;
+                }
                 sandboxDeleteServed = true;
                 await f.host.exchange([
                   {
@@ -736,6 +809,24 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
                     },
                   },
                 ]);
+                if (isEarlyExactStop) {
+                  const forgottenRow = await readDesiredForPeer(f.incarnationId);
+                  expect(forgottenRow).toMatchObject({
+                    want: 'forget',
+                    lastStatus: expect.objectContaining({ phase: 'absent' }),
+                  });
+                  const attachedBeforeInspect = await readAdmittedNanoHostNamed(
+                    f.coreDb,
+                    'nanohost.storage-binding-by-ref',
+                    { storageRef: f.volume.storageRef }
+                  );
+                  expect(attachedBeforeInspect).toMatchObject({
+                    storageRef: f.volume.storageRef,
+                    state: 'attached',
+                    attachmentGeneration: f.volume.attachmentGeneration,
+                  });
+                  releaseAbsentSnapshot.resolve();
+                }
                 // Stop auto-exchanging once sandbox.delete is served so storage.inspect Syncs are strictly barrier-controlled.
                 stopPump = true;
                 return;
@@ -846,7 +937,24 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
       }
     };
 
-    if (order === 'forget-before-verify') {
+    if (isEarlyExactStop) {
+      const inspectAdmitted = Promise.withResolvers<void>();
+      const checkInspectAdmitted = async () => {
+        const row = await exchange.readDesiredObject(f.targetId, f.inspectRequestId);
+        if (row?.kind === 'storage' && row.want === 'run') inspectAdmitted.resolve();
+      };
+      const unsubInspect = f.storage.value.v2!.subscribeCoreCommits(() => {
+        void checkInspectAdmitted();
+      });
+      try {
+        void checkInspectAdmitted();
+        await awaitBarrierOrEarlyExit('storageInspectAdmitted', inspectAdmitted.promise);
+      } finally {
+        unsubInspect();
+      }
+      if (pumpError) throw pumpError;
+      await serveRetirementInspection();
+    } else if (order === 'forget-before-verify') {
       await awaitBarrierOrEarlyExit('runStorageEntered', runStorageEntered.promise);
       if (pumpError) throw pumpError;
       await serveRetirementInspection();
@@ -979,6 +1087,887 @@ async function runSiblingEvictionOrder(order: 'forget-before-verify' | 'verify-b
       unsubEviction();
     }
   } finally {
+    releaseAbsentSnapshot.resolve();
+    await f.cleanup();
+  }
+}
+
+/** 15c (C2): empty writerObservation before idle-delete registration holds want=absent and attached binding until matching detachment and inspection complete release. */
+async function runIdleEmptyWriterControl() {
+  const absentSnapshotEntered = Promise.withResolvers<void>();
+  const releaseAbsentSnapshot = Promise.withResolvers<void>();
+  let targetIncarnationId: string | undefined;
+  let peerReading = false;
+  let heldAbsentRead = false;
+
+  const f = await setupPredecessorFixture('15c-empty-writer', {
+    // C2 snapshot gate: hold the first committed Absent snapshot returned to the bridge caller
+    // until the empty exact_stop readback completes, guaranteeing pre-registration ordering.
+    async onReadDesiredObject(objectKey, result) {
+      if (
+        heldAbsentRead ||
+        peerReading ||
+        !targetIncarnationId ||
+        objectKey !== targetIncarnationId
+      ) {
+        return;
+      }
+      const observed = result as {
+        state?: string;
+        value?: { kind?: string; want?: string } | null;
+      };
+      if (
+        observed?.state === 'value' &&
+        observed.value?.kind === 'sandbox' &&
+        observed.value?.want === 'absent'
+      ) {
+        heldAbsentRead = true;
+        absentSnapshotEntered.resolve();
+        await releaseAbsentSnapshot.promise;
+      }
+    },
+  });
+  targetIncarnationId = f.incarnationId;
+  try {
+    const exchange = f.nanoHostSessionDispatch.objectExchange!;
+    const readDesiredForPeer = async (objectId: string) => {
+      peerReading = true;
+      try {
+        return await exchange.readDesiredObject(f.targetId, objectId);
+      } finally {
+        peerReading = false;
+      }
+    };
+    const backend = (f.runtime.turnExecutor as WorkerGovernanceTurnExecutor)
+      .executionBackend as unknown as {
+      durableBackendSessionIdentity(
+        row: typeof f.creatorRun
+      ): WorkerGovernanceBackendSessionIdentity;
+    };
+    const identity = backend.durableBackendSessionIdentity(f.creatorRun);
+
+    const preExistingDesired = await exchange.readDesiredSet(f.targetId);
+    const preExistingImageIds = new Set(
+      preExistingDesired.records
+        .filter((record) => record.kind === 'image')
+        .map((record) => record.objectId)
+    );
+
+    const siblingAttemptId = testEntityId('attempt', 'race-sib-15c');
+    const siblingEntry = await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue:race-sib-15c',
+      requestId: testEntityId('tu', 'race-sib-req-15c').slice(3),
+      requestedAgentId: f.siblingManifest.id,
+      workspaceId: f.siblingWorkspaceId,
+      threadId: f.siblingThreadId,
+      turnId: testEntityId('tu', 'race-sib-15c'),
+      text: 'Sibling turn 15c',
+      triggerActor: { kind: 'user', id: f.userId },
+    });
+    await publishFactoryAdmission(f.store, siblingEntry);
+
+    // Event-driven peer: serves session.close, workspace.collect, releasing bridge.close, and
+    // immediately delivers an EMPTY writerObservation exact_stop BEFORE idle-delete registers.
+    const emptyStopDelivered = Promise.withResolvers<void>();
+    const answered = new Set<string>();
+    let bridgeCloseServed = false;
+    let pumpActive = false;
+    let pumpDirty = false;
+    let lastFp = '';
+    let stopPump = false;
+    let pumpError: unknown;
+    const readFp = async () => {
+      const set = await exchange.readDesiredSet(f.targetId);
+      return `${set.revision}:${set.records.length}`;
+    };
+    const kickPump = (force = false) => {
+      if (stopPump) return;
+      if (pumpActive) {
+        pumpDirty = true;
+        return;
+      }
+      pumpActive = true;
+      void (async () => {
+        try {
+          do {
+            pumpDirty = false;
+            if (stopPump) return;
+            if (!force && (await readFp()) === lastFp) return;
+            force = false;
+            lastFp = await readFp();
+            await f.host.exchange();
+            for (const object of [...f.host.desired]) {
+              if (
+                object.kind === 'transfer' &&
+                object.want === 'run' &&
+                object.spec.operation === 'collect' &&
+                !answered.has(object.id)
+              ) {
+                answered.add(object.id);
+                await f.host.exchange([
+                  {
+                    id: object.id,
+                    kind: 'transfer',
+                    phase: 'succeeded',
+                    attempt: 1,
+                    result: { requestId: object.id, outcome: 'no_new_head', unstable: false },
+                  },
+                ]);
+                continue;
+              }
+              if (
+                object.kind === 'sandbox' &&
+                object.id === f.incarnationId &&
+                object.want === 'absent' &&
+                !bridgeCloseServed
+              ) {
+                bridgeCloseServed = true;
+                // Wait until the bridge caller is held on its committed want='absent' snapshot so it
+                // cannot advance to sandbox.delete before the empty exact_stop commits and is read back.
+                await absentSnapshotEntered.promise;
+                const beforeEmpty = await readDesiredForPeer(f.incarnationId);
+                expect(beforeEmpty).toMatchObject({
+                  want: 'absent',
+                  settlementMeta: expect.objectContaining({
+                    stopMode: 'idle',
+                    bridgeCloseObligationRegistered: true,
+                    deleteObligationRegistered: true,
+                  }),
+                });
+                expect(beforeEmpty?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
+                await f.host.exchange([
+                  {
+                    id: f.incarnationId,
+                    kind: 'sandbox',
+                    phase: 'releasing',
+                    attempt: 1,
+                    step: 'bridge.close',
+                    startedAtMs: 0,
+                    deadlineMs: 0,
+                  },
+                ]);
+                // Deliver exact_stop with EMPTY writerObservation strictly before idle-delete registration.
+                await f.host.exchange([
+                  {
+                    id: f.incarnationId,
+                    kind: 'sandbox',
+                    phase: 'absent',
+                    proof: {
+                      kind: 'exact_stop',
+                      sandboxId: f.incarnationId,
+                      incarnationId: f.incarnationId,
+                      originPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+                      observingPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+                      writerObservation: {},
+                    },
+                  },
+                ]);
+                const afterEmpty = await readDesiredForPeer(f.incarnationId);
+                expect(afterEmpty).toMatchObject({
+                  want: 'absent',
+                  lastStatus: expect.objectContaining({ phase: 'absent' }),
+                  settlementMeta: expect.objectContaining({
+                    stopMode: 'idle',
+                    deleteObligationRegistered: true,
+                  }),
+                });
+                expect(afterEmpty?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
+                expect(
+                  await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+                    storageRef: f.volume.storageRef,
+                  })
+                ).toMatchObject({
+                  storageRef: f.volume.storageRef,
+                  state: 'attached',
+                  attachmentGeneration: f.volume.attachmentGeneration,
+                });
+                releaseAbsentSnapshot.resolve();
+                stopPump = true;
+                emptyStopDelivered.resolve();
+                return;
+              }
+            }
+            if (!stopPump) {
+              for (;;) {
+                const reply = await f.host.harnessPoll(f.bindings, POLL_BODY);
+                if (reply.status !== 200) break;
+                const command = JSON.parse(reply.body) as TestHarnessCommand;
+                if (command.operation === 'session.close') {
+                  await f.host.settleHarness(f.bindings, command, {
+                    childState: 'absent',
+                    privateState: 'absent',
+                    state: 'closed',
+                  });
+                }
+              }
+            }
+            if (!stopPump && (await readFp()) !== lastFp) pumpDirty = true;
+          } while (pumpDirty && !stopPump);
+        } catch (error) {
+          pumpError = error;
+          emptyStopDelivered.reject(error);
+        } finally {
+          pumpActive = false;
+        }
+      })();
+    };
+
+    const unsubPump = f.storage.value.v2!.subscribeCoreCommits(() => kickPump(false));
+    f.setOnHarnessActivity(() => {
+      if (!stopPump) kickPump(true);
+    });
+    const siblingDispatch1 = runSchedulerDispatchLoop({
+      coreDb: f.coreDb,
+      store: f.store,
+      turnExecutor: f.runtime.turnExecutor,
+      executionBackend: (f.runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend!,
+      ...f.configManager.current(),
+      maxDispatches: 1,
+      createAttemptId: () => siblingAttemptId,
+      createLaunchId: () => testEntityId('launch', 'race-sib-15c-1'),
+    });
+    kickPump(true);
+    try {
+      await emptyStopDelivered.promise;
+    } finally {
+      stopPump = true;
+      f.setOnHarnessActivity(undefined);
+      unsubPump();
+    }
+    if (pumpError) throw pumpError;
+
+    // C2: deleteObligationRegistered=true holds want='absent' (no early Forget) and volume stays attached.
+    expect(await exchange.readDesiredObject(f.targetId, f.incarnationId)).toMatchObject({
+      want: 'absent',
+      settlementMeta: expect.objectContaining({
+        stopMode: 'idle',
+        deleteObligationRegistered: true,
+      }),
+    });
+    expect(
+      await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: f.volume.storageRef,
+      })
+    ).toMatchObject({
+      storageRef: f.volume.storageRef,
+      state: 'attached',
+      attachmentGeneration: f.volume.attachmentGeneration,
+    });
+
+    // Wait for idle-delete registration + sibling dispatch #1 to settle without releasing the slot.
+    const idleDeleteRegistered = Promise.withResolvers<void>();
+    const checkIdleDelete = async () => {
+      const row = await exchange.readDesiredObject(f.targetId, f.incarnationId);
+      if (row?.settlementMeta?.idleDeleteReceiptRequired === true) idleDeleteRegistered.resolve();
+    };
+    const unsubIdle = f.storage.value.v2!.subscribeCoreCommits(() => {
+      void checkIdleDelete();
+    });
+    try {
+      void checkIdleDelete();
+      await idleDeleteRegistered.promise;
+    } finally {
+      unsubIdle();
+    }
+    const dispatch1Outcome = await siblingDispatch1.then(
+      (result) => ({ kind: 'dispatched' as const, result }),
+      (error) => ({ kind: 'rejected' as const, error })
+    );
+    if (dispatch1Outcome.kind === 'dispatched') {
+      expect(dispatch1Outcome.result.startedTurns).toHaveLength(0);
+    } else {
+      expect(dispatch1Outcome.error).toMatchObject({ status: 409, code: 'recovery_required' });
+    }
+
+    // Still no premature Forget, no binding release, and no storage.inspect under empty writerObservation.
+    expect(await exchange.readDesiredObject(f.targetId, f.incarnationId)).toMatchObject({
+      want: 'absent',
+      settlementMeta: expect.objectContaining({
+        stopMode: 'idle',
+        deleteObligationRegistered: true,
+        idleDeleteReceiptRequired: true,
+      }),
+    });
+    expect(
+      await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: f.volume.storageRef,
+      })
+    ).toMatchObject({
+      storageRef: f.volume.storageRef,
+      state: 'attached',
+      attachmentGeneration: f.volume.attachmentGeneration,
+    });
+    expect(await exchange.readDesiredObject(f.targetId, f.inspectRequestId)).toBeNull();
+
+    // Deliver matching detached writerObservation -> desired-object-decide.ts:2301-2306 completes the proof.
+    await f.host.exchange([
+      {
+        id: f.incarnationId,
+        kind: 'sandbox',
+        phase: 'absent',
+        proof: {
+          kind: 'exact_stop',
+          sandboxId: f.incarnationId,
+          incarnationId: f.incarnationId,
+          originPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+          observingPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+          writerObservation: {
+            state: 'detached',
+            storageRef: f.volume.storageRef,
+            scopeDigest: f.volume.scopeDigest,
+            attachmentGeneration: f.volume.attachmentGeneration,
+          },
+        },
+      },
+    ]);
+
+    // Reconciler now admits storage.inspect, Host serves inspection, binding releases to idle, outbox pumps to Forget.
+    const inspectAdmitted = Promise.withResolvers<void>();
+    const checkInspect = async () => {
+      const row = await exchange.readDesiredObject(f.targetId, f.inspectRequestId);
+      if (row?.kind === 'storage' && row.want === 'run') inspectAdmitted.resolve();
+    };
+    const unsubInspect = f.storage.value.v2!.subscribeCoreCommits(() => {
+      void checkInspect();
+    });
+    const reconciling = f.runtime.executionReconciler.reconcileIdleCleanup(identity);
+    try {
+      void checkInspect();
+      await inspectAdmitted.promise;
+    } finally {
+      unsubInspect();
+    }
+    await f.host.exchange();
+    await f.host.exchange([
+      {
+        id: f.inspectRequestId,
+        kind: 'storage',
+        phase: 'succeeded',
+        attempt: 1,
+        result: stockReleasedWriterInspection(
+          {
+            kind: 'storage.inspect',
+            requestId: f.inspectRequestId,
+            input: {
+              storageRef: f.volume.storageRef,
+              attachmentGeneration: f.volume.attachmentGeneration,
+            },
+          },
+          f.volume
+        ),
+      },
+    ]);
+    await reconciling;
+
+    expect(await exchange.readDesiredObject(f.targetId, f.incarnationId)).toMatchObject({
+      want: 'forget',
+    });
+    expect(
+      await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: f.volume.storageRef,
+      })
+    ).toMatchObject({
+      storageRef: f.volume.storageRef,
+      state: 'idle',
+      attachmentGeneration: f.volume.attachmentGeneration,
+    });
+    const predecessorSandbox = await readAdmittedNanoHostNamed(
+      f.coreDb,
+      'nanohost.durable-sandbox',
+      [f.creatorRun.packageSnapshotId, f.incarnationId]
+    );
+    expect(predecessorSandbox?.durableSandbox).toMatchObject({ lifecycleState: 'stopped' });
+
+    // Confirm the released slot admits a sibling Turn and emits its own image.acquire.
+    const siblingEntry2 = await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue:race-sib-15c-2',
+      requestId: testEntityId('tu', 'race-sib-req-15c-2').slice(3),
+      requestedAgentId: f.siblingManifest.id,
+      workspaceId: f.siblingWorkspaceId,
+      threadId: f.siblingThreadId,
+      turnId: testEntityId('tu', 'race-sib-15c-2'),
+      text: 'Sibling turn 15c after release',
+      triggerActor: { kind: 'user', id: f.userId },
+    });
+    await publishFactoryAdmission(f.store, siblingEntry2);
+    const siblingImageIssued = Promise.withResolvers<string>();
+    const checkSiblingImg = async () => {
+      const desiredSet = await exchange.readDesiredSet(f.targetId);
+      const imageObj = desiredSet.objects.find(
+        (obj) =>
+          obj.kind === 'image' &&
+          obj.want === 'run' &&
+          obj.spec.operation === 'acquire' &&
+          obj.spec.imageReference === IMAGE_DIGEST &&
+          !preExistingImageIds.has(obj.id)
+      );
+      if (imageObj) siblingImageIssued.resolve(imageObj.id);
+    };
+    const unsubImg = f.storage.value.v2!.subscribeCoreCommits(() => {
+      void checkSiblingImg();
+    });
+    const siblingDispatch2 = runSchedulerDispatchLoop({
+      coreDb: f.coreDb,
+      store: f.store,
+      turnExecutor: f.runtime.turnExecutor,
+      executionBackend: (f.runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend!,
+      ...f.configManager.current(),
+      maxDispatches: 1,
+      createAttemptId: () => testEntityId('attempt', 'race-sib-15c-2'),
+      createLaunchId: () => testEntityId('launch', 'race-sib-15c-2'),
+    }).then(
+      (result) => ({ kind: 'dispatched' as const, result }),
+      (error) => ({ kind: 'rejected' as const, error })
+    );
+    try {
+      void checkSiblingImg();
+      const issuedId = await siblingImageIssued.promise;
+      await f.host.exchange();
+      await f.host.exchange([
+        {
+          id: issuedId,
+          kind: 'image',
+          phase: 'failed',
+          attempt: 1,
+          cause: 'effect_failed',
+          residue: 'none',
+        },
+      ]);
+      await siblingDispatch2;
+    } finally {
+      unsubImg();
+    }
+  } finally {
+    releaseAbsentSnapshot.resolve();
+    await f.cleanup();
+  }
+}
+
+/** 15d (C1): tests both real delivery windows of idle sandbox.delete via the actual sibling eviction caller and reconciler. */
+async function runIdleDeleteDeliveryWindowControl(window: 'window-a' | 'window-b') {
+  const retainedReadEntered = Promise.withResolvers<void>();
+  const releaseRetainedRead = Promise.withResolvers<void>();
+  const stopSandboxEntered = Promise.withResolvers<void>();
+  const releaseStopSandbox = Promise.withResolvers<void>();
+  let armedRetainedGate = false;
+  let heldRetainedRead = false;
+
+  const f = await setupPredecessorFixture(
+    `15d-${window}`,
+    window === 'window-a'
+      ? {
+          async onReadSnapshot(query, result) {
+            if (!armedRetainedGate || heldRetainedRead || query !== 'nanohost.core-idle-retained') {
+              return;
+            }
+            const observed = result as { state?: string; value?: unknown };
+            if (observed?.state === 'ready' && observed.value === null) {
+              heldRetainedRead = true;
+              retainedReadEntered.resolve();
+              await releaseRetainedRead.promise;
+            }
+          },
+        }
+      : undefined
+  );
+  try {
+    const exchange = f.nanoHostSessionDispatch.objectExchange!;
+    const owner = f.storage.value.owner;
+    const backend = (f.runtime.turnExecutor as WorkerGovernanceTurnExecutor)
+      .executionBackend as unknown as {
+      durableBackendSessionIdentity(
+        row: typeof f.creatorRun
+      ): WorkerGovernanceBackendSessionIdentity;
+    };
+    const identity = backend.durableBackendSessionIdentity(f.creatorRun);
+    const originalDelete = createNanoHostEffectRequest(
+      f.creator,
+      f.creatorRun.attemptId,
+      'sandbox.delete',
+      { attemptId: f.creatorRun.attemptId, sandboxId: f.incarnationId }
+    );
+    const preExistingDesired = await exchange.readDesiredSet(f.targetId);
+    const preExistingImageIds = new Set(
+      preExistingDesired.records
+        .filter((record) => record.kind === 'image')
+        .map((record) => record.objectId)
+    );
+
+    // Instrument stopSandboxObject and executionReconciler.runOnce before sibling eviction starts.
+    let stopSandboxCalls = 0;
+    let stopSandboxResult: Record<string, unknown> | undefined;
+    const stopSandboxDone = Promise.withResolvers<void>();
+    const realStopSandbox = exchange.stopSandboxObject.bind(exchange);
+    exchange.stopSandboxObject = async (request) => {
+      stopSandboxCalls += 1;
+      if (window === 'window-b' && request.incarnationId === f.incarnationId) {
+        expect(request.alreadyWithdrawn).toBe(true);
+        expect(request.idleDeleteReceiptRequired).toBe(true);
+        stopSandboxEntered.resolve();
+        await releaseStopSandbox.promise;
+      }
+      const value = await realStopSandbox(request);
+      if (request.incarnationId === f.incarnationId) {
+        stopSandboxResult = value;
+        stopSandboxDone.resolve();
+      }
+      return value;
+    };
+
+    const runOnceErrors: unknown[] = [];
+    const realRunOnce = f.runtime.executionReconciler.runOnce.bind(f.runtime.executionReconciler);
+    f.runtime.executionReconciler.runOnce = () => {
+      const promise = realRunOnce();
+      void promise.catch((error) => {
+        runOnceErrors.push(error);
+      });
+      return promise;
+    };
+
+    // Event-driven eviction peer: serves session.close, workspace.collect, and releasing bridge.close,
+    // then stops so our window gate drives exact_stop + retirement + pump deterministically.
+    const answered = new Set<string>();
+    let bridgeCloseServed = false;
+    let pumpActive = false;
+    let pumpDirty = false;
+    let lastFp = '';
+    let stopPump = false;
+    let pumpError: unknown;
+    const readFp = async () => {
+      const set = await exchange.readDesiredSet(f.targetId);
+      return `${set.revision}:${set.records.length}`;
+    };
+    const kickPump = (force = false) => {
+      if (stopPump) return;
+      if (pumpActive) {
+        pumpDirty = true;
+        return;
+      }
+      pumpActive = true;
+      void (async () => {
+        try {
+          do {
+            pumpDirty = false;
+            if (stopPump) return;
+            if (!force && (await readFp()) === lastFp) return;
+            force = false;
+            lastFp = await readFp();
+            await f.host.exchange();
+            for (const object of [...f.host.desired]) {
+              if (
+                object.kind === 'transfer' &&
+                object.want === 'run' &&
+                object.spec.operation === 'collect' &&
+                !answered.has(object.id)
+              ) {
+                answered.add(object.id);
+                await f.host.exchange([
+                  {
+                    id: object.id,
+                    kind: 'transfer',
+                    phase: 'succeeded',
+                    attempt: 1,
+                    result: { requestId: object.id, outcome: 'no_new_head', unstable: false },
+                  },
+                ]);
+                continue;
+              }
+              if (
+                object.kind === 'sandbox' &&
+                object.id === f.incarnationId &&
+                object.want === 'absent' &&
+                !bridgeCloseServed
+              ) {
+                bridgeCloseServed = true;
+                if (window === 'window-a') armedRetainedGate = true;
+                await f.host.exchange([
+                  {
+                    id: f.incarnationId,
+                    kind: 'sandbox',
+                    phase: 'releasing',
+                    attempt: 1,
+                    step: 'bridge.close',
+                    startedAtMs: 0,
+                    deadlineMs: 0,
+                  },
+                ]);
+                stopPump = true;
+                return;
+              }
+            }
+            if (!stopPump) {
+              for (;;) {
+                const reply = await f.host.harnessPoll(f.bindings, POLL_BODY);
+                if (reply.status !== 200) break;
+                const command = JSON.parse(reply.body) as TestHarnessCommand;
+                if (command.operation === 'session.close') {
+                  await f.host.settleHarness(f.bindings, command, {
+                    childState: 'absent',
+                    privateState: 'absent',
+                    state: 'closed',
+                  });
+                }
+              }
+            }
+            if (!stopPump && (await readFp()) !== lastFp) pumpDirty = true;
+          } while (pumpDirty && !stopPump);
+        } catch (error) {
+          pumpError = error;
+        } finally {
+          pumpActive = false;
+        }
+      })();
+    };
+
+    const siblingAttemptId = testEntityId('attempt', `race-sib-15d-${window}`);
+    const siblingEntry = await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:race-sib-15d-${window}`,
+      requestId: testEntityId('tu', `race-sib-req-15d-${window}`).slice(3),
+      requestedAgentId: f.siblingManifest.id,
+      workspaceId: f.siblingWorkspaceId,
+      threadId: f.siblingThreadId,
+      turnId: testEntityId('tu', `race-sib-15d-${window}`),
+      text: `Sibling turn 15d ${window}`,
+      triggerActor: { kind: 'user', id: f.userId },
+    });
+    await publishFactoryAdmission(f.store, siblingEntry);
+
+    const unsubPump = f.storage.value.v2!.subscribeCoreCommits(() => kickPump(false));
+    f.setOnHarnessActivity(() => {
+      if (!stopPump) kickPump(true);
+    });
+    const siblingDispatchOutcome = runSchedulerDispatchLoop({
+      coreDb: f.coreDb,
+      store: f.store,
+      turnExecutor: f.runtime.turnExecutor,
+      executionBackend: (f.runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend!,
+      ...f.configManager.current(),
+      maxDispatches: 1,
+      createAttemptId: () => siblingAttemptId,
+      createLaunchId: () => testEntityId('launch', `race-sib-15d-${window}`),
+    }).then(
+      (result) => ({ kind: 'dispatched' as const, result }),
+      (error) => ({ kind: 'rejected' as const, error })
+    );
+    kickPump(true);
+
+    const completeDeleteAndPumpToForget = async () => {
+      const workspaceCleanupReceipts = (
+        await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.core-capture-release', [
+          f.sandboxBindingRef,
+        ])
+      ).receipts;
+      expect(workspaceCleanupReceipts).toHaveLength(1);
+      await f.host.exchange([
+        {
+          id: f.incarnationId,
+          kind: 'sandbox',
+          phase: 'absent',
+          proof: {
+            kind: 'exact_stop',
+            sandboxId: f.incarnationId,
+            incarnationId: f.incarnationId,
+            originPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+            observingPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+            writerObservation: {
+              state: 'detached',
+              storageRef: f.volume.storageRef,
+              scopeDigest: f.volume.scopeDigest,
+              attachmentGeneration: f.volume.attachmentGeneration,
+            },
+          },
+        },
+      ]);
+      const idleCandidates = await readAdmittedNanoHostNamed(
+        f.coreDb,
+        'nanohost.core-idle-candidates',
+        [null]
+      );
+      const idleCandidate = idleCandidates.candidates.find(
+        (entry) => entry.ref.execution.executionId === `idle-cleanup:${originalDelete.requestId}`
+      )!;
+      const idleOwner = await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.core-idle-owner', [
+        f.creatorRun.packageSnapshotId,
+        idleCandidate,
+      ]);
+      const deleteReadback = idleOwner.release!;
+      const inspection = (await owner.admitRetirementInspection({
+        workspaceId: f.workspaceId,
+        incarnationId: f.incarnationId,
+        targetId: f.creatorRun.runtimeTargetId,
+        originPhysicalEpoch: f.creatorRun.originPhysicalEpoch,
+        timestamp: new Date().toISOString(),
+      }))!;
+      await f.host.exchange();
+      await f.host.exchange([
+        {
+          id: inspection.requestId,
+          kind: 'storage',
+          phase: 'succeeded',
+          attempt: 1,
+          result: stockReleasedWriterInspection(
+            {
+              kind: 'storage.inspect',
+              requestId: inspection.requestId,
+              input: {
+                storageRef: f.volume.storageRef,
+                attachmentGeneration: f.volume.attachmentGeneration,
+              },
+            },
+            f.volume
+          ),
+        },
+      ]);
+      await expect(
+        owner.harnessLifecycle({
+          kind: 'sandbox.remove-by-binding',
+          sandboxBindingRef: f.sandboxBindingRef,
+          proof: {
+            hostDeleteReceipt: deleteReadback.result,
+            workspaceCleanupReceipts,
+            storageInspectionRequestId: inspection.requestId,
+          },
+        })
+      ).resolves.toBe('released');
+      await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+        databaseKey: f.storage.value.v2!.coreOpening.databaseKey,
+        targetId: f.targetId,
+        objectId: f.incarnationId,
+        handoffKind: 'sandbox-runtime',
+      });
+      expect(await exchange.readDesiredObject(f.targetId, f.incarnationId)).toMatchObject({
+        want: 'forget',
+        settlementMeta: expect.objectContaining({
+          stopMode: 'idle',
+          idleDeleteReceiptRequired: true,
+        }),
+      });
+      const deleteStep = await createExecutionStepJournalReader(f.coreDb, {
+        kind: 'server',
+      }).readInvocation({
+        execution: {
+          owner: { kind: 'server' },
+          executionId: `idle-cleanup:${originalDelete.requestId}`,
+        },
+        stepId: `effect:${originalDelete.requestId}`,
+      });
+      expect(deleteStep).toMatchObject({ state: 'completed' });
+    };
+
+    const siblingImageIssued = Promise.withResolvers<string>();
+    const checkSiblingImg = async () => {
+      const desiredSet = await exchange.readDesiredSet(f.targetId);
+      const imageObj = desiredSet.objects.find(
+        (obj) =>
+          obj.kind === 'image' &&
+          obj.want === 'run' &&
+          obj.spec.operation === 'acquire' &&
+          obj.spec.imageReference === IMAGE_DIGEST &&
+          !preExistingImageIds.has(obj.id)
+      );
+      if (imageObj) siblingImageIssued.resolve(imageObj.id);
+    };
+    const unsubImg = f.storage.value.v2!.subscribeCoreCommits(() => {
+      void checkSiblingImg();
+    });
+
+    try {
+      if (window === 'window-a') {
+        // Wait until turn-executor-factory.ts:9723 returned null from nanohost.core-idle-retained.
+        await retainedReadEntered.promise;
+        if (pumpError) throw pumpError;
+        await completeDeleteAndPumpToForget();
+        releaseRetainedRead.resolve();
+
+        // Reconciler catches :9887-9900 allowance error and recognizes the durable disposition
+        // (execution-reconciler.ts:240-253), letting the sibling Turn immediately issue image.acquire.
+        void checkSiblingImg();
+        const issuedId = await siblingImageIssued.promise;
+        expect(stopSandboxCalls).toBe(0);
+        expect(
+          runOnceErrors.some(
+            (err) =>
+              err instanceof AggregateError &&
+              err.errors.some(
+                (inner) =>
+                  inner instanceof Error &&
+                  inner.message ===
+                    'NanoHost fixed-effect original native allowance is unavailable.'
+              )
+          )
+        ).toBe(true);
+        expect(await f.runtime.executionReconciler.inspectIdleCleanup(identity)).not.toBeNull();
+        await f.host.exchange();
+        await f.host.exchange([
+          {
+            id: issuedId,
+            kind: 'image',
+            phase: 'failed',
+            attempt: 1,
+            cause: 'effect_failed',
+            residue: 'none',
+          },
+        ]);
+        await siblingDispatchOutcome;
+      } else {
+        // Wait until :9887-9900 passed and stopSandboxObject({ alreadyWithdrawn: true, idleDeleteReceiptRequired: true }) entered.
+        await stopSandboxEntered.promise;
+        if (pumpError) throw pumpError;
+        await completeDeleteAndPumpToForget();
+        releaseStopSandbox.resolve();
+
+        await stopSandboxDone.promise;
+        expect(stopSandboxCalls).toBe(1);
+        expect(stopSandboxResult).toMatchObject({
+          state: 'deleted',
+          proofKind: 'exact',
+          sandboxId: f.incarnationId,
+          incarnationId: f.incarnationId,
+        });
+        expect(runOnceErrors).toHaveLength(0);
+        void checkSiblingImg();
+        const issuedId = await siblingImageIssued.promise;
+        await f.host.exchange();
+        await f.host.exchange([
+          {
+            id: issuedId,
+            kind: 'image',
+            phase: 'failed',
+            attempt: 1,
+            cause: 'effect_failed',
+            residue: 'none',
+          },
+        ]);
+        await siblingDispatchOutcome;
+      }
+    } finally {
+      stopPump = true;
+      f.setOnHarnessActivity(undefined);
+      unsubImg();
+      unsubPump();
+    }
+
+    const predecessorSandbox = await readAdmittedNanoHostNamed(
+      f.coreDb,
+      'nanohost.durable-sandbox',
+      [f.creatorRun.packageSnapshotId, f.incarnationId]
+    );
+    expect(predecessorSandbox?.durableSandbox).toMatchObject({ lifecycleState: 'stopped' });
+    expect(
+      await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+        storageRef: f.volume.storageRef,
+      })
+    ).toMatchObject({
+      storageRef: f.volume.storageRef,
+      state: 'idle',
+      attachmentGeneration: f.volume.attachmentGeneration,
+    });
+  } finally {
+    releaseRetainedRead.resolve();
+    releaseStopSandbox.resolve();
     await f.cleanup();
   }
 }
@@ -1139,6 +2128,22 @@ describe('retirement inspection single-admission race', () => {
 
   it('Order 2 (verify before Forget): wakes waiter, completes eviction, and issues sibling image.acquire', async () => {
     await runSiblingEvictionOrder('verify-before-forget');
+  }, 60_000);
+
+  it('Early exact_stop before idle-delete registration: Core still dispatches storage.inspect and issues sibling image.acquire', async () => {
+    await runSiblingEvictionOrder('early-exact-stop');
+  }, 60_000);
+
+  it('15c empty writerObservation holds want=absent and attached binding until matching detachment and inspection', async () => {
+    await runIdleEmptyWriterControl();
+  }, 60_000);
+
+  it('15d Window A (settled after null retained read, before :9781): intent guard throws before stopSandboxObject and reconciler recognizes disposition', async () => {
+    await runIdleDeleteDeliveryWindowControl('window-a');
+  }, 60_000);
+
+  it('15d Window B (settled after :9887-9900 allowance check, want=forget): alreadyWithdrawn stopSandboxObject resolves cleanly', async () => {
+    await runIdleDeleteDeliveryWindowControl('window-b');
   }, 60_000);
 
   it('A1 exposed withdrawal (queued then never_started): exits immediately with 503 without releasing storage', async () => {

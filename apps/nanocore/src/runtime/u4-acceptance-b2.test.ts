@@ -73,6 +73,8 @@ import {
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
 } from './execution-attempt-records.js';
+import { NanoHostObjectExchangeError } from './nanohost-object-exchange.js';
+import { NanoHostEffectNotEnqueuedError } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 
@@ -1141,3 +1143,353 @@ it('D30 B13 W6 accepted Sync never reads desired objects on Main when an image c
     await waiter;
   }
 });
+
+it('R4 15e live Delete after live bridge withdrawal survives exact_stop to Forget without 409 regression', async () => {
+  const { f, spec, sandboxId: sandbox } = await allocationRequest();
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  await f.exchange.withdrawSandboxObject({
+    incarnationId: sandbox,
+    bridgeCloseObligationRegistered: true,
+    operationLabel: 'bridge.close',
+    stopMode: 'live',
+  });
+  const sent = await f.sync(2, 0);
+  const exact = {
+    incarnationId: sandbox,
+    sandboxId: sandbox,
+    deleteRequestId: spec.deleteRequestId,
+    originPhysicalEpoch: physicalEpoch,
+  };
+  const releasing = await f.sync(3, sent.revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'releasing',
+    step: 'bridge.close',
+    attempt: 1,
+    startedAtMs: 0,
+    deadlineMs: 0,
+  });
+  const owner = f.storage;
+  const v2 = owner.v2;
+  if (!v2) throw new Error('Missing admitted storage reader');
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let held = false;
+  let reads = 0;
+  const wrapped = {
+    ...v2,
+    readCoreSnapshot: async (
+      ...args: Parameters<typeof v2.readCoreSnapshot>
+    ): ReturnType<typeof v2.readCoreSnapshot> => {
+      const result = await v2.readCoreSnapshot(...args);
+      const [name, key] = args;
+      if (
+        !held &&
+        name === 'nanohost.desired-object' &&
+        typeof key === 'object' &&
+        key !== null &&
+        'objectKey' in key &&
+        key.objectKey === sandbox &&
+        ++reads === 2
+      ) {
+        held = true;
+        Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
+        entered.resolve();
+        await resume.promise;
+      }
+      return result;
+    },
+  };
+  Object.defineProperty(owner, 'v2', { value: wrapped, configurable: true });
+  const pending = observe(f.exchange.stopSandboxObject(exact));
+  try {
+    await within(entered.promise);
+    await f.sync(4, releasing.revision, {
+      id: sandbox,
+      kind: 'sandbox',
+      phase: 'absent',
+      proof: {
+        kind: 'exact_stop',
+        sandboxId: sandbox,
+        incarnationId: sandbox,
+        originPhysicalEpoch: physicalEpoch,
+        observingPhysicalEpoch: physicalEpoch,
+        writerObservation: {},
+      },
+    });
+    expect(f.object(sandbox)?.want).toBe('forget');
+  } finally {
+    resume.resolve();
+  }
+  await expect(f.exchange.stopSandboxObject(exact)).resolves.toMatchObject({
+    state: 'deleted',
+    proofKind: 'exact',
+  });
+  expect(await within(pending)).toMatchObject({
+    ok: true,
+    value: { state: 'deleted', proofKind: 'exact' },
+  });
+}, 20_000);
+
+it("R4 15b' covered late idle bridge on Forget succeeds under alreadyWithdrawn without idle flags", async () => {
+  const { f, spec, sandboxId } = await allocationRequest();
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  await f.exchange.withdrawSandboxObject({
+    incarnationId: sandboxId,
+    bridgeCloseObligationRegistered: true,
+    operationLabel: 'bridge.close',
+    stopMode: 'live',
+  });
+  const sent = await f.sync(2, 0);
+  await f.sync(3, sent.revision, {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      sandboxId,
+      incarnationId: sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
+  expect(f.object(sandboxId)).toMatchObject({
+    want: 'forget',
+    settlementMeta: expect.objectContaining({
+      stopMode: 'live',
+    }),
+  });
+  expect(f.object(sandboxId)?.settlementMeta?.deleteObligationRegistered).not.toBe(true);
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).resolves.toEqual({ sandboxId, state: 'closed' });
+}, 20_000);
+
+it('R4 15f alreadyWithdrawn rejects live-only withdrawal, missing receipt marker before live shortcut, and malformed idle calls', async () => {
+  const { f, spec, sandboxId } = await allocationRequest();
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+
+  // want='run' is rejected by both alreadyWithdrawn bridge and stop without mutating desired state.
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+      idleDeleteReceiptRequired: true,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  expect(f.object(sandboxId)?.want).toBe('run');
+
+  // Live-only withdrawal (stopMode='live', deleteObligationRegistered=false) with releasing bridge.close
+  // must NEVER be admitted under alreadyWithdrawn idle bridge.close.
+  await f.exchange.withdrawSandboxObject({
+    incarnationId: sandboxId,
+    bridgeCloseObligationRegistered: true,
+    operationLabel: 'bridge.close',
+    stopMode: 'live',
+  });
+  const sent = await f.sync(2, 0);
+  const releasing = await f.sync(3, sent.revision, {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'releasing',
+    step: 'bridge.close',
+    attempt: 1,
+    startedAtMs: 0,
+    deadlineMs: 0,
+  });
+  const liveSnapshot = f.object(sandboxId);
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  // Missing originPhysicalEpoch is rejected on alreadyWithdrawn bridge.close.
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  expect(f.object(sandboxId)).toEqual(liveSnapshot);
+
+  // Move to Forget with covering exact_stop (still live-only, no idleDeleteReceiptRequired).
+  await f.sync(4, releasing.revision, {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      sandboxId,
+      incarnationId: sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
+  expect(f.object(sandboxId)?.want).toBe('forget');
+
+  // Omitting idleDeleteReceiptRequired on alreadyWithdrawn stop must reject BEFORE the live shortcut.
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  // Including idleDeleteReceiptRequired on a live-only Forget row (missing stored receipt marker) rejects.
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+      idleDeleteReceiptRequired: true,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  // Mismatched immutable pins (sandboxId / originPhysicalEpoch / deleteRequestId) reject with 409 spec conflict.
+  const wrongSandboxId = 'sbxi_01950000-0000-7000-8000-000000008888';
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId: wrongSandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof NanoHostObjectExchangeError &&
+      err.status === 409 &&
+      err.code === 'nanohost_object_spec_conflict'
+  );
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId: wrongSandboxId,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+      idleDeleteReceiptRequired: true,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof NanoHostObjectExchangeError &&
+      err.status === 409 &&
+      err.code === 'nanohost_object_spec_conflict'
+  );
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandboxId,
+      sandboxId,
+      originPhysicalEpoch: prior,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof NanoHostObjectExchangeError &&
+      err.status === 409 &&
+      err.code === 'nanohost_object_spec_conflict'
+  );
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      deleteRequestId: 'f'.repeat(64),
+      originPhysicalEpoch: physicalEpoch,
+      idleDeleteReceiptRequired: true,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof NanoHostObjectExchangeError &&
+      err.status === 409 &&
+      err.code === 'nanohost_object_spec_conflict'
+  );
+  // Missing object rejects without writing any row.
+  const missingSandbox = 'sbxi_01950000-0000-7000-8000-000000009999';
+  await expect(
+    f.exchange.closeSandboxBridge({
+      incarnationId: missingSandbox,
+      sandboxId: missingSandbox,
+      originPhysicalEpoch: physicalEpoch,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  expect(f.object(missingSandbox)).toBeNull();
+}, 20_000);
+
+it('R4 15f alreadyWithdrawn rejects idle-mode stored row missing stored idleDeleteReceiptRequired', async () => {
+  // C1: Idle-mode stored row WITHOUT stored idleDeleteReceiptRequired, with a matching request carrying
+  // idleDeleteReceiptRequired=true and matching pins, must reject specifically on the stored receipt marker check.
+  const { f, spec, sandboxId } = await allocationRequest();
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  await f.exchange.withdrawSandboxObject({
+    incarnationId: sandboxId,
+    bridgeCloseObligationRegistered: true,
+    deleteObligationRegistered: true,
+    operationLabel: 'bridge.close',
+    stopMode: 'idle',
+  });
+  const idleSent = await f.sync(2, 0);
+  await f.sync(3, idleSent.revision, {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      sandboxId,
+      incarnationId: sandboxId,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
+  const idleWithoutReceiptRow = f.object(sandboxId);
+  expect(idleWithoutReceiptRow).toMatchObject({
+    want: 'absent',
+    settlementMeta: expect.objectContaining({
+      stopMode: 'idle',
+      bridgeCloseObligationRegistered: true,
+      deleteObligationRegistered: true,
+    }),
+  });
+  expect(idleWithoutReceiptRow?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
+  await expect(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandboxId,
+      sandboxId,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+      idleDeleteReceiptRequired: true,
+      alreadyWithdrawn: true,
+    })
+  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  expect(f.object(sandboxId)).toEqual(idleWithoutReceiptRow);
+}, 20_000);

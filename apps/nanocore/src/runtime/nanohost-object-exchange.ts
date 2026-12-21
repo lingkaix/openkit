@@ -312,7 +312,9 @@ export interface HostSandboxBridgeOpenRequest {
 export interface HostSandboxBridgeCloseRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly originPhysicalEpoch?: string | undefined;
   readonly deleteObligationRegistered?: true | undefined;
+  readonly alreadyWithdrawn?: true | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -324,6 +326,7 @@ export interface HostSandboxStopRequest {
   readonly originPhysicalEpoch: string;
   readonly operationLabel?: string | undefined;
   readonly idleDeleteReceiptRequired?: true | undefined;
+  readonly alreadyWithdrawn?: true | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -2949,6 +2952,27 @@ export function createNanoHostObjectExchange(
         `NanoHost Sandbox object ${frozen.incarnationId} is already forgotten without covering stop proof.`
       );
     }
+    // R4 A3: When an exposed Absent Sandbox already satisfies the complete requested live patch
+    // with no new obligation (matching desired-object-decide.ts:965-974,1242-1255 no-op),
+    // skip the redundant advanceDesiredWant that could race a concurrent exact_stop to Forget.
+    const requestedStopMode = frozen.stopMode ?? 'live';
+    if (
+      durable.want === 'absent' &&
+      durable.contactLevel >= 1 &&
+      !frozen.idleDeleteReceiptRequired &&
+      durable.settlementMeta?.stopMode === requestedStopMode &&
+      (!frozen.bridgeCloseObligationRegistered ||
+        durable.settlementMeta.bridgeCloseObligationRegistered === true) &&
+      (!frozen.deleteObligationRegistered ||
+        durable.settlementMeta.deleteObligationRegistered === true)
+    ) {
+      assertFrozenEntryActive(entry, opLabel, opId);
+      return {
+        targetId,
+        objectId: frozen.incarnationId,
+        revision: durable.desiredRevision,
+      };
+    }
     const revision = await advanceDesiredWant(targetId, frozen.incarnationId, 'absent', metaPatch, {
       readiness: entry.readiness,
       readinessFrozen: true,
@@ -3085,10 +3109,121 @@ export function createNanoHostObjectExchange(
     return { accepted: false, integrationReady: false, state: 'binding-conflict' };
   }
 
+  async function verifyAlreadyWithdrawnIdleSandbox(input: {
+    readonly entry: FrozenExchangeEntry;
+    readonly action: 'bridge-close' | 'sandbox-stop';
+    readonly opLabel: string;
+    readonly opId: string;
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly originPhysicalEpoch: string | undefined;
+    readonly deleteRequestId?: string | undefined;
+    readonly idleDeleteReceiptRequired?: boolean | undefined;
+  }): Promise<string> {
+    const { entry, action, opLabel, opId } = input;
+    if (
+      !entry.targetId ||
+      typeof input.originPhysicalEpoch !== 'string' ||
+      input.originPhysicalEpoch.length === 0
+    ) {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        opId,
+        `NanoHost idle ${opLabel} requires an active target and original physical Epoch.`
+      );
+    }
+    if (action === 'sandbox-stop' && input.idleDeleteReceiptRequired !== true) {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        opId,
+        `NanoHost idle ${opLabel} ${input.incarnationId} requires idleDeleteReceiptRequired.`
+      );
+    }
+    assertFrozenEntryActive(entry, opLabel, opId);
+    const targetId = entry.targetId;
+    const durable = await readDesiredObject(targetId, input.incarnationId, entry.signal);
+    assertFrozenEntryActive(entry, opLabel, opId);
+    if (!durable || durable.kind !== 'sandbox' || durable.want === 'run') {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        opId,
+        `NanoHost Sandbox object ${input.incarnationId} is not durably withdrawn for idle ${opLabel}.`
+      );
+    }
+    const parsedSpec = HostSandboxObjectSpecSchema.safeParse(durable.spec);
+    if (
+      !parsedSpec.success ||
+      parsedSpec.data.incarnationId !== input.incarnationId ||
+      parsedSpec.data.sandboxId !== input.sandboxId ||
+      parsedSpec.data.originPhysicalEpoch !== input.originPhysicalEpoch ||
+      durable.originEpochId !== input.originPhysicalEpoch ||
+      (input.deleteRequestId !== undefined &&
+        parsedSpec.data.deleteRequestId !== input.deleteRequestId)
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_spec_conflict',
+        `NanoHost idle ${opLabel} for ${input.incarnationId} conflicts with its immutable Sandbox spec.`
+      );
+    }
+    if (action === 'bridge-close') {
+      const hasIdleBridgeRegistrations =
+        durable.settlementMeta?.stopMode === 'idle' &&
+        durable.settlementMeta.bridgeCloseObligationRegistered === true &&
+        durable.settlementMeta.deleteObligationRegistered === true;
+      const hasCoveredForgetProof =
+        durable.want === 'forget' &&
+        doesRetainedExactStopCoverSandboxRequest(durable, {
+          incarnationId: input.incarnationId,
+          sandboxId: input.sandboxId,
+          originPhysicalEpoch: input.originPhysicalEpoch,
+        });
+      if (!hasIdleBridgeRegistrations && !hasCoveredForgetProof) {
+        throw deps.createNotEnqueuedError(
+          opLabel,
+          opId,
+          `NanoHost Sandbox object ${input.incarnationId} is not durably registered for idle ${opLabel}.`
+        );
+      }
+      return targetId;
+    }
+    if (
+      durable.settlementMeta?.stopMode !== 'idle' ||
+      durable.settlementMeta.idleDeleteReceiptRequired !== true
+    ) {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        opId,
+        `NanoHost Sandbox object ${input.incarnationId} is not durably registered for idle ${opLabel}.`
+      );
+    }
+    return targetId;
+  }
+
   async function closeSandboxBridge(
     request: HostSandboxBridgeCloseRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
+    if (request.alreadyWithdrawn) {
+      const frozen = freezePlainEntryValue({
+        incarnationId: request.incarnationId,
+        sandboxId: request.sandboxId,
+        ...(request.originPhysicalEpoch !== undefined
+          ? { originPhysicalEpoch: request.originPhysicalEpoch }
+          : {}),
+      });
+      const entry = freezeExchangeEntry({ signal: request.signal });
+      const targetId = await verifyAlreadyWithdrawnIdleSandbox({
+        entry,
+        action: 'bridge-close',
+        opLabel: 'bridge.close',
+        opId: frozen.incarnationId,
+        incarnationId: frozen.incarnationId,
+        sandboxId: frozen.sandboxId,
+        originPhysicalEpoch: frozen.originPhysicalEpoch,
+      });
+      return awaitSandboxBridgeClose(targetId, { ...frozen, signal: request.signal });
+    }
     const withdrawn = await withdrawSandboxObject({
       incarnationId: request.incarnationId,
       stopMode: 'live',
@@ -3102,7 +3237,7 @@ export function createNanoHostObjectExchange(
 
   async function awaitSandboxBridgeClose(
     targetId: string,
-    request: HostSandboxBridgeCloseRequest & { readonly originPhysicalEpoch?: string }
+    request: HostSandboxBridgeCloseRequest
   ): Promise<Record<string, unknown>> {
     const status = await waitForObjectStatus(
       targetId,
@@ -3148,12 +3283,27 @@ export function createNanoHostObjectExchange(
         ? { operationLabel: rawRequest.operationLabel }
         : {}),
       idleDeleteReceiptRequired: Boolean(rawRequest.idleDeleteReceiptRequired),
+      alreadyWithdrawn: Boolean(rawRequest.alreadyWithdrawn),
     });
     const signal = rawRequest.signal;
     // WB4 / DB23: Freeze original Ready tenure synchronously BEFORE awaiting retained-proof snapshot read
     // so a delayed stop never adopts a successor Ready connection.
     const entry = freezeExchangeEntry({ signal });
     const stopOpLabel = frozen.operationLabel ?? 'sandbox.stop';
+    if (frozen.alreadyWithdrawn) {
+      const targetId = await verifyAlreadyWithdrawnIdleSandbox({
+        entry,
+        action: 'sandbox-stop',
+        opLabel: stopOpLabel,
+        opId: frozen.deleteRequestId,
+        incarnationId: frozen.incarnationId,
+        sandboxId: frozen.sandboxId,
+        originPhysicalEpoch: frozen.originPhysicalEpoch,
+        deleteRequestId: frozen.deleteRequestId,
+        idleDeleteReceiptRequired: frozen.idleDeleteReceiptRequired,
+      });
+      return awaitSandboxStop(targetId, rawRequest);
+    }
     // S6 (B16 / D27): Evaluate late live Delete against already-retained exact_stop proof using
     // the ONE shared coverage predicate without Host contact or want regression.
     // An idle Delete (`idleDeleteReceiptRequired === true`) MUST NOT bypass occurrence verification.

@@ -116,6 +116,7 @@ export async function executeTurnSandboxObject(
     readonly carriage: Readonly<Record<string, unknown>>;
     readonly createBinding?: TurnSandboxCreateBinding | undefined;
     readonly idleDeleteReceiptRequired?: true | undefined;
+    readonly alreadyWithdrawn?: true | undefined;
     readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'admit'> | undefined;
     readonly consumeResult?:
       | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
@@ -156,6 +157,8 @@ export async function executeTurnSandboxObject(
     const result = await objectExchange.closeSandboxBridge({
       incarnationId,
       sandboxId: incarnationId,
+      originPhysicalEpoch: input.originPhysicalEpoch,
+      ...(input.alreadyWithdrawn ? { alreadyWithdrawn: true as const } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     await input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
@@ -168,6 +171,7 @@ export async function executeTurnSandboxObject(
     originPhysicalEpoch: input.originPhysicalEpoch,
     operationLabel: operation,
     ...(input.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
+    ...(input.alreadyWithdrawn ? { alreadyWithdrawn: true as const } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
   });
   await input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });

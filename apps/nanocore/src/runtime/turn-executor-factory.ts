@@ -10058,29 +10058,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // An incarnation owns exactly one attachment generation. Read it from the original
         // resident so late cleanup cannot address a successor through the storage ref.
         carriage = { ...carriage, attachmentGeneration: storage.attachmentGeneration };
-        // S6 / B06 / D03 / D27: Turn cleanup registers bridge-close obligation on bridge.close
-        // without prematurely inventing idleDeleteReceiptRequired before sandbox.delete admission.
-        if (!workspaceScope && this.sessionDispatch?.objectExchange) {
-          const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
-            identity.backendSessionId
-          );
-          const existing = await this.sessionDispatch.objectExchange.readDesiredObject(
-            identity.runtimeTargetId,
-            incarnationId
-          );
-          if (existing?.kind === 'sandbox' && existing.want !== 'forget') {
-            await this.sessionDispatch.objectExchange.advanceDesiredWant(
-              identity.runtimeTargetId,
-              incarnationId,
-              'absent',
-              {
-                stopMode: 'idle',
-                bridgeCloseObligationRegistered: true,
-                deleteObligationRegistered: true,
-              }
-            );
-          }
-        }
       }
       result =
         operation === 'image.acquire' ||
@@ -10112,6 +10089,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     : {}),
                   ...(!workspaceScope && operation === NANOHOST_SANDBOX_DELETE_OPERATION
                     ? { idleDeleteReceiptRequired: true as const }
+                    : {}),
+                  ...(!workspaceScope &&
+                  (operation === 'bridge.close' || operation === NANOHOST_SANDBOX_DELETE_OPERATION)
+                    ? { alreadyWithdrawn: true as const }
                     : {}),
                   ...(cleanupCarriage ? { cleanupCarriage } : {}),
                   consumeResult,
