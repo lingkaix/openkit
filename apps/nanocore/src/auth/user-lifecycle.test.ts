@@ -282,7 +282,6 @@ describe('canonical user lifecycle', () => {
         revokeRunBoundAccessTokensInDb(
           coreDb,
           runA.runSubject!.attemptId,
-          runA.runSubject!.lineage.launchId,
           '2026-10-20T00:30:00.000Z'
         )
       )();

@@ -222,7 +222,7 @@ async function setupAttachment() {
     throw new Error('Serving fixture target is unavailable.');
   }
   const target = observed.value;
-  const authorized = vi.fn(() => true);
+  const authorized = vi.fn((_contributor: unknown) => true);
   const authorizeFor = (
     lineage: typeof originalAttempt.lineage
   ): WorkerStorageAudienceSelection['authorizeContributors'] => {

@@ -802,7 +802,7 @@ describe('Pi real Integration lifecycle', () => {
             )
           ).disposition
         ).toBe('refused');
-        const rival = harnessFor(f.root, f.integration);
+        const rival = harnessFor(f.root, f.integration, f.nativeTarget);
         expect(await rival.open('launch_00000000-0000-7c5d-83c3-54f832c04ba5')).toMatchObject({
           disposition: 'refused',
           body: { reasonCode: 'conflict' },

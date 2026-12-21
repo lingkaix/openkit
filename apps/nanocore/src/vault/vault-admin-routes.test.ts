@@ -34,6 +34,7 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { closeTestCoreDb, createTestStore, initializeTestCore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { vaultSecretMaterialToString } from './vault-backend.js';
 import { getVaultGrant } from './vault-grants.js';
 import { getVaultReference } from './vault-references.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
@@ -809,10 +810,11 @@ describe('vault admin app API', () => {
       expect(firstBody).toEqual({ configured: true, providerId: 'xai-api' });
       expect(JSON.stringify(firstBody)).not.toContain(firstApiKey);
       expect(
-        vaultUnlockState
-          .backend()
-          .resolve({ referenceId: 'vault_00000000-0000-744e-a961-43e45abf5a00' })
-          .toString('utf8')
+        vaultSecretMaterialToString(
+          vaultUnlockState
+            .backend()
+            .resolve({ referenceId: 'vault_00000000-0000-744e-a961-43e45abf5a00' })
+        )
       ).toBe(firstApiKey);
       expect(getVaultReference(coreDb, 'vault_00000000-0000-744e-a961-43e45abf5a00')).toMatchObject(
         {
@@ -844,10 +846,11 @@ describe('vault admin app API', () => {
       expect(replacementBody).toEqual({ configured: true, providerId: 'xai-api' });
       expect(JSON.stringify(replacementBody)).not.toContain(replacementApiKey);
       expect(
-        vaultUnlockState
-          .backend()
-          .resolve({ referenceId: 'vault_00000000-0000-744e-a961-43e45abf5a00' })
-          .toString('utf8')
+        vaultSecretMaterialToString(
+          vaultUnlockState
+            .backend()
+            .resolve({ referenceId: 'vault_00000000-0000-744e-a961-43e45abf5a00' })
+        )
       ).toBe(replacementApiKey);
       expect(getVaultReference(coreDb, 'vault_00000000-0000-744e-a961-43e45abf5a00')).toMatchObject(
         {

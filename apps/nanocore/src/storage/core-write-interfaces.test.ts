@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { CoreWriteOperationOkReply } from './control-store-worker-protocol.js';
 import {
   CoreWriteEntryError,
   DEFAULT_CORE_WRITE_ENTRY_CAPS,
@@ -21,7 +22,6 @@ import type { WorkerBarrierReply } from './core-write-lifecycle.js';
 import { classifyOutcomeFromAckEvidence, projectOutcomeForRoute } from './core-write-outcomes.js';
 import {
   buildCoreWriteFailureResult,
-  type CoreWriteOperationOkReply,
   type CoreWriteSubmitResult,
   isCoreWriteWireCommandEnvelope,
 } from './core-write-ports.js';
@@ -596,13 +596,13 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
 
     // A16 + A17 + A5 + A1 compile-time & runtime shape verification.
     const productsReply: CoreWriteOperationOkReply<'products'> = {
-      version: 100,
+      version: 101,
       id: 1,
       status: 'ok',
       operation: 'products',
     };
     const evidenceReply: CoreWriteOperationOkReply<'worker-control-evidence'> = {
-      version: 100,
+      version: 101,
       id: 2,
       status: 'ok',
       operation: 'worker-control-evidence',
@@ -621,7 +621,7 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
         auditWritten: false,
         observedAtMs: now1,
       },
-      value: { version: 100, id: 93, status: 'ok', operation: 'core-journal', result: null },
+      value: { version: 101, id: 93, status: 'ok', operation: 'core-journal', result: null },
     };
     const policyReply: WorkerBarrierReply<'policy-publication'> = {
       ok: true,

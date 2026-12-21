@@ -761,12 +761,15 @@ describe('WorkerControlGateway', () => {
             return {
               boundary:
                 parent.data.content.state === 'expected' ? parent.data.content.boundary : null,
-              text: readWorkObservationBody(workspaceDb, {
-                ...fixture.lineage,
-                bundleId: ref.locator,
-                createdAt: parent.row.ts,
-                sha256: ref.digest!,
-              })?.toString('utf8'),
+              text: (() => {
+                const body = readWorkObservationBody(workspaceDb, {
+                  ...fixture.lineage,
+                  bundleId: ref.locator,
+                  createdAt: parent.row.ts,
+                  sha256: ref.digest!,
+                });
+                return body === null ? undefined : new TextDecoder().decode(body);
+              })(),
             };
           });
           // Native evidence is verbatim; the exclusion applies only to the outward projection.
@@ -1347,12 +1350,14 @@ describe('WorkerControlGateway', () => {
             .filter((row) => row.type === 'content.published')
             .flatMap((row) =>
               row.refs!.map((bodyRef) =>
-                readWorkObservationBody(workspaceDb, {
-                  ...fixture.lineage,
-                  bundleId: bodyRef.locator,
-                  createdAt: rows.find((parent) => parent.id === row.parent)!.ts,
-                  sha256: bodyRef.digest!,
-                })!.toString('base64')
+                Buffer.from(
+                  readWorkObservationBody(workspaceDb, {
+                    ...fixture.lineage,
+                    bundleId: bodyRef.locator,
+                    createdAt: rows.find((parent) => parent.id === row.parent)!.ts,
+                    sha256: bodyRef.digest!,
+                  })!
+                ).toString('base64')
               )
             ),
         });

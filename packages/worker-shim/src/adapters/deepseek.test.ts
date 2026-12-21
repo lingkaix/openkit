@@ -29,6 +29,7 @@ import {
 import type { ReasoningEffort } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  WorkerAdapterLlmRoute,
   WorkerResidentOpenInput,
   WorkerResidentSession,
   WorkerResidentTurnInput,

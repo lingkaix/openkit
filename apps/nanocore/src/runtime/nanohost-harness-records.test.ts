@@ -19,6 +19,7 @@ import {
   isControlWorkerReply,
   isCoreWriteWireReplyEnvelope,
 } from '../storage/control-store-worker-protocol.js';
+import { PARTICIPANT_OWNER } from '../storage/core-journal-obligations.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -526,8 +527,8 @@ describe('private NanoHost Harness records', () => {
         expect(before.binding).toBeDefined();
         const result = await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           entry === 'harness'
-            ? decideRemoveForHarness({ sqlite }, 'harness-1')
-            : decideRemoveByBinding({ sqlite }, 'sandbox-binding-1')
+            ? decideRemoveForHarness({ sqlite }, 'harness-1', PARTICIPANT_OWNER)
+            : decideRemoveByBinding({ sqlite }, 'sandbox-binding-1', PARTICIPANT_OWNER)
         );
         expect(result).toBe('incomplete');
         expect(read()).toEqual(before);

@@ -16,7 +16,11 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import * as attempts from './execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from './execution-attempts.js';
 
-import { runSchedulerRecoveryMaintenance } from './scheduler-restart-recovery.js';
+import {
+  type RestartHeldAttempts,
+  type RunSchedulerRestartRecoveryInput,
+  runSchedulerRecoveryMaintenance,
+} from './scheduler-restart-recovery.js';
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const now = () => '2026-07-05T00:01:00.000Z';
@@ -34,15 +38,11 @@ async function fixture() {
   ensureLocalUser(db);
   const store = await createDemoStore({ dataRoot: db.dataRoot });
   recordWorkspaceOwnerMembership({ coreDb: db, ownerUserId: FIXTURE_LOCAL_USER_ID, workspaceId });
-  const input: RunNanoHostAttemptRecoveryInput = {
+  const input: RunSchedulerRestartRecoveryInput & { readonly held: RestartHeldAttempts } = {
     executionBackend: new SimulatedTurnExecutor({ coreDb: db }),
     now,
     projectRecoveredTurn: vi.fn(async () => ({ status: 'failed' as const })),
-    reconcileExecutions: vi.fn(async () => {}),
-    cleanupBackendSession: vi.fn(async () => {}),
-    prepareBackendCleanup: vi.fn(() => false),
-    restoreBackendSession: vi.fn(async () => {}),
-    reconcileAcceptedFinalStatus: vi.fn(async () => {}),
+    held: new Map<string, 'published' | 'unpublished'>(),
   };
   return { db, store, input };
 }

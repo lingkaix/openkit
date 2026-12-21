@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import type {
   AgentEnvironmentPackage,
   WorkerGovernanceBackendCapabilities,
-  WorkerProviderProtectionProof,
 } from '@openkit/config-schema';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
@@ -65,6 +64,7 @@ import {
 } from './execution-attempt-records.js';
 import { createExecutionStepJournalReader } from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
+import type { WorkerProviderProtectionProof } from './provider-credential-binding.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
 import { workerStorageDefaultWorkSlotRef } from './worker-storage-bindings.js';

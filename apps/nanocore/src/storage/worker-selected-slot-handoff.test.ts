@@ -31,7 +31,7 @@ import { nanoHostIncarnationIdFromBackendSessionId } from '../runtime/nanohost-e
 import { runSchedulerDispatchLoop } from '../runtime/scheduler-dispatch-loop.js';
 import {
   WorkerGovernanceCapacityUnavailableError,
-  type WorkerGovernanceExecutionContext,
+  type WorkerGovernanceMaterializationContext,
 } from '../runtime/worker-governance-backend.js';
 import {
   type WorkerGovernanceBackend,
@@ -1426,7 +1426,7 @@ describe('worker selected-slot handoff, shared resident storage choice, and pred
         const effects: string[] = [];
         const calls: string[] = [];
         let lastPackage: AgentEnvironmentPackage | undefined;
-        let lastContext: WorkerGovernanceExecutionContext | undefined;
+        let lastContext: WorkerGovernanceMaterializationContext | undefined;
 
         const backend: WorkerGovernanceBackend = {
           id: 'nanohost',

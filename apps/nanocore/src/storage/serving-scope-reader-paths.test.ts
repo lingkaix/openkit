@@ -189,7 +189,7 @@ function observeServingOpens(paths: readonly string[]) {
       try {
         // The protected journal exists through real boot/setup, never hand-assembled SQL state.
         expect(this.inTransaction).toBe(false);
-        const before = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all();
+        const before = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([]);
         expect(before.length).toBeGreaterThan(0);
         const queryOnly = this.pragma('query_only', { simple: true });
         let code: unknown;
@@ -200,7 +200,7 @@ function observeServingOpens(paths: readonly string[]) {
               this,
               'DELETE FROM __drizzle_migrations WHERE id=(SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)'
             )
-            .run();
+            .run([]);
         } catch (error) {
           code =
             typeof error === 'object' && error !== null && 'code' in error
@@ -210,7 +210,7 @@ function observeServingOpens(paths: readonly string[]) {
           exec.call(this, 'ROLLBACK TO serving_reader_challenge');
           exec.call(this, 'RELEASE serving_reader_challenge');
         }
-        const after = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all();
+        const after = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([]);
         challenges.push({
           path: this.name,
           readonly: this.readonly,

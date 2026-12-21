@@ -714,7 +714,10 @@ describe('Bounded earlier-unread proof before B', () => {
     const oldest = await f.message('Unread after 200 steps');
     await f.message('Own B', { kind: 'own' });
     const plans: string[] = [];
-    const prepare = Database.prototype.prepare;
+    const prepare = Database.prototype.prepare as (
+      this: Database.Database,
+      sql: string
+    ) => Database.Statement<unknown[]>;
     vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
       this: Database.Database,
       sql: string

@@ -92,7 +92,7 @@ it('captures immutable selected metadata and does not expose its backing origina
   const iterator = prepared.source.open(new AbortController().signal)[Symbol.asyncIterator]();
   const first = (await iterator.next()).value!;
   first.fill(0);
-  await iterator.return(undefined);
+  await iterator.return!(undefined);
   const chunks: Uint8Array[] = [];
   for await (const bytes of prepared.source.open(new AbortController().signal)) chunks.push(bytes);
   expect(Buffer.concat(chunks).toString()).toBe('original');

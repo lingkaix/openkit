@@ -897,9 +897,17 @@ describe('worker capture continuity, observation handoff, and lifecycle collecti
         },
         beforeResidentRelease: async ({ backend, coreDb, environmentPackage, effects }) => {
           if (mode === 'oversized-cleanup') {
-            await expect(
-              backend.collectTranscript!(environmentPackage.snapshotId, true)
-            ).rejects.toThrow();
+            const workspaceDb = createTestWorkspaceDb(
+              coreDb.dataRoot,
+              environmentPackage.scope.workspaceId
+            );
+            try {
+              await expect(
+                backend.collectTranscript!(environmentPackage.snapshotId, true, workspaceDb)
+              ).rejects.toThrow();
+            } finally {
+              closeTestCoreDb(workspaceDb);
+            }
             expect(
               effects.filter(
                 (effect) => effect.kind === 'file.export' && effect.input.presence === 'optional'
@@ -908,7 +916,20 @@ describe('worker capture continuity, observation handoff, and lifecycle collecti
             expect(existsSync(sourcePath)).toBe(true);
             return;
           }
-          const transcript = await backend.collectTranscript!(environmentPackage.snapshotId, true);
+          const transcriptDb = createTestWorkspaceDb(
+            coreDb.dataRoot,
+            environmentPackage.scope.workspaceId
+          );
+          let transcript: Awaited<ReturnType<NonNullable<typeof backend.collectTranscript>>>;
+          try {
+            transcript = await backend.collectTranscript!(
+              environmentPackage.snapshotId,
+              true,
+              transcriptDb
+            );
+          } finally {
+            closeTestCoreDb(transcriptDb);
+          }
           const exports = effects.filter(
             (effect) => effect.kind === 'file.export' && effect.input.presence === 'optional'
           );
@@ -976,10 +997,18 @@ describe('worker capture continuity, observation handoff, and lifecycle collecti
           byteLength: bytes.length,
         };
       },
-      beforeResidentRelease: async ({ backend, environmentPackage, effects }) => {
-        await expect(
-          backend.collectTranscript!(environmentPackage.snapshotId, true)
-        ).resolves.toMatchObject({ eventsJsonl: '\n', itemsJsonl: '\n' });
+      beforeResidentRelease: async ({ backend, coreDb, environmentPackage, effects }) => {
+        const transcriptDb = createTestWorkspaceDb(
+          coreDb.dataRoot,
+          environmentPackage.scope.workspaceId
+        );
+        try {
+          await expect(
+            backend.collectTranscript!(environmentPackage.snapshotId, true, transcriptDb)
+          ).resolves.toMatchObject({ eventsJsonl: '\n', itemsJsonl: '\n' });
+        } finally {
+          closeTestCoreDb(transcriptDb);
+        }
         const exports = effects.filter((request) => request.kind === 'file.export');
         expect(exports).toHaveLength(2);
         for (const request of exports) {

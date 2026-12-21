@@ -28,6 +28,10 @@ import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { gatewayCapabilitiesForProfile } from '../providers/profile-capabilities.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import type { ResolvedLogicalModel } from './logical-models.js';
+import type {
+  OpenAICompatibleResponsesRequest,
+  OpenAICompatibleResponsesResponse,
+} from './openai-compatible-client.js';
 import {
   assertResponsesRequestAdmission,
   createDefaultPiAiGatewayModels,

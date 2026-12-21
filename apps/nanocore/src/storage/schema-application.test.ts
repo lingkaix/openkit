@@ -13,7 +13,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { WorkerOptions } from 'node:worker_threads';
+import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import { canonicalJsonText, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -584,9 +584,9 @@ vi.mock('node:worker_threads', async (load) => {
               schemaFreshness.failures.push({ id: row.id, code: row.code, commit: row.commit });
           }
           return emit(event, ...args);
-        }) as native.Worker['emit'];
+        }) as NativeWorker['emit'];
         const postMessage = this.postMessage.bind(this);
-        this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
+        this.postMessage = ((...args: Parameters<NativeWorker['postMessage']>) => {
           const value = args[0];
           let viewed: unknown = value;
           if (value !== null && typeof value === 'object') {
@@ -650,7 +650,7 @@ vi.mock('node:worker_threads', async (load) => {
           // Held POST sees the admitted command or forecast decision. forward posts the v101 frame.
           if (schemaFreshness.holdPost?.(viewed, () => postMessage(...args))) return;
           return postMessage(...args);
-        }) as native.Worker['postMessage'];
+        }) as NativeWorker['postMessage'];
       }
     },
   };

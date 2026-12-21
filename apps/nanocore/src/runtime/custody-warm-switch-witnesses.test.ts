@@ -14,7 +14,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
-import { deriveEntityId, type HostDesiredSet } from '@openkit/protocol';
+import { deriveEntityId } from '@openkit/protocol';
+import type { HostDesiredSet } from '@openkit/worker-protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {

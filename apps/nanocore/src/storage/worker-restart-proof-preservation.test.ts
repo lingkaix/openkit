@@ -15,8 +15,8 @@ import * as attempts from '../runtime/execution-attempt-records.js';
 import { schedulerExecutionCorrelation } from '../runtime/execution-attempt-records.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type * as harnessRecords from '../runtime/nanohost-harness-records.js';
-import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
+import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-session-dispatch.js';
 import {
   getSchedulerPreparationClaims,
   runSchedulerDispatchLoop,

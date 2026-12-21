@@ -131,7 +131,7 @@ it.each(['established', 'absent'] as const)(
           });
           return;
         }
-        const before = prepare.call(db, 'SELECT * FROM __drizzle_migrations ORDER BY id').all();
+        const before = prepare.call(db, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([]);
         expect(before.length).toBeGreaterThan(0);
         let code: string | null = null;
         exec.call(db, 'SAVEPOINT f1_readonly_challenge');
@@ -142,7 +142,7 @@ it.each(['established', 'absent'] as const)(
               db,
               'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)'
             )
-            .run();
+            .run([]);
         } catch (error) {
           code =
             typeof error === 'object' && error !== null && 'code' in error
@@ -152,7 +152,7 @@ it.each(['established', 'absent'] as const)(
           exec.call(db, 'ROLLBACK TO f1_readonly_challenge');
           exec.call(db, 'RELEASE f1_readonly_challenge');
         }
-        const after = prepare.call(db, 'SELECT * FROM __drizzle_migrations ORDER BY id').all();
+        const after = prepare.call(db, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([]);
         probes.push({
           scope,
           code,

@@ -43,6 +43,7 @@ import { createExecutionStepJournalReader } from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   NanoHostEffectNotEnqueuedError,
+  type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
 import {

@@ -19,7 +19,6 @@ import {
   CreateWorkspaceMaterialResponseSchema,
   SaveWorkspaceMaterialRevisionResponseSchema,
 } from '@openkit/protocol/retained';
-import type { WorkerContextPackageTrace } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { getArtifactReview } from '../artifact-reviews.js';
 import {
@@ -27,6 +26,7 @@ import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
+import type { WorkerContextPackageTrace } from '../context/worker-context-package.js';
 import {
   projectThreadTaskInputs,
   readCurrentWorkerContextTrace,
@@ -1473,7 +1473,7 @@ describe('SimulatedTurnExecutor', () => {
             const createArtifact = store.createArtifact.bind(store);
             const publicationPressure = vi
               .spyOn(store, 'createArtifact')
-              .mockImplementationOnce(async (artifact, payload, materialized, submission) => {
+              .mockImplementationOnce(async (artifact, payload, submission) => {
                 const forecast = reserve.mock.calls.at(-1)![0];
                 const pending =
                   forecast.stagingBytes +
@@ -1486,7 +1486,7 @@ describe('SimulatedTurnExecutor', () => {
                   stagingBytes: capacity - configuredReserve - pending,
                 });
                 try {
-                  return await createArtifact(artifact, payload, materialized, submission);
+                  return await createArtifact(artifact, payload, submission);
                 } finally {
                   contender.release();
                 }

@@ -1808,7 +1808,9 @@ describe('Goal definition projections', () => {
         } finally {
           acquisitionHttp.mockRestore();
         }
-        const read = await tools.find((tool) => tool.name === 'goal.read')!.execute({});
+        const read = await tools
+          .find((tool) => tool.name === 'goal.read')!
+          .execute({}, executionContext());
         expect(read.isError).not.toBe(true);
         expect(JSON.parse((read.content[0] as { text: string }).text).goal.goalId).toBe(
           goal.goalId
@@ -1894,6 +1896,13 @@ describe('Goal definition projections', () => {
 
 import { executeGoalOperation, readGoalView } from './runtime/goal-owner.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
+
+let executionCallSequence = 0;
+const executionContext = () => ({
+  callId: `call_execute_${++executionCallSequence}`,
+  toolOccurrence: 1,
+  signal: new AbortController().signal,
+});
 
 it('discloses and grants a Coordinator proposal to the current administrator without membership, retaining actual attribution and refusing revoked consumption', async () => {
   let signedIn: { user: { id: string } } | null = null;

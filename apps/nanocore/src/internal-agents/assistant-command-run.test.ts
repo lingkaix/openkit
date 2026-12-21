@@ -18,6 +18,7 @@ import {
 } from '../catalog/resource-catalog.js';
 import * as knowledgeOverview from '../context/knowledge-overview.js';
 import { compactWorkspaceEvidenceBundles, readWorkObservationBody } from '../evidence-bundles.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import type { ResolvedLogicalModel } from '../llm/logical-models.js';
 import { ModelCaptureError, withTurnModelCapture } from '../llm/model-capture.js';
 import type { OpenAICompatibleResponsesResponse } from '../llm/openai-compatible-client.js';

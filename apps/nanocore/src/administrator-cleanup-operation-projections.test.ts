@@ -26,7 +26,6 @@ import {
 } from './auth/access-token-store.js';
 import type { Actor } from './auth/identity.js';
 import type { AuthVariables } from './auth/middleware.js';
-import { listNanoHostTransportTokenRecords } from './auth/nanohost-transport-token-store.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
 import { createOperationInvocation } from './operation-composition.js';
 import { OperationError } from './operation-error.js';
@@ -42,7 +41,6 @@ import {
 } from './runtime/execution-journal.js';
 import type { ExecutionInvocation, ExecutionJournalRef } from './runtime/execution-step-journal.js';
 import { openNanoHostHarnessHandle } from './runtime/nanohost-harness.js';
-import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
 import { createWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import {
   createSchedulerAdmissionEntry,
@@ -57,18 +55,11 @@ import { formatCloseOccurrenceKey } from './storage/core-write-ports.js';
 import {
   type CoreDb,
   openCoreDb,
-  openServerOwnerReadConnection,
   readWorkspaceLifecycle,
   serverStoragePath,
 } from './storage/db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from './storage/runtime-target-codecs.js';
 import {
@@ -388,15 +379,10 @@ async function bindNanoHostWriter(f: Fixture) {
   const result = await getControlStoreWorkerClient().bindNanoHostOwner(
     f.dataRoot,
     {
-      getWorkerBackendSession,
-      inspectNanoHostRuntimeTargetTransition,
-      listNanoHostTransportTokenRecords,
-      prepareNanoHostRuntimeTargetTransition,
-      readNanoHostEpochInvalidation,
-      readPendingNanoHostEpochRetirement,
+      inspectWorkerFinalIntake: true,
+      isEnrollmentAdministrator: true,
     },
-    { enabled: () => true },
-    openServerOwnerReadConnection
+    { enabled: () => true }
   );
   if (result.state !== 'ready') throw new Error(`NanoHost writer: ${result.reason}`);
   return result.value;

@@ -269,13 +269,13 @@ describe('A-STO-16 atomic async capacity grants and falsifying probe', () => {
     expect(resA).toBeDefined();
     expect(resB).toBeDefined();
 
-    await resB!.assertReceivingDevice(join(rootB, 'b'));
-    await expect(resB!.assertReceivingDevice(join(rootA, 'a'))).rejects.toMatchObject({
+    await resB!.assertReceivingDevice!(join(rootB, 'b'));
+    await expect(resB!.assertReceivingDevice!(join(rootA, 'a'))).rejects.toMatchObject({
       code: 'storage_capacity_unavailable',
     });
 
     // Adjusting device B via recordWritten, consumePrepared, and reduceTo never frees device A's 60 bytes.
-    const preparedB = resB!.consumePrepared(20);
+    const preparedB = resB!.consumePrepared!(20);
     preparedB.recordWritten(20);
     preparedB.release();
     resB!.recordWritten(20);

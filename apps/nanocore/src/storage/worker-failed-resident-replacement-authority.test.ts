@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import type { HostObjectStatus } from '@openkit/protocol';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';

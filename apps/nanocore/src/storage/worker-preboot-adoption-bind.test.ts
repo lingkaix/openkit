@@ -816,7 +816,7 @@ describe('worker pre-boot adoption, BIND, and boot busy-pinning', () => {
     });
     const effects = restarted.effects.length;
     await expect(
-      restarted.executor.prepareLaunchForTurn(store, {
+      restarted.executor.prepareLaunchForTurn!(store, {
         agentSetup: createTestAgentSetup({
           imageRef: `sha256:${'a'.repeat(64)}`,
           requiredCapabilities: ['trusted-worker-inference-relay'],

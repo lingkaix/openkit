@@ -926,40 +926,6 @@ async function admitOriginal(prepareWorkspace = false, submitNative = true) {
   return { f, root, core, store, actor, input, now, retained };
 }
 
-/** Uses the real FULL Native writer and only replaces the physical peer when a test injects a cut. */
-function _cleanupFixtureBoot(
-  fixture: Awaited<ReturnType<typeof admitOriginal>>,
-  ports: Partial<BootNanoHostCleanupOwners> = {}
-) {
-  const { f, root, core } = fixture;
-  const read = f.owner.storage.owner.read;
-  const write = (input: NanoHostRecoveryMutation) =>
-    f.send({ kind: 'pinned-recovery', input, dataRoot: root });
-  const reconcileAcceptedFinalStatus = vi.fn();
-  const owners: BootNanoHostCleanupOwners = {
-    isTurnExecutionActive: () => false,
-    cleanupClaimedBackendSession: vi.fn(async () => {
-      throw new Error('Unexpected physical contact.');
-    }),
-    restoreClaimedCleanupResult: vi.fn(),
-    inspectIdleCleanup: vi.fn(),
-    commitPhysicalTransition: async (input) => ({ state: 'ready', value: await write(input) }),
-    commitOrphanAudit: vi.fn(),
-    commitOrphanRetirement: vi.fn(),
-    ...ports,
-  };
-  const boot = bindBootNanoHostAttemptRecovery(
-    {
-      ...f.owner.storage.owner,
-      readWorkerCompletion: read,
-      afterWorkerControlAcknowledgement: async (next) => next(),
-    } as NanoHostOwnerBinding,
-    { coreDb: core, reconcileAcceptedFinalStatus },
-    owners
-  );
-  return { boot, owners, write, reconcileAcceptedFinalStatus };
-}
-
 /** Reads the pre-claim admission from the original Core and Native fixture owners. */
 function _cleanupRequest({ core, f }: Awaited<ReturnType<typeof admitOriginal>>) {
   const lease = readRetainedNanoHostSubmission(core, attemptId)!.lease;
@@ -1833,7 +1799,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
         expect(listWorkspaceRuntimeEvidence(workspace, workspaceId)).toContainEqual(
           expect.objectContaining({ phase: 'teardown', turnId, completedAt: classifiedAt })
         );
-      if (admitted && mutation.kind !== 'retire-orphan') {
+      if (admitted) {
         const owner = admitted.value.owner;
         if (
           mutation.kind === 'transition' &&

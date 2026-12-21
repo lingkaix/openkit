@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { WorkerOptions } from 'node:worker_threads';
+import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
 import {
   canonicalJsonText,
   compareCodeUnits,
@@ -308,9 +308,9 @@ vi.mock('node:worker_threads', async (load) => {
               schemaBoundary.events.push('ack');
           }
           return emit(event, ...args);
-        }) as native.Worker['emit'];
+        }) as NativeWorker['emit'];
         const postMessage = this.postMessage.bind(this);
-        this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
+        this.postMessage = ((...args: Parameters<NativeWorker['postMessage']>) => {
           const raw = args[0] as Record<string, unknown> | null;
           const slot =
             raw !== null &&
@@ -353,7 +353,7 @@ vi.mock('node:worker_threads', async (load) => {
             }
           }
           return postMessage(...args);
-        }) as native.Worker['postMessage'];
+        }) as NativeWorker['postMessage'];
       }
     },
   };

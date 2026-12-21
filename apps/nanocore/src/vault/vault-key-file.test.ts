@@ -104,7 +104,7 @@ describe('encrypted-file vault key file source', () => {
     const key = Buffer.alloc(32, 'o');
     writeFileSync(keyPath, key);
     chmodSync(keyPath, 0o600);
-    const currentEuid = process.geteuid();
+    const currentEuid = process.geteuid!();
     const getEuid = vi.spyOn(process, 'geteuid').mockReturnValue(currentEuid + 1);
 
     try {

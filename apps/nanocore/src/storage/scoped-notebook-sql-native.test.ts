@@ -576,7 +576,15 @@ it.each(['user', 'server'] as const)(
     )!;
     expect(receipt.response.id).toBe(first.notebookRevision);
     const prefix = f.rows();
-    expect(() => f.input.store.recordCommandRequest(receipt, f.db)).toThrow();
+    expect(() =>
+      f.input.store.recordCommandRequest({
+        command: receipt.command,
+        requestId: receipt.requestId,
+        scope: receipt.scope,
+        inputHash: receipt.inputHash,
+        response: receipt.response,
+      })
+    ).toThrow();
     expect(f.rows()).toEqual(prefix);
   }
 );

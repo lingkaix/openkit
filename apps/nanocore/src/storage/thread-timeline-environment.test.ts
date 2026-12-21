@@ -185,7 +185,10 @@ interface LedgerRead {
 /** Observes real returned rows and native query plans; no source statement or result is replaced. */
 function observeLedgerReads() {
   const reads: LedgerRead[] = [];
-  const prepare = Database.prototype.prepare;
+  const prepare = Database.prototype.prepare as (
+    this: Database.Database,
+    sql: string
+  ) => Database.Statement<unknown[]>;
   vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
     this: Database.Database,
     sql: string
@@ -425,7 +428,10 @@ describe('Recorded per-run timeline environment', () => {
         { category: 'llm', unit: 'tokens', source: 'gateway-observed', quantity: 7 },
       ]);
       const ledgerReads: string[] = [];
-      const prepare = Database.prototype.prepare;
+      const prepare = Database.prototype.prepare as (
+        this: Database.Database,
+        sql: string
+      ) => Database.Statement<unknown[]>;
       vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
         this: Database.Database,
         sql: string

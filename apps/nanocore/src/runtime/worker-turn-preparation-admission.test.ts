@@ -402,7 +402,7 @@ describe('worker Turn preparation and pre-dispatch admission', () => {
           workspaceCwd: null,
           workspaceRoots: [],
         };
-        const prepared = await native.executor.prepareLaunchForTurn(store, input);
+        const prepared = await native.executor.prepareLaunchForTurn!(store, input);
         expect(prepared.replacementRequired).toBe(true);
         expect(prepared.currentResident?.id).toBe(firstLaunchId);
         expect(prepared.launchId).toBe(input.freshLaunchId);
@@ -445,7 +445,7 @@ describe('worker Turn preparation and pre-dispatch admission', () => {
         });
         let refusal: unknown;
         try {
-          await native.executor.commitPreparedLaunchForTurn(store, {
+          await native.executor.commitPreparedLaunchForTurn!(store, {
             attemptId,
             preparation: input,
             prepared,

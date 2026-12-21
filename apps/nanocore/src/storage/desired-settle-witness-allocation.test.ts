@@ -190,7 +190,7 @@ it.each([
       shareDesiredLifecycle: true,
       readIdlePeer: () => {
         if (!h2client) throw new Error('Actual native H2 client is unavailable.');
-        const connectionId = authority.connectionId(physical);
+        const connectionId = authority.connectionId!(physical);
         if (!connectionId) throw new Error('Actual native H2 connection is unbound.');
         return { dispatch, client: h2client, connectionId };
       },

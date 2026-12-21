@@ -24,6 +24,13 @@ import { createGoalTools } from './goal-coordinator.js';
 import { executeGoalOperation, readGoalView } from './goal-owner.js';
 import { updateWorkerCheckpoint, upsertWorkerCheckpoint } from './worker-checkpoints.js';
 
+let executionCallSequence = 0;
+const executionContext = () => ({
+  callId: `call_execute_${++executionCallSequence}`,
+  toolOccurrence: 1,
+  signal: new AbortController().signal,
+});
+
 /** Composes the real Goal, Task evidence, operation admission and transient Coordinator loop. */
 it.each([
   {
@@ -514,7 +521,7 @@ it.each([
       );
       const tool = (name: string) => tools.find((tool) => tool.name === name)!;
       const read = async (name: string, args: Record<string, unknown>) => {
-        const result = await tool(name).execute(args);
+        const result = await tool(name).execute(args, executionContext());
         return { ...result, output: JSON.parse((result.content[0] as { text: string }).text) };
       };
       const failedTurn = await store.createTurn(

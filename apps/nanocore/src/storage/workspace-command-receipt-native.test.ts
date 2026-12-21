@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
+import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { registerUserKnowledgeSource } from '../knowledge/scoped-knowledge-sources.js';
@@ -70,7 +71,7 @@ vi.mock('./db.js', async (load) => {
         observeReadonly('prepare', sql, error);
         throw error;
       }
-      const run = statement.run.bind(statement);
+      const run = statement.run.bind(statement) as (...params: unknown[]) => Database.RunResult;
       statement.run = (...args) => {
         try {
           return run(...args);

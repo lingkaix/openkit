@@ -583,7 +583,8 @@ async function createImportedHistoryFixture(
     : importedTrace;
   const sourceEnvironmentPackage = accepted.authorities.readAgentEnvironmentPackage(
     accepted.trace.workspaceId,
-    accepted.trace.packageSnapshotId
+    accepted.trace.packageSnapshotId,
+    accepted.trace.launchId
   )!;
   const environmentPackage = {
     ...sourceEnvironmentPackage,
@@ -1800,7 +1801,7 @@ describe('worker Context Package owner', () => {
       ) => ({
         authorities: {
           ...fixture.authorities,
-          readAgentEnvironmentPackage: (...args: [string, string]) => {
+          readAgentEnvironmentPackage: (...args: [string, string, string]) => {
             const environmentPackage = fixture.authorities.readAgentEnvironmentPackage(...args);
             return environmentPackage
               ? {

@@ -26,7 +26,7 @@ import { listWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import type {
   LLMGatewayDispatchContext,
   LLMGatewayProviderDispatcher,
-} from '../llm/gateway-dispatcher.js';
+} from '../llm/provider-dispatcher.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';

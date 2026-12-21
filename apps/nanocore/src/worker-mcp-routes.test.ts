@@ -1021,8 +1021,8 @@ describe('worker MCP routes', () => {
         // Hold the real schema ACK: HTTP pooling has no per-discovery teardown await.
         const schemaPublication = vi
           .spyOn(nativeWriter, 'workspaceCapability')
-          .mockImplementation(async (db, command, options) => {
-            const result = await publishSchema(db, command, options);
+          .mockImplementation(async (db, command) => {
+            const result = await publishSchema(db, command);
             if (command.kind === 'mcp-schema') {
               enteredCleanup();
               await cleanupHold;
@@ -9686,15 +9686,13 @@ describe('MCP proved failure and admitted schema observation', () => {
       const client = getControlStoreWorkerClient();
       const workspaceCapability = client.workspaceCapability.bind(client);
       let injected = false;
-      const schema = vi
-        .spyOn(client, 'workspaceCapability')
-        .mockImplementation((db, input, options) => {
-          if (fault === 'native-busy' && input.kind === 'mcp-schema') {
-            injected = true;
-            return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
-          }
-          return workspaceCapability(db, input, options);
-        });
+      const schema = vi.spyOn(client, 'workspaceCapability').mockImplementation((db, input) => {
+        if (fault === 'native-busy' && input.kind === 'mcp-schema') {
+          injected = true;
+          return Promise.reject(new ControlStoreWorkerError('busy', 'not-committed'));
+        }
+        return workspaceCapability(db, input);
+      });
       if (fault === 'sql-busy')
         f.discovery(() => {
           injected = true;

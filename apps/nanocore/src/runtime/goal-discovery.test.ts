@@ -16,6 +16,13 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { createGoalTools, type GoalWorkerCandidate } from './goal-coordinator.js';
 import { executeGoalOperation, readGoalView } from './goal-owner.js';
 
+let executionCallSequence = 0;
+const executionContext = () => ({
+  callId: `call_execute_${++executionCallSequence}`,
+  toolOccurrence: 1,
+  signal: new AbortController().signal,
+});
+
 /** Uses real operation admission and catalog reads; only live setup resolution is supplied. */
 async function fixture(actorKind: 'session' | 'local' = 'session') {
   const root = mkdtempSync(join(tmpdir(), 'goal-discovery-'));
@@ -101,7 +108,7 @@ it.each(['session', 'local'] as const)(
   async (actorKind) => {
     const f = await fixture(actorKind);
     try {
-      const result = await f.tool.execute({});
+      const result = await f.tool.execute({}, executionContext());
       expect(result.isError).not.toBe(true);
       expect(JSON.parse(result.content[0]!.text!)).toEqual({
         items: [
@@ -124,7 +131,9 @@ it.each(['session', 'local'] as const)(
       );
       expect(names).not.toContain('agent_list');
       f.setCandidates([]);
-      expect(JSON.parse((await f.tool.execute({})).content[0]!.text!)).toEqual({ items: [] });
+      expect(JSON.parse((await f.tool.execute({}, executionContext())).content[0]!.text!)).toEqual({
+        items: [],
+      });
       expect(f.tools.map((tool) => tool.name)).toEqual(names);
     } finally {
       await f.close();
@@ -137,7 +146,7 @@ it.each([{ workspaceId: 'other' }, { agentId: 'replacement' }, { goalId: 'other'
   async (value) => {
     const f = await fixture();
     try {
-      const result = await f.tool.execute(value);
+      const result = await f.tool.execute(value, executionContext());
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.content[0]!.text!)).toMatchObject({ code: 'invalid_request' });
     } finally {
@@ -157,13 +166,15 @@ it('preserves blocked supply and refuses a failed catalog read instead of return
         reasons: ['Current Worker setup is not ready.'],
       },
     ]);
-    expect(JSON.parse((await f.tool.execute({})).content[0]!.text!)).toMatchObject({
+    expect(
+      JSON.parse((await f.tool.execute({}, executionContext())).content[0]!.text!)
+    ).toMatchObject({
       items: [{ readiness: 'blocked' }],
     });
     vi.spyOn(f.store, 'getWorkspaceResources').mockImplementation(() => {
       throw new Error('PRIVATE_DIAGNOSTIC_CANARY');
     });
-    const result = await f.tool.execute({});
+    const result = await f.tool.execute({}, executionContext());
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0]!.text!)).toMatchObject({
       code: 'worker_discovery_unavailable',
@@ -181,7 +192,7 @@ it('rechecks actor authority before publishing discovery', async () => {
       f.coreDb.sqlite.transaction(() => disableCanonicalUser(f.coreDb, f.userId))();
       return [{ agentId: 'selected-worker', runtime: 'codex', readiness: 'ready', reasons: [] }];
     });
-    const result = await f.tool.execute({});
+    const result = await f.tool.execute({}, executionContext());
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result)).not.toContain('selected-worker');
   } finally {
@@ -196,7 +207,7 @@ it('refuses an ended Coordinator', async () => {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
-    expect((await f.tool.execute({})).isError).toBe(true);
+    expect((await f.tool.execute({}, executionContext())).isError).toBe(true);
   } finally {
     await f.close();
   }
@@ -208,7 +219,9 @@ it('refuses incomplete or oversized discovery without publishing a partial candi
     f.setCandidates([
       { agentId: 'removed-worker', runtime: 'codex', readiness: 'ready', reasons: [] },
     ]);
-    expect(JSON.parse((await f.tool.execute({})).content[0]!.text!)).toMatchObject({
+    expect(
+      JSON.parse((await f.tool.execute({}, executionContext())).content[0]!.text!)
+    ).toMatchObject({
       code: 'worker_discovery_changed',
     });
     f.setCandidates(
@@ -219,7 +232,9 @@ it('refuses incomplete or oversized discovery without publishing a partial candi
         reasons: [],
       }))
     );
-    expect(JSON.parse((await f.tool.execute({})).content[0]!.text!)).toMatchObject({
+    expect(
+      JSON.parse((await f.tool.execute({}, executionContext())).content[0]!.text!)
+    ).toMatchObject({
       code: 'result_too_large',
     });
     f.setCandidates([
@@ -230,7 +245,9 @@ it('refuses incomplete or oversized discovery without publishing a partial candi
         reasons: ['x'.repeat(65536)],
       },
     ]);
-    expect(JSON.parse((await f.tool.execute({})).content[0]!.text!)).toMatchObject({
+    expect(
+      JSON.parse((await f.tool.execute({}, executionContext())).content[0]!.text!)
+    ).toMatchObject({
       code: 'result_too_large',
     });
   } finally {

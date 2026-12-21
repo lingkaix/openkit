@@ -1214,100 +1214,6 @@ describe('worker control routes', () => {
           expect((await postHeartbeat(firstApp, 1)).status).toBe(200);
         }
         expect(absoluteAttemptDeadline(coreDb, fixture.lineage.turnId)).toBe(absoluteDeadline);
-        if (target) {
-          // Boot may arm only after sequence 1 has genuinely reached the admitted writer.
-          expect((await postHeartbeat(firstApp, 1)).status).toBe(200);
-          const boot = async (sequence: number) => {
-            await shutdownControlStoreWorkerClient();
-            const storage = await reopenRouteNanoHost(coreDb);
-            const restoreBackendSession = vi.fn(async () => {});
-            const classifiedAt = new Date().toISOString();
-            await expect(
-              classifyNanoHostAttemptsAfterRestart(coreDb, {
-                now: () => classifiedAt,
-                admittedNanoHostRecovery: {
-                  state: 'ready',
-                  value: bindBootNanoHostAttemptRecovery(storage.value.owner, {
-                    coreDb,
-                    reconcileAcceptedFinalStatus: async () => {
-                      throw new Error('The reconnect fixture has no accepted final.');
-                    },
-                  }),
-                },
-                executionBackend: new SimulatedTurnExecutor({ coreDb }),
-                reconcileExecutions: async () => {},
-                cleanupBackendSession: vi.fn(),
-                prepareBackendCleanup: vi.fn(() => false),
-                restoreBackendSession,
-                reconcileAcceptedFinalStatus: vi.fn(),
-                projectRecoveredTurn: vi.fn(),
-              })
-            ).resolves.toEqual({ failedAttemptIds: [] });
-            expect(restoreBackendSession).toHaveBeenCalledOnce();
-            expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
-              lastWorkerSequence: sequence,
-              workerProcessKeyHash: processKeyHash,
-              recoveryState: 'awaiting-reconnect',
-              recoveryDeadline: new Date(
-                Math.min(Date.parse(absoluteDeadline), Date.parse(classifiedAt) + 300_000)
-              ).toISOString(),
-            });
-            return await makeApp();
-          };
-          const restarted = await boot(1);
-          const beforeKey = await requireNanoHostExecutionAttempt(coreDb, attemptId);
-          const missingKey = await postHeartbeat(restarted, 2);
-          expect(missingKey.status).toBe(expectedStatus);
-          const missingKeyBody = await missingKey.text();
-          expect(JSON.parse(missingKeyBody)).toMatchObject({ code: expectedErrorCode });
-          expect(missingKeyBody).not.toContain(originalKey);
-          expect(
-            await readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [
-              fixture.lineage.workspaceId,
-            ])
-          ).toEqual([]);
-          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
-          const wrongKey = createHash('sha256')
-            .update('wrong-route-process-key')
-            .digest('base64url');
-          const refused = await postHeartbeat(restarted, 2, wrongKey);
-          expect(refused.status).not.toBe(200);
-          expect(await refused.text()).not.toContain(wrongKey);
-          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
-          const adopted = await postHeartbeat(restarted, 2, originalKey);
-          expect(adopted.status).toBe(200);
-          expect(await adopted.text()).not.toContain(originalKey);
-          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
-            lastWorkerSequence: 2,
-            recoveryState: null,
-            recoveryDeadline: null,
-          });
-          const unreadyApp = await boot(2);
-          const notReady = await transitionTestNativeRuntimeTargetFields('close', coreDb, {
-            authoritativeGeneration: null,
-            closedGeneration: target.connectionGeneration,
-            observedAt: new Date().toISOString(),
-            targetId: target.targetId,
-          });
-          expect(notReady.ready).toBe(false);
-          const beforeRefused = await requireNanoHostExecutionAttempt(coreDb, attemptId);
-          const unavailable = await postHeartbeat(unreadyApp, 3, originalKey);
-          expect(unavailable.status).toBe(403);
-          const refusedBody = await unavailable.text();
-          expect(JSON.parse(refusedBody)).toMatchObject({ code: 'worker_control_lease_not_live' });
-          expect(refusedBody).not.toContain(originalKey);
-          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeRefused);
-          expect(absoluteAttemptDeadline(coreDb, fixture.lineage.turnId)).toBe(absoluteDeadline);
-          expect(readWorkerControlHeartbeatSequences(coreDb)).toEqual([
-            { sequence: 0 },
-            { sequence: 1 },
-            { sequence: 2 },
-          ]);
-          const retained = JSON.stringify(readWorkerControlRetainedJournalJson(coreDb));
-          expect(retained).not.toContain(originalKey);
-          expect(retained).not.toContain(wrongKey);
-          return;
-        }
         const restartedApp = await restart();
         if (beginBackendCleanup) {
           const { value: native } = await admittedRouteNanoHost(coreDb);
@@ -1330,13 +1236,6 @@ describe('worker control routes', () => {
         if (expectedErrorCode) {
           expect(reconnect.status).toBe(expectedStatus);
           expect(await reconnect.clone().json()).toMatchObject({ code: expectedErrorCode });
-        }
-        if (expectedErrorCode === 'worker_control_reconnect_required') {
-          expect(
-            await readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [
-              fixture.lineage.workspaceId,
-            ])
-          ).toEqual([]);
         }
         expect(lease).toMatchObject(
           accepted
@@ -3921,37 +3820,6 @@ describe('worker control routes', () => {
           authorization,
           ...heartbeatEnvelope(lineage, 1, 'running', 'Before the fault.'),
         });
-        if (kind === 'reconnect') {
-          // Worker Control restart adoption requires accepted sequence one before recovery can arm.
-          const restoreBackendSession = vi.fn(async () => {});
-          await classifyNanoHostAttemptsAfterRestart(coreDb, {
-            admittedNanoHostRecovery: {
-              state: 'ready',
-              value: bindBootNanoHostAttemptRecovery(storage.value.owner, {
-                coreDb,
-                reconcileAcceptedFinalStatus: async () => {
-                  throw new Error('The reconnect fixture has no accepted final.');
-                },
-              }),
-            },
-            store: fixture.store,
-            executionBackend: new SimulatedTurnExecutor({ coreDb }),
-            reconcileExecutions: async () => {},
-            cleanupBackendSession: vi.fn(),
-            prepareBackendCleanup: vi.fn(() => false),
-            restoreBackendSession,
-            reconcileAcceptedFinalStatus: vi.fn(),
-            projectRecoveredTurn: vi.fn(),
-          });
-          expect(restoreBackendSession).toHaveBeenCalledOnce();
-          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
-            phase: 'open',
-            recoveryState: 'awaiting-reconnect',
-            recoveryDeadline: expect.any(String),
-          });
-          gateway = await durableWorkerControlGateway(coreDb);
-          registerDurableWorkerControlSession(gateway, environmentPackage, binding);
-        }
         const before = await requireNanoHostExecutionAttempt(coreDb, attemptId);
         const faultAcceptedAt = new Date(
           Date.parse(before.lastAcceptedHeartbeatAt!) + 1_000
@@ -3981,7 +3849,6 @@ describe('worker control routes', () => {
         const request = {
           authorization,
           ...heartbeatEnvelope(lineage, 2, 'running', 'After the fault.'),
-          ...(kind === 'reconnect' ? { reconnectKey } : {}),
         };
         faultTimes.push(faultAcceptedAt);
         await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>

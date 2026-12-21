@@ -129,7 +129,7 @@ describe('evaluateAccess', () => {
 
     expect(decision.effect).toBe('allow');
     expect(decision.trace.user).toBe('user:alice');
-    expect(policy.elements.some((element) => element.kind === 'process')).toBe(false);
+    expect(policy.elements.map((element) => element.kind as string)).not.toContain('process');
   });
 
   it('supports association targets that are NGAC attributes, including user attributes', () => {

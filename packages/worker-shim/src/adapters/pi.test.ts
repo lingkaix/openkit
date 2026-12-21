@@ -1344,7 +1344,7 @@ ${
     expect(child.stdout?.readableEnded).toBe(true);
     expect(child.stderr?.readableEnded).toBe(true);
     expect((child.stdio[3] as Duplex).readableEnded).toBe(true);
-    expect(session.nativeEvidence()).toEqual({
+    expect(session.nativeEvidence!()).toEqual({
       processExited: true,
       pipesDrained: true,
     });

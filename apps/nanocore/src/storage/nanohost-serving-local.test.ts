@@ -15,12 +15,10 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
-import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { readNanoHostMeasuredHarnessIdentity } from '../runtime/nanohost-harness-records.js';
 import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
@@ -39,7 +37,7 @@ import {
 } from './control-store-worker-client.js';
 import type { NanoHostCoreReads } from './core-write-ports.js';
 import { getCoreWriteTestSeams } from './core-write-test-seams.js';
-import { openCoreDb, openCoreReadDb, openServerOwnerReadConnection } from './db.js';
+import { openCoreDb, openCoreReadDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import { applyMigrations } from './migrate.js';
@@ -133,12 +131,6 @@ interface ServingProjection {
   readonly nextPage: ReturnType<NanoHostCoreReads['listDrainingResidents']>;
 }
 
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './nanohost-epoch-invalidation-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import type { StorageResult } from './storage-owner.js';
@@ -424,15 +416,10 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       const bound = await worker.bindNanoHostOwner(
         root,
         {
-          getWorkerBackendSession,
-          listNanoHostTransportTokenRecords,
-          prepareNanoHostRuntimeTargetTransition,
-          readNanoHostEpochInvalidation,
-          inspectNanoHostRuntimeTargetTransition,
-          readPendingNanoHostEpochRetirement,
+          inspectWorkerFinalIntake: true,
+          isEnrollmentAdministrator: true,
         },
-        { enabled: () => true },
-        openServerOwnerReadConnection
+        { enabled: () => true }
       );
       if (bound.state !== 'ready')
         throw new Error(`Expected the NanoHost owner, got ${bound.reason}.`);
@@ -843,15 +830,8 @@ it('holds mixed Core Harness, backend and storage mutations before their physica
   const bound = await writer.bindNanoHostOwner(
     f.root,
     {
-      getWorkerBackendSession,
-      hasQueuedNanoHostHarnessOperation: () => false,
-      isEnrollmentAdministrator: true as const,
-      listNanoHostTransportTokenRecords,
-      prepareNanoHostRuntimeTargetTransition,
-      readClosedNanoHostEpochCoverage: () => null,
-      readNanoHostEpochInvalidation,
-      inspectNanoHostRuntimeTargetTransition,
-      readPendingNanoHostEpochRetirement,
+      inspectWorkerFinalIntake: true,
+      isEnrollmentAdministrator: true,
     },
     f.serving
   );

@@ -169,14 +169,14 @@ async function fixture() {
         /^(?:INSERT(?: OR \w+)? INTO|UPDATE)\s+(?:main\.)?["[]?idempotency_requests\b/i.test(
           sql.trim()
         ) &&
-        prepare.call(db, "SELECT name FROM sqlite_master WHERE name='pending_requests'").get()
+        prepare.call(db, "SELECT name FROM sqlite_master WHERE name='pending_requests'").get([])
       ) {
         const rows = prepare
           .call(
             db,
             "SELECT p.claim,p.disposition FROM idempotency_requests i LEFT JOIN pending_requests p ON p.request_id=i.response_id WHERE i.command_name='approval.respond'"
           )
-          .all() as Array<{ claim: string; disposition: string | null }>;
+          .all([]) as Array<{ claim: string; disposition: string | null }>;
         if (rows.length) Atomics.store(state, 8, rows.length);
         if (rows.some((row) => row.claim !== 'finished' || row.disposition === null))
           Atomics.add(state, 7, 1);

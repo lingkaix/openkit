@@ -322,7 +322,7 @@ describe('worker Epoch dispatch recheck, restart recovery, and storage authority
         workingDirectory: '/tmp/openkit-bootstrap',
       },
     };
-    const effect = vi.fn(async () => inspection);
+    const effect = vi.fn(async (_request: NanoHostSessionEffectRequest) => inspection);
     const peerEffect = async (request: NanoHostSessionEffectRequest): Promise<unknown> =>
       effect(request);
     const sessionDispatch: NanoHostSessionDispatch = {

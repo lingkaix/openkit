@@ -2394,9 +2394,9 @@ describe('D0-2 same-deployment restore', () => {
       const remove = storageFiles.removeIdentifiedCanonicalEntry;
       const reap = vi
         .spyOn(storageFiles, 'removeIdentifiedCanonicalEntry')
-        .mockImplementation((entry) => {
+        .mockImplementation((entry, parent) => {
           if (entry.path === predecessorDb) throw new Error('Retain the exact W1 predecessor.');
-          return remove(entry);
+          return remove(entry, parent);
         });
       try {
         await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({

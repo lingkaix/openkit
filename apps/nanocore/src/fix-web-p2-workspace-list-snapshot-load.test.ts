@@ -212,16 +212,9 @@ describe('FIX-WEB-P2 witness 2 (workspace.list concurrent snapshot invalidation 
         dataRoot: string,
         workspaceId: string,
         queryName: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[2],
-        params: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[3],
-        timeoutMs?: number
+        params: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[3]
       ) => {
-        const reply = await originalReadWorkspace(
-          dataRoot,
-          workspaceId,
-          queryName,
-          params,
-          timeoutMs
-        );
+        const reply = await originalReadWorkspace(dataRoot, workspaceId, queryName, params);
         if (
           !pausedOnce &&
           queryName === 'workspace.product-projection' &&
@@ -314,13 +307,12 @@ describe('MT-05 A3: workspace.list fan-out at 65 real Workspaces (cap+1)', () =>
       dataRoot: string,
       workspaceId: string,
       queryName: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[2],
-      params: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[3],
-      timeoutMs?: number
+      params: Parameters<typeof client.readWorkspaceSnapshotAtRoot>[3]
     ) => {
       activeReads += 1;
       if (activeReads > peakConcurrentReads) peakConcurrentReads = activeReads;
       try {
-        return await originalReadWorkspace(dataRoot, workspaceId, queryName, params, timeoutMs);
+        return await originalReadWorkspace(dataRoot, workspaceId, queryName, params);
       } finally {
         activeReads -= 1;
       }

@@ -37,6 +37,7 @@ import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
+import type { TargetPublicationBarrierController } from './nanohost-transport-owner.js';
 import { controlExecutions } from './schema/execution-journal.js';
 import { seedU3StoppedSandboxRuntimeRecord } from './test-support/host-desired-objects-u3.fixture.js';
 
@@ -108,7 +109,9 @@ async function openExchange(label: string) {
     receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
     nativeStorage,
   };
-  const barrier = nativeStorage.v2?.publicationBarrier ?? nativeStorage.publicationBarrier;
+  const barrier = (nativeStorage.v2?.publicationBarrier ?? nativeStorage.publicationBarrier) as
+    | TargetPublicationBarrierController
+    | undefined;
   barrier?.registerActiveConnection({
     targetId: readiness.targetId,
     identityId: readiness.identityId,

@@ -73,11 +73,12 @@ async function fixture() {
     { byteLength: 0, coverage: 'pending', positions: {} },
     readWorkerRawOutput(db, scope),
     async (positions, immediate) => {
-      await getControlStoreWorkerClient().workspaceCapability(
-        db,
-        { kind: 'raw-observe', ...scope, callId: call.id, positions: [...positions] },
-        { immediate }
-      );
+      await getControlStoreWorkerClient().workspaceCapability(db, {
+        kind: 'raw-observe',
+        ...scope,
+        callId: call.id,
+        positions: [...positions],
+      });
     }
   );
   const stock = deepseekProvider(),

@@ -276,13 +276,16 @@ async function createRestorableWorkerControlFixture(
 
 describe('worker control gateway restart hydration', () => {
   afterEach(() => vi.useRealTimers());
-  it('skips restart hydration before the scheduler schema exists', () => {
+  it('skips restart hydration before the scheduler schema exists', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-control-empty-rebuild-')));
     onTestFinished(() => disposeTestStore(coreDb.dataRoot, coreDb));
     const gateway = new WorkerControlGateway();
 
+    const missing = { state: 'unavailable', owner: 'nanohost', reason: 'missing' } as const;
     try {
-      expect(() => rebuildWorkerControlGatewaySessions(coreDb, gateway)).not.toThrow();
+      expect(await rebuildWorkerControlGatewaySessions(coreDb, gateway, async () => missing)).toBe(
+        missing
+      );
     } finally {
       coreDb.sqlite.close();
     }

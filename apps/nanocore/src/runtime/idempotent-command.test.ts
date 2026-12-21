@@ -282,16 +282,13 @@ describe('workspace-transaction idempotent commands', () => {
           .get(receipt.key)
       ).toEqual({ input_hash: conflictingHash });
       expect(() =>
-        store.recordCommandRequest(
-          {
-            command: 'user.disable',
-            inputHash: 'sha256:test',
-            requestId: 'ambiguous-owner',
-            response: { id: userId, kind: 'user' },
-            scope: { coreId: 'server', workspaceId: testEntityId('ws', 'ambiguous-owner') },
-          },
-          coreDb
-        )
+        store.recordCommandRequest({
+          command: 'user.disable',
+          inputHash: 'sha256:test',
+          requestId: 'ambiguous-owner',
+          response: { id: userId, kind: 'user' },
+          scope: { coreId: 'server', workspaceId: testEntityId('ws', 'ambiguous-owner') },
+        })
       ).toThrow('must name exactly one Core, User, Workspace, or App owner');
     } finally {
       await shutdownControlStoreWorkerClient();

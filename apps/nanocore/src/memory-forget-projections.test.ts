@@ -133,7 +133,7 @@ function observeSourcePreviewReader(path: string) {
     if (ready && ready.queryOnly === undefined) ready.queryOnly = row.queryOnly;
     inside = true;
     try {
-      const before = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all();
+      const before = prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([]);
       if (!before.length || this.inTransaction)
         throw new Error('Unusable protected-row challenge.');
       exec.call(this, 'SAVEPOINT source_preview_reader_challenge');
@@ -143,7 +143,7 @@ function observeSourcePreviewReader(path: string) {
             this,
             'DELETE FROM __drizzle_migrations WHERE id = (SELECT id FROM __drizzle_migrations ORDER BY id LIMIT 1)'
           )
-          .run();
+          .run([]);
       } catch (error) {
         row.code =
           typeof error === 'object' && error !== null && 'code' in error
@@ -155,7 +155,7 @@ function observeSourcePreviewReader(path: string) {
       }
       row.unchanged =
         JSON.stringify(
-          prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all()
+          prepare.call(this, 'SELECT * FROM __drizzle_migrations ORDER BY id').all([])
         ) === JSON.stringify(before);
     } catch (error) {
       row.observationError = error instanceof Error ? error.message : String(error);

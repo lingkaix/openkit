@@ -36,13 +36,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import type { Actor } from '../auth/identity.js';
-import { createNanoHostOperationImplementations } from '../auth/nanohost-operations.js';
+import {
+  createNanoHostOperationImplementations,
+  revokeAdmittedNanoHostInboundCredential,
+} from '../auth/nanohost-operations.js';
 import { NANOHOST_TRANSPORT_ADMIN_REFUSAL } from '../auth/nanohost-transport-codecs.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import {
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
-  revokeAdmittedNanoHostInboundCredential,
 } from '../auth/nanohost-transport-token-store.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
