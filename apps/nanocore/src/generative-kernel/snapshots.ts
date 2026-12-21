@@ -8,6 +8,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LightAppSnapshot } from '@openkit/app-api-schemas';
 import {
@@ -171,6 +172,51 @@ export function readLightAppSnapshots(
         compareCodeUnits(left.createdAt, right.createdAt) ||
         compareCodeUnits(left.snapshotId, right.snapshotId)
     );
+}
+
+/**
+ * Lists published recovery copies asynchronously without synchronous Main filesystem I/O.
+ *
+ * @param dataRoot Data root.
+ * @param workspaceId Owning Workspace.
+ * @param appId App identity.
+ * @returns Published recovery metadata.
+ */
+export async function readLightAppSnapshotsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  appId: string
+): Promise<LightAppSnapshot[]> {
+  const root = snapshotRoot(dataRoot, workspaceId, appId);
+  let names: string[];
+  try {
+    names = await readdir(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const snapshots = await Promise.all(
+    names
+      .filter((name) => /^[a-f0-9-]{36}\.json$/.test(name))
+      .map(async (name) => {
+        const metadata = readRetainedV1(
+          JSON.parse(await readFile(join(root, name), 'utf8')),
+          (value) => StoredLightAppSnapshotV1Schema.parse(value)
+        );
+        if (`${metadata.snapshotId}.json` !== name) {
+          throw new KernelCommandError(
+            'unavailable',
+            'Snapshot identity does not match its metadata.'
+          );
+        }
+        return metadata;
+      })
+  );
+  return snapshots.sort(
+    (left, right) =>
+      compareCodeUnits(left.createdAt, right.createdAt) ||
+      compareCodeUnits(left.snapshotId, right.snapshotId)
+  );
 }
 
 /**

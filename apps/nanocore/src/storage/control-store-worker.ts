@@ -6178,7 +6178,11 @@ const transactionHandlers: {
     const result =
       request.appInput.change.kind === 'format-journal'
         ? null
-        : applyControlApp(appDatabase(owner), request.appInput, request.preparedApp);
+        : request.appInput.change.kind === 'rollback-replay'
+          ? (request.preparedApp.replayedApp ?? null)
+          : request.appInput.change.kind === 'rollback-prepare'
+            ? (request.preparedApp.preparedRollback ?? request.preparedApp.replayedApp ?? null)
+            : applyControlApp(appDatabase(owner), request.appInput, request.preparedApp);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

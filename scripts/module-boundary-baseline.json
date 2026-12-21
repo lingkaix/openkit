@@ -1049,11 +1049,9 @@
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|runIdempotentCommand": 1,
       "apps/nanocore/src/storage/app-db.ts|AppDb": 1,
-      "apps/nanocore/src/storage/app-db.ts|assertAppDefinitionMatches": 1,
       "apps/nanocore/src/storage/app-db.ts|lightAppDbPath": 1,
       "apps/nanocore/src/storage/app-db.ts|lightAppRoot": 1,
       "apps/nanocore/src/storage/app-db.ts|lightAppsRoot": 1,
-      "apps/nanocore/src/storage/app-db.ts|openAppDbReadOnly": 1,
       "apps/nanocore/src/storage/app-db.ts|openExistingAppDb": 1,
       "apps/nanocore/src/storage/app-db.ts|withExistingAppRead": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerError": 1
@@ -1072,6 +1070,10 @@
       "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlPhysicalForecastFiles": 1,
       "apps/nanocore/src/storage/migrate.ts|applyAppMigrations": 1,
       "apps/nanocore/src/storage/migrate.ts|hasPendingAppMigrations": 1
+    },
+    "apps/nanocore/src/generative-kernel/rollback-preparation.ts": {
+      "apps/nanocore/src/storage/app-db.ts|assertAppDefinitionMatches": 1,
+      "apps/nanocore/src/storage/app-db.ts|openAppDbReadOnly": 1
     },
     "apps/nanocore/src/generative-kernel/snapshots.ts": {
       "apps/nanocore/src/storage/app-db.ts|AppDb": 1

@@ -57,7 +57,10 @@ import {
   type ControlAppInput,
   type ControlAppResult,
   ControlAppResultSchema,
+  type PreparedRollbackCandidate,
+  type RollbackReplayConflict,
 } from './native-command-codecs.js';
+import { prepareRollbackCandidate } from './rollback-preparation.js';
 import { admitLightAppSchema, assertSafeSchemaEvolution } from './schema.js';
 import {
   assertSnapshotIntegrity,
@@ -75,6 +78,8 @@ export interface PreparedControlApp {
   readonly admitted?: LightAppAdmittedSchema;
   readonly schemaJson?: string;
   readonly schemaDigest?: string;
+  readonly preparedRollback?: PreparedRollbackCandidate;
+  readonly replayedApp?: CreateLightAppResponse | RollbackReplayConflict;
 }
 
 /** Prepares immutable definitions and a committed recovery copy outside the SQL body. */
@@ -86,7 +91,17 @@ export async function prepareControlApp(
   assertControlAppReceipt(appDb, input);
   const change = input.change;
   if (change.kind !== 'create') assertAppAuthority(appDb);
-  if (getCommandRequestRecordFromDb(appDb, input.receipt.key, input.receipt.createdAt)) return {};
+  const existing = getCommandRequestRecordFromDb(appDb, input.receipt.key, input.receipt.createdAt);
+  if (existing) {
+    if (change.kind === 'rollback-replay' || change.kind === 'rollback-prepare') {
+      if (existing.inputHash !== input.receipt.inputHash) {
+        return { replayedApp: { kind: 'rollback-replay-conflict' } };
+      }
+      return { replayedApp: boundedKernelResponse(projectApp(appDb)) };
+    }
+    return {};
+  }
+  if (change.kind === 'rollback-replay') return {};
   if (change.kind === 'format-journal') {
     const current = readMetadata(appDb);
     assertWritable(current);
@@ -106,6 +121,20 @@ export async function prepareControlApp(
     }
     applyAppMigrations(appDb.sqlite);
     return {};
+  }
+  if (change.kind === 'rollback-prepare') {
+    const preparedRollback = await prepareRollbackCandidate({
+      dataRoot: appDb.dataRoot,
+      workspaceId: appDb.workspaceId,
+      appId: appDb.appId,
+      root: lightAppRoot(appDb.dataRoot, appDb.workspaceId, appDb.appId),
+      snapshotId: change.snapshotId,
+      candidatePath: change.candidatePath,
+      expectedBytes: change.expectedBytes,
+      expectedSha256: change.expectedSha256,
+      expectedDefinitionVersion: change.expectedDefinitionVersion,
+    });
+    return { preparedRollback };
   }
   if (change.kind !== 'create' && change.kind !== 'schema') return {};
   const current = change.kind === 'schema' ? readMetadata(appDb) : undefined;
@@ -430,6 +459,16 @@ export function applyControlApp(
         throw new KernelCommandError(
           'unavailable',
           'Format journal requires its separate native maintenance stage.'
+        );
+      case 'rollback-replay':
+        throw new KernelCommandError(
+          'unavailable',
+          'Rollback replay requires its separate native inspection stage.'
+        );
+      case 'rollback-prepare':
+        throw new KernelCommandError(
+          'unavailable',
+          'Rollback preparation requires its separate native preparation stage.'
         );
     }
   }
@@ -1042,6 +1081,8 @@ function appCommandFacts(
         'light_app',
         { expectedAppRevision: change.expectedAppRevision },
       ];
+    case 'rollback-replay':
+    case 'rollback-prepare':
     case 'rollback':
       return [
         'kernel.snapshots.rollback',

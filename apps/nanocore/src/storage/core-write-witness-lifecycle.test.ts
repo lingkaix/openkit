@@ -455,12 +455,17 @@ it('X3 D1-W4 abort after final App file replacement preserves the restored revis
     capacity: Parameters<typeof original>[2],
     options: { signal: AbortSignal; deadline: ReturnType<typeof deadlineFromTimeoutMs> }
   ) => ReturnType<typeof original> = original;
-  const hook = vi.spyOn(f.client, 'appKernel').mockImplementation((database, input, capacity) =>
-    submit(database, input, capacity, {
+  let promotePromise: ReturnType<typeof original> | undefined;
+  const hook = vi.spyOn(f.client, 'appKernel').mockImplementation((database, input, capacity) => {
+    const promise = submit(database, input, capacity, {
       signal: caller.signal,
       deadline: deadlineFromTimeoutMs(5000),
-    })
-  );
+    });
+    if (input.change.kind === 'rollback') {
+      promotePromise = promise;
+    }
+    return promise;
+  });
   const pending = outcome(
     rollbackLightAppSnapshot({ ...context, requestId }, appId, 2, snapshot.snapshotId)
   );
@@ -471,9 +476,15 @@ it('X3 D1-W4 abort after final App file replacement preserves the restored revis
     pause.release();
     const result = await within(pending);
     if (result.ok) expect(result.value.schemaRevision).toBe(1);
-    else await expect(hook.mock.results[0]!.value).rejects.toMatchObject({ commit: 'unknown' });
-    await vi.waitFor(() => expect(acks).toHaveLength(1));
-    expect(acks[0]).toMatchObject({
+    else {
+      expect(promotePromise).toBeDefined();
+      await expect(promotePromise!).rejects.toMatchObject({ commit: 'unknown' });
+    }
+    await vi.waitFor(() =>
+      expect(acks.filter((ack) => ack.commandId === hit.commandId)).toHaveLength(1)
+    );
+    const promoteAck = acks.find((ack) => ack.commandId === hit.commandId);
+    expect(promoteAck).toMatchObject({
       commandId: hit.commandId,
       stages: expect.arrayContaining([
         expect.objectContaining({ stage: 'app-candidate-commit', disposition: 'committed' }),

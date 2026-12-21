@@ -13,12 +13,7 @@ import {
   type LightAppSchemaInput,
   type UpdateLightAppRecordRequest,
 } from '@openkit/protocol/retained';
-import {
-  copyVerifiedFile,
-  createDirectoryExclusive,
-  removeDurableFile,
-  syncCanonicalDirectoryAsync,
-} from '@openkit/storage';
+import { createDirectoryExclusive, readCanonicalPathIdentity } from '@openkit/storage';
 
 import {
   ControlStoreWorkerError,
@@ -50,7 +45,8 @@ import {
 export { assertKernelMutationRequestSize, boundedKernelResponse } from './app-model.js';
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { lstat, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -61,7 +57,6 @@ import {
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import { compareCodeUnits } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import type { FsStore } from '../lib/store.js';
 import {
   type InflightIdempotentCommand,
@@ -69,19 +64,25 @@ import {
 } from '../runtime/idempotent-command.js';
 import {
   type AppDb,
-  assertAppDefinitionMatches,
   lightAppDbPath,
   lightAppRoot,
   lightAppsRoot,
-  openAppDbReadOnly,
   openExistingAppDb,
   withExistingAppRead,
 } from '../storage/app-db.js';
+import { commandRequestExpiresAt, commandRequestKey } from '../storage/command-request-records.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import { KernelCommandError } from './errors.js';
 import { compileRecordFilter } from './filter.js';
 import { collectionTableName, quoteIdent } from './native.js';
+import {
+  APP_ROLLBACK_SIDECAR_BYTES,
+  discardOwnedRollbackCandidateAsync,
+  proveAbsentUnderSyncedParentAsync,
+  ROLLBACK_CLEANUP_INCOMPLETE_MESSAGE,
+} from './rollback-preparation-cleanup.js';
 import { admitLightAppSchema } from './schema.js';
-import { assertSnapshotRelations, readLightAppSnapshots } from './snapshots.js';
+import { readLightAppSnapshots, readLightAppSnapshotsAsync } from './snapshots.js';
 import { allocateAppId, allocateRecordId } from './uuid.js';
 
 const APP_DIRECTORY_LIMIT = LIGHT_APP_CAPABILITIES.maxAppDirectories;
@@ -120,14 +121,19 @@ type KernelCommandSpec<T> = {
   command: ControlAppInput['receipt']['command'];
   responseKind: 'light_app' | 'light_app_record' | 'light_app_batch';
   input: unknown;
-  change:
-    | Exclude<ControlAppInput['change'], { kind: 'rollback' }>
-    | Pick<
-        Extract<ControlAppInput['change'], { kind: 'rollback' }>,
-        'kind' | 'expectedAppRevision' | 'snapshotId'
-      >;
+  change: Exclude<
+    ControlAppInput['change'],
+    { kind: 'rollback' | 'rollback-prepare' | 'rollback-replay' }
+  >;
   replay: (db: AppDb) => T;
   responseId: (result: T) => string;
+};
+
+type RollbackCommandInput = Omit<ControlAppInput, 'change'> & {
+  change: Pick<
+    Extract<ControlAppInput['change'], { kind: 'rollback' }>,
+    'kind' | 'expectedAppRevision' | 'snapshotId'
+  >;
 };
 
 /**
@@ -464,14 +470,7 @@ export async function rollbackLightAppSnapshot(
   expectedAppRevision: number,
   snapshotId: string
 ): Promise<CreateLightAppResponse> {
-  return runNativeAppCommand(context, appId, {
-    command: 'kernel.snapshots.rollback',
-    responseKind: 'light_app',
-    input: { expectedAppRevision, snapshotId },
-    change: { kind: 'rollback', expectedAppRevision, snapshotId },
-    replay: (db) => projectApp(db),
-    responseId: (result) => result.appId,
-  });
+  return runOffMainRollbackCommand(context, appId, expectedAppRevision, snapshotId);
 }
 
 /**
@@ -946,7 +945,6 @@ function runPreparedNativeAppCommand<T extends ControlAppResult>(
           );
           await context.recheckAdmission?.();
         }
-        if (owned.change.kind === 'rollback') return publishRollback(context, database, owned);
         return client.appKernel(database, ControlAppInputSchema.parse(owned));
       };
       const result = context.execution
@@ -957,146 +955,247 @@ function runPreparedNativeAppCommand<T extends ControlAppResult>(
   });
 }
 
-/** Prepares an immutable complete candidate; only ordered native maintenance may replace canonical authority. */
+/** Runs Light App rollback receipt replay, preparation, and promotion off Main without Main SQLite opens. */
+async function runOffMainRollbackCommand(
+  context: KernelCommandContext,
+  appId: string,
+  expectedAppRevision: number,
+  snapshotId: string
+): Promise<CreateLightAppResponse> {
+  const command = 'kernel.snapshots.rollback' as const;
+  const scope = { workspaceId: context.workspaceId, appId };
+  const key = commandRequestKey(command, context.requestId, scope);
+  const inputHash = commandInputHash({
+    actor: context.actor,
+    expectedAppRevision,
+    snapshotId,
+  });
+  const createdAt = new Date().toISOString();
+  const receipt = ControlAppInputSchema.shape.receipt.parse({
+    key,
+    command,
+    requestId: context.requestId,
+    scope,
+    inputHash,
+    responseKind: 'light_app',
+    createdAt,
+    expiresAt: commandRequestExpiresAt(createdAt),
+  });
+  const path = lightAppDbPath(context.dataRoot, context.workspaceId, appId);
+  try {
+    const entry = await lstat(path);
+    if (entry.isSymbolicLink()) {
+      throw new KernelCommandError('unavailable', 'App database must not be a symbolic link.');
+    }
+  } catch (error) {
+    if (error instanceof KernelCommandError) throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new KernelCommandError('unavailable', 'App authority is missing.', undefined, {
+        cause: error,
+      });
+    }
+    throw new KernelCommandError('unavailable', 'App authority is unavailable.', undefined, {
+      cause: error,
+    });
+  }
+  await context.recheckAdmission?.();
+  const client = getControlStoreWorkerClient();
+  const database = `app:${path}`;
+  const opening = {
+    database,
+    path,
+    create: false,
+    dataRoot: context.dataRoot,
+    physicalScope: { kind: 'app', workspaceId: context.workspaceId, appId },
+  } as const;
+  await client.open(opening);
+  await context.recheckAdmission?.();
+  const baseInput = {
+    workspaceId: context.workspaceId,
+    appId,
+    actor: context.actor,
+    requestId: context.requestId,
+    ...(context.execution ? { execution: context.execution } : {}),
+    receipt,
+  };
+  const replayed = await client.appKernel(
+    database,
+    ControlAppInputSchema.parse({
+      ...baseInput,
+      change: { kind: 'rollback-replay', expectedAppRevision, snapshotId },
+    })
+  );
+  if (replayed !== null && 'kind' in replayed && replayed.kind === 'rollback-replay-conflict') {
+    throw new KernelCommandError('idempotency_key_conflict', 'Idempotency key conflict.');
+  }
+  if (replayed !== null && 'appId' in replayed) {
+    return boundedKernelResponse(replayed);
+  }
+  let inflight = context.inflightCommands.get(context.store);
+  if (!inflight) {
+    inflight = new Map();
+    context.inflightCommands.set(context.store, inflight);
+  }
+  const prior = inflight.get(key);
+  if (prior) {
+    if (prior.inputHash !== inputHash) {
+      throw new KernelCommandError('idempotency_key_conflict', 'Idempotency key conflict.');
+    }
+    return (await prior.promise) as CreateLightAppResponse;
+  }
+  const input: RollbackCommandInput = {
+    ...baseInput,
+    change: { kind: 'rollback', expectedAppRevision, snapshotId },
+  };
+  const publish = (owned: RollbackCommandInput) => publishRollback(context, database, owned);
+  const promise = (async (): Promise<CreateLightAppResponse> => {
+    const result = context.execution
+      ? await client.runTurnPublication(opening, [context.execution.turnId], input, publish)
+      : await publish(input);
+    if (result === null || !('appId' in result)) {
+      throw new KernelCommandError('unavailable', 'App rollback result is invalid.');
+    }
+    return boundedKernelResponse(result);
+  })();
+  inflight.set(key, { inputHash, promise });
+  try {
+    return await promise;
+  } finally {
+    if (inflight.get(key)?.promise === promise) inflight.delete(key);
+  }
+}
+
+/** True when an error is an exclusive-create EEXIST refusal that created nothing. */
+function isEexistError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'EEXIST'
+  );
+}
+
+/** True only when a promotion failure positively proves canonical App authority was not replaced. */
+function isProvedRollbackNonCommit(error: unknown): boolean {
+  if (error instanceof ControlStoreWorkerError) return error.commit === 'not-committed';
+  if (error instanceof KernelCommandError) return true;
+  return isEexistError(error);
+}
+
+/** Prepares an immutable complete candidate in the existing App worker; caller remains the single charge holder. */
 async function publishRollback(
   context: KernelCommandContext,
   database: string,
-  input: Omit<ControlAppInput, 'change'> & { change: KernelCommandSpec<ControlAppResult>['change'] }
+  input: RollbackCommandInput
 ): Promise<ControlAppResult> {
-  if (input.change.kind !== 'rollback') throw new Error('Expected App rollback.');
   const client = getControlStoreWorkerClient();
-  const { appId } = input;
-  const change = input.change;
-  const selected = readLightAppSnapshots(context.dataRoot, context.workspaceId, appId).find(
-    (row) => row.snapshotId === change.snapshotId
-  );
+  const { appId, change } = input;
+  const selected = (
+    await readLightAppSnapshotsAsync(context.dataRoot, context.workspaceId, appId)
+  ).find((row) => row.snapshotId === change.snapshotId);
   if (!selected) throw new KernelCommandError('not_found', 'App snapshot was not found.');
   const root = lightAppRoot(context.dataRoot, context.workspaceId, appId);
+  const parentIdentity = await readCanonicalPathIdentity(root);
+  if (!parentIdentity) {
+    throw new KernelCommandError('unavailable', 'App directory is unavailable.');
+  }
   const sourcePath = join(root, 'snapshots', `${selected.snapshotId}.sqlite`);
-  const source = statSync(sourcePath);
-  // Pinned SQLite maps one 32 KiB WAL-index region for a fresh, empty-WAL readonly copy.
-  const capacity = client.reserveAppRollback(database, source.size + APP_ROLLBACK_SIDECAR_BYTES);
+  const source = await stat(sourcePath);
   const candidatePath = join(root, `restore-${randomUUID()}.sqlite`);
-  let transferred = false;
-  let unknown = false;
-  let ownsSidecars = false;
-  try {
-    await copyVerifiedFile({
-      sourcePath,
-      destinationPath: candidatePath,
+  const prepareInput = ControlAppInputSchema.parse({
+    ...input,
+    change: {
+      kind: 'rollback-prepare',
+      expectedAppRevision: change.expectedAppRevision,
+      snapshotId: change.snapshotId,
+      candidatePath,
       expectedBytes: source.size,
-      maxBytes: source.size,
       expectedSha256: selected.digest,
-      mode: 0o400,
-    });
-    capacity.recordWritten(source.size);
-    const sidecars = [`${candidatePath}-wal`, `${candidatePath}-shm`];
-    for (const path of sidecars)
-      if (lstatSync(path, { throwIfNoEntry: false }))
-        throw new KernelCommandError(
-          'unavailable',
-          'App rollback candidate sidecar already exists.'
-        );
-    ownsSidecars = true;
-    let sqlite: Database.Database | undefined;
-    try {
-      sqlite = openAppDbReadOnly(candidatePath);
-      assertSnapshotRelations(sqlite);
-      const candidate: AppDb = {
-        scope: 'app',
-        sqlite,
-        dataRoot: context.dataRoot,
-        workspaceId: context.workspaceId,
-        appId,
-      };
-      assertAppDefinitionMatches(candidate);
-      const row = sqlite
-        .prepare(
-          'SELECT app_id AS appId,workspace_id AS workspaceId,schema_digest AS digest FROM app_metadata'
-        )
-        .get() as { appId: string; workspaceId: string; digest: string };
-      if (
-        row.appId !== appId ||
-        row.workspaceId !== context.workspaceId ||
-        row.digest !== selected.definitionVersion
-      )
-        throw new KernelCommandError('unavailable', 'App snapshot identity does not match.');
-    } finally {
-      sqlite?.close();
-      await clearRollbackCandidateSidecars(candidatePath);
-    }
-    await syncCanonicalDirectoryAsync(root);
-    const candidate = statSync(candidatePath);
-    await context.recheckAdmission?.();
-    transferred = true;
-    return await client.appKernel(
-      database,
-      ControlAppInputSchema.parse({
-        ...input,
-        change: {
-          ...input.change,
-          schemaRevision: selected.schemaRevision,
-          definitionVersion: selected.definitionVersion,
-          snapshotDigest: selected.digest,
-          candidate: {
-            path: candidatePath,
-            dev: String(candidate.dev),
-            ino: String(candidate.ino),
-            size: candidate.size,
-            mtimeMs: candidate.mtimeMs,
-            ctimeMs: candidate.ctimeMs,
-          },
-        },
-      }),
-      capacity
-    );
+      expectedDefinitionVersion: selected.definitionVersion,
+    },
+  });
+  const capacity = client.reserveAppRollback(database, source.size + APP_ROLLBACK_SIDECAR_BYTES);
+  let released = false;
+  const releaseCapacityOnce = () => {
+    if (released) return;
+    released = true;
+    capacity.release();
+  };
+  let preparedResult: ControlAppResult;
+  try {
+    preparedResult = await client.appKernel(database, prepareInput);
   } catch (error) {
-    unknown = error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+    if (isEexistError(error)) {
+      // Failed exclusive create owns nothing: never discard that name; release charge once.
+      releaseCapacityOnce();
+    } else if (
+      error instanceof KernelCommandError &&
+      error.message !== ROLLBACK_CLEANUP_INCOMPLETE_MESSAGE
+    ) {
+      // App worker already proved no creation or proved owned candidate absence under the synced parent.
+      releaseCapacityOnce();
+    } else if (
+      error instanceof ControlStoreWorkerError &&
+      error.commit === 'not-committed' &&
+      (await proveAbsentUnderSyncedParentAsync(root, parentIdentity, [candidatePath]))
+    ) {
+      releaseCapacityOnce();
+    }
     throw error;
-  } finally {
-    if (!unknown) await discardRollbackCandidate(candidatePath, ownsSidecars);
-    // Failed cleanup leaves the existing forecast held; absence must precede release.
-    if (!transferred) capacity.release();
   }
-}
-
-const APP_ROLLBACK_SIDECAR_BYTES = 32_768;
-
-/** Removes only the closed auxiliary files of the uniquely owned, empty-WAL candidate. */
-async function clearRollbackCandidateSidecars(candidatePath: string): Promise<void> {
-  for (const suffix of ['-wal', '-shm']) {
-    const path = `${candidatePath}${suffix}`;
-    const sidecar = lstatSync(path, { throwIfNoEntry: false });
-    if (!sidecar) continue;
-    if (
-      !sidecar.isFile() ||
-      sidecar.isSymbolicLink() ||
-      sidecar.nlink !== 1 ||
-      (suffix === '-wal' ? sidecar.size !== 0 : sidecar.size > APP_ROLLBACK_SIDECAR_BYTES)
-    )
-      throw new KernelCommandError('unavailable', 'App rollback candidate sidecar changed.');
-    await removeDurableFile({ destinationPath: path });
-    if (lstatSync(path, { throwIfNoEntry: false }))
-      throw new KernelCommandError(
-        'unavailable',
-        'App rollback candidate sidecar cleanup is incomplete.'
-      );
-  }
-}
-
-/** Proves known-outcome scratch removal before the caller can release its physical forecast. */
-async function discardRollbackCandidate(
-  candidatePath: string,
-  ownsSidecars: boolean
-): Promise<void> {
-  if (ownsSidecars) await clearRollbackCandidateSidecars(candidatePath);
-  await removeDurableFile({ destinationPath: candidatePath });
-  await removeDurableFile({ destinationPath: `${candidatePath}-journal` });
   if (
-    lstatSync(candidatePath, { throwIfNoEntry: false }) ||
-    lstatSync(`${candidatePath}-journal`, { throwIfNoEntry: false })
-  )
-    throw new KernelCommandError('unavailable', 'App rollback candidate cleanup is incomplete.');
+    preparedResult !== null &&
+    'kind' in preparedResult &&
+    preparedResult.kind === 'rollback-replay-conflict'
+  ) {
+    // Original receipt already committed with different input; nothing was created.
+    releaseCapacityOnce();
+    throw new KernelCommandError('idempotency_key_conflict', 'Idempotency key conflict.');
+  }
+  if (preparedResult !== null && 'appId' in preparedResult) {
+    // Original receipt already committed in the App worker; nothing was created.
+    releaseCapacityOnce();
+    return preparedResult;
+  }
+  if (
+    preparedResult === null ||
+    !('kind' in preparedResult) ||
+    preparedResult.kind !== 'prepared-rollback'
+  ) {
+    throw new KernelCommandError('unavailable', 'App rollback preparation result is invalid.');
+  }
+  const prepared = preparedResult;
+  let promotionStarted = false;
+  try {
+    capacity.recordWritten(prepared.bytesWritten);
+    const parsedRequest = ControlAppInputSchema.parse({
+      ...input,
+      change: {
+        ...input.change,
+        schemaRevision: selected.schemaRevision,
+        definitionVersion: selected.definitionVersion,
+        snapshotDigest: selected.digest,
+        candidate: prepared.candidate,
+      },
+    });
+    await context.recheckAdmission?.();
+    promotionStarted = true;
+    const result = await client.appKernel(database, parsedRequest);
+    releaseCapacityOnce();
+    return result;
+  } catch (error) {
+    if (!promotionStarted || isProvedRollbackNonCommit(error)) {
+      const discarded = await discardOwnedRollbackCandidateAsync({
+        root,
+        parentIdentity: prepared.parentIdentity,
+        candidatePath,
+        candidateIdentity: `${prepared.candidate.dev}:${prepared.candidate.ino}`,
+        ownsSidecars: true,
+      });
+      if (discarded) releaseCapacityOnce();
+    }
+    throw error;
+  }
 }
 
 /** P15: the native app-scoped mutation; no raw row readers or caller SQL. */

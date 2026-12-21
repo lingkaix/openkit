@@ -131,6 +131,24 @@ export const ControlAppInputSchema = z
       z.object({ kind: z.literal('format-complete'), expectedAppRevision: revision }).strict(),
       z
         .object({
+          kind: z.literal('rollback-replay'),
+          expectedAppRevision: revision,
+          snapshotId: z.string().uuid(),
+        })
+        .strict(),
+      z
+        .object({
+          kind: z.literal('rollback-prepare'),
+          expectedAppRevision: revision,
+          snapshotId: z.string().uuid(),
+          candidatePath: z.string().min(1),
+          expectedBytes: z.number().int().nonnegative(),
+          expectedSha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+          expectedDefinitionVersion: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        })
+        .strict(),
+      z
+        .object({
           kind: z.literal('rollback'),
           expectedAppRevision: revision,
           snapshotId: z.string().uuid(),
@@ -159,6 +177,8 @@ export const ControlAppWireSchema = z
       'record-batch',
       'format-journal',
       'format-complete',
+      'rollback-replay',
+      'rollback-prepare',
       'rollback',
     ]),
     turnId: z.string().min(1).optional(),
@@ -167,11 +187,32 @@ export const ControlAppWireSchema = z
   .strict();
 /** Closed App envelope; neither SQL nor callbacks cross this seam. */
 export type ControlAppWire = z.infer<typeof ControlAppWireSchema>;
-/** Only existing public result shapes cross the internal ACK boundary. */
+/** Verified candidate returned by the App worker's off-Main rollback preparation stage. */
+export const PreparedRollbackCandidateSchema = z
+  .object({
+    kind: z.literal('prepared-rollback'),
+    bytesWritten: z.number().int().nonnegative(),
+    parentIdentity: z.string().min(1),
+    candidate: identity,
+  })
+  .strict();
+/** Verified candidate returned by the App worker's off-Main rollback preparation stage. */
+export type PreparedRollbackCandidate = z.infer<typeof PreparedRollbackCandidateSchema>;
+/** Non-mutating receipt conflict returned by off-Main rollback inspection without poisoning queued App work. */
+export const RollbackReplayConflictSchema = z
+  .object({
+    kind: z.literal('rollback-replay-conflict'),
+  })
+  .strict();
+/** Non-mutating receipt conflict returned by off-Main rollback inspection. */
+export type RollbackReplayConflict = z.infer<typeof RollbackReplayConflictSchema>;
+/** Only existing public result shapes or prepared rollback metadata cross the internal ACK boundary. */
 export const ControlAppResultSchema = z.union([
   CreateLightAppResponseSchema,
   LightAppRecordSchema,
   LightAppBatchResponseSchema,
+  PreparedRollbackCandidateSchema,
+  RollbackReplayConflictSchema,
   z.null(),
 ]);
 /** Result is released only after the native covering FULL commit or completed publication. */
