@@ -342,8 +342,11 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
     );
     return `${desiredSet.revision}:${desiredSet.records.length}`;
   };
+  // Harness commands can arrive during a poll without changing the desired objects.
+  let harnessPollPending = false;
   const kickTurn1Pump = (force = false) => {
     if (turn1Done) return;
+    harnessPollPending ||= force;
     if (turn1PumpActive) {
       turn1PumpDirty = true;
       return;
@@ -354,7 +357,7 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
         do {
           turn1PumpDirty = false;
           if (turn1Done) return;
-          if (!force) {
+          if (!harnessPollPending) {
             if (
               attempts.requireSchedulerExecutionAttempt(coreDb, turn1AttemptId).phase === 'closed'
             ) {
@@ -362,9 +365,9 @@ async function setupPredecessorFixture(label: string, v2Hooks?: V2ObserverHooks)
               break;
             }
             const fp = await readDesiredFp();
-            if (fp === lastTurn1DesiredFp) return;
+            if (fp === lastTurn1DesiredFp) continue;
           }
-          force = false;
+          harnessPollPending = false;
           lastTurn1DesiredFp = await readDesiredFp();
           await host.exchange();
           for (const object of [...host.desired]) {
@@ -720,8 +723,10 @@ async function runSiblingEvictionOrder(
       const sandboxRow = await readDesiredForPeer(f.incarnationId);
       return sandboxRow?.settlementMeta?.idleDeleteReceiptRequired === true;
     };
+    let harnessPollPending = false;
     const kickEvictionPump = (force = false) => {
       if (stopPump) return;
+      harnessPollPending ||= force;
       if (evictionPumpActive) {
         evictionPumpDirty = true;
         return;
@@ -732,8 +737,9 @@ async function runSiblingEvictionOrder(
           do {
             evictionPumpDirty = false;
             if (stopPump) return;
-            if (!force && (await readEvictionDesiredFp()) === lastEvictionDesiredFp) return;
-            force = false;
+            if (!harnessPollPending && (await readEvictionDesiredFp()) === lastEvictionDesiredFp)
+              continue;
+            harnessPollPending = false;
             lastEvictionDesiredFp = await readEvictionDesiredFp();
             await f.host.exchange();
             for (const object of [...f.host.desired]) {
@@ -1181,8 +1187,10 @@ async function runIdleEmptyWriterControl() {
       const set = await exchange.readDesiredSet(f.targetId);
       return `${set.revision}:${set.records.length}`;
     };
+    let harnessPollPending = false;
     const kickPump = (force = false) => {
       if (stopPump) return;
+      harnessPollPending ||= force;
       if (pumpActive) {
         pumpDirty = true;
         return;
@@ -1193,8 +1201,8 @@ async function runIdleEmptyWriterControl() {
           do {
             pumpDirty = false;
             if (stopPump) return;
-            if (!force && (await readFp()) === lastFp) return;
-            force = false;
+            if (!harnessPollPending && (await readFp()) === lastFp) continue;
+            harnessPollPending = false;
             lastFp = await readFp();
             await f.host.exchange();
             for (const object of [...f.host.desired]) {
