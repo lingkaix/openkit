@@ -422,6 +422,41 @@ export function rootNodeInventory(root = process.cwd()) {
   return { files: files.sort(), host };
 }
 
+/**
+ * Root Node test files whose cases need the native toolchain, with the reason a local runner
+ * prints. The CI root shard runs them after building the native inputs; Cargo never runs on a
+ * developer machine, so the local root command excludes them by this declaration. Exclusion
+ * here is suite composition owned by the inventory, not an in-test skip: every file stays in
+ * the CI inventory exactly once, and a file missing from the inventory fails the local admission.
+ */
+export const nativeRootFileReasons = new Map([
+  ['tests/release-publication-check.test.mjs', 'needs cargo; runs in CI root shard'],
+]);
+
+/** Project the root inventory into the local command's files and the declared native exclusions. */
+export function localRootFiles(root = process.cwd()) {
+  const { files } = rootNodeInventory(root);
+  for (const file of nativeRootFileReasons.keys())
+    if (!files.includes(file))
+      throw Error(`Declared native root file is not in the root inventory: ${file}`);
+  return {
+    local: files.filter((file) => file.startsWith('tests/') && !nativeRootFileReasons.has(file)),
+    excluded: [...nativeRootFileReasons.entries()],
+  };
+}
+
+/** Run the local root suite: every tests/ inventory file except the declared native ones. */
+export function localRootSuite({ root = process.cwd() } = {}) {
+  const { local, excluded } = localRootFiles(root);
+  for (const [file, reason] of excluded) console.log(`excluded ${file}: ${reason}`);
+  const errors = guardedExecution({
+    cwd: root,
+    command: [process.execPath, '--test', ...local.map((file) => join(root, file))],
+  });
+  if (errors.length) throw Error(`Root tests: ${errors.join('; ')}`);
+  return local;
+}
+
 /** Prepare P29's real native producer from the same checkout before its offline script fixture runs. */
 export function prepareScriptFixtures(files, { root = process.cwd() } = {}) {
   if (!files.includes('scripts/host-worker-update/native-inspection.test.mjs')) return;
@@ -514,13 +549,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     const args = process.argv.slice(2);
     if (args.length === 1 && args[0] === '--root-node') rootNodeSuite();
+    else if (args.length === 1 && args[0] === '--root-local') localRootSuite();
     else if (args.length === 1 && args[0] === '--node-inventory')
       console.log(JSON.stringify(rootNodeInventory()));
     else if (!args.length || (args.length === 1 && args[0] === '--inventory-only'))
       releaseTests({ inventoryOnly: args.includes('--inventory-only') });
     else
       throw Error(
-        'Usage: node scripts/release-tests.mjs [--inventory-only | --root-node | --node-inventory]'
+        'Usage: node scripts/release-tests.mjs [--inventory-only | --root-node | --root-local | --node-inventory]'
       );
   } catch (error) {
     console.error(error.message);

@@ -19,9 +19,10 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { repoToolchainEnv } from './support/repo-toolchain-env.mjs';
 
 const root = process.cwd();
 const { parse } = createRequire(join(root, 'package.json'))('yaml');
@@ -70,9 +71,7 @@ function preCommit(box) {
     'OPENKIT_TEST_ENV_AUTO_INSTALL',
   ])
     delete env[name];
-  env.PATH = [join(box, 'node_modules', '.bin'), dirname(process.execPath), env.PATH]
-    .filter(Boolean)
-    .join(':');
+  env.PATH = [join(box, 'node_modules', '.bin'), repoToolchainEnv().PATH].filter(Boolean).join(':');
   let status = 0;
   const printed = [];
   for (const command of commands) {

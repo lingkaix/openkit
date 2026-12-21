@@ -7,6 +7,14 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildSource } from '../apps/nanocore/scripts/build-source.mjs';
 import { writeSourceBuildIdentity } from '../apps/nanocore/scripts/write-source-build-identity.mjs';
+import { repoToolchainEnv } from './support/repo-toolchain-env.mjs';
+
+// Fixture workspaces sit outside the repository: buildSource and the admission probes spawn
+// pnpm and turbo through version-manager shims that would otherwise dispatch to the
+// developer's global tool set, which need not provide the pinned pnpm. Imports hoist, so this
+// assignment precedes the first spawn call rather than module evaluation; no imported module
+// spawns at evaluation time.
+process.env.PATH = repoToolchainEnv().PATH;
 
 /** Uses an actual committed repository, not an invented release SHA. */
 function fixture(t, initialize = true) {

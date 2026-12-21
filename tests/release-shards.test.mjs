@@ -24,6 +24,7 @@ import {
   testOwners,
   verifyExecutionInventory,
 } from '../scripts/release-tests.mjs';
+import { repoToolchainEnv } from './support/repo-toolchain-env.mjs';
 
 test('execution inventory refuses missing and repeated files or cases', () => {
   const expected = [{ file: '/example/subject.test.ts', name: 'suite > case' }];
@@ -664,7 +665,7 @@ test('real Turbo cache restores removed outputs without rebuilding and rejects c
         'build',
         '--filter=@fixture/subject',
       ],
-      { cwd: root, encoding: 'utf8' }
+      { cwd: root, encoding: 'utf8', env: repoToolchainEnv() }
     );
     assert.equal(result.status, 0, result.stdout + result.stderr);
   };

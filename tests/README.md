@@ -38,13 +38,14 @@ The administrator CLI catalog tests consume the shared Kernel definition keys an
 
 See [`docs/cookbooks/testing-and-verification.md`](../docs/cookbooks/testing-and-verification.md) for the full test matrix, `any`/`host` placement rules, and root verification gates (`pnpm -w test:unit`, `pnpm -w test:e2e:web`, `pnpm run test:ci`, `pnpm verify`).
 
-For a focused local shard of root `tests/*.test.mjs` files (not a replacement for `pnpm -w test:unit`), ensure the pinned toolchain is on `PATH` and build the Node closure first:
+For the root `tests/*.test.mjs` suite on a local worktree (not a replacement for `pnpm -w test:unit`), ensure the pinned toolchain is on `PATH` and run:
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm -w build:openkit
-node --test tests/*.test.mjs
+pnpm -w test:root
 ```
+
+`test:root` builds the shared Node inputs first: `build:openkit` is the Node closure plus the CLI bundle admission check, the same inputs the CI root shard builds for this suite. CI builds additional native inputs that the local build never compiles, so `test:root` then runs the root inventory's `tests/` files except the declared native-requiring files (`nativeRootFileReasons` in `scripts/release-tests.mjs`), printing each exclusion with its reason; those files run in the CI root shard. For a focused shard of individual files, run `node --test tests/<file>.test.mjs` after the same input build.
 
 Run the Story schema L0 check and focused parser unit test directly:
 

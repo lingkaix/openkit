@@ -13,6 +13,7 @@ import {
   verifyCoveragePartitions,
 } from '../scripts/release-tests.mjs';
 import { runTestSuite } from '../scripts/validate-test-governance.mjs';
+import { repoToolchainEnv } from './support/repo-toolchain-env.mjs';
 
 const inventory = [{ name: 'case', file: '/example/case.test.ts' }];
 
@@ -23,7 +24,7 @@ const inventory = [{ name: 'case', file: '/example/case.test.ts' }];
  * @returns {import('node:child_process').SpawnSyncReturns<string>} Private process result.
  */
 function runAdmissionFixture(call) {
-  const env = { ...process.env };
+  const env = repoToolchainEnv();
   delete env.NODE_TEST_CONTEXT;
   const moduleUrl = new URL('../scripts/release-tests.mjs', import.meta.url).href;
   return spawnSync(
