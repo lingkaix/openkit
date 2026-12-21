@@ -483,8 +483,18 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
       body: JSON.stringify(input),
     });
-    expect(response.ok).toBe(true);
-    return response.json();
+    // Node fetch is absent from the Playwright trace, so a non-2xx must keep status and body.
+    const bodyText = await response.text();
+    expect(
+      response.ok,
+      [
+        `operation ${name} HTTP ${response.status} ${response.statusText}: ${bodyText}`,
+        stack?.coreLog() ? `Core HTTP and error lines:\n${stack.coreLog()}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    ).toBe(true);
+    return JSON.parse(bodyText) as unknown;
   };
   // The server can answer HTTP before Light App read authority is acknowledged.
   // Until then the timeline hides the Kernel presentation and the note field never mounts.

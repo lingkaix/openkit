@@ -27,7 +27,37 @@ const repoRoot = resolve(webRoot, '../..');
 const nanoCoreRoot = join(repoRoot, 'apps', 'nanocore');
 const nanoCoreEntry = join(nanoCoreRoot, 'dist', 'index.js');
 const PORT_START_ATTEMPTS = 3;
+const CORE_DIAGNOSTIC_LOG_CAP = 24_000;
 type HarnessChildProcess = ChildProcessByStdio<null, Readable, Readable>;
+
+/** True for NanoCore HTTP request lines that already carry the response status. */
+function isCoreHttpStatusLine(line: string): boolean {
+  return /\bhttp\.server\.request\b/.test(line) && /\bstatus=\d{3}\b/.test(line);
+}
+
+/** True for warn, warning, error, and boot-failure lines that can explain a non-2xx. */
+function isCoreWarnOrErrorLine(line: string): boolean {
+  return (
+    /\b(?:warn(?:ing)?|error|failed)\b/i.test(line) ||
+    /\breplaced_error\b/.test(line) ||
+    /\bcritical phase\b/.test(line)
+  );
+}
+
+/** Masks token-shaped and secret-shaped values before a diagnostic line can enter CI logs. */
+function redactCoreDiagnosticLine(line: string): string {
+  return line
+    .replace(/\b(authorization\s*[:=]\s*).+$/gi, '$1[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\bToken:\s*\S+/g, 'Token: [redacted]')
+    .replace(
+      /\b((?:access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|password|passwd|secret|token)\s*[:=]\s*)(["']?)[^\s"',}]+/gi,
+      '$1$2[redacted]'
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\b/g, '[redacted]')
+    .replace(/\b(?:gh[pousr]_|github_pat_|okt_|okw_|sk-)[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
+    .replace(/([a-z]+:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[redacted]@');
+}
 
 /**
  * Running isolated web e2e stack.
@@ -47,6 +77,8 @@ export interface IsolatedWebStack {
   restartCore(): Promise<void>;
   /** Stops all spawned processes and removes every stack-owned temporary root. */
   stop(): Promise<void>;
+  /** Recent redacted Core HTTP status lines and warn or error lines. */
+  coreLog(): string;
 }
 
 /**
@@ -161,7 +193,38 @@ export async function startIsolatedWebStack(
 
   let coreFailureCode: string | undefined;
   let coreInstanceOwnsPort = () => false;
-  /** Recognizes this Core child's bound App listener and safe boot failure phases without publishing its output. */
+  let publishedCoreLog = '';
+  let pendingCoreLog = '';
+  let keepCoreDiagnosticContinuation = false;
+  const publishCoreDiagnosticLine = (rawLine: string) => {
+    const line = stripVTControlCharacters(rawLine);
+    const continuation =
+      keepCoreDiagnosticContinuation &&
+      (/^\s*[}\]]/.test(line) || /^\s+\S/.test(line) || /^\(Use `node --trace-warnings/.test(line));
+    if (!isCoreHttpStatusLine(line) && !isCoreWarnOrErrorLine(line) && !continuation) {
+      keepCoreDiagnosticContinuation = false;
+      return;
+    }
+    publishedCoreLog = `${publishedCoreLog}${redactCoreDiagnosticLine(line)}\n`.slice(
+      -CORE_DIAGNOSTIC_LOG_CAP
+    );
+    keepCoreDiagnosticContinuation = isCoreWarnOrErrorLine(line) || continuation;
+  };
+  const appendCoreLog = (bytes: Buffer) => {
+    pendingCoreLog += bytes.toString('utf8');
+    const lines = pendingCoreLog.split(/\r?\n/);
+    pendingCoreLog = lines.pop() ?? '';
+    for (const line of lines) publishCoreDiagnosticLine(line);
+  };
+  const readCoreLog = () => {
+    if (!pendingCoreLog) return publishedCoreLog;
+    const pending = stripVTControlCharacters(pendingCoreLog);
+    if (!isCoreHttpStatusLine(pending) && !isCoreWarnOrErrorLine(pending)) return publishedCoreLog;
+    return `${publishedCoreLog}${redactCoreDiagnosticLine(pending)}\n`.slice(
+      -CORE_DIAGNOSTIC_LOG_CAP
+    );
+  };
+  /** Recognizes this Core child's bound App listener and safe boot failure phases. Raw Core output stays unpublished. */
   const spawnCore = (): HarnessChildProcess => {
     coreFailureCode = undefined;
     const coreEnv: NodeJS.ProcessEnv = {
@@ -192,6 +255,7 @@ export async function startIsolatedWebStack(
     child.stdout.on('data', (bytes: Buffer) => {
       stdout = `${stdout}${bytes.toString('utf8')}`.slice(-4_000);
       if (stripVTControlCharacters(stdout).includes(listenerAnnouncement)) ownsPort = true;
+      appendCoreLog(bytes);
     });
     const phases = new Set([
       'config',
@@ -206,6 +270,7 @@ export async function startIsolatedWebStack(
     child.stderr.on('data', (bytes: Buffer) => {
       const phase = bytes.toString('utf8').match(/critical phase "([a-z-]+)"/)?.[1];
       if (phase && phases.has(phase)) coreFailureCode = `boot.critical.${phase}`;
+      appendCoreLog(bytes);
     });
     return child;
   };
@@ -332,6 +397,7 @@ export async function startIsolatedWebStack(
     webUrl,
     restartCore,
     stop,
+    coreLog: readCoreLog,
   };
 }
 
