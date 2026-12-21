@@ -281,15 +281,18 @@ describe('worker idle capture publication and ambiguity preservation', () => {
       writeFileSync(workingFile, a);
       idleCollection = true;
       let reserveRefused = false;
-      const reserve = native.fileAdmission.reserve.bind(native.fileAdmission);
-      const refusal = vi.spyOn(native.fileAdmission, 'reserve').mockImplementation((writes) => {
-        if (!reserveRefused && arrivedStage && writes.publicationBytes > 0n) {
-          expect(readFileSync(arrivedStage)).toEqual(a);
-          reserveRefused = true;
-          throw new FileAdmissionError('storage_capacity_unavailable');
-        }
-        return reserve(writes);
-      });
+      const reserveAsync = native.fileAdmission.reserveAsync.bind(native.fileAdmission);
+      // preserveRawWorkspaceCapture reserves metadata capacity off-loop via reserveAsync.
+      const refusal = vi
+        .spyOn(native.fileAdmission, 'reserveAsync')
+        .mockImplementation(async (writes, priorityOrOptions) => {
+          if (!reserveRefused && arrivedStage && writes.publicationBytes > 0n) {
+            expect(readFileSync(arrivedStage)).toEqual(a);
+            reserveRefused = true;
+            throw new FileAdmissionError('storage_capacity_unavailable');
+          }
+          return reserveAsync(writes, priorityOrOptions);
+        });
       const beforeIdle = native.effects.length;
       const successor = await admitFactoryRetirementSuccessor(
         coreDb,
