@@ -1,3 +1,5 @@
+import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
 export interface AdmittedTurn {
   readonly workspaceId: string;
@@ -14,6 +16,11 @@ export interface TurnStart {
   readonly requestId: string;
   /** The model that the person chose for this Turn. Without one, the Agent setup decides. */
   readonly modelId: string | null;
+  /**
+   * The Worker storage that the person asked for: a new one, or exactly this one. Without it,
+   * Execution decides. A choice that cannot be met ends the Turn; it is never replaced by another.
+   */
+  readonly storageChoice: WorkerEnvironmentStorageChoice | null;
   /** The credential of the request. A Turn does not outlive it. */
   readonly credential: { readonly kind: 'token' | 'session'; readonly id: string } | null;
   /** The server administrator token that the request used. */

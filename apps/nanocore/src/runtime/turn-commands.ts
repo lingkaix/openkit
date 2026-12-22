@@ -4,6 +4,7 @@ import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata } from './history-records.js';
 import {
   type InterruptTurnInput,
+  type StartCommand,
   type StartTurnInput,
   turnCommandOperations,
 } from './turn-command-operations.js';
@@ -24,12 +25,13 @@ export interface TurnCommandResult {
 /** Admits one queued Worker Turn with its input. Execution has to begin it next. */
 export async function admitStartedTurn(
   scope: WorkspaceHistoryScope,
+  name: StartCommand,
   command: Command<StartTurnInput>
 ): Promise<TurnCommandResult> {
   const { client, target, request, options } = await writer(scope);
   const { value, replayed } = await client.write(
     target,
-    turnCommandOperations.ops.start,
+    turnCommandOperations.ops[name === 'task.start' ? 'startTask' : 'start'],
     { ...command, ...request },
     options
   );

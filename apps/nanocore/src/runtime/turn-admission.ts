@@ -1,3 +1,4 @@
+import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
@@ -18,7 +19,11 @@ import { type AdmittedOperationContext, publicOperationActor } from '../operatio
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { TurnMetadata } from './history-records.js';
-import { startedTurnId, type WorkerTurnFacts } from './turn-command-operations.js';
+import {
+  type StartCommand,
+  startedTurnId,
+  type WorkerTurnFacts,
+} from './turn-command-operations.js';
 import {
   admitStartedTurn,
   isTurnInterruptionRecorded,
@@ -31,7 +36,7 @@ import { getTurnMetadata, type WorkspaceHistoryScope, workspaceHistory } from '.
 export type WorkerTurnRequest = Pick<
   z.infer<typeof SubmitTurnInputRequestSchema>,
   'input' | 'agentId' | 'profileId' | 'modelId' | 'reasoningEffort' | 'skillSelections'
->;
+> & { readonly workerStorageChoice?: WorkerEnvironmentStorageChoice | undefined };
 
 /** Live objects of other owners that the admission of a Turn asks. */
 export interface TurnAdmissionPorts
@@ -165,10 +170,19 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   async function begin(
     turn: AdmittedTurn,
     actor: Actor,
-    { requestId, modelId }: { readonly requestId: string; readonly modelId?: string | undefined }
+    {
+      requestId,
+      modelId,
+      workerStorageChoice,
+    }: { readonly requestId: string } & Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'>
   ): Promise<void> {
     await requireExecution()
-      .begin(turn, { requestId, modelId: modelId ?? null, ...credentialOf(actor) })
+      .begin(turn, {
+        requestId,
+        modelId: modelId ?? null,
+        storageChoice: workerStorageChoice ?? null,
+        ...credentialOf(actor),
+      })
       .catch((error: unknown) => logRedactedErrorCause('turn_not_handed_over', error));
   }
 
@@ -178,12 +192,17 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
     /** Starts a Worker in a Thread that exists, and answers before it has finished. */
     start: async (
+      command: StartCommand,
       {
         workspaceId,
         threadId,
         requestId,
         ...request
-      }: z.infer<typeof SubmitTurnInputRequestSchema>,
+      }: WorkerTurnRequest &
+        Pick<
+          z.infer<typeof SubmitTurnInputRequestSchema>,
+          'workspaceId' | 'threadId' | 'requestId'
+        >,
       context: AdmittedOperationContext
     ): Promise<TurnMetadata> => {
       const actor = publicOperationActor(context);
@@ -191,11 +210,11 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const { input: _text, ...choices } = request;
       const identity = { actor: context.actorRef, owner: history.owner, threadId, requestId };
       // A repeat gets the first result, also when the same request would be refused by now.
-      const earlier = await findTurn(history, startedTurnId(identity));
+      const earlier = await findTurn(history, startedTurnId(command, identity));
       const facts = earlier?.agentId
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(actor, workspaceId, request);
-      const { turn, replayed } = await admitStartedTurn(history, {
+      const { turn, replayed } = await admitStartedTurn(history, command, {
         requestId,
         threadId,
         actor: context.actorRef,
@@ -206,8 +225,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       // Only the request that admitted the Turn hands it over. A repeat starts nothing.
       if (!replayed)
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
+          ...request,
           requestId,
-          modelId: request.modelId,
         });
       return turn;
     },

@@ -7,9 +7,10 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { submitConversationTurn } from './conversation-turns.js';
+import { projectTask } from './task-projection.js';
 import { openThread } from './thread-commands.js';
 import { createTurnAdmission } from './turn-admission.js';
-import { workerInputId } from './turn-command-operations.js';
+import { type StartCommand, workerInputId } from './turn-command-operations.js';
 import { admitStartedTurn, recordTurnInterruption } from './turn-commands.js';
 import type { TurnExecution } from './turn-execution.js';
 import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
@@ -44,9 +45,15 @@ async function open(visibility: 'private' | 'workspace' = 'workspace'): Promise<
 
 function start(
   threadId: string,
-  { userId = OWNER, requestId = randomUUID(), text = 'Do it', choices = {} } = {}
+  {
+    userId = OWNER,
+    requestId = randomUUID(),
+    text = 'Do it',
+    choices = {},
+    command = 'turn.start' as StartCommand,
+  } = {}
 ) {
-  return admitStartedTurn(as(userId), {
+  return admitStartedTurn(as(userId), command, {
     ...from(userId),
     threadId,
     requestId,
@@ -120,6 +127,63 @@ it('refuses a second open Turn, a private Thread of another person and an Assist
   await expect(start(administration.turn.threadId)).rejects.toMatchObject({
     code: 'invalid_request',
   });
+});
+
+it('A-POL-53: starts a Task only in a Thread that the whole Workspace sees', async () => {
+  const command = 'task.start';
+  await expect(start(await open('private'), { command })).rejects.toMatchObject({
+    code: 'shared_thread_required',
+  });
+  const threadId = await open();
+  const requestId = randomUUID();
+  const { turn } = await start(threadId, { command, requestId });
+  expect(turn).toMatchObject({ status: 'pending', triggerSource: { kind: 'handoff' } });
+  expect(await start(threadId, { command, requestId })).toEqual({ turn, replayed: true });
+  expect(audits('task.start')).toEqual([{ turn_id: turn.id }]);
+});
+
+it('tells how a Task stands, with its answer and its evidence', async () => {
+  const threadId = await open();
+  const { turn } = await start(threadId, { command: 'task.start' });
+  let waiting = false;
+  const task = async () =>
+    projectTask(as(OWNER), await getTurn(as(OWNER), turn.id), async () => waiting);
+  const input = workerInputId(turn.id);
+  expect(await task()).toMatchObject({
+    turn: { id: turn.id, status: 'pending' },
+    state: 'queued',
+    completion: null,
+    evidence: { itemIds: [input], artifactIds: [], reviewIds: [] },
+  });
+
+  await recordTurn(core(), turn.id, { start: true });
+  expect((await task()).state).toBe('running');
+  const answer = allocateEntityId('it');
+  const at = new Date().toISOString();
+  await recordTurn(core(), turn.id, {
+    items: [
+      {
+        id: answer,
+        owner: core().owner,
+        threadId,
+        turnId: turn.id,
+        type: 'assistant-message',
+        status: 'completed',
+        agentId: 'agent-pi',
+        text: 'It is done.',
+        createdAt: at,
+        completedAt: at,
+      },
+    ],
+  });
+  await endTurn(core(), turn.id, { outcome: 'completed', error: null });
+  expect(await task()).toMatchObject({
+    state: 'completed',
+    completion: { itemId: answer, text: 'It is done.' },
+    evidence: { itemIds: [input, answer] },
+  });
+  waiting = true;
+  expect((await task()).state).toBe('awaiting-human');
 });
 
 it('ends a queued Turn at once and lets the Thread go on', async () => {

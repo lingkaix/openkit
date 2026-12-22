@@ -64,6 +64,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
   },
+  shared_thread_required: {
+    status: 409,
+    message: 'A Task needs a Thread that the whole Workspace can see.',
+  },
   turn_not_interruptible: { status: 409, message: 'The Turn has already ended.' },
   request_executing: {
     status: 409,

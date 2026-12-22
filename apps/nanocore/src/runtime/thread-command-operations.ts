@@ -60,11 +60,18 @@ type Command =
   | 'thread.archive'
   | 'conversation.submit'
   | 'turn.start'
+  | 'task.start'
   | 'turn.interrupt';
 
 /** Refuses a command with a code that a person can act on, and a check that tells an operator where. */
 export function refuse(
-  code: 'invalid_request' | 'not_found' | 'thread_busy' | 'request_executing' | 'recovery_required',
+  code:
+    | 'invalid_request'
+    | 'not_found'
+    | 'thread_busy'
+    | 'request_executing'
+    | 'recovery_required'
+    | 'shared_thread_required',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });

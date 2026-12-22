@@ -61,17 +61,21 @@ export function workerInputId(turnId: string): string {
   return deriveEntityId('it', ['worker-input', turnId]);
 }
 
+/** The commands with which a person starts a Worker in a Thread. */
+export type StartCommand = 'turn.start' | 'task.start';
+
 /** The Turn that a start command admits. */
 export function startedTurnId(
+  command: StartCommand,
   input: Pick<StartTurnInput, 'actor' | 'owner' | 'threadId' | 'requestId'>
 ): string {
   const { actor, owner, threadId, requestId } = input;
   return deriveEntityId('tu', [
+    command,
     JSON.stringify(actor),
     owner.workspaceId,
     threadId,
     requestId,
-    null,
   ]);
 }
 
@@ -190,22 +194,26 @@ const stoppableTurn = (tx: StorageReadTx, input: InterruptTurnInput): TurnRow =>
   return row;
 };
 
-/** The commands of a person on Worker Turns, each with its receipt and its Audit record. */
-export const turnCommandOperations = defineOwnerStorageOperations('History', {
-  start: {
+/**
+ * Admits the message of a person as a queued Worker Turn.
+ *
+ * A Task is work for the whole Workspace, so its Thread is a shared one (`A-POL-53`).
+ */
+function startCommand(command: StartCommand) {
+  return {
     kind: 'write',
-    op: 'history.turn-command.start',
+    op: `history.turn-command.${command}`,
     families: ['workspace'],
     lifecycleObjects: ['Turn', 'Item'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
     effects: (_ctx: StorageReadContext, input: StartTurnInput) =>
-      admitWorkerTurnEffects(startedTurnId(input)),
+      admitWorkerTurnEffects(startedTurnId(command, input)),
     validateInput: (payload: unknown): StartTurnInput => {
       const { facts, choices } = payload as Partial<StartTurnInput>;
-      const command = parseCommand(payload);
-      if (command.actor.kind !== 'user') refuse('invalid_request', 'actor');
+      const request = parseCommand(payload);
+      if (request.actor.kind !== 'user') refuse('invalid_request', 'actor');
       return {
-        ...command,
+        ...request,
         threadId: text(payload, 'threadId'),
         facts: parseWorkerTurnFacts(facts),
         choices: choices && typeof choices === 'object' ? choices : {},
@@ -214,14 +222,14 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as TurnMetadata,
     answer: {
-      requested: (_ctx: StorageReadContext, input: StartTurnInput) => startedTurnId(input),
+      requested: (_ctx: StorageReadContext, input: StartTurnInput) => startedTurnId(command, input),
       key: (turn: TurnMetadata) => turn.id,
       project: (tx: StorageReadTx, input: StartTurnInput) =>
-        visibleTurn(tx, input, startedTurnId(input)).turn,
+        visibleTurn(tx, input, startedTurnId(command, input)).turn,
     },
     receipt: {
       mode: 'required',
-      commandName: 'turn.start',
+      commandName: command,
       keyFromInput: (input: StartTurnInput): ReceiptDescriptor => ({
         requestId: input.requestId,
         // Two people can use the same request id in one Thread.
@@ -232,29 +240,41 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         },
         semanticInput: { ...input.choices, input: input.facts.text },
         responseKind: 'turn',
-        responseId: startedTurnId(input),
+        responseId: startedTurnId(command, input),
       }),
       authorizeReplay: authorizeHistoryCaller,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: StartTurnInput) => {
         // The Turn keeps what admission decided, not every choice of the person.
-        if (readTurnRow(tx, input.owner, startedTurnId(input))) return 'key-used';
+        if (readTurnRow(tx, input.owner, startedTurnId(command, input))) return 'key-used';
       },
     },
     handler: (ctx: StorageWriteContext, input: StartTurnInput): void => {
-      const id = startedTurnId(input);
+      const id = startedTurnId(command, input);
+      const thread = visibleThread(ctx.tx, input, input.threadId);
+      if (command === 'task.start' && thread.thread.visibility !== 'workspace')
+        refuse('shared_thread_required', 'task-thread');
       admitWorkerTurn(
         writerOf(ctx, input),
-        visibleThread(ctx.tx, input, input.threadId),
+        thread,
         {
           id,
           triggerActor: input.actor,
-          triggerSource: { kind: 'user-input', summary: 'Direct Worker input.' },
+          triggerSource:
+            command === 'task.start'
+              ? { kind: 'handoff', summary: 'Task Worker handoff.' }
+              : { kind: 'user-input', summary: 'Direct Worker input.' },
         },
         input.facts
       );
-      audit(ctx, input, 'turn.start', input.threadId, 'Turn accepted.', id);
+      audit(ctx, input, command, input.threadId, 'Turn accepted.', id);
     },
-  },
+  } as const;
+}
+
+/** The commands of a person on Worker Turns, each with its receipt and its Audit record. */
+export const turnCommandOperations = defineOwnerStorageOperations('History', {
+  start: startCommand('turn.start'),
+  startTask: startCommand('task.start'),
   /**
    * Accepts that a person stops a Turn.
    *
