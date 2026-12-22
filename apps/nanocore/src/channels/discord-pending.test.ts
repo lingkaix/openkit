@@ -8,6 +8,7 @@ import { openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { coreDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -116,7 +117,19 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
     ).body.code
   ).toBe('channel_unavailable');
   expect((await deliver('inspect', secret)).raw).not.toContain('Private question');
-  const reply = ok(await deliver('inspect', question));
+  const secretLink = `https://openkit.example.invalid/tasks/${workspaceId}/${secret.thread}?requestId=${secret.request}`;
+  const appOnly = ok(await deliver('inspect', secret)).data.content;
+  expect.soft(appOnly).toContain(secretLink);
+  expect.soft(appOnly).not.toContain('Approval');
+  const home = ok(await discord.deliver(core, discord.command('4812', 'approve', question))).data
+    .content;
+  expect.soft(home).toContain('https://openkit.example.invalid');
+  expect(home).not.toContain(question.request);
+  const inspection = discord.command('4801', 'inspect', question);
+  const reply = ok(await discord.deliver(core, inspection));
+  const inspectAgain = ok(await discord.deliver(core, inspection)).data.content;
+  expect.soft(inspectAgain).toContain('Inspect the request again');
+  expect(inspectAgain).not.toContain('Proceed with the report?');
   expect(reply.data.content).toContain('Proceed with the report?');
   const disclosure = /Disclosure: (\S+)/.exec(reply.data.content)![1]!;
   const answers = JSON.stringify({ q1: ['yes'] });
@@ -125,4 +138,25 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   expect(ok(await discord.deliver(core, answer)).data.content).not.toBe('Response recorded.');
   expect((await deliver('inspect', question)).raw).not.toContain('Proceed with the report?');
   expect((await list()).items).toHaveLength(1);
+  const repeat = 'This response was already recorded. Check the request in OpenKit.';
+  expect.soft(ok(await discord.deliver(core, answer)).data.content).toBe(repeat);
+  await core.kill();
+  const restarted = await startCore({ dataRoot, mode: 'server' });
+  expect.soft(ok(await discord.deliver(restarted, answer)).data.content).toBe(repeat);
+  await restarted.stop();
+  const stored = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    const scopes = stored
+      .prepare(
+        `SELECT json_extract(scope_json,'$.externalAccountId') AS account,json_extract(scope_json,'$.origin.operation') AS operation,json_extract(scope_json,'$.origin.userId') AS responder FROM idempotency_requests WHERE command_name='channel.inbound' AND json_extract(scope_json,'$.origin.requestId')=?`
+      )
+      .all(question.request);
+    expect(scopes).toContainEqual({
+      account: '4801',
+      operation: 'question.answer',
+      responder: userId,
+    });
+  } finally {
+    stored.close();
+  }
 });
