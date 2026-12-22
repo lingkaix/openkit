@@ -50,6 +50,8 @@ NanoCore's Vitest config selects `ci-vitest-sequencer.mjs` when the existing CI 
 
 `node scripts/check-storage-path.mjs [--root PATH] [--baseline FILE] [--update]`, run by the pre-push hook and `check:repo`, blocks a new database handle, transaction, receipt or audit statement, or retired client import in NanoCore production code outside the storage mechanism. `storage-path-baseline.json` holds the counts of code that has not moved yet; `--update` only lowers them.
 
+`node scripts/check-type-errors.mjs [--update]`, run by the pre-push hook, blocks a push that adds a NanoCore type error while the migration still has some. `type-errors-baseline.json` holds the counts, and `--update` only lowers them. At zero errors the ordinary typecheck replaces both files.
+
 ## Storage Access Ratchet
 
 `node scripts/validate-storage-access.mjs [--root PATH] [--refresh-shrink]` keeps the existing direct physical-access allowances and enforces interface ceilings for six CLOSED domains in `storage-access-baseline.json` version 2. Version 1, unknown keys, missing or extra domains, and invalid ceilings are refused. E/I ceilings are nonnegative safe integers; zero remains CLOSED. Site allowances retain their positive safe-integer rule. It also counts raw SQL writes to mapped state tables outside the owning module; `--refresh-shrink` can lower, but never raise, those per-table counts.
