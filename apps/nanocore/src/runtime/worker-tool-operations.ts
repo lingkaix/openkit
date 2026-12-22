@@ -7,6 +7,7 @@ import {
   TurnIdSchema,
   UserIdSchema,
   UserInputQuestionSchema,
+  WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
@@ -49,6 +50,8 @@ import {
   DEFINITION_REVIEW,
   type DefinitionReview,
   definitionReviewOf,
+  readTurnToolDefinitions,
+  type TurnToolDefinitions,
 } from './tool-definition-review.js';
 
 /*
@@ -122,6 +125,13 @@ const ReviewInput = z.strictObject({
   responsibleUserId: UserIdSchema,
   serverId: z.string().min(1),
   catalogDigest: z.string().min(1),
+});
+const DefinitionsInput = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  caller: artifactRequestShape.caller,
+  serverId: z.string().min(1),
+  startedAt: z.iso.datetime(),
 });
 type Approval = z.output<typeof ApprovalInput>;
 type Review = z.output<typeof ReviewInput>;
@@ -280,6 +290,7 @@ function neededReview(tx: StorageReadTx, input: Review): DefinitionReview | null
         review?.catalogEntryId === serverId &&
         review.catalogDigest === catalogDigest &&
         review.schemaSnapshotId === current.schemaSnapshotId &&
+        review.acceptedDigest === current.approvedSchemaDigest &&
         raisedBy !== null &&
         DECIDABLE_TURN_STATES.has(raisedBy.state) &&
         isResponsibleUserCurrent(tx, gate)
@@ -293,6 +304,7 @@ function neededReview(tx: StorageReadTx, input: Review): DefinitionReview | null
         catalogDigest,
         schemaSnapshotId: current.schemaSnapshotId,
         schemaDigest: current.contentDigest,
+        acceptedDigest: current.approvedSchemaDigest,
       };
 }
 
@@ -388,6 +400,18 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
       const request = requestOfCall(ctx.tx, input);
       return request && { requestId: request.request_id, kind: request.kind };
     },
+  },
+  /** The definitions of a server, as a Turn that started then may use them. */
+  toolDefinitions: {
+    ...shared,
+    kind: 'read',
+    op: 'history.worker-tool.definitions',
+    validateInput: (payload: unknown) => parseArtifactInput(DefinitionsInput, payload),
+    validateOutput: (value: unknown) => value as TurnToolDefinitions | null,
+    handler: (
+      { tx }: StorageReadContext,
+      { workspaceId, serverId, startedAt }: z.output<typeof DefinitionsInput>
+    ) => readTurnToolDefinitions(tx, workspaceId, serverId, startedAt),
   },
   /** Asks a person to approve one exact call of a Tool. Nothing of the call happens before. */
   requestApproval: {

@@ -1,0 +1,185 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { disposeCores, ok } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  seedWorkers,
+  type WorkerSeed,
+  type WorkerTurn,
+} from '../test-support/outside-host.js';
+import { restrictTool, runWorker } from '../test-support/worker-tools.js';
+
+/* What a Worker can do with the Tools for Light Apps and pages. */
+
+const SERVER = 'openkit-generative';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+async function call(worker: WorkerTurn, name: string, input: object, id?: string | number) {
+  const reply = await worker.tool(SERVER, name, { ...input }, id);
+  accepted(reply);
+  return JSON.parse(reply.text).result;
+}
+
+const NOTES = {
+  format: 'openkit.light-app',
+  schemaVersion: 1,
+  title: 'Notes',
+  purpose: 'Keep notes.',
+  references: [],
+  collections: [
+    {
+      name: 'entries',
+      type: 'base',
+      description: 'Entries.',
+      fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+      indexes: [],
+    },
+  ],
+};
+
+const page = (text: string) => {
+  const version = 'v0.9';
+  const surfaceId = 'view';
+  const catalogId = 'urn:openkit:a2ui:catalog:native:v1';
+  const components = [{ id: 'root', component: 'Text', text: { path: '/text' } }];
+  return {
+    title: 'View',
+    fallbackText: `View ${text}`,
+    messages: [
+      { version, createSurface: { surfaceId, catalogId, sendDataModel: false } },
+      { version, updateComponents: { surfaceId, components } },
+    ],
+    source: { kind: 'answer', text: `Answer ${text}` },
+    actions: [],
+  };
+};
+
+it('offers the Tools that work, without the fields that Core fills in itself', async () => {
+  const { worker } = await runWorker(seed);
+  const reply = await worker.tools(SERVER);
+  accepted(reply);
+  const { tools } = JSON.parse(reply.text).result;
+  const names = tools.map(({ name }: { name: string }) => name);
+  expect(names).toEqual(
+    expect.arrayContaining(['kernel_apps_create', 'generative-ui_publish', 'vault_grant-request'])
+  );
+  // Core cannot run an Action yet, so an agent must not plan with one.
+  expect(names).not.toContain('action_call');
+  for (const { inputSchema } of tools)
+    for (const field of ['workspaceId', 'threadId', 'turnId', 'requestId'])
+      expect(Object.keys(inputSchema.properties)).not.toContain(field);
+});
+
+it('builds a Light App in the Workspace of the Worker, once for each call', async () => {
+  const { worker, read } = await runWorker(seed);
+  const { structuredContent: app, isError } = await call(worker, 'kernel_apps_create', NOTES, 1);
+  expect(isError, JSON.stringify(app)).toBeUndefined();
+  const { appId } = app;
+  const where = { appId, collection: 'entries', schemaRevision: 1 };
+  const record = {
+    ...where,
+    data: { note: 'teal' },
+  };
+  expect((await call(worker, 'kernel_records_create', record, 2)).structuredContent).toMatchObject({
+    data: record.data,
+  });
+  // The answer got lost, so the Worker repeats the call. Nothing is written again.
+  expect(await call(worker, 'kernel_records_create', record, 2)).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'already_ran' },
+  });
+  const { items } = await read('kernel.records.list', where);
+  expect(items.map(({ data }: { data: object }) => data)).toEqual([record.data]);
+  // The Worker reads the same record, and a wrong revision tells it what to do.
+  const listed = await call(worker, 'kernel_records_list', where);
+  expect(listed.structuredContent.items).toHaveLength(1);
+  expect(
+    await call(worker, 'kernel_records_create', { ...record, schemaRevision: 9 })
+  ).toMatchObject({ isError: true });
+});
+
+it('publishes a page in the Thread of the Worker, and gives a client its content', async () => {
+  const { worker, read, task } = await runWorker(seed);
+  const result = await call(worker, 'generative-ui_publish', page('teal'));
+  const { id } = result.structuredContent;
+  expect(result).toMatchObject({
+    content: [
+      { type: 'text', text: 'View teal' },
+      { type: 'resource', resource: { mimeType: 'application/a2ui+json' } },
+    ],
+    structuredContent: { threadId: task.threadId, turnId: task.turnId },
+    _meta: { ui: { resourceUri: `ui://openkit/generative/${id}` } },
+  });
+  expect(await read('generative-ui.get', { presentationId: id })).toMatchObject({
+    fallbackText: 'View teal',
+  });
+});
+
+it('refuses a place that the model names, and a Workspace that is not its own', async () => {
+  const { worker, read } = await runWorker(seed);
+  for (const place of [
+    { workspaceId: `ws_${randomUUID()}` },
+    { threadId: `th_${randomUUID()}` },
+    { actor: { kind: 'user', id: 'someone' } },
+  ])
+    expect(await call(worker, 'generative-ui_publish', { ...page('red'), ...place })).toMatchObject(
+      { isError: true, structuredContent: { code: 'bound_input_conflict' } }
+    );
+  expect((await read('kernel.apps.list')).items).toEqual([]);
+});
+
+it('asks for the use of a credential in the name of the Worker, and gets no grant', async () => {
+  const { core, worker, workspaceId, read } = await runWorker(seed);
+  const { administrator } = seed.team;
+  const secret = { workspaceId, secretKind: 'api-key', material: `fixture-secret-${randomUUID()}` };
+  const { referenceId } = ok(await core.call('vault.secret-create', secret, administrator.session));
+  const terms = {
+    referenceId,
+    ownerScope: 'workspace',
+    lifetime: 'workspace',
+    injectionPath: 'gateway-only',
+  };
+  const asked = await call(worker, 'vault_grant-request', { terms }, 1);
+  expect(asked.isError, JSON.stringify(asked)).toBeUndefined();
+  const { approvalRequestId } = asked.structuredContent;
+  const listed = await call(worker, 'vault_grant-request-list', {});
+  expect(listed.structuredContent.items).toMatchObject([{ approvalRequestId }]);
+  expect((await read('attention.list')).items).toMatchObject([{ source: { approvalRequestId } }]);
+  const { items } = ok(await core.call('vault.grant-list', { workspaceId }, administrator.session));
+  expect(items).toEqual([]);
+});
+
+it('waits for the approval of a person, and then runs exactly the call that they saw', async () => {
+  const { core, worker, owner, task, workspaceId, read } = await runWorker(
+    await restrictTool(seed, 'kernel_apps_create', 'require_approval', SERVER)
+  );
+  const held = await call(worker, 'kernel_apps_create', NOTES);
+  const { requestId: approvalRequestId } = held.structuredContent;
+  expect(held.structuredContent).toMatchObject({ status: 'pending-approval' });
+  expect((await read('kernel.apps.list')).items).toEqual([]);
+  const { threadId, turnId } = task;
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'approval.respond',
+      { workspaceId, threadId, turnId, approvalRequestId, requestId, decision: 'granted' },
+      owner.session,
+      requestId
+    )
+  );
+  expect((await read('kernel.apps.list')).items).toMatchObject([{ title: 'Notes' }]);
+});

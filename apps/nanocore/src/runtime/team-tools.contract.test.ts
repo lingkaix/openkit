@@ -185,7 +185,11 @@ it('reaches the server with its credential, which the Worker never sees, and rec
 });
 
 /** The exact name of a call. `worker-tool-call-identity.contract.test.ts` states the rule. */
-const idOf = ({ lineage }: WorkerTurn, protocolId: string | number, message: string) =>
+const idOf = (
+  { lineage }: WorkerTurn,
+  protocolId: string | number | readonly unknown[],
+  message: string
+) =>
   deriveEntityId('cap', [
     'mcp',
     lineage.packageSnapshotId,
@@ -275,9 +279,17 @@ it('lets an Agent find and use a server through three fixed Tools, with the same
   const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
   expect(servers).toEqual([
     expect.objectContaining({ id: 'openkit-work', transport: 'builtin', health: 'ready' }),
+    expect.objectContaining({ id: 'openkit-generative', transport: 'builtin', health: 'ready' }),
     { id: SERVER, transport: 'http', health: expect.any(String), toolNames: ['echo'] },
   ]);
+  // Only the contact with the server is a call. What Core already knows costs and records nothing.
+  expect((await calls()).statusOf).toEqual({});
   const { tools } = factsOf(await discover(worker, 'mcp.list-tools', { serverId: SERVER }));
+  const contacts = (await calls()).statusOf;
+  expect(Object.values(contacts)).toEqual(['succeeded']);
+  await discover(worker, 'mcp.list-tools', { serverId: SERVER });
+  await discover(worker, 'mcp.list-servers');
+  expect((await calls()).statusOf).toEqual(contacts);
   expect(tools).toMatchObject([{ name: 'echo', inputSchema: { required: ['message'] } }]);
 
   received.length = 0;
@@ -289,17 +301,26 @@ it('lets an Agent find and use a server through three fixed Tools, with the same
   expect(await discover(worker, 'mcp.call-tool', echo, 7)).toMatchObject({
     structuredContent: { code: 'already_ran' },
   });
-  expect(received).toEqual(['same', 'same']);
-  expect((await calls()).statusOf).toMatchObject({
-    [idOf(worker, 'discovery:number:7', 'same')]: 'succeeded',
+  // Every number that a client can send names a call of its own.
+  for (const id of ['7', 'discovery:number:7', '["_discovery",7]'])
+    expect(await call(worker, 'same', id)).toEqual(answer);
+  expect(received).toEqual(Array(5).fill('same'));
+  expect((await calls()).statusOf).toEqual({
+    ...contacts,
+    [idOf(worker, ['_discovery', 7], 'same')]: 'succeeded',
     [idOf(worker, 7, 'same')]: 'succeeded',
+    [idOf(worker, '7', 'same')]: 'succeeded',
+    [idOf(worker, 'discovery:number:7', 'same')]: 'succeeded',
+    [idOf(worker, '["_discovery",7]', 'same')]: 'succeeded',
   });
+  const { used } = await calls();
 
   for (const [name, input, code] of [
     ['mcp.call-tool', { ...echo, toolName: 'erase' }, 'tool_unavailable'],
     ['mcp.call-tool', { ...echo, arguments: { message: 7 } }, 'mcp-invalid-arguments'],
     ['mcp.call-tool', { ...echo, serverId: 'another' }, 'mcp-server-unavailable'],
     ['mcp.call-tool', { ...echo, serverId: '_discovery' }, 'mcp-server-unavailable'],
+    ['mcp.call-tool', { serverId: SERVER }, 'mcp-invalid-arguments'],
     ['mcp.list-tools', { serverId: 'another' }, 'mcp-server-unavailable'],
     ['mcp.list-tools', {}, 'mcp-invalid-arguments'],
     ['mcp.other', {}, 'mcp-invalid-arguments'],
@@ -308,7 +329,17 @@ it('lets an Agent find and use a server through three fixed Tools, with the same
       isError: true,
       structuredContent: { code },
     });
-  expect(received).toEqual(['same', 'same']);
+  expect(received).toEqual(Array(5).fill('same'));
+  // Each refused call has a record. A name that is no server of this Turn does not appear in one.
+  const refused = await calls();
+  expect(refused.ends.filter((end: string) => end !== 'succeeded')).toEqual([
+    'mcp-invalid-arguments',
+    'mcp-invalid-arguments',
+    'mcp-server-unavailable',
+    'mcp-server-unavailable',
+    'tool_unavailable',
+  ]);
+  expect(refused.used).toBe(used);
 });
 
 it('hides a Tool that Policy prohibits from an Agent that looks for it, and refuses its use', async () => {
@@ -414,6 +445,65 @@ it('holds a Tool whose definition changed until an administrator accepts exactly
   expect(received).toEqual(['hello']);
 });
 
+it('keeps an accepted definition from a Turn that only listed the servers, or did nothing yet', async () => {
+  const { core, host, task, worker, start } = await running();
+  const admin = seed.team.administrator.session;
+  const finish = async (last: typeof task, ending: WorkerTurn) => {
+    accepted(await ending.finish());
+    await endOfTask(core, host, last, seed.team.owner);
+  };
+  expect(await namesOf(worker)).toEqual(['echo']);
+  await finish(task, worker);
+  received.length = 0;
+  for (const looksFirst of [true, false]) {
+    await upstream.setCatalogDescription(`Changed ${looksFirst}.`, false);
+    const asking = await start();
+    expect(await namesOf(asking.worker)).toEqual([]);
+    await finish(asking.task, asking.worker);
+    const waiting = await start();
+    const toolsNow = async () =>
+      factsOf(await discover(waiting.worker, 'mcp.list-servers')).servers.find(
+        ({ id }: { id: string }) => id === SERVER
+      ).toolNames;
+    if (looksFirst) expect(await toolsNow()).toEqual([]);
+    const [review] = await reviewsOf(core, admin);
+    ok(await respond(core, review, admin));
+    expect(await toolsNow()).toEqual([]);
+    expect(await call(waiting.worker, 'hello')).toMatchObject({
+      structuredContent: { code: 'tool_unavailable' },
+    });
+    expect(await namesOf(waiting.worker)).toEqual([]);
+    await finish(waiting.task, waiting.worker);
+    const next = await start();
+    expect(await namesOf(next.worker)).toEqual(['echo']);
+    await finish(next.task, next.worker);
+  }
+  expect(received).toEqual([]);
+});
+
+it('shows a long change whole to the administrator who may accept it', async () => {
+  await upstream.setCatalogDescription('a'.repeat(12_000), false);
+  const { core, host, task, worker, start } = await running();
+  expect(await namesOf(worker)).toEqual(['echo']);
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, seed.team.owner);
+  const changed = 'b'.repeat(12_000);
+  await upstream.setCatalogDescription(changed, false);
+  const second = await start();
+  expect(await namesOf(second.worker)).toEqual([]);
+  const admin = seed.team.administrator.session;
+  const [review] = await reviewsOf(core, admin);
+  const { threadId } = review.source;
+  const { workspaceId } = seed.team;
+  const { pendingRequests } = ok(
+    await core.call('thread.dashboard', { workspaceId, threadId }, admin)
+  );
+  const { changes } = JSON.parse(pendingRequests[0].approvalEffect.detail);
+  expect(changes[0].changed.inputSchema.description).toBe(changed);
+  ok(await respond(core, review, admin));
+  await upstream.setCatalogDescription('Short again.', false);
+});
+
 it('refuses a grant when the complete change is too long to be shown, and lets it be denied', async () => {
   const long = (letter: string) => upstream.setCatalogDescription(letter.repeat(145_000), false);
   await long('a');
@@ -445,7 +535,10 @@ it('stops a running Worker from using a server that an administrator turned off,
   expect(received).toEqual([]);
   expect(await calls()).toMatchObject({ ends: ['mcp-server-unavailable'], used: 0 });
   const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
-  expect(servers.map(({ id }: { id: string }) => id)).toEqual(['openkit-work']);
+  expect(servers.map(({ id }: { id: string }) => id)).toEqual([
+    'openkit-work',
+    'openkit-generative',
+  ]);
   accepted(await worker.finish());
   const { owner, workspaceId } = seed.team;
   await endOfTask(core, host, task, owner);

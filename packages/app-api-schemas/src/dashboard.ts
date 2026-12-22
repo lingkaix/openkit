@@ -239,6 +239,24 @@ export const WorkspaceDashboardResponseSchema = z.object({
 const DashboardAttentionRowSchema: z.ZodType<HumanAttentionRow> = HumanAttentionRowSchema;
 const DashboardPlanSchema: z.ZodType<TimelineItem> = TimelineItemSchema;
 
+/** Most UTF-8 bytes of a Thread dashboard, as `threadDashboardBytes` counts them. */
+export const THREAD_DASHBOARD_MAX_BYTES = 32_768;
+
+/**
+ * Counts a Thread dashboard without the effects of the requests that wait for a decision. A person may
+ * grant only what they can see whole, so such an effect has the limit of `ApprovalEffectPreview` alone.
+ */
+export function threadDashboardBytes(dashboard: {
+  readonly pendingRequests?:
+    | readonly { readonly state: string; readonly approvalEffect?: unknown }[]
+    | undefined;
+}): number {
+  const pendingRequests = dashboard.pendingRequests?.map((request) =>
+    request.state === 'pending' ? { ...request, approvalEffect: undefined } : request
+  );
+  return new TextEncoder().encode(JSON.stringify({ ...dashboard, pendingRequests })).byteLength;
+}
+
 /** Thread dashboard response payload. */
 export const ThreadDashboardResponseSchema = z
   .object({
@@ -369,7 +387,7 @@ export const ThreadDashboardResponseSchema = z
       .optional(),
   })
   .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 32768,
+    (value) => threadDashboardBytes(value) <= THREAD_DASHBOARD_MAX_BYTES,
     'Dashboard exceeds its UTF-8 JSON byte budget.'
   )
   .refine(

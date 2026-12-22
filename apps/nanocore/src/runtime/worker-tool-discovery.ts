@@ -1,7 +1,7 @@
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { WorkspaceMcpServerIdSchema } from '@openkit/config-schema';
 import { z } from 'zod';
-import type { ToolDescription } from './worker-tool-server.js';
+import type { ToolDescription, ToolServer } from './worker-tool-server.js';
 
 /*
  * The fixed Tools with which a Worker finds and uses the servers of its package.
@@ -13,6 +13,8 @@ import type { ToolDescription } from './worker-tool-server.js';
 
 /** The name of this server in the route. It is no id that a tool server can have. */
 export const DISCOVERY_MCP_ID = '_discovery';
+/** The Tool here that runs a call of another server. */
+export const DISCOVERY_CALL = 'mcp.call-tool';
 
 const TOOLS = {
   'mcp.list-servers': {
@@ -69,6 +71,20 @@ export function readDiscoveryRequest(name: string, input: unknown): DiscoveryReq
 
 /**
  * The number of a call that came through these Tools. The harness counts its requests to each server
- * alone, so the same number also names another call that it made to the server itself.
+ * alone, so the same number also names another call that it made to the server itself. No client can
+ * send a list as a number, so the two never meet.
  */
-export const discoveryNumber = (id: string | number) => `discovery:${typeof id}:${id}`;
+export const discoveryNumber = (id: string | number) => [DISCOVERY_MCP_ID, id] as const;
+
+/** Stands for the server of a call that names none of this Turn, so that the refusal is recorded. */
+export const refusingServer = (code: string, message: string): ToolServer => ({
+  id: DISCOVERY_MCP_ID,
+  catalogRevision: '',
+  needsRunningTurn: true,
+  givesMcpResults: false,
+  refusal: { code, message },
+  supplies: () => false,
+  describe: async () => null,
+  list: async () => [],
+  find: async () => null,
+});

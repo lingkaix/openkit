@@ -1,7 +1,9 @@
 import {
   type OperationOutput,
+  THREAD_DASHBOARD_MAX_BYTES,
   THREAD_TIMELINE_LIMITS,
   THREAD_TIMELINE_PLACEMENT,
+  threadDashboardBytes,
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import { approvalEffect } from './approval-effect.js';
@@ -44,7 +46,6 @@ export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'r
   readonly mayApprove: (context: AdmittedOperationContext, gate: GateRecord) => Promise<boolean>;
 }
 
-const MAX_BYTES = 32_768;
 const MAX_ATTENTION = 8;
 const SHAPE = { placement: THREAD_TIMELINE_PLACEMENT, limits: THREAD_TIMELINE_LIMITS };
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -233,13 +234,16 @@ async function presentArtifacts(
     .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
 }
 
-/** Keeps the answer small. An effect that does not fit is left out whole and never shortened. */
+/**
+ * Keeps the answer small. The effect of a request that waits for this decision always comes whole,
+ * because nobody may grant what they cannot see; its own limit bounds it. A settled one can be left out.
+ */
 function withinLimit(dashboard: Dashboard): Dashboard {
-  const requests = [...(dashboard.pendingRequests ?? [])].sort(
-    (left, right) => jsonBytes(right) - jsonBytes(left)
-  );
-  for (const request of requests) {
-    if (jsonBytes(dashboard) <= MAX_BYTES) return dashboard;
+  const settled = (dashboard.pendingRequests ?? [])
+    .filter(({ state }) => state !== 'pending')
+    .sort((left, right) => jsonBytes(right) - jsonBytes(left));
+  for (const request of settled) {
+    if (threadDashboardBytes(dashboard) <= THREAD_DASHBOARD_MAX_BYTES) return dashboard;
     if (request.approvalEffect?.status === 'available')
       request.approvalEffect = {
         status: 'unavailable',
@@ -247,10 +251,11 @@ function withinLimit(dashboard: Dashboard): Dashboard {
       };
   }
   const { attention, artifacts } = dashboard;
-  while (jsonBytes(dashboard) > MAX_BYTES && attention?.items.length) {
+  while (threadDashboardBytes(dashboard) > THREAD_DASHBOARD_MAX_BYTES && attention?.items.length) {
     attention.items.pop();
     attention.more = true;
   }
-  while (jsonBytes(dashboard) > MAX_BYTES && artifacts.length) artifacts.pop();
+  while (threadDashboardBytes(dashboard) > THREAD_DASHBOARD_MAX_BYTES && artifacts.length)
+    artifacts.pop();
   return dashboard;
 }

@@ -13,7 +13,6 @@
   "src/storage/control-store-worker-error.ts": 1,
   "src/storage/core-write-original-key.ts": 1,
   "src/storage/core-write-outcomes.ts": 2,
-  "src/storage/migrate.ts": 8,
   "src/storage/nanohost-desired-objects-native.ts": 1,
   "src/storage/thread-dashboard-records.ts": 1,
   "src/storage/work-observations.ts": 3,

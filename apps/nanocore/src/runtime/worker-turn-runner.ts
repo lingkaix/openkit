@@ -79,6 +79,7 @@ import {
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
 import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
+import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import { readTeamToolSupply } from './team-tools.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
@@ -411,7 +412,11 @@ function buildWorkerEnvironmentPackage(input: {
     },
     supply: {
       skills: [],
-      mcpServers: [createOpenkitWorkMcpSupply(), ...teamServers],
+      mcpServers: [
+        createOpenkitWorkMcpSupply(),
+        createOpenkitGenerativeMcpSupply(),
+        ...teamServers,
+      ],
       services: [],
     },
     control: {

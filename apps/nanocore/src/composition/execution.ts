@@ -26,6 +26,10 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  selectorForSchedulerAdmission,
+} from '../policy/worker-lineage-authorizer.js';
 import type { CapturedCall } from '../runtime/approved-commands.js';
 import {
   type AutomationSelectionOutcome,
@@ -802,6 +806,22 @@ export function createExecutionModule(
       }),
     },
     readers: {
+      worker: async ({ actor, lineage }, operation) => {
+        const record = await readWorkerAdmission(lineage);
+        if (!record) return null;
+        const { workspaceId, turnId } = lineage;
+        const { agentId } = await getTurnMetadata(
+          workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+          turnId
+        );
+        // The authority of a Worker ends with the credential that started its Turn.
+        const authority = await withWorkerWorkspaceMembership(
+          admission,
+          selectorForSchedulerAdmission(record),
+          () => currentWorkerLineageWorkspaceAuthority(admission, record, actor, operation, true)
+        );
+        return agentId && authority ? { agentId, authority } : null;
+      },
       automation: (automationId) => automationStore.getAutomationLineage(automationId),
       recoveryCheckpoint: async (workspaceId, turnId) => {
         const checkpoint = await findWorkerCheckpointByTurnOffMain(dataRoot, workspaceId, turnId);

@@ -30,6 +30,16 @@ import {
 } from './admit.js';
 import { presentationReads, presentationWrites } from './presentations.js';
 
+/** The content of a page as a client that can show it reads it. */
+export const presentationResource = ({
+  id,
+  messages,
+}: Pick<GenerativePresentation, 'id' | 'messages'>) => ({
+  uri: `ui://openkit/generative/${id}`,
+  mimeType: 'application/a2ui+json' as const,
+  text: JSON.stringify(messages.slice(0, 2)),
+});
+
 /** Retained messages are historical. Only an explicit refresh or admitted action reads live records. */
 export function createPresentationOperations(
   dataRoot: string,
@@ -98,14 +108,8 @@ export function createPresentationOperations(
   }
   return {
     'generative-ui.get': get,
-    'generative-ui.resource': async (input, context) => {
-      const p = await get(input, context);
-      return {
-        uri: `ui://openkit/generative/${p.id}`,
-        mimeType: 'application/a2ui+json' as const,
-        text: JSON.stringify(p.messages.slice(0, 2)),
-      };
-    },
+    'generative-ui.resource': async (input, context) =>
+      presentationResource(await get(input, context)),
     'generative-ui.publish': async (input, context) => {
       const { workspaceId, source, actions } = input;
       const admitted = validateKernelInput(() => admitProducerMessages(input));

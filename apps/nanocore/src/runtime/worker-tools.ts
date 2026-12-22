@@ -49,6 +49,8 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import type { CapturedCall } from './approved-commands.js';
 import type { GateRecord } from './gate.js';
+import { OPENKIT_GENERATIVE_MCP_ID } from './openkit-generative-supply.js';
+import { createOpenkitGenerativeTools } from './openkit-generative-tools.js';
 import { OPENKIT_WORK_MCP_ID } from './openkit-work-supply.js';
 import {
   type CaptureWorkerFile,
@@ -64,20 +66,23 @@ import {
   WorkerMcpGatewayCallError,
 } from './worker-mcp-gateway.js';
 import {
+  DISCOVERY_CALL,
   DISCOVERY_MCP_ID,
   DISCOVERY_TOOLS,
   discoveryNumber,
   readDiscoveryRequest,
+  refusingServer,
 } from './worker-tool-discovery.js';
 import { workerToolOperations } from './worker-tool-operations.js';
-import type {
-  CallingWorker,
-  CheckedCall,
-  ToolDescription,
-  ToolOperation,
-  ToolResult,
-  ToolServer,
-  ToolUse,
+import {
+  type CallingWorker,
+  type CheckedCall,
+  type ToolDescription,
+  type ToolOperation,
+  type ToolResult,
+  type ToolServer,
+  type ToolUse,
+  UnknownToolOutcomeError,
 } from './worker-tool-server.js';
 
 /** A request can carry a question or the description of a file, never the file itself. */
@@ -147,18 +152,21 @@ const APPROVED_CALL_ENGINE = 'nanocore-workspace-role-policy:v1';
  * Tool. A Worker without authority gets no Tool at all.
  */
 export function createWorkerTools(
-  { admission, dataRoot, runtimeConfig, shutdown }: CoreServices,
+  services: CoreServices,
   ports: WorkerToolPorts
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
-  const openkitWork = createOpenkitWorkTools(dataRoot, ports.captureFile);
+  const { admission, dataRoot, runtimeConfig, shutdown } = services;
+  const builtIn = new Map([
+    [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(dataRoot, ports.captureFile)],
+    [OPENKIT_GENERATIVE_MCP_ID, createOpenkitGenerativeTools(services)],
+  ]);
 
   /** The server of this name, when the package of the Worker has it. */
   function serverOf(environment: AgentEnvironmentPackage, serverId: string): ToolServer | null {
     const supplied = environment.supply.mcpServers.find(({ id }) => id === serverId);
     if (!supplied) return null;
-    return serverId === OPENKIT_WORK_MCP_ID
-      ? openkitWork(environment)
-      : ports.teamServer(environment, supplied);
+    const open = builtIn.get(serverId);
+    return open ? open(environment) : ports.teamServer(environment, supplied);
   }
 
   /** Proves the token of a running Worker, and that it may still act for its person. */
@@ -358,6 +366,10 @@ export function createWorkerTools(
         const document = await readPolicy();
         policyRevision = policyDigest(document);
         const conditions = toolConditions(worker, document, server.id)(toolName);
+        if (server.refusal) {
+          const { code, message } = server.refusal;
+          return { policyRevision, refusal: ended('denied', code, message) };
+        }
         // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
         if (!server.supplies(toolName) || conditions.includes('prohibit')) {
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
@@ -560,7 +572,7 @@ export function createWorkerTools(
   async function numberedCall(
     { worker: { environment }, authorize, signal }: Connection,
     server: ToolServer,
-    protocolId: string | number,
+    protocolId: string | number | ReturnType<typeof discoveryNumber>,
     call: Omit<ToolCall, 'id'>
   ): Promise<CallToolResult> {
     const id = deriveEntityId('cap', [
@@ -612,9 +624,15 @@ export function createWorkerTools(
       return { servers: servers.flat() };
     };
     const answer = async (name: string, input: unknown, id: string | number) => {
+      /** Refuses a request. A refused call is recorded like every other call. */
+      const refuse = (code: string, message: string, status: number) => {
+        if (name !== DISCOVERY_CALL) throw new OperationError(code, message, status);
+        const call = { toolName: name, input };
+        return numberedCall(connection, refusingServer(code, message), discoveryNumber(id), call);
+      };
       const asked = readDiscoveryRequest(name, input);
       if (!asked)
-        throw new OperationError(
+        return refuse(
           'mcp-invalid-arguments',
           'These arguments do not fit the definition of the Tool.',
           400
@@ -622,7 +640,7 @@ export function createWorkerTools(
       if (asked.kind === 'servers') return asText(await listServers());
       const server = serverOf(environment, asked.serverId);
       if (!server)
-        throw new OperationError(
+        return refuse(
           'mcp-server-unavailable',
           'This Turn has no tool server of this name. Read mcp.list-servers.',
           404
@@ -738,7 +756,10 @@ async function endOf(act: () => Promise<CallEnd>): Promise<CallEnd> {
 }
 
 function endFor(error: unknown): CallEnd {
-  if (error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown')
+  if (
+    error instanceof UnknownToolOutcomeError ||
+    (error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown')
+  )
     return unknownOutcome();
   if (error instanceof OperationError || error instanceof WorkerControlGatewayError)
     return ended('failed', error.code, error.message);

@@ -36,6 +36,13 @@ export interface CheckedCall {
   readonly run: (callId: string) => Promise<ToolResult>;
 }
 
+/** A call failed after its effect can have happened. */
+export class UnknownToolOutcomeError extends Error {
+  constructor(cause: unknown) {
+    super('It is not known whether this call took effect.', { cause });
+  }
+}
+
 /** A Tool that this Turn can use now. */
 export interface OfferedTool {
   /** The stored definitions that this Tool comes from, when an outside server gave them. */
@@ -66,6 +73,8 @@ export interface ToolServer {
   readonly needsRunningTurn: boolean;
   /** Whether a result is already a complete result of MCP. Otherwise it is a set of facts. */
   readonly givesMcpResults: boolean;
+  /** Why no call can run, when a Worker named a server that its Turn does not have. */
+  readonly refusal?: { readonly code: string; readonly message: string } | undefined;
   /** Whether this Turn was given a Tool of this name. It does not change while the Turn runs. */
   readonly supplies: (toolName: string) => boolean;
   /** Describes the server, or answers null when this Turn cannot use it now. */

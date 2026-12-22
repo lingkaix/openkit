@@ -15,10 +15,16 @@ import {
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { connectWorker } from './openkit-work-tools.js';
 import { openToolCredentials, type ToolServerOperation } from './team-tool-credentials.js';
-import { readDefinitionReview } from './tool-definition-review.js';
+import {
+  definitionSnapshotId,
+  readDefinitionReview,
+  type TurnToolDefinitions,
+} from './tool-definition-review.js';
 import {
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
@@ -95,7 +101,7 @@ export async function requireCurrentDefinitionReview(
 ): Promise<void> {
   const review = readDefinitionReview(intent);
   if (!review) throw new OperationError('invalid_request', 'This is no review of Tools.', 400);
-  const { catalogEntryId: serverId, catalogDigest, schemaSnapshotId } = review;
+  const { catalogEntryId: serverId, catalogDigest, schemaSnapshotId, acceptedDigest } = review;
   const [catalog, definitions] = await Promise.all([
     readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER),
     readToolDefinitions(dataRoot, workspaceId, serverId),
@@ -104,6 +110,7 @@ export async function requireCurrentDefinitionReview(
     !catalog.servers.some(({ id, enabled }) => id === serverId && enabled) ||
     resolveWorkspaceMcpServer({ catalog, serverId }).catalogDigest !== catalogDigest ||
     definitions?.schemaSnapshotId !== schemaSnapshotId ||
+    definitions.approvedSchemaDigest !== acceptedDigest ||
     definitions.approvedSchemaDigest === definitions.contentDigest
   )
     throw new OperationError(
@@ -112,13 +119,6 @@ export async function requireCurrentDefinitionReview(
       409
     );
 }
-
-/**
- * The Tools that worked when a Turn used a server first, by server. A definition that is accepted
- * later reaches the next Turn. The package object lives as long as the Tools of its Worker can be
- * used: after a restart of Core this Worker has none.
- */
-const firstOffers = new WeakMap<AgentEnvironmentPackage, Map<string, ReadonlySet<string>>>();
 
 /** Opens the tool servers of the team for the package of one Worker. */
 export function createTeamToolServers(
@@ -258,7 +258,7 @@ export function createTeamToolServers(
         await recordMcpToolSchemaSnapshotOffMain(dataRoot, {
           workspaceId,
           serverId,
-          schemaSnapshotId: `mcpsnap_${serverId}_${digest}`,
+          schemaSnapshotId: definitionSnapshotId(serverId, digest),
           serverVersion: live.serverVersion,
           source: 'live',
           capabilityCallId: callId,
@@ -319,21 +319,40 @@ export function createTeamToolServers(
       }
     }
 
-    /** The Tools of these definitions that the server still has, as an administrator accepted them. */
+    /** What this server has, and what was accepted when this Turn started. */
+    const readDefinitions = async ({ signal }: ToolUse): Promise<TurnToolDefinitions | null> =>
+      getCoreStorageClient(dataRoot).read(
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+        workerToolOperations.ops.toolDefinitions,
+        { workspaceId, threadId, caller: CORE_CALLER, serverId, startedAt: environment.createdAt },
+        { signal }
+      );
+
+    /**
+     * The Tools of these definitions that the server still has, as an administrator accepted them. What
+     * was accepted after the Turn started reaches only the next one, and a call that a person approved.
+     */
     const usable = (
       { tools }: Pick<Snapshot, 'tools'>,
-      latest: McpToolDefinitionAdmission
+      latest: TurnToolDefinitions,
+      { approvedBy }: ToolUse
     ): Snapshot['tools'] => {
       const named = (from: Snapshot['tools'] | null, name: string) =>
         from?.find((tool) => tool.name === name);
       return tools.filter((tool) => {
-        const accepted = named(latest.approvedTools, tool.name);
+        const isAcceptedIn = (from: Snapshot['tools'] | null) => {
+          const accepted = named(from, tool.name);
+          return (
+            accepted !== undefined &&
+            isEqual(canonicalMcpToolSchemas([accepted]), canonicalMcpToolSchemas([tool]))
+          );
+        };
         const current = named(latest.tools, tool.name);
         return (
           supplied.allowedTools.includes(tool.name) &&
-          accepted !== undefined &&
+          isAcceptedIn(latest.approvedTools) &&
+          (approvedBy !== null || isAcceptedIn(latest.acceptedAtStart)) &&
           current !== undefined &&
-          isEqual(canonicalMcpToolSchemas([accepted]), canonicalMcpToolSchemas([tool])) &&
           isEqual(current.inputSchema, tool.inputSchema)
         );
       });
@@ -348,24 +367,12 @@ export function createTeamToolServers(
         observation = await observe(use);
         bound = await readBound();
       }
-      const latest = await readToolDefinitions(dataRoot, workspaceId, serverId);
+      const latest = await readDefinitions(use);
       if (!bound || !latest) return { schemaSnapshotId: '', tools: [] };
-      const works = usable(bound, latest);
-      // The first offer is fixed before anybody is asked to accept what it leaves out.
-      const first = firstOfferOf(works);
       if (observation) await requestReview(observation, use);
       if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== bound.schemaSnapshotId)
         throw drifted();
-      const tools = use.approvedBy ? works : works.filter(({ name }) => first.has(name));
-      return { schemaSnapshotId: bound.schemaSnapshotId, tools };
-    }
-
-    function firstOfferOf(works: Snapshot['tools']): ReadonlySet<string> {
-      const offers = firstOffers.get(environment) ?? new Map<string, ReadonlySet<string>>();
-      firstOffers.set(environment, offers);
-      const first = offers.get(serverId) ?? new Set(works.map(({ name }) => name));
-      offers.set(serverId, first);
-      return first;
+      return { schemaSnapshotId: bound.schemaSnapshotId, tools: usable(bound, latest, use) };
     }
 
     return {
@@ -377,15 +384,13 @@ export function createTeamToolServers(
       describe: async (use) => {
         try {
           const server = await requireCurrent(use);
-          const latest = await readToolDefinitions(dataRoot, workspaceId, serverId);
+          const latest = await readDefinitions(use);
           return {
             transport: server.transport.kind,
             health: gateway.getServerHealth({ server, workspaceId }),
             // Before anybody used the server, only what the Agent was given is known.
             toolNames: latest
-              ? usable((await readBound()) ?? latest, latest)
-                  .map(({ name }) => name)
-                  .filter((name) => firstOffers.get(environment)?.get(serverId)?.has(name) ?? true)
+              ? usable((await readBound()) ?? latest, latest, use).map(({ name }) => name)
               : supplied.allowedTools,
           };
         } catch (error) {

@@ -2061,7 +2061,8 @@ function readStoredMcpToolsV1(row: {
   });
 }
 
-function readRetainedMcpSchemaInTx(
+/** Reads one kept list of definitions, or null when it is not kept any more. */
+export function readRetainedMcpSchemaInTx(
   tx: StorageReadTx,
   workspaceId: string,
   catalogEntryId: string,
