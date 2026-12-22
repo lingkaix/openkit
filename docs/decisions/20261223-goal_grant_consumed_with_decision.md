@@ -4,7 +4,7 @@ id: goal_grant_consumed_with_decision
 date: "2026-12-23"
 level: L1
 decider: CLEAN-BASE-1222 primary
-ruling: "CLEAN-BASE-1222 primary 6fea68ab, repair of review2-primary-7de2cf024 A3 and review2-primary-cb8a8fb36 A1"
+ruling: "CLEAN-BASE-1222 primary 6fea68ab, repair of review2-primary-7de2cf024 A3"
 discussion: "CLEAN-BASE-1222 brief, Goal lane"
 supersedes: none
 ---
@@ -39,10 +39,8 @@ This applies only to requests whose whole effect is in the database of the Goal.
 
 ## Effects
 
-- Successor owner: the contract test `apps/nanocore/src/runtime/goal-grant-boundary.contract.test.ts`, which names `A-PRT-59`. For the approval of a Plan and for the acceptance of a result it fixes that the grant, its claim, its `approved-executed` disposition and the change of the Goal appear together and survive a crash, that a cancellation before the decision leaves no grant, and that a decision that fails its evaluation leaves the request open and unclaimed.
 - `docs/core/protocol.md` `A-PRT-59` is unchanged. The grant is consumed through the same boundary of evaluation and claim; the time between grant and consumption is zero.
-- Archived Goal specification of 2026-10-02: the contract test replaces the clauses that name the Coordinator Turn as the delivery opportunity of a Plan or completion grant, and those about a granted but unconsumed grant of a cancelled Goal. The clauses about who may decide, exact candidates, current evidence and one native transaction still bind.
-- Archived Pending Requests specification of 2026-09-30: for these two intents only, the contract test replaces the rule that a command-intent grant is recorded with its claim `unclaimed` for a later consumption, the preparation between that record and the claim, and the Coordinator Turn that receives the grant as its input. For every other command intent, and for each effect that another owner or a system outside Core has, those clauses still bind.
+- The archived clauses of the Goal specification of 2026-10-02 that name the Coordinator Turn as the delivery opportunity of a Plan or completion grant, and those about a granted but unconsumed grant of a cancelled Goal, are retired by this record. The clauses about who may decide, exact candidates, current evidence and one native transaction still bind.
 
 ## Reasoning
 
