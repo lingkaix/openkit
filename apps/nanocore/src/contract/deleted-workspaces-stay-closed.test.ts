@@ -186,6 +186,18 @@ describe('a deleted Workspace', () => {
     });
   });
 
+  it('is deleted by its owner or a current administrator, never by an ordinary member', async () => {
+    // A-POL-23, A-POL-76; SUP-WS-DELETE-RIGHTS-1222
+    const core = await start(await copyRoot(archived.dataRoot));
+    for (const caller of [team.member.session, bearer]) {
+      const refused = await remove(core, caller);
+      expect(refused.status, refused.raw).toBe(403);
+    }
+    expect(await access(core)).toBe('open');
+    ok(await remove(core, team.administrator.session));
+    expect(await access(core)).toBe('closed');
+  });
+
   it('needs a current authority, the exact confirmation and the current revision', async () => {
     // A-POL-23, A-FLT-58
     const core = await start(await copyRoot(archived.dataRoot));

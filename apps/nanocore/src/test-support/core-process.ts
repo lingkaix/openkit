@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   cp,
   link,
@@ -345,7 +345,7 @@ export function setUpAdministrator(
   return core.call('bootstrap.consume', {
     displayName: name,
     email: `${name}@example.invalid`,
-    ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+    ownerUserId: `usr_00000000-0000-7011-88df-${randomBytes(6).toString('hex')}`,
     password: PASSWORD,
     token: setupToken,
     tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),

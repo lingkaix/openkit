@@ -115,6 +115,28 @@ describe('a new account', () => {
     expect(refused.status, refused.raw).toBeGreaterThanOrEqual(400);
   });
 
+  it('has one personal Workspace that this person owns, also when its first requests arrive together', async () => {
+    // A-IDN-22, A-STO-57
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    expect(await register(await invite(administrator, 'guest'), 'guest')).toBe(200);
+    const { userId, session } = await openSession(core, 'guest');
+    const first = await Promise.all(
+      Array.from({ length: 4 }, () => core.call('workspace.list', {}, session))
+    );
+    const own = (reply: (typeof first)[number]): string[] =>
+      ok(reply).items.map((item: { workspace: { id: string } }) => item.workspace.id);
+    const [workspaceId] = own(first[0]!) as [string];
+    for (const restarted of [false, true]) {
+      if (restarted) await crash();
+      for (const reply of [...first, await core.call('workspace.list', {}, session)])
+        expect(own(reply)).toEqual([workspaceId]);
+      const { items } = ok(await core.call('workspace.member-list', { workspaceId }, session));
+      expect(items).toMatchObject([{ userId, isOwner: true, status: 'active' }]);
+      ok(await core.call('thread.create', { workspaceId, name: 'Mine' }, session));
+    }
+  });
+
   it('is refused after its invitation expires', async () => {
     // A-IDN-1
     ok(await setUpAdministrator(core, setupToken));
