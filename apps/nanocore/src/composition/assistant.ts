@@ -1,16 +1,25 @@
 import { createAdministrationConversation } from '../administration/administration-conversation.js';
-import { createAssistantTurns } from '../internal-agents/assistant-turn.js';
+import { type AssistantTurns, createAssistantTurns } from '../internal-agents/assistant-turn.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
+/** The Assistant Turns of this process, which the Turn commands can stop. */
+export interface AssistantCoreModule extends CoreModule {
+  readonly turns: AssistantTurns;
+}
+
 /** Assistant: the conversations that Core answers itself, through the model gateway. */
-export function createAssistantModule(services: CoreServices, gateway: GatewayModule): CoreModule {
+export function createAssistantModule(
+  services: CoreServices,
+  gateway: GatewayModule
+): AssistantCoreModule {
   const turns = createAssistantTurns(services.dataRoot, services.shutdown);
   const administration = createAdministrationConversation(services, gateway, turns);
   return {
     owner: 'Assistant',
+    turns,
     operations: {
       'administration.conversation-submit': async (request, context) => {
         const { scope, caller, actorRef } = context;

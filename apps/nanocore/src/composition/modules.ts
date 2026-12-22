@@ -13,6 +13,7 @@ import { createIdentityModule } from './identity.js';
 import { createKnowledgeModule } from './knowledge.js';
 import { createLightAppsModule } from './light-apps.js';
 import { createPolicyModule } from './policy.js';
+import { createTurnsModule } from './turns.js';
 import { createVaultModule } from './vault.js';
 import { createWorkspaceModule } from './workspace.js';
 
@@ -24,6 +25,8 @@ import { createWorkspaceModule } from './workspace.js';
  */
 export function createModules(services: CoreServices): readonly CoreModule[] {
   const gateway = createGatewayModule(services);
+  const execution = createExecutionModule(services);
+  const assistant = createAssistantModule(services, gateway);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
@@ -36,10 +39,11 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createFilesModule(services),
     createKnowledgeModule(services),
     createHostsModule(services),
-    createExecutionModule(services),
+    execution,
     createLightAppsModule(services),
     createChannelsModule(services),
-    createAssistantModule(services, gateway),
+    assistant,
+    createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
   ];
   // Entry joins what the other owners offer, so it is the last one.
   return [

@@ -54,7 +54,13 @@ export interface ChangeThreadInput extends ThreadCommandRequest {
   readonly status?: Thread['status'] | undefined;
 }
 
-type Command = 'thread.create' | 'thread.update' | 'thread.archive' | 'conversation.submit';
+type Command =
+  | 'thread.create'
+  | 'thread.update'
+  | 'thread.archive'
+  | 'conversation.submit'
+  | 'turn.start'
+  | 'turn.interrupt';
 
 /** Refuses a command with a code that a person can act on, and a check that tells an operator where. */
 export function refuse(
@@ -117,7 +123,7 @@ export function visibleThread(
 
 export function writerOf(ctx: StorageWriteContext, input: ThreadCommandRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
-  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now };
+  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now, generation: ctx.generation };
 }
 
 /** Records that a command was carried out, on its Thread or on the Turn that it started. */

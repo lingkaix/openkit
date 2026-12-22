@@ -300,6 +300,8 @@ const ENDING_EDGES = {
   Cancelling: { cancelled: 'T13' },
 } as const;
 
+const isStop = ({ outcome }: TurnEnding) => outcome === 'cancelled' || outcome === 'interrupted';
+
 /** Key of the one commit that ends a Turn. */
 const turnEndKey = (turnId: string) => `turn-end:${turnId}`;
 
@@ -371,7 +373,8 @@ export function endTurn(
     row,
     edgeId,
     {
-      error: edgeId === 'T13' ? null : (ending.error ?? null),
+      // A late success or failure is no longer the reason; a stop that says why is.
+      error: edgeId === 'T13' && !isStop(ending) ? null : (ending.error ?? null),
       completedAt,
       durationMs: row.turn.startedAt
         ? Math.max(0, Date.parse(completedAt) - Date.parse(row.turn.startedAt))

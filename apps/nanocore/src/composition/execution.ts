@@ -2,6 +2,7 @@ import { createAutomationOperationImplementations } from '../automation-operatio
 import { AutomationStore } from '../lib/automation-store.js';
 import { OperationError } from '../operation-error.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
+import type { TurnExecution } from '../runtime/turn-execution.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import type { CoreDb } from '../storage/db.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -9,6 +10,8 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** Live Execution objects exported to later owner modules as Execution grows. */
 export interface ExecutionCoreModule extends CoreModule {
   readonly automationStore: AutomationStore;
+  /** Runs admitted Worker Turns. While it is absent, Turn admission refuses to start one. */
+  readonly turnExecution?: TurnExecution | undefined;
 }
 
 /** Execution: Automations, Scheduler queue operations, and Worker execution loops. */

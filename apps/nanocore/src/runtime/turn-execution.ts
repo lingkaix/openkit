@@ -6,26 +6,48 @@ export interface AdmittedTurn {
 }
 
 /**
+ * What the admission of a Turn knows and History does not store. Execution keeps it with the queued
+ * work, because it checks the authority of the request again before each effect.
+ */
+export interface TurnStart {
+  /** The request that caused the Turn. The events of the Turn carry it. */
+  readonly requestId: string;
+  /** The model that the person chose for this Turn. Without one, the Agent setup decides. */
+  readonly modelId: string | null;
+  /** The credential of the request. A Turn does not outlive it. */
+  readonly credential: { readonly kind: 'token' | 'session'; readonly id: string } | null;
+  /** The server administrator token that the request used. */
+  readonly serverAdminTokenId: string | null;
+}
+
+/**
  * How Turn admission hands a Turn to the owner of Worker execution.
  *
- * Admission stores the Thread, the queued Turn, its input Items and the receipt in one Workspace
- * transaction and then calls `begin`. The caller's request ends there: `begin` answers when the Turn
- * is safely owned by Execution, not when it has finished.
+ * Admission stores the queued Turn, its input Item and the receipt in one Workspace transaction and
+ * then calls `begin`. The caller's request ends there: `begin` answers when the Turn is safely owned
+ * by Execution, not when it has finished.
  *
- * Execution reads the input from History. A crash between the transaction and `begin` leaves a
- * queued Turn, so Execution also takes over every queued Turn that it does not know when Core starts.
+ * Execution reads the input from History: the Item `workerInputId(turnId)`. A crash between the
+ * transaction and `begin` loses `TurnStart`, so when Core starts, Execution ends each queued Turn
+ * that it does not know as failed, with a reason that asks the person to send it again.
  */
 export interface TurnExecution {
+  /** What an Agent setup may require of the Worker backend. */
+  readonly supportedFeatures: readonly string[];
   /**
    * Starts the Turn, or keeps it in the queue. A repeat for the same Turn changes nothing.
    *
    * A Turn that can never start is ended as failed with the reason, and `begin` still answers. It
-   * throws only when Execution could not decide; the Turn then stays queued for the next start.
+   * throws only when Execution could not decide; the Turn then stays queued.
    */
-  readonly begin: (turn: AdmittedTurn) => Promise<void>;
+  readonly begin: (turn: AdmittedTurn, start: TurnStart) => Promise<void>;
   /**
-   * Stops the external work of a Turn whose stop is already recorded in History, and ends the Turn
-   * with what is known of the effect. It answers when that end is stored.
+   * Stops the external work of a Turn that a person has stopped, and then ends the Turn as
+   * interrupted with what is known of each effect. It answers when that end is stored.
+   *
+   * The Turn is `Cancelling` while an effect has no result, otherwise still `Running`. A repeat, a
+   * Turn that ended by itself first, and a Turn that Execution does not know are no errors; a Turn
+   * that nothing runs any more is ended here.
    */
   readonly stop: (turn: AdmittedTurn) => Promise<void>;
 }

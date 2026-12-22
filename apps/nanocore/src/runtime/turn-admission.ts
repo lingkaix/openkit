@@ -1,0 +1,270 @@
+import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { z } from 'zod';
+import { agentNotReadyMessage, computeReadiness } from '../agents/readiness.js';
+import { selectAgent } from '../agents/selector.js';
+import {
+  type AgentSetupResolverDependencies,
+  resolveAgentSetup,
+} from '../agents/setup-resolver.js';
+import type { Actor } from '../auth/identity.js';
+import { authorizeWorkspace } from '../auth/operation-authorizer.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import type { TurnMetadata } from './history-records.js';
+import { startedTurnId, type WorkerTurnFacts } from './turn-command-operations.js';
+import { admitStartedTurn, recordTurnInterruption } from './turn-commands.js';
+import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
+import { getTurnMetadata, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+
+/** What a person can choose for one Worker Turn. */
+export type WorkerTurnRequest = Pick<
+  z.infer<typeof SubmitTurnInputRequestSchema>,
+  'input' | 'agentId' | 'profileId' | 'modelId' | 'reasoningEffort' | 'skillSelections'
+>;
+
+/** Live objects of other owners that the admission of a Turn asks. */
+export interface TurnAdmissionPorts
+  extends Pick<
+    AgentSetupResolverDependencies,
+    'providerCredentialConfigured' | 'subscriptionAccounts'
+  > {
+  readonly assistantTurns: AssistantTurns;
+  /** Absent while this process can run no Worker. A Turn is then refused before it is stored. */
+  readonly execution: TurnExecution | undefined;
+}
+
+export type TurnAdmission = ReturnType<typeof createTurnAdmission>;
+
+/**
+ * Decides whether a person may start a Worker now, and hands an admitted Turn to Execution.
+ *
+ * All checks run before anything is stored, so a refused request leaves no Turn. What they decide is
+ * stored with the Turn. Execution checks again before each effect, because authority can end between.
+ */
+export function createTurnAdmission(services: CoreServices, ports: TurnAdmissionPorts) {
+  const { admission, dataRoot, runtimeConfig } = services;
+
+  function requireExecution(): TurnExecution {
+    if (!ports.execution)
+      throw new OperationError(
+        'scheduler_unavailable',
+        'This server cannot run a Worker now. Nothing was started.',
+        503
+      );
+    return ports.execution;
+  }
+
+  /** What this configuration says about one Worker Turn, without a check. */
+  const factsOf = (
+    workspaceId: string,
+    request: WorkerTurnRequest,
+    chosen: Pick<WorkerTurnFacts, 'agentId' | 'reasoningEffort'>
+  ): WorkerTurnFacts => {
+    const snapshot = runtimeConfig.current();
+    return {
+      ...chosen,
+      text: request.input,
+      agentProfileId: request.profileId ?? null,
+      configVersion: snapshot.version,
+      captureCoverage: captureCoverageOf(snapshot, workspaceId),
+      ...(request.skillSelections ? { skillSelections: request.skillSelections } : {}),
+    };
+  };
+
+  /**
+   * Checks a request against the current authority, Agents, models and setup.
+   *
+   * @returns What the command stores with the Turn.
+   */
+  function checkWorkerTurn(
+    actor: Actor,
+    workspaceId: string,
+    request: WorkerTurnRequest
+  ): WorkerTurnFacts {
+    const { supportedFeatures } = requireExecution();
+    const snapshot = runtimeConfig.current();
+    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
+    const mayLaunch = authorizeWorkspace(admission, actor, workspaceId, {
+      mutating: true,
+      policyOperation: 'runtime.launch',
+    });
+    if (!mayLaunch) {
+      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+
+    const agent = selectAgent(
+      { defaultAgentId: resolveDefaultAgentId(snapshot, workspaceId, actor.userId) },
+      request.agentId ? { agentId: request.agentId } : {},
+      snapshot.agentManifests
+    );
+    if (!('id' in agent)) throw new OperationError(agent.error.code, agent.error.message, 409);
+    const { status } = computeReadiness(agent);
+    if (status === 'disabled')
+      throw new OperationError('agent_not_ready', agentNotReadyMessage(agent.id, status), 409);
+
+    const { allowedLogicalModelIds } = agent.models;
+    if (
+      request.modelId &&
+      allowedLogicalModelIds !== 'all' &&
+      !allowedLogicalModelIds.includes(request.modelId)
+    )
+      throw new OperationError(
+        'model_not_supported_by_agent',
+        `Agent ${agent.id} does not support model override: ${request.modelId}.`,
+        400
+      );
+
+    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
+    const { setup, diagnostics } = resolveAgentSetup(agent, {
+      supportedRequiredFeatures: supportedFeatures,
+      gatewayConfig: snapshot.gatewayConfig,
+      providerRegistry: snapshot.providerRegistry,
+      providerCredentialConfigured: ports.providerCredentialConfigured,
+      subscriptionAccounts: ports.subscriptionAccounts,
+      selectedProfileId: request.profileId ?? null,
+      requestedLogicalModelId: request.modelId ?? null,
+      workspaceId,
+      ...(workspaceConfig ? { workspaceConfig } : {}),
+      ...(userConfig ? { userConfig } : {}),
+    });
+    if (!setup || diagnostics.length > 0)
+      throw new OperationError(
+        'agent_not_ready',
+        diagnostics.map(({ message }) => message).join(' '),
+        409
+      );
+    const included = new Set((setup.manifest.skills ?? []).map(({ id }) => id));
+    if (request.skillSelections?.some(({ skillId }) => !included.has(skillId)))
+      throw new OperationError(
+        'invalid_skill_selection',
+        'Run Skill selections must name Skills included in the composed Agent setup.',
+        409
+      );
+
+    const reasoningEffort = request.reasoningEffort ?? setup.manifest.models.reasoningEffort;
+    return factsOf(workspaceId, request, {
+      agentId: agent.id,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    });
+  }
+
+  /**
+   * Hands a stored Turn to Execution. The Turn is accepted already, so a failure here does not take
+   * the answer away: the Turn stays queued, and a repeat of the request hands it over again.
+   */
+  async function begin(
+    turn: AdmittedTurn,
+    actor: Actor,
+    { requestId, modelId }: { readonly requestId: string; readonly modelId?: string | undefined }
+  ): Promise<void> {
+    await requireExecution()
+      .begin(turn, { requestId, modelId: modelId ?? null, ...credentialOf(actor) })
+      .catch((error: unknown) => logRedactedErrorCause('turn_not_handed_over', error));
+  }
+
+  return {
+    checkWorkerTurn,
+    begin,
+
+    /** Starts a Worker in a Thread that exists, and answers before it has finished. */
+    start: async (
+      {
+        workspaceId,
+        threadId,
+        requestId,
+        ...request
+      }: z.infer<typeof SubmitTurnInputRequestSchema>,
+      context: AdmittedOperationContext
+    ): Promise<TurnMetadata> => {
+      requireExecution();
+      const actor = publicOperationActor(context);
+      const history = historyOf(dataRoot, workspaceId, context);
+      const { input: _text, ...choices } = request;
+      const identity = { actor: context.actorRef, owner: history.owner, threadId, requestId };
+      // A repeat gets the first result, also when the same request would be refused by now.
+      const earlier = await findTurn(history, startedTurnId(identity));
+      const facts = earlier?.agentId
+        ? factsOf(workspaceId, request, { agentId: earlier.agentId })
+        : checkWorkerTurn(actor, workspaceId, request);
+      const { turn } = await admitStartedTurn(history, {
+        requestId,
+        threadId,
+        actor: context.actorRef,
+        authentication: context.authentication ?? null,
+        choices,
+        facts,
+      });
+      if (turn.status === 'pending')
+        await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
+          requestId,
+          modelId: request.modelId,
+        });
+      return turn;
+    },
+
+    /**
+     * Stops a Turn. A Turn that Core runs has ended when this answers. The answer for a Worker can
+     * still say `running`: it ends when the Worker has stopped.
+     */
+    interrupt: async (
+      { workspaceId, threadId, turnId, requestId }: z.infer<typeof InterruptTurnRequestSchema>,
+      context: AdmittedOperationContext
+    ): Promise<void> => {
+      const turn = await recordTurnInterruption(historyOf(dataRoot, workspaceId, context), {
+        requestId,
+        threadId,
+        turnId,
+        actor: context.actorRef,
+        authentication: context.authentication ?? null,
+      });
+      if (turn.completedAt !== null || (await ports.assistantTurns.interrupt(turnId))) return;
+      requireExecution()
+        .stop({ workspaceId, threadId, turnId })
+        .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));
+    },
+  };
+}
+
+/** The credential that a request used, by its id. Its secret never leaves authentication. */
+function credentialOf(actor: Actor): Pick<TurnStart, 'credential' | 'serverAdminTokenId'> {
+  const { kind, tokenId, tokenScope, sessionId, adminTokenId } = actor;
+  if (kind === 'token')
+    return {
+      credential: tokenId ? { kind, id: tokenId } : null,
+      serverAdminTokenId: tokenScope === 'server-admin' ? (tokenId ?? null) : null,
+    };
+  return {
+    credential: kind === 'session' && sessionId ? { kind, id: sessionId } : null,
+    serverAdminTokenId: kind === 'session' ? (adminTokenId ?? null) : null,
+  };
+}
+
+const historyOf = (
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): WorkspaceHistoryScope => ({
+  ...workspaceHistory(dataRoot, workspaceId, context.caller),
+  signal: context.signal,
+});
+
+async function findTurn(
+  history: WorkspaceHistoryScope,
+  turnId: string
+): Promise<TurnMetadata | null> {
+  try {
+    return await getTurnMetadata(history, turnId);
+  } catch (error) {
+    if (error instanceof StoreRecordNotFoundError) return null;
+    throw error;
+  }
+}

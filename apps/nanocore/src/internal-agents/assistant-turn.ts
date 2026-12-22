@@ -216,5 +216,5 @@ function workspaceOf({ owner }: TurnMetadata): string {
 }
 
 function isEnded({ status }: TurnMetadata): boolean {
-  return status === 'completed' || status === 'failed' || status === 'interrupted';
+  return status !== 'pending' && status !== 'running';
 }

@@ -64,6 +64,7 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
   },
+  turn_not_interruptible: { status: 409, message: 'The Turn has already ended.' },
   request_executing: {
     status: 409,
     message: 'An approved request is still executing. Try again after it has a result.',
