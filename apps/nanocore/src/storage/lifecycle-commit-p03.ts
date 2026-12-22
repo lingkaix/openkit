@@ -3,7 +3,9 @@ import {
   type CoreObjectContract,
   type CoreObjectName,
   type CoreOwnerModuleId,
+  getCoreObjectContract,
   type LifecycleEdgeId,
+  LifecycleGateError,
   type LifecycleVersionEvidence,
   type OriginalKeyReadback,
   type VerifiedLifecycleGate,
@@ -14,6 +16,19 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import {
+  asReadOnlyTx,
+  assertStorageTxAlive,
+  assertSynchronousValue,
+  getStorageTxBinding,
+  getStorageTxMutationCount,
+  isActiveStorageWriteTx,
+  markStorageTxAborted,
+  type RejectAsync,
+  type StorageReadTx,
+  type StorageWriteTx,
+  type SyncValue,
+} from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { WorkspaceDb } from './db.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -108,6 +123,7 @@ export function readSingleFileSnapshot<T>(sqlite: Database.Database, read: () =>
   }
   return sqlite.transaction(read)();
 }
+
 export interface RegisteredCommitWithReadbackOptions<TCommitted, TEffectResult = void> {
   readonly originalKey: string;
   /** Posts the registered P03 Worker mutation. */
@@ -130,8 +146,8 @@ export function isControlWorkerCommitUnknown(error: unknown): boolean {
 }
 
 /**
- * P03 registered mutation post + original-key readback path.
- * Pre-post refusals propagate directly; lost/unknown Worker replies read back by original key before returning.
+ * Legacy readback helper kept only for not-yet-migrated cross-process Host callers.
+ * Never called on the shared off-Main storage worker thread path (CR-STORAGE-INV-1222 #6).
  */
 export async function executeRegisteredCommitWithReadback<TCommitted, TEffectResult = void>(
   options: RegisteredCommitWithReadbackOptions<TCommitted, TEffectResult>
@@ -371,8 +387,8 @@ type SingleFileTxDecision<TEvidence, TResult> =
   | { readonly kind: 'proceed'; readonly evidence: TEvidence };
 
 /**
- * Pure single-file SQLite transaction runner for callers that do not write a
- * `lifecycle_original_commits` receipt row. Only the outermost caller chooses the begin mode.
+ * Legacy single-file SQLite transaction helper kept only for not-yet-migrated modules.
+ * New registered storage handlers use `ControlStore.write` + `runLifecycleTransition` / `runObjectFactWrite`.
  */
 export function runSingleFileTransaction<TEvidence, TResult>(
   sqlite: Database.Database,
@@ -395,160 +411,556 @@ export function runSingleFileTransaction<TEvidence, TResult>(
   return sqlite.transaction(run)[mode]();
 }
 
+// ---------------------------------------------------------------------------
+// Single table-driven lifecycle & object-fact runners (CR-STORAGE-INV-1222 #3, #4, #5)
+// ---------------------------------------------------------------------------
+
+/** Permitted initial creation states for the 11 lifecycle objects in `docs/core/lifecycle-contract.json`. */
+const INITIAL_CREATION_STATES: Readonly<Partial<Record<CoreObjectName, readonly string[]>>> = {
+  Workspace: ['Active', 'Restoring'],
+  Host: ['Online'],
+  Sandbox: ['Allocating'],
+  SandboxParticipant: ['Claimed'],
+  Volume: ['Ready'],
+  Agent: ['Active', 'Stopped'],
+  Turn: ['Queued'],
+  Item: ['Open', 'Complete'],
+  Gate: ['Pending'],
+  Task: ['Blocked', 'Active'],
+  Goal: ['Blocked', 'Active'],
+};
+
+function assertStoreMatchesScope(
+  objectContract: CoreObjectContract,
+  scope: 'core' | 'workspace' | 'user' | 'app' | 'nanohost',
+  edgeId?: LifecycleEdgeId
+): void {
+  if (objectContract.store === 'Deployment DB' && scope !== 'core') {
+    throw new LifecycleGateError(
+      objectContract.ownerModule,
+      objectContract.name,
+      'owner_mismatch',
+      `Object ${objectContract.name} belongs to Deployment DB (core), not ${scope}.`,
+      edgeId
+    );
+  }
+  if (
+    (objectContract.store === 'Workspace DB' ||
+      objectContract.store === 'Core Stream Buffer + Workspace DB Checkpoint') &&
+    objectContract.states.length > 0 &&
+    scope !== 'workspace'
+  ) {
+    throw new LifecycleGateError(
+      objectContract.ownerModule,
+      objectContract.name,
+      'owner_mismatch',
+      `Object ${objectContract.name} belongs to Workspace DB, not ${scope}.`,
+      edgeId
+    );
+  }
+}
+
+function assertTxBindingAllowsObject(
+  tx: StorageWriteTx,
+  ownerModule: CoreOwnerModuleId,
+  object: CoreObjectName,
+  edgeId?: LifecycleEdgeId
+): void {
+  const binding = getStorageTxBinding(tx);
+  const contract = getCoreObjectContract(object);
+  if (!binding) return;
+  if (binding.ownerModule !== ownerModule) {
+    throw new LifecycleGateError(
+      contract.ownerModule,
+      object,
+      'owner_mismatch',
+      `Registered operation owner ${binding.ownerModule} cannot invoke lifecycle transition as ${ownerModule}.`,
+      edgeId
+    );
+  }
+  if (!binding.allowedObjects || !binding.allowedObjects.includes(object)) {
+    throw new LifecycleGateError(
+      contract.ownerModule,
+      object,
+      'object_mismatch',
+      `Registered operation does not declare lifecycle object ${object}.`,
+      edgeId
+    );
+  }
+  assertStoreMatchesScope(contract, binding.scope, edgeId);
+}
+
+/** Applied result returned by a lifecycle transition `apply` callback, proving actual row mutation. */
+export interface LifecycleTransitionApplyResult<TOutput> {
+  readonly output: SyncValue<TOutput>;
+  readonly changedRows: number;
+}
+
 /**
  * Facts supplied by an object owner to execute one lifecycle edge through the single
  * table-driven runner over `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`).
+ *
+ * Every callback is strictly synchronous (compile-time and runtime) and receives only
+ * restricted, transaction-bound handles (`StorageReadTx` for `load`/`authorize`, `StorageWriteTx`
+ * for `apply`/`audit`).
  */
-export interface LifecycleTransitionSpec<TRow, TOutput> {
-  readonly object: CoreObjectName;
-  readonly ownerModule: CoreOwnerModuleId;
-  readonly edgeId: LifecycleEdgeId;
-  readonly originalKey: string;
-  readonly requestId?: string | null | undefined;
-  readonly nextState: string;
-  readonly load: (sqlite: Database.Database) => {
+export interface LifecycleTransitionSpec<
+  TRow,
+  TOutput,
+  TLoad extends (tx: StorageReadTx) => {
     readonly row: TRow;
     readonly currentState: string;
     readonly versionEvidence: LifecycleVersionEvidence;
-  };
-  readonly authorize: (sqlite: Database.Database, row: TRow) => boolean;
-  readonly apply: (sqlite: Database.Database, row: TRow, gate: VerifiedLifecycleGate) => TOutput;
-  readonly intent?: ((row: TRow, output: TOutput) => Readonly<Record<string, unknown>>) | undefined;
-  readonly audit?: ((sqlite: Database.Database, row: TRow, output: TOutput) => void) | undefined;
-  readonly committedAt?: string | undefined;
-  readonly recordOriginalCommit?: boolean | undefined;
-}
-
-/** Facts supplied by an object owner for initial object creation or non-edge fact writes. */
-export interface ObjectFactWriteSpec<TOutput> {
+  } = (tx: StorageReadTx) => {
+    readonly row: TRow;
+    readonly currentState: string;
+    readonly versionEvidence: LifecycleVersionEvidence;
+  },
+  TAuthorize extends (tx: StorageReadTx, row: TRow) => boolean = (
+    tx: StorageReadTx,
+    row: TRow
+  ) => boolean,
+  TApply extends (
+    tx: StorageWriteTx,
+    row: TRow,
+    gate: VerifiedLifecycleGate
+  ) => LifecycleTransitionApplyResult<TOutput> = (
+    tx: StorageWriteTx,
+    row: TRow,
+    gate: VerifiedLifecycleGate
+  ) => LifecycleTransitionApplyResult<TOutput>,
+  TIntent extends ((row: TRow, output: TOutput) => Readonly<Record<string, unknown>>) | undefined =
+    | ((row: TRow, output: TOutput) => Readonly<Record<string, unknown>>)
+    | undefined,
+  TAudit extends ((tx: StorageWriteTx, row: TRow, output: TOutput) => void) | undefined =
+    | ((tx: StorageWriteTx, row: TRow, output: TOutput) => void)
+    | undefined,
+> {
   readonly object: CoreObjectName;
   readonly ownerModule: CoreOwnerModuleId;
+  readonly edgeId: LifecycleEdgeId;
+  readonly subjectId: string;
   readonly originalKey: string;
   readonly requestId?: string | null | undefined;
-  readonly committedState: string;
-  readonly load: (sqlite: Database.Database) => {
-    readonly versionEvidence: LifecycleVersionEvidence;
-    readonly liveAuthority: boolean;
-  };
-  readonly apply: (sqlite: Database.Database, contract: CoreObjectContract) => TOutput;
-  readonly intent?: ((output: TOutput) => Readonly<Record<string, unknown>>) | undefined;
-  readonly audit?: ((sqlite: Database.Database, output: TOutput) => void) | undefined;
+  readonly nextState: string;
+  readonly load: RejectAsync<TLoad>;
+  readonly authorize: RejectAsync<TAuthorize>;
+  readonly apply: RejectAsync<TApply>;
+  readonly intent?: RejectAsync<TIntent>;
+  readonly audit?: RejectAsync<TAudit>;
   readonly committedAt?: string | undefined;
+  /** Explicit opt-out ONLY for objects whose contract does not own an original commit. */
   readonly recordOriginalCommit?: boolean | undefined;
 }
 
-function hasLifecycleOriginalCommitsTable(sqlite: Database.Database): boolean {
-  return (
-    sqlite
-      .prepare(
-        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
-      )
-      .get() !== undefined
-  );
+/**
+ * Facts supplied by an object owner for initial object creation (`kind: 'create'`) or non-state
+ * fact mutation (`kind: 'fact'`). Lifecycle state transitions MUST use `runLifecycleTransition`.
+ */
+export type ObjectFactWriteSpec<
+  TOutput,
+  TApply extends (tx: StorageWriteTx, contract: CoreObjectContract) => SyncValue<TOutput> = (
+    tx: StorageWriteTx,
+    contract: CoreObjectContract
+  ) => SyncValue<TOutput>,
+  TIntent extends ((output: TOutput) => Readonly<Record<string, unknown>>) | undefined =
+    | ((output: TOutput) => Readonly<Record<string, unknown>>)
+    | undefined,
+  TAudit extends ((tx: StorageWriteTx, output: TOutput) => void) | undefined =
+    | ((tx: StorageWriteTx, output: TOutput) => void)
+    | undefined,
+> =
+  | {
+      readonly kind: 'create';
+      readonly object: CoreObjectName;
+      readonly ownerModule: CoreOwnerModuleId;
+      readonly subjectId: string;
+      readonly originalKey: string;
+      readonly requestId?: string | null | undefined;
+      readonly committedState: string;
+      readonly load: RejectAsync<
+        (tx: StorageReadTx) => {
+          readonly versionEvidence: {
+            readonly kind: 'initial';
+            readonly existingRowPresent: boolean;
+          };
+          readonly liveAuthority: boolean;
+        }
+      >;
+      readonly apply: RejectAsync<TApply>;
+      readonly intent?: RejectAsync<TIntent>;
+      readonly audit?: RejectAsync<TAudit>;
+      readonly committedAt?: string | undefined;
+      readonly recordOriginalCommit?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'fact';
+      readonly object: CoreObjectName;
+      readonly ownerModule: CoreOwnerModuleId;
+      readonly subjectId: string;
+      readonly originalKey: string;
+      readonly requestId?: string | null | undefined;
+      readonly committedState: string;
+      readonly load: RejectAsync<
+        (tx: StorageReadTx) => {
+          readonly currentState: string;
+          readonly versionEvidence: LifecycleVersionEvidence;
+          readonly liveAuthority: boolean;
+        }
+      >;
+      readonly apply: RejectAsync<TApply>;
+      /** Reads the subject's persisted lifecycle state after `apply`; must equal `load.currentState`. */
+      readonly readStateAfter: RejectAsync<(tx: StorageReadTx) => string>;
+      readonly intent?: RejectAsync<TIntent>;
+      readonly audit?: RejectAsync<TAudit>;
+      readonly committedAt?: string | undefined;
+      readonly recordOriginalCommit?: boolean | undefined;
+    };
+
+function requireLifecycleOriginalCommitsTable(tx: StorageReadTx): void {
+  const present =
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
+    ) !== undefined;
+  if (!present) {
+    throw new ControlStoreWorkerError('integrity', 'not-committed');
+  }
 }
 
 function writeLifecycleOriginalCommitInTx(
-  sqlite: Database.Database,
+  tx: StorageWriteTx,
   input: DurableOriginalCommitInput
 ): void {
-  if (!hasLifecycleOriginalCommitsTable(sqlite)) return;
+  requireLifecycleOriginalCommitsTable(tx);
   const intentJson = JSON.stringify(input.intent);
   const receiptDigest = input.receiptDigest ?? sha256CanonicalJson(input.intent);
-  sqlite
-    .prepare(
-      `INSERT INTO lifecycle_original_commits (
-         original_key, owner_module, object_name, edge_id, request_id,
-         committed_state, intent_json, receipt_digest, committed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      input.originalKey,
-      input.ownerModule,
-      input.objectName,
-      input.edgeId ?? null,
-      input.requestId ?? null,
-      input.committedState,
-      intentJson,
-      receiptDigest,
-      input.committedAt
-    );
+  const result = tx.run(
+    `INSERT INTO lifecycle_original_commits (
+       original_key, owner_module, object_name, edge_id, request_id,
+       committed_state, intent_json, receipt_digest, committed_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.originalKey,
+    input.ownerModule,
+    input.objectName,
+    input.edgeId ?? null,
+    input.requestId ?? null,
+    input.committedState,
+    intentJson,
+    receiptDigest,
+    input.committedAt
+  );
+  if (result.changes !== 1) {
+    throw new ControlStoreWorkerError('constraint', 'not-committed');
+  }
 }
 
 /**
- * Single table-driven lifecycle transition runner (CLEAN-BASE-1222 one shape).
+ * Single table-driven lifecycle transition runner (CR-STORAGE-INV-1222 #3, #4, #5).
  *
- * Every lifecycle edge across the 19 Core objects executes through this runner inside the active
- * single-file SQLite transaction: load current row/state/version -> check live authority ->
- * verify against `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`) -> apply domain
- * update -> record durable original commit and optional audit in the same transaction.
+ * Enforces inside the active `ControlStore.write` transaction:
+ * - active restricted participant handle (never opens a second transaction)
+ * - registry owner, declared object, and store binding
+ * - read-only `load` and `authorize`, synchronous check on every callback including `audit`
+ * - `verifyLifecycleGate` against `docs/core/lifecycle-contract.json`
+ * - non-zero actual conditional SQL row mutation (`changedRows >= 1` AND real SQLite changes > 0)
+ * - mandatory `lifecycle_original_commits` write unless explicitly opted out (zero silent skip)
+ * - transaction poisoning on any failure so partial effects cannot survive even if caught.
  */
-export function runLifecycleTransition<TRow, TOutput>(
-  sqlite: Database.Database,
-  spec: LifecycleTransitionSpec<TRow, TOutput>
-): { readonly gate: VerifiedLifecycleGate; readonly output: TOutput } {
-  const loaded = spec.load(sqlite);
-  const liveAuthority = spec.authorize(sqlite, loaded.row);
-  const gate = verifyLifecycleGate({
-    ownerModule: spec.ownerModule,
-    object: spec.object,
-    edgeId: spec.edgeId,
-    originalKey: spec.originalKey,
-    currentState: loaded.currentState,
-    nextState: spec.nextState,
-    versionEvidence: loaded.versionEvidence,
-    liveAuthority,
-  });
-  const output = spec.apply(sqlite, loaded.row, gate);
-  if (spec.recordOriginalCommit !== false) {
-    const intent = spec.intent
-      ? spec.intent(loaded.row, output)
-      : { object: spec.object, edgeId: spec.edgeId, nextState: spec.nextState };
-    writeLifecycleOriginalCommitInTx(sqlite, {
-      originalKey: spec.originalKey,
-      ownerModule: spec.ownerModule,
-      objectName: spec.object,
-      edgeId: spec.edgeId,
-      requestId: spec.requestId ?? null,
-      committedState: spec.nextState,
-      intent,
-      committedAt: spec.committedAt ?? new Date().toISOString(),
-    });
+export function runLifecycleTransition<
+  TRow,
+  TOutput,
+  TLoad extends (tx: StorageReadTx) => {
+    readonly row: TRow;
+    readonly currentState: string;
+    readonly versionEvidence: LifecycleVersionEvidence;
+  },
+  TAuthorize extends (tx: StorageReadTx, row: TRow) => boolean,
+  TApply extends (
+    tx: StorageWriteTx,
+    row: TRow,
+    gate: VerifiedLifecycleGate
+  ) => LifecycleTransitionApplyResult<TOutput>,
+  TIntent extends
+    | ((row: TRow, output: TOutput) => Readonly<Record<string, unknown>>)
+    | undefined = undefined,
+  TAudit extends ((tx: StorageWriteTx, row: TRow, output: TOutput) => void) | undefined = undefined,
+>(
+  tx: StorageWriteTx,
+  spec: LifecycleTransitionSpec<TRow, TOutput, TLoad, TAuthorize, TApply, TIntent, TAudit>
+): { readonly gate: VerifiedLifecycleGate; readonly output: SyncValue<TOutput> } {
+  if (!isActiveStorageWriteTx(tx)) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
-  spec.audit?.(sqlite, loaded.row, output);
-  return { gate, output };
+  try {
+    assertStorageTxAlive(tx);
+    if (typeof spec.subjectId !== 'string' || spec.subjectId.trim().length === 0) {
+      throw new LifecycleGateError(
+        spec.ownerModule,
+        spec.object,
+        'object_mismatch',
+        'Lifecycle transition requires a non-empty subjectId.',
+        spec.edgeId
+      );
+    }
+    assertTxBindingAllowsObject(tx, spec.ownerModule, spec.object, spec.edgeId);
+
+    const readTx = asReadOnlyTx(tx);
+    const loaded = (
+      spec.load as (tx: StorageReadTx) => {
+        readonly row: TRow;
+        readonly currentState: string;
+        readonly versionEvidence: LifecycleVersionEvidence;
+      }
+    )(readTx);
+    assertSynchronousValue(loaded);
+
+    const liveAuthority = (spec.authorize as (tx: StorageReadTx, row: TRow) => boolean)(
+      readTx,
+      loaded.row
+    );
+    assertSynchronousValue(liveAuthority);
+    if (typeof liveAuthority !== 'boolean') {
+      throw new LifecycleGateError(
+        spec.ownerModule,
+        spec.object,
+        'authority_denied',
+        'Lifecycle transition authority check must return a boolean.',
+        spec.edgeId
+      );
+    }
+
+    const gate = verifyLifecycleGate({
+      ownerModule: spec.ownerModule,
+      object: spec.object,
+      edgeId: spec.edgeId,
+      originalKey: spec.originalKey,
+      currentState: loaded.currentState,
+      nextState: spec.nextState,
+      versionEvidence: loaded.versionEvidence,
+      liveAuthority,
+    });
+
+    const beforeMutations = getStorageTxMutationCount(tx);
+    const applyResult = (
+      spec.apply as (
+        tx: StorageWriteTx,
+        row: TRow,
+        gate: VerifiedLifecycleGate
+      ) => LifecycleTransitionApplyResult<TOutput>
+    )(tx, loaded.row, gate);
+    assertSynchronousValue(applyResult);
+    if (
+      !applyResult ||
+      typeof applyResult !== 'object' ||
+      !Number.isSafeInteger(applyResult.changedRows) ||
+      applyResult.changedRows < 1
+    ) {
+      throw new LifecycleGateError(
+        spec.ownerModule,
+        spec.object,
+        'state_mismatch',
+        `Lifecycle transition ${spec.edgeId} reported zero changed rows.`,
+        spec.edgeId
+      );
+    }
+    assertSynchronousValue(applyResult.output);
+    if (getStorageTxMutationCount(tx) <= beforeMutations) {
+      throw new LifecycleGateError(
+        spec.ownerModule,
+        spec.object,
+        'state_mismatch',
+        `Lifecycle transition ${spec.edgeId} executed zero row mutations.`,
+        spec.edgeId
+      );
+    }
+
+    if (spec.recordOriginalCommit !== false) {
+      const intent = spec.intent
+        ? (spec.intent as (row: TRow, output: TOutput) => Readonly<Record<string, unknown>>)(
+            loaded.row,
+            applyResult.output as TOutput
+          )
+        : {
+            object: spec.object,
+            subjectId: spec.subjectId,
+            edgeId: spec.edgeId,
+            nextState: spec.nextState,
+          };
+      assertSynchronousValue(intent);
+      writeLifecycleOriginalCommitInTx(tx, {
+        originalKey: spec.originalKey,
+        ownerModule: spec.ownerModule,
+        objectName: spec.object,
+        edgeId: spec.edgeId,
+        requestId: spec.requestId ?? null,
+        committedState: spec.nextState,
+        intent,
+        committedAt: spec.committedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (spec.audit) {
+      const auditResult: unknown = (
+        spec.audit as (tx: StorageWriteTx, row: TRow, output: TOutput) => unknown
+      )(tx, loaded.row, applyResult.output as TOutput);
+      assertSynchronousValue(auditResult);
+    }
+
+    assertStorageTxAlive(tx);
+    return { gate, output: applyResult.output };
+  } catch (error) {
+    markStorageTxAborted(tx);
+    throw error;
+  }
 }
 
 /**
- * Single object-fact creation/mutation runner backed by `verifyObjectFactGate`.
+ * Single object-fact creation or non-state fact runner backed by `verifyObjectFactGate`
+ * (CR-STORAGE-INV-1222 #3, #4, #5).
+ *
+ * Refuses fabricated lifecycle state transitions:
+ * - `kind: 'create'` requires `versionEvidence.kind === 'initial'` and a legal initial creation state.
+ * - `kind: 'fact'` requires persisted lifecycle state to remain unchanged across `apply`.
  */
-export function runObjectFactWrite<TOutput>(
-  sqlite: Database.Database,
-  spec: ObjectFactWriteSpec<TOutput>
-): { readonly contract: CoreObjectContract; readonly output: TOutput } {
-  const loaded = spec.load(sqlite);
-  const contract = verifyObjectFactGate({
-    ownerModule: spec.ownerModule,
-    object: spec.object,
-    originalKey: spec.originalKey,
-    versionEvidence: loaded.versionEvidence,
-    liveAuthority: loaded.liveAuthority,
-  });
-  const output = spec.apply(sqlite, contract);
-  if (spec.recordOriginalCommit !== false) {
-    const intent = spec.intent
-      ? spec.intent(output)
-      : { object: spec.object, state: spec.committedState };
-    writeLifecycleOriginalCommitInTx(sqlite, {
-      originalKey: spec.originalKey,
-      ownerModule: spec.ownerModule,
-      objectName: spec.object,
-      edgeId: null,
-      requestId: spec.requestId ?? null,
-      committedState: spec.committedState,
-      intent,
-      committedAt: spec.committedAt ?? new Date().toISOString(),
-    });
+export function runObjectFactWrite<
+  TOutput,
+  TApply extends (tx: StorageWriteTx, contract: CoreObjectContract) => SyncValue<TOutput>,
+  TIntent extends ((output: TOutput) => Readonly<Record<string, unknown>>) | undefined = undefined,
+  TAudit extends ((tx: StorageWriteTx, output: TOutput) => void) | undefined = undefined,
+>(
+  tx: StorageWriteTx,
+  spec: ObjectFactWriteSpec<TOutput, TApply, TIntent, TAudit>
+): { readonly contract: CoreObjectContract; readonly output: SyncValue<TOutput> } {
+  if (!isActiveStorageWriteTx(tx)) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
-  spec.audit?.(sqlite, output);
-  return { contract, output };
+  try {
+    assertStorageTxAlive(tx);
+    if (typeof spec.subjectId !== 'string' || spec.subjectId.trim().length === 0) {
+      throw new LifecycleGateError(
+        spec.ownerModule,
+        spec.object,
+        'object_mismatch',
+        'Object fact write requires a non-empty subjectId.'
+      );
+    }
+    assertTxBindingAllowsObject(tx, spec.ownerModule, spec.object);
+
+    const readTx = asReadOnlyTx(tx);
+    const loaded = (
+      spec.load as (tx: StorageReadTx) => {
+        readonly currentState?: string;
+        readonly versionEvidence: LifecycleVersionEvidence;
+        readonly liveAuthority: boolean;
+      }
+    )(readTx);
+    assertSynchronousValue(loaded);
+
+    const contract = verifyObjectFactGate({
+      ownerModule: spec.ownerModule,
+      object: spec.object,
+      originalKey: spec.originalKey,
+      versionEvidence: loaded.versionEvidence,
+      liveAuthority: loaded.liveAuthority,
+    });
+
+    if (spec.kind === 'create') {
+      if (loaded.versionEvidence.kind !== 'initial') {
+        throw new LifecycleGateError(
+          contract.ownerModule,
+          spec.object,
+          'missing_version_evidence',
+          `Object creation for ${spec.object} requires initial version evidence.`
+        );
+      }
+      if (contract.states.length > 0) {
+        const allowedInitial = INITIAL_CREATION_STATES[spec.object] ?? [];
+        if (!allowedInitial.includes(spec.committedState)) {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'state_mismatch',
+            `Object ${spec.object} cannot be created directly in state ${spec.committedState}.`
+          );
+        }
+      }
+    } else {
+      if (contract.states.length > 0) {
+        if (
+          typeof loaded.currentState !== 'string' ||
+          spec.committedState !== loaded.currentState
+        ) {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'state_mismatch',
+            `Fact write on ${spec.object} cannot change lifecycle state (${String(loaded.currentState)} -> ${spec.committedState}).`
+          );
+        }
+      }
+    }
+
+    const beforeMutations = getStorageTxMutationCount(tx);
+    const output = (
+      spec.apply as (tx: StorageWriteTx, contract: CoreObjectContract) => SyncValue<TOutput>
+    )(tx, contract);
+    assertSynchronousValue(output);
+
+    if (spec.kind === 'create' && getStorageTxMutationCount(tx) <= beforeMutations) {
+      throw new LifecycleGateError(
+        contract.ownerModule,
+        spec.object,
+        'state_mismatch',
+        `Object creation for ${spec.object} executed zero row mutations.`
+      );
+    }
+
+    if (spec.kind === 'fact' && contract.states.length > 0) {
+      const stateAfter = (spec.readStateAfter as (tx: StorageReadTx) => string)(readTx);
+      assertSynchronousValue(stateAfter);
+      if (stateAfter !== loaded.currentState) {
+        throw new LifecycleGateError(
+          contract.ownerModule,
+          spec.object,
+          'state_mismatch',
+          `Fact write on ${spec.object} illegally altered lifecycle state (${String(loaded.currentState)} -> ${stateAfter}).`
+        );
+      }
+    }
+
+    if (spec.recordOriginalCommit !== false) {
+      const intent = spec.intent
+        ? (spec.intent as (output: TOutput) => Readonly<Record<string, unknown>>)(output as TOutput)
+        : {
+            object: spec.object,
+            subjectId: spec.subjectId,
+            state: spec.committedState,
+          };
+      assertSynchronousValue(intent);
+      writeLifecycleOriginalCommitInTx(tx, {
+        originalKey: spec.originalKey,
+        ownerModule: spec.ownerModule,
+        objectName: spec.object,
+        edgeId: null,
+        requestId: spec.requestId ?? null,
+        committedState: spec.committedState,
+        intent,
+        committedAt: spec.committedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (spec.audit) {
+      const auditResult: unknown = (spec.audit as (tx: StorageWriteTx, output: TOutput) => unknown)(
+        tx,
+        output as TOutput
+      );
+      assertSynchronousValue(auditResult);
+    }
+
+    assertStorageTxAlive(tx);
+    return { contract, output };
+  } catch (error) {
+    markStorageTxAborted(tx);
+    throw error;
+  }
 }

@@ -26,16 +26,27 @@ import {
 } from './core-write-time.js';
 import type { StorageWorkerReply, StorageWorkerRequest } from './storage-worker.js';
 
+/** Default bounded wait timeout applied when callers omit `timeoutMs` (CR-STORAGE-INV-1222 #6). */
+export const DEFAULT_STORAGE_CALL_TIMEOUT_MS = 30_000;
+
 /**
  * Target SQLite database identity passed to `CoreStorageClient.openDb` / `write` / `read`.
- * Binds logical key, physical path, scope family, and monotonic generation (A-STO-10/14).
+ * Versioned `workspace` targets carry a positive monotonic `generation`; unversioned scopes carry
+ * no generation counter (CR-STORAGE-INV-1222 #1).
  */
-export interface StorageDbTarget<TScope extends StorageScope = StorageScope> {
-  readonly dbKey: string;
-  readonly dbPath: string;
-  readonly scope: TScope;
-  readonly generation: number;
-}
+export type StorageDbTarget<TScope extends StorageScope = StorageScope> = TScope extends 'workspace'
+  ? {
+      readonly dbKey: string;
+      readonly dbPath: string;
+      readonly scope: 'workspace';
+      readonly generation: number;
+    }
+  : {
+      readonly dbKey: string;
+      readonly dbPath: string;
+      readonly scope: Exclude<TScope, 'workspace'>;
+      readonly generation?: undefined;
+    };
 
 /** Per-call options for `CoreStorageClient.write`. */
 export interface CoreStorageWriteOptions {
@@ -48,6 +59,29 @@ export interface CoreStorageWriteOptions {
 export interface CoreStorageReadOptions {
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+}
+
+/** Options for `CoreStorageClient.withDatabaseHold`. */
+export interface DatabaseHoldOptions {
+  readonly closeAndCheckpoint?: boolean | undefined;
+  /**
+   * When `closeAndCheckpoint` is true, waiting pre-hold admissions are invalidated by default so
+   * stale targets cannot resume after a generation switch. Pass `preserveSelection: true` ONLY for
+   * a read-only checkpoint hold guaranteed not to alter active generation selection.
+   */
+  readonly preserveSelection?: boolean | undefined;
+  /** Authoritative next generation announced on the worker queue before releasing the hold. */
+  readonly nextGeneration?: number | null | undefined;
+  /** Optional callback returning the newly selected generation after `fn` finishes. */
+  readonly selectNextGeneration?: (() => number | null | undefined) | undefined;
+}
+
+/** Options for `CoreStorageClient.shutdown`. */
+export interface CoreStorageShutdownOptions {
+  /** Wait for in-flight operations to drain before issuing a verified clean close. */
+  readonly drain?: boolean | undefined;
+  /** Bounded wait for drain + clean close (defaults to 5_000 ms). */
+  readonly drainTimeoutMs?: number | undefined;
 }
 
 interface PendingCall {
@@ -67,19 +101,18 @@ const mapOperationRefusal: OperationRefusalMapper = (wire) => {
   if (wire.code === 'idempotency_key_conflict') {
     return new IdempotencyKeyConflictError();
   }
-  return new OperationError(wire.code, wire.message, wire.status, {
-    ...(wire.details === undefined ? {} : { details: wire.details }),
-    ...(wire.path === undefined ? {} : { path: [...wire.path] }),
-  });
+  return new OperationError(wire.code, wire.message, wire.status);
 };
 
 function assertValidTarget(target: StorageDbTarget): void {
-  if (
-    !target.dbKey ||
-    !target.dbPath ||
-    !Number.isSafeInteger(target.generation) ||
-    target.generation < 1
-  ) {
+  if (!target.dbKey || !target.dbPath) {
+    throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+  }
+  if (target.scope === 'workspace') {
+    if (!Number.isSafeInteger(target.generation) || target.generation < 1) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+  } else if (target.generation !== undefined) {
     throw new ControlStoreWorkerError('invalid-request', 'not-committed');
   }
 }
@@ -87,29 +120,30 @@ function assertValidTarget(target: StorageDbTarget): void {
 /**
  * Single Main-thread client for the generic off-Main SQLite worker transport.
  *
- * Derived from `apps/nanocore/src/storage/core-write-entry.ts` at `ref/pre-clean-20261222`.
- * Guarantees:
+ * Guarantees (CR-STORAGE-INV-1222 #1–#6):
  * - 100% of SQLite writes and reads execute off the NanoCore Main loop (p99 <= 20 ms, p99.9 <= 50 ms)
  *   through ONE generic typed wire envelope (`open`, `close`, `write`, `read`).
- * - Pending calls are isolated per worker instance; any unanswered already-posted mutating call
- *   whose worker dies, errors, is shut down, or exceeds its deadline rejects as typed `unknown`,
- *   never falsely as `not-committed` (`A-FLT-59`, `A-STO-17`).
- * - Holds block opens, writes, and reads uniformly (`A-STO-10/14`).
+ * - Worker is bound to canonical `dataRoot`; selection-changing holds invalidate pre-hold waiting
+ *   admissions rather than retargeting stale work (`A-STO-15/18`, `S-A1`).
+ * - All waits are bounded by a monotonic deadline; any unanswered posted write whose worker dies,
+ *   errors, stops, or times out rejects as typed `commit: 'unknown'`, never `not-committed`.
+ * - Normal close drains in worker FIFO order and verifies clean WAL-free at-rest state.
  */
 export class CoreStorageClient {
   private activeWorker: WorkerSlot | undefined;
   private nextId = 1;
   private closed = false;
   private readonly holds = new Map<string, Promise<void>>();
+  private readonly selectionEpochs = new Map<string, number>();
 
   constructor(
     public readonly dataRoot: string,
-    private readonly spawnWorker: () => Worker = spawnStorageWorker
+    private readonly spawnWorker: (dataRoot: string) => Worker = spawnStorageWorker
   ) {}
 
-  /** Opens or verifies one SQLite database handle on the off-Main worker thread. */
+  /** Opens and admits an existing SQLite database handle on the off-Main worker thread. */
   async openDb(
-    target: StorageDbTarget & { readonly create?: boolean | undefined },
+    target: StorageDbTarget,
     options: {
       readonly signal?: AbortSignal | undefined;
       readonly timeoutMs?: number | undefined;
@@ -117,8 +151,10 @@ export class CoreStorageClient {
   ): Promise<void> {
     assertValidTarget(target);
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
+    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
+    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
     this.assertPreSendAvailable(options.signal, deadline);
     await this.send(
       {
@@ -127,24 +163,40 @@ export class CoreStorageClient {
         dbKey: target.dbKey,
         dbPath: target.dbPath,
         scope: target.scope,
-        generation: target.generation,
-        ...(target.create ? { create: true } : {}),
+        ...(target.generation !== undefined ? { generation: target.generation } : {}),
       },
-      { mutating: target.create === true, deadline, signal: options.signal }
+      { mutating: false, deadline, signal: options.signal }
     );
   }
 
-  /** Closes one SQLite database handle on the off-Main worker thread. */
-  async closeDb(dbKey: string, options: { readonly checkpoint?: boolean } = {}): Promise<void> {
-    if (!this.activeWorker) return;
+  /**
+   * Closes one SQLite database handle (or `'*'` for all open handles) in worker queue order.
+   * Defaults to verified clean close (`checkpoint: true` -> WAL/SHM absent at rest).
+   */
+  async closeDb(
+    dbKey: string,
+    options: {
+      readonly checkpoint?: boolean | undefined;
+      readonly nextGeneration?: number | null | undefined;
+      readonly timeoutMs?: number | undefined;
+    } = {}
+  ): Promise<void> {
+    if (!this.activeWorker) {
+      if (options.nextGeneration !== undefined) {
+        this.bumpSelectionEpoch(dbKey);
+      }
+      return;
+    }
+    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
     await this.send(
       {
         id: this.allocateId(),
         kind: 'close',
         dbKey,
-        ...(options.checkpoint ? { checkpoint: true } : {}),
+        checkpoint: options.checkpoint !== false,
+        ...(options.nextGeneration !== undefined ? { nextGeneration: options.nextGeneration } : {}),
       },
-      { mutating: false }
+      { mutating: false, deadline, allowWhileClosed: this.closed }
     );
   }
 
@@ -169,8 +221,10 @@ export class CoreStorageClient {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
+    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
+    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
     this.assertPreSendAvailable(options.signal, deadline);
 
     const reply = await this.send(
@@ -180,13 +234,12 @@ export class CoreStorageClient {
         dbKey: target.dbKey,
         dbPath: target.dbPath,
         scope: target.scope,
-        generation: target.generation,
+        ...(target.generation !== undefined ? { generation: target.generation } : {}),
         op: operation.op,
         payload,
         ...(options.idempotency ? { idempotency: options.idempotency } : {}),
-        ...(deadline
-          ? { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }
-          : {}),
+        deadlineAtMs: deadline.deadlineMs,
+        originBudgetMs: deadline.originBudgetMs,
       },
       { mutating: true, deadline, signal: options.signal }
     );
@@ -217,8 +270,10 @@ export class CoreStorageClient {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
+    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
+    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
     this.assertPreSendAvailable(options.signal, deadline);
 
     const reply = await this.send(
@@ -228,12 +283,11 @@ export class CoreStorageClient {
         dbKey: target.dbKey,
         dbPath: target.dbPath,
         scope: target.scope,
-        generation: target.generation,
+        ...(target.generation !== undefined ? { generation: target.generation } : {}),
         op: operation.op,
         payload,
-        ...(deadline
-          ? { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }
-          : {}),
+        deadlineAtMs: deadline.deadlineMs,
+        originBudgetMs: deadline.originBudgetMs,
       },
       { mutating: false, deadline, signal: options.signal }
     );
@@ -242,12 +296,15 @@ export class CoreStorageClient {
 
   /**
    * Acquires an exclusive Main-side hold on `dbKey` blocking all opens, writes, and reads while
-   * optionally checkpointing and closing the worker handle before running `fn`.
+   * draining, checkpointing, and closing the worker handle before running `fn`.
+   *
+   * Any `closeAndCheckpoint` hold invalidates pre-hold waiting admissions by default so stale
+   * targets are refused instead of silently retargeted or reopening retired generations.
    */
   async withDatabaseHold<T>(
     dbKey: string,
     fn: () => Promise<T>,
-    options: { readonly closeAndCheckpoint?: boolean } = {}
+    options: DatabaseHoldOptions = {}
   ): Promise<T> {
     const previous = this.holds.get(dbKey) ?? Promise.resolve();
     let release!: () => void;
@@ -257,11 +314,28 @@ export class CoreStorageClient {
     const chained = previous.then(() => current);
     this.holds.set(dbKey, chained);
     await previous;
+    const invalidatesSelection =
+      options.nextGeneration !== undefined ||
+      options.selectNextGeneration !== undefined ||
+      (options.closeAndCheckpoint === true && options.preserveSelection !== true);
     try {
       if (options.closeAndCheckpoint) {
-        await this.closeDb(dbKey, { checkpoint: true });
+        await this.closeDb(dbKey, {
+          checkpoint: true,
+          ...(options.nextGeneration !== undefined
+            ? { nextGeneration: options.nextGeneration }
+            : {}),
+        });
       }
-      return await fn();
+      const result = await fn();
+      const postGeneration = options.selectNextGeneration?.();
+      if (postGeneration !== undefined) {
+        await this.closeDb(dbKey, { checkpoint: true, nextGeneration: postGeneration });
+      }
+      if (invalidatesSelection) {
+        this.bumpSelectionEpoch(dbKey);
+      }
+      return result;
     } finally {
       release();
       if (this.holds.get(dbKey) === chained) {
@@ -271,34 +345,83 @@ export class CoreStorageClient {
   }
 
   /**
-   * Terminates the off-Main worker thread cleanly. Any already-posted mutating call that has not
-   * yet received a reply rejects as typed `unknown`, never `not-committed` (`A-FLT-59`, `A-STO-17`).
+   * Shuts down the off-Main worker thread.
+   *
+   * - Stops new admissions immediately.
+   * - When idle (or when `drain: true`), drains in-flight calls within `drainTimeoutMs` and issues
+   *   a verified clean `close` for all open handles before terminating; clean-close errors surface.
+   * - Any unanswered already-posted mutating call at termination rejects as typed `commit: 'unknown'`,
+   *   never `not-committed` (`A-FLT-59`, `A-STO-17`).
    */
-  async shutdown(): Promise<void> {
+  async shutdown(options: CoreStorageShutdownOptions = {}): Promise<void> {
     this.closed = true;
     const slot = this.activeWorker;
-    this.activeWorker = undefined;
     if (!slot) return;
+
+    const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
+    let closeError: unknown;
+
+    if (options.drain === true && slot.pending.size > 0) {
+      await this.waitForPendingDrain(slot, drainTimeoutMs);
+    }
+
+    if (slot.pending.size === 0 && this.activeWorker === slot) {
+      try {
+        await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
+      } catch (error) {
+        closeError = error;
+      }
+    }
+
+    if (this.activeWorker === slot) {
+      this.activeWorker = undefined;
+    }
     this.settleWorkerPending(slot.pending);
     try {
       await slot.worker.terminate();
     } catch {
       // Ignore already-terminated worker.
     }
+    if (closeError !== undefined && options.drain === true) {
+      throw closeError;
+    }
+  }
+
+  private bumpSelectionEpoch(dbKey: string): void {
+    this.selectionEpochs.set(dbKey, (this.selectionEpochs.get(dbKey) ?? 0) + 1);
+  }
+
+  private assertSelectionEpochUnchanged(dbKey: string, startEpoch: number): void {
+    if ((this.selectionEpochs.get(dbKey) ?? 0) !== startEpoch) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+  }
+
+  private waitForPendingDrain(slot: WorkerSlot, timeoutMs: number): Promise<void> {
+    if (slot.pending.size === 0) return Promise.resolve();
+    return new Promise((resolveDrain) => {
+      const started = deadlineFromTimeoutMs(timeoutMs);
+      const check = () => {
+        if (slot.pending.size === 0 || this.activeWorker !== slot || !hasRemainingTime(started)) {
+          resolveDrain();
+          return;
+        }
+        scheduleMonotonicTimer(check, Math.min(10, Math.ceil(remainingTimeMs(started))));
+      };
+      check();
+    });
   }
 
   private allocateId(): number {
     return this.nextId++;
   }
 
-  private resolveSubmissionDeadline(
-    timeoutMs: number | undefined
-  ): AbsoluteMonotonicDeadline | undefined {
-    if (timeoutMs === undefined) return undefined;
-    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+  private resolveSubmissionDeadline(timeoutMs: number | undefined): AbsoluteMonotonicDeadline {
+    const effectiveMs = timeoutMs ?? DEFAULT_STORAGE_CALL_TIMEOUT_MS;
+    if (!Number.isFinite(effectiveMs) || effectiveMs < 0) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const deadline = deadlineFromTimeoutMs(timeoutMs);
+    const deadline = deadlineFromTimeoutMs(effectiveMs);
     if (!hasRemainingTime(deadline)) {
       throw new ControlStoreWorkerError('busy', 'not-committed');
     }
@@ -307,27 +430,24 @@ export class CoreStorageClient {
 
   private assertPreSendAvailable(
     signal: AbortSignal | undefined,
-    deadline: AbsoluteMonotonicDeadline | undefined
+    deadline: AbsoluteMonotonicDeadline,
+    allowWhileClosed = false
   ): void {
-    if (this.closed || signal?.aborted) {
+    if ((!allowWhileClosed && this.closed) || signal?.aborted) {
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
-    if (deadline && !hasRemainingTime(deadline)) {
+    if (!hasRemainingTime(deadline)) {
       throw new ControlStoreWorkerError('busy', 'not-committed');
     }
   }
 
   private async waitForHoldBounded(
     dbKey: string,
-    deadline: AbsoluteMonotonicDeadline | undefined,
+    deadline: AbsoluteMonotonicDeadline,
     signal: AbortSignal | undefined
   ): Promise<void> {
     while (this.holds.has(dbKey)) {
       const hold = this.holds.get(dbKey)!;
-      if (!deadline && !signal) {
-        await hold;
-        continue;
-      }
       await new Promise<void>((resolveWait, rejectWait) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -347,16 +467,14 @@ export class CoreStorageClient {
           return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        if (deadline) {
-          const remaining = remainingTimeMs(deadline);
-          if (remaining <= 0) {
-            finish(new ControlStoreWorkerError('busy', 'not-committed'));
-            return;
-          }
-          timer = scheduleMonotonicTimer(() => {
-            finish(new ControlStoreWorkerError('busy', 'not-committed'));
-          }, Math.ceil(remaining));
+        const remaining = remainingTimeMs(deadline);
+        if (remaining <= 0) {
+          finish(new ControlStoreWorkerError('busy', 'not-committed'));
+          return;
         }
+        timer = scheduleMonotonicTimer(() => {
+          finish(new ControlStoreWorkerError('busy', 'not-committed'));
+        }, Math.ceil(remaining));
         hold.then(
           () => finish(),
           () => finish()
@@ -371,7 +489,7 @@ export class CoreStorageClient {
     }
     if (this.activeWorker) return this.activeWorker;
 
-    const worker = this.spawnWorker();
+    const worker = this.spawnWorker(this.dataRoot);
     worker.unref();
     const pending = new Map<number, PendingCall>();
     const slot: WorkerSlot = { worker, pending };
@@ -406,12 +524,20 @@ export class CoreStorageClient {
     request: StorageWorkerRequest,
     options: {
       readonly mutating: boolean;
-      readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+      readonly deadline: AbsoluteMonotonicDeadline;
       readonly signal?: AbortSignal | undefined;
+      readonly allowWhileClosed?: boolean | undefined;
     }
   ): Promise<Extract<StorageWorkerReply, { ok: true }>> {
-    this.assertPreSendAvailable(options.signal, options.deadline);
-    const slot = this.ensureWorker();
+    this.assertPreSendAvailable(
+      options.signal,
+      options.deadline,
+      options.allowWhileClosed === true
+    );
+    const slot = options.allowWhileClosed ? this.activeWorker : this.ensureWorker();
+    if (!slot) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
 
     return new Promise((resolvePromise, rejectPromise) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -461,24 +587,22 @@ export class CoreStorageClient {
         }
         options.signal.addEventListener('abort', onPostDispatchAbort, { once: true });
       }
-      if (options.deadline) {
-        const remaining = remainingTimeMs(options.deadline);
-        timer = scheduleMonotonicTimer(
-          () => {
-            const entry = slot.pending.get(request.id);
-            if (!entry) return;
-            slot.pending.delete(request.id);
-            entry.cleanup();
-            entry.reject(
-              new ControlStoreWorkerError(
-                options.mutating ? 'unavailable' : 'busy',
-                options.mutating ? 'unknown' : 'not-committed'
-              )
-            );
-          },
-          Math.max(0, Math.ceil(remaining))
-        );
-      }
+      const remaining = remainingTimeMs(options.deadline);
+      timer = scheduleMonotonicTimer(
+        () => {
+          const entry = slot.pending.get(request.id);
+          if (!entry) return;
+          slot.pending.delete(request.id);
+          entry.cleanup();
+          entry.reject(
+            new ControlStoreWorkerError(
+              options.mutating ? 'unavailable' : 'busy',
+              options.mutating ? 'unknown' : 'not-committed'
+            )
+          );
+        },
+        Math.max(0, Math.ceil(remaining))
+      );
     });
   }
 
@@ -494,7 +618,8 @@ export class CoreStorageClient {
   }
 }
 
-function spawnStorageWorker(): Worker {
+function spawnStorageWorker(dataRoot: string): Worker {
+  const workerData = { dataRoot: resolve(dataRoot) };
   if (import.meta.url.endsWith('.ts')) {
     const vitestBundle = join(
       tmpdir(),
@@ -504,17 +629,17 @@ function spawnStorageWorker(): Worker {
       'storage-worker-entry.mjs'
     );
     if (process.env.VITEST === 'true' && existsSync(vitestBundle)) {
-      return new Worker(pathToFileURL(vitestBundle));
+      return new Worker(pathToFileURL(vitestBundle), { workerData });
     }
     const require = createRequire(import.meta.url);
     const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
     const entryUrl = new URL('../storage-worker-entry.ts', import.meta.url).href;
     return new Worker(
       `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entryUrl)}); });`,
-      { eval: true }
+      { eval: true, workerData }
     );
   }
-  return new Worker(new URL('./storage-worker-entry.bundle.mjs', import.meta.url));
+  return new Worker(new URL('./storage-worker-entry.bundle.mjs', import.meta.url), { workerData });
 }
 
 const clientsByRoot = new Map<string, CoreStorageClient>();
@@ -530,18 +655,38 @@ export function getCoreStorageClient(dataRoot: string): CoreStorageClient {
   return client;
 }
 
-/** Shuts down one data root's off-Main storage worker cleanly. */
-export async function shutdownCoreStorageClient(dataRoot: string): Promise<void> {
+/**
+ * Shuts down one data root's off-Main storage worker cleanly, keeping root ownership until
+ * close completes (CR-STORAGE-INV-1222 #1).
+ */
+export async function shutdownCoreStorageClient(
+  dataRoot: string,
+  options?: CoreStorageShutdownOptions
+): Promise<void> {
   const key = resolve(dataRoot);
   const client = clientsByRoot.get(key);
   if (!client) return;
-  clientsByRoot.delete(key);
-  await client.shutdown();
+  try {
+    await client.shutdown(options);
+  } finally {
+    if (clientsByRoot.get(key) === client) {
+      clientsByRoot.delete(key);
+    }
+  }
 }
 
 /** Shuts down all active off-Main storage worker clients cleanly (process/test teardown). */
-export async function shutdownAllCoreStorageClients(): Promise<void> {
-  const clients = [...clientsByRoot.values()];
-  clientsByRoot.clear();
-  await Promise.all(clients.map((client) => client.shutdown()));
+export async function shutdownAllCoreStorageClients(
+  options?: CoreStorageShutdownOptions
+): Promise<void> {
+  const entries = [...clientsByRoot.entries()];
+  try {
+    await Promise.all(entries.map(([, client]) => client.shutdown(options)));
+  } finally {
+    for (const [key, client] of entries) {
+      if (clientsByRoot.get(key) === client) {
+        clientsByRoot.delete(key);
+      }
+    }
+  }
 }
