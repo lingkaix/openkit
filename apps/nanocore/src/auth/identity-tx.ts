@@ -11,7 +11,6 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import type { CoreDb } from '../storage/db.js';
 import {
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,
@@ -1065,18 +1064,4 @@ export function applyControlAccessTokenLifecycleInTx(
     recordTokenLifecycleAuditInTx(tx, 'auth.token.rotate', rotated.record, actor, now);
   }
   return { kind: 'rotate', value: rotated };
-}
-
-/** Wraps an open CoreDb SQLite handle as a `StorageWriteTx` for direct test/bridge callers. */
-export function createCoreDbWriteTxAdapter(coreDb: CoreDb): StorageWriteTx {
-  return {
-    get: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
-    all: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
-    run: (sqlText: string, ...params: unknown[]) => {
-      const result = coreDb.sqlite.prepare(sqlText).run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-  };
 }

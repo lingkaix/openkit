@@ -15,12 +15,13 @@ import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
 
 import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
+import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { runOpenKitOperatorCli } from './admin-recovery.js';
 import { createAuthMiddleware } from './middleware.js';
-import { disableCanonicalUser } from './user-lifecycle.js';
+import { disableCanonicalUserInTx } from './user-lifecycle.js';
 
 const NOW = new Date('2026-09-02T00:00:00.000Z');
 const EXPIRES_AT = '2026-09-02T12:00:00.000Z';
@@ -82,12 +83,22 @@ function recoveryArgs(
   ];
 }
 
-/** Disables the recovery owner through the canonical caller-owned lifecycle transaction. */
+/** Disables the recovery owner through the canonical lifecycle transaction helper. */
 function disableRecoveryOwner(dataRoot: string): void {
   const coreDb = openCoreDb(dataRoot);
+  const tx: StorageWriteTx = {
+    get: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
+    all: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
+    run: (sqlText: string, ...params: unknown[]) => {
+      const result = coreDb.sqlite.prepare(sqlText).run(...params);
+      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+    },
+  };
   try {
     coreDb.sqlite.transaction(() =>
-      disableCanonicalUser(coreDb, 'usr_00000000-0000-7a88-a815-8b9385f27463', NOW)
+      disableCanonicalUserInTx(tx, 'usr_00000000-0000-7a88-a815-8b9385f27463', NOW)
     )();
   } finally {
     coreDb.sqlite.close();

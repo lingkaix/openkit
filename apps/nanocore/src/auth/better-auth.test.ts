@@ -9,14 +9,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { revokeOpenKitAccessTokenRecord } from './access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './better-auth.js';
+import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
 import {
   consumeServerBootstrapToken,
-  ensureServerBootstrapToken,
   writeServerBootstrapTokenEmission,
 } from './bootstrap-token.js';
+import { applyAccessTokenLifecycleOffMain } from './identity-storage.js';
 
 describe('createBetterAuth', () => {
   it.each([
@@ -34,7 +34,7 @@ describe('createBetterAuth', () => {
       const coreDb = openCoreDb(dataRoot);
       try {
         applyMigrations(coreDb);
-        const issue = ensureServerBootstrapToken(coreDb)!;
+        const issue = (await ensureServerBootstrapTokenForStartup(coreDb))!;
         const owner = await consumeServerBootstrapToken(coreDb, {
           token: issue.token,
           ownerUserId: allocateEntityId('usr'),
@@ -255,13 +255,13 @@ describe('createBetterAuth', () => {
     async ({ enabled, tokenState }) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-bootstrap-'));
       const coreDb = openCoreDb(dataRoot);
-      const now = new Date('2026-10-30T00:00:00.000Z');
+      const now = new Date();
       const tokenExpiresAt = new Date(now.getTime() + 60_000);
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(now);
       try {
         applyMigrations(coreDb);
-        const issued = ensureServerBootstrapToken(coreDb, { now });
+        const issued = await ensureServerBootstrapTokenForStartup(coreDb);
         expect(issued !== null).toBe(true);
         writeServerBootstrapTokenEmission(dataRoot, issued!);
         const baseURL = 'https://core.openkit.example';
@@ -302,9 +302,10 @@ describe('createBetterAuth', () => {
           };
           expect.soft(row.count).toBe(0);
         }
+        const ownerUserId = allocateEntityId('usr');
         const consumed = await consumeServerBootstrapToken(coreDb, {
           token: issued!.token,
-          ownerUserId: allocateEntityId('usr'),
+          ownerUserId,
           displayName: 'Bootstrap owner',
           email: `${randomUUID()}@example.test`,
           password: randomBytes(24).toString('base64url'),
@@ -325,7 +326,18 @@ describe('createBetterAuth', () => {
         expect(userCount()).toBe(permitted ? 2 : 1);
 
         if (tokenState === 'expired') vi.setSystemTime(tokenExpiresAt.getTime() + 1);
-        else revokeOpenKitAccessTokenRecord(coreDb, consumed.record.tokenId, now);
+        else {
+          const revoked = await applyAccessTokenLifecycleOffMain(dataRoot, {
+            kind: 'revoke',
+            actor: {
+              kind: 'session',
+              userId: ownerUserId,
+              adminTokenId: consumed.record.tokenId,
+            },
+            tokenId: consumed.record.tokenId,
+          });
+          expect(revoked.kind).toBe('revoke');
+        }
         expect(
           (await verifyOpenKitAccessTokenRecord(coreDb, consumed.secret, { now: new Date() })) ===
             null
@@ -410,7 +422,7 @@ describe('createBetterAuth', () => {
 
     try {
       applyMigrations(coreDb);
-      const issued = ensureServerBootstrapToken(coreDb, { now });
+      const issued = await ensureServerBootstrapTokenForStartup(coreDb);
       expect(issued).not.toBeNull();
       if (!issued) throw new Error('Bootstrap token was not issued.');
       const baseURL = 'https://core.openkit.example';

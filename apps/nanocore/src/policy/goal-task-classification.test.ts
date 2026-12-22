@@ -11,14 +11,16 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
-import { openWorkspaceDb } from '../storage/db.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
 import { PolicyInterception } from './interception.js';
 import {
-  listExportableWorkspacePermissionDecisions,
-  readPolicyStatementUseCount,
+  listWorkspacePermissionDecisionsOffMain,
+  readPolicyStatementUseCountOffMain,
 } from './permission-decisions.js';
 import { type PolicyProposal, selectHumanToolConditions } from './statements.js';
 import { evaluateGoalTaskAccess, type GoalTaskAccessInput } from './workspace-access.js';
@@ -89,10 +91,10 @@ const destination = {
   agentId: 'goal-coordinator',
 };
 const version = policyDigest('reviewer');
-const cleanup: (() => void)[] = [];
+const cleanup: (() => Promise<void>)[] = [];
 
-afterEach(() => {
-  for (const close of cleanup.splice(0)) close();
+afterEach(async () => {
+  for (const close of cleanup.splice(0)) await close();
 });
 
 /** Uses the actual Kernel to distinguish missing human authority from a prohibition. */
@@ -156,16 +158,34 @@ function accessInput(changes: Partial<GoalTaskAccessInput> = {}): GoalTaskAccess
 /** Isolates the existing durable decision owner and its atomic finite-use accounting. */
 function fixture(bindings: PolicyBindingV1[] = []) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-goal-classification-'));
-  const workspaceDb = openWorkspaceDb(root, workspaceId);
-  cleanup.push(() => {
-    workspaceDb.sqlite.close();
+  const coreDb = openCoreDb(root);
+  applyMigrations(coreDb);
+  coreDb.sqlite
+    .prepare(
+      `INSERT INTO users (
+         id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at
+       ) VALUES (?, 'Goal Human', 'goal-human@example.test', 0, NULL, 1, 1, 'human', NULL)`
+    )
+    .run(humanId);
+  coreDb.sqlite
+    .prepare(
+      `INSERT INTO workspace_registry
+         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', 'active', 1, 1, '2026-10-18T00:00:00Z', '2026-10-18T00:00:00Z')`
+    )
+    .run(workspaceId, humanId);
+  coreDb.sqlite.close();
+  const workspaceDb = openWorkspaceDb(root, workspaceId, { generation: 1 });
+  applyScopedMigrations(workspaceDb);
+  workspaceDb.sqlite.close();
+  cleanup.push(async () => {
+    await shutdownAllCoreStorageClients();
     rmSync(root, { recursive: true, force: true });
   });
-  applyScopedMigrations(workspaceDb);
   const document: PolicyDocumentV1 = { schemaVersion: 1, statements: [domain, ...bindings] };
   const statement = { id: domain.id, digest: policyDigest(domain) };
   return {
-    workspaceDb,
+    workspaceDb: { scope: 'workspace' as const, dataRoot: root, workspaceId },
     document,
     proposal,
     resourceSummary: { serverId: 'issues', toolName: 'read' },
@@ -224,9 +244,13 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect(final.kernel.reasons[0]?.code).toBe('missing-privilege');
     expect(final.inGoalEnvelope).toBe(true);
     const decision = await new PolicyInterception().decide({ ...input, finalKernel: () => final });
-    const row = listExportableWorkspacePermissionDecisions(input.workspaceDb, workspaceId).find(
-      (value) => value.decisionId === decision.decisionId
-    );
+    const row = (
+      await listWorkspacePermissionDecisionsOffMain(
+        input.workspaceDb.dataRoot,
+        workspaceId,
+        CORE_CALLER
+      )
+    ).find((value) => value.decisionId === decision.decisionId);
     expect(row).toMatchObject({
       contextSummary: {
         kernelTrace: {
@@ -241,7 +265,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       },
     });
     expect(
-      readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+      await readPolicyStatementUseCountOffMain(
+        input.workspaceDb.dataRoot,
+        { kind: 'workspace', workspaceId },
+        input.authorizationUses[0]!.statement
+      )
     ).toBe(0);
     expect(decision.result).toBe('require_escalation');
     expect(decision).toMatchObject({ escalation: destination });
@@ -270,7 +298,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       expect(decision.result).toBe('allow');
       expect(decision).not.toHaveProperty('escalation');
       expect(
-        readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+        await readPolicyStatementUseCountOffMain(
+          input.workspaceDb.dataRoot,
+          { kind: 'workspace', workspaceId },
+          input.authorizationUses[0]!.statement
+        )
       ).toBe(mode === 'task' ? 1 : 0);
     }
   );
@@ -319,7 +351,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       expect(decision.result).toBe('deny');
       expect(decision).not.toHaveProperty('escalation');
       expect(
-        readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+        await readPolicyStatementUseCountOffMain(
+          input.workspaceDb.dataRoot,
+          { kind: 'workspace', workspaceId },
+          input.authorizationUses[0]!.statement
+        )
       ).toBe(0);
     }
   );
@@ -339,9 +375,13 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       });
       expect(decision.result).toBe('deny');
       expect(decision).not.toHaveProperty('escalation');
-      const row = listExportableWorkspacePermissionDecisions(input.workspaceDb, workspaceId).find(
-        (value) => value.decisionId === decision.decisionId
-      );
+      const row = (
+        await listWorkspacePermissionDecisionsOffMain(
+          input.workspaceDb.dataRoot,
+          workspaceId,
+          CORE_CALLER
+        )
+      ).find((value) => value.decisionId === decision.decisionId);
       expect(row).toMatchObject({
         reasonCode: effect === 'prohibited' ? 'prohibited' : 'not_granted',
         contextSummary: {
@@ -370,7 +410,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect(decision.result).toBe('require_approval');
     expect(decision).not.toHaveProperty('escalation');
     expect(
-      readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+      await readPolicyStatementUseCountOffMain(
+        input.workspaceDb.dataRoot,
+        { kind: 'workspace', workspaceId },
+        input.authorizationUses[0]!.statement
+      )
     ).toBe(0);
   });
 
@@ -397,13 +441,17 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       });
       expect(order).toEqual(['participant', 'kernel']);
       expect(decision).not.toHaveProperty('escalation');
-      const rows = listExportableWorkspacePermissionDecisions(input.workspaceDb, workspaceId);
+      const rows = await listWorkspacePermissionDecisionsOffMain(
+        input.workspaceDb.dataRoot,
+        workspaceId,
+        CORE_CALLER
+      );
       const gate = rows.find((value) => value.mediation?.role === 'gate');
       expect(gate).toMatchObject({
         result: outcome === 'deny' ? 'deny' : 'require_escalation',
       });
       expect(
-        listWorkspaceAuditEvents(input.workspaceDb, workspaceId).find(
+        (await listWorkspaceAuditEvents(input.workspaceDb.dataRoot, workspaceId, CORE_CALLER)).find(
           (event) => event.permissionDecisionId === gate?.decisionId
         )
       ).toMatchObject({
@@ -435,7 +483,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
       expect(decision.result).toBe('error');
       expect(decision).not.toHaveProperty('escalation');
       expect(
-        readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+        await readPolicyStatementUseCountOffMain(
+          input.workspaceDb.dataRoot,
+          { kind: 'workspace', workspaceId },
+          input.authorizationUses[0]!.statement
+        )
       ).toBe(0);
     }
   );
@@ -447,7 +499,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect.soft(missing.result).toBe('require_escalation');
     expect.soft(missing).toMatchObject({ escalation: destination });
     expect(
-      readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+      await readPolicyStatementUseCountOffMain(
+        input.workspaceDb.dataRoot,
+        { kind: 'workspace', workspaceId },
+        input.authorizationUses[0]!.statement
+      )
     ).toBe(0);
     const permission = PolicyPermissionV1Schema.parse({
       id: 'task-extension',
@@ -468,7 +524,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect(current.result).toBe('allow');
     expect(current).not.toHaveProperty('escalation');
     expect(
-      readPolicyStatementUseCount(input.workspaceDb, input.authorizationUses[0]!.statement)
+      await readPolicyStatementUseCountOffMain(
+        input.workspaceDb.dataRoot,
+        { kind: 'workspace', workspaceId },
+        input.authorizationUses[0]!.statement
+      )
     ).toBe(1);
   });
 });

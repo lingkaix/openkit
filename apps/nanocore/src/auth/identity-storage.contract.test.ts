@@ -30,14 +30,15 @@ import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.
 import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { runOpenKitOperatorCli } from './admin-recovery.js';
-import { readBootstrapAuthorityOffMain } from './administrator-delegation.js';
 import { createBetterAuth } from './better-auth.js';
-import { consumeServerBootstrapToken, ensureServerBootstrapToken } from './bootstrap-token.js';
+import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
+import { consumeServerBootstrapToken } from './bootstrap-token.js';
 import {
   applyAccessTokenLifecycleOffMain,
   applyAdminRecoveryOffMain,
   disableCanonicalUserOffMain,
   isCanonicalUserActiveOffMain,
+  readBootstrapAuthorityOffMain,
   readCoreAuthorityOffMain,
   readWorkspaceMembershipOffMain,
   sessionExistsOffMain,
@@ -70,7 +71,7 @@ async function setupBootstrappedCore(prefix: string) {
   openHandles.push(coreDb.sqlite);
   applyMigrations(coreDb);
 
-  const bootstrap = ensureServerBootstrapToken(coreDb)!;
+  const bootstrap = (await ensureServerBootstrapTokenForStartup(coreDb))!;
   const adminUserId = allocateEntityId('usr');
   const consumed = await consumeServerBootstrapToken(coreDb, {
     token: bootstrap.token,

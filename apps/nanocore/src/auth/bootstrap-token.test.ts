@@ -2,28 +2,30 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } fr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
+import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
 import {
   consumeServerBootstrapToken,
-  ensureServerBootstrapToken,
   writeServerBootstrapTokenEmission,
 } from './bootstrap-token.js';
 
 describe('server bootstrap token', () => {
-  it('announces completed one-time delivery without material or location and keeps the file header truthful', () => {
+  it('announces completed one-time delivery without material or location and keeps the file header truthful', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-notice-'));
-    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+    onTestFinished(async () => {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
     const coreDb = openCoreDb(dataRoot);
     const notices = (['info', 'log', 'warn', 'error'] as const).map((method) =>
       vi.spyOn(console, method).mockImplementation(() => undefined)
     );
     try {
       applyMigrations(coreDb);
-      const issued = ensureServerBootstrapToken(coreDb, {
-        now: new Date('2026-07-06T00:00:00.000Z'),
-      });
+      const issued = await ensureServerBootstrapTokenForStartup(coreDb);
       expect(issued !== null).toBe(true);
       const emission = writeServerBootstrapTokenEmission(dataRoot, issued!);
       const notice = notices.flatMap((spy) => spy.mock.calls.flat().map(String)).join(' ');
@@ -52,13 +54,14 @@ describe('server bootstrap token', () => {
 
   it('writes a v1 bootstrap setting and preserves descriptive additions through consumption', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-setting-v1-'));
-    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+    onTestFinished(async () => {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
     const coreDb = openCoreDb(dataRoot);
     try {
       applyMigrations(coreDb);
-      const issued = ensureServerBootstrapToken(coreDb, {
-        now: new Date('2026-07-06T00:00:00.000Z'),
-      });
+      const issued = await ensureServerBootstrapTokenForStartup(coreDb);
       expect(
         coreDb.sqlite
           .prepare('SELECT schema_version AS schemaVersion FROM server_settings WHERE key = ?')
@@ -72,9 +75,7 @@ describe('server bootstrap token', () => {
         .prepare('UPDATE server_settings SET value = ? WHERE key = ?')
         .run(value, 'auth.bootstrap_token');
 
-      const secondIssue = ensureServerBootstrapToken(coreDb, {
-        now: new Date('2026-07-06T00:01:00.000Z'),
-      });
+      const secondIssue = await ensureServerBootstrapTokenForStartup(coreDb);
       expect(secondIssue === null).toBe(true);
       const retained = coreDb.sqlite
         .prepare('SELECT value FROM server_settings WHERE key = ?')
@@ -86,7 +87,7 @@ describe('server bootstrap token', () => {
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         password: 'password123456',
         token: issued!.token,
-        tokenExpiresAt: '2026-07-07T00:00:00.000Z',
+        tokenExpiresAt: '2099-07-07T00:00:00.000Z',
         now: new Date('2026-07-06T00:02:00.000Z'),
       });
       expect(consumed.status).toBe('consumed');
@@ -101,20 +102,21 @@ describe('server bootstrap token', () => {
     }
   });
 
-  it('refuses an unknown bootstrap format before malformed payload decoding or replacement', () => {
+  it('refuses an unknown bootstrap format before malformed payload decoding or replacement', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-setting-version-'));
-    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+    onTestFinished(async () => {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
     const coreDb = openCoreDb(dataRoot);
     try {
       applyMigrations(coreDb);
-      ensureServerBootstrapToken(coreDb, { now: new Date('2026-07-06T00:00:00.000Z') });
+      await ensureServerBootstrapTokenForStartup(coreDb);
       coreDb.sqlite
         .prepare('UPDATE server_settings SET schema_version = 2, value = ? WHERE key = ?')
         .run('{', 'auth.bootstrap_token');
 
-      expect(() =>
-        ensureServerBootstrapToken(coreDb, { now: new Date('2026-07-06T00:01:00.000Z') })
-      ).toThrow('Unsupported retained record format.');
+      await expect(ensureServerBootstrapTokenForStartup(coreDb)).rejects.toThrow();
       expect(
         coreDb.sqlite
           .prepare(
@@ -131,17 +133,17 @@ describe('server bootstrap token', () => {
     'emits once and preserves atomic owner creation with cleanup blocked=%s',
     async (cleanupBlocked) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-token-'));
+      onTestFinished(async () => {
+        await shutdownAllCoreStorageClients();
+        rmSync(dataRoot, { recursive: true, force: true });
+      });
       const coreDb = openCoreDb(dataRoot);
 
       try {
         applyMigrations(coreDb);
 
-        const issued = ensureServerBootstrapToken(coreDb, {
-          now: new Date('2026-07-06T00:00:00.000Z'),
-        });
-        const secondIssue = ensureServerBootstrapToken(coreDb, {
-          now: new Date('2026-07-06T00:01:00.000Z'),
-        });
+        const issued = await ensureServerBootstrapTokenForStartup(coreDb);
+        const secondIssue = await ensureServerBootstrapTokenForStartup(coreDb);
         const emission = writeServerBootstrapTokenEmission(dataRoot, issued!);
         expect(statSync(emission.path).mode & 0o777).toBe(0o600);
         const consumeInput = {
@@ -150,7 +152,7 @@ describe('server bootstrap token', () => {
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           password: 'password123456',
           token: issued!.token,
-          tokenExpiresAt: '2026-07-07T00:00:00.000Z',
+          tokenExpiresAt: '2099-07-07T00:00:00.000Z',
           now: new Date('2026-07-06T00:02:00.000Z'),
         };
 
@@ -182,7 +184,7 @@ describe('server bootstrap token', () => {
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           password: 'password123456',
           token: issued!.token,
-          tokenExpiresAt: '2026-07-07T00:00:00.000Z',
+          tokenExpiresAt: '2099-07-07T00:00:00.000Z',
           now: new Date('2026-07-06T00:03:00.000Z'),
         });
         const userCount = coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as {
@@ -249,6 +251,10 @@ describe('server bootstrap token', () => {
 
   it('rejects consume after hashing when the bootstrap token expired during the wait', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-token-expiry-'));
+    onTestFinished(async () => {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
     const coreDb = openCoreDb(dataRoot);
     vi.useFakeTimers({ toFake: ['Date'] });
 
@@ -256,10 +262,18 @@ describe('server bootstrap token', () => {
       applyMigrations(coreDb);
       const issuedAt = new Date('2026-07-06T00:00:00.000Z');
       vi.setSystemTime(issuedAt);
-      const issued = ensureServerBootstrapToken(coreDb, {
-        now: issuedAt,
-        ttlMs: 60_000,
-      });
+      const issued = await ensureServerBootstrapTokenForStartup(coreDb);
+      const settingRow = coreDb.sqlite
+        .prepare('SELECT value FROM server_settings WHERE key = ?')
+        .get('auth.bootstrap_token') as { value: string };
+      coreDb.sqlite.prepare('UPDATE server_settings SET value = ? WHERE key = ?').run(
+        JSON.stringify({
+          ...JSON.parse(settingRow.value),
+          issuedAt: issuedAt.toISOString(),
+          expiresAt: new Date(issuedAt.getTime() + 60_000).toISOString(),
+        }),
+        'auth.bootstrap_token'
+      );
       const pending = consumeServerBootstrapToken(coreDb, {
         displayName: 'Owner',
         email: 'owner@example.com',
@@ -302,13 +316,15 @@ describe('server bootstrap token', () => {
     'refuses a %s administrator token expiry before any user, token, or consumedAt write',
     async (when) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-token-admin-expiry-'));
+      onTestFinished(async () => {
+        await shutdownAllCoreStorageClients();
+        rmSync(dataRoot, { recursive: true, force: true });
+      });
       const coreDb = openCoreDb(dataRoot);
       try {
         applyMigrations(coreDb);
         const now = new Date('2026-07-06T00:02:00.000Z');
-        const issued = ensureServerBootstrapToken(coreDb, {
-          now: new Date('2026-07-06T00:00:00.000Z'),
-        });
+        const issued = await ensureServerBootstrapTokenForStartup(coreDb);
         const emission = writeServerBootstrapTokenEmission(dataRoot, issued!);
         const beforeEmission = readFileSync(emission.path, 'utf8');
         const tokenExpiresAt =

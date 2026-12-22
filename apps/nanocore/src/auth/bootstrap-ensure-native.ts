@@ -2,7 +2,6 @@ import { allocateEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/prot
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import type { CoreDb } from '../storage/db.js';
 import { isAccessTokenExpiryStrictlyFuture } from './access-token-store.js';
 import type {
   ControlBootstrapConsume,
@@ -216,25 +215,4 @@ export function consumeServerBootstrapTokenInTx(
     record,
     status: 'consumed',
   };
-}
-
-/** Direct CoreDb wrapper retained for existing native ensure tests. */
-export function applyControlBootstrapEnsure(
-  coreDb: CoreDb,
-  input: ControlBootstrapEnsure
-): ControlBootstrapEnsureResult {
-  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction) {
-    throw new Error('Bootstrap ensure requires an open Core transaction.');
-  }
-  const txAdapter: StorageWriteTx = {
-    get: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
-    all: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
-    run: (sqlText: string, ...params: unknown[]) => {
-      const result = coreDb.sqlite.prepare(sqlText).run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-  };
-  return ensureServerBootstrapTokenInTx(txAdapter, input);
 }

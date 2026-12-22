@@ -5,9 +5,7 @@ import {
   StorageOperationRefusalError,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
-import type { CoreDb } from '../storage/db.js';
-import { insertOpenKitAccessTokenRecord } from './access-token-store.js';
-import { isCanonicalUserActive, isCanonicalUserActiveInTx } from './canonical-user-records.js';
+import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
 import { insertOpenKitAccessTokenRecordInTx } from './identity-tx.js';
 
 /** Stopped-operator SQL tuple: material and its output location never cross the wire. */
@@ -92,58 +90,5 @@ export function applyControlAdminRecoveryInTx(
     now: issuedAt,
   });
   appendAuditEvent(tx, event);
-  return event.id;
-}
-
-/** Applies only the original stopped-operator Token and Audit tuple inside a caller-owned transaction. */
-export function applyControlAdminRecovery(
-  coreDb: CoreDb,
-  input: ControlAdminRecoveryInput
-): string {
-  if (!coreDb.sqlite.inTransaction) {
-    throw recoveryRequired();
-  }
-  if (
-    !isCanonicalUserActive(coreDb, input.ownerUserId) ||
-    coreDb.sqlite
-      .prepare('SELECT 1 FROM openkit_access_tokens WHERE token_id = ?')
-      .get(input.tokenId) ||
-    coreDb.sqlite.prepare('SELECT 1 FROM audit_events WHERE request_id = ?').get(input.requestId)
-  ) {
-    throw recoveryRequired();
-  }
-  insertOpenKitAccessTokenRecord(coreDb, {
-    tokenId: input.tokenId,
-    tokenHash: input.tokenHash,
-    ownerUserId: input.ownerUserId,
-    scope: 'server-admin',
-    workspaceIds: [],
-    issuedAt: input.issuedAt,
-    expiresAt: input.expiresAt,
-  });
-  const issuedAt = new Date(input.issuedAt);
-  const event = prepareAuditEvent({
-    workspaceId: null,
-    action: 'auth.admin-recovery.issue',
-    actor: { id: 'openkit-operator', kind: 'system', responsibleUserId: null },
-    category: 'system',
-    occurredAt: issuedAt,
-    outcome: 'succeeded',
-    requestId: input.requestId,
-    resource: `auth-token:${input.tokenId}`,
-    severity: 'info',
-    subject: { id: input.ownerUserId, kind: 'user' },
-    summary: recoveryAuditSummary(input.expiresAt),
-    now: issuedAt,
-  });
-  appendAuditEvent(
-    {
-      run: (sqlText, ...params) => {
-        const res = coreDb.sqlite.prepare(sqlText).run(...params);
-        return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
-      },
-    },
-    event
-  );
   return event.id;
 }

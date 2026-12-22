@@ -1,8 +1,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { allocateEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import { hashPassword } from 'better-auth/crypto';
-import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
@@ -14,17 +13,6 @@ import {
   isAccessTokenExpiryStrictlyFuture,
   type OpenKitAccessTokenIssueResult,
 } from './access-token-store.js';
-import type {
-  ControlBootstrapConsume,
-  ControlBootstrapConsumeResult,
-} from './bootstrap-consume-codecs.js';
-import {
-  BOOTSTRAP_SETTING_KEY,
-  BOOTSTRAP_TTL_MS,
-  type BootstrapSetting,
-  BootstrapSettingV1Schema,
-  consumeServerBootstrapTokenInTx,
-} from './bootstrap-ensure-native.js';
 import {
   consumeServerBootstrapTokenOffMain,
   precheckBootstrapTokenOffMain,
@@ -76,49 +64,6 @@ export interface ConsumeServerBootstrapTokenInput {
 export type ConsumeServerBootstrapTokenResult =
   | ({ status: 'consumed' } & OpenKitAccessTokenIssueResult)
   | { status: 'admin_expiry' | 'invalid' | 'unavailable' };
-
-/** Ensures a fresh server-mode deployment has one unconsumed bootstrap token (CoreDb helper). */
-export function ensureServerBootstrapToken(
-  coreDb: CoreDb,
-  options: { now?: Date; ttlMs?: number },
-  prepared: PreparedServerBootstrapToken
-): ServerBootstrapTokenIssueMetadata | null;
-export function ensureServerBootstrapToken(
-  coreDb: CoreDb,
-  options?: { now?: Date; ttlMs?: number }
-): ServerBootstrapTokenIssue | null;
-export function ensureServerBootstrapToken(
-  coreDb: CoreDb,
-  options: { now?: Date; ttlMs?: number } = {},
-  prepared?: PreparedServerBootstrapToken
-): ServerBootstrapTokenIssue | ServerBootstrapTokenIssueMetadata | null {
-  const now = options.now ?? new Date();
-  if (countUsers(coreDb) > 0) {
-    return null;
-  }
-
-  const current = readBootstrapSetting(coreDb);
-  if (current && !current.consumedAt && Date.parse(current.expiresAt) > now.getTime()) {
-    return null;
-  }
-
-  const token = prepared ? '' : createOpenKitAccessTokenSecret();
-  const issuedAt = now.toISOString();
-  const expiresAt = new Date(now.getTime() + (options.ttlMs ?? BOOTSTRAP_TTL_MS)).toISOString();
-  writeBootstrapSetting(coreDb, {
-    consumedAt: null,
-    expiresAt,
-    issuedAt,
-    tokenHash: prepared ? prepared.tokenHash : hashOpenKitAccessTokenSecret(token),
-  });
-
-  return prepared ? { expiresAt, issuedAt } : { expiresAt, issuedAt, token };
-}
-
-/** Reports completed bootstrap independently of current administrator Token usability. */
-export function isServerBootstrapComplete(coreDb: CoreDb): boolean {
-  return Boolean(readBootstrapSetting(coreDb)?.consumedAt);
-}
 
 /** Writes the one-time bootstrap token to an owner-only operator file. */
 export function writeServerBootstrapTokenEmission(
@@ -212,60 +157,4 @@ export async function consumeServerBootstrapToken(
     now: consumeNow.toISOString(),
   });
   return result.status === 'consumed' ? { ...result, secret, tokenId } : result;
-}
-
-/** Direct CoreDb wrapper retained for synchronous tests. */
-export function applyControlBootstrapConsume(
-  coreDb: CoreDb,
-  input: ControlBootstrapConsume
-): ControlBootstrapConsumeResult {
-  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction) {
-    throw new Error('Bootstrap consume requires an open Core transaction.');
-  }
-  try {
-    writeServerBootstrapTokenFile(coreDb.dataRoot, '');
-  } catch {
-    return { status: 'unavailable' };
-  }
-  const txAdapter: StorageWriteTx = {
-    get: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
-    all: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
-    run: (sqlText: string, ...params: unknown[]) => {
-      const result = coreDb.sqlite.prepare(sqlText).run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-  };
-  return consumeServerBootstrapTokenInTx(txAdapter, input);
-}
-
-function countUsers(coreDb: CoreDb): number {
-  return (coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number })
-    .count;
-}
-
-function readBootstrapSetting(coreDb: CoreDb): BootstrapSetting | null {
-  const row = coreDb.sqlite
-    .prepare('SELECT schema_version AS schemaVersion, value FROM server_settings WHERE key = ?')
-    .get(BOOTSTRAP_SETTING_KEY) as { schemaVersion: unknown; value: string } | undefined;
-
-  return row
-    ? readRetainedV1(row, () => BootstrapSettingV1Schema.parse(JSON.parse(row.value)))
-    : null;
-}
-
-function writeBootstrapSetting(coreDb: CoreDb, setting: BootstrapSetting): void {
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO server_settings (key, value, updated_at, schema_version)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, schema_version = excluded.schema_version`
-    )
-    .run(
-      BOOTSTRAP_SETTING_KEY,
-      JSON.stringify(setting),
-      new Date().toISOString(),
-      writeRetainedV1({}).schemaVersion
-    );
 }

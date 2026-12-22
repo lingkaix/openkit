@@ -2,7 +2,7 @@ import type { verifyOpenKitAccessTokenRecord } from './access-token-verification
 
 export { workspaceRegistry } from '../storage/schema/workspace-membership.js';
 export { auditAuthenticationFromActor } from './audit-attribution.js';
-export { isCanonicalUserActive, lookupCanonicalUser } from './canonical-user-records.js';
+export { isCanonicalUserActive } from './canonical-user-records.js';
 export type { Actor } from './identity.js';
 export {
   type CoreAuthorityReadResult,

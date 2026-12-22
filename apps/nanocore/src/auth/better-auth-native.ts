@@ -2,14 +2,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import type { CoreDb } from '../storage/db.js';
 import { auditAuthenticationFromActor } from './audit-attribution.js';
-import {
-  BetterAuthNativeError,
-  type BetterAuthRefusalCode,
-  type ControlBetterAuthActor,
-  type ControlBetterAuthInput,
-  type ControlBetterAuthResult,
+import type {
+  BetterAuthRefusalCode,
+  ControlBetterAuthActor,
+  ControlBetterAuthInput,
+  ControlBetterAuthResult,
 } from './better-auth-codecs.js';
 import { isServerBootstrapCompleteInTx } from './bootstrap-ensure-native.js';
 import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
@@ -996,26 +994,4 @@ export function applyControlBetterAuthInTx(
       };
     }
   }
-}
-
-/** Direct CoreDb wrapper retained for synchronous test callers. */
-export function applyControlBetterAuth(
-  coreDb: CoreDb,
-  input: ControlBetterAuthInput
-): ControlBetterAuthResult {
-  const txAdapter: StorageWriteTx = {
-    get: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
-    all: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
-    run: (sqlText: string, ...params: unknown[]) => {
-      const result = coreDb.sqlite.prepare(sqlText).run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-  };
-  const outcome = applyControlBetterAuthInTx(txAdapter, input);
-  if (!outcome.ok) {
-    throw new BetterAuthNativeError(outcome.refusal);
-  }
-  return outcome.result;
 }
