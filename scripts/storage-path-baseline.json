@@ -30,12 +30,6 @@
   "app-update/preflight.ts": {
     "retired-path": 1
   },
-  "artifact-reviews.ts": {
-    "native-database": 25,
-    "transaction": 3,
-    "second-writer": 3,
-    "retired-path": 1
-  },
   "auth/access-token-lifecycle-native.ts": {
     "native-database": 1
   },

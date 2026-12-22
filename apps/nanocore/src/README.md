@@ -1,6 +1,6 @@
 HTTP operation routes share the existing API error owner's classified Response projection; unclassified failures retain their original HTTP error boundary.
 
-`api-errors.ts`, `artifact-reviews.ts` and `workspace-materials.ts` import the canonical idempotency conflict class from `operation-error.ts`. `scheduler-records.ts` and `workspace-materials.ts` import input hashing from `storage/control-store-input.ts`. These bindings do not load Main idempotent-command orchestration.
+`api-errors.ts` and `workspace-materials.ts` import the canonical idempotency conflict class from `operation-error.ts`. `scheduler-records.ts` and `workspace-materials.ts` import input hashing from `storage/control-store-input.ts`. These bindings do not load Main idempotent-command orchestration.
 
 # NanoCore Source
 
@@ -244,7 +244,7 @@ Task completion and original `task.start` replay preserve all retained Item, Art
 
 Light App mutations use one native App-scoped writer for business rows, Audit and the original receipt. Immutable definitions and recovery copies are prepared in predecessor order, with exact physical file forecasts admitted by the existing client before publication. Format migration retains its separate durable journal stage; rollback verifies the immutable candidate before one ordered native replacement, and Workspace close drains every dependent App before it closes the Workspace. Reads and refresh remain read-only.
 
-`artifact-review-codecs.ts` owns the existing Review command wire schemas and nominal refusal constructor used by the native protocol, worker and client. Its lazy product-transition schema reference preserves the existing parse-time dependency. `artifact-reviews.ts` retains Review SQL, material preparation, receipts, replay, native submission and lifecycle behavior.
+`artifact-review-storage-operations.ts` owns the stored Reviews of Artifact versions and their registered operations: it opens a Review in the transaction that accepts a version, keeps the first decision, and saves an accepted Material proposal in the transaction of the decision. `artifact-reviews.ts` holds the calls that Main makes.
 
 Live quarantine retirement and source MOVE preparation/report stages now use their existing native Core owners, with current actor checks inside SQL and exact lifecycle checks at actual posting. The capture Worker passes private proof-file metadata through its existing control bridge; each original SQL, marker, seal and capture-terminal boundary remains separate. Stopped root-locked paths retain their original owners.
 

@@ -60,23 +60,24 @@ export interface ArtifactRequest {
 }
 
 const directory = z.string().refine(isAbsolute);
-const requestShape = {
+/** Fields that every Artifact operation has. */
+export const artifactRequestShape = {
   workspaceId: WorkspaceIdSchema,
   caller: z.unknown().transform(parseStorageCaller),
   workspaceRoot: directory,
 };
 const version = z.number().int().positive();
 
-const ReadInput = z.strictObject(requestShape);
+const ReadInput = z.strictObject(artifactRequestShape);
 const ReadVersionInput = z.strictObject({
-  ...requestShape,
+  ...artifactRequestShape,
   artifactId: ArtifactIdSchema,
   /** Null reads the current version. */
   artifactVersion: version.nullable(),
 });
 
 const commandShape = {
-  ...requestShape,
+  ...artifactRequestShape,
   actor: ActorRefSchema,
   requestId: RequestIdSchema,
 };
@@ -116,8 +117,12 @@ type Commit = z.output<typeof CommitInput>;
 type Introduce = z.output<typeof IntroduceInput>;
 
 /** Refuses with a code that a person can act on, and a check that tells an operator where. */
-export function refuseArtifact(code: ApprovedStorageRefusalCode, check: string): never {
-  throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
+export function refuseArtifact(
+  code: ApprovedStorageRefusalCode,
+  check: string,
+  options?: ErrorOptions
+): never {
+  throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' }, options);
 }
 
 /** Reads the payload of an Artifact operation; one that does not match is an invalid request. */
@@ -181,6 +186,14 @@ function requireThread(tx: StorageReadTx, input: Commit | Introduce): ThreadRow 
   return row && mayReadThreadRecord(row.thread, input.caller)
     ? row
     : refuseArtifact('not_found', 'thread');
+}
+
+/** Tells whether an Artifact only carries the evidence of a Workspace Sync Review. */
+export function isReviewBackingArtifact(tx: StorageReadTx, artifactId: string): boolean {
+  return (
+    tx.get('SELECT 1 FROM staged_workspace_reviews WHERE artifact_id = ? LIMIT 1', artifactId) !==
+    undefined
+  );
 }
 
 /** Artifacts that only carry the evidence of a Workspace Sync Review; they are not outputs. */

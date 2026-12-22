@@ -1,3 +1,4 @@
+import { artifactReviewStorageOperations } from '../artifact-review-storage-operations.js';
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import { evidenceBundleReadOperations } from '../runtime/evidence-bundle-reads.js';
 import { gateStorageOperations } from '../runtime/gate.js';
@@ -9,6 +10,7 @@ import type { SealedStorageOperationBundle } from '../storage/core-write-operati
 
 /** Storage operation bundles that History registers in the storage worker. */
 export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
+  artifactReviewStorageOperations,
   artifactStorageOperations,
   evidenceBundleReadOperations,
   gateStorageOperations,

@@ -34,7 +34,8 @@ export function workspaceFilesRoot({ dataRoot, owner }: WorkspaceHistoryScope): 
   return resolveDataRootPath(dataRoot, 'workspaces', owner.workspaceId);
 }
 
-async function connect(scope: WorkspaceHistoryScope, access: 'read' | 'write') {
+/** Opens the Workspace of a request and names what every Artifact operation needs. */
+export async function connectArtifacts(scope: WorkspaceHistoryScope, access: 'read' | 'write') {
   const { workspaceId } = scope.owner;
   return {
     client: getCoreStorageClient(scope.dataRoot),
@@ -48,7 +49,7 @@ async function connect(scope: WorkspaceHistoryScope, access: 'read' | 'write') {
 export async function listArtifacts(
   scope: WorkspaceHistoryScope
 ): Promise<ArtifactVersionRecord['artifact'][]> {
-  const { client, target, request, options } = await connect(scope, 'read');
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
   return client.read(target, ops.list, request, options);
 }
 
@@ -58,7 +59,7 @@ export async function readArtifact(
   artifactId: string,
   artifactVersion: number | null = null
 ): Promise<ArtifactVersionRecord> {
-  const { client, target, request, options } = await connect(scope, 'read');
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
   return client.read(target, ops.read, { ...request, artifactId, artifactVersion }, options);
 }
 
@@ -67,7 +68,7 @@ export async function listArtifactVersions(
   scope: WorkspaceHistoryScope,
   artifactId: string
 ): Promise<ArtifactVersion[]> {
-  const { client, target, request, options } = await connect(scope, 'read');
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
   return client.read(
     target,
     ops.versions,
@@ -81,7 +82,7 @@ export async function mayReadArtifact(
   scope: WorkspaceHistoryScope,
   artifactId: string
 ): Promise<boolean> {
-  const { client, target, request, options } = await connect(scope, 'read');
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
   return client.read(
     target,
     ops.mayRead,
@@ -95,7 +96,7 @@ export async function importArtifact(
   scope: WorkspaceHistoryScope,
   input: Omit<ImportArtifactInput, Scoped>
 ): Promise<{ artifactId: string; artifactVersion: 1 }> {
-  const { client, target, request, options } = await connect(scope, 'write');
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
   return (await client.write(target, ops.import, { ...request, ...input }, options)).value;
 }
 
@@ -104,7 +105,7 @@ export async function commitArtifactVersion(
   scope: WorkspaceHistoryScope,
   input: Omit<CommitArtifactVersionInput, Scoped>
 ): Promise<ArtifactVersionRecord> {
-  const { client, target, request, options } = await connect(scope, 'write');
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
   const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
   return (await client.write(target, ops.commit, { ...request, contentRoot, ...input }, options))
     .value;
@@ -115,7 +116,7 @@ export async function introduceArtifact(
   scope: WorkspaceHistoryScope,
   input: Omit<IntroduceArtifactInput, Scoped>
 ) {
-  const { client, target, request, options } = await connect(scope, 'write');
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
   const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
   return (await client.write(target, ops.introduce, { ...request, contentRoot, ...input }, options))
     .value;

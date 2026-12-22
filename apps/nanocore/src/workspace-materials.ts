@@ -465,7 +465,8 @@ interface MaterialConsumeStoragePayload {
   readonly input: ConsumeMaterialCommand['input'];
 }
 
-function mapMaterialErrorToStorageRefusal(error: unknown, stage: string): never {
+/** Turns a refusal of the Material owner into the refusal of a storage operation. */
+export function mapMaterialErrorToStorageRefusal(error: unknown, stage: string): never {
   if (error instanceof StorageOperationRefusalError) throw error;
   const code =
     error instanceof WorkspaceMaterialError || error instanceof OperationError

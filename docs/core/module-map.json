@@ -1087,8 +1087,8 @@
         "apps/nanocore/src/artifact-folders.ts",
         "apps/nanocore/src/artifact-judgements.ts",
         "apps/nanocore/src/artifact-operations.ts",
-        "apps/nanocore/src/artifact-review-codecs.ts",
         "apps/nanocore/src/artifact-review-follow-up.ts",
+        "apps/nanocore/src/artifact-review-storage-operations.ts",
         "apps/nanocore/src/artifact-review-v1.ts",
         "apps/nanocore/src/artifact-reviews.ts",
         "apps/nanocore/src/artifact-storage-operations.ts",
@@ -1249,8 +1249,8 @@
         },
         {
           "id": "P32",
-          "path": "apps/nanocore/src/artifact-reviews.ts",
-          "exports": ["assertArtifactReviewPublication"]
+          "path": "apps/nanocore/src/artifact-review-storage-operations.ts",
+          "exports": ["createArtifactReview", "listArtifactReviewRecords"]
         },
         {
           "id": "P06",

@@ -419,7 +419,7 @@
       "predecessorOwner": "pre-reset work resource interaction owner",
       "class": "retained decisions and first-decision authority",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace) current baseline; Artifact version/content digest",
-      "readerBoundary": "Shared marker check before JSON decode; C/artifact-reviews.ts checks creation/result coherence, exact Material revision/digest/UTF-16 range basis and choice attribution; authority values stay closed",
+      "readerBoundary": "Shared marker check before JSON decode; C/artifact-review-storage-operations.ts checks creation/result coherence, exact Material revision/digest/UTF-16 range basis and choice attribution; authority values stay closed",
       "fixtureSources": "C/artifact-reviews.test.ts",
       "gapOrLimit": "No qualified release-pair fixture; Review decisions retain the first-decision lifecycle in pre-reset work resource interaction owner."
     },

@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
 import {
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
+  deriveEntityId,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   ArtifactMaterialProposalSchema,
   ArtifactReviewRangeFeedbackSchema,
@@ -69,7 +70,7 @@ export const ArtifactReviewFollowUpRequestSchema = z
       }
       return;
     }
-    const digest = `sha256:${createHash('sha256').update(request.artifactContent).digest('hex')}`;
+    const digest = `sha256:${sha256Hex(request.artifactContent)}`;
     if (
       request.contentDigest !== digest ||
       request.artifactFile !== undefined ||
@@ -85,6 +86,24 @@ export const ArtifactReviewFollowUpRequestSchema = z
 
 /** Exact worker request carried by an Artifact Review follow-up Turn. */
 export type ArtifactReviewFollowUpRequest = z.infer<typeof ArtifactReviewFollowUpRequestSchema>;
+
+/** Derives the follow-up Turn that a request for refinement or a new version reserves. */
+export function deriveArtifactReviewFollowUpTurnId(
+  workspaceId: string,
+  artifactId: string,
+  artifactVersion: number,
+  requestId: string
+): string {
+  return deriveEntityId('tu', [workspaceId, artifactId, artifactVersion, requestId]);
+}
+
+/** Derives the UUID-shaped Worker request of a decision, whose own request may be any text. */
+export function deriveArtifactReviewWorkerRequestId(requestId: string): string {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))
+    return requestId;
+  const digest = sha256Hex(JSON.stringify(['artifact.review.follow_up', requestId]));
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
 
 /**
  * Serializes one validated Artifact Review follow-up request.
