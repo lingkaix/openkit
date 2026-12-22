@@ -105,8 +105,11 @@ function isEmptySqliteShell(path: string): boolean {
     inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
     inspect.pragma('query_only = ON');
     return (
-      inspect.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() ===
-      undefined
+      inspect
+        .prepare(
+          `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' LIMIT 1`
+        )
+        .get() === undefined
     );
   } catch {
     // Damaged files are not empty shells; let integrity inspection diagnose and hold them with cause.

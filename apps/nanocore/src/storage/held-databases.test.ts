@@ -347,3 +347,102 @@ it('does not provision a NanoHost database on an existing unmarked Core root whe
     commit: 'not-committed',
   });
 });
+
+it.each([
+  [
+    'sqlite_sequence-only shell',
+    (nhPath: string) => {
+      rmSync(nhPath, { force: true });
+      rmSync(`${nhPath}-wal`, { force: true });
+      rmSync(`${nhPath}-shm`, { force: true });
+      const db = new Database(nhPath);
+      try {
+        db.exec(
+          'CREATE TABLE __scratch(id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE __scratch;'
+        );
+      } finally {
+        db.close();
+      }
+    },
+    'missing',
+  ],
+  [
+    'unrelated one-table SQLite file',
+    (nhPath: string) => {
+      rmSync(nhPath, { force: true });
+      rmSync(`${nhPath}-wal`, { force: true });
+      rmSync(`${nhPath}-shm`, { force: true });
+      const db = new Database(nhPath);
+      try {
+        db.exec('CREATE TABLE unrelated_notes(id INTEGER PRIMARY KEY, body TEXT);');
+      } finally {
+        db.close();
+      }
+    },
+    'unsupported',
+  ],
+  [
+    'genuine store with renamed drizzle migration journal',
+    (nhPath: string) => {
+      const db = new Database(nhPath);
+      try {
+        db.exec('ALTER TABLE __drizzle_migrations RENAME TO __drizzle_migrations_moved;');
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        db.close();
+      }
+    },
+    'unsupported',
+  ],
+  [
+    'genuine store with an unexpected extra column',
+    (nhPath: string) => {
+      const db = new Database(nhPath);
+      try {
+        db.exec('ALTER TABLE nanohost_runtime_targets ADD COLUMN stray_extra_col TEXT;');
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        db.close();
+      }
+    },
+    'unsupported',
+  ],
+] as const)(
+  'refuses %s read-only across cold opens and two restarts without altering a single byte (review2-n2-60a39654c A1)',
+  async (_label, mutateStore, expectedCategory) => {
+    const { dataRoot, addWorkspace, restart } = await deployment();
+    const healthy = addWorkspace();
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    await shutdownAllCoreStorageClients();
+
+    mutateStore(nhPath);
+    const before = readFileSync(nhPath);
+
+    // Pre-boot cold open must refuse without writing or migrating any bytes.
+    expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+    await shutdownAllCoreStorageClients();
+    expect(readFileSync(nhPath).equals(before)).toBe(true);
+
+    // Two ordinary restarts must keep the file byte-identical, refuse scope with the safe category, and keep Core/Workspace healthy.
+    for (const _attempt of [1, 2]) {
+      await restart();
+      expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost')).toBe(false);
+      expect(scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.reasonCategory).toBe(
+        expectedCategory
+      );
+      const readiness = withScopeAdmissionReadiness(createBootReadinessSnapshot(), dataRoot);
+      expect(readiness.acceptingProductWork).toBe(true);
+      expect(
+        readiness.subsystems.storage.reasons.some((r) =>
+          r.message.includes(`reason=${expectedCategory}.`)
+        )
+      ).toBe(true);
+      expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+      await shutdownAllCoreStorageClients();
+      expect(readFileSync(nhPath).equals(before)).toBe(true);
+    }
+
+    await recordWorkspaceAuditEvent(dataRoot, { ...probe, workspaceId: healthy.id });
+    expect(await listWorkspaceAuditEvents(dataRoot, healthy.id, CORE_CALLER)).toHaveLength(1);
+  }
+);

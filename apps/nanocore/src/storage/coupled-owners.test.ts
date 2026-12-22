@@ -18,6 +18,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
+import { applyServerOwnerJournal } from './migrate.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const HOST = 'nh_lost';
@@ -45,7 +46,14 @@ beforeEach(async () => {
   dataRoot = mkdtempSync(join(tmpdir(), 'openkit-coupled-'));
   path = serverStoragePath(dataRoot, 'nanohost');
   createDatabase(coreDbPath(dataRoot), 'core');
-  createDatabase(path, 'extensions/nanohost');
+  mkdirSync(dirname(path), { recursive: true });
+  const nh = new Database(path);
+  try {
+    applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+    nh.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    nh.close();
+  }
   physicalEpoch = allocateEntityId('hepoch');
   sandbox = allocateEntityId('sbxi');
   const target = { targetId: HOST, identityId: HOST, deploymentId: 'dep' };

@@ -142,6 +142,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     );
     expect(targetAfterLoss.status).toBe(503);
     expect(targetAfterLoss.body.code).toBe('nanohost_transport_storage_unavailable');
+    expect(targetAfterLoss.body.message).toContain('missing');
     expect(await afterLoss.stop()).toBe(0);
   });
 
@@ -200,6 +201,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     const target = await degraded.call('nanohost.runtime-target', {}, admin.session);
     expect(target.status).toBe(503);
     expect(target.body.code).toBe('nanohost_transport_storage_unavailable');
+    expect(target.body.message).toContain('corrupt');
     expect(await degraded.stop()).toBe(0);
     expect(readFileSync(nhPath).equals(before)).toBe(true);
   });

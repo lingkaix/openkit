@@ -42,6 +42,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
+import { applyServerOwnerJournal } from './migrate.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
@@ -93,16 +94,12 @@ function createNanoHostFixture(): { readonly dataRoot: string; readonly nhPath: 
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });
   const nh = new Database(nhPath);
-  nh.pragma('journal_mode = WAL');
-  nh.exec(
-    readFileSync(
-      fileURLToPath(
-        new URL('../../drizzle/extensions/nanohost/0000_baseline.sql', import.meta.url)
-      ),
-      'utf8'
-    )
-  );
-  nh.close();
+  try {
+    applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+    nh.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    nh.close();
+  }
 
   return { dataRoot, nhPath };
 }

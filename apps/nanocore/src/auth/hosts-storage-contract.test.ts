@@ -25,6 +25,7 @@ import {
 } from '../runtime/worker-contract-check.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
+import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   getNanoHostTransportDeliveryOffMain,
@@ -69,16 +70,12 @@ function createHostsFixture(): { readonly dataRoot: string } {
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });
   const nh = new Database(nhPath);
-  nh.pragma('journal_mode = WAL');
-  nh.exec(
-    readFileSync(
-      fileURLToPath(
-        new URL('../../drizzle/extensions/nanohost/0000_baseline.sql', import.meta.url)
-      ),
-      'utf8'
-    )
-  );
-  nh.close();
+  try {
+    applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+    nh.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    nh.close();
+  }
 
   return { dataRoot };
 }

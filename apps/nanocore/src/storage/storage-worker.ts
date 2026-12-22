@@ -30,7 +30,7 @@ import {
   userDbPath,
   workspaceGenerationPath,
 } from './fs-layout.js';
-import { assertSupportedNativeLedger } from './migrate.js';
+import { assertCurrentServerOwnerSchema, assertSupportedNativeLedger } from './migrate.js';
 import {
   createUserDatabase,
   nanoHostDatabaseState,
@@ -278,18 +278,25 @@ function admitExistingFileReadOnly(
     // Force SQLite header + schema page verification before touching journal metadata.
     inspect.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
     if (scope === 'nanohost') {
-      const hasTable =
-        inspect.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() !==
-        undefined;
-      if (!hasTable) {
-        throw new ControlStoreWorkerError('not-open', 'not-committed');
-      }
       const integrity = inspect.pragma('integrity_check', { simple: true });
       if (String(integrity).toLowerCase() !== 'ok') {
         throw new ControlStoreWorkerError('integrity', 'not-committed');
       }
+      try {
+        assertCurrentServerOwnerSchema(inspect, 'nanohost', () => new Database(':memory:'));
+      } catch (error) {
+        throw new ControlStoreWorkerError(
+          'owner-unsupported',
+          'not-committed',
+          undefined,
+          undefined,
+          null,
+          { cause: error }
+        );
+      }
+    } else {
+      assertSupportedNativeLedger(inspect, migrationScopeFor(scope));
     }
-    assertSupportedNativeLedger(inspect, migrationScopeFor(scope));
 
     if (scope === 'workspace') {
       const hasWorkspacesTable =

@@ -44,12 +44,23 @@ export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
       message: 'NanoHost transport administration is only available in server mode.',
     };
   }
-  const unavailable = {
+  const unavailable = (reason?: string): NanoHostRuntimeTargetStatusObservation => ({
     ok: false,
     code: 'nanohost_transport_storage_unavailable',
     httpStatus: 503,
-    message: 'NanoHost transport token storage is unavailable.',
-  } as const;
+    message:
+      reason === 'corrupt'
+        ? 'NanoHost transport storage is corrupt and requires recovery.'
+        : reason === 'unsupported'
+          ? 'NanoHost transport storage schema or journal is unsupported.'
+          : reason === 'migration-failed'
+            ? 'NanoHost transport storage migration failed.'
+            : reason === 'full'
+              ? 'NanoHost transport storage is full.'
+              : reason === 'missing'
+                ? 'NanoHost transport storage is missing.'
+                : 'NanoHost transport token storage is unavailable.',
+  });
   if (!input.nanoHostConfig) {
     return {
       ok: false,
@@ -58,12 +69,12 @@ export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
       message: 'NanoHost deployment configuration is unavailable.',
     };
   }
-  if (!input.readSnapshot) return unavailable;
+  if (!input.readSnapshot) return unavailable();
   const observed = await input.readSnapshot(input.nanoHostConfig.identityId);
   switch (observed.state) {
     case 'unavailable':
     case 'failed-verification':
-      return unavailable;
+      return unavailable(observed.reason);
     case 'proved-absent':
       return {
         ok: false,

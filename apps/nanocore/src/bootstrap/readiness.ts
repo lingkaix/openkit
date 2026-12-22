@@ -3,11 +3,21 @@ import { resolve } from 'node:path';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { OperationError } from '../operation-error-core.js';
 
+/** Closed safe storage refusal category exposed to authorized readiness/routes without raw errors. */
+export type ScopeFailureCategory =
+  | 'missing'
+  | 'corrupt'
+  | 'unsupported'
+  | 'full'
+  | 'migration-failed';
+
 /** A refused authority or unavailable projection; never persisted or used as replacement truth. */
 export interface ScopeAdmissionFailure {
   readonly scope: 'workspace' | 'user' | 'extension';
   readonly id: string;
   readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
+  /** Closed safe refusal category for A-STO-25 route and readiness distinction. */
+  readonly reasonCategory?: ScopeFailureCategory;
   /** First unsupported canonical feature identifier; excludes arbitrary record or parser content. */
   readonly requiredFeature?: string;
   /** Boot Workspace walk that observed the failure; absent for ordinary scope admission. */
@@ -144,7 +154,7 @@ export function withScopeAdmissionReadiness(
       )
       .map((failure) => ({
         code: failure.check === 'index' ? 'storage.index-unavailable' : 'storage.scope-quarantined',
-        message: `storage: ${failure.scope} ${failure.id}; check=${failure.check}; stage=${failure.stage ?? 'scope-admission'}.${failure.requiredFeature ? ` requiredFeature=${failure.requiredFeature}.` : ''}`,
+        message: `storage: ${failure.scope} ${failure.id}; check=${failure.check}; stage=${failure.stage ?? 'scope-admission'}.${failure.reasonCategory ? ` reason=${failure.reasonCategory}.` : ''}${failure.requiredFeature ? ` requiredFeature=${failure.requiredFeature}.` : ''}`,
         blocks: [`${failure.scope}:${failure.id}${failure.check === 'index' ? ':index' : ''}`],
       }));
     if (reasons.length > 0)

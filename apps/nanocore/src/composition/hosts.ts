@@ -14,12 +14,14 @@ import {
   type NanoHostTransportSessionAuthority,
 } from '../auth/nanohost-transport-session.js';
 import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token-store.js';
+import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostRuntimeTargetReadResult } from '../runtime/nanohost-runtime-target-status.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
@@ -123,7 +125,24 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         ...(signal ? { signal } : {}),
       });
       return { state: 'value', value };
-    } catch {
+    } catch (error) {
+      const heldCategory = scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.reasonCategory;
+      if (
+        heldCategory === 'corrupt' ||
+        heldCategory === 'unsupported' ||
+        heldCategory === 'migration-failed'
+      ) {
+        return { state: 'failed-verification', reason: heldCategory };
+      }
+      if (heldCategory === 'missing' || heldCategory === 'full') {
+        return { state: 'unavailable', reason: heldCategory };
+      }
+      if (error instanceof ControlStoreWorkerError) {
+        if (error.code === 'integrity') return { state: 'failed-verification', reason: 'corrupt' };
+        if (error.code === 'owner-unsupported')
+          return { state: 'failed-verification', reason: 'unsupported' };
+        if (error.code === 'not-open') return { state: 'unavailable', reason: 'missing' };
+      }
       return { state: 'unavailable', reason: 'nanohost_storage_unavailable' };
     }
   };

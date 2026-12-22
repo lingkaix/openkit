@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import { BootConfigError } from '../config/mode.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
@@ -16,8 +17,9 @@ import {
   applyNativeScopeMigrations,
   applyScopedMigrations,
   assertCurrentServerOwnerSchema,
-  assertSupportedNativeLedger,
   listAppliedMigrationIds,
+  readServerOwnerJournal,
+  ServerOwnerAdmissionError,
 } from './migrate.js';
 import {
   createNanoHostDatabase,
@@ -62,10 +64,30 @@ export async function prepareDatabases(
   }
 }
 
+function classifyExtensionFailure(error: unknown): ScopeFailureCategory {
+  if (error instanceof ServerOwnerAdmissionError) {
+    switch (error.reason) {
+      case 'missing':
+      case 'corrupt':
+      case 'unsupported':
+      case 'full':
+      case 'migration-failed':
+        return error.reason;
+      default:
+        return 'unsupported';
+    }
+  }
+  if (error instanceof BootConfigError) {
+    return error.code.startsWith('migration_unsupported_') ? 'unsupported' : 'migration-failed';
+  }
+  return 'corrupt';
+}
+
 /**
  * Prepares the NanoHost extension database without recreating a lost one (A-STO-24), without
- * provisioning on an existing unmarked root when `freshInitialization` is false, and containing
- * extension corruption so independent Core services still boot (A-STO-25).
+ * provisioning on an existing unmarked root when `freshInitialization` is false, verifying the
+ * exact owner journal and schema read-only before any migration or writable open, and containing
+ * extension failures so independent Core services still boot (A-STO-25).
  */
 function prepareNanoHostDatabase(
   core: CoreDb,
@@ -74,7 +96,12 @@ function prepareNanoHostDatabase(
   const { dataRoot } = core;
   const state = nanoHostDatabaseState(core.sqlite, dataRoot);
   if (state === 'lost') {
-    refuseScope(dataRoot, { scope: 'extension', id: 'nanohost', check: 'database' });
+    refuseScope(dataRoot, {
+      scope: 'extension',
+      id: 'nanohost',
+      check: 'database',
+      reasonCategory: 'missing',
+    });
     return;
   }
   if (state === 'never-created') {
@@ -86,6 +113,7 @@ function prepareNanoHostDatabase(
         scope: 'extension',
         id: 'nanohost',
         check: 'database',
+        reasonCategory: classifyExtensionFailure(error),
         cause: error,
       });
     }
@@ -94,20 +122,27 @@ function prepareNanoHostDatabase(
   const path = serverStoragePath(dataRoot, 'nanohost');
   try {
     assertSqliteIntegrity(path);
+    let journalCurrent = false;
     const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
     try {
       inspect.pragma('query_only = ON');
-      assertSupportedNativeLedger(inspect, 'extensions/nanohost');
+      journalCurrent = readServerOwnerJournal(
+        inspect,
+        'nanohost',
+        () => new Database(':memory:')
+      ).current;
     } finally {
       inspect.close();
     }
-    const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
-    try {
-      applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
-      assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
-      sqlite.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      sqlite.close();
+    if (!journalCurrent) {
+      const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
+      try {
+        applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
+        assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
+        sqlite.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        sqlite.close();
+      }
     }
     recordNanoHostDatabase(core.sqlite);
   } catch (error) {
@@ -115,6 +150,7 @@ function prepareNanoHostDatabase(
       scope: 'extension',
       id: 'nanohost',
       check: 'database',
+      reasonCategory: classifyExtensionFailure(error),
       cause: error,
     });
   }
