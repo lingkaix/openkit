@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { withAppPublication } from './app-database.js';
+import type { ColdDatabase } from './cold-databases.js';
 import { ControlStoreBusyError, configureOwnedSqlite, controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -63,10 +64,19 @@ export type StorageWorkerRequest =
       readonly checkpoint?: boolean | undefined;
     }
   /**
-   * Closes the databases of a Workspace and of all its Light Apps clean, and opens none of them again
-   * before `thaw`. The answer to `thaw` proves that every earlier call has ended.
+   * Freezes a Workspace in steps, so that the work of others runs between them. `close` closes its open
+   * databases clean, opens none of them again before `thaw`, and answers with the generation that Core
+   * selects. A cold database is one that an earlier process left with a WAL; its step closes it clean.
+   * `hold` ends the steps: only then may Core decide about the frozen Workspace (`whileFrozen`).
    */
-  | { readonly id: number; readonly kind: 'freeze' | 'thaw'; readonly workspaceId: string }
+  | {
+      readonly id: number;
+      readonly kind: 'freeze';
+      readonly workspaceId: string;
+      readonly step: 'close' | 'hold' | ColdDatabase;
+    }
+  /** The answer proves that every earlier call has ended. */
+  | { readonly id: number; readonly kind: 'thaw'; readonly workspaceId: string }
   | {
       readonly id: number;
       readonly kind: 'write';
@@ -339,8 +349,8 @@ export function wireStorageWorker(
 ): void {
   const configuredRoot = options.dataRoot ? resolve(options.dataRoot) : null;
   const openDbs = new Map<string, OpenDbEntry>();
-  /** Workspaces whose databases stay closed until `thaw`. */
-  const frozen = new Set<string>();
+  /** Workspaces whose databases stay closed until `thaw`, and whether their freeze is complete. */
+  const frozen = new Map<string, 'closing' | 'held'>();
 
   const getCanonicalRoot = (): string => {
     if (!configuredRoot) {
@@ -443,43 +453,51 @@ export function wireStorageWorker(
     throw new ControlStoreWorkerError('precondition', 'not-committed');
   };
 
-  /** Closes every database of one Workspace clean, also one that an earlier process left with a WAL. */
-  const freezeWorkspace = (workspaceId: string): void => {
+  /** Closes the open databases of one Workspace clean and returns the generation that Core selects. */
+  const freezeWorkspace = (workspaceId: string): number | null => {
     if (!SAFE_SCOPE_ID.test(workspaceId)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    try {
-      const selection = readWorkspaceSelection(workspaceId);
-      const generation = selection?.generation ?? null;
-      if (generation !== null && admittedStates.read.has(selection!.state)) {
-        const root = join(configuredRoot!, 'workspaces', workspaceId);
-        const openWithSidecar = (key: string, path: string, scope: 'workspace' | 'app') => {
-          if (['-wal', '-shm', '-journal'].some((suffix) => existsSync(`${path}${suffix}`)))
-            ensureOpen(key, path, scope, generation, 'read');
-        };
-        openWithSidecar(
-          `workspace:${workspaceId}`,
-          workspaceGenerationPath(root, workspaceId, generation),
-          'workspace'
-        );
-        const apps = join(root, 'light-apps');
-        for (const appId of existsSync(apps) ? readdirSync(apps) : []) {
-          openWithSidecar(
-            `app:${workspaceId}:${appId}`,
-            lightAppDbPath(configuredRoot!, workspaceId, appId),
-            'app'
-          );
-        }
-      }
-      closeWorkspaceDatabases(workspaceId, true);
-    } finally {
-      frozen.add(workspaceId);
+    frozen.set(workspaceId, 'closing');
+    for (const key of [...openDbs.keys()]) {
+      if (workspaceIdOf(key) === workspaceId) closeEntry(key);
     }
+    return readWorkspaceSelection(workspaceId)?.generation ?? null;
   };
 
-  const closeWorkspaceDatabases = (workspaceId: string, checkpoint: boolean): void => {
-    for (const key of [...openDbs.keys()]) {
-      if (workspaceIdOf(key) === workspaceId) closeEntry(key, checkpoint);
+  /**
+   * Moves what an earlier process committed from the WAL into the file. The state of the Workspace does
+   * not matter here: nobody gets the content, and whoever froze the Workspace needs whole files.
+   */
+  const closeColdDatabase = (workspaceId: string, cold: ColdDatabase): void => {
+    const root = getCanonicalRoot();
+    const [dbKey, path, scope] =
+      cold.appId === undefined
+        ? ([
+            `workspace:${workspaceId}`,
+            workspaceGenerationPath(
+              join(root, 'workspaces', workspaceId),
+              workspaceId,
+              cold.generation
+            ),
+            'workspace',
+          ] as const)
+        : ([
+            `app:${workspaceId}:${cold.appId}`,
+            lightAppDbPath(root, workspaceId, cold.appId),
+            'app',
+          ] as const);
+    const { canonicalPath } = canonicalizeExistingPath(path);
+    if (!isPathInsideRoot(root, canonicalPath))
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    assertNoPhysicalAlias(dbKey, canonicalPath);
+    admitExistingFileReadOnly(canonicalPath, scope, workspaceId);
+    const sqlite = new Database(canonicalPath, { fileMustExist: true });
+    try {
+      configureOwnedSqlite(sqlite);
+      controlStoreFor(sqlite).closeClean();
+    } finally {
+      if (sqlite.open) sqlite.close();
     }
   };
 
@@ -765,8 +783,14 @@ export function wireStorageWorker(
         }
         case 'freeze': {
           stage = 'close';
-          freezeWorkspace(message.workspaceId);
-          postReadReply({ id, ok: true, value: undefined });
+          const { workspaceId, step } = message;
+          let value: number | null = null;
+          if (step === 'close') value = freezeWorkspace(workspaceId);
+          else if (!frozen.has(workspaceId))
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          else if (step === 'hold') frozen.set(workspaceId, 'held');
+          else closeColdDatabase(workspaceId, step);
+          postReadReply({ id, ok: true, value });
           return;
         }
         case 'thaw': {
@@ -790,7 +814,7 @@ export function wireStorageWorker(
             message.idempotency
           );
           const needed = prepared.entry.whileFrozen?.(prepared.payload);
-          if (needed !== undefined && !frozen.has(needed))
+          if (needed !== undefined && frozen.get(needed) !== 'held')
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           stage = 'open';
           const result = withOtherView(message, prepared, (view) => {

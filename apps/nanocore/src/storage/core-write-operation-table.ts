@@ -191,6 +191,12 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
         ) => SyncValue<StorageAuthorityDecision<TReplayGrant>>
       >;
       /**
+       * The input field with an id that the caller allocates anew for each attempt. It is not part of
+       * what the request means. A repeat gets the id of the first attempt in this field, from the
+       * receipt, so both answer with the same record.
+       */
+      readonly allocatedIdField?: (keyof TPayload & string) | undefined;
+      /**
        * Checks on a receipt miss or expiry whether a prior effect already exists without live
        * receipt proof; must throw `recovery_required` when proof is missing (A-PRT-105/106).
        */
@@ -391,6 +397,7 @@ export type AnyStorageOperationSpec =
             readonly commandName: string;
             readonly ttlMs?: number | null | undefined;
             readonly keyFromInput: (payload: never) => ReceiptDescriptor;
+            readonly allocatedIdField?: string | undefined;
             readonly authorizeReplay: (
               ctx: StorageReadContext,
               payload: never,
@@ -1244,6 +1251,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
     prepared ??
     prepareRegisteredStorageRequest(registry, 'write', op, scope, dbKey, payload, idempotency);
   const { entry } = ready;
+  let input = ready.payload;
 
   const store = controlStoreFor(sqlite);
   return store.write(
@@ -1277,10 +1285,16 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       };
 
       if (entry.receipt.mode === 'required') {
-        const derived = ready.receipt!;
+        let derived = ready.receipt!;
         requireIdempotencyRequestsTable(readTx);
 
         const existing = readStoredReceipt(readTx, derived.requestKey);
+        const { allocatedIdField } = entry.receipt;
+        if (existing && allocatedIdField) {
+          const { responseId } = existing;
+          input = { ...(input as object), [allocatedIdField]: responseId };
+          derived = { ...derived, responseId };
+        }
 
         if (existing) {
           // Verify retained receipt identity, locator, and 7-day expiry BEFORE using it (A6).
@@ -1288,7 +1302,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           if (receiptState === 'live') {
             // Decide current replay read authority BEFORE revealing conflict or projecting data (A2).
             const replayGrant = enforceAuthorityDecision(
-              entry.receipt.authorizeReplay(readCtx, ready.payload, existing),
+              entry.receipt.authorizeReplay(readCtx, input, existing),
               entry.owner,
               'authorize-replay'
             );
@@ -1302,8 +1316,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
             const value = buildAnswer(
               entry,
               readTx,
-              ready.payload,
-              readRequestedKey(entry, readCtx, ready.payload, derived.responseId),
+              input,
+              readRequestedKey(entry, readCtx, input, derived.responseId),
               { written: undefined, receipt: existing },
               replayGrant
             );
@@ -1313,7 +1327,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
 
         // Fresh or expired receipt: enforce current mutation authority BEFORE miss check or handler (A2).
         const writeGrant = enforceAuthorityDecision(
-          entry.authorize(readCtx, ready.payload),
+          entry.authorize(readCtx, input),
           entry.owner,
           'authorize'
         );
@@ -1325,13 +1339,13 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         // Receipt miss or expired receipt: require owner check for existing prior effects before mutating.
         const missCheck: unknown = entry.receipt.checkPriorEffectOnMiss(
           readTx,
-          ready.payload,
+          input,
           existing ?? null
         );
         assertSynchronousValue(missCheck);
 
-        const requested = readRequestedKey(entry, readCtx, ready.payload, derived.responseId);
-        runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
+        const requested = readRequestedKey(entry, readCtx, input, derived.responseId);
+        runWriteHandler(entry, ctx, readCtx, input, writeGrant);
 
         const expiresAt =
           derived.ttlMs === null ? null : new Date(nowMs + derived.ttlMs).toISOString();
@@ -1391,7 +1405,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         const value = buildAnswer(
           entry,
           readTx,
-          ready.payload,
+          input,
           requested,
           { written: undefined, receipt },
           writeGrant
@@ -1405,16 +1419,16 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
 
       // Non-receipt write: enforce current authority BEFORE handler runs (A2).
       const writeGrant = enforceAuthorityDecision(
-        entry.authorize(readCtx, ready.payload),
+        entry.authorize(readCtx, input),
         entry.owner,
         'authorize'
       );
-      const requested = readRequestedKey(entry, readCtx, ready.payload, undefined);
-      const written = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
+      const requested = readRequestedKey(entry, readCtx, input, undefined);
+      const written = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
       const value = buildAnswer(
         entry,
         readTx,
-        ready.payload,
+        input,
         requested,
         { written, receipt: null },
         writeGrant

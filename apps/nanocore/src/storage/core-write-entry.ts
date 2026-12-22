@@ -7,6 +7,7 @@ import { Worker } from 'node:worker_threads';
 import type { CoreOwnerModuleId } from '@openkit/protocol';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { type ColdDatabase, findColdDatabases } from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   deserializeStorageError,
@@ -90,24 +91,12 @@ export interface WorkspaceFreezeOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** Proof that the holder excludes all other use of one Workspace. It ends with its callback. */
-export class WorkspaceFreeze {
-  #held = true;
-
-  constructor(
-    private readonly client: CoreStorageClient,
-    readonly workspaceId: string
-  ) {}
-
-  /** Refuses the proof of another Workspace, of another root, or of a freeze that has ended. */
-  assertCovers(client: CoreStorageClient, workspaceId: string): void {
-    if (!this.#held || this.client !== client || this.workspaceId !== workspaceId)
-      throw new Error('This freeze does not cover the Workspace.');
-  }
-
-  end(): void {
-    this.#held = false;
-  }
+/**
+ * Names the freeze that a caller holds. Only the client issues one, after the Workspace is closed, and
+ * it counts only until its callback ends.
+ */
+export interface WorkspaceFreeze {
+  readonly workspaceId: string;
 }
 
 /** Options for `CoreStorageClient.shutdown`. */
@@ -184,6 +173,8 @@ export class CoreStorageClient {
   private readonly holds = new Map<string, Promise<void>>();
   /** Workspaces that the worker keeps closed; a new worker learns them before any other call. */
   private readonly frozen = new Set<string>();
+  /** The freeze that holds each Workspace now. */
+  private readonly freezes = new Map<string, WorkspaceFreeze>();
   /** File work inside each Workspace, and the freezes that wait for it to end or hold. */
   private readonly inside = new Map<string, { entries: number; freezes: number }>();
   private readonly turnStreamReaders = new Map<string, Set<() => void>>();
@@ -315,7 +306,8 @@ export class CoreStorageClient {
     options: WorkspaceFreezeOptions = {}
   ): Promise<T> {
     if (options.within) {
-      options.within.assertCovers(this, workspaceId);
+      if (this.freezes.get(workspaceId) !== options.within)
+        throw new Error('This freeze does not cover the Workspace.');
       return fn(options.within);
     }
     const key = `workspace:${workspaceId}`;
@@ -328,16 +320,24 @@ export class CoreStorageClient {
         else await this.waitForEntries(inside, deadline, options.signal);
       }
       const release = this.hold(key);
-      const freeze = new WorkspaceFreeze(this, workspaceId);
       try {
         this.frozen.add(workspaceId);
-        await this.send(
-          { id: this.allocateId(), kind: 'freeze', workspaceId },
-          { mutating: false, deadline, signal: options.signal }
-        );
+        const take = async (step: 'close' | 'hold' | ColdDatabase) =>
+          await this.send(
+            { id: this.allocateId(), kind: 'freeze', workspaceId, step },
+            { mutating: false, deadline, signal: options.signal }
+          );
+        // After this answer nothing opens a database of the Workspace, so the search finds each one
+        // that is not clean. One call for each lets the work of other Workspaces run between them.
+        const selected = (await take('close')).value as number | null;
+        for await (const cold of findColdDatabases(this.dataRoot, workspaceId, selected))
+          await take(cold);
+        await take('hold');
+        const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
+        this.freezes.set(workspaceId, freeze);
         return await fn(freeze);
       } finally {
-        freeze.end();
+        this.freezes.delete(workspaceId);
         await this.thaw(workspaceId);
         release();
       }
@@ -350,6 +350,9 @@ export class CoreStorageClient {
   /**
    * Admits one writer of files in a Workspace and returns the function that ends its work. It refuses
    * while a freeze waits or holds. A writer inside may still use the databases; the freeze waits for it.
+   *
+   * A freeze can end with another selected generation. So the writer resolves the Workspace target
+   * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
     const inside = this.insideOf(workspaceId);
@@ -665,11 +668,17 @@ export class CoreStorageClient {
     });
 
     for (const workspaceId of this.frozen) {
-      worker.postMessage({
-        id: this.allocateId(),
-        kind: 'freeze',
-        workspaceId,
-      } satisfies StorageWorkerRequest);
+      // A new worker has nothing open. The freeze is complete there if it was complete before.
+      const steps = this.freezes.has(workspaceId)
+        ? (['close', 'hold'] as const)
+        : ['close' as const];
+      for (const step of steps)
+        worker.postMessage({
+          id: this.allocateId(),
+          kind: 'freeze',
+          workspaceId,
+          step,
+        } satisfies StorageWorkerRequest);
     }
     this.activeWorker = slot;
     return slot;

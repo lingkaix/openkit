@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
@@ -87,6 +87,52 @@ it('A-STO-15: closes the Workspace and its apps clean, also a cold one, and lets
   expect(await Promise.all(calls)).toEqual([[], []]);
 });
 
+it.each([
+  ['of a restore, with the earlier generation still selected', "SET lifecycle_state = 'restoring'"],
+  [
+    'of a creation, with no generation yet',
+    "SET lifecycle_state = 'creating', active_db_generation = NULL",
+  ],
+])(
+  'A-STO-21: closes a cold Workspace and its app clean in the state %s',
+  async (_state, change) => {
+    const path = appWithWal();
+    const base = workspace().dbPath;
+    const live = new Database(base);
+    live.exec('CREATE TABLE kept (id TEXT)');
+    for (const suffix of ['', '-wal']) copyFileSync(`${base}${suffix}`, `${base}.copy${suffix}`);
+    live.close();
+    for (const suffix of ['', '-wal']) renameSync(`${base}.copy${suffix}`, `${base}${suffix}`);
+    fixture.core.pragma('ignore_check_constraints = ON');
+    fixture.core.exec(`UPDATE workspace_registry ${change}`);
+    await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
+      for (const file of [base, path]) {
+        expect(existsSync(`${file}-wal`)).toBe(false);
+        const closed = new Database(file, { readonly: true });
+        expect(
+          closed.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'kept'`).get()
+        ).toBeDefined();
+        closed.close();
+      }
+    });
+  }
+);
+
+it('refuses to start when a cold database cannot be closed clean, and lets the others go on', async () => {
+  const path = appWithWal();
+  writeFileSync(path, 'not a database, and long enough to have content');
+  // Without this, the log would restore the pages that are damaged now.
+  writeFileSync(`${path}-wal`, '');
+  let ran = false;
+  await expect(
+    client.withWorkspaceFreeze(fixture.workspaceId, async () => {
+      ran = true;
+    })
+  ).rejects.toMatchObject({ commit: 'not-committed' });
+  expect(ran).toBe(false);
+  expect(await read(workspace())).toEqual([]);
+});
+
 it('A-STO-18: refuses waiting work of the old generation after a restore, for an app as well', async () => {
   appWithWal();
   copyFileSync(workspace(1).dbPath, workspace(2).dbPath);
@@ -131,6 +177,9 @@ it('lets nested work join only the freeze that is still held for the same Worksp
     expect(await client.withWorkspaceFreeze(id, async () => 'joined', { within: freeze })).toBe(
       'joined'
     );
+    await expect(
+      client.withWorkspaceFreeze(id, async () => 'never', { within: { workspaceId: id } })
+    ).rejects.toThrow('does not cover');
     await expect(
       client.withWorkspaceFreeze('ws_other', async () => 'never', { within: freeze })
     ).rejects.toThrow('does not cover');
@@ -196,7 +245,7 @@ function ownDecisions() {
 }
 
 it('keeps a Core operation waiting that reads the frozen Workspace, also when the worker was lost', async () => {
-  const { reader, lose, read: readOwner } = ownDecisions();
+  const { reader, lose, read: readOwner, decide } = ownDecisions();
   expect(await readOwner()).toBe(true);
   let calls: Promise<unknown>[] = [];
   await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
@@ -204,6 +253,8 @@ it('keeps a Core operation waiting that reads the frozen Workspace, also when th
     expect(await stillWaits(calls[0]!)).toBe(true);
     lose();
     calls.push(readOwner());
+    // The new worker knows that this freeze was complete.
+    expect(await decide()).toMatchObject({ value: 'decided' });
     expect(await stillWaits(calls[1]!)).toBe(true);
   });
   expect(await Promise.all(calls)).toEqual([true, true]);
@@ -218,6 +269,19 @@ it('lets a Core operation that decides about a frozen Workspace run only while i
     value: 'decided',
   });
   await expect(decide()).rejects.toMatchObject({ code: 'precondition' });
+
+  // A freeze that fails gives no such proof, neither to work that already waits behind it.
+  const path = appWithWal();
+  writeFileSync(path, 'damaged');
+  writeFileSync(`${path}-wal`, '');
+  const failed = reader.withWorkspaceFreeze(fixture.workspaceId, async () => 'never');
+  const decisions = Promise.allSettled([
+    decide(),
+    new Promise((ok) => setTimeout(ok, 1)).then(decide),
+  ]);
+  await expect(failed).rejects.toMatchObject({ commit: 'not-committed' });
+  for (const decision of await decisions)
+    expect(decision).toMatchObject({ status: 'rejected', reason: { code: 'precondition' } });
   fixture.core.close();
   await reader.shutdown();
 });

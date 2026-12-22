@@ -1,4 +1,3 @@
-import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   DATA_ROOT_ADMIN_OPERATION_DEFINITIONS,
@@ -13,6 +12,7 @@ import {
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { FileAdmissionError, type FileStorageAdmission } from './artifacts/file-admission.js';
+import { listScopeIds } from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
@@ -60,15 +60,6 @@ type DataRootImplementations = {
 /** Seals publisher admission, drains accepted work and returns the release for this Data Root. */
 export type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
 
-/** The scope directories below `root`. Names with a leading dot are reserved for private stages. */
-function scopeIds(root: string): string[] {
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-    .map((entry) => entry.name)
-    .sort();
-}
-
 /**
  * Closes every database under `dataRoot` clean and keeps all callers waiting while `fn` runs. Core
  * comes first, so that no Workspace or person can be added. Each freeze reads its selection from Core,
@@ -76,15 +67,17 @@ function scopeIds(root: string): string[] {
  */
 async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>): Promise<T> {
   const client = getCoreStorageClient(dataRoot);
-  return client.withDatabaseHold('core', () => {
+  return client.withDatabaseHold('core', async () => {
+    const [userIds, workspaceIds] = await Promise.all([
+      listScopeIds(join(dataRoot, 'users')),
+      listScopeIds(join(dataRoot, 'workspaces')),
+    ]);
     const holds = [
       (next: () => Promise<T>) => client.withDatabaseHold('nanohost', next),
-      ...scopeIds(join(dataRoot, 'users')).map(
+      ...userIds.map(
         (id) => (next: () => Promise<T>) => client.withDatabaseHold(`user:${id}`, next)
       ),
-      ...scopeIds(join(dataRoot, 'workspaces')).map(
-        (id) => (next: () => Promise<T>) => client.withWorkspaceFreeze(id, next)
-      ),
+      ...workspaceIds.map((id) => (next: () => Promise<T>) => client.withWorkspaceFreeze(id, next)),
     ];
     return holds.reduceRight<() => Promise<T>>(
       (next, hold) => () => hold(next),
