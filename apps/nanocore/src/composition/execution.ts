@@ -14,6 +14,7 @@ import type { TurnExecution } from '../runtime/turn-execution.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -253,6 +254,9 @@ export function createExecutionModule(
       ...createSchedulerAdmissionOperationImplementations({
         dataRoot,
         runtimeConfig,
+      }),
+      ...createRecoveryOperationImplementations({
+        dataRoot,
       }),
       ...createWorkerEnvironmentOperationImplementations({
         operations: workerEnvironmentOperations,

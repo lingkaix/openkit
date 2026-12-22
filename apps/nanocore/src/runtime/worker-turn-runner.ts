@@ -1723,8 +1723,7 @@ export function createWorkerTurnRunner(deps: {
         {
           kind: 'close',
           attemptId,
-          terminalCause:
-            finalError?.code ?? (finalOutcome === 'completed' ? 'completed' : 'failed'),
+          terminalCause: finalError?.code ?? finalOutcome,
         },
         shutdown
       );

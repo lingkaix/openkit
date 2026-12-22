@@ -54,6 +54,8 @@ import {
   readWorkerBackendSessionOffMain,
 } from './worker-backend-session-storage-ops.js';
 import {
+  listWorkspaceWorkerRecoveryOffMain,
+  retryInterruptedWorkerCheckpointOffMain,
   workerCheckpointStorageOperations,
   workerCheckpointStorageOps,
 } from './worker-checkpoint-storage-ops.js';
@@ -3758,6 +3760,328 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         code: 'recovery_required',
         status: 409,
       });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('lists recoverable checkpoints with Thread visibility filtering and enforces recovery.checkpoint-retry rules (409 on unknown outcome, reconnect-pending, stale; exact replay across expired receipt)', async () => {
+    const memberId = allocateEntityId('usr');
+    const peerId = allocateEntityId('usr');
+    const outsiderId = allocateEntityId('usr');
+    const fixture = createStorageFixture([memberId, peerId]);
+    roots.push(fixture.dataRoot);
+    try {
+      for (const uid of [memberId, peerId, outsiderId]) {
+        fixture.core
+          .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
+          .run(uid, uid, `${uid}@example.invalid`);
+      }
+      const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+      const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
+      const sharedThreadId = allocateEntityId('th');
+      const privateThreadId = allocateEntityId('th');
+      const crashedThreadId = allocateEntityId('th');
+      const interruptedTurnId = allocateEntityId('tu');
+      const privateTurnId = allocateEntityId('tu');
+      const crashedTurnId = allocateEntityId('tu');
+      const launchInterrupted = allocateEntityId('launch');
+      const launchPrivate = allocateEntityId('launch');
+      const launchCrashed = allocateEntityId('launch');
+
+      await createThread(historyScope, {
+        id: sharedThreadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Shared recovery thread',
+        preview: 'Shared recovery thread',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T08:00:00.000Z',
+        updatedAt: '2026-12-22T08:00:00.000Z',
+        status: 'active',
+      } as never);
+      await createThread(historyScope, {
+        id: privateThreadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Private recovery thread',
+        preview: 'Private recovery thread',
+        visibility: 'private',
+        privateOwnerUserId: memberId,
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T08:00:00.000Z',
+        updatedAt: '2026-12-22T08:00:00.000Z',
+        status: 'active',
+      } as never);
+      await createThread(historyScope, {
+        id: crashedThreadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Crashed recovery thread',
+        preview: 'Crashed recovery thread',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T08:00:00.000Z',
+        updatedAt: '2026-12-22T08:00:00.000Z',
+        status: 'active',
+      } as never);
+
+      const seedRunningTurnWithAttempt = async (
+        tid: string,
+        turnId: string,
+        launchId: string,
+        qId: string,
+        attId: string
+      ) => {
+        await createTurn(historyScope, {
+          turn: {
+            id: turnId,
+            owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            threadId: tid,
+            triggerActor: { kind: 'user', id: memberId },
+            error: null,
+            agentId: 'agent-default',
+            agentProfileId: null,
+            configVersion: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: `Turn ${turnId}`,
+          start: true,
+          captureCoverage: { scope: 'server', value: 'off' },
+        });
+        fixture.core
+          .prepare(
+            `INSERT INTO scheduler_admission_entries (
+              backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+              workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+              requested_agent_id, enqueued_at, status, schema_version
+            ) VALUES ('openshell', ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 'agent-default', '2026-12-22T08:00:00.000Z', 'admitted', 1)`
+          )
+          .run(
+            `${qId}${'a'.repeat(64)}`.slice(0, 64),
+            qId,
+            `req_${qId}`,
+            JSON.stringify({ kind: 'user', id: memberId }),
+            fixture.workspaceId,
+            tid,
+            turnId,
+            `in_${qId}`,
+            'b'.repeat(64)
+          );
+        fixture.core
+          .prepare(
+            `INSERT INTO scheduler_execution_attempts (
+              attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id,
+              phase, disposition, operation_id, created_at, schema_version
+            ) VALUES (?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, '2026-12-22T08:00:01.000Z', 1)`
+          )
+          .run(attId, qId, fixture.workspaceId, tid, turnId, launchId, `op_${attId}`);
+        await beginWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: tid,
+          turnId,
+          requestId: `req_${qId}`,
+          requestInputHash: 'c'.repeat(64),
+          now: () => '2026-12-22T08:00:02.000Z',
+        });
+        await bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: tid,
+          turnId,
+          workerSessionId: launchId,
+          now: () => '2026-12-22T08:00:03.000Z',
+        });
+      };
+
+      await seedRunningTurnWithAttempt(
+        sharedThreadId,
+        interruptedTurnId,
+        launchInterrupted,
+        'q_rec_int',
+        'att_rec_int'
+      );
+      await seedRunningTurnWithAttempt(
+        privateThreadId,
+        privateTurnId,
+        launchPrivate,
+        'q_rec_priv',
+        'att_rec_priv'
+      );
+      await seedRunningTurnWithAttempt(
+        crashedThreadId,
+        crashedTurnId,
+        launchCrashed,
+        'q_rec_crash',
+        'att_rec_crash'
+      );
+
+      // End crashed Turn with unknown outcome and close its attempt with worker_outcome_unknown.
+      await endTurn(historyScope, crashedTurnId, {
+        outcome: 'failed',
+        error: { code: 'worker_outcome_unknown', message: 'Core restarted while Worker ran.' },
+        completedAt: '2026-12-22T08:01:00.000Z',
+      });
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed', terminal_cause = 'worker_outcome_unknown'
+           WHERE attempt_id = 'att_rec_crash'`
+        )
+        .run();
+
+      // End interrupted Turn while its attempt is still open -> reconnect-pending 409!
+      await cancelTurn(historyScope, interruptedTurnId, { outcome: 'interrupted' });
+
+      const memberCaller = {
+        kind: 'user' as const,
+        userId: memberId,
+        isDeploymentAdministrator: false,
+      };
+      const peerCaller = {
+        kind: 'user' as const,
+        userId: peerId,
+        isDeploymentAdministrator: false,
+      };
+      const outsiderCaller = {
+        kind: 'user' as const,
+        userId: outsiderId,
+        isDeploymentAdministrator: false,
+      };
+
+      // Outsider refused 403 on both list and retry.
+      await expect(
+        listWorkspaceWorkerRecoveryOffMain(fixture.dataRoot, fixture.workspaceId, outsiderCaller)
+      ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: outsiderCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: 'req_outsider_retry',
+          timestamp: '2026-12-22T08:02:00.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+
+      // Peer sees shared + crashed checkpoints, NEVER member's private Thread checkpoint.
+      const peerList = await listWorkspaceWorkerRecoveryOffMain(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        peerCaller
+      );
+      expect(peerList.map((e) => e.checkpoint.turnId).sort()).toEqual(
+        [crashedTurnId, interruptedTurnId].sort()
+      );
+      expect(peerList.every((e) => e.retryEligible === false)).toBe(true);
+
+      // Crashed unknown-outcome Turn ALWAYS refuses retry 409 (recovery_required).
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: crashedThreadId,
+          turnId: crashedTurnId,
+          requestId: 'req_crash_retry',
+          timestamp: '2026-12-22T08:02:01.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Open attempt on interrupted Turn refuses 409 worker_reconnect_pending.
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: 'req_int_retry_open',
+          timestamp: '2026-12-22T08:02:02.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_reconnect_pending', status: 409 });
+
+      // Close interrupted attempt cleanly -> now eligible once, exact replay succeeds, second requestId refuses worker_recovery_stale 409.
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed', terminal_cause = 'interrupted'
+           WHERE attempt_id = 'att_rec_int'`
+        )
+        .run();
+      const memberListBefore = await listWorkspaceWorkerRecoveryOffMain(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        memberCaller
+      );
+      expect(
+        memberListBefore.find((e) => e.checkpoint.turnId === interruptedTurnId)?.retryEligible
+      ).toBe(true);
+      expect(
+        memberListBefore.find((e) => e.checkpoint.turnId === crashedTurnId)?.retryEligible
+      ).toBe(false);
+
+      const retryReq = 'req_int_retry_ok';
+      const released = await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+        caller: memberCaller,
+        workspaceId: fixture.workspaceId,
+        threadId: sharedThreadId,
+        turnId: interruptedTurnId,
+        requestId: retryReq,
+        timestamp: '2026-12-22T08:02:10.000Z',
+      });
+      expect(released).toEqual({ outcome: 'released_for_retry', turnId: interruptedTurnId });
+      // Exact replay answers identically.
+      expect(
+        await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: retryReq,
+          timestamp: '2026-12-22T08:02:11.000Z',
+        })
+      ).toEqual(released);
+      // Fresh requestId refuses stale 409.
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: 'req_int_retry_second',
+          timestamp: '2026-12-22T08:02:12.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_recovery_stale', status: 409 });
+
+      // Expired receipt still replays via checkPriorEffectOnMiss (audit_events).
+      fixture.workspace
+        .prepare(
+          `UPDATE idempotency_requests
+           SET created_at = '2020-01-01T00:00:00.000Z', expires_at = '2020-01-08T00:00:00.000Z'
+           WHERE request_id = ?`
+        )
+        .run(retryReq);
+      expect(
+        await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: retryReq,
+          timestamp: '2026-12-22T08:03:00.000Z',
+        })
+      ).toEqual(released);
+
+      // Disabled user is refused 403 even on replay.
+      fixture.core.prepare(`UPDATE users SET status = 'disabled' WHERE id = ?`).run(memberId);
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: retryReq,
+          timestamp: '2026-12-22T08:03:05.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
     } finally {
       await fixture.close();
     }
