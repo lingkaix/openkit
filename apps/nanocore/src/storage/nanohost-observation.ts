@@ -1,5 +1,4 @@
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { TargetPublicationBarrier } from './core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -103,14 +102,24 @@ export async function requireNanoHostSnapshot<Name extends NanoHostSnapshotQuery
   params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
   read?: NanoHostSnapshotRead
 ): Promise<CoreWriteReadQueryMap[Name]['result']> {
-  const result = read
-    ? await read(name, params)
-    : await getControlStoreWorkerClient().readNanoHostSnapshot(core.dataRoot, name, params);
-  if (result.state !== 'ready')
+  if (read) {
+    const result = await read(name, params);
+    if (result.state !== 'ready') {
+      throw new OperationError(
+        'operation_storage_unavailable',
+        'NanoHost runtime storage is unavailable.',
+        503
+      );
+    }
+    return result.value;
+  }
+  const observed = await readNanoHostObservationAsync(core.dataRoot, name, params);
+  if (observed.state !== 'value') {
     throw new OperationError(
       'operation_storage_unavailable',
       'NanoHost runtime storage is unavailable.',
       503
     );
-  return result.value;
+  }
+  return observed.value;
 }

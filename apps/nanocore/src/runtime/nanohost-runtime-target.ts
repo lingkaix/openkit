@@ -1,48 +1,41 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import type * as records from './nanohost-runtime-target-records.js';
+import {
+  type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
+  type ControlRuntimeTargetInput,
+  mutateNanoHostRuntimeTargetOffMain,
+  type UpsertNanoHostRuntimeTargetInput,
+} from './nanohost-runtime-target-records.js';
 
 export {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
+  type ControlRuntimeTargetInput,
+  type ControlRuntimeTargetResult,
   getNanoHostRuntimeTarget,
   isNanoHostReadyObservation,
+  mutateNanoHostRuntimeTargetOffMain,
   NanoHostCleanupFencePendingError,
   NanoHostHarnessOutageError,
   NanoHostPhysicalAuthorityUnavailableError,
   type NanoHostRuntimeTargetRecord,
   type RecordNanoHostRuntimeTargetConnectionCloseInput,
+  RuntimeTargetRefusal,
+  readNanoHostFencingTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target-records.js';
 export type { NanoHostRuntimeTargetStatusObservation } from './nanohost-runtime-target-status.js';
 
-/** Captures exact coordinates before posting to the existing physical Core owner. */
+/** Captures exact coordinates before posting to the shared off-Main NanoHost storage owner. */
 async function publishRuntimeTarget(db: CoreDb, input: ControlRuntimeTargetInput) {
-  const snapshot = structuredClone(input);
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  return client.runOperation(async () => {
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: db.dataRoot,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    return client.runtimeTarget(database, snapshot);
-  });
+  return mutateNanoHostRuntimeTargetOffMain(db.dataRoot, structuredClone(input));
 }
 
 /** Allocates durable high-water before publishing physical connection authority. */
 export async function allocateNanoHostRuntimeTargetConnectionGeneration(
   db: CoreDb,
-  input: Parameters<typeof records.allocateNanoHostRuntimeTargetConnectionGeneration>[1]
+  input: AllocateNanoHostRuntimeTargetConnectionGenerationInput
 ) {
   return (await publishRuntimeTarget(db, {
     kind: 'allocate',
@@ -56,7 +49,7 @@ export async function allocateNanoHostRuntimeTargetConnectionGeneration(
 /** Commits the original exact readiness tuple before local readiness is published. */
 export async function upsertNanoHostRuntimeTarget(
   db: CoreDb,
-  input: Parameters<typeof records.upsertNanoHostRuntimeTarget>[1]
+  input: UpsertNanoHostRuntimeTargetInput
 ) {
   return (await publishRuntimeTarget(db, {
     kind: 'ready',

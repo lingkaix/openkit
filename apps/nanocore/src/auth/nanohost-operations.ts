@@ -15,16 +15,18 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
-import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-status.js';
+import {
+  type NanoHostRuntimeTargetRecord,
+  readNanoHostRuntimeTargetOffMain,
+} from '../runtime/nanohost-runtime-target-records.js';
+import {
+  type NanoHostRuntimeTargetReadResult,
+  readConfiguredNanoHostRuntimeTargetStatusAsync,
+} from '../runtime/nanohost-runtime-target-status.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
-import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import {
-  DeploymentAdminRequiredError,
-  requireCurrentDeploymentAdmin,
-} from './access-token-store.js';
+import { DeploymentAdminRequiredError } from './access-token-store.js';
 import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportResult,
@@ -35,6 +37,14 @@ import {
   abortNanoHostTransportRotation,
   fenceNanoHostTransportAuthority,
 } from './nanohost-transport-lifecycle.js';
+import {
+  getNanoHostTransportDeliveryOffMain,
+  getNanoHostTransportIdentityOffMain,
+  getNanoHostTransportTokenOffMain,
+  isNanoHostStorageAvailableOffMain,
+  listNanoHostTransportTokensOffMain,
+  verifyCurrentDeploymentAdminOffMain,
+} from './nanohost-transport-native.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
   clearExactOwnedNanoHostCredentialSlot,
@@ -102,24 +112,33 @@ export async function revokeAdmittedNanoHostInboundCredential(
 
   const actor = nanoHostTransportAdminFacts(publicOperationActor(context));
   const selected = storage.value;
-  const prior = await selected.owner.readSnapshot('nanohost.transport-token', {
-    mode: 'by-id',
-    tokenId,
-  });
-  if (prior.state !== 'ready')
+  if (!selected.dataRoot) {
     return failure(
       'NanoHost transport administration is unavailable.',
       'nanohost_transport_storage_unavailable',
       503
     );
-  if (!prior.value)
+  }
+  let priorRecord: NanoHostTransportTokenRecord | null;
+  try {
+    priorRecord = await getNanoHostTransportTokenOffMain(selected.dataRoot, tokenId, {
+      ...(context.signal ? { signal: context.signal } : {}),
+    });
+  } catch {
+    return failure(
+      'NanoHost transport administration is unavailable.',
+      'nanohost_transport_storage_unavailable',
+      503
+    );
+  }
+  if (!priorRecord)
     return failure(
       'NanoHost transport token not found.',
       'nanohost_transport_token_not_found',
       404
     );
 
-  const expected = prior.value;
+  const expected = priorRecord;
   await context.recheckAdmission?.();
   const fence = () =>
     fenceNanoHostTransportAuthority(
@@ -207,7 +226,7 @@ export function createNanoHostOperationImplementations({
   readonly readNanoHostTargetAsync?: (
     targetId: string,
     signal?: AbortSignal
-  ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
+  ) => Promise<NanoHostRuntimeTargetReadResult>;
   readonly nanoHostEnrollment?: {
     readonly storage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
     readonly commitEnroll: NanoHostAdministratorEnroll;
@@ -232,20 +251,31 @@ export function createNanoHostOperationImplementations({
     if (!coreDb || administratorTransport?.storage.state !== 'ready')
       return unavailableNanoHostTransportStorage();
     const storage = administratorTransport.storage.value;
-    if ((await storage.owner.readSnapshot('nanohost.available', [])).state !== 'ready')
+    const dataRoot = storage.dataRoot ?? coreDb.dataRoot;
+    if (!(await isNanoHostStorageAvailableOffMain(dataRoot)))
       return unavailableNanoHostTransportStorage();
     // Only the submit method belongs in the frozen rotation input. Storage holds live owner handles.
     const writer = { submit: administratorTransport.submit.bind(administratorTransport) };
-    return { storage, writer };
+    return { storage, writer, dataRoot };
+  }
+
+  async function requireDeploymentAdminOffMain(actor: Actor): Promise<void> {
+    if (!coreDb) return unavailableNanoHostTransportStorage();
+    const verified = await verifyCurrentDeploymentAdminOffMain(coreDb.dataRoot, actor);
+    if (!verified.isDeploymentAdministrator) {
+      const refusal = NANOHOST_TRANSPORT_ADMIN_REFUSAL;
+      throw new OperationError(refusal.code, refusal.message, refusal.status);
+    }
   }
 
   async function readToken(storage: AdmittedNanoHostTransportStorage, tokenId: string) {
-    const result = await storage.owner.readSnapshot('nanohost.transport-token', {
-      mode: 'by-id',
-      tokenId,
-    });
-    if (result.state !== 'ready') return unavailableNanoHostTransportStorage();
-    return result.value;
+    const dataRoot = storage.dataRoot ?? coreDb?.dataRoot;
+    if (!dataRoot) return unavailableNanoHostTransportStorage();
+    try {
+      return await getNanoHostTransportTokenOffMain(dataRoot, tokenId);
+    } catch {
+      return unavailableNanoHostTransportStorage();
+    }
   }
 
   /** Returns the configured NanoHost deployment or a fail-closed response. */
@@ -282,11 +312,14 @@ export function createNanoHostOperationImplementations({
     storage: AdmittedNanoHostTransportStorage,
     record: NanoHostTransportTokenRecord
   ): Promise<number> {
-    const snapshot = await storage.owner.readSnapshot('nanohost.transport-delivery', [
-      record.tokenId,
-    ]);
-    if (snapshot.state !== 'ready') return unavailableNanoHostTransportStorage();
-    const current = snapshot.value;
+    const dataRoot = storage.dataRoot ?? coreDb?.dataRoot;
+    if (!dataRoot) return unavailableNanoHostTransportStorage();
+    let current: Awaited<ReturnType<typeof getNanoHostTransportDeliveryOffMain>>;
+    try {
+      current = await getNanoHostTransportDeliveryOffMain(dataRoot, record.tokenId);
+    } catch {
+      return unavailableNanoHostTransportStorage();
+    }
     if (
       !current ||
       current.token.ownerNanoHostIdentityId !== record.ownerNanoHostIdentityId ||
@@ -341,9 +374,9 @@ export function createNanoHostOperationImplementations({
   ): Promise<ReturnType<typeof deliverNanoHostTransportTokenToNamedSlot>> {
     try {
       await context.recheckAdmission?.();
-      requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+      await requireDeploymentAdminOffMain(publicOperationActor(context));
       const issuanceGeneration = await currentDeliveryGeneration(storage, issued.record);
-      requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+      await requireDeploymentAdminOffMain(publicOperationActor(context));
       return deliverNanoHostTransportTokenToNamedSlot({
         deploymentId: options.deploymentId,
         identityId: options.identityId,
@@ -377,14 +410,20 @@ export function createNanoHostOperationImplementations({
           409
         );
       context.signal?.throwIfAborted();
-      const existingIdentity = await storage.value.owner.readSnapshot(
-        'nanohost.transport-identity',
-        [config.identityId, deploymentId],
-        context.signal
-      );
+      const dataRoot = storage.value.dataRoot ?? coreDb.dataRoot;
+      let existingIdentity: Awaited<ReturnType<typeof getNanoHostTransportIdentityOffMain>>;
+      try {
+        existingIdentity = await getNanoHostTransportIdentityOffMain(
+          dataRoot,
+          config.identityId,
+          deploymentId,
+          { ...(context.signal ? { signal: context.signal } : {}) }
+        );
+      } catch {
+        return unavailableNanoHostTransportStorage();
+      }
       context.signal?.throwIfAborted();
-      if (existingIdentity.state !== 'ready') return unavailableNanoHostTransportStorage();
-      if (existingIdentity.value)
+      if (existingIdentity?.status === 'active')
         return failure(
           'Configured NanoHost identity is already enrolled.',
           'nanohost_already_enrolled',
@@ -410,7 +449,7 @@ export function createNanoHostOperationImplementations({
 
         try {
           await context.recheckAdmission?.();
-          requireCurrentDeploymentAdmin(coreDb, requestActor);
+          await requireDeploymentAdminOffMain(requestActor);
           if (readNanoHostCredentialSlotTokenId(sink) !== tokenId)
             throw new Error('NanoHost enrollment slot changed before persistence.');
         } catch (error) {
@@ -475,15 +514,30 @@ export function createNanoHostOperationImplementations({
       context?: AdmittedOperationContext
     ) => {
       context?.signal?.throwIfAborted();
+      const readSnapshot =
+        readNanoHostTargetAsync !== undefined
+          ? (targetId: string) => readNanoHostTargetAsync(targetId, context?.signal)
+          : coreDb
+            ? async (targetId: string): Promise<NanoHostRuntimeTargetReadResult> => {
+                try {
+                  const target = await readNanoHostRuntimeTargetOffMain(coreDb.dataRoot, targetId, {
+                    ...(context?.signal ? { signal: context.signal } : {}),
+                  });
+                  return target === null
+                    ? { state: 'proved-absent' }
+                    : { state: 'value', value: target };
+                } catch (error) {
+                  return {
+                    state: 'unavailable',
+                    reason: error instanceof Error ? error.message : 'NanoHost target read failed.',
+                  };
+                }
+              }
+            : undefined;
       return readConfiguredNanoHostRuntimeTargetStatusAsync({
         mode,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
-        ...(readNanoHostTargetAsync
-          ? {
-              readSnapshot: (targetId: string) =>
-                readNanoHostTargetAsync(targetId, context?.signal),
-            }
-          : {}),
+        ...(readSnapshot ? { readSnapshot } : {}),
       }).then((observation) =>
         observation.ok
           ? observation.status
@@ -592,9 +646,9 @@ export function createNanoHostOperationImplementations({
         let slotResult: ReturnType<typeof deliverNanoHostTransportTokenToNamedSlot>;
         try {
           await context.recheckAdmission?.();
-          requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+          await requireDeploymentAdminOffMain(publicOperationActor(context));
           const issuanceGeneration = await currentDeliveryGeneration(storage, rotated.record);
-          requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+          await requireDeploymentAdminOffMain(publicOperationActor(context));
           if (configuredSlotForToken(config, input.tokenId) !== predecessorSlot)
             throw new Error('NanoHost predecessor slot changed before rotation delivery.');
           slotResult = deliverNanoHostTransportTokenToNamedSlot({
@@ -732,9 +786,15 @@ export function createNanoHostOperationImplementations({
       );
       await clearDecommissionedSlot(storage, config, 'A');
       await clearDecommissionedSlot(storage, config, 'B');
-      const tokens = await storage.owner.readSnapshot('nanohost.transport-tokens', {});
-      if (tokens.state !== 'ready') return unavailableNanoHostTransportStorage();
-      const retainedRecords = tokens.value.filter(
+      const dataRoot = storage.dataRoot ?? coreDb?.dataRoot;
+      if (!dataRoot) return unavailableNanoHostTransportStorage();
+      let allTokens: NanoHostTransportTokenRecord[];
+      try {
+        allTokens = await listNanoHostTransportTokensOffMain(dataRoot);
+      } catch {
+        return unavailableNanoHostTransportStorage();
+      }
+      const retainedRecords = allTokens.filter(
         (record) =>
           record.ownerNanoHostIdentityId === config.identityId &&
           record.deploymentId === config.deploymentId

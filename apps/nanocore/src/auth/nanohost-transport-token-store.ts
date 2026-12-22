@@ -1,13 +1,10 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
-import {
-  ControlStoreWorkerError,
-  getControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportInput,
@@ -17,6 +14,12 @@ import {
   nanoHostTransportAdminFacts,
   readNanoHostTransportTokenRecord,
 } from './nanohost-transport-codecs.js';
+import {
+  isNanoHostStorageAvailableOffMain,
+  mutateNanoHostTransportOffMain,
+  recordNanoHostTransportAuditOffMain,
+  verifyCurrentDeploymentAdminOffMain,
+} from './nanohost-transport-native.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
@@ -135,8 +138,10 @@ export async function prepareNanoHostTransportWriter(
 ): Promise<PreparedNanoHostTransportWriter> {
   if ('submit' in storage) return storage;
   if ('owner' in storage) {
-    if ((await storage.owner.readSnapshot('nanohost.available', [])).state !== 'ready')
+    const dataRoot = storage.dataRoot;
+    if (!dataRoot || !(await isNanoHostStorageAvailableOffMain(dataRoot))) {
       throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
     return {
       async submit(input) {
         const local = ControlNanoHostTransportInputSchema.parse(input);
@@ -144,34 +149,47 @@ export async function prepareNanoHostTransportWriter(
           local.kind === 'lifecycle-audit' ||
           local.kind === 'decommission-audit' ||
           ('actor' in local && local.actor)
-        )
+        ) {
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        return storage.owner.transport(local);
+        }
+        return mutateNanoHostTransportOffMain(dataRoot, local, { caller: CORE_CALLER });
       },
     };
   }
   const coreDb = storage;
-  if (!coreDb.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-  const client = getControlStoreWorkerClient();
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  await client.open({
-    database,
-    path: scope.path,
-    create: false,
-    initialize: 'core',
-    dataRoot: coreDb.dataRoot,
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  if (!coreDb.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-  return { submit: (input) => client.nanoHostTransport(database, input) };
+  if (!(await isNanoHostStorageAvailableOffMain(coreDb.dataRoot))) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  return {
+    async submit(input) {
+      const parsed = ControlNanoHostTransportInputSchema.parse(input);
+      if (parsed.kind === 'lifecycle-audit' || parsed.kind === 'decommission-audit') {
+        await recordNanoHostTransportAuditOffMain(coreDb.dataRoot, parsed);
+        return { kind: 'audit' };
+      }
+      let caller: StorageCaller = CORE_CALLER;
+      if ('actor' in parsed && parsed.actor) {
+        const verified = await verifyCurrentDeploymentAdminOffMain(
+          coreDb.dataRoot,
+          parsed.actor as Actor
+        );
+        caller = {
+          kind: 'user',
+          userId: verified.actorUserId || parsed.actor.userId,
+          isDeploymentAdministrator: verified.isDeploymentAdministrator,
+        };
+      }
+      return mutateNanoHostTransportOffMain(coreDb.dataRoot, parsed, { caller });
+    },
+  };
 }
 
 /** Reads the existing storage certainty before a public error projection can hide its cause. */
 export function nanoHostTransportCommitState(error: unknown) {
-  const original = error instanceof OperationError ? error.cause : error;
-  return original instanceof ControlStoreWorkerError ? original.commit : undefined;
+  const original: unknown = error instanceof OperationError ? error.cause : error;
+  if (original instanceof ControlStoreWorkerError) return original.commit;
+  if (error instanceof OperationError) return 'not-committed' as const;
+  return undefined;
 }
 
 /** Projects only existing current-admin facts; trusted callers and cleanup omit this argument. */
@@ -447,6 +465,14 @@ export async function recordNanoHostTransportAudit(
   writer: CoreDb | PreparedNanoHostTransportWriter,
   input: Extract<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>
 ): Promise<void> {
+  if ('dataRoot' in writer) {
+    const parsed = ControlNanoHostTransportInputSchema.parse(input);
+    if (parsed.kind !== 'lifecycle-audit' && parsed.kind !== 'decommission-audit') {
+      throw new Error('NanoHost transport audit input has an unexpected form.');
+    }
+    await recordNanoHostTransportAuditOffMain(writer.dataRoot, parsed);
+    return;
+  }
   nativeResult(await commitNanoHostTransportStage(writer, input), 'audit');
 }
 

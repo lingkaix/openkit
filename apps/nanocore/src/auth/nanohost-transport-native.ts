@@ -1,358 +1,396 @@
 import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { recordServerAuditEvent } from '../audit-events.js';
-import { OperationError } from '../operation-error.js';
-import { assertControlProductWriter } from '../storage/control-product-writer.js';
-import type { CoreDb } from '../storage/db.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
-  DeploymentAdminRequiredError,
-  requireCurrentDeploymentAdmin,
-} from './access-token-store.js';
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from '../storage/core-write-operation-table.js';
+import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
+import {
+  authorizeServerCaller,
+  CORE_CALLER,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
+import { coreTarget, nanohostTarget } from '../storage/workspace-target.js';
+import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportInput,
+  ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
-  NANOHOST_TRANSPORT_ADMIN_REFUSAL,
+  ControlNanoHostTransportResultSchema,
   type NanoHostTransportTokenRow,
   nanoHostTransportAdminFacts,
+  readNanoHostTransportTokenRecord,
 } from './nanohost-transport-codecs.js';
 import {
   evaluateNanoHostTransportTokenUsability,
   NANOHOST_TRANSPORT_TOKEN_SCOPE,
   NANOHOST_TRANSPORT_TOKEN_TYPE,
 } from './nanohost-transport-token.js';
-import {
-  getNanoHostTransportTokenRecord,
-  type NanoHostTransportTokenRecord,
-  type VerifiedNanoHostTransportTokenRecord,
+import type {
+  NanoHostTransportTokenRecord,
+  VerifiedNanoHostTransportTokenRecord,
 } from './nanohost-transport-token-store.js';
 
 export { isNanoHostTransportAuditInput } from './nanohost-physical-connections.js';
 
-/** Counts all issuances for the selected identity and deployment in the delivery snapshot. */
-export function readNanoHostIssuanceGeneration(
-  sqlite: Database.Database,
-  token: NanoHostTransportTokenRecord
-): number {
-  const row = sqlite
-    .prepare(
-      'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
-    )
-    .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
-  return row.count;
+/** Verified deployment administrator decision obtained off-Main from Core before NanoHost mutation. */
+export interface HostsAdminAuthority {
+  readonly isDeploymentAdministrator: boolean;
+  readonly actorUserId: string;
+  readonly tokenId?: string | null | undefined;
 }
 
-/** Applies one original credential tuple or separate Audit stage in the existing native savepoint. */
-export function applyControlNanoHostTransport(
-  coreDb: CoreDb,
-  input: ControlNanoHostTransportInput,
-  native?: { readonly sqlite: Database.Database }
-): ControlNanoHostTransportResult {
-  assertControlProductWriter(coreDb.sqlite);
-  switch (input.kind) {
-    case 'lifecycle-audit':
-      recordNanoHostTransportLifecycleAuditEvent(
-        coreDb,
-        input.action,
-        input.record,
-        input.actorUserId,
-        native,
-        input.predecessor
-      );
-      return { kind: 'audit' };
-    case 'decommission-audit': {
-      recordServerAuditEvent({
-        action: 'nanohost.transport.decommission',
-        actor: { kind: 'user', id: input.actorUserId },
-        category: 'system',
-        coreDb,
-        outcome: 'succeeded',
-        resource: `nanohost-transport-identity:${input.identityId}`,
-        severity: 'info',
-        summary: `NanoHost ${input.identityId} decommissioned for deployment ${input.deploymentId}; newly revoked ${input.newlyRevokedCount} transport token${input.newlyRevokedCount === 1 ? '' : 's'}; retained lineage count=${input.retainedTokenCount}; lineage=${input.tokenLineage || 'none'}.`,
-      });
-      return { kind: 'audit' };
-    }
-    default:
-      if ('actor' in input && input.actor)
-        return applyNanoHostAdministratorTransport(coreDb.sqlite, coreDb, {
-          ...input,
-          actor: input.actor,
-        });
-      return applyNanoHostTransportMutation(coreDb.sqlite, input);
-  }
+/** Redacted NanoHost identity enrollment state read off-Main. */
+export interface NanoHostTransportIdentitySnapshot {
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly decommissionedAt: string | null;
 }
 
-type NanoHostAdministratorTransportInput = Extract<
+/** Redacted NanoHost token and issuance generation count read off-Main before sink delivery. */
+export interface NanoHostTransportDeliverySnapshot {
+  readonly token: NanoHostTransportTokenRecord;
+  readonly issuanceGeneration: number;
+}
+
+interface HostsAvailableInput {
+  readonly scope: 'nanohost';
+}
+
+interface GetTransportTokenInput {
+  readonly tokenId: string;
+}
+
+interface ListTransportTokensInput {
+  readonly scope: 'nanohost';
+}
+
+interface GetTransportIdentityInput {
+  readonly identityId: string;
+  readonly deploymentId: string;
+}
+
+interface GetTransportDeliveryInput {
+  readonly tokenId: string;
+}
+
+interface VerifyDeploymentAdminInput {
+  readonly actor: {
+    readonly kind: 'local' | 'session' | 'token';
+    readonly userId: string;
+    readonly tokenId?: string | undefined;
+    readonly adminTokenId?: string | undefined;
+    readonly tokenScope?: string | undefined;
+  };
+  readonly nowIso?: string | undefined;
+}
+
+interface VerifyDeploymentAdminResult {
+  readonly authorized: boolean;
+  readonly userId: string;
+  readonly tokenId: string | null;
+}
+
+type NanoHostLocalMutationInput = Exclude<
   ControlNanoHostTransportInput,
-  { kind: 'issue' | 'enroll' | 'rotate' | 'revoke' | 'abort' | 'cutover' | 'decommission' }
-> & {
-  readonly actor: NonNullable<Extract<ControlNanoHostTransportInput, { kind: 'enroll' }>['actor']>;
-};
+  { readonly kind: 'lifecycle-audit' | 'decommission-audit' }
+>;
 
-/** Rechecks the original Administrator on the pinned Core peer, then uses the Native Token tuple. */
-export function applyNanoHostAdministratorTransport(
-  sqlite: Database.Database,
-  coreDb: CoreDb,
-  input: NanoHostAdministratorTransportInput
-): ControlNanoHostTransportResult {
-  return applyNanoHostTransportMutation(sqlite, input, coreDb);
+type NanoHostAuditMutationInput = Extract<
+  ControlNanoHostTransportInput,
+  { readonly kind: 'lifecycle-audit' | 'decommission-audit' }
+>;
+
+interface MutateNanoHostTransportPayload {
+  readonly command: NanoHostLocalMutationInput;
+  readonly caller: StorageCaller;
 }
 
-function requireNanoHostTransportAdministrator(
-  coreDb: CoreDb,
-  input: Exclude<
-    ControlNanoHostTransportInput,
-    { kind: 'verify' | 'lifecycle-audit' | 'decommission-audit' }
-  >
-): void {
-  try {
-    requireCurrentDeploymentAdmin(
-      coreDb,
-      input.actor ? nanoHostTransportAdminFacts(input.actor) : undefined,
-      'record' in input ? input.record.now : input.now
-    );
-  } catch (error) {
-    if (!(error instanceof DeploymentAdminRequiredError)) throw error;
-    const refusal = NANOHOST_TRANSPORT_ADMIN_REFUSAL;
-    throw new OperationError(refusal.code, refusal.message, refusal.status, { cause: error });
+function assertObjectRecord(value: unknown, check: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Hosts',
+      check,
+      stage: 'validate',
+    });
   }
+  return value as Record<string, unknown>;
 }
 
-/** An administrator stage checks its pinned Core peer inside the Native Token transaction. */
-export function applyNanoHostTransportMutation(
-  sqlite: Database.Database,
-  input: Exclude<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>,
-  coreDb?: CoreDb
-): ControlNanoHostTransportResult {
-  assertControlProductWriter(sqlite);
-  if (coreDb && input.kind !== 'verify') requireNanoHostTransportAdministrator(coreDb, input);
-  else if ('actor' in input && input.actor) throw new DeploymentAdminRequiredError();
-  switch (input.kind) {
-    case 'issue':
-      return { kind: 'record', record: createNanoHostTransportTokenRecord(sqlite, input.record) };
-    case 'enroll':
-      return { kind: 'record', record: enrollNanoHostTransportIdentity(sqlite, input.record) };
-    case 'verify':
-      return {
-        kind: 'record',
-        record: verifyNanoHostTransportTokenRecord(sqlite, input.tokenHash, input),
-      };
-    case 'revoke':
-      return {
-        kind: 'record',
-        record: revokeNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
-      };
-    case 'cutover':
-      return {
-        kind: 'record',
-        record: completeNanoHostTransportTokenCutover(sqlite, input.tokenId, input),
-      };
-    case 'rotate':
-      return {
-        kind: 'rotation',
-        result: rotateNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
-      };
-    case 'abort':
-      return { kind: 'abort', result: abortNanoHostTransportTokenRotation(sqlite, input) };
-    case 'decommission': {
-      const records = decommissionNanoHostTransportTokens(sqlite, input.identityId, input);
-      decommissionNanoHostIntegrationIdentity(sqlite, input.identityId, input.deploymentId, input);
-      return { kind: 'decommission', records };
-    }
+function assertNonEmptyString(value: unknown, check: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Hosts',
+      check,
+      stage: 'validate',
+    });
   }
+  return value;
 }
 
-function createNanoHostTransportTokenRecord(
-  sqlite: Database.Database,
-  input: Extract<ControlNanoHostTransportInput, { kind: 'issue' }>['record']
-): NanoHostTransportTokenRecord {
-  if (
-    !isNanoHostTransportIdentityActive(sqlite, input.ownerNanoHostIdentityId, input.deploymentId)
-  ) {
-    throw new Error(
-      'NanoHost transport token issuance requires the exact active identity and deployment pair.'
-    );
-  }
-
-  const tokenId = input.tokenId;
-  const now = (input.now ?? new Date()).toISOString();
-
-  sqlite
-    .prepare(
-      `INSERT INTO nanohost_transport_tokens (
-        token_id,
-        token_hash,
-        owner_nanohost_identity_id,
-        token_type,
-        scope,
-        deployment_id,
-        status,
-        issued_at,
-        expires_at,
-        predecessor_token_id,
-        responsible_server_admin_actor_id
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
-    )
-    .run(
-      tokenId,
-      input.tokenHash,
-      input.ownerNanoHostIdentityId,
-      NANOHOST_TRANSPORT_TOKEN_TYPE,
-      NANOHOST_TRANSPORT_TOKEN_SCOPE,
-      input.deploymentId,
-      now,
-      input.expiresAt,
-      input.predecessorTokenId ?? null,
-      input.responsibleServerAdminActorId
-    );
-
-  const record = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
-  if (!record) {
-    throw new Error(`NanoHost transport token record was not created: ${tokenId}`);
-  }
-
-  return record;
-}
-
-function enrollNanoHostTransportIdentity(
-  sqlite: Database.Database,
-  input: Extract<ControlNanoHostTransportInput, { kind: 'enroll' }>['record']
-): NanoHostTransportTokenRecord {
-  // The Native writer admits this tuple only inside its transaction.
-  const db = drizzle(sqlite);
-  const { ownerNanoHostIdentityId, deploymentId } = input;
-  const exact = db.get<{ status: string }>(sql`
-    SELECT status FROM nanohost_integration_identities
-    WHERE identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}`);
-  if (!exact) {
-    const history = db.get(sql`
-      SELECT 1 FROM nanohost_transport_tokens
-      WHERE owner_nanohost_identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}
-      LIMIT 1`);
-    if (history) {
-      throw new Error(
-        'NanoHost enrollment conflicts with retained token history for this identity and deployment.'
-      );
-    }
-    const now = (input.now ?? new Date()).toISOString();
-    db.run(sql`
-      INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
-      VALUES (${ownerNanoHostIdentityId}, ${deploymentId}, 'active', ${now})`);
-    return createNanoHostTransportTokenRecord(sqlite, input);
-  }
-
-  if (exact.status === 'active') {
-    throw new Error('Configured NanoHost identity is already enrolled.');
-  }
-  if (exact.status !== 'decommissioned') {
-    throw new Error(
-      'NanoHost enrollment requires the exact decommissioned identity and deployment pair.'
-    );
-  }
-
-  const reactivated = db.run(sql`
-    UPDATE nanohost_integration_identities
-    SET status = 'active', decommissioned_at = NULL
-    WHERE identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}
-      AND status = 'decommissioned'`);
-  if (reactivated.changes !== 1) {
-    throw new Error('NanoHost enrollment could not reactivate the exact decommissioned identity.');
-  }
-
-  return createNanoHostTransportTokenRecord(sqlite, input);
-}
-
-function isNanoHostTransportIdentityActive(
-  sqlite: Database.Database,
-  identityId: string,
-  deploymentId: string
-): boolean {
-  return Boolean(
-    sqlite
-      .prepare(
-        `SELECT 1 FROM nanohost_integration_identities
-         WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
-      )
-      .get(identityId, deploymentId)
+function selectTokenRowInTx(
+  tx: StorageReadTx,
+  tokenId: string
+): Omit<NanoHostTransportTokenRow, 'token_hash'> | undefined {
+  return tx.get<Omit<NanoHostTransportTokenRow, 'token_hash'>>(
+    `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
+            status, issued_at, expires_at, revoked_at, predecessor_token_id,
+            rotation_overlap_expires_at, responsible_server_admin_actor_id,
+            last_used_at, last_used_channel, last_used_source
+     FROM nanohost_transport_tokens
+     WHERE token_id = ?`,
+    tokenId
   );
 }
 
-function verifyNanoHostTransportTokenRecord(
-  sqlite: Database.Database,
-  expectedHash: string,
-  options: {
-    channel?: string | undefined;
-    now?: Date | undefined;
-    source?: string | undefined;
-  } = {}
-): VerifiedNanoHostTransportTokenRecord | null {
-  const row = sqlite
-    .prepare('SELECT * FROM nanohost_transport_tokens WHERE token_hash = ?')
-    .get(expectedHash) as NanoHostTransportTokenRow | undefined;
+function getTokenRecordInTx(
+  tx: StorageReadTx,
+  tokenId: string
+): NanoHostTransportTokenRecord | null {
+  const row = selectTokenRowInTx(tx, tokenId);
+  return row ? readNanoHostTransportTokenRecord(row) : null;
+}
 
-  if (!row || row.token_hash !== expectedHash) {
-    return null;
+function isIdentityActiveInTx(
+  tx: StorageReadTx,
+  identityId: string,
+  deploymentId: string
+): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM nanohost_integration_identities
+       WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`,
+      identityId,
+      deploymentId
+    ) !== undefined
+  );
+}
+
+function countIssuanceGenerationInTx(
+  tx: StorageReadTx,
+  ownerNanoHostIdentityId: string,
+  deploymentId: string
+): number {
+  const row = tx.get<{ readonly count: number }>(
+    `SELECT COUNT(*) AS count FROM nanohost_transport_tokens
+     WHERE owner_nanohost_identity_id = ? AND deployment_id = ?`,
+    ownerNanoHostIdentityId,
+    deploymentId
+  );
+  return row?.count ?? 0;
+}
+
+/** Counts all issuances for the selected identity and deployment in the delivery snapshot. */
+export function readNanoHostIssuanceGeneration(
+  sqliteOrTx: Database.Database | StorageReadTx,
+  token: NanoHostTransportTokenRecord
+): number {
+  if ('prepare' in sqliteOrTx) {
+    const row = sqliteOrTx
+      .prepare(
+        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+      )
+      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+    return row.count;
+  }
+  return countIssuanceGenerationInTx(sqliteOrTx, token.ownerNanoHostIdentityId, token.deploymentId);
+}
+
+function createTokenInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'issue' }>['record'],
+  nowIso: string
+): NanoHostTransportTokenRecord {
+  if (!isIdentityActiveInTx(tx, input.ownerNanoHostIdentityId, input.deploymentId)) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'active-identity',
+      stage: 'execute',
+    });
+  }
+  const issuedAt = input.now ? input.now.toISOString() : nowIso;
+  tx.run(
+    `INSERT INTO nanohost_transport_tokens (
+      token_id,
+      token_hash,
+      owner_nanohost_identity_id,
+      token_type,
+      scope,
+      deployment_id,
+      status,
+      issued_at,
+      expires_at,
+      predecessor_token_id,
+      responsible_server_admin_actor_id
+    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+    input.tokenId,
+    input.tokenHash,
+    input.ownerNanoHostIdentityId,
+    NANOHOST_TRANSPORT_TOKEN_TYPE,
+    NANOHOST_TRANSPORT_TOKEN_SCOPE,
+    input.deploymentId,
+    issuedAt,
+    input.expiresAt,
+    input.predecessorTokenId ?? null,
+    input.responsibleServerAdminActorId
+  );
+  const record = getTokenRecordInTx(tx, input.tokenId);
+  if (!record) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'token-created',
+      stage: 'execute',
+    });
+  }
+  return record;
+}
+
+function enrollIdentityInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'enroll' }>['record'],
+  nowIso: string
+): NanoHostTransportTokenRecord {
+  const { ownerNanoHostIdentityId, deploymentId } = input;
+  const exact = tx.get<{ readonly status: string }>(
+    `SELECT status FROM nanohost_integration_identities
+     WHERE identity_id = ? AND deployment_id = ?`,
+    ownerNanoHostIdentityId,
+    deploymentId
+  );
+  if (!exact) {
+    const history = tx.get(
+      `SELECT 1 FROM nanohost_transport_tokens
+       WHERE owner_nanohost_identity_id = ? AND deployment_id = ?
+       LIMIT 1`,
+      ownerNanoHostIdentityId,
+      deploymentId
+    );
+    if (history) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Hosts',
+        check: 'enroll-history-conflict',
+        stage: 'execute',
+      });
+    }
+    const createdAt = input.now ? input.now.toISOString() : nowIso;
+    tx.run(
+      `INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
+       VALUES (?, ?, 'active', ?)`,
+      ownerNanoHostIdentityId,
+      deploymentId,
+      createdAt
+    );
+    return createTokenInTx(tx, input, nowIso);
   }
 
+  if (exact.status === 'active' || exact.status !== 'decommissioned') {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'enroll-status',
+      stage: 'execute',
+    });
+  }
+
+  const reactivated = tx.run(
+    `UPDATE nanohost_integration_identities
+     SET status = 'active', decommissioned_at = NULL
+     WHERE identity_id = ? AND deployment_id = ? AND status = 'decommissioned'`,
+    ownerNanoHostIdentityId,
+    deploymentId
+  );
+  if (reactivated.changes !== 1) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'enroll-reactivate',
+      stage: 'execute',
+    });
+  }
+  return createTokenInTx(tx, input, nowIso);
+}
+
+function verifyTokenInTx(
+  tx: StorageWriteTx,
+  expectedHash: string,
+  options: {
+    readonly channel?: string | undefined;
+    readonly now?: Date | undefined;
+    readonly source?: string | undefined;
+  },
+  nowIso: string
+): VerifiedNanoHostTransportTokenRecord | null {
+  const row = tx.get<NanoHostTransportTokenRow>(
+    `SELECT token_id, token_hash, owner_nanohost_identity_id, token_type, scope, deployment_id,
+            status, issued_at, expires_at, revoked_at, predecessor_token_id,
+            rotation_overlap_expires_at, responsible_server_admin_actor_id,
+            last_used_at, last_used_channel, last_used_source
+     FROM nanohost_transport_tokens
+     WHERE token_hash = ?`,
+    expectedHash
+  );
+  if (!row || row.token_hash !== expectedHash) return null;
   if (
     row.token_type !== NANOHOST_TRANSPORT_TOKEN_TYPE ||
     row.scope !== NANOHOST_TRANSPORT_TOKEN_SCOPE ||
-    !isNanoHostTransportIdentityActive(sqlite, row.owner_nanohost_identity_id, row.deployment_id)
+    !isIdentityActiveInTx(tx, row.owner_nanohost_identity_id, row.deployment_id)
   ) {
     return null;
   }
-
+  const nowDate = options.now ?? new Date(nowIso);
   const usability = evaluateNanoHostTransportTokenUsability(
     {
       expiresAt: row.expires_at,
       rotationOverlapExpiresAt: row.rotation_overlap_expires_at,
       status: row.status,
     },
-    options.now
+    nowDate
   );
+  if (!usability.usable) return null;
 
-  if (!usability.usable) {
-    return null;
-  }
-
-  const lastUsedAt = (options.now ?? new Date()).toISOString();
-  sqlite
-    .prepare(
-      `UPDATE nanohost_transport_tokens
-       SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
-       WHERE token_id = ?`
-    )
-    .run(lastUsedAt, options.channel ?? null, options.source ?? null, row.token_id);
-
-  return getNanoHostTransportTokenRecord({ sqlite }, row.token_id);
+  const lastUsedAt = nowDate.toISOString();
+  tx.run(
+    `UPDATE nanohost_transport_tokens
+     SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
+     WHERE token_id = ?`,
+    lastUsedAt,
+    options.channel ?? null,
+    options.source ?? null,
+    row.token_id
+  );
+  return getTokenRecordInTx(tx, row.token_id);
 }
 
-function revokeNanoHostTransportTokenRecord(
-  sqlite: Database.Database,
+function revokeTokenInTx(
+  tx: StorageWriteTx,
   tokenId: string,
-  options: { now?: Date | undefined } = {}
+  nowIso: string
 ): NanoHostTransportTokenRecord | null {
-  const now = (options.now ?? new Date()).toISOString();
-  sqlite
-    .prepare(
-      `UPDATE nanohost_transport_tokens
-       SET status = 'revoked', revoked_at = ?
-       WHERE token_id = ? AND status != 'revoked'`
-    )
-    .run(now, tokenId);
-
-  return getNanoHostTransportTokenRecord({ sqlite }, tokenId);
+  tx.run(
+    `UPDATE nanohost_transport_tokens
+     SET status = 'revoked', revoked_at = ?
+     WHERE token_id = ? AND status != 'revoked'`,
+    nowIso,
+    tokenId
+  );
+  return getTokenRecordInTx(tx, tokenId);
 }
 
-function rotateNanoHostTransportTokenRecord(
-  sqlite: Database.Database,
-  tokenId: string,
-  input: Extract<ControlNanoHostTransportInput, { kind: 'rotate' }>
-): { record: NanoHostTransportTokenRecord; rotatedRecord: NanoHostTransportTokenRecord } | null {
-  const current = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
-  const now = input.now ?? new Date();
-
+function rotateTokenInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'rotate' }>,
+  nowIso: string
+): {
+  readonly record: NanoHostTransportTokenRecord;
+  readonly rotatedRecord: NanoHostTransportTokenRecord;
+} | null {
+  const current = getTokenRecordInTx(tx, input.tokenId);
+  const nowDate = input.now ?? new Date(nowIso);
   if (
     !current ||
     current.status !== 'active' ||
@@ -362,197 +400,684 @@ function rotateNanoHostTransportTokenRecord(
         rotationOverlapExpiresAt: current.rotationOverlapExpiresAt,
         status: current.status,
       },
-      now
+      nowDate
     ).usable
   ) {
     return null;
   }
-
-  const overlapExpiresAt = new Date(now.getTime() + input.overlapSeconds * 1000).toISOString();
-  const rotate = sqlite.transaction(() => {
-    sqlite
-      .prepare(
-        `UPDATE nanohost_transport_tokens
-         SET status = 'rotated', rotation_overlap_expires_at = ?
-         WHERE token_id = ?`
-      )
-      .run(overlapExpiresAt, tokenId);
-
-    const record = createNanoHostTransportTokenRecord(sqlite, {
+  const overlapExpiresAt = new Date(nowDate.getTime() + input.overlapSeconds * 1000).toISOString();
+  tx.run(
+    `UPDATE nanohost_transport_tokens
+     SET status = 'rotated', rotation_overlap_expires_at = ?
+     WHERE token_id = ?`,
+    overlapExpiresAt,
+    input.tokenId
+  );
+  const record = createTokenInTx(
+    tx,
+    {
       tokenId: input.successorTokenId,
       tokenHash: input.successorTokenHash,
       deploymentId: current.deploymentId,
       expiresAt: current.expiresAt,
-      now,
+      now: nowDate,
       ownerNanoHostIdentityId: current.ownerNanoHostIdentityId,
       predecessorTokenId: current.tokenId,
       responsibleServerAdminActorId: current.responsibleServerAdminActorId,
+    },
+    nowIso
+  );
+  const rotatedRecord = getTokenRecordInTx(tx, input.tokenId);
+  if (!rotatedRecord) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'rotate-readback',
+      stage: 'execute',
     });
-    const rotatedRecord = getNanoHostTransportTokenRecord({ sqlite }, tokenId);
-
-    if (!rotatedRecord) {
-      throw new Error(`NanoHost transport token record was not rotated: ${tokenId}`);
-    }
-
-    return { record, rotatedRecord };
-  });
-
-  return rotate();
+  }
+  return { record, rotatedRecord };
 }
 
-function decommissionNanoHostTransportTokens(
-  sqlite: Database.Database,
-  ownerNanoHostIdentityId: string,
-  options: { now?: Date | undefined } = {}
-): NanoHostTransportTokenRecord[] {
-  const now = (options.now ?? new Date()).toISOString();
-  const rows = sqlite
-    .prepare(
-      `SELECT token_id FROM nanohost_transport_tokens
-       WHERE owner_nanohost_identity_id = ? AND status != 'revoked'`
-    )
-    .all(ownerNanoHostIdentityId) as Array<{ token_id: string }>;
+function completeCutoverInTx(
+  tx: StorageWriteTx,
+  tokenId: string,
+  nowIso: string
+): NanoHostTransportTokenRecord | null {
+  const current = getTokenRecordInTx(tx, tokenId);
+  if (!current) return null;
+  tx.run(
+    `UPDATE nanohost_transport_tokens
+     SET status = 'rotated', rotation_overlap_expires_at = ?
+     WHERE token_id = ? AND status != 'revoked'`,
+    nowIso,
+    tokenId
+  );
+  return getTokenRecordInTx(tx, tokenId);
+}
 
+function abortRotationInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'abort' }>,
+  nowIso: string
+): {
+  readonly predecessor: NanoHostTransportTokenRecord;
+  readonly successor: NanoHostTransportTokenRecord;
+} | null {
+  const predecessor = getTokenRecordInTx(tx, input.predecessorTokenId);
+  const successor = getTokenRecordInTx(tx, input.successorTokenId);
+  if (!predecessor || !successor) return null;
+
+  const atIso = input.now ? input.now.toISOString() : nowIso;
+  revokeTokenInTx(tx, input.successorTokenId, atIso);
+  tx.run(
+    `UPDATE nanohost_transport_tokens
+     SET status = 'active', rotation_overlap_expires_at = NULL, revoked_at = NULL
+     WHERE token_id = ? AND status = 'rotated' AND revoked_at IS NULL`,
+    input.predecessorTokenId
+  );
+  const restored = getTokenRecordInTx(tx, input.predecessorTokenId);
+  const revokedSuccessor = getTokenRecordInTx(tx, input.successorTokenId);
+  if (!restored || !revokedSuccessor) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'abort-readback',
+      stage: 'execute',
+    });
+  }
+  return { predecessor: restored, successor: revokedSuccessor };
+}
+
+function decommissionInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'decommission' }>,
+  nowIso: string
+): NanoHostTransportTokenRecord[] {
+  const atIso = input.now ? input.now.toISOString() : nowIso;
+  const rows = tx.all<{ readonly token_id: string }>(
+    `SELECT token_id FROM nanohost_transport_tokens
+     WHERE owner_nanohost_identity_id = ? AND status != 'revoked'`,
+    input.identityId
+  );
   const revoked: NanoHostTransportTokenRecord[] = [];
   for (const row of rows) {
-    const record = revokeNanoHostTransportTokenRecord(sqlite, row.token_id, {
-      now: new Date(now),
-    });
-    if (record) {
-      revoked.push(record);
-    }
+    const rec = revokeTokenInTx(tx, row.token_id, atIso);
+    if (rec) revoked.push(rec);
   }
-
+  const updated = tx.run(
+    `UPDATE nanohost_integration_identities
+     SET status = 'decommissioned', decommissioned_at = ?
+     WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`,
+    atIso,
+    input.identityId,
+    input.deploymentId
+  );
+  if (updated.changes !== 1) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Hosts',
+      check: 'decommission-identity',
+      stage: 'execute',
+    });
+  }
   return revoked;
 }
 
-function decommissionNanoHostIntegrationIdentity(
-  sqlite: Database.Database,
+function isCoreAccessTokenUsable(
+  row: {
+    readonly status: string;
+    readonly expires_at: string;
+    readonly rotated_grace_expires_at: string | null;
+  },
+  nowMs: number
+): boolean {
+  if (row.status === 'revoked' || row.status === 'expired') return false;
+  const expiresMs = Date.parse(row.expires_at);
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return false;
+  if (row.status === 'rotated') {
+    const graceMs = row.rotated_grace_expires_at ? Date.parse(row.rotated_grace_expires_at) : 0;
+    return Number.isFinite(graceMs) && graceMs > nowMs;
+  }
+  return row.status === 'active';
+}
+
+function verifyDeploymentAdminInCoreTx(
+  tx: StorageReadTx,
+  input: VerifyDeploymentAdminInput
+): VerifyDeploymentAdminResult {
+  const { actor } = input;
+  const user = tx.get<{ readonly status: string }>(
+    `SELECT status FROM users WHERE id = ?`,
+    actor.userId
+  );
+  if (!user || user.status !== 'active') {
+    return { authorized: false, userId: actor.userId, tokenId: null };
+  }
+  if (actor.kind === 'local') {
+    return { authorized: true, userId: actor.userId, tokenId: null };
+  }
+  const nowMs = input.nowIso ? Date.parse(input.nowIso) : Date.now();
+  if (!Number.isFinite(nowMs)) {
+    return { authorized: false, userId: actor.userId, tokenId: null };
+  }
+  if (actor.kind === 'session') {
+    if (!actor.adminTokenId) {
+      return { authorized: false, userId: actor.userId, tokenId: null };
+    }
+    const tokens = tx.all<{
+      readonly token_id: string;
+      readonly status: string;
+      readonly expires_at: string;
+      readonly rotated_grace_expires_at: string | null;
+    }>(
+      `SELECT token_id, status, expires_at, rotated_grace_expires_at
+       FROM openkit_access_tokens
+       WHERE owner_user_id = ? AND scope = 'server-admin' AND status IN ('active', 'rotated')
+       ORDER BY issued_at DESC, token_id DESC`,
+      actor.userId
+    );
+    const usable = tokens.filter((row) => isCoreAccessTokenUsable(row, nowMs));
+    if (usable.length === 0) {
+      return { authorized: false, userId: actor.userId, tokenId: null };
+    }
+    return { authorized: true, userId: actor.userId, tokenId: usable[0]!.token_id };
+  }
+  if (!actor.tokenId || actor.tokenScope !== 'server-admin') {
+    return { authorized: false, userId: actor.userId, tokenId: null };
+  }
+  const row = tx.get<{
+    readonly token_id: string;
+    readonly owner_user_id: string;
+    readonly scope: string;
+    readonly status: string;
+    readonly expires_at: string;
+    readonly rotated_grace_expires_at: string | null;
+  }>(
+    `SELECT token_id, owner_user_id, scope, status, expires_at, rotated_grace_expires_at
+     FROM openkit_access_tokens
+     WHERE token_id = ?`,
+    actor.tokenId
+  );
+  if (
+    !row ||
+    row.owner_user_id !== actor.userId ||
+    row.scope !== 'server-admin' ||
+    !isCoreAccessTokenUsable(row, nowMs)
+  ) {
+    return { authorized: false, userId: actor.userId, tokenId: null };
+  }
+  return { authorized: true, userId: actor.userId, tokenId: row.token_id };
+}
+
+/** Sealed Hosts transport token and admin-check operations registered in `storage-operations/hosts.ts`. */
+export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hosts', {
+  available: {
+    kind: 'read',
+    op: 'hosts.available',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): HostsAvailableInput => {
+      assertObjectRecord(payload, 'hosts.available');
+      return { scope: 'nanohost' };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): boolean => value === true,
+    handler: (ctx): boolean => {
+      const present = new Set(
+        ctx.tx
+          .all<{ readonly name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+          .map((row) => row.name)
+      );
+      for (const table of nanoHostStoreDescriptor.requiredTables) {
+        if (!present.has(table)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Hosts',
+            check: 'required-tables',
+            stage: 'execute',
+          });
+        }
+      }
+      return true;
+    },
+  },
+
+  getToken: {
+    kind: 'read',
+    op: 'hosts.transport-token.get',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): GetTransportTokenInput => {
+      const obj = assertObjectRecord(payload, 'hosts.transport-token.get');
+      return { tokenId: assertNonEmptyString(obj.tokenId, 'tokenId') };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): NanoHostTransportTokenRecord | null => {
+      if (value === null) return null;
+      const obj = assertObjectRecord(value, 'token-record');
+      if ('tokenHash' in obj || 'token_hash' in obj || 'secret' in obj) {
+        throw new StorageOperationRefusalError('forbidden', {
+          owner: 'Hosts',
+          check: 'redacted-token',
+          stage: 'project',
+        });
+      }
+      return value as NanoHostTransportTokenRecord;
+    },
+    handler: (ctx, input: GetTransportTokenInput): NanoHostTransportTokenRecord | null =>
+      getTokenRecordInTx(ctx.tx, input.tokenId),
+  },
+
+  listTokens: {
+    kind: 'read',
+    op: 'hosts.transport-token.list',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): ListTransportTokensInput => {
+      assertObjectRecord(payload, 'hosts.transport-token.list');
+      return { scope: 'nanohost' };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): NanoHostTransportTokenRecord[] => {
+      if (!Array.isArray(value)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'token-list',
+          stage: 'project',
+        });
+      }
+      for (const item of value) {
+        const obj = assertObjectRecord(item, 'token-record');
+        if ('tokenHash' in obj || 'token_hash' in obj || 'secret' in obj) {
+          throw new StorageOperationRefusalError('forbidden', {
+            owner: 'Hosts',
+            check: 'redacted-token',
+            stage: 'project',
+          });
+        }
+      }
+      return value as NanoHostTransportTokenRecord[];
+    },
+    handler: (ctx): NanoHostTransportTokenRecord[] => {
+      const rows = ctx.tx.all<Omit<NanoHostTransportTokenRow, 'token_hash'>>(
+        `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
+                status, issued_at, expires_at, revoked_at, predecessor_token_id,
+                rotation_overlap_expires_at, responsible_server_admin_actor_id,
+                last_used_at, last_used_channel, last_used_source
+         FROM nanohost_transport_tokens
+         ORDER BY issued_at DESC, token_id DESC`
+      );
+      return rows.map(readNanoHostTransportTokenRecord);
+    },
+  },
+
+  getIdentity: {
+    kind: 'read',
+    op: 'hosts.transport-identity.get',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): GetTransportIdentityInput => {
+      const obj = assertObjectRecord(payload, 'hosts.transport-identity.get');
+      return {
+        identityId: assertNonEmptyString(obj.identityId, 'identityId'),
+        deploymentId: assertNonEmptyString(obj.deploymentId, 'deploymentId'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): NanoHostTransportIdentitySnapshot | null =>
+      value === null ? null : (value as NanoHostTransportIdentitySnapshot),
+    handler: (ctx, input: GetTransportIdentityInput): NanoHostTransportIdentitySnapshot | null => {
+      const row = ctx.tx.get<{
+        readonly identity_id: string;
+        readonly deployment_id: string;
+        readonly status: string;
+        readonly created_at: string;
+        readonly decommissioned_at: string | null;
+      }>(
+        `SELECT identity_id, deployment_id, status, created_at, decommissioned_at
+         FROM nanohost_integration_identities
+         WHERE identity_id = ? AND deployment_id = ?`,
+        input.identityId,
+        input.deploymentId
+      );
+      if (!row) return null;
+      return {
+        identityId: row.identity_id,
+        deploymentId: row.deployment_id,
+        status: row.status,
+        createdAt: row.created_at,
+        decommissionedAt: row.decommissioned_at,
+      };
+    },
+  },
+
+  getDelivery: {
+    kind: 'read',
+    op: 'hosts.transport-delivery.get',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): GetTransportDeliveryInput => {
+      const obj = assertObjectRecord(payload, 'hosts.transport-delivery.get');
+      return { tokenId: assertNonEmptyString(obj.tokenId, 'tokenId') };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): NanoHostTransportDeliverySnapshot | null =>
+      value === null ? null : (value as NanoHostTransportDeliverySnapshot),
+    handler: (ctx, input: GetTransportDeliveryInput): NanoHostTransportDeliverySnapshot | null => {
+      const token = getTokenRecordInTx(ctx.tx, input.tokenId);
+      if (!token) return null;
+      const issuanceGeneration = countIssuanceGenerationInTx(
+        ctx.tx,
+        token.ownerNanoHostIdentityId,
+        token.deploymentId
+      );
+      return { token, issuanceGeneration };
+    },
+  },
+
+  verifyAdmin: {
+    kind: 'read',
+    op: 'hosts.admin.verify',
+    families: ['core'],
+    validateInput: (payload: unknown): VerifyDeploymentAdminInput => {
+      const obj = assertObjectRecord(payload, 'hosts.admin.verify');
+      const actorObj = assertObjectRecord(obj.actor, 'actor');
+      const kind = actorObj.kind;
+      if (kind !== 'local' && kind !== 'session' && kind !== 'token') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'actor-kind',
+          stage: 'validate',
+        });
+      }
+      return {
+        actor: {
+          kind,
+          userId: assertNonEmptyString(actorObj.userId, 'actor.userId'),
+          ...(typeof actorObj.tokenId === 'string' ? { tokenId: actorObj.tokenId } : {}),
+          ...(typeof actorObj.adminTokenId === 'string'
+            ? { adminTokenId: actorObj.adminTokenId }
+            : {}),
+          ...(typeof actorObj.tokenScope === 'string' ? { tokenScope: actorObj.tokenScope } : {}),
+        },
+        ...(typeof obj.nowIso === 'string' ? { nowIso: obj.nowIso } : {}),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): VerifyDeploymentAdminResult => {
+      const obj = assertObjectRecord(value, 'admin-verify-result');
+      if (typeof obj.authorized !== 'boolean' || typeof obj.userId !== 'string') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'admin-verify-output',
+          stage: 'project',
+        });
+      }
+      return value as VerifyDeploymentAdminResult;
+    },
+    handler: (ctx, input: VerifyDeploymentAdminInput): VerifyDeploymentAdminResult =>
+      verifyDeploymentAdminInCoreTx(ctx.tx, input),
+  },
+
+  mutate: {
+    kind: 'write',
+    op: 'hosts.transport.mutate',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): MutateNanoHostTransportPayload => {
+      const obj = assertObjectRecord(payload, 'hosts.transport.mutate');
+      const parsed = ControlNanoHostTransportInputSchema.safeParse(obj.command);
+      if (
+        !parsed.success ||
+        parsed.data.kind === 'lifecycle-audit' ||
+        parsed.data.kind === 'decommission-audit'
+      ) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'transport-command',
+          stage: 'validate',
+        });
+      }
+      return {
+        command: parsed.data,
+        caller: parseStorageCaller(obj.caller),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (
+      _ctx,
+      input: MutateNanoHostTransportPayload
+    ): StorageAuthorityDecision<StorageCaller> => {
+      if (input.command.kind === 'verify') {
+        return { allowed: true, grant: input.caller };
+      }
+      if ('actor' in input.command && input.command.actor) {
+        if (
+          input.caller.kind !== 'user' ||
+          !input.caller.isDeploymentAdministrator ||
+          input.caller.userId !== input.command.actor.userId
+        ) {
+          return { allowed: false, refusal: 'deployment_admin_required' };
+        }
+        return { allowed: true, grant: input.caller };
+      }
+      return authorizeServerCaller(input.caller);
+    },
+    validateOutput: (value: unknown): ControlNanoHostTransportResult => {
+      const parsed = ControlNanoHostTransportResultSchema.safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'transport-output',
+          stage: 'project',
+        });
+      }
+      return parsed.data;
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: MutateNanoHostTransportPayload): ControlNanoHostTransportResult => {
+      const cmd = input.command;
+      switch (cmd.kind) {
+        case 'issue':
+          return { kind: 'record', record: createTokenInTx(ctx.tx, cmd.record, ctx.now) };
+        case 'enroll':
+          return { kind: 'record', record: enrollIdentityInTx(ctx.tx, cmd.record, ctx.now) };
+        case 'verify':
+          return {
+            kind: 'record',
+            record: verifyTokenInTx(ctx.tx, cmd.tokenHash, cmd, ctx.now),
+          };
+        case 'revoke':
+          return {
+            kind: 'record',
+            record: revokeTokenInTx(ctx.tx, cmd.tokenId, cmd.now ? cmd.now.toISOString() : ctx.now),
+          };
+        case 'cutover':
+          return {
+            kind: 'record',
+            record: completeCutoverInTx(
+              ctx.tx,
+              cmd.tokenId,
+              cmd.now ? cmd.now.toISOString() : ctx.now
+            ),
+          };
+        case 'rotate':
+          return { kind: 'rotation', result: rotateTokenInTx(ctx.tx, cmd, ctx.now) };
+        case 'abort':
+          return { kind: 'abort', result: abortRotationInTx(ctx.tx, cmd, ctx.now) };
+        case 'decommission':
+          return { kind: 'decommission', records: decommissionInTx(ctx.tx, cmd, ctx.now) };
+      }
+    },
+  },
+});
+
+/** Sealed operation tokens for Hosts transport storage. */
+export const hostsTransportStorageOps = hostsTransportStorageOperations.ops;
+
+// ---------------------------------------------------------------------------
+// Main-thread async helpers routing 100% off-Main through CoreStorageClient
+// ---------------------------------------------------------------------------
+
+/** Verifies current deployment administrator authority off-Main against `core.sqlite`. */
+export async function verifyCurrentDeploymentAdminOffMain(
+  dataRoot: string,
+  actor: Actor | undefined,
+  now?: Date,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<HostsAdminAuthority> {
+  if (!actor) {
+    return { isDeploymentAdministrator: false, actorUserId: '' };
+  }
+  const facts = nanoHostTransportAdminFacts(actor);
+  const result = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsTransportStorageOps.verifyAdmin,
+    {
+      actor: facts,
+      ...(now ? { nowIso: now.toISOString() } : {}),
+    },
+    options
+  );
+  return {
+    isDeploymentAdministrator: result.authorized,
+    actorUserId: result.userId,
+    tokenId: result.tokenId,
+  };
+}
+
+/** Verifies off-Main that the NanoHost extension database is open with all required tables. */
+export async function isNanoHostStorageAvailableOffMain(
+  dataRoot: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<boolean> {
+  try {
+    return await getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      hostsTransportStorageOps.available,
+      { scope: 'nanohost' },
+      options
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Reads one redacted NanoHost transport token off-Main. */
+export async function getNanoHostTransportTokenOffMain(
+  dataRoot: string,
+  tokenId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NanoHostTransportTokenRecord | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.getToken,
+    { tokenId },
+    options
+  );
+}
+
+/** Lists all redacted NanoHost transport tokens off-Main. */
+export async function listNanoHostTransportTokensOffMain(
+  dataRoot: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NanoHostTransportTokenRecord[]> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.listTokens,
+    { scope: 'nanohost' },
+    options
+  );
+}
+
+/** Reads NanoHost integration identity enrollment state off-Main. */
+export async function getNanoHostTransportIdentityOffMain(
+  dataRoot: string,
   identityId: string,
   deploymentId: string,
-  options: { now?: Date | undefined } = {}
-): void {
-  const updated = sqlite
-    .prepare(
-      `UPDATE nanohost_integration_identities
-       SET status = 'decommissioned', decommissioned_at = ?
-       WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
-    )
-    .run((options.now ?? new Date()).toISOString(), identityId, deploymentId);
-  if (updated.changes !== 1) {
-    throw new Error(
-      'NanoHost decommission requires the exact active identity and deployment pair.'
-    );
-  }
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NanoHostTransportIdentitySnapshot | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.getIdentity,
+    { identityId, deploymentId },
+    options
+  );
 }
 
-function completeNanoHostTransportTokenCutover(
-  sqlite: Database.Database,
-  predecessorTokenId: string,
-  options: { now?: Date | undefined } = {}
-): NanoHostTransportTokenRecord | null {
-  const current = getNanoHostTransportTokenRecord({ sqlite }, predecessorTokenId);
-  if (!current) {
-    return null;
-  }
-
-  const now = (options.now ?? new Date()).toISOString();
-  sqlite
-    .prepare(
-      `UPDATE nanohost_transport_tokens
-       SET status = 'rotated', rotation_overlap_expires_at = ?
-       WHERE token_id = ? AND status != 'revoked'`
-    )
-    .run(now, predecessorTokenId);
-
-  return getNanoHostTransportTokenRecord({ sqlite }, predecessorTokenId);
+/** Reads redacted token and issuance generation count off-Main before sink delivery. */
+export async function getNanoHostTransportDeliveryOffMain(
+  dataRoot: string,
+  tokenId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NanoHostTransportDeliverySnapshot | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.getDelivery,
+    { tokenId },
+    options
+  );
 }
 
-function abortNanoHostTransportTokenRotation(
-  sqlite: Database.Database,
-  input: {
-    predecessorTokenId: string;
-    successorTokenId: string;
-    now?: Date | undefined;
+/** Executes one NanoHost transport token/identity mutation off-Main on `nanohost` DB. */
+export async function mutateNanoHostTransportOffMain(
+  dataRoot: string,
+  command: NanoHostLocalMutationInput,
+  options?: {
+    readonly caller?: StorageCaller | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
   }
-): {
-  predecessor: NanoHostTransportTokenRecord;
-  successor: NanoHostTransportTokenRecord;
-} | null {
-  const predecessor = getNanoHostTransportTokenRecord({ sqlite }, input.predecessorTokenId);
-  const successor = getNanoHostTransportTokenRecord({ sqlite }, input.successorTokenId);
-  if (!predecessor || !successor) {
-    return null;
-  }
-
-  const now = input.now ?? new Date();
-  const abort = sqlite.transaction(() => {
-    revokeNanoHostTransportTokenRecord(sqlite, input.successorTokenId, { now });
-    sqlite
-      .prepare(
-        `UPDATE nanohost_transport_tokens
-         SET status = 'active', rotation_overlap_expires_at = NULL, revoked_at = NULL
-         WHERE token_id = ? AND status = 'rotated' AND revoked_at IS NULL`
-      )
-      .run(input.predecessorTokenId);
-
-    const restored = getNanoHostTransportTokenRecord({ sqlite }, input.predecessorTokenId);
-    const revokedSuccessor = getNanoHostTransportTokenRecord({ sqlite }, input.successorTokenId);
-    if (!restored || !revokedSuccessor) {
-      throw new Error('NanoHost transport rotation abort failed to update token records.');
-    }
-    return { predecessor: restored, successor: revokedSuccessor };
-  });
-
-  return abort();
+): Promise<ControlNanoHostTransportResult> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.mutate,
+    {
+      command,
+      caller: options?.caller ?? CORE_CALLER,
+    },
+    options
+  );
+  return value;
 }
 
-/** Preserves the four original lifecycle summaries and actor suffixes. */
-function recordNanoHostTransportLifecycleAuditEvent(
-  coreDb: CoreDb,
-  action:
-    | 'nanohost.transport.enroll'
-    | 'nanohost.transport.issue'
-    | 'nanohost.transport.revoke'
-    | 'nanohost.transport.rotate',
-  record: NanoHostTransportTokenRecord,
-  actorUserId: string | null,
-  native?: { readonly sqlite: Database.Database },
-  carried?: NanoHostTransportTokenRecord
-): void {
-  if (action === 'nanohost.transport.rotate' && record.status === 'revoked') {
-    // The Native abort stage returns the exact predecessor of this successor's lineage.
-    const abortPredecessor =
-      carried &&
-      carried.tokenId === record.predecessorTokenId &&
-      carried.ownerNanoHostIdentityId === record.ownerNanoHostIdentityId &&
-      carried.deploymentId === record.deploymentId
-        ? carried
-        : undefined;
-    if (record.predecessorTokenId && !native && !abortPredecessor)
-      throw new OperationError(
-        'nanohost_transport_storage_unavailable',
-        'NanoHost transport storage is unavailable.',
-        503
-      );
-    const predecessor = record.predecessorTokenId
-      ? native
-        ? getNanoHostTransportTokenRecord(native, record.predecessorTokenId)
-        : abortPredecessor
-      : null;
-    recordServerAuditEvent({
-      action,
+/** Persists one NanoHost transport audit event off-Main through the shared Entry audit operation. */
+export async function recordNanoHostTransportAuditOffMain(
+  dataRoot: string,
+  audit: NanoHostAuditMutationInput
+): Promise<void> {
+  if (audit.kind === 'decommission-audit') {
+    await recordServerAuditEvent(dataRoot, {
+      action: 'nanohost.transport.decommission',
+      actor: audit.actorUserId ? { kind: 'user', id: audit.actorUserId } : null,
       category: 'system',
-      coreDb,
-      outcome: 'failed',
-      severity: 'warning',
-      ...(actorUserId ? { actor: { kind: 'user', id: actorUserId } } : {}),
-      errorCode: 'nanohost_transport_rotate_failed',
-      resource: `nanohost-transport-token:${record.tokenId}`,
-      summary: `NanoHost ${record.ownerNanoHostIdentityId} rotation for deployment ${record.deploymentId} supplied no active replacement: predecessor ${record.predecessorTokenId ?? 'unavailable'} status=${predecessor?.status ?? 'unavailable'}; successor ${record.tokenId} status=${record.status}. Requested by ${actorUserId ?? record.responsibleServerAdminActorId}. Existing enrollment or rotation recovery is required.`,
+      outcome: 'succeeded',
+      severity: 'info',
+      resource: `nanohost-transport-identity:${audit.identityId}`,
+      summary: `NanoHost ${audit.identityId} decommissioned for deployment ${audit.deploymentId}; newly revoked ${audit.newlyRevokedCount} transport token${audit.newlyRevokedCount === 1 ? '' : 's'}; retained lineage count=${audit.retainedTokenCount}; lineage=${audit.tokenLineage || 'none'}.`,
     });
     return;
   }
+
+  const { action, record, actorUserId, predecessor } = audit;
+  if (action === 'nanohost.transport.rotate' && record.status === 'revoked') {
+    const abortPredecessor =
+      predecessor &&
+      predecessor.tokenId === record.predecessorTokenId &&
+      predecessor.ownerNanoHostIdentityId === record.ownerNanoHostIdentityId &&
+      predecessor.deploymentId === record.deploymentId
+        ? predecessor
+        : undefined;
+    await recordServerAuditEvent(dataRoot, {
+      action,
+      actor: actorUserId ? { kind: 'user', id: actorUserId } : null,
+      category: 'system',
+      outcome: 'failed',
+      severity: 'warning',
+      errorCode: 'nanohost_transport_rotate_failed',
+      resource: `nanohost-transport-token:${record.tokenId}`,
+      summary: `NanoHost ${record.ownerNanoHostIdentityId} rotation for deployment ${record.deploymentId} supplied no active replacement: predecessor ${record.predecessorTokenId ?? 'unavailable'} status=${abortPredecessor?.status ?? 'unavailable'}; successor ${record.tokenId} status=${record.status}. Requested by ${actorUserId ?? record.responsibleServerAdminActorId}. Existing enrollment or rotation recovery is required.`,
+    });
+    return;
+  }
+
   const actorSuffix = actorUserId ? ` Requested by ${actorUserId}.` : '';
   let summary: string;
   switch (action) {
@@ -569,14 +1094,13 @@ function recordNanoHostTransportLifecycleAuditEvent(
       summary = `NanoHost transport token ${record.predecessorTokenId ?? record.tokenId} rotated to ${record.tokenId}.${actorSuffix}`;
       break;
   }
-
-  recordServerAuditEvent({
+  await recordServerAuditEvent(dataRoot, {
     action,
+    actor: null,
     category: 'system',
-    coreDb,
     outcome: 'succeeded',
-    resource: `nanohost-transport-token:${record.tokenId}`,
     severity: 'info',
+    resource: `nanohost-transport-token:${record.tokenId}`,
     summary,
   });
 }

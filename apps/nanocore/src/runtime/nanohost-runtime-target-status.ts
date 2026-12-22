@@ -4,8 +4,14 @@ import {
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import type { CoreMode } from '../config/mode.js';
-import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
+
+/** Typed off-Main read result accepted by configured NanoHost RuntimeTarget status observation. */
+export type NanoHostRuntimeTargetReadResult =
+  | { readonly state: 'value'; readonly value: NanoHostRuntimeTargetRecord | null }
+  | { readonly state: 'proved-absent' }
+  | { readonly state: 'unavailable'; readonly reason?: string | undefined }
+  | { readonly state: 'failed-verification'; readonly reason?: string | undefined };
 
 /** Fail-closed configured NanoHost RuntimeTarget observation shared by App API and administration. */
 export type NanoHostRuntimeTargetStatusObservation =
@@ -26,9 +32,7 @@ export type NanoHostRuntimeTargetStatusObservation =
  * and never fabricates absence from `unavailable` or `failed-verification`.
  */
 export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
-  readonly readSnapshot?: (
-    targetId: string
-  ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
+  readonly readSnapshot?: (targetId: string) => Promise<NanoHostRuntimeTargetReadResult>;
   readonly mode: CoreMode;
   readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'>;
 }): Promise<NanoHostRuntimeTargetStatusObservation> {

@@ -118,6 +118,16 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Canonical local User authority is missing or ambiguous.',
   },
+
+  // Hosts
+  nanohost_stale_host_sequence: {
+    status: 409,
+    message: 'NanoHost readiness hostSequence is stale.',
+  },
+  host_lifecycle_binding_pending: {
+    status: 503,
+    message: 'Host lifecycle runner binding is pending.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */

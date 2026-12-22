@@ -65,11 +65,6 @@ import {
 } from './execution-journal.js';
 import type { ExecutionStepRef } from './execution-step-journal.js';
 import {
-  type CreateReceiptOutcome,
-  NanoHostSha256Schema,
-  type ReadCreateReceiptRecovery,
-} from './nanohost-create-receipt.js';
-import {
   type AdmittedNanoHostHarnessTurnLifecycle,
   dispatchNanoHostHarnessOperation,
   markNanoHostHarnessOperationUnknown,
@@ -88,29 +83,65 @@ import {
   type NanoHostObjectTransferImportStream,
   validateImageSettlementRequestId,
   validatePreparedImageAdmission,
-} from './nanohost-object-exchange.js';
-import {
-  isNanoHostReadyObservation,
-  type NanoHostRuntimeTargetRecord,
-  requireNanoHostPhysicalEpoch,
-} from './nanohost-runtime-target.js';
-import { WorkerProviderEffectIntentSchema } from './provider-credential-binding.js';
-import {
-  type NanoHostFileImportSource,
-  WorkerSandboxPolicyIntentSchema,
-} from './worker-governance-backend.js';
-import {
   type WorkerImageSettlement,
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,
   type WorkerImageSettlementIdentity,
   WorkerImageSettlementSchema,
-} from './worker-image-settlements.js';
+} from './nanohost-object-exchange.js';
 import {
-  requireMatchingWorkerReleaseIdentity,
+  isNanoHostReadyObservation,
+  type NanoHostRuntimeTargetRecord,
+  readNanoHostRuntimeTargetOffMain,
+  requireNanoHostPhysicalEpoch,
+} from './nanohost-runtime-target.js';
+import { WorkerProviderEffectIntentSchema } from './provider-credential-binding.js';
+import {
+  requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
-} from './worker-release-identity.js';
+} from './worker-contract-check.js';
+import {
+  type NanoHostFileImportSource,
+  WorkerSandboxPolicyIntentSchema,
+} from './worker-governance-backend.js';
 import { sameWorkspaceSnapshot, WorkspaceSnapshotPairSchema } from './workspace-collect-wire.js';
+
+export { requireCompatibleWorkerContract, WorkerReleaseIncompatibleError };
+
+/** Validated 64-character lowercase SHA-256 hex digest for Host receipt store identities. */
+export const NanoHostSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
+
+/** Closed Host storage evidence reported on definite Sandbox Create failure. */
+export type CreateReceiptStorageEvidence = {
+  readonly kind: 'not_touched' | 'prior_available' | 'detached_available' | 'unusable';
+};
+
+/** Settled Sandbox Create receipt outcome delivered by Host object inventory. */
+export type CreateReceiptOutcome =
+  | { readonly kind: 'created'; readonly outcomeDigest: string }
+  | {
+      readonly kind: 'effect_failed';
+      readonly outcomeDigest: string;
+      readonly storageEvidence: CreateReceiptStorageEvidence;
+    };
+
+/** Pending Sandbox Create receipt subject awaiting settlement or unproved hold. */
+export interface CreateReceiptRecoveryQuery {
+  readonly requestId: string;
+  accept(outcome: CreateReceiptOutcome): Promise<void>;
+  hold(status: 'admitted' | 'absent' | 'retired' | 'unknown'): Promise<void>;
+}
+
+/** Reader for retained Sandbox Create receipts awaiting Host outcome settlement. */
+export type ReadCreateReceiptRecovery = (input: {
+  readonly coreDb: CoreDb;
+  readonly target: NanoHostReadinessRuntimeTarget;
+  readonly currentPhysicalEpoch: string;
+  readonly exactRequestId: string;
+  readonly retained: readonly { readonly requestId: string; readonly attemptId: string }[];
+  readonly seen: Set<string>;
+  readonly budget: number;
+}) => Promise<{ readonly queries: readonly CreateReceiptRecoveryQuery[] }>;
 
 const CONTROL_BODY_MAX_BYTES = 1024 * 1024;
 /** Exact outer-session inference request ceiling preserved from its semantic owner. */
@@ -1507,7 +1538,7 @@ async function resolveCapturedWriterHold(
   });
 }
 
-/** Checks durable readiness through the admitted RuntimeTarget snapshot. */
+/** Checks durable readiness through the shared off-Main RuntimeTarget storage read. */
 async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness): Promise<string> {
   const { runtimeTarget } = readiness;
   const v2 = runtimeTarget.nativeStorage?.v2;
@@ -1525,13 +1556,16 @@ async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness
     }
     return assertCurrentReadiness(readiness, observed.value);
   }
-  const owner = runtimeTarget.nativeStorage?.owner;
-  const result = await owner?.readSnapshot('nanohost.runtime-target', {
-    targetId: runtimeTarget.targetId,
-  });
-  if (result?.state !== 'ready')
-    throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
-  return assertCurrentReadiness(readiness, result.value);
+  const dataRoot = runtimeTarget.nativeStorage?.dataRoot ?? runtimeTarget.coreDb.dataRoot;
+  let target: NanoHostRuntimeTargetRecord | null;
+  try {
+    target = await readNanoHostRuntimeTargetOffMain(dataRoot, runtimeTarget.targetId, {
+      timeoutMs: 10_000,
+    });
+  } catch (cause) {
+    throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.', { cause });
+  }
+  return assertCurrentReadiness(readiness, target);
 }
 
 function assertCurrentReadiness(
@@ -1771,7 +1805,7 @@ export function registerNanoHostSessionSemanticRoutes(
             throw effectTransportError(503, 'NanoHost Sandbox bridge binding is unavailable.');
           const recordRefusal = input.dispatch.recordSandboxReleaseRefusal;
           try {
-            requireMatchingWorkerReleaseIdentity(input.releaseIdentity, value.releaseIdentity);
+            requireCompatibleWorkerContract(value.report);
           } catch (error) {
             if (recordRefusal && error instanceof WorkerReleaseIncompatibleError) {
               try {

@@ -229,7 +229,6 @@
         "apps/nanocore/src/storage/control-store.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
         "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
-        "apps/nanocore/src/storage/core-write-c2a-read-worker-entry.ts",
         "apps/nanocore/src/storage/core-write-readback-worker.ts",
         "apps/nanocore/src/storage/core-write-command.ts",
         "apps/nanocore/src/storage/core-write-decision-word.ts",
@@ -241,14 +240,11 @@
         "apps/nanocore/src/storage/core-write-outcomes.ts",
         "apps/nanocore/src/storage/core-write-ports.ts",
         "apps/nanocore/src/storage/core-write-publication.ts",
-        "apps/nanocore/src/storage/core-write-reader-entry.ts",
-        "apps/nanocore/src/storage/core-write-receipts.ts",
         "apps/nanocore/src/storage/core-write-tenure.ts",
         "apps/nanocore/src/storage/core-write-test-points.ts",
         "apps/nanocore/src/storage/core-write-test-seams.ts",
         "apps/nanocore/src/storage/core-write-time.ts",
         "apps/nanocore/src/storage/core-write-types.ts",
-        "apps/nanocore/src/storage/core-write-worker-helpers.ts",
         "apps/nanocore/src/storage/desired-object-decide.ts",
         "apps/nanocore/src/storage/data-root-backup.ts",
         "apps/nanocore/src/storage/data-root-restore-cli.ts",
@@ -1461,6 +1457,7 @@
         "apps/nanocore/src/runtime/nanohost-runtime-target-status.ts",
         "apps/nanocore/src/runtime/nanohost-runtime-target.ts",
         "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
+        "apps/nanocore/src/runtime/worker-contract-check.ts",
         "apps/nanocore/src/storage/nanohost-epoch-invalidation-codecs.ts",
         "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
         "apps/nanocore/src/storage/nanohost-epoch-invalidation.ts",
@@ -3403,9 +3400,7 @@
         "apps/nanocore/src/storage/core-write-readback-worker.ts",
         "apps/nanocore/src/storage/core-write-entry.ts",
         "apps/nanocore/src/storage/core-write-operation-table.ts",
-        "apps/nanocore/src/storage/core-write-ports.ts",
-        "apps/nanocore/src/storage/core-write-reader-entry.ts",
-        "apps/nanocore/src/storage/core-write-worker-helpers.ts"
+        "apps/nanocore/src/storage/core-write-ports.ts"
       ],
       "targets": [
         "apps/nanocore/src/storage/core-journal-codecs.ts",
@@ -3416,10 +3411,7 @@
     {
       "from": "Database",
       "to": "Files",
-      "importers": [
-        "apps/nanocore/src/storage/core-write-entry.ts",
-        "apps/nanocore/src/storage/core-write-reader-entry.ts"
-      ],
+      "importers": ["apps/nanocore/src/storage/core-write-entry.ts"],
       "targets": ["apps/nanocore/src/runtime/workspace-reconciliation-read.ts"]
     },
     {
@@ -3439,8 +3431,7 @@
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/core-write-entry.ts",
         "apps/nanocore/src/storage/core-write-operation-table.ts",
-        "apps/nanocore/src/storage/core-write-readback-worker.ts",
-        "apps/nanocore/src/storage/core-write-worker-helpers.ts"
+        "apps/nanocore/src/storage/core-write-readback-worker.ts"
       ],
       "targets": [
         "apps/nanocore/src/auth/nanohost-physical-connections.ts",

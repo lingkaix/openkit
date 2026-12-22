@@ -1,3 +1,4 @@
+import { readNanoHostFencingTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   CoreWriteClassifiedOutcome,
   RouteOutcomeProjection as CoreWriteRouteProjection,
@@ -7,11 +8,11 @@ import type {
   TargetPublicationToken,
 } from '../storage/core-write-ports.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
-
 import type {
   AdmittedNanoHostTransportStorage,
   TargetPublicationBarrierController,
 } from '../storage/nanohost-transport-owner.js';
+import { getNanoHostTransportTokenOffMain } from './nanohost-transport-native.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
 const FENCING_READ_TIMEOUT_MS = 10_000;
@@ -20,41 +21,25 @@ export async function readFencingTarget(
   storage: AdmittedNanoHostTransportStorage,
   identityId: string
 ): Promise<{ readonly connectionGeneration: number; readonly targetId: string } | undefined> {
-  if (storage.v2) {
-    const observed = await storage.v2.readNanoHostSnapshot(
-      'nanohost.fencing-target',
-      [identityId],
-      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
-    );
-    if (observed.state === 'proved-absent') return undefined;
-    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
-    return observed.value ?? undefined;
+  if (!storage.dataRoot) {
+    throw new Error('NanoHost transport storage is unavailable.');
   }
-  const result = await storage.owner.readSnapshot('nanohost.fencing-target', [identityId]);
-  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  return result.value ?? undefined;
+  const target = await readNanoHostFencingTargetOffMain(storage.dataRoot, identityId, {
+    timeoutMs: FENCING_READ_TIMEOUT_MS,
+  });
+  return target ?? undefined;
 }
 
 export async function readFencingToken(
   storage: AdmittedNanoHostTransportStorage,
   tokenId: string
 ): Promise<NanoHostTransportTokenRecord | null> {
-  if (storage.v2) {
-    const observed = await storage.v2.readNanoHostSnapshot(
-      'nanohost.transport-token',
-      { mode: 'by-id', tokenId },
-      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
-    );
-    if (observed.state === 'proved-absent') return null;
-    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
-    return observed.value;
+  if (!storage.dataRoot) {
+    throw new Error('NanoHost transport storage is unavailable.');
   }
-  const result = await storage.owner.readSnapshot('nanohost.transport-token', {
-    mode: 'by-id',
-    tokenId,
+  return getNanoHostTransportTokenOffMain(storage.dataRoot, tokenId, {
+    timeoutMs: FENCING_READ_TIMEOUT_MS,
   });
-  if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  return result.value;
 }
 
 export interface AdmissionPublicationTracker {

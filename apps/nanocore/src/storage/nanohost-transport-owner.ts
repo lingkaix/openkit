@@ -6,7 +6,13 @@ import type {
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
-import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  type ControlRuntimeTargetInput,
+  type ControlRuntimeTargetResult,
+  mutateNanoHostRuntimeTargetOffMain,
+  type NanoHostRuntimeTargetRecord,
+  RuntimeTargetRefusal,
+} from '../runtime/nanohost-runtime-target-records.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
@@ -37,14 +43,17 @@ import {
   type TargetPublicationToken,
   type TargetPublicationWaitResult,
 } from './core-write-ports.js';
-import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
-import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
-import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-import {
-  type ControlRuntimeTargetInput,
-  type ControlRuntimeTargetResult,
-  RuntimeTargetRefusal,
-} from './runtime-target-codecs.js';
+
+/** Opaque marker for legacy runtime-target epoch transition callers pending Entry port. */
+export type NanoHostRuntimeTargetEpochKernel = Readonly<Record<string, unknown>>;
+
+/** Transition tuple submitted for Host RuntimeTarget state changes. */
+export type NanoHostRuntimeTargetTransition = ControlRuntimeTargetInput;
+
+/** Harness lifecycle command payload passed through the admitted NanoHost owner seam. */
+export type NanoHostHarnessLifecycleCommand = Readonly<Record<string, unknown>> & {
+  readonly kind: string;
+};
 
 /** Typed classified write error surfacing Database `CoreWriteClassifiedOutcome` to route projectors (W9, D1-W9, A12). */
 export class NanoHostClassifiedWriteError extends Error {
@@ -598,6 +607,8 @@ export type { RetirementInspectionIntent };
 
 /** The private A2 binding keeps all transport reads on its acknowledged NanoHost generation. */
 export interface AdmittedNanoHostTransportStorage {
+  /** Canonical dataRoot backing the shared off-Main CoreStorageClient. */
+  readonly dataRoot?: string | undefined;
   /** Next-generation C0 R3/C1 owner binding injected with C3's shared `TargetPublicationBarrier` (A1, W6, W7). */
   readonly v2?: AdmittedNanoHostOwnerV2 | undefined;
   /** Shared per-target publication barrier owned by C3 (`createTargetPublicationBarrier`) (W7, D1-W7). */
@@ -624,14 +635,7 @@ export interface AdmittedNanoHostTransportStorage {
     ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
     readonly releaseRefusal?: NanoHostReleaseRefusal;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
-    harnessLifecycle(
-      input:
-        | z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>
-        | Extract<
-            z.output<typeof ControlHarnessLifecycleInputSchema>,
-            { kind: 'sandbox.retire-unused-turn' }
-          >
-    ): Promise<void | string>;
+    harnessLifecycle(input: NanoHostHarnessLifecycleCommand): Promise<void | string>;
     prepareRuntimeTarget?(
       input: ControlRuntimeTargetInput,
       occurrenceId: string
@@ -702,7 +706,15 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     targetId && publicationBarrier
       ? publicationBarrier.beginPublication(targetId, occurrenceId, stage)
       : undefined;
-  const submit = async () => {
+  const submit = async (): Promise<
+    StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>
+  > => {
+    if (storage.dataRoot && !storage.v2 && !owner.prepareRuntimeTarget) {
+      const value = await mutateNanoHostRuntimeTargetOffMain(storage.dataRoot, input, {
+        ...(signal ? { signal } : {}),
+      });
+      return { state: 'ready', value };
+    }
     // RA20 / Ruling 8: Prepare RuntimeTarget transitions off Main via the bounded read worker when V2 is bound.
     if (storage.v2) {
       const prepared = await storage.v2.readNanoHostSnapshot(
@@ -712,7 +724,10 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
         signal
       );
       if (prepared.state === 'value') {
-        return owner.transitionRuntimeTarget(kernel, prepared.value);
+        return owner.transitionRuntimeTarget(
+          kernel,
+          prepared.value as NanoHostRuntimeTargetTransition
+        );
       }
       if (prepared.state === 'failed-verification') {
         throw new RuntimeTargetRefusal(prepared.reason);
