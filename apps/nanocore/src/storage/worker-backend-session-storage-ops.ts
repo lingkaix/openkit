@@ -213,14 +213,75 @@ function readBackendRecoveryState(workerRecoveryJson: string | null): {
   }
 }
 
-function isBusyRefusalAttempt(row: {
+/** Ordered execution attempt row used by the single shared effective-attempt selector. */
+export interface StoredExecutionAttemptSelectionRow {
+  readonly attemptId: string;
+  readonly queueEntryId: string;
+  readonly launchId: string | null;
+  readonly inputRef: string | null;
+  readonly phase: 'open' | 'closing' | 'closed';
+  readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+  readonly operationId: string | null;
+  readonly terminalCause: string | null;
+}
+
+/** Shared predicate identifying a closed pre-launch busy refusal with no operation evidence. */
+export function isBusyRefusalAttemptRow(row: {
   readonly phase: string;
   readonly disposition: string;
-  readonly terminal_cause: string | null;
+  readonly terminalCause: string | null;
+  readonly operationId: string | null;
 }): boolean {
   return (
-    row.phase === 'closed' && row.disposition === 'not_accepted' && row.terminal_cause === 'busy'
+    row.phase === 'closed' &&
+    row.disposition === 'not_accepted' &&
+    (row.terminalCause === 'busy' || row.terminalCause === 'backend-busy') &&
+    row.operationId === null
   );
+}
+
+/**
+ * Single owner selection of the original and effective execution attempt for one Turn across claim,
+ * checkpoint, and backend closeout inspection (`landing-worker-ckpt-1222.md` step 2).
+ */
+export function selectEffectiveAttemptForTurnInTx(
+  coreTx: StorageReadTx,
+  scope: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+  }
+): {
+  readonly originalAttempt: StoredExecutionAttemptSelectionRow | null;
+  readonly effectiveAttempt: StoredExecutionAttemptSelectionRow | null;
+  readonly nonBusyAttempts: readonly StoredExecutionAttemptSelectionRow[];
+} {
+  const all = coreTx.all<StoredExecutionAttemptSelectionRow>(
+    `SELECT attempt_id AS attemptId,
+            queue_entry_id AS queueEntryId,
+            launch_id AS launchId,
+            input_ref AS inputRef,
+            phase,
+            disposition,
+            operation_id AS operationId,
+            terminal_cause AS terminalCause
+     FROM scheduler_execution_attempts
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+     ORDER BY created_at ASC, attempt_id ASC`,
+    scope.workspaceId,
+    scope.threadId,
+    scope.turnId
+  );
+  const nonBusy: StoredExecutionAttemptSelectionRow[] = [];
+  for (const row of all) {
+    if (isBusyRefusalAttemptRow(row)) continue;
+    nonBusy.push(row);
+  }
+  return {
+    originalAttempt: nonBusy[0] ?? null,
+    effectiveAttempt: nonBusy.at(-1) ?? null,
+    nonBusyAttempts: nonBusy,
+  };
 }
 
 function evaluateWorkerRecoveryCloseoutInTx(
@@ -233,30 +294,13 @@ function evaluateWorkerRecoveryCloseoutInTx(
     readonly now: string;
   }
 ): WorkerRecoveryCloseoutProof {
-  const attempts = coreTx.all<{
-    readonly attempt_id: string;
-    readonly queue_entry_id: string;
-    readonly launch_id: string | null;
-    readonly input_ref: string | null;
-    readonly phase: string;
-    readonly disposition: string;
-    readonly terminal_cause: string | null;
-  }>(
-    `SELECT attempt_id, queue_entry_id, launch_id, input_ref, phase, disposition, terminal_cause
-     FROM scheduler_execution_attempts
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-     ORDER BY created_at ASC, attempt_id ASC`,
-    input.workspaceId,
-    input.threadId,
-    input.turnId
-  );
-  const nonBusy = attempts.filter((attempt) => !isBusyRefusalAttempt(attempt));
-  if (nonBusy.length !== 1) {
+  const { nonBusyAttempts } = selectEffectiveAttemptForTurnInTx(coreTx, input);
+  if (nonBusyAttempts.length !== 1) {
     return { status: 'recovery-required' };
   }
-  const attempt = nonBusy[0]!;
-  if (!attempt.launch_id) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  const attempt = nonBusyAttempts[0]!;
+  if (!attempt.launchId) {
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   const competing = coreTx.get<{ readonly present: number }>(
     `SELECT 1 AS present
@@ -264,13 +308,13 @@ function evaluateWorkerRecoveryCloseoutInTx(
      WHERE attempt_id <> ? AND phase <> 'closed'
        AND ((workspace_id = ? AND thread_id = ?) OR launch_id = ?)
      LIMIT 1`,
-    attempt.attempt_id,
+    attempt.attemptId,
     input.workspaceId,
     input.threadId,
-    attempt.launch_id
+    attempt.launchId
   );
   if (competing?.present === 1) {
-    return { status: 'stale', attemptId: attempt.attempt_id };
+    return { status: 'stale', attemptId: attempt.attemptId };
   }
   const backend = nanohostTx.get<{
     readonly workspace_id: string;
@@ -290,11 +334,11 @@ function evaluateWorkerRecoveryCloseoutInTx(
             state, physical_cleaned_at, worker_recovery_json
      FROM worker_backend_sessions
      WHERE attempt_id = ?`,
-    attempt.attempt_id
+    attempt.attemptId
   );
   const recovery = readBackendRecoveryState(backend?.worker_recovery_json ?? null);
   if (recovery.malformed) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   const awaitingReconnect =
     recovery.state === 'awaiting-reconnect' &&
@@ -302,43 +346,43 @@ function evaluateWorkerRecoveryCloseoutInTx(
 
   if (attempt.phase === 'open') {
     if (awaitingReconnect) {
-      return { status: 'reconnect-pending', attemptId: attempt.attempt_id };
+      return { status: 'reconnect-pending', attemptId: attempt.attemptId };
     }
     if (recovery.state === 'needs-evidence') {
-      return { status: 'recovery-required', attemptId: attempt.attempt_id };
+      return { status: 'recovery-required', attemptId: attempt.attemptId };
     }
-    return { status: 'stale', attemptId: attempt.attempt_id };
+    return { status: 'stale', attemptId: attempt.attemptId };
   }
   if (attempt.phase === 'closing') {
     if (awaitingReconnect) {
-      return { status: 'reconnect-pending', attemptId: attempt.attempt_id };
+      return { status: 'reconnect-pending', attemptId: attempt.attemptId };
     }
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   if (attempt.phase !== 'closed') {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   if (
     attempt.disposition !== 'accepted' ||
-    !attempt.terminal_cause ||
-    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminal_cause)
+    !attempt.terminalCause ||
+    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminalCause)
   ) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   if (
     !backend ||
     backend.workspace_id !== input.workspaceId ||
     backend.thread_id !== input.threadId ||
     backend.turn_id !== input.turnId ||
-    backend.launch_id !== attempt.launch_id ||
-    (attempt.input_ref !== null && backend.package_snapshot_id !== attempt.input_ref) ||
+    backend.launch_id !== attempt.launchId ||
+    (attempt.inputRef !== null && backend.package_snapshot_id !== attempt.inputRef) ||
     !backend.sandbox_binding_ref ||
     backend.state !== 'cleaned' ||
     !backend.physical_cleaned_at ||
     backend.workspace_handoff_state !== 'complete' ||
     recovery.state !== null
   ) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   const sandbox = nanohostTx.get<{
     readonly lifecycle_state: string;
@@ -354,7 +398,7 @@ function evaluateWorkerRecoveryCloseoutInTx(
     sandbox.lifecycle_state !== 'stopped' ||
     sandbox.sandbox_binding_ref !== backend.sandbox_binding_ref
   ) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   const participants = nanohostTx.all<{ readonly state: string }>(
     `SELECT state
@@ -364,10 +408,10 @@ function evaluateWorkerRecoveryCloseoutInTx(
     input.workspaceId,
     input.threadId,
     input.turnId,
-    attempt.attempt_id
+    attempt.attemptId
   );
   if (participants.length === 0 || participants.some((row) => row.state !== 'disposed')) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   const stillAttached = nanohostTx.get<{ readonly present: number }>(
     `SELECT 1 AS present
@@ -377,12 +421,12 @@ function evaluateWorkerRecoveryCloseoutInTx(
     backend.sandbox_binding_ref
   );
   if (stillAttached?.present === 1) {
-    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   return {
     status: 'closed-clean',
-    attemptId: attempt.attempt_id,
-    launchId: attempt.launch_id,
+    attemptId: attempt.attemptId,
+    launchId: attempt.launchId,
     packageSnapshotId: backend.package_snapshot_id,
     sandboxRuntimeId: backend.backend_session_id,
     physicalCleanedAt: backend.physical_cleaned_at,

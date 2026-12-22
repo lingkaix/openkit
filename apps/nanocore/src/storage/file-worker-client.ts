@@ -381,6 +381,31 @@ export function fileWorkerWriteContentVerified(
   );
 }
 
+/** Reads and verifies one regular file's exact byte length and SHA-256 digest off-Main. */
+export async function fileWorkerReadVerifiedBytes(
+  input: {
+    readonly root: string;
+    readonly relativePath: string;
+    readonly expectedByteLength?: number | undefined;
+    readonly expectedDigest?: string | undefined;
+    readonly maxBytes?: number | undefined;
+  },
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  const res = await sharedFileWorker.call<{ readonly bytes: Uint8Array }>(
+    {
+      kind: 'read-verified',
+      root: input.root,
+      relativePath: input.relativePath,
+      expectedByteLength: input.expectedByteLength,
+      expectedDigest: input.expectedDigest,
+      maxBytes: input.maxBytes,
+    },
+    signal
+  );
+  return res.bytes;
+}
+
 export async function fileWorkerReadVerifiedText(
   input: {
     readonly root: string;

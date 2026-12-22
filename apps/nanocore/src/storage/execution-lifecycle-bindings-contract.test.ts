@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { HumanAttentionRowSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
@@ -4211,6 +4211,56 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         [interruptedTurnId, privateTurnId].sort()
       );
 
+      // An earlier closed not_accepted backend-busy refusal with NULL operation_id MUST NOT
+      // disqualify recovery eligibility across checkpoint or backend closeout owners (review2-n2-a29b30f79 B1).
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, operation_id,
+             phase, disposition, terminal_cause, created_at, schema_version
+           ) VALUES (
+             'att_rec_int_busy_0', 'q_rec_int', ?, ?, ?,
+             NULL, NULL, NULL, NULL,
+             'closed', 'not_accepted', 'backend-busy',
+             '2026-12-22T07:59:00.000Z', 1
+           )`
+        )
+        .run(fixture.workspaceId, sharedThreadId, interruptedTurnId);
+      expect(
+        (
+          await listWorkspaceWorkerRecoveryOffMain(
+            fixture.dataRoot,
+            fixture.workspaceId,
+            peerCaller
+          )
+        ).map((e) => e.checkpoint.turnId)
+      ).toEqual([interruptedTurnId]);
+      // Conversely, a busy refusal carrying a non-null operation_id MUST fail closed (not excluded).
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET operation_id = 'op_busy_sent'
+           WHERE attempt_id = 'att_rec_int_busy_0'`
+        )
+        .run();
+      expect(
+        (
+          await listWorkspaceWorkerRecoveryOffMain(
+            fixture.dataRoot,
+            fixture.workspaceId,
+            peerCaller
+          )
+        ).map((e) => e.checkpoint.turnId)
+      ).toEqual([]);
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET operation_id = NULL
+           WHERE attempt_id = 'att_rec_int_busy_0'`
+        )
+        .run();
+
       const retryReq = 'req_int_retry_ok';
       const released = await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
         caller: memberCaller,
@@ -4231,17 +4281,37 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           )
         ).map((e) => e.checkpoint.turnId)
       ).toEqual([]);
-      // Exact replay by same person answers identically.
-      expect(
-        await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
-          caller: memberCaller,
-          workspaceId: fixture.workspaceId,
-          threadId: sharedThreadId,
-          turnId: interruptedTurnId,
-          requestId: retryReq,
-          timestamp: '2026-12-22T08:02:11.000Z',
-        })
-      ).toEqual(released);
+      // Exact replay by same person answers identically WITHOUT needing a new NanoHost closeout read (review2-n2-a29b30f79 B2).
+      const storageClient = getCoreStorageClient(fixture.dataRoot);
+      const originalRead = storageClient.read.bind(storageClient);
+      let closeoutReadCalls = 0;
+      const readSpy = vi.spyOn(storageClient, 'read').mockImplementation(((
+        target: unknown,
+        op: { readonly op?: string },
+        payload: unknown,
+        options?: unknown
+      ) => {
+        if (op?.op === 'execution.worker-backend.recovery-closeout') {
+          closeoutReadCalls += 1;
+          return Promise.reject(new Error('injected_nanohost_closeout_read_failure'));
+        }
+        return originalRead(target as never, op as never, payload as never, options as never);
+      }) as typeof storageClient.read);
+      try {
+        expect(
+          await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+            caller: memberCaller,
+            workspaceId: fixture.workspaceId,
+            threadId: sharedThreadId,
+            turnId: interruptedTurnId,
+            requestId: retryReq,
+            timestamp: '2026-12-22T08:02:11.000Z',
+          })
+        ).toEqual(released);
+        expect(closeoutReadCalls).toBe(0);
+      } finally {
+        readSpy.mockRestore();
+      }
       // Different eligible person using the SAME requestId BEFORE receipt expiry MUST refuse 409 stale (B1).
       await expect(
         retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {

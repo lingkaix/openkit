@@ -27,6 +27,7 @@ import {
 import {
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
 } from '../storage/execution-turn-storage-ops.js';
 import { serverStoragePath, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
@@ -90,11 +91,19 @@ interface FaultHarness {
     stops: boolean;
     silentAfterStart: boolean;
     silentOnInterrupt: boolean;
-    collectCapture: () => Record<string, unknown>;
+    dropTurnStartReply: boolean;
+    collectCapture: (req: {
+      readonly storageRef?: string | undefined;
+      readonly workSlot?: string | undefined;
+      readonly collectionId?: string | undefined;
+      readonly deliveryDeadlineUnixMs?: number | undefined;
+      readonly signal?: AbortSignal | undefined;
+    }) => Record<string, unknown> | Promise<Record<string, unknown>>;
     lastCaptureIdentity: {
       storageRef?: string;
       workSlot?: string;
       collectionId?: string;
+      deliveryDeadlineUnixMs?: number | undefined;
     };
   };
   admitTask(
@@ -280,6 +289,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     stops: true,
     silentAfterStart: false,
     silentOnInterrupt: false,
+    dropTurnStartReply: false,
     collectCapture: () => ({ outcome: 'no_new_head', unstable: false }),
     lastCaptureIdentity: {},
     harnessCommands,
@@ -332,6 +342,9 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
             operation: cmd.operation,
             body: cmd.body as Record<string, unknown>,
           });
+          if (cmd.operation === 'turn.start' && state.dropTurnStartReply) {
+            return;
+          }
           const resultBody =
             cmd.operation === 'session.open'
               ? {
@@ -559,7 +572,12 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
         readonly collectionId?: string;
       };
       readonly importPayload?: { readonly body?: Buffer };
+      readonly deliveryDeadlineUnixMs?: number | undefined;
+      readonly signal?: AbortSignal | undefined;
     }) => {
+      if (req.signal?.aborted) {
+        throw new OperationError('worker_deadline_exceeded', 'Transfer aborted.', 409);
+      }
       if (req.spec.operation === 'import') {
         if (req.importPayload?.body) {
           const parsedPkg = JSON.parse(req.importPayload.body.toString('utf8')) as {
@@ -591,8 +609,15 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
           storageRef: req.spec.storageRef,
           workSlot: req.spec.workSlot,
           collectionId: req.spec.collectionId,
+          deliveryDeadlineUnixMs: req.deliveryDeadlineUnixMs,
         };
-        return state.collectCapture();
+        return await state.collectCapture({
+          storageRef: req.spec.storageRef,
+          workSlot: req.spec.workSlot,
+          collectionId: req.spec.collectionId,
+          deliveryDeadlineUnixMs: req.deliveryDeadlineUnixMs,
+          signal: req.signal,
+        });
       }
       return {};
     },
@@ -1011,18 +1036,20 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(h.state.createCalls).toBe(1);
   });
 
-  it('bounds silent Harness waits by execution and interrupt deadlines, holds exclusion until exact_stop, and lets the next Turn run (A5)', async () => {
+  it('bounds silent Harness waits and lost turn.start acknowledgements, reports interrupted, stops process, and holds uncollected Workspace data (review2-n2-8670372b8 A2)', async () => {
+    // Part 1: silent Harness after turn.start acceptance EVEN WITH exact_stop available ->
+    // reports interrupted + worker_deadline_exceeded, stops process, preserves attempt unknown,
+    // and keeps Sandbox + Volume held without releasing to a second Task.
     const h = createFaultHarness({
-      startupMs: 300,
+      startupMs: 400,
       executionMs: 350,
       interruptGraceMs: 250,
       stopWaitMs: 250,
     });
     harnesses.push(h);
-
-    // Part 1: silent Harness after turn.start with withheld stop proof -> expires on executionMs, holds exclusion, then unblocks next Turn.
     h.state.silentAfterStart = true;
-    h.state.stops = false;
+    h.state.stops = true;
+
     const hung = await h.admitTask('Hung worker');
     await h.runner.turnExecution.begin(hung, {
       requestId: hung.requestId,
@@ -1032,65 +1059,289 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const hungEnded = await h.waitForTurnTerminal(hung.turnId);
-    expect(hungEnded.status).toBe('failed');
+    expect(hungEnded.status).toBe('interrupted');
     expect(hungEnded.error).toMatchObject({ code: 'worker_deadline_exceeded' });
     const openAttempts = await listOpenWorkerAttemptsOffMain(h.fixture.dataRoot);
     expect(openAttempts.some((a) => a.turnId === hung.turnId && a.disposition === 'unknown')).toBe(
       true
     );
+    // Process was stopped separately from Workspace release: Sandbox stays held in closing and Volume stays attached.
+    expect(h.state.deleteCalls).toBe(1);
+    const heldSandboxes = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
+    expect(heldSandboxes).toHaveLength(1);
+    expect(heldSandboxes[0]?.lifecycleState).toBe('closing');
+    const bindingsAfterSilence = await listWorkerStorageBindingsOffMain(
+      h.fixture.dataRoot,
+      h.fixture.workspaceId
+    );
+    expect(bindingsAfterSilence[0]?.state).toBe('attached');
+
+    // Submitting a second Task must NOT release the held Sandbox/Volume without verified collection.
+    h.state.silentAfterStart = false;
+    const second = await h.admitTask('Blocked behind silent worker hold');
+    await h.runner.turnExecution.begin(second, {
+      requestId: second.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(h.state.createCalls).toBe(1);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
+    harnesses.pop();
+    await h.cleanup();
+
+    // Part 2: lost acknowledgement of turn.start (reply dropped after crossing Harness boundary) ->
+    // reports interrupted + worker_deadline_exceeded, keeps attempt unknown and Sandbox + Volume held!
+    const h2 = createFaultHarness({
+      startupMs: 350,
+      executionMs: 500,
+      interruptGraceMs: 200,
+      stopWaitMs: 250,
+    });
+    harnesses.push(h2);
+    h2.state.dropTurnStartReply = true;
+    h2.state.stops = true;
+
+    const lostAck = await h2.admitTask('Lost turn.start ack');
+    await h2.runner.turnExecution.begin(lostAck, {
+      requestId: lostAck.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const lostAckEnded = await h2.waitForTurnTerminal(lostAck.turnId);
+    expect(lostAckEnded.status).toBe('interrupted');
+    expect(lostAckEnded.error).toMatchObject({ code: 'worker_deadline_exceeded' });
+    const lostAttempts = await listOpenWorkerAttemptsOffMain(h2.fixture.dataRoot);
+    expect(
+      lostAttempts.some((a) => a.turnId === lostAck.turnId && a.disposition === 'unknown')
+    ).toBe(true);
+    expect(await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot)).toHaveLength(1);
+    const bindingsAfterLostAck = await listWorkerStorageBindingsOffMain(
+      h2.fixture.dataRoot,
+      h2.fixture.workspaceId
+    );
+    expect(bindingsAfterLostAck[0]?.state).toBe('attached');
+  });
+
+  it('preserves held Sandbox across next Task and boot after failed capture transfer or publication until recovered bytes are committed (review2-n2-8670372b8 A1)', async () => {
+    // Sub-case 1: failed capture transfer -> held across Task 2 AND across boot recovery -> recovered bytes verified before release.
+    const h = createFaultHarness({
+      startupMs: 2_000,
+      executionMs: 2_000,
+      interruptGraceMs: 500,
+      stopWaitMs: 1_000,
+    });
+    harnesses.push(h);
+    h.state.collectCapture = () => ({ outcome: 'failed' });
+
+    const first = await h.admitTask('Failed transfer task');
+    await h.runner.turnExecution.begin(first, {
+      requestId: first.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const firstEnded = await h.waitForTurnTerminal(first.turnId);
+    expect(firstEnded.status).toBe('failed');
+    expect(firstEnded.error?.code).toBe('workspace_collection_failed');
+    expect(h.state.deleteCalls).toBe(0);
+    const heldAfterTransfer = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
+    expect(heldAfterTransfer).toHaveLength(1);
+    const heldId = heldAfterTransfer[0]!.sandboxRuntimeId;
+
+    // Submit a second Task -> must NOT delete or release the held Sandbox.
+    const second = await h.admitTask('Second task waits for held collection');
+    await h.runner.turnExecution.begin(second, {
+      requestId: second.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(h.state.deleteCalls).toBe(0);
+    expect(h.state.createCalls).toBe(1);
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
 
-    // Queue next Turn while stops = false: must stay excluded until exact_stop proof arrives.
-    h.state.silentAfterStart = false;
-    const next = await h.admitTask('Follow-up after hang');
-    await h.runner.turnExecution.begin(next, {
-      requestId: next.requestId,
-      modelId: 'smart',
-      storageChoice: null,
-      credential: null,
-      serverAdminTokenId: null,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(h.state.createCalls).toBe(1);
+    // Boot recovery must ALSO preserve the held Sandbox without deleting or releasing it.
+    await h.runner.recover();
+    h.runner.start();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(h.state.deleteCalls).toBe(0);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
 
-    // Allow exact_stop proof -> slot releases and follow-up Turn runs and completes.
-    h.state.stops = true;
-    const nextEnded = await h.waitForTurnTerminal(next.turnId);
-    expect(nextEnded.status).toBe('completed');
+    // Storage complete-stop MUST refuse release without collection-committed proof when a participant joined.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(h.fixture.dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId: heldId,
+        physicalEpoch: h.physicalEpoch,
+        receiptStoreId: h.receiptStoreId,
+        workspaceCleanupVerified: true,
+        workspaceCleanupProof: { kind: 'no-participant-launched' },
+        stopProof: { kind: 'exact-stop', stopRequestId: 'req_unproved_stop' },
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // Recover bytes cleanly from held Sandbox -> verify exact recovered bytes committed -> Sandbox released -> Task 2 runs!
+    const recoveredBytes = Buffer.from(
+      'OPENKIT_ARCHIVE_V1\nfile:recovered.txt\ncontent:recovered after transfer failure\n',
+      'utf8'
+    );
+    const recoveredSha = `sha256:${createHash('sha256').update(recoveredBytes).digest('hex')}`;
+    const recDir = join(tmpdir(), `openkit-a1-rec-${randomUUID()}`);
+    mkdirSync(recDir, { recursive: true });
+    const recPath = join(recDir, 'candidate.bin');
+    writeFileSync(recPath, recoveredBytes);
+    h.state.collectCapture = () => ({
+      outcome: 'candidate',
+      head: CHANGED_HEAD,
+      previousHead: EMPTY_HEAD,
+      acceptedBase: EMPTY_HEAD,
+      unstable: false,
+      byteLength: recoveredBytes.byteLength,
+      sha256: recoveredSha,
+      stagingPath: recPath,
+    });
+    const recovered = await h.runner.collectAndReleaseHeldSandbox(heldId, {
+      acceptedBase: EMPTY_HEAD,
+      previousHead: EMPTY_HEAD,
+    });
+    expect(recovered.outcome).toBe('candidate');
+    const recStored = readWorkspaceCollection(
+      {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          h.fixture.workspace.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          h.fixture.workspace.prepare(sql).all(...params) as T[],
+      },
+      {
+        workspaceId: h.fixture.workspaceId,
+        storageRef: heldAfterTransfer[0]!.storageRef!,
+        scopeDigest: heldAfterTransfer[0]!.scopeDigest!,
+        workSlot: heldAfterTransfer[0]!.workSlotRef!,
+        attachmentGeneration: heldAfterTransfer[0]!.attachmentGeneration!,
+        sandboxId: heldId,
+        collectionId: recovered.collectionId,
+        launchId: heldAfterTransfer[0]!.launchId!,
+        threadId: heldAfterTransfer[0]!.threadId!,
+        turnId: heldAfterTransfer[0]!.turnId!,
+        packageSnapshotId: heldAfterTransfer[0]!.packageSnapshotId!,
+      }
+    );
+    expect(recStored?.candidate?.equals(recoveredBytes)).toBe(true);
+    // Switch capture for Task 2 to clean no_new_head; Task 2 now launches and completes!
+    h.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: false });
+    const secondEnded = await h.waitForTurnTerminal(second.turnId);
+    expect(secondEnded.status).toBe('completed');
     expect(h.state.createCalls).toBe(2);
+    harnesses.pop();
+    await h.cleanup();
 
-    // Part 2: silent Harness after turn.interrupt -> expires on interruptGraceMs as interrupted and lets next Turn run.
-    h.state.silentAfterStart = true;
-    h.state.silentOnInterrupt = true;
-    const stuckOnStop = await h.admitTask('Ignores interrupt');
-    await h.runner.turnExecution.begin(stuckOnStop, {
-      requestId: stuckOnStop.requestId,
+    // Sub-case 2: failed capture publication (digest mismatch) -> held across Task 2 AND boot -> recovered bytes verified.
+    const h2 = createFaultHarness({
+      startupMs: 2_000,
+      executionMs: 2_000,
+      interruptGraceMs: 500,
+      stopWaitMs: 1_000,
+    });
+    harnesses.push(h2);
+    const badDir = join(tmpdir(), `openkit-a1-pub-bad-${randomUUID()}`);
+    mkdirSync(badDir, { recursive: true });
+    const badPath = join(badDir, 'candidate.bin');
+    writeFileSync(badPath, Buffer.from('corrupt payload', 'utf8'));
+    h2.state.collectCapture = () => ({
+      outcome: 'candidate',
+      head: CHANGED_HEAD,
+      previousHead: EMPTY_HEAD,
+      acceptedBase: EMPTY_HEAD,
+      unstable: false,
+      byteLength: Buffer.byteLength('corrupt payload'),
+      sha256: `sha256:${'f'.repeat(64)}`,
+      stagingPath: badPath,
+    });
+    const pubFail = await h2.admitTask('Failed publication task');
+    await h2.runner.turnExecution.begin(pubFail, {
+      requestId: pubFail.requestId,
       modelId: 'smart',
       storageChoice: null,
       credential: null,
       serverAdminTokenId: null,
     });
-    await waitFor(() => h.state.createCalls === 3, 'third sandbox created');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    await h.runner.turnExecution.stop(stuckOnStop);
+    const pubFailEnded = await h2.waitForTurnTerminal(pubFail.turnId);
+    expect(pubFailEnded.status).toBe('failed');
+    expect(pubFailEnded.error?.code).toBe('workspace_publication_failed');
+    const heldPub = await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot);
+    expect(heldPub).toHaveLength(1);
+    expect(h2.state.deleteCalls).toBe(0);
 
-    const stoppedEnded = await h.waitForTurnTerminal(stuckOnStop.turnId);
-    expect(stoppedEnded.status).toBe('interrupted');
-    expect(stoppedEnded.error).toMatchObject({ code: 'worker_deadline_exceeded' });
-    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(0);
-
-    h.state.silentAfterStart = false;
-    const afterInterrupt = await h.admitTask('Runs after silent interrupt');
-    await h.runner.turnExecution.begin(afterInterrupt, {
-      requestId: afterInterrupt.requestId,
+    const waitingAfterPub = await h2.admitTask('Waits behind pub failure');
+    await h2.runner.turnExecution.begin(waitingAfterPub, {
+      requestId: waitingAfterPub.requestId,
       modelId: 'smart',
       storageChoice: null,
       credential: null,
       serverAdminTokenId: null,
     });
-    const afterInterruptEnded = await h.waitForTurnTerminal(afterInterrupt.turnId);
-    expect(afterInterruptEnded.status).toBe('completed');
-    expect(h.state.createCalls).toBe(4);
+    await h2.runner.recover();
+    h2.runner.start();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(h2.state.deleteCalls).toBe(0);
+    expect(h2.state.createCalls).toBe(1);
+    expect(existsSync(badPath)).toBe(true);
+    expect(await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot)).toHaveLength(1);
+  });
+
+  it('carries one remaining execution allowance through capture transfer so a hung Host transfer aborts promptly and preserves held resources (review2-n2-8670372b8 A3)', async () => {
+    const h = createFaultHarness({
+      startupMs: 500,
+      executionMs: 400,
+      interruptGraceMs: 250,
+      stopWaitMs: 300,
+    });
+    harnesses.push(h);
+    let captureAborted = false;
+    h.state.collectCapture = (req) =>
+      new Promise((_resolve, reject) => {
+        if (req.signal?.aborted) {
+          captureAborted = true;
+          reject(new OperationError('worker_deadline_exceeded', 'Capture aborted.', 409));
+          return;
+        }
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            captureAborted = true;
+            reject(new OperationError('worker_deadline_exceeded', 'Capture aborted.', 409));
+          },
+          { once: true }
+        );
+      });
+
+    const startedAt = Date.now();
+    const first = await h.admitTask('Hung capture transfer');
+    await h.runner.turnExecution.begin(first, {
+      requestId: first.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const firstEnded = await h.waitForTurnTerminal(first.turnId, 2_000);
+    const elapsedMs = Date.now() - startedAt;
+    expect(firstEnded.status).toBe('failed');
+    expect(firstEnded.error?.code).toBe('workspace_collection_failed');
+    expect(captureAborted).toBe(true);
+    expect(typeof h.state.lastCaptureIdentity.deliveryDeadlineUnixMs).toBe('number');
+    expect(elapsedMs).toBeLessThan(1_800);
+    // Unproved Sandbox & Volume remain held after capture timeout.
+    expect(h.state.deleteCalls).toBe(0);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
   });
 
   it('refuses launch before turn.start when backend handoff or launching persistence fails (review2-n2-a29b30f79 A1)', async () => {

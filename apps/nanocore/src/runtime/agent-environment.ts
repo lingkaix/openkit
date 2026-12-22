@@ -90,11 +90,7 @@ import {
   listSchedulerExecutionAttemptsForTurn,
 } from './execution-attempt-records.js';
 import { readNativeGoalView } from './goal-owner.js';
-import {
-  type NanoHostEnvironmentRead,
-  readImageEnvironment,
-  resolvePublicNativeEnvironment,
-} from './native-environment.js';
+import { readImageEnvironment, resolvePublicNativeEnvironment } from './native-environment.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import { TurnStartValidationError } from './orchestrator.js';
@@ -204,8 +200,6 @@ export interface ResolveAgentEnvironmentPackageInput {
   supportedRequiredFeatures?: readonly string[] | undefined;
   /** Optional Core database used to derive durable vault grants into package metadata. */
   coreDb?: CoreDb;
-  /** Admitted image-default reads used by both compatibility and launch. */
-  readNanoHostEnvironment?: NanoHostEnvironmentRead;
   /** ISO timestamp used for deterministic package tests. */
   createdAt?: string;
   /** Current clock used to recheck a materialization lease. */
@@ -778,12 +772,7 @@ async function resolveOpenShellAgentEnvironmentPackage(
     ...(input.credentialReceiptSink ? { credentialReceiptSink: input.credentialReceiptSink } : {}),
     ...(input.vaultBackend ? { vaultBackend: input.vaultBackend } : {}),
   });
-  const { defaults } = await readImageEnvironment(
-    input.coreDb,
-    manifest,
-    'defaults',
-    input.readNanoHostEnvironment
-  );
+  const { defaults } = await readImageEnvironment(input.coreDb, manifest, 'defaults');
   await yieldToMain();
   const workerProviderId = 'openkit-gateway';
 

@@ -38,7 +38,19 @@ import {
 } from './lifecycle-commit-p03.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
-import { withNanoHostStore } from './worker-backend-session-storage-ops.js';
+import {
+  isBusyRefusalAttemptRow,
+  type StoredExecutionAttemptSelectionRow,
+  selectEffectiveAttemptForTurnInTx,
+  withNanoHostStore,
+} from './worker-backend-session-storage-ops.js';
+
+export {
+  isBusyRefusalAttemptRow,
+  type StoredExecutionAttemptSelectionRow,
+  selectEffectiveAttemptForTurnInTx,
+};
+
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const sha256Schema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -150,6 +162,7 @@ export interface OpenWorkerAttemptSummary {
   readonly bindingRef: string | null;
   readonly phase: 'open' | 'closing' | 'closed';
   readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+  readonly operationId: string | null;
   readonly terminalCause: string | null;
   readonly requestId: string | null;
   readonly backendId: string;
@@ -227,6 +240,17 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     physicalEpoch: NanoHostPhysicalEpochSchema,
     receiptStoreId: storeIdSchema,
     workspaceCleanupVerified: z.literal(true),
+    workspaceCleanupProof: z
+      .discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('no-participant-launched') }),
+        z.strictObject({
+          kind: z.literal('collection-committed'),
+          collectionId: z.string().min(1),
+          storageRef: z.string().min(1),
+          workSlot: z.string().min(1),
+        }),
+      ])
+      .optional(),
     stopProof: z.discriminatedUnion('kind', [
       z.strictObject({
         kind: z.literal('exact-stop'),
@@ -254,13 +278,21 @@ export interface OpenExecutionSandboxSummary {
   readonly storageState: string | null;
   readonly storageRevision: number | null;
   readonly attachmentGeneration: number | null;
+  readonly workSlotRef: string | null;
+  readonly scopeDigest: string | null;
   readonly attemptId: string | null;
   readonly backendSessionId: string | null;
   readonly packageSnapshotId: string | null;
+  readonly backendState: string | null;
+  readonly workspaceHandoffState: string | null;
   readonly turnId: string | null;
   readonly workspaceId: string | null;
   readonly threadId: string | null;
   readonly launchId: string | null;
+  readonly participantCount: number;
+  readonly activeParticipantCount: number;
+  readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
+  readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
 }
 
 const ListUnfinishedWorkerTurnsInputSchema = z.strictObject({
@@ -289,71 +321,6 @@ interface SandboxRow {
   readonly stopRequestId: string | null;
   readonly lifecycleState: string;
   readonly membershipRevision: number;
-}
-
-/** Ordered attempt row used by the single shared effective-attempt selector. */
-export interface StoredExecutionAttemptSelectionRow {
-  readonly attemptId: string;
-  readonly queueEntryId: string;
-  readonly launchId: string | null;
-  readonly inputRef: string | null;
-  readonly phase: 'open' | 'closing' | 'closed';
-  readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
-  readonly operationId: string | null;
-  readonly terminalCause: string | null;
-}
-
-/**
- * Single owner selection of the original and effective execution attempt for one Turn (B2 /
- * `landing-worker-ckpt-1222.md` step 2).
- *
- * Validates earlier busy refusals in creation order (each must be closed `not_accepted` with cause
- * `'busy'`), preserves `originalAttempt` for T1 identity, and chooses the sole latest non-busy
- * attempt as `effectiveAttempt` so a closed refused-release predecessor never shadows its successor.
- */
-export function selectEffectiveAttemptForTurnInTx(
-  coreTx: StorageReadTx,
-  scope: {
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly turnId: string;
-  }
-): {
-  readonly originalAttempt: StoredExecutionAttemptSelectionRow | null;
-  readonly effectiveAttempt: StoredExecutionAttemptSelectionRow | null;
-  readonly nonBusyAttempts: readonly StoredExecutionAttemptSelectionRow[];
-} {
-  const all = coreTx.all<StoredExecutionAttemptSelectionRow>(
-    `SELECT attempt_id AS attemptId,
-            queue_entry_id AS queueEntryId,
-            launch_id AS launchId,
-            input_ref AS inputRef,
-            phase,
-            disposition,
-            operation_id AS operationId,
-            terminal_cause AS terminalCause
-     FROM scheduler_execution_attempts
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-     ORDER BY created_at ASC, attempt_id ASC`,
-    scope.workspaceId,
-    scope.threadId,
-    scope.turnId
-  );
-  const nonBusy: StoredExecutionAttemptSelectionRow[] = [];
-  for (const row of all) {
-    const isBusy =
-      row.phase === 'closed' &&
-      row.disposition === 'not_accepted' &&
-      (row.terminalCause === 'busy' || row.terminalCause === 'backend-busy') &&
-      row.operationId === null;
-    if (isBusy) continue;
-    nonBusy.push(row);
-  }
-  return {
-    originalAttempt: nonBusy[0] ?? null,
-    effectiveAttempt: nonBusy.at(-1) ?? null,
-    nonBusyAttempts: nonBusy,
-  };
 }
 
 function verifyDesiredSandboxExactStopProofInTx(
@@ -476,6 +443,7 @@ interface VolumeAttachmentRow {
   readonly revision: number;
   readonly attachmentGeneration: number;
   readonly state: string;
+  readonly currentWorkSlotRef: string | null;
   readonly currentSandboxBindingRef: string | null;
 }
 
@@ -536,6 +504,7 @@ function readAttachedVolumeForSandbox(
               revision,
               attachment_generation AS attachmentGeneration,
               state,
+              current_work_slot_ref AS currentWorkSlotRef,
               current_sandbox_binding_ref AS currentSandboxBindingRef
        FROM worker_storage_bindings
        WHERE current_sandbox_binding_ref = ?
@@ -924,6 +893,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 a.binding_ref AS bindingRef,
                 a.phase,
                 a.disposition,
+                a.operation_id AS operationId,
                 a.terminal_cause AS terminalCause,
                 e.request_id AS requestId,
                 e.backend_id AS backendId,
@@ -1364,6 +1334,53 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (!ctx.coreTx) {
         refuseExecution('recovery_required', 'sandbox-complete-stop-core-view', 'load');
       }
+      // Physical stop and Workspace data return are separate facts (A-STO-44, S12/S13/V2):
+      // once a participant joined or an attempt was accepted/unknown, never release the Sandbox
+      // or attached Volume without explicit committed Workspace collection proof.
+      const totalParticipants =
+        ctx.readTx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count
+           FROM sandbox_participants
+           WHERE sandbox_incarnation = ?`,
+          input.sandboxRuntimeId
+        )?.count ?? 0;
+      const backendRow = ctx.readTx.get<{ readonly attemptId: string }>(
+        `SELECT attempt_id AS attemptId
+         FROM worker_backend_sessions
+         WHERE sandbox_binding_ref = ?
+         LIMIT 1`,
+        sandbox.sandboxBindingRef
+      );
+      const attemptRow = backendRow
+        ? ctx.coreTx.get<{ readonly disposition: string }>(
+            `SELECT disposition
+             FROM scheduler_execution_attempts
+             WHERE attempt_id = ?`,
+            backendRow.attemptId
+          )
+        : undefined;
+      const workerMayHaveRun =
+        totalParticipants > 0 ||
+        attemptRow?.disposition === 'accepted' ||
+        attemptRow?.disposition === 'unknown';
+      const attachedVolume = readAttachedVolumeForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
+      if (workerMayHaveRun) {
+        const proof = input.workspaceCleanupProof;
+        if (
+          !proof ||
+          proof.kind !== 'collection-committed' ||
+          (attachedVolume &&
+            (proof.storageRef !== attachedVolume.storageRef ||
+              (attachedVolume.currentWorkSlotRef !== null &&
+                proof.workSlot !== attachedVolume.currentWorkSlotRef)))
+        ) {
+          refuseExecution(
+            'recovery_required',
+            'sandbox-complete-stop-workspace-collection-unproved',
+            'execute'
+          );
+        }
+      }
       verifyDesiredSandboxExactStopProofInTx(ctx.coreTx, sandbox, input);
       for (const participant of participants) {
         let seq = participant.harnessSequence;
@@ -1507,9 +1524,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     bindSubject: () => 'core',
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown) => value as readonly OpenExecutionSandboxSummary[],
-    handler: (ctx): readonly OpenExecutionSandboxSummary[] =>
+    handler: (ctx): readonly OpenExecutionSandboxSummary[] => {
       // Without this view no NanoHost store was ever created, so no Sandbox exists.
-      ctx.ownerTx?.all<OpenExecutionSandboxSummary>(
+      if (!ctx.ownerTx) return [];
+      const rows = ctx.ownerTx.all<
+        Omit<OpenExecutionSandboxSummary, 'attemptPhase' | 'attemptDisposition'>
+      >(
         `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
                 s.runtime_target_id AS runtimeTargetId,
                 s.origin_physical_epoch AS originPhysicalEpoch,
@@ -1522,19 +1542,51 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 v.state AS storageState,
                 v.revision AS storageRevision,
                 v.attachment_generation AS attachmentGeneration,
+                COALESCE(
+                  v.current_work_slot_ref,
+                  (SELECT p.work_slot_ref FROM sandbox_participants p
+                   WHERE p.sandbox_incarnation = s.sandbox_runtime_id LIMIT 1)
+                ) AS workSlotRef,
+                v.scope_digest AS scopeDigest,
                 b.attempt_id AS attemptId,
                 b.backend_session_id AS backendSessionId,
                 b.package_snapshot_id AS packageSnapshotId,
+                b.state AS backendState,
+                b.workspace_handoff_state AS workspaceHandoffState,
                 b.turn_id AS turnId,
                 b.workspace_id AS workspaceId,
                 b.thread_id AS threadId,
-                b.launch_id AS launchId
+                b.launch_id AS launchId,
+                (SELECT COUNT(*) FROM sandbox_participants p
+                 WHERE p.sandbox_incarnation = s.sandbox_runtime_id) AS participantCount,
+                (SELECT COUNT(*) FROM sandbox_participants p
+                 WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+                   AND p.state <> 'disposed') AS activeParticipantCount
          FROM sandbox_runtime_records s
          LEFT JOIN worker_storage_bindings v ON v.current_sandbox_binding_ref = s.sandbox_binding_ref
          LEFT JOIN worker_backend_sessions b ON b.sandbox_binding_ref = s.sandbox_binding_ref
          WHERE s.lifecycle_state <> 'stopped'
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
-      ) ?? [],
+      );
+      return rows.map((row) => {
+        const attempt = row.attemptId
+          ? ctx.tx.get<{
+              readonly phase: 'open' | 'closing' | 'closed';
+              readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+            }>(
+              `SELECT phase, disposition
+               FROM scheduler_execution_attempts
+               WHERE attempt_id = ?`,
+              row.attemptId
+            )
+          : undefined;
+        return {
+          ...row,
+          attemptPhase: attempt?.phase ?? null,
+          attemptDisposition: attempt?.disposition ?? null,
+        };
+      });
+    },
   },
 
   listUnfinishedWorkerTurns: {

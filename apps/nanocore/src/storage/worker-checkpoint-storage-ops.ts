@@ -1567,6 +1567,16 @@ export async function retryInterruptedWorkerCheckpointOffMain(
   signal?: AbortSignal
 ): Promise<RetryInterruptedWorkerCheckpointResponse> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write', signal });
+  const client = getCoreStorageClient(dataRoot);
+  const replayed = await client.findReplay(
+    target,
+    workerCheckpointStorageOps.retry,
+    { ...input, backendCloseout: { status: 'recovery-required' } },
+    signal ? { signal } : undefined
+  );
+  if (replayed !== null) {
+    return replayed.value;
+  }
   const proofs = await readWorkerRecoveryCloseoutOffMain(
     dataRoot,
     {
@@ -1579,7 +1589,7 @@ export async function retryInterruptedWorkerCheckpointOffMain(
   const backendCloseout: WorkerRecoveryCloseoutProof = proofs[input.turnId] ?? {
     status: 'recovery-required',
   };
-  const { value } = await getCoreStorageClient(dataRoot).write(
+  const { value } = await client.write(
     target,
     workerCheckpointStorageOps.retry,
     { ...input, backendCloseout },

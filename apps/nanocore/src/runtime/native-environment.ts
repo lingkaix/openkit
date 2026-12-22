@@ -15,17 +15,13 @@ import {
   type ReadWorkerImageEnvironmentResult,
   readWorkerImageEnvironmentOffMain,
 } from '../storage/nanohost-desired-objects-storage-ops.js';
-import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
-
-export type NanoHostEnvironmentRead = AdmittedNanoHostTransportStorage['owner']['readSnapshot'];
 
 export async function readImageEnvironment(
   coreDb: Pick<CoreDb, 'dataRoot'> | undefined,
   manifest: AgentManifest,
-  mode: 'defaults' | 'audience',
-  read?: NanoHostEnvironmentRead
+  mode: 'defaults' | 'audience'
 ): Promise<{
   readonly defaults: NativeEnvironmentRecord;
   readonly rows: ReadWorkerImageEnvironmentResult['rows'];
@@ -34,33 +30,22 @@ export async function readImageEnvironment(
   const imageDigest =
     image.kind === 'reference' && /^sha256:[0-9a-f]{64}$/.test(image.ref) ? image.ref : null;
   const input = { imageDigest, inputDigest: commandInputHash(image), mode } as const;
-  let value: ReadWorkerImageEnvironmentResult;
-  if (read) {
-    const result = await read('nanohost.image-environment', [input]);
-    if (result?.state !== 'ready') {
-      throw new TurnStartValidationError(
-        'operation_storage_unavailable',
-        'NanoHost environment storage is unavailable.',
-        503
-      );
-    }
-    value = result.value as ReadWorkerImageEnvironmentResult;
-  } else if (coreDb) {
-    try {
-      value = await readWorkerImageEnvironmentOffMain(coreDb.dataRoot, input);
-    } catch (error) {
-      throw new TurnStartValidationError(
-        'operation_storage_unavailable',
-        'NanoHost environment storage is unavailable.',
-        503,
-        { cause: error }
-      );
-    }
-  } else {
+  if (!coreDb) {
     throw new TurnStartValidationError(
       'operation_storage_unavailable',
       'NanoHost environment storage is unavailable.',
       503
+    );
+  }
+  let value: ReadWorkerImageEnvironmentResult;
+  try {
+    value = await readWorkerImageEnvironmentOffMain(coreDb.dataRoot, input);
+  } catch (error) {
+    throw new TurnStartValidationError(
+      'operation_storage_unavailable',
+      'NanoHost environment storage is unavailable.',
+      503,
+      { cause: error }
     );
   }
   if (!value.defaults) {

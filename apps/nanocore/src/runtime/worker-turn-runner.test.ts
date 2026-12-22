@@ -497,16 +497,11 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     expect(crashedRetry.status).toBe(409);
     expect(crashedRetry.body).toMatchObject({ code: 'recovery_required' });
 
-    // Reconnect the same Host: lingering Sandbox must be cleaned up and no second Worker launched.
+    // Reconnect the same Host: a crashed running Worker's Sandbox MUST stay held without verified
+    // Workspace collection (A-STO-44 / review2-n2-8670372b8 A1-A2) and no second Worker launches.
     await host.connect();
-    await eventually(
-      'lingering Sandbox stopped after restart',
-      async () => {
-        const open = await listOpenExecutionSandboxesOffMain(dataRoot);
-        return open.length === 0 ? true : undefined;
-      },
-      host
-    );
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
     expect(host.turns).toHaveLength(3);
     await host.disconnect();
     await restarted.stop();
