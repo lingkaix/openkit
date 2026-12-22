@@ -46,6 +46,7 @@ import {
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import { RESTORE_CATALOG_EXECUTION_HOLD_REL } from '../config/runtime-config-file-ops.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
 import { isUnfinished } from '../runtime/gate-outcomes.js';
@@ -1380,6 +1381,20 @@ const WorkspaceRestoreStartCommitSchema = z.strictObject({
   preservationBackupId: WorkspaceBackupIdSchema,
 });
 
+const WorkspaceRestorePlacementProofSchema = z.strictObject({
+  w7Revision: z.number().int().positive(),
+  sourceManifestDigest: SealedBackupDigestSchema,
+  placedInventoryDigest: SealedBackupDigestSchema,
+  expectedInventoryFileCount: z.number().int().nonnegative(),
+  liveDev: z.string().regex(/^\d+$/),
+  liveIno: z.string().regex(/^\d+$/),
+  dbDev: z.string().regex(/^\d+$/),
+  dbIno: z.string().regex(/^\d+$/),
+  dbSize: z.number().int().nonnegative(),
+  predecessorDbDev: z.string().regex(/^\d+$/),
+  predecessorDbIno: z.string().regex(/^\d+$/),
+});
+
 const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
   workspaceId: WorkspaceIdSchema,
@@ -1389,6 +1404,8 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   preservationManifestDigest: SealedBackupDigestSchema,
   restoreOriginalKey: z.string().min(1),
   placedInventoryDigest: SealedBackupDigestSchema,
+  placementProof: WorkspaceRestorePlacementProofSchema,
+  deadlineMonotonicNs: z.string().regex(/^\d+$/).optional(),
   acknowledgeLostSafety: z.literal(true),
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
@@ -6426,6 +6443,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         ctx.dataRoot ?? activate.dataRoot,
         'workspace-restore-activate-root'
       );
+      // Enforce the in-process monotonic restore budget AT the deciding W1 write (review2-n1-5f8803c28 B1).
+      if (
+        activate.deadlineMonotonicNs !== undefined &&
+        process.hrtime.bigint() > BigInt(activate.deadlineMonotonicNs)
+      ) {
+        throw refusal('recovery_required', 'workspace-restore-budget-expired', 'execute');
+      }
       const row = readRegistryRow(ctx.tx, activate.workspaceId);
       if (!row || row.lifecycle_state !== 'restoring' || row.active_db_generation === null) {
         throw refusal(
@@ -6534,10 +6558,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('recovery_required', 'workspace-restore-preservation-unverified', 'execute');
       }
 
-      // Bind final placed inventory at L directly to the sealed source backup manifest (review2-n1-b3b95754f A3):
-      // full byte/digest/closure verification ran on the file worker; verify every expected non-DB file exists
-      // with exact size at L right before W1 commits so no incomplete placement can ever pass W1.
+      // Bind the file worker's uninterrupted placed-inventory proof to O(1) live identity and
+      // metadata-only seal checks on the shared writer (review2-n1-5f8803c28 B2; no inventory walk).
       const workspaceRoot = workspaceLiveDir(dataRoot, activate.workspaceId);
+      const targetPath = workspaceGenerationPath(
+        workspaceRoot,
+        activate.workspaceId,
+        activate.generation
+      );
       try {
         const sourceSeal = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
@@ -6554,29 +6582,44 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['backup', 'preservation'],
           expectedManifestDigest: activate.sourceManifestDigest,
         });
-        for (const entry of sourceSeal.manifest.inventory) {
-          if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
-          const placedPath = join(workspaceRoot, ...entry.path.split('/'));
-          const placedStat = lstatSync(placedPath, { throwIfNoEntry: false });
-          if (
-            !placedStat ||
-            !placedStat.isFile() ||
-            placedStat.isSymbolicLink() ||
-            placedStat.size !== entry.bytes
-          ) {
-            throw new Error(`Placed restored Workspace file missing or changed: ${entry.path}`);
-          }
+        const expectedNonDbCount = sourceSeal.manifest.inventory.filter(
+          (entry) =>
+            entry.path !== PORTABLE_WORKSPACE_DB_RELATIVE_PATH &&
+            entry.path !== RESTORE_CATALOG_EXECUTION_HOLD_REL
+        ).length;
+        const proof = activate.placementProof;
+        const liveStat = lstatSync(workspaceRoot, { bigint: true, throwIfNoEntry: false });
+        const dbStat = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+        const predStat = lstatSync(predecessorPath, { bigint: true, throwIfNoEntry: false });
+        if (
+          proof.w7Revision !== row.revision ||
+          proof.sourceManifestDigest !== activate.sourceManifestDigest ||
+          proof.placedInventoryDigest !== activate.placedInventoryDigest ||
+          proof.expectedInventoryFileCount !== expectedNonDbCount ||
+          !liveStat ||
+          !liveStat.isDirectory() ||
+          liveStat.isSymbolicLink() ||
+          liveStat.dev.toString() !== proof.liveDev ||
+          liveStat.ino.toString() !== proof.liveIno ||
+          !dbStat ||
+          !dbStat.isFile() ||
+          dbStat.isSymbolicLink() ||
+          dbStat.dev.toString() !== proof.dbDev ||
+          dbStat.ino.toString() !== proof.dbIno ||
+          Number(dbStat.size) !== proof.dbSize ||
+          !predStat ||
+          !predStat.isFile() ||
+          predStat.isSymbolicLink() ||
+          predStat.dev.toString() !== proof.predecessorDbDev ||
+          predStat.ino.toString() !== proof.predecessorDbIno
+        ) {
+          throw new Error('Placed Workspace restore identity disagrees with file-worker proof.');
         }
       } catch {
         throw refusal('recovery_required', 'workspace-restore-placed-inventory', 'execute');
       }
 
       // Verify placed candidate n+1 at L: clean sidecars, matching kind, and zero unfinished work.
-      const targetPath = workspaceGenerationPath(
-        workspaceRoot,
-        activate.workspaceId,
-        activate.generation
-      );
       for (const suffix of ['-wal', '-shm', '-journal', '.creating']) {
         if (existsSync(`${targetPath}${suffix}`)) {
           throw refusal('recovery_required', 'workspace-restore-candidate-sidecar', 'execute');
@@ -6662,6 +6705,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           preservationBackupId: activate.preservationBackupId,
           preservationManifestDigest: activate.preservationManifestDigest,
           placedInventoryDigest: activate.placedInventoryDigest,
+          placedLiveIno: activate.placementProof.liveIno,
+          placedDbIno: activate.placementProof.dbIno,
           interruptedTurnIds: [...activate.interruptedTurnIds],
         }),
         audit: (tx) => {

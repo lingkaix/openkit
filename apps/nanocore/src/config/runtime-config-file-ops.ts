@@ -6,6 +6,7 @@ import {
   AuthoredProviderProfileSchema,
   ProviderKindSchema,
   parseResourceCatalogDocument,
+  type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import { canonicalIdentifierName, compareCodeUnits, readRetainedV1 } from '@openkit/protocol';
 import {
@@ -75,6 +76,105 @@ export interface RawWorkspaceConfigFiles {
   readonly workspaceConfig: RawConfigFileEntry | null;
   readonly dataSources: RawConfigFileEntry | null;
   readonly resourceCatalog: RawConfigFileEntry | null;
+  readonly restoreExecutionHold?: RawConfigFileEntry | null | undefined;
+}
+
+/** Sibling control marker keeping restored catalog MCP bindings disabled until re-authorized. */
+export const RESTORE_CATALOG_EXECUTION_HOLD_FILE = 'restore-execution-hold.json';
+
+/** Workspace-relative path of the restore catalog execution hold marker. */
+export const RESTORE_CATALOG_EXECUTION_HOLD_REL = `catalog/${RESTORE_CATALOG_EXECUTION_HOLD_FILE}`;
+
+/** Parsed pending-reauthorization state for one restored Workspace catalog. */
+export type RestoreCatalogExecutionHold =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'held'; readonly revisions: Readonly<Record<string, number>> }
+  | { readonly kind: 'corrupt' };
+
+/** Parses one raw `catalog/restore-execution-hold.json` file, failing closed on any damage. */
+export function parseRestoreCatalogExecutionHold(
+  raw: RawConfigFileEntry | null | undefined,
+  workspaceId: string
+): RestoreCatalogExecutionHold {
+  if (!raw) return { kind: 'none' };
+  try {
+    const parsed = JSON.parse(raw.content) as {
+      readonly schemaVersion?: unknown;
+      readonly workspaceId?: unknown;
+      readonly heldMcpBindingRevisions?: unknown;
+    };
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.schemaVersion !== 1 ||
+      parsed.workspaceId !== workspaceId ||
+      !parsed.heldMcpBindingRevisions ||
+      typeof parsed.heldMcpBindingRevisions !== 'object' ||
+      Array.isArray(parsed.heldMcpBindingRevisions)
+    ) {
+      return { kind: 'corrupt' };
+    }
+    const revisions: Record<string, number> = Object.create(null);
+    for (const [entryId, rev] of Object.entries(
+      parsed.heldMcpBindingRevisions as Record<string, unknown>
+    )) {
+      if (entryId.length === 0 || typeof rev !== 'number' || !Number.isInteger(rev) || rev < 0) {
+        return { kind: 'corrupt' };
+      }
+      revisions[entryId] = rev;
+    }
+    return { kind: 'held', revisions };
+  } catch {
+    return { kind: 'corrupt' };
+  }
+}
+
+/**
+ * Reads `catalog/restore-execution-hold.json` from one Workspace root.
+ * Only confirmed `ENOENT` means absent; any unreadable, symlinked, or non-regular file fails closed
+ * as a corrupt sentinel so restored MCP execution can never be silently re-enabled.
+ */
+export function readRestoreCatalogExecutionHoldFileSync(
+  workspaceRoot: string
+): RawConfigFileEntry | null {
+  const holdPath = join(workspaceRoot, 'catalog', RESTORE_CATALOG_EXECUTION_HOLD_FILE);
+  try {
+    const stat = lstatSync(holdPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      return { path: holdPath, content: '' };
+    }
+    return { path: holdPath, content: readCanonicalTextFile(holdPath) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    return { path: holdPath, content: '' };
+  }
+}
+
+/** Enforces pending post-restore authorization across normal load, reload, and boot projections. */
+export function applyRestoreCatalogExecutionHold(
+  catalog: WorkspaceMcpServerCatalog,
+  hold: RestoreCatalogExecutionHold
+): WorkspaceMcpServerCatalog {
+  if (hold.kind === 'none') return catalog;
+  if (hold.kind === 'corrupt') {
+    return {
+      ...catalog,
+      servers: catalog.servers.map((server) => ({ ...server, enabled: false })),
+    };
+  }
+  return {
+    ...catalog,
+    servers: catalog.servers.map((server) => {
+      if (!Object.hasOwn(hold.revisions, server.id)) return server;
+      const heldRevision = hold.revisions[server.id]!;
+      if ((server.bindingRevision ?? 0) <= heldRevision) {
+        return { ...server, enabled: false };
+      }
+      return server;
+    }),
+  };
 }
 
 /** Off-Main snapshot of raw configuration files under one DATA_ROOT. */
@@ -700,11 +800,21 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
       input.scope === 'all'
         ? readOptionalRawFile(join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'))
         : null;
+    const restoreExecutionHold =
+      input.scope === 'all'
+        ? readRestoreCatalogExecutionHoldFileSync(join(dataRoot, 'workspaces', workspaceId))
+        : null;
     if (input.scope === 'scoped' && input.includeSkillCatalogs) {
       workspaceSkillIds[workspaceId] = readCanonicalWorkspaceSkillIds(dataRoot, workspaceId);
     }
     if (workspaceConfig || dataSources || resourceCatalog) {
-      workspaces.push({ workspaceId, workspaceConfig, dataSources, resourceCatalog });
+      workspaces.push({
+        workspaceId,
+        workspaceConfig,
+        dataSources,
+        resourceCatalog,
+        restoreExecutionHold,
+      });
     }
   }
 

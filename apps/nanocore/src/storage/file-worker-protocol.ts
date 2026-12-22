@@ -316,6 +316,8 @@ export type FileWorkerRequest =
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly backupId: string;
+      readonly w7Revision: number;
+      readonly predecessorGeneration: number;
       readonly nextGeneration: number;
       readonly expectedManifestDigest: string;
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
@@ -417,11 +419,27 @@ export interface FileWorkerWorkspaceRestoreSlotEntry {
   readonly hasPredecessor: boolean;
 }
 
+/** O(1) uninterrupted placement proof returned by the file worker for W1 publication. */
+export interface FileWorkerRestorePlacementProof {
+  readonly w7Revision: number;
+  readonly sourceManifestDigest: string;
+  readonly placedInventoryDigest: string;
+  readonly expectedInventoryFileCount: number;
+  readonly liveDev: string;
+  readonly liveIno: string;
+  readonly dbDev: string;
+  readonly dbIno: string;
+  readonly dbSize: number;
+  readonly predecessorDbDev: string;
+  readonly predecessorDbIno: string;
+}
+
 /** Result of off-Main final post-swap inventory and reference-closure proof before W1. */
 export interface FileWorkerVerifyPlacedRestoreResult {
   readonly placedInventoryDigest: string;
   readonly fileCount: number;
   readonly totalBytes: number;
+  readonly placementProof: FileWorkerRestorePlacementProof;
 }
 
 /** Off-Main verified and pre-sorted tar stream plan for `workspace.backup-download`. */

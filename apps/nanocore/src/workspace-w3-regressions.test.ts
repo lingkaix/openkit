@@ -30,8 +30,9 @@ import {
   importWorkspaceSkill,
   readWorkspaceResourceCatalog,
   replaceWorkspaceEffectiveMcpCatalog,
+  updateMcpBinding,
 } from './catalog/resource-catalog.js';
-import { createRuntimeConfigManager } from './config/runtime-config.js';
+import { createRuntimeConfigManager, loadRuntimeConfig } from './config/runtime-config.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from './knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
@@ -2550,7 +2551,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'Restore Config Off-Main',
     });
-    // Write a valid Workspace MCP server catalog with an enabled HTTP server before backup.
+    // Write a valid Workspace MCP server catalog with two enabled HTTP servers before backup.
     replaceWorkspaceEffectiveMcpCatalog({
       dataRoot,
       workspaceId: ws.id,
@@ -2569,9 +2570,23 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             timeoutMs: 30_000,
             transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           },
+          {
+            id: 'mcp-beta',
+            enabled: true,
+            allowedTools: ['beta'],
+            credentialBindings: [],
+            componentVersionDigest: `sha256:${'2'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
+            schemaPolicy: 'tracking',
+            timeoutMs: 30_000,
+            transport: { kind: 'http', endpoint: 'https://beta.example.test/mcp', headers: {} },
+          },
         ],
       }),
     });
+    const catalogPath = join(workspaceLiveDir(dataRoot, ws.id), 'catalog', 'catalog.json');
+    const backedUpCatalogBytes = readFileSync(catalogPath, 'utf8');
 
     const bakId = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
@@ -2609,6 +2624,41 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
+    // review2-n1-5f8803c28 A2: restored catalog.json bytes stay verbatim while execution stays
+    // disabled across in-memory reload, fresh createRuntimeConfigManager, loadRuntimeConfig, and reloadWorkspace.
+    expect(readFileSync(catalogPath, 'utf8')).toBe(backedUpCatalogBytes);
+    expect(
+      configManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+    const freshManager = createRuntimeConfigManager({ dataRoot });
+    expect(
+      freshManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+    expect(
+      freshManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
+    ).toBe(false);
+    expect(
+      loadRuntimeConfig(dataRoot)
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+    configManager.reloadRecoveredWorkspace(ws.id, () => undefined);
+    expect(
+      configManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+    await configManager.reload('apply');
     expect(
       configManager
         .current()
@@ -2616,31 +2666,81 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
     ).toBe(false);
 
-    // Part 2: Forced reload failure after W1 keeps W1 committed (Active gen 3), fences ONLY this
-    // Workspace, and throws explicit 409 recovery_required instead of reporting success.
+    // Re-authorizing ONLY mcp-echo through the Supply owner re-enables mcp-echo across fresh loads
+    // while leaving mcp-beta disabled until separately authorized.
+    const currentCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
+    const echoBinding = currentCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
+    updateMcpBinding({
+      dataRoot,
+      owner: { kind: 'workspace', workspaceId: ws.id },
+      entryId: 'mcp-echo',
+      expectedRevision: currentCatalog.revision,
+      binding: {
+        allowedTools: echoBinding.allowedTools,
+        credentialBindings: echoBinding.credentialBindings,
+        enabled: true,
+        pinnedSchemaSnapshotId: echoBinding.pinnedSchemaSnapshotId,
+        revision: echoBinding.revision,
+        schemaPolicy: echoBinding.schemaPolicy,
+        timeoutMs: echoBinding.timeoutMs,
+      },
+    });
+    const afterReauth = createRuntimeConfigManager({ dataRoot }).current();
+    expect(
+      afterReauth.workspaceMcpServerCatalogs
+        .find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(true);
+    expect(
+      afterReauth.workspaceMcpServerCatalogs
+        .find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
+    ).toBe(false);
+
+    // Part 2 (review2-n1-5f8803c28 A1): ONE-SHOT reload failure after W1 runs the callback ONCE,
+    // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
+    // AND repeating the same restore request while still fenced ALSO refuses 409 recovery_required.
     await archiveWorkspaceOffMain(dataRoot, {
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
+    const failingReqId = randomUUID();
+    let reloadCalls = 0;
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
         workspaceId: ws.id,
         backupId: bakId,
-        requestId: randomUUID(),
+        requestId: failingReqId,
         acknowledgeLostSafety: true,
         reloadRecoveredWorkspace: () => {
-          throw new Error('forced reload failure');
+          reloadCalls += 1;
+          if (reloadCalls === 1) {
+            throw new Error('one-shot forced reload failure');
+          }
         },
       })
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    expect(reloadCalls).toBe(1);
     const regAfter = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: ws.id,
     });
     expect(regAfter.kind === 'registry' && regAfter.record?.lifecycleState).toBe('active');
     expect(regAfter.kind === 'registry' && regAfter.record?.activeDbGeneration).toBe(3);
+    expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
+
+    // Repeat with the exact same requestId while refresh remains unresolved must stay recovery_required.
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+        requestId: failingReqId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
   });
 
@@ -2743,6 +2843,43 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(regAfterBudget.kind === 'registry' && regAfterBudget.record?.activeDbGeneration).toBe(1);
     expect(readFileSync(join(wsRoot, 'files', 'note.txt'), 'utf8')).toBe('predecessor-v2');
+
+    // review2-n1-5f8803c28 B1: delaying ONLY the forwarded W1 activation write past a shortened
+    // monotonic budget causes W1 itself to refuse and reverse live back to Archived gen 1.
+    let delayedW1 = false;
+    const w1DelaySpy = vi
+      .spyOn(client, 'write')
+      .mockImplementation(async (target, op, payload, opts) => {
+        if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !delayedW1) {
+          delayedW1 = true;
+          await new Promise((resolve) => setTimeout(resolve, 2_600));
+        }
+        return origWrite(target, op, payload, opts);
+      });
+    try {
+      await expect(
+        restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: bakId,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+          restoreBudgetMs: 2_500,
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+      expect(delayedW1).toBe(true);
+    } finally {
+      w1DelaySpy.mockRestore();
+    }
+    const regAfterLateW1 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterLateW1.kind === 'registry' && regAfterLateW1.record?.lifecycleState).toBe(
+      'archived'
+    );
+    expect(regAfterLateW1.kind === 'registry' && regAfterLateW1.record?.activeDbGeneration).toBe(1);
+    expect(readFileSync(join(wsRoot, 'files', 'note.txt'), 'utf8')).toBe('predecessor-v2');
   });
 
   it('review2-n1-b3b95754f A3 + B1: refuses incomplete placed inventory before W1 and reserves full DB bytes across staging', async () => {
@@ -2807,16 +2944,38 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       'archived'
     );
 
-    // A3 probe 2: remove files/shared.txt right before restoreActivateCommit (caught inside W1 too!).
+    // review2-n1-5f8803c28 B2: W1 binds the file worker's placementProof in O(1) without walking
+    // the whole inventory; mutating the proof or candidate DB right before W1 refuses and reverses live.
     const client = getCoreStorageClient(dataRoot);
     const origWrite = client.write.bind(client);
-    let unlinkedAtW1 = false;
+    let tamperedProofAtW1 = false;
     const w1Probe = vi
       .spyOn(client, 'write')
       .mockImplementation(async (target, op, payload, opts) => {
-        if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !unlinkedAtW1) {
-          unlinkedAtW1 = true;
-          unlinkSync(join(wsRoot, 'files', 'shared.txt'));
+        if (
+          op.op === workspaceStorageOperations.ops.restoreActivateCommit.op &&
+          !tamperedProofAtW1
+        ) {
+          tamperedProofAtW1 = true;
+          const req = payload as {
+            caller: unknown;
+            activate: { placementProof: { dbIno: string } } & Record<string, unknown>;
+          };
+          return origWrite(
+            target,
+            op,
+            {
+              ...req,
+              activate: {
+                ...req.activate,
+                placementProof: {
+                  ...req.activate.placementProof,
+                  dbIno: '999999999999',
+                },
+              },
+            },
+            opts
+          );
         }
         return origWrite(target, op, payload, opts);
       });
@@ -2830,7 +2989,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           acknowledgeLostSafety: true,
         })
       ).rejects.toMatchObject({ code: 'recovery_required' });
-      expect(unlinkedAtW1).toBe(true);
+      expect(tamperedProofAtW1).toBe(true);
     } finally {
       w1Probe.mockRestore();
     }

@@ -1,5 +1,4 @@
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
@@ -10,7 +9,7 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
-import { refuseScope } from './bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError } from './operation-error.js';
 import {
   FileAdmissionError,
@@ -640,6 +639,13 @@ export async function restoreWorkspaceBackupOffMain(
           );
         }
         if (existingReceipt.status === 'match') {
+          if (!isScopeAdmitted(dataRoot, 'workspace', input.workspaceId)) {
+            throw new OperationError(
+              'recovery_required',
+              'Workspace was restored, but runtime configuration refresh remains unresolved; scope is fenced until recovery.',
+              409
+            );
+          }
           const verified = await fileWorkerVerifyWorkspaceBackup(
             {
               dataRoot,
@@ -714,12 +720,16 @@ export async function restoreWorkspaceBackupOffMain(
             requestId
           );
 
-          // Enforce one monotonic elapsed budget from W7 through W1 (review2-n1-b3b95754f A2).
+          // Enforce one cross-thread monotonic elapsed budget from W7 through W1 (review2-n1-b3b95754f A2,
+          // review2-n1-5f8803c28 B1). CLOCK_MONOTONIC via process.hrtime.bigint() is shared across Main
+          // and the storage worker so W1 checks the exact same deadline when it actually runs.
           const budgetMs = input.restoreBudgetMs ?? DEFAULT_WORKSPACE_RESTORE_BUDGET_MS;
-          const restoreDeadlineMonoMs = performance.now() + budgetMs;
+          const restoreDeadlineMonoNs =
+            process.hrtime.bigint() + BigInt(Math.max(1, Math.trunc(budgetMs))) * 1_000_000n;
           const assertBudgetRemaining = (): number => {
-            const remaining = Math.floor(restoreDeadlineMonoMs - performance.now());
-            if (remaining <= 0) {
+            const remainingNs = restoreDeadlineMonoNs - process.hrtime.bigint();
+            const remaining = Number(remainingNs / 1_000_000n);
+            if (remainingNs <= 0n || remaining <= 0) {
               throw new OperationError(
                 'recovery_required',
                 'Workspace restore exceeded its monotonic budget before W1 commit.',
@@ -821,6 +831,12 @@ export async function restoreWorkspaceBackupOffMain(
             invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
           };
 
+          let committedW1: {
+            readonly committedW7Rev: number;
+            readonly committedPrevGen: number;
+            readonly currentRevision: number;
+            readonly interruptedTurnIds: readonly string[];
+          };
           try {
             assertBudgetRemaining();
             // Transition W7: Archived -> Restoring (retaining predecessor generation n).
@@ -963,12 +979,14 @@ export async function restoreWorkspaceBackupOffMain(
               budgetedSignal()
             );
 
-            // Step D2: Verify complete placed inventory & reference closure at L off-Main before W1 (A3).
+            // Step D2: Verify complete placed inventory & reference closure at L off-Main before W1 (A3, B2).
             const placedProof = await fileWorkerVerifyPlacedWorkspaceRestore(
               {
                 dataRoot,
                 workspaceId: input.workspaceId,
                 backupId: input.backupId,
+                w7Revision,
+                predecessorGeneration: previousGeneration,
                 nextGeneration,
                 expectedManifestDigest: verified.manifestDigest,
                 expectedPurposes: ['backup', 'preservation'],
@@ -976,7 +994,7 @@ export async function restoreWorkspaceBackupOffMain(
               budgetedSignal()
             );
 
-            // Step E: Enforce remaining monotonic budget immediately before publishing W1 atomically.
+            // Step E: Enforce remaining monotonic budget immediately before AND inside W1 (B1).
             assertBudgetRemaining();
             w1Dispatched = true;
             const activated = await client.write(
@@ -993,6 +1011,8 @@ export async function restoreWorkspaceBackupOffMain(
                   preservationManifestDigest,
                   restoreOriginalKey,
                   placedInventoryDigest: placedProof.placedInventoryDigest,
+                  placementProof: placedProof.placementProof,
+                  deadlineMonotonicNs: restoreDeadlineMonoNs.toString(),
                   acknowledgeLostSafety: true,
                   generation: nextGeneration,
                   expectedRegistryRevision: w7Revision,
@@ -1001,12 +1021,12 @@ export async function restoreWorkspaceBackupOffMain(
                 },
               }
             );
-            return await finishCommittedW1(
-              w7Revision,
-              previousGeneration,
-              activated.value.registryRevision,
-              stagedInterruptedTurnIds
-            );
+            committedW1 = {
+              committedW7Rev: w7Revision,
+              committedPrevGen: previousGeneration,
+              currentRevision: activated.value.registryRevision,
+              interruptedTurnIds: stagedInterruptedTurnIds,
+            };
           } catch (error) {
             // Ordered Core readback behind the storage worker inside the SAME freeze for BOTH
             // uncertain W7 and uncertain W1 replies (review2-n1-b3b95754f A2).
@@ -1028,32 +1048,42 @@ export async function restoreWorkspaceBackupOffMain(
               }
               // NEVER roll back if W1 committed (including on lost W1 reply)!
               if (inspection.w1) {
-                const committedW7Rev =
-                  w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1;
-                const committedPrevGen = previousGeneration ?? inspection.w1.fromGeneration;
-                return await finishCommittedW1(
-                  committedW7Rev,
-                  committedPrevGen,
-                  inspection.record?.registryRevision ?? inspection.w1.toRevision,
-                  inspection.w1.interruptedTurnIds
-                );
+                committedW1 = {
+                  committedW7Rev:
+                    w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1,
+                  committedPrevGen: previousGeneration ?? inspection.w1.fromGeneration,
+                  currentRevision: inspection.record?.registryRevision ?? inspection.w1.toRevision,
+                  interruptedTurnIds: inspection.w1.interruptedTurnIds,
+                };
+              } else {
+                // If our exact W7 committed and is still current in Core, reverse it LIVE under this freeze!
+                if (
+                  inspection.w7 &&
+                  inspection.w7.originalKey === restoreOriginalKey &&
+                  inspection.record?.lifecycleState === 'restoring' &&
+                  inspection.record.registryRevision === inspection.w7.toRevision
+                ) {
+                  await reverseUncommittedW7(
+                    inspection.w7.toRevision,
+                    inspection.w7.fromGeneration
+                  ).catch(() => undefined);
+                }
+                // If inspection.w7 is null, W7 never committed -> nothing to reverse.
+                throw error;
               }
-              // If our exact W7 committed and is still current in Core, reverse it LIVE under this freeze!
-              if (
-                inspection.w7 &&
-                inspection.w7.originalKey === restoreOriginalKey &&
-                inspection.record?.lifecycleState === 'restoring' &&
-                inspection.record.registryRevision === inspection.w7.toRevision
-              ) {
-                await reverseUncommittedW7(
-                  inspection.w7.toRevision,
-                  inspection.w7.fromGeneration
-                ).catch(() => undefined);
-              }
-              // If inspection.w7 is null, W7 never committed -> nothing to reverse.
+            } else {
+              throw error;
             }
-            throw error;
           }
+
+          // Separate W1 commit resolution from post-W1 refresh (review2-n1-5f8803c28 A1):
+          // once W1 is committed, run finishCommittedW1 ONCE and preserve recovery_required + scope fence on failure.
+          return await finishCommittedW1(
+            committedW1.committedW7Rev,
+            committedW1.committedPrevGen,
+            committedW1.currentRevision,
+            committedW1.interruptedTurnIds
+          );
         },
         { ...(input.signal ? { signal: input.signal } : {}) }
       );

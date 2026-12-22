@@ -83,6 +83,9 @@ import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/kn
 import {
   deleteConfigFileSync,
   listConfigFilesSync,
+  parseRestoreCatalogExecutionHold,
+  RESTORE_CATALOG_EXECUTION_HOLD_FILE,
+  RESTORE_CATALOG_EXECUTION_HOLD_REL,
   readConfigFileSync,
   readConfigTreeSync,
   saveConfigFileSync,
@@ -2995,6 +2998,42 @@ async function stageWorkspaceRestoreTreeAsync(input: {
     }
   }
 
+  // Keep the restored catalog/catalog.json bytes intact, and write a durable pending-authorization
+  // hold beside it so restored MCP execution stays disabled across normal load, reload, and boot
+  // until the current Supply owner explicitly re-authorizes each binding (review2-n1-5f8803c28 A2).
+  const stagedCatalogPath = join(stageDir, 'catalog', 'catalog.json');
+  const stagedCatalogStat = lstatSync(stagedCatalogPath, { throwIfNoEntry: false });
+  if (stagedCatalogStat && stagedCatalogStat.isFile() && !stagedCatalogStat.isSymbolicLink()) {
+    const restoredCatalog = parseLoadedResourceCatalogText(
+      readCanonicalTextFile(stagedCatalogPath),
+      { kind: 'workspace', workspaceId: input.workspaceId }
+    );
+    const heldMcpBindingRevisions: Record<string, number> = Object.create(null);
+    for (const binding of restoredCatalog.mcp.bindings) {
+      heldMcpBindingRevisions[binding.entryId] = binding.revision;
+    }
+    const holdPayload = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        workspaceId: input.workspaceId,
+        heldMcpBindingRevisions,
+      },
+      null,
+      2
+    )}\n`;
+    const holdPath = join(stageDir, 'catalog', RESTORE_CATALOG_EXECUTION_HOLD_FILE);
+    writeCanonicalFileAtomic(
+      holdPath,
+      holdPayload,
+      Buffer.byteLength(holdPayload),
+      undefined,
+      undefined,
+      'replace'
+    );
+    chmodSync(holdPath, 0o600);
+    syncInstalledFile(holdPath);
+  }
+
   syncTreeBottomUpSync(stageDir);
   syncCanonicalDirectory(slotDir);
 
@@ -3018,6 +3057,8 @@ function verifyPlacedWorkspaceRestoreSync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly backupId: string;
+  readonly w7Revision: number;
+  readonly predecessorGeneration: number;
   readonly nextGeneration: number;
   readonly expectedManifestDigest: string;
   readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
@@ -3041,7 +3082,7 @@ function verifyPlacedWorkspaceRestoreSync(input: {
   });
 
   const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
-  const liveStat = lstatSync(liveDir, { throwIfNoEntry: false });
+  const liveStat = lstatSync(liveDir, { bigint: true, throwIfNoEntry: false });
   if (!liveStat || !liveStat.isDirectory() || liveStat.isSymbolicLink()) {
     throw new WorkerTaskError(
       'recovery_required',
@@ -3051,12 +3092,34 @@ function verifyPlacedWorkspaceRestoreSync(input: {
   assertCanonicalDirectory(liveDir);
   assertCleanStagedDatabaseTreeSync(liveDir, input.workspaceId, input.nextGeneration);
 
-  const rootDev = liveStat.dev;
+  const predecessorDir = workspaceRestorePredecessorDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const predecessorDbAbs = workspaceGenerationPath(
+    predecessorDir,
+    input.workspaceId,
+    input.predecessorGeneration
+  );
+  const predecessorDbStat = lstatSync(predecessorDbAbs, { bigint: true, throwIfNoEntry: false });
+  if (!predecessorDbStat || !predecessorDbStat.isFile() || predecessorDbStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Predecessor Workspace database is missing at P during placed-restore verification.'
+    );
+  }
+
+  const rootDev = Number(liveStat.dev);
   const dbAbs = workspaceGenerationPath(liveDir, input.workspaceId, input.nextGeneration);
   const expectedGenRel = relative(liveDir, dbAbs).replaceAll(sep, '/');
   const expectedFiles = new Map(
     sealed.manifest.inventory
-      .filter((entry) => entry.path !== PORTABLE_WORKSPACE_DB_RELATIVE_PATH)
+      .filter(
+        (entry) =>
+          entry.path !== PORTABLE_WORKSPACE_DB_RELATIVE_PATH &&
+          entry.path !== RESTORE_CATALOG_EXECUTION_HOLD_REL
+      )
       .map((entry) => [entry.path, entry])
   );
   const expectedDirs = new Map(
@@ -3174,8 +3237,52 @@ function verifyPlacedWorkspaceRestoreSync(input: {
     totalBytes += measured.byteLength;
   }
 
+  const hasCatalogDoc = expectedFiles.has('catalog/catalog.json');
+  if (hasCatalogDoc) {
+    if (!actualFileSet.has(RESTORE_CATALOG_EXECUTION_HOLD_REL)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Placed restored Workspace omits required catalog execution hold.'
+      );
+    }
+    const holdAbs = join(liveDir, ...RESTORE_CATALOG_EXECUTION_HOLD_REL.split('/'));
+    const holdParsed = parseRestoreCatalogExecutionHold(
+      { path: holdAbs, content: readCanonicalTextFile(holdAbs) },
+      input.workspaceId
+    );
+    if (holdParsed.kind !== 'held') {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Placed restored Workspace catalog execution hold is invalid.'
+      );
+    }
+    const placedCatalog = parseLoadedResourceCatalogText(
+      readCanonicalTextFile(join(liveDir, 'catalog', 'catalog.json')),
+      { kind: 'workspace', workspaceId: input.workspaceId }
+    );
+    for (const binding of placedCatalog.mcp.bindings) {
+      const heldRev = holdParsed.revisions[binding.entryId];
+      if (heldRev === undefined || heldRev < binding.revision) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Placed restored Workspace omits execution hold for MCP binding ${binding.entryId}.`
+        );
+      }
+    }
+  }
+
   for (const relPath of actualFiles) {
     if (relPath === expectedGenRel || expectedFiles.has(relPath)) continue;
+    if (relPath === RESTORE_CATALOG_EXECUTION_HOLD_REL && hasCatalogDoc) {
+      const measured = measureCanonicalFile(join(liveDir, ...relPath.split('/')));
+      verifiedInventory.push({
+        path: relPath,
+        bytes: measured.byteLength,
+        sha256: measured.contentDigest,
+      });
+      totalBytes += measured.byteLength;
+      continue;
+    }
     if (SANITIZED_CONTENT_BLOB_PATTERN.test(relPath)) {
       const measured = measureCanonicalFile(join(liveDir, ...relPath.split('/')));
       verifiedInventory.push({
@@ -3193,6 +3300,7 @@ function verifyPlacedWorkspaceRestoreSync(input: {
   }
 
   const dbMeasured = measureCanonicalFile(dbAbs);
+  const dbBigStat = lstatSync(dbAbs, { bigint: true });
   verifiedInventory.push({
     path: expectedGenRel,
     bytes: dbMeasured.byteLength,
@@ -3219,6 +3327,19 @@ function verifyPlacedWorkspaceRestoreSync(input: {
     placedInventoryDigest,
     fileCount: verifiedInventory.length,
     totalBytes,
+    placementProof: {
+      w7Revision: input.w7Revision,
+      sourceManifestDigest: sealed.manifestDigest,
+      placedInventoryDigest,
+      expectedInventoryFileCount: expectedFiles.size,
+      liveDev: liveStat.dev.toString(),
+      liveIno: liveStat.ino.toString(),
+      dbDev: dbBigStat.dev.toString(),
+      dbIno: dbBigStat.ino.toString(),
+      dbSize: dbMeasured.byteLength,
+      predecessorDbDev: predecessorDbStat.dev.toString(),
+      predecessorDbIno: predecessorDbStat.ino.toString(),
+    },
   };
 }
 
@@ -3475,6 +3596,7 @@ function readWorkspaceConfigFilesSync(input: {
   }
 
   let resourceCatalog: RawWorkspaceConfigFiles['resourceCatalog'] = null;
+  let restoreExecutionHold: RawWorkspaceConfigFiles['restoreExecutionHold'] = null;
   const catalogDir = join(sourceRoot, 'catalog');
   const catalogDirStat = lstatSync(catalogDir, { throwIfNoEntry: false });
   if (catalogDirStat) {
@@ -3501,6 +3623,30 @@ function readWorkspaceConfigFilesSync(input: {
         content: catalogText,
       };
     }
+    const holdAbs = join(catalogDir, RESTORE_CATALOG_EXECUTION_HOLD_FILE);
+    const holdStat = lstatSync(holdAbs, { throwIfNoEntry: false });
+    if (holdStat) {
+      if (!holdStat.isFile() || holdStat.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Restored Workspace catalog execution hold is unsafe.'
+        );
+      }
+      const holdText = readCanonicalTextFile(holdAbs);
+      if (
+        parseRestoreCatalogExecutionHold({ path: holdAbs, content: holdText }, workspaceId).kind !==
+        'held'
+      ) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Restored Workspace catalog execution hold is invalid.'
+        );
+      }
+      restoreExecutionHold = {
+        path: join(liveRoot, 'catalog', RESTORE_CATALOG_EXECUTION_HOLD_FILE),
+        content: holdText,
+      };
+    }
   }
 
   return {
@@ -3511,6 +3657,7 @@ function readWorkspaceConfigFilesSync(input: {
     },
     dataSources,
     resourceCatalog,
+    restoreExecutionHold,
   };
 }
 

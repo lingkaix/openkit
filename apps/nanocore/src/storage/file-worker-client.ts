@@ -880,6 +880,8 @@ export function fileWorkerVerifyPlacedWorkspaceRestore(
     readonly dataRoot: string;
     readonly workspaceId: string;
     readonly backupId: string;
+    readonly w7Revision: number;
+    readonly predecessorGeneration: number;
     readonly nextGeneration: number;
     readonly expectedManifestDigest: string;
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
