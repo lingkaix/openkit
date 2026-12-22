@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -297,7 +297,7 @@ export async function writeHotDataRootBackup(
   rmSync(input.backupRoot, { recursive: true, force: true });
   const copiedMode = copyDataRootForBackup(input, false);
 
-  snapshotSqliteDatabases(input.dataRoot, input.backupRoot);
+  await snapshotSqliteDatabasesAsync(input.dataRoot, input.backupRoot);
   const appsAfter = listLightAppDirectoryPaths(input.dataRoot);
   if (appsBefore.join('\n') !== appsAfter.join('\n')) {
     throw new Error('Light App inventory changed during hot backup capture.');
@@ -327,7 +327,7 @@ export async function writeHotDataRootBackup(
  * @param backupRoot Already copied destination tree.
  * @throws Error when the child cannot capture every database.
  */
-function snapshotSqliteDatabases(dataRoot: string, backupRoot: string): void {
+async function snapshotSqliteDatabasesAsync(dataRoot: string, backupRoot: string): Promise<void> {
   const databases = listRegularBackupFiles(dataRoot)
     .filter(
       (path) =>
@@ -337,12 +337,18 @@ function snapshotSqliteDatabases(dataRoot: string, backupRoot: string): void {
     .map((path) => ({ source: join(dataRoot, path), destination: join(backupRoot, path) }));
   if (!databases.length) return;
 
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--input-type=commonjs',
-      '-e',
-      `const { readFileSync } = require('node:fs');
+  const payload = JSON.stringify({
+    nativeModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+    databases,
+  });
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=commonjs',
+        '-e',
+        `const { readFileSync } = require('node:fs');
 const { nativeModule, databases } = JSON.parse(readFileSync(0, 'utf8'));
 const Database = require(nativeModule);
 (async () => {
@@ -364,19 +370,22 @@ const Database = require(nativeModule);
     }
   }
 })().catch(() => { process.exitCode = 1; });`,
-    ],
-    {
-      input: JSON.stringify({
-        nativeModule: createRequire(import.meta.url).resolve('better-sqlite3'),
-        databases,
-      }),
-      env: { LANG: 'C', LC_ALL: 'C', TZ: 'UTC' },
-      stdio: ['pipe', 'ignore', 'ignore'],
-    }
-  );
-  if (result.error || result.signal || result.status !== 0) {
-    throw new Error('SQLite backup capture failed.');
-  }
+      ],
+      {
+        env: { LANG: 'C', LC_ALL: 'C', TZ: 'UTC' },
+        stdio: ['pipe', 'ignore', 'ignore'],
+      }
+    );
+    child.once('error', () => rejectPromise(new Error('SQLite backup capture failed.')));
+    child.once('close', (code, signal) => {
+      if (signal || code !== 0) {
+        rejectPromise(new Error('SQLite backup capture failed.'));
+      } else {
+        resolvePromise();
+      }
+    });
+    child.stdin.end(payload);
+  });
 }
 
 /** Internal input for writing a data-root backup manifest. */

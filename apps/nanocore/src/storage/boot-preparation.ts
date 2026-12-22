@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import {
@@ -37,6 +38,7 @@ export async function prepareDatabases(
   dataRoot: string,
   options: { readonly freshInitialization: boolean }
 ): Promise<{ readonly migrationIds: string[] }> {
+  reapInterruptedWorkspaceBackupStaging(dataRoot);
   if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
@@ -144,5 +146,23 @@ function prepareScope(
     }
   } catch {
     refuseScope(dataRoot, { scope, id, check: 'database' });
+  }
+}
+
+/**
+ * Reaps abandoned `workspace-capture-*` staging directories left behind by a crash during
+ * backup or deletion capture (RG-TA-6). Runs strictly after the exclusive Data Root lock is held.
+ */
+function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
+  const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces');
+  if (!existsSync(backupsRoot)) return;
+  for (const wsEntry of readdirSync(backupsRoot, { withFileTypes: true })) {
+    if (!wsEntry.isDirectory()) continue;
+    const wsBackupsDir = join(backupsRoot, wsEntry.name);
+    for (const entry of readdirSync(wsBackupsDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('workspace-capture-')) {
+        rmSync(join(wsBackupsDir, entry.name), { recursive: true, force: true });
+      }
+    }
   }
 }

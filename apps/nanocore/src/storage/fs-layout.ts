@@ -724,6 +724,10 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
         /^server\/backups\/workspaces\/([^/]+)\/([^/]+)\/db\/workspace\.sqlite$/.exec(reportPath);
       // The backup owner verifies this portable member before use. Boot does not open it as authority.
       if (snapshot && isEntityId('ws', snapshot[1]) && isEntityId('wsbak', snapshot[2])) continue;
+      // An interrupted backup/delete staging tree is reaped by boot preparation once the Data Root lock is held.
+      const interruptedStaging =
+        /^server\/backups\/workspaces\/([^/]+)\/workspace-capture-[^/]+\//.exec(reportPath);
+      if (interruptedStaging && isEntityId('ws', interruptedStaging[1])) continue;
       if (!/^workspaces\/[^/]+\/db\/workspace\.sqlite$/.test(reportPath))
         throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
     }

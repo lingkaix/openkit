@@ -3,8 +3,10 @@ import {
   ListAuthorizedWorkspacesResponseSchema,
   ListWorkspaceInvitationsResponseSchema,
   ListWorkspaceMembersResponseSchema,
+  OPERATION_DEFINITIONS,
   WorkspaceAccessRecoveryResponseSchema,
   WorkspaceDashboardResponseSchema,
+  WorkspaceDeletionResponseSchema,
   WorkspaceInvitationMutationResponseSchema,
   WorkspaceMemberMutationResponseSchema,
   WorkspaceOwnershipMutationResponseSchema,
@@ -24,6 +26,7 @@ import {
   TransferWorkspaceOwnershipRequestSchema,
   type WorkspaceInvitation,
 } from '@openkit/protocol/retained';
+import { asOperationError } from '../api-errors.js';
 import type { Actor } from '../auth/identity.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
@@ -42,15 +45,28 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { registerAppApiRoute } from '../openapi.js';
+import { prepareOperation } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  OperationError,
+  projectOperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import {
+  archiveWorkspaceOffMain,
+  deleteWorkspaceOffMain,
+  recoverWorkspaceLifecyclesOffMain,
+  unarchiveWorkspaceOffMain,
+} from '../workspace-lifecycle-service.js';
 import {
   createWorkspaceOffMain,
   deriveWorkspaceInvitationId,
@@ -63,6 +79,13 @@ import {
   throwWorkspaceError,
   transferWorkspaceOwnershipOffMain,
 } from '../workspace-provisioning.js';
+import {
+  captureWorkspaceBackupOffMain,
+  downloadWorkspaceBackupOffMain,
+  pauseDataRootWorkspacePublishers,
+  restoreWorkspaceBackupOffMain,
+  verifyWorkspaceBackupOffMain,
+} from '../workspace-snapshot-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 const WORKSPACE_INVITATION_LINK_PATH = '/invite/workspace';
@@ -217,8 +240,13 @@ function inviterCanManage(dataRoot: string, invitation: WorkspaceInvitation): bo
 
 /** Workspace: personal & shared Workspace lifecycle, projections, membership, and invitations. */
 export function createWorkspaceModule(services: CoreServices): CoreModule {
-  const { dataRoot, runtimeConfig } = services;
+  const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
   const owner = { dataRoot };
+  const dataRootAdminOps = createDataRootAdminOperationImplementations(
+    dataRoot,
+    fileAdmission,
+    pauseDataRootWorkspacePublishers
+  );
 
   const publishConfig = (workspaceId: string, name: string) =>
     runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
@@ -340,9 +368,46 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
           publishWorkspaceConfiguration: publishConfig,
         }),
     },
-    recover: () =>
-      recoverRestoringWorkspaces(dataRoot, { publishWorkspaceConfiguration: publishConfig }),
+    recover: async () => {
+      await recoverRestoringWorkspaces(dataRoot, { publishWorkspaceConfiguration: publishConfig });
+      await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    },
+    routes: (app) => {
+      registerAppApiRoute(app, 'workspace.backup-download', async (c) => {
+        c.res.headers.set('Cache-Control', 'no-store');
+        try {
+          const definition = OPERATION_DEFINITIONS['workspace.backup-download'];
+          let rawBody: unknown;
+          try {
+            rawBody = await c.req.json();
+          } catch {
+            throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+          }
+          const call = await prepareOperation(admission, definition, rawBody, {
+            kind: 'public',
+            actor: c.get('actor'),
+            signal: c.req.raw.signal,
+          });
+          return await call.run(async ({ input, context }) => {
+            if (context.kind !== 'public') {
+              throw accessDenied();
+            }
+            const parsed = definition.inputSchema.parse(input);
+            const actor = publicOperationActor(context);
+            return downloadWorkspaceBackupOffMain(dataRoot, {
+              caller: userCaller(actor, context),
+              workspaceId: parsed.workspaceId,
+              backupId: parsed.backupId,
+              signal: c.req.raw.signal,
+            });
+          });
+        } catch (error) {
+          return asOperationError(error, projectOperationError(error), c.get('actor'));
+        }
+      });
+    },
     operations: {
+      ...dataRootAdminOps,
       'workspace.create': async (input, context) => {
         try {
           const actor = publicOperationActor(context);
@@ -373,38 +438,45 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
           for (let offset = 0; offset < workspaceIds.length; offset += 4) {
             const batch = await Promise.all(
               workspaceIds.slice(offset, offset + 4).map(async (workspaceId) => {
-                const lifecycleState = authority?.workspaces[workspaceId]?.lifecycleState;
-                const target = await workspaceTarget(dataRoot, workspaceId, {
-                  access: 'read',
-                  signal: context.signal,
-                });
-                const projection = await getCoreStorageClient(dataRoot).read(
-                  target,
-                  workspaceStorageOperations.ops.productProjection,
-                  {
-                    dataRoot,
-                    caller,
-                    projection: { workspaceId, mode: 'list', lifecycleState },
-                  },
-                  { signal: context.signal }
-                );
-                if (projection.kind !== 'ready') {
-                  throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
-                }
-                return {
-                  workspaceId,
-                  workspace: WorkspaceRecordSchema.parse({
-                    ...projection.metadata,
-                    counts: {
-                      knowledgeEntryCount: 0,
-                      threadCount: projection.totalThreadCount ?? 0,
-                      artifactCount: projection.totalArtifactCount ?? 0,
+                try {
+                  const lifecycleState = authority?.workspaces[workspaceId]?.lifecycleState;
+                  const target = await workspaceTarget(dataRoot, workspaceId, {
+                    access: 'read',
+                    signal: context.signal,
+                  });
+                  const projection = await getCoreStorageClient(dataRoot).read(
+                    target,
+                    workspaceStorageOperations.ops.productProjection,
+                    {
+                      dataRoot,
+                      caller,
+                      projection: { workspaceId, mode: 'list', lifecycleState },
                     },
-                  }),
-                };
+                    { signal: context.signal }
+                  );
+                  if (projection.kind !== 'ready') {
+                    return null;
+                  }
+                  return {
+                    workspaceId,
+                    workspace: WorkspaceRecordSchema.parse({
+                      ...projection.metadata,
+                      counts: {
+                        knowledgeEntryCount: 0,
+                        threadCount: projection.totalThreadCount ?? 0,
+                        artifactCount: projection.totalArtifactCount ?? 0,
+                      },
+                    }),
+                  };
+                } catch {
+                  // Isolate a damaged, missing, or retired Workspace so healthy Workspaces remain listable (A-FLT-62).
+                  return null;
+                }
               })
             );
-            loaded.push(...batch);
+            for (const item of batch) {
+              if (item) loaded.push(item);
+            }
           }
           // Recheck current membership after the final await so a removed Workspace is never disclosed (A-IDN-24, A-IDN-28).
           await context.recheckAdmission?.();
@@ -1298,6 +1370,99 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
             expectedRegistryRevision: request.expectedRegistryRevision,
           });
           return WorkspaceAccessRecoveryResponseSchema.parse({ recovery });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.archive': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          return await archiveWorkspaceOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            actorUserId: actor.userId,
+            workspaceId: value.workspaceId,
+            deleteAfter: value.deleteAfter,
+          });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.unarchive': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          return await unarchiveWorkspaceOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            actorUserId: actor.userId,
+            workspaceId: value.workspaceId,
+          });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.delete': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          const deletion = await deleteWorkspaceOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            actorUserId: actor.userId,
+            workspaceId: value.workspaceId,
+            expectedRegistryRevision: value.expectedRegistryRevision,
+            confirmation: value.confirmation,
+            requestId: value.requestId,
+          });
+          return WorkspaceDeletionResponseSchema.parse({ deletion });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.backup-capture': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          return await captureWorkspaceBackupOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            workspaceId: value.workspaceId,
+            backupId: value.backupId,
+            purpose: value.purpose,
+          });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.backup-verify': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          return await verifyWorkspaceBackupOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            workspaceId: value.workspaceId,
+            backupId: value.backupId,
+          });
+        } catch (error) {
+          throwWorkspaceError(error);
+        }
+      },
+
+      'workspace.backup-restore': async (value, context) => {
+        try {
+          const actor = publicOperationActor(context);
+          await context.recheckAdmission?.();
+          return await restoreWorkspaceBackupOffMain(dataRoot, {
+            caller: userCaller(actor, context),
+            actorUserId: actor.userId,
+            workspaceId: value.workspaceId,
+            backupId: value.backupId,
+            requestId: value.requestId,
+            acknowledgeLostSafety: value.acknowledgeLostSafety,
+          });
         } catch (error) {
           throwWorkspaceError(error);
         }

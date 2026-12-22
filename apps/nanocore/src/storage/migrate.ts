@@ -1,7 +1,10 @@
 import {
+  chmodSync,
   closeSync,
+  copyFileSync,
   existsSync,
   fsyncSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -20,6 +23,7 @@ import type { StorageReadTx, StorageWriteTx } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
+import { makeVaultHistoryInert } from './vault-portable.js';
 
 /** Ownership scope for one native Drizzle journal. */
 export type StorageMigrationScope = 'core' | 'user' | 'workspace' | 'app';
@@ -809,6 +813,248 @@ export function removeUnpublishedWorkspaceGeneration(targetPath: string): void {
   ]) {
     rmSync(file, { force: true });
   }
+}
+
+/** Relative path of the portable Workspace SQLite image inside a Workspace backup bundle. */
+export const PORTABLE_WORKSPACE_DB_RELATIVE_PATH = 'db/workspace.sqlite';
+
+/** Basename of a live Light App SQLite file under `light-apps/<appId>/`. */
+export const LIGHT_APP_DB_BASENAME = 'data.sqlite';
+
+/** Checks whether a filename is a SQLite database or sidecar file. */
+export function isSqliteSidecarPath(relPath: string): boolean {
+  return (
+    relPath.endsWith('-wal') ||
+    relPath.endsWith('-shm') ||
+    relPath.endsWith('-journal') ||
+    relPath.endsWith('.creating')
+  );
+}
+
+/** Checks whether a path ends with the SQLite database extension. */
+export function isSqliteDatabasePath(relPath: string): boolean {
+  return relPath.endsWith('.sqlite');
+}
+
+/** Current live membership row carried forward into a restored Workspace generation (A-POL-35). */
+export interface RestoredWorkspaceMemberSeed {
+  readonly workspace_id: string;
+  readonly user_id: string;
+  readonly status: 'active' | 'removed';
+  readonly invitation_id: string | null;
+  readonly joined_at: string;
+  readonly removed_at: string | null;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+/**
+ * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
+ * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
+ */
+export function snapshotSqliteToPortableCopy(
+  sourcePath: string,
+  destinationPath: string,
+  options?: { readonly scrubVault?: boolean | undefined }
+): void {
+  mkdirSync(dirname(destinationPath), { recursive: true });
+  rmSync(destinationPath, { force: true });
+  const source = new Database(sourcePath, { fileMustExist: true, readonly: true });
+  try {
+    source.prepare('VACUUM INTO ?').run(destinationPath);
+  } finally {
+    source.close();
+  }
+  chmodSync(destinationPath, 0o600);
+  if (options?.scrubVault) {
+    const dest = new Database(destinationPath, { fileMustExist: true });
+    try {
+      dest.pragma('secure_delete = ON');
+      dest
+        .transaction(() => {
+          makeVaultHistoryInert(dest);
+        })
+        .immediate();
+      dest.exec('VACUUM');
+      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+        throw new Error('Portable SQLite copy requires DELETE journal mode.');
+      }
+      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Portable SQLite copy failed integrity check.');
+      }
+    } finally {
+      dest.close();
+    }
+  } else {
+    const dest = new Database(destinationPath, { fileMustExist: true });
+    try {
+      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+        throw new Error('Portable SQLite copy requires DELETE journal mode.');
+      }
+      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Portable SQLite copy failed integrity check.');
+      }
+    } finally {
+      dest.close();
+    }
+  }
+  for (const sidecar of [`${destinationPath}-wal`, `${destinationPath}-shm`]) {
+    rmSync(sidecar, { force: true });
+  }
+  syncPathFs(destinationPath);
+  syncPathFs(dirname(destinationPath));
+}
+
+/** Verifies one portable SQLite file read-only without mutating or leaving WAL sidecars. */
+export function verifyPortableSqliteIntegrity(
+  sqlitePath: string,
+  expectedScope?: 'workspace' | 'app'
+): void {
+  if (!existsSync(sqlitePath) || statSync(sqlitePath).size === 0) {
+    throw new Error('Portable SQLite file is missing or empty.');
+  }
+  const db = new Database(sqlitePath, { fileMustExist: true, readonly: true });
+  try {
+    if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Portable SQLite file failed integrity check.');
+    }
+    if (expectedScope) {
+      assertSupportedNativeLedger(db, expectedScope);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Stages a brand-new unpublished Workspace generation from a verified portable backup DB:
+ * applies live membership reconciliation (A-POL-35) and pauses active recurring schedules (A-STO-22)
+ * in one atomic transaction off-Main before publishing the generation file.
+ */
+export function stageRestoredWorkspaceGeneration(input: {
+  readonly sourcePortablePath: string;
+  readonly targetGenPath: string;
+  readonly workspaceId: string;
+  readonly currentMembers: readonly RestoredWorkspaceMemberSeed[];
+  readonly pauseAutomations: boolean;
+}): void {
+  mkdirSync(dirname(input.targetGenPath), { recursive: true });
+  const unfinished = `${input.targetGenPath}.creating`;
+  for (const file of [
+    unfinished,
+    `${unfinished}-wal`,
+    `${unfinished}-shm`,
+    input.targetGenPath,
+    `${input.targetGenPath}-wal`,
+    `${input.targetGenPath}-shm`,
+  ]) {
+    rmSync(file, { force: true });
+  }
+  copyFileSync(input.sourcePortablePath, unfinished);
+  chmodSync(unfinished, 0o600);
+  const sqlite = new Database(unfinished, { fileMustExist: true });
+  try {
+    configureOwnedSqlite(sqlite);
+    assertSupportedNativeLedger(sqlite, 'workspace');
+    sqlite
+      .transaction(() => {
+        // Carry current live membership forward without deleting tombstones (A-POL-35, workspace_member_tombstone_delete_guard).
+        const nowIso = new Date().toISOString();
+        const currentByUser = new Map(
+          input.currentMembers.map((member) => [member.user_id, member])
+        );
+        const existingRows = sqlite
+          .prepare('SELECT user_id, status FROM workspace_members WHERE workspace_id = ?')
+          .all(input.workspaceId) as Array<{ readonly user_id: string; readonly status: string }>;
+        const markRemoved = sqlite.prepare(
+          `UPDATE workspace_members
+           SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+           WHERE workspace_id = ? AND user_id = ?`
+        );
+        for (const existing of existingRows) {
+          if (!currentByUser.has(existing.user_id) && existing.status === 'active') {
+            markRemoved.run(nowIso, nowIso, input.workspaceId, existing.user_id);
+          }
+        }
+        const hasInvitation = sqlite.prepare(
+          'SELECT 1 FROM workspace_invitations WHERE invitation_id = ? LIMIT 1'
+        );
+        const upsertMember = sqlite.prepare(
+          `INSERT INTO workspace_members (
+             workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+             status = excluded.status,
+             invitation_id = COALESCE(excluded.invitation_id, workspace_members.invitation_id),
+             joined_at = excluded.joined_at,
+             removed_at = excluded.removed_at,
+             revision = CASE
+               WHEN excluded.revision > workspace_members.revision THEN excluded.revision
+               ELSE workspace_members.revision
+             END,
+             updated_at = excluded.updated_at`
+        );
+        for (const member of input.currentMembers) {
+          const safeInvitationId =
+            member.invitation_id && hasInvitation.get(member.invitation_id)
+              ? member.invitation_id
+              : null;
+          upsertMember.run(
+            member.workspace_id,
+            member.user_id,
+            member.status,
+            safeInvitationId,
+            member.joined_at,
+            member.removed_at,
+            member.revision,
+            member.created_at,
+            member.updated_at
+          );
+        }
+        // Restored schedules require explicit human re-enablement before running again (A-STO-22, A-POL-35).
+        if (input.pauseAutomations) {
+          sqlite
+            .prepare(
+              `UPDATE recurring_schedules
+               SET status = 'paused',
+                   revision = revision + 1,
+                   next_scheduled_at = NULL,
+                   record_json = json_set(
+                     record_json,
+                     '$.authorization', NULL,
+                     '$.status', 'paused',
+                     '$.revision', revision + 1,
+                     '$.nextScheduledAt', NULL
+                   )
+               WHERE status = 'active'`
+            )
+            .run();
+        }
+      })
+      .immediate();
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Staged restored Workspace generation failed integrity check.');
+    }
+  } catch (error) {
+    try {
+      sqlite.close();
+    } catch {
+      // Preserve original staging error.
+    }
+    for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
+      rmSync(file, { force: true });
+    }
+    throw error;
+  }
+  sqlite.close();
+  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`]) {
+    rmSync(sidecar, { force: true });
+  }
+  syncPathFs(unfinished);
+  renameSync(unfinished, input.targetGenPath);
+  syncPathFs(dirname(input.targetGenPath));
 }
 
 /** Extracts only a bounded SQLite code, never native SQL, parameters or error text. */

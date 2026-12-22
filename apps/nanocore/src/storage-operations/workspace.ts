@@ -74,9 +74,13 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
+  type RestoredWorkspaceMemberSeed,
   removeUnpublishedWorkspaceGeneration,
+  snapshotSqliteToPortableCopy,
   stageNewWorkspaceGeneration,
+  stageRestoredWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
+  verifyPortableSqliteIntegrity,
 } from '../storage/migrate.js';
 import {
   type ControlPrivateWorkspaceInput,
@@ -120,6 +124,8 @@ export type CoreWorkspaceRegistryQuery =
   | { readonly kind: 'personal-workspace'; readonly userId: string }
   | { readonly kind: 'active-list' }
   | { readonly kind: 'restoring-list' }
+  | { readonly kind: 'archiving-list' }
+  | { readonly kind: 'deleted-list' }
   | { readonly kind: 'email-lookup'; readonly email: string };
 
 /** Result union for `workspace.core.registry-read`. */
@@ -128,6 +134,8 @@ export type CoreWorkspaceRegistryReadResult =
   | { readonly kind: 'personal-workspace'; readonly workspaceId: string; readonly bound: boolean }
   | { readonly kind: 'active-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'restoring-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'archiving-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'deleted-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'email-lookup'; readonly userId: string | null; readonly active: boolean };
 
 const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
@@ -890,7 +898,79 @@ const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('personal-workspace'), userId: UserIdSchema }),
   z.strictObject({ kind: z.literal('active-list') }),
   z.strictObject({ kind: z.literal('restoring-list') }),
+  z.strictObject({ kind: z.literal('archiving-list') }),
+  z.strictObject({ kind: z.literal('deleted-list') }),
   z.strictObject({ kind: z.literal('email-lookup'), email: z.string().min(1) }),
+]);
+
+const RestoredWorkspaceMemberSeedSchema = z.strictObject({
+  workspace_id: WorkspaceIdSchema,
+  user_id: UserIdSchema,
+  status: z.enum(['active', 'removed']),
+  invitation_id: z.string().min(1).nullable(),
+  joined_at: z.string().min(1),
+  removed_at: z.string().min(1).nullable(),
+  revision: z.number().int().positive(),
+  created_at: z.string().min(1),
+  updated_at: z.string().min(1),
+});
+
+const WorkspaceLifecycleArchiveCommitSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  edgeId: z.enum(['W4', 'W5', 'W6', 'W9']),
+  expectedRegistryRevision: z.number().int().positive(),
+  deleteAfter: z.boolean().optional(),
+  actorUserId: UserIdSchema.optional(),
+  requestId: RequestIdSchema.optional(),
+  originalKey: z.string().min(1),
+});
+
+const WorkspaceLifecycleDeleteCommitSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  actorUserId: UserIdSchema,
+  expectedRegistryRevision: z.number().int().positive(),
+  requestId: RequestIdSchema,
+  recoveryBackupId: z.string().min(1),
+  closureId: z.string().min(1),
+});
+
+const WorkspaceRestoreStartCommitSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  actorUserId: UserIdSchema,
+  expectedRegistryRevision: z.number().int().positive(),
+  requestId: RequestIdSchema,
+});
+
+const WorkspaceRestoreActivateCommitSchema = z.strictObject({
+  dataRoot: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  actorUserId: UserIdSchema,
+  backupId: z.string().min(1),
+  generation: z.number().int().positive(),
+  expectedRegistryRevision: z.number().int().positive(),
+  requestId: RequestIdSchema,
+});
+
+const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('snapshot'),
+    sourcePath: z.string().min(1),
+    destinationPath: z.string().min(1),
+    scrubVault: z.boolean().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('verify'),
+    sqlitePath: z.string().min(1),
+    expectedScope: z.enum(['workspace', 'app']).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('stage-restore'),
+    sourcePortablePath: z.string().min(1),
+    targetGenPath: z.string().min(1),
+    workspaceId: WorkspaceIdSchema,
+    currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
+    pauseAutomations: z.boolean(),
+  }),
 ]);
 
 const PersonalWorkspaceReservePayloadSchema = z.strictObject({
@@ -1296,6 +1376,30 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           );
           return {
             kind: 'restoring-list',
+            records: rows.map(projectRegistryRow),
+          };
+        }
+        case 'archiving-list': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE lifecycle_state = 'archiving'
+             ORDER BY workspace_id`
+          );
+          return {
+            kind: 'archiving-list',
+            records: rows.map(projectRegistryRow),
+          };
+        }
+        case 'deleted-list': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE lifecycle_state = 'deleted'
+             ORDER BY workspace_id`
+          );
+          return {
+            kind: 'deleted-list',
             records: rows.map(projectRegistryRow),
           };
         }
@@ -3525,6 +3629,727 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         })
       );
       return { recorded: true };
+    },
+  },
+
+  deletionHoldCheck: {
+    kind: 'read',
+    op: 'workspace.lifecycle.deletion-holds',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceId(payload),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) => {
+      if (input.caller.kind === 'core' || input.caller.isDeploymentAdministrator) {
+        return { allowed: true as const, grant: { caller: input.caller } };
+      }
+      return authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
+    },
+    validateOutput: (value: unknown) =>
+      z.strictObject({ holdRecordIds: z.array(z.string()) }).parse(value),
+    handler: (
+      ctx,
+      input: { readonly workspaceId: string }
+    ): { readonly holdRecordIds: string[] } => {
+      const evidenceIds = ctx.tx
+        .all<{ readonly evidence_bundle_id: string }>(
+          `SELECT evidence_bundle_id
+           FROM evidence_bundles
+           WHERE workspace_id = ? AND retention_class = 'legal-hold'
+           ORDER BY evidence_bundle_id`,
+          input.workspaceId
+        )
+        .map((row) => row.evidence_bundle_id);
+      const quarantineRows = ctx.tx.all<{ readonly id: string; readonly payloadJson: string }>(
+        `SELECT quarantine_record_id AS id, payload_json AS payloadJson
+         FROM workspace_quarantine_records
+         WHERE workspace_id = ?
+         ORDER BY quarantine_record_id`,
+        input.workspaceId
+      );
+      const quarantineIds: string[] = [];
+      for (const row of quarantineRows) {
+        try {
+          const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+          if (parsed.retentionClass === 'legal-hold') {
+            quarantineIds.push(row.id);
+          }
+        } catch {
+          // Malformed quarantine row fails closed as holding deletion until inspected.
+          quarantineIds.push(row.id);
+        }
+      }
+      return { holdRecordIds: [...new Set([...evidenceIds, ...quarantineIds])].sort() };
+    },
+  },
+
+  memberRowsRead: {
+    kind: 'read',
+    op: 'workspace.sharing.member-rows-read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceId(payload),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core' || input.caller.isDeploymentAdministrator
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: 'deployment_admin_required' as const },
+    validateOutput: (value: unknown) => z.array(RestoredWorkspaceMemberSeedSchema).parse(value),
+    handler: (ctx, input: { readonly workspaceId: string }): RestoredWorkspaceMemberSeed[] => {
+      const rows = ctx.tx.all<WorkspaceMemberRowData>(
+        `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+         FROM workspace_members
+         WHERE workspace_id = ?
+         ORDER BY user_id ASC`,
+        input.workspaceId
+      );
+      return rows.map((row) => ({
+        workspace_id: row.workspace_id,
+        user_id: row.user_id,
+        status: row.status === 'removed' ? 'removed' : 'active',
+        invitation_id: row.invitation_id,
+        joined_at: row.joined_at,
+        removed_at: row.removed_at,
+        revision: row.revision,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      }));
+    },
+  },
+
+  lifecycleArchiveCommit: {
+    kind: 'write',
+    op: 'workspace.lifecycle.archive-commit',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(
+        (payload as { commit?: unknown } | null)?.commit
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-archive-commit', 'validate');
+      }
+      return { caller, commit: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema>;
+      }
+    ) => {
+      if (input.caller.kind === 'core') {
+        return { allowed: true as const, grant: { caller: input.caller } };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const row = readRegistryRow(ctx.tx, input.commit.workspaceId);
+      if (!row) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      _ctx,
+      input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
+    ): readonly LifecycleEffect[] => {
+      const targetState: Record<'W4' | 'W5' | 'W6' | 'W9', WorkspaceLifecycleState> = {
+        W4: 'Archiving',
+        W5: 'Archived',
+        W6: 'Active',
+        W9: 'Active',
+      };
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.commit.workspaceId },
+          endsIn: [targetState[input.commit.edgeId]],
+          expectedVersion: input.commit.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
+      ) => input.commit.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
+      ) => {
+        const row = readRegistryRow(tx, input.commit.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-archive-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
+    ): void => {
+      const { commit } = input;
+      const row = readRegistryRow(ctx.tx, commit.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-archive-missing', 'execute');
+      }
+      if (
+        commit.edgeId === 'W4' &&
+        isPersonalWorkspaceInTx(ctx.tx, row.owner_user_id, commit.workspaceId)
+      ) {
+        throw refusal('quick_chat_not_shareable', 'workspace-archive-personal', 'execute');
+      }
+      if (row.revision !== commit.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-archive-rev', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: commit.edgeId,
+        subjectKey: { workspaceId: commit.workspaceId },
+        expectedVersion: commit.expectedRegistryRevision,
+        originalKey: commit.originalKey,
+        requestId: commit.requestId ?? null,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            ...(commit.deleteAfter !== undefined ? { deleteAfter: commit.deleteAfter } : {}),
+            updatedAt: ctx.now,
+          },
+        }),
+        ...(commit.actorUserId &&
+        (commit.edgeId === 'W5' || commit.edgeId === 'W6' || commit.edgeId === 'W9')
+          ? {
+              audit: (tx: StorageWriteTx) => {
+                appendAuditEvent(
+                  tx,
+                  prepareAuditEvent({
+                    workspaceId: commit.workspaceId,
+                    action: commit.edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive',
+                    category: 'command',
+                    actor: { kind: 'user', id: commit.actorUserId! },
+                    ...(commit.requestId ? { requestId: commit.requestId } : {}),
+                    outcome: 'succeeded',
+                    resource: `workspace:${commit.workspaceId}`,
+                    resourceRevision: row.revision + 1,
+                    severity: 'info',
+                    summary:
+                      commit.edgeId === 'W5' ? 'Workspace archived.' : 'Workspace unarchived.',
+                  })
+                );
+              },
+            }
+          : {}),
+      });
+    },
+  },
+
+  lifecycleDeleteCommit: {
+    kind: 'write',
+    op: 'workspace.lifecycle.delete-commit',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleDeleteCommitSchema.safeParse(
+        (payload as { del?: unknown } | null)?.del
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-delete-commit', 'validate');
+      }
+      return { caller, del: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.del.actorUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const row = readRegistryRow(ctx.tx, input.del.workspaceId);
+      if (!row) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      // SUP-WS-DELETE-RIGHTS-1222: permanent deletion is limited to the Workspace owner or a current administrator.
+      if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      ctx,
+      input: { readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema> }
+    ): readonly LifecycleEffect[] => {
+      const row = readRegistryRow(ctx.tx, input.del.workspaceId);
+      if (!row || row.lifecycle_state !== 'archived') return [];
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.del.workspaceId },
+          endsIn: ['Deleted'],
+          expectedVersion: input.del.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema> }
+      ) => input.del.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readRegistryRow(tx, stored.responseId);
+        if (!row || row.workspace_id !== input.del.workspaceId) {
+          throw refusal('recovery_required', 'workspace-delete-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.delete',
+      keyFromInput: (input: {
+        readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema>;
+      }) => ({
+        requestId: input.del.requestId,
+        scope: {
+          workspaceId: input.del.workspaceId,
+          actorId: input.del.actorUserId,
+        },
+        semanticInput: {
+          workspaceId: input.del.workspaceId,
+          expectedRegistryRevision: input.del.expectedRegistryRevision,
+        },
+        responseKind: 'workspace_deletion',
+        responseId: input.del.workspaceId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema>;
+        }
+      ) => {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.del.actorUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        const row = readRegistryRow(ctx.tx, input.del.workspaceId);
+        if (!row) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly del: z.infer<typeof WorkspaceLifecycleDeleteCommitSchema> }
+    ): void => {
+      const { del } = input;
+      const row = readRegistryRow(ctx.tx, del.workspaceId);
+      if (!row) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-delete-missing', 'execute');
+      }
+      if (isPersonalWorkspaceInTx(ctx.tx, row.owner_user_id, del.workspaceId)) {
+        throw refusal('quick_chat_not_shareable', 'workspace-delete-personal', 'execute');
+      }
+      if (row.lifecycle_state !== 'archived') {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-delete-state', 'execute');
+      }
+      if (row.revision !== del.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-delete-rev', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: 'W8',
+        subjectKey: { workspaceId: del.workspaceId },
+        expectedVersion: del.expectedRegistryRevision,
+        originalKey: `workspace-w8:${del.workspaceId}:${del.requestId}`,
+        requestId: del.requestId,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: { deleteAfter: false, updatedAt: ctx.now },
+        }),
+        audit: (tx) => {
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              workspaceId: del.workspaceId,
+              action: 'workspace.delete',
+              category: 'command',
+              actor: { kind: 'user', id: del.actorUserId },
+              requestId: del.requestId,
+              outcome: 'succeeded',
+              resource: `workspace:${del.workspaceId}`,
+              resourceRevision: row.revision + 1,
+              severity: 'info',
+              summary: 'Workspace deleted with a verified operational backup.',
+            })
+          );
+        },
+      });
+    },
+  },
+
+  restoreStartCommit: {
+    kind: 'write',
+    op: 'workspace.lifecycle.restore-start',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceRestoreStartCommitSchema.safeParse(
+        (payload as { start?: unknown } | null)?.start
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-restore-start', 'validate');
+      }
+      return { caller, start: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema>;
+      }
+    ) => {
+      if (
+        input.caller.kind !== 'user' ||
+        input.caller.userId !== input.start.actorUserId ||
+        !input.caller.isDeploymentAdministrator
+      ) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      ctx,
+      input: { readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema> }
+    ): readonly LifecycleEffect[] => {
+      const row = readRegistryRow(ctx.tx, input.start.workspaceId);
+      if (!row || row.lifecycle_state !== 'archived') return [];
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.start.workspaceId },
+          endsIn: ['Restoring'],
+          expectedVersion: input.start.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema> }
+      ) => input.start.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema> }
+      ) => {
+        const row = readRegistryRow(tx, input.start.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-restore-start-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema> }
+    ): void => {
+      const { start } = input;
+      const row = readRegistryRow(ctx.tx, start.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-restore-start-missing', 'execute');
+      }
+      if (row.lifecycle_state !== 'archived') {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-restore-start-state', 'execute');
+      }
+      if (row.revision !== start.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-restore-start-rev', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: 'W7',
+        subjectKey: { workspaceId: start.workspaceId },
+        expectedVersion: start.expectedRegistryRevision,
+        originalKey: `workspace-w7:${start.workspaceId}:${start.requestId}`,
+        requestId: start.requestId,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: { updatedAt: ctx.now },
+        }),
+      });
+    },
+  },
+
+  restoreActivateCommit: {
+    kind: 'write',
+    op: 'workspace.lifecycle.restore-activate',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceRestoreActivateCommitSchema.safeParse(
+        (payload as { activate?: unknown } | null)?.activate
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-restore-activate', 'validate');
+      }
+      return { caller, activate: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
+      }
+    ) => {
+      if (
+        input.caller.kind !== 'user' ||
+        input.caller.userId !== input.activate.actorUserId ||
+        !input.caller.isDeploymentAdministrator
+      ) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      ctx,
+      input: { readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema> }
+    ): readonly LifecycleEffect[] => {
+      const row = readRegistryRow(ctx.tx, input.activate.workspaceId);
+      if (!row || row.lifecycle_state !== 'restoring') return [];
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.activate.workspaceId },
+          endsIn: ['Active'],
+          expectedVersion: input.activate.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema> }
+      ) => input.activate.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readRegistryRow(tx, stored.responseId);
+        if (!row || row.workspace_id !== input.activate.workspaceId) {
+          throw refusal('recovery_required', 'workspace-restore-activate-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.restore',
+      keyFromInput: (input: {
+        readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
+      }) => ({
+        requestId: input.activate.requestId,
+        scope: {
+          workspaceId: input.activate.workspaceId,
+          actorId: input.activate.actorUserId,
+        },
+        semanticInput: {
+          workspaceId: input.activate.workspaceId,
+          backupId: input.activate.backupId,
+        },
+        responseKind: 'workspace_registry',
+        responseId: input.activate.workspaceId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
+        }
+      ) => {
+        if (
+          input.caller.kind !== 'user' ||
+          input.caller.userId !== input.activate.actorUserId ||
+          !input.caller.isDeploymentAdministrator
+        ) {
+          return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema> }
+    ): void => {
+      const { activate } = input;
+      const row = readRegistryRow(ctx.tx, activate.workspaceId);
+      if (!row || row.lifecycle_state !== 'restoring') {
+        throw refusal(
+          'workspace_lifecycle_conflict',
+          'workspace-restore-activate-state',
+          'execute'
+        );
+      }
+      if (row.revision !== activate.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-restore-activate-rev', 'execute');
+      }
+      const workspaceRoot = resolveDataRootPath(
+        activate.dataRoot,
+        'workspaces',
+        activate.workspaceId
+      );
+      const targetPath = workspaceGenerationPath(
+        workspaceRoot,
+        activate.workspaceId,
+        activate.generation
+      );
+      const verified = verifyExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
+        const wsRow = wsReadTx.get<{ readonly id: string }>(
+          'SELECT id FROM control_workspaces WHERE id = ?',
+          activate.workspaceId
+        );
+        if (!wsRow) {
+          throw new Error(
+            'Staged restored Workspace generation is missing control_workspaces row.'
+          );
+        }
+      });
+      if (!verified) {
+        throw refusal('recovery_required', 'workspace-restore-unverified-gen', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: 'W1',
+        subjectKey: { workspaceId: activate.workspaceId },
+        expectedVersion: activate.expectedRegistryRevision,
+        originalKey: `workspace-w1-restore:${activate.workspaceId}:gen${activate.generation}:${activate.requestId}`,
+        requestId: activate.requestId,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
+        }),
+        audit: (tx) => {
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              workspaceId: activate.workspaceId,
+              action: 'workspace.backup-restore',
+              category: 'command',
+              actor: { kind: 'user', id: activate.actorUserId },
+              requestId: activate.requestId,
+              outcome: 'succeeded',
+              resource: `workspace:${activate.workspaceId}`,
+              resourceRevision: row.revision + 1,
+              severity: 'info',
+              summary: 'Workspace restored from verified backup.',
+            })
+          );
+        },
+      });
+    },
+  },
+
+  backupSnapshotWorkerStage: {
+    kind: 'write',
+    op: 'workspace.backup.snapshot-stage',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceBackupWorkerTaskSchema.safeParse(
+        (payload as { task?: unknown } | null)?.task
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-backup-worker-task', 'validate');
+      }
+      return { caller, task: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) => z.strictObject({ ok: z.literal(true) }).parse(value),
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (
+      _ctx,
+      input: { readonly task: z.infer<typeof WorkspaceBackupWorkerTaskSchema> }
+    ): { readonly ok: true } => {
+      const { task } = input;
+      switch (task.kind) {
+        case 'snapshot':
+          snapshotSqliteToPortableCopy(task.sourcePath, task.destinationPath, {
+            scrubVault: task.scrubVault,
+          });
+          return { ok: true };
+        case 'verify':
+          verifyPortableSqliteIntegrity(task.sqlitePath, task.expectedScope);
+          return { ok: true };
+        case 'stage-restore':
+          stageRestoredWorkspaceGeneration(task);
+          return { ok: true };
+      }
     },
   },
 });

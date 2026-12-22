@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   DATA_ROOT_ADMIN_OPERATION_DEFINITIONS,
@@ -12,8 +13,8 @@ import {
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { FileAdmissionError, type FileStorageAdmission } from './artifacts/file-admission.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import {
   type VerifiedDataRootBackupManifest,
   verifyDataRootBackupManifest,
@@ -57,10 +58,63 @@ type DataRootImplementations = {
 };
 
 /** Seals publisher admission, drains accepted work and returns the release for this Data Root. */
-type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
+export type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
+
+/** Lists all currently known off-Main database keys (Workspace, Light App, User, NanoHost) under `dataRoot`. */
+function listExtraDatabaseKeys(dataRoot: string): string[] {
+  const keys: string[] = ['nanohost'];
+  const workspacesRoot = join(dataRoot, 'workspaces');
+  if (existsSync(workspacesRoot)) {
+    for (const wsEntry of readdirSync(workspacesRoot, { withFileTypes: true })) {
+      if (!wsEntry.isDirectory()) continue;
+      const wsId = wsEntry.name;
+      keys.push(`workspace:${wsId}`);
+      const lightAppsRoot = join(workspacesRoot, wsId, 'light-apps');
+      if (existsSync(lightAppsRoot)) {
+        for (const appEntry of readdirSync(lightAppsRoot, { withFileTypes: true })) {
+          if (appEntry.isDirectory()) {
+            keys.push(`app:${wsId}:${appEntry.name}`);
+          }
+        }
+      }
+    }
+  }
+  const usersRoot = join(dataRoot, 'users');
+  if (existsSync(usersRoot)) {
+    for (const userEntry of readdirSync(usersRoot, { withFileTypes: true })) {
+      if (userEntry.isDirectory()) {
+        keys.push(`user:${userEntry.name}`);
+      }
+    }
+  }
+  return keys.sort();
+}
 
 /**
- * Joins deployment administration to existing storage and backup mechanics.
+ * Holds and checkpoints `'core'` first (freezing new Workspace/User registration), then nests
+ * read-preserving checkpoint holds across every Workspace, Light App, User, and NanoHost handle
+ * in deterministic key order while `fn` runs.
+ */
+async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>): Promise<T> {
+  const client = getCoreStorageClient(dataRoot);
+  const holdOptions = { closeAndCheckpoint: true, preserveSelection: true } as const;
+  return client.withDatabaseHold(
+    'core',
+    async () => {
+      const extraKeys = listExtraDatabaseKeys(dataRoot);
+      const nest = (index: number): Promise<T> => {
+        if (index >= extraKeys.length) return fn();
+        return client.withDatabaseHold(extraKeys[index]!, () => nest(index + 1), holdOptions);
+      };
+      return nest(0);
+    },
+    holdOptions
+  );
+}
+
+/**
+ * Joins deployment administration to existing storage and backup mechanics on the shared storage worker.
+ *
  * @param dataRoot Admitted storage root, or null when unavailable.
  * @param fileAdmission Existing configured file capacity owner.
  * @param pausePublishers Complete hold for publishers outside the native SQL pool, when proved.
@@ -77,14 +131,11 @@ export function createDataRootAdminOperationImplementations(
       }
 
       try {
-        const resume = await getControlStoreWorkerClient().pauseForDataRootBackup();
-        try {
-          return StorageLayoutReportResponseSchema.parse(
+        return await withDataRootStorageHold(dataRoot, async () =>
+          StorageLayoutReportResponseSchema.parse(
             await createStorageLayoutReport(dataRoot, fileAdmission)
-          );
-        } finally {
-          resume();
-        }
+          )
+        );
       } catch (error) {
         if (error instanceof FileAdmissionError && error.code === 'storage_capacity_unavailable')
           throw new OperationError(
@@ -109,7 +160,6 @@ export function createDataRootAdminOperationImplementations(
         return failure('Data-root backup is unavailable.', 'data_root_backup_unavailable', 503);
       }
 
-      // Producers may still need the writer to settle work they accepted before the cut.
       const resumePublishers = await pausePublishers?.(dataRoot);
       if (!resumePublishers) {
         return failure(
@@ -121,28 +171,24 @@ export function createDataRootAdminOperationImplementations(
 
       try {
         const backupId = allocateEntityId('drb');
-        const resume = await getControlStoreWorkerClient().pauseForDataRootBackup();
-        let verified: VerifiedDataRootBackupManifest;
-        try {
-          verified = await writeHotDataRootBackup({
+        const verified = await withDataRootStorageHold(dataRoot, () =>
+          writeHotDataRootBackup({
             dataRoot,
             backupRoot: dataRootBackupRoot(dataRoot, backupId),
             backupId,
             sourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
             startedAt: new Date().toISOString(),
             completedAt: new Date().toISOString(),
-          });
-        } finally {
-          resume();
-        }
+          })
+        );
 
         return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(verified));
-      } catch (_error) {
+      } catch (error) {
         return failure(
           'Data-root backup verification failed.',
           'data_root_backup_failed',
           400,
-          _error
+          error
         );
       } finally {
         resumePublishers();
@@ -164,12 +210,12 @@ export function createDataRootAdminOperationImplementations(
         });
 
         return DataRootBackupVerifyResponseSchema.parse(dataRootBackupResponse(verified));
-      } catch (_error) {
+      } catch (error) {
         return failure(
           'Data-root backup verification failed.',
           'data_root_backup_verify_failed',
           400,
-          _error
+          error
         );
       }
     },
