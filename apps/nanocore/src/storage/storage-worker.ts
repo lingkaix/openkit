@@ -10,6 +10,7 @@ import {
   prepareRegisteredStorageRequest,
   type SerializedStorageError,
   type StorageOperationRegistry,
+  type StorageReadTx,
   type StorageScope,
   type StorageWriteIdempotency,
   serializeStorageError,
@@ -658,6 +659,41 @@ export function wireStorageWorker(
   };
 
   /**
+   * Runs an operation on a Light App inside one view of the Workspace that owns the app.
+   *
+   * The Workspace must admit the same kind of access, so nothing reaches the app of a deleted one,
+   * and nothing writes to the app of an archived one. Every other database runs without the view.
+   */
+  const withAppWorkspace = <T>(
+    scope: StorageScope,
+    dbKey: string,
+    access: 'read' | 'write',
+    run: (workspaceTx?: StorageReadTx) => T
+  ): T => {
+    if (scope !== 'app') return run();
+    const workspaceId = dbKey.split(':')[1] ?? '';
+    const generation = readAuthoritativeWorkspaceSelection(workspaceId)?.generation ?? undefined;
+    if (generation === undefined) throw new ControlStoreWorkerError('not-open', 'not-committed');
+    const path = workspaceGenerationPath(
+      join(configuredRoot!, 'workspaces', workspaceId),
+      workspaceId,
+      generation
+    );
+    const workspace = ensureOpen(`workspace:${workspaceId}`, path, 'workspace', generation, access);
+    let done: { readonly value: T } | undefined;
+    try {
+      controlStoreFor(workspace.sqlite).read((workspaceTx) => {
+        done = { value: run(workspaceTx) };
+        return null;
+      });
+    } catch (error) {
+      // After the app operation finished, a failure to end the view changes nothing about it.
+      if (!done) throw error;
+    }
+    return done!.value;
+  };
+
+  /**
    * Delivers a post-commit reply separately from execution so any reply serialization or port
    * failure AFTER durable commit reports typed `commit: 'unknown'` and NEVER remaps to a
    * pre-commit refusal (CR-STORAGE-INV-1222 #6).
@@ -751,17 +787,23 @@ export function wireStorageWorker(
           stage = 'execute';
           let result: ReturnType<typeof executeRegisteredStorageWrite>;
           try {
-            result = executeRegisteredStorageWrite(
-              registry,
-              entry.sqlite,
-              entry.dbKey,
-              entry.scope,
-              entry.generation,
-              message.op,
-              message.payload,
-              message.idempotency,
-              deadline ? { deadline } : undefined,
-              prepared
+            result = withAppWorkspace(entry.scope, entry.dbKey, 'write', (workspaceTx) =>
+              executeRegisteredStorageWrite(
+                registry,
+                entry.sqlite,
+                entry.dbKey,
+                entry.scope,
+                entry.generation,
+                message.op,
+                message.payload,
+                message.idempotency,
+                {
+                  ...(deadline ? { deadline } : {}),
+                  ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                  workspaceTx,
+                },
+                prepared
+              )
             );
           } finally {
             if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry) {
@@ -803,16 +845,22 @@ export function wireStorageWorker(
           stage = 'execute';
           let value: unknown;
           try {
-            value = executeRegisteredStorageRead(
-              registry,
-              entry.sqlite,
-              entry.dbKey,
-              entry.scope,
-              entry.generation,
-              message.op,
-              message.payload,
-              deadline ? { deadline } : undefined,
-              prepared
+            value = withAppWorkspace(entry.scope, entry.dbKey, 'read', (workspaceTx) =>
+              executeRegisteredStorageRead(
+                registry,
+                entry.sqlite,
+                entry.dbKey,
+                entry.scope,
+                entry.generation,
+                message.op,
+                message.payload,
+                {
+                  ...(deadline ? { deadline } : {}),
+                  ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                  workspaceTx,
+                },
+                prepared
+              )
             );
           } finally {
             if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry) {

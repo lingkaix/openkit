@@ -136,6 +136,8 @@ export interface StorageWriteContext {
   readonly scope: StorageScope;
   readonly generation: number | undefined;
   readonly now: string;
+  readonly workspaceTx?: StorageReadTx | undefined;
+  readonly dataRoot?: string | undefined;
 }
 
 /** Context supplied to every registered off-Main synchronous read handler. */
@@ -144,6 +146,10 @@ export interface StorageReadContext {
   readonly dbKey: string;
   readonly scope: StorageScope;
   readonly generation: number | undefined;
+  /** The active Workspace of a Light App, which holds the members that decide about its access. */
+  readonly workspaceTx?: StorageReadTx | undefined;
+  /** The data root that the storage worker serves. Prefer it to a path in the payload. */
+  readonly dataRoot?: string | undefined;
 }
 
 /** Registered write receipt contract (CR-STORAGE-INV-1222 #2, #5): declared on the operation, never optional by missing table. */
@@ -240,6 +246,8 @@ export interface StorageWriteSpec<
   readonly op: TOp;
   readonly families: readonly [TScope, ...TScope[]];
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
+  readonly changesTables?: true | undefined;
   /**
    * The exact lifecycle subjects that this write changes, from the admitted payload and current rows.
    * Required with a stateful `lifecycleObjects`. It runs after authority and before the handler, so
@@ -288,6 +296,7 @@ export type AnyStorageOperationSpec =
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+      readonly changesTables?: true | undefined;
       readonly effects?: ((ctx: StorageReadContext, payload: never) => unknown) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
@@ -401,6 +410,7 @@ interface RegisteredWriteEntry {
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  readonly changesTables?: true | undefined;
   readonly effects?:
     | ((ctx: StorageReadContext, payload: unknown) => readonly LifecycleEffect[])
     | undefined;
@@ -543,6 +553,8 @@ export function defineOwnerStorageOperations<
       if (spec.answer.project || spec.receipt.mode === 'required') {
         assertSyncFunction(spec.answer.project, `"${spec.op}" answer.project`);
       }
+      if (spec.changesTables && (spec.families.length !== 1 || spec.families[0] !== 'app'))
+        throw new Error(`Storage write "${spec.op}" may change tables of an app database only.`);
       if (spec.lifecycleObjects) {
         for (const object of spec.lifecycleObjects) {
           const contract = getCoreObjectContract(object);
@@ -583,6 +595,7 @@ export function defineOwnerStorageOperations<
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
+        ...(spec.changesTables ? { changesTables: true as const } : {}),
         ...(spec.effects ? { effects: spec.effects as RegisteredWriteEntry['effects'] } : {}),
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
@@ -1092,7 +1105,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   op: string,
   payload: unknown,
   idempotency?: StorageWriteIdempotency,
-  options?: ControlStoreWriteOptions,
+  options?: ControlStoreWriteOptions & Pick<StorageWriteContext, 'workspaceTx' | 'dataRoot'>,
   prepared?: PreparedStorageWriteRequest
 ): {
   readonly replayed: boolean;
@@ -1111,8 +1124,25 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const readTx = asReadOnlyTx(tx);
       const now = new Date().toISOString();
       const nowMs = Date.parse(now);
-      const readCtx: StorageReadContext = { tx: readTx, dbKey, scope, generation };
-      const ctx: StorageWriteContext = { tx, readTx, dbKey, scope, generation, now };
+      const { workspaceTx, dataRoot } = options ?? {};
+      const readCtx: StorageReadContext = {
+        tx: readTx,
+        dbKey,
+        scope,
+        generation,
+        workspaceTx,
+        dataRoot,
+      };
+      const ctx: StorageWriteContext = {
+        tx,
+        readTx,
+        dbKey,
+        scope,
+        generation,
+        now,
+        workspaceTx,
+        dataRoot,
+      };
 
       if (entry.receipt.mode === 'required') {
         const derived = ready.receipt!;
@@ -1263,6 +1293,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         ownerModule: entry.owner,
         scope,
         ...(entry.lifecycleObjects ? { allowedObjects: entry.lifecycleObjects } : {}),
+        ...(entry.changesTables ? { changesTables: true } : {}),
       },
     }
   );
@@ -1280,7 +1311,7 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   generation: number | undefined,
   op: string,
   payload: unknown,
-  options?: ControlStoreReadOptions,
+  options?: ControlStoreReadOptions & Pick<StorageReadContext, 'workspaceTx' | 'dataRoot'>,
   prepared?: PreparedStorageReadRequest
 ): TResult {
   const ready =
@@ -1288,7 +1319,14 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   const { entry } = ready;
   const store = controlStoreFor(sqlite);
   return store.read((tx) => {
-    const readCtx: StorageReadContext = { tx, dbKey, scope, generation };
+    const readCtx: StorageReadContext = {
+      tx,
+      dbKey,
+      scope,
+      generation,
+      workspaceTx: options?.workspaceTx,
+      dataRoot: options?.dataRoot,
+    };
     const readGrant = enforceAuthorityDecision(
       entry.authorize(readCtx, ready.payload),
       entry.owner,

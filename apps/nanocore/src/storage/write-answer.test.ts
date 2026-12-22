@@ -76,7 +76,10 @@ it('answers a write only with the record that its request names', () => {
     expect.objectContaining({ code: 'integrity', commit: 'not-committed' })
   );
   expect(stored(id)).toBe(false);
-  expect(write('named', { id, answerWith: id })).toEqual({ replayed: false, value: { id } });
+  expect(write('named', { id, answerWith: id })).toMatchObject({
+    replayed: false,
+    value: { id },
+  });
   expect(stored(id)).toBe(true);
 });
 

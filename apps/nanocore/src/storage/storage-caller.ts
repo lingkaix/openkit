@@ -73,7 +73,7 @@ export function readActiveMemberRevision(
   );
 }
 
-/** Admits Core, a current active member, or a deployment administrator to one Workspace database. */
+/** Admits Core, a current active member, or a deployment administrator to one Workspace or its app. */
 export function authorizeWorkspaceCaller(
   ctx: StorageReadContext,
   workspaceId: string,
@@ -82,7 +82,7 @@ export function authorizeWorkspaceCaller(
   const allowed =
     caller.kind === 'core' ||
     caller.isDeploymentAdministrator ||
-    readActiveMemberRevision(ctx.tx, workspaceId, caller.userId) !== null;
+    readActiveMemberRevision(ctx.workspaceTx ?? ctx.tx, workspaceId, caller.userId) !== null;
   return allowed
     ? { allowed: true, grant: caller }
     : { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };

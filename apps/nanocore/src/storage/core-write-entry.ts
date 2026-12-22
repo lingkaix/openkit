@@ -11,6 +11,7 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   deserializeStorageError,
   type OperationRefusalMapper,
+  type SerializedStorageError,
   type StorageReadOperationToken,
   type StorageScope,
   type StorageWriteIdempotency,
@@ -26,6 +27,22 @@ import {
   scheduleMonotonicTimer,
 } from './core-write-time.js';
 import type { StorageWorkerReply, StorageWorkerRequest } from './storage-worker.js';
+
+/**
+ * Tells the operator which check found stored records that cannot be used. The caller only learns
+ * that recovery is required. The names come from a closed set and hold no stored content.
+ */
+function reportStoredDamage(error: SerializedStorageError): void {
+  if (error.kind === 'OperationRefusal' && error.code === 'recovery_required') {
+    const { owner, check, stage } = error.diagnostic ?? {};
+    console.warn('Storage operation needs recovery.', {
+      operation: error.operation,
+      owner,
+      check,
+      stage,
+    });
+  }
+}
 
 /** Default bounded wait timeout applied when callers omit `timeoutMs` (CR-STORAGE-INV-1222 #6). */
 export const DEFAULT_STORAGE_CALL_TIMEOUT_MS = 30_000;
@@ -548,6 +565,7 @@ export class CoreStorageClient {
       if (reply.ok) {
         entry.resolve(reply);
       } else {
+        reportStoredDamage(reply.error);
         entry.reject(deserializeStorageError(reply.error, mapOperationRefusal));
       }
     });

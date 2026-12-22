@@ -88,6 +88,8 @@ export interface StorageTxBinding {
   readonly ownerModule: CoreOwnerModuleId;
   readonly scope: 'core' | 'workspace' | 'user' | 'app' | 'nanohost';
   readonly allowedObjects?: readonly CoreObjectName[] | undefined;
+  /** The operation may change the tables of its database with `changeTables`. */
+  readonly changesTables?: boolean | undefined;
 }
 
 /** SQLite primitive parameter types permitted in runner-generated protected statements. */
@@ -588,6 +590,34 @@ export function assertStorageTxAlive(tx: StorageWriteTx): void {
     throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
   assertTxStateAlive(state);
+}
+
+const TABLE_CHANGE =
+  /^\s*(CREATE\s+(TABLE|(UNIQUE\s+)?INDEX)|ALTER\s+TABLE|DROP\s+(TABLE|INDEX))\s/i;
+
+/**
+ * Changes tables inside the transaction of an operation that declares `changesTables`.
+ *
+ * SQLite undoes these statements together with every other effect when the transaction does not
+ * commit. References between tables are checked at the commit, so a table can be rebuilt.
+ */
+export function changeTables(tx: StorageWriteTx, statements: readonly string[]): void {
+  const state = readInternalTxState(tx);
+  if (!state || state.binding?.changesTables !== true)
+    throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+  assertTxStateAlive(state);
+  try {
+    state.sqlite.pragma('defer_foreign_keys = ON');
+    for (const sql of statements) {
+      if (!TABLE_CHANGE.test(sql) || FORBIDDEN_GUARD_IDENTIFIERS.test(sql))
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      state.sqlite.prepare(sql).run();
+    }
+    assertTxStateAlive(state);
+  } catch (error) {
+    state.aborted = true;
+    throw error;
+  }
 }
 
 /** Reads the registry-attached owner/scope/object binding for an active write transaction. */
