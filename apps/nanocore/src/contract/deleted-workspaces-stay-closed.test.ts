@@ -150,7 +150,7 @@ beforeAll(async () => {
   expect(await access(core)).toBe('open');
   await core.stop();
   archived = { dataRoot: core.dataRoot, revision: registryRevision };
-}, 180_000);
+});
 
 afterAll(async () => {
   await disposeCores();

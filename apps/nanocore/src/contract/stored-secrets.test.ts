@@ -48,7 +48,7 @@ beforeAll(async () => {
   core = await start(team.dataRoot);
   operator = await openOperator(core, team.administrator);
   tool = await registerTool(core, operator, { kind: 'server' }, upstream.url);
-}, 120_000);
+});
 
 afterAll(async () => {
   await disposeCores();
@@ -253,5 +253,5 @@ describe('a stored secret', () => {
       expect(shows(await readFile(path, 'latin1')), path).toBe(false);
     }
     core = await start(core.dataRoot);
-  }, 120_000);
+  });
 });

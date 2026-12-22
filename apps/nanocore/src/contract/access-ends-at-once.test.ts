@@ -25,7 +25,7 @@ beforeAll(async () => {
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   content = await writeWorkspaceContent(core, team.workspaceId, team.owner);
   await core.stop();
-}, 120_000);
+});
 
 afterAll(disposeCores);
 

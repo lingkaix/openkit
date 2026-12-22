@@ -26,7 +26,7 @@ beforeAll(async () => {
   const { workspaceId, owner } = team;
   const { id } = ok(await core.call('thread.create', { workspaceId, name: 'Q' }, owner.session));
   thread = { workspaceId, threadId: id };
-}, 120_000);
+});
 
 afterAll(async () => {
   await disposeCores();

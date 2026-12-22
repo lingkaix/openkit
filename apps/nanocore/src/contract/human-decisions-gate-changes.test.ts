@@ -12,18 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-
-/**
- * The governed change in this file restricts one shared Thread to named members. Before it applies, every
- * member reads the Thread. After it applies, a member without a named association does not.
- */
-interface Raised {
-  readonly request: Readonly<Record<string, unknown>>;
-  readonly target: string;
-  readonly desk: string;
-  readonly approvalRequestId: string;
-  readonly turnId: string;
-}
+import { type Raised, raiseRestriction } from '../test-support/governed-change.js';
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -31,7 +20,7 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
   team = await seedTeam();
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-}, 120_000);
+});
 
 afterAll(disposeCores);
 
@@ -40,47 +29,9 @@ async function crash(): Promise<void> {
   core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
 }
 
-async function sharedThread(name: string): Promise<string> {
-  const { workspaceId, owner } = team;
-  return ok(
-    await core.call('thread.create', { workspaceId, name, visibility: 'workspace' }, owner.session)
-  ).id;
-}
-
-/** One person asks, on a Thread of its own, to restrict another shared Thread. */
-async function raise(requester: Person = team.owner): Promise<Raised> {
-  const { workspaceId } = team;
-  const target = await sharedThread('Target');
-  const desk = await sharedThread('Desk');
-  const owner = { kind: 'workspace', workspaceId };
-  const container = { owner, kind: 'thread', id: target };
-  const request = {
-    workspaceId,
-    threadId: desk,
-    change: {
-      resource: { family: 'thread', id: target },
-      replacement: {
-        schemaVersion: 1,
-        statements: [
-          {
-            id: `boundary-${target}`,
-            kind: 'managed-boundary',
-            author: { kind: 'human', id: requester.userId },
-            authority: { kind: 'human', userId: requester.userId },
-            authoredAt: '2026-12-22T00:00:00.000Z',
-            state: 'active',
-            scope: { subjects: [], actions: [], resources: [{ kind: 'container', container }] },
-            lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
-          },
-        ],
-      },
-    },
-  };
-  const raised = ok(
-    await core.call('workspace.resource-access-request', request, requester.session)
-  );
-  expect(raised).toMatchObject({ status: 'pending', threadId: desk });
-  return { request, target, desk, approvalRequestId: raised.id, turnId: raised.turnId };
+/** One person asks for a governed change, and it waits for a decision. */
+function raise(requester: Person = team.owner): Promise<Raised> {
+  return raiseRestriction(core, team.workspaceId, requester, team.owner);
 }
 
 function decide(
@@ -316,8 +267,7 @@ describe('the decision on a pending request', () => {
 
   it('is never reported as refused, and never lost, when the process ends while people decide', async () => {
     // A-FLT-57, A-FLT-59
-    const raised: Raised[] = [];
-    for (let count = 0; count < 12; count += 1) raised.push(await raise());
+    const raised = await Promise.all(Array.from({ length: 12 }, () => raise()));
     const requestIds = raised.map(() => randomUUID());
     const replies = raised.map((request, index) =>
       decide(request, 'granted', team.owner.session, requestIds[index]).catch(() => undefined)
@@ -325,16 +275,18 @@ describe('the decision on a pending request', () => {
     await Promise.race(replies);
     const [answered] = await Promise.all([Promise.all(replies), core.stop()]);
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    for (const [index, request] of raised.entries()) {
-      const reply = answered[index];
-      const recorded = await decisions(request);
-      if (reply?.status === 200) expect(recorded, 'an accepted decision').toHaveLength(1);
-      else if (reply && reply.status < 500) expect(recorded, reply.raw).toEqual([]);
-      // Without a definite reply the outcome is unknown. The same request then settles it once.
-      ok(await decide(request, 'granted', team.owner.session, requestIds[index]));
-      expect(await decisions(request)).toHaveLength(1);
-      expect(await waits(request)).toBe(false);
-    }
+    await Promise.all(
+      raised.map(async (request, index) => {
+        const reply = answered[index];
+        const recorded = await decisions(request);
+        if (reply?.status === 200) expect(recorded, 'an accepted decision').toHaveLength(1);
+        else if (reply && reply.status < 500) expect(recorded, reply.raw).toEqual([]);
+        // Without a definite reply the outcome is unknown. The same request then settles it once.
+        ok(await decide(request, 'granted', team.owner.session, requestIds[index]));
+        expect(await decisions(request)).toHaveLength(1);
+        expect(await waits(request)).toBe(false);
+      })
+    );
   });
 });
 

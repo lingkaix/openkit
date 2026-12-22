@@ -16,6 +16,10 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vi } from 'vitest';
+
+/** A case that starts, ends and restarts real processes needs more time than an ordinary one. */
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
 
 /** The parsed reply of one public operation. */
 export interface Reply {

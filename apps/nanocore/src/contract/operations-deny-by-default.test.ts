@@ -115,7 +115,7 @@ beforeAll(async () => {
     )
   );
   readOnly = { authorization: `Bearer ${issued.token}` };
-}, 120_000);
+});
 
 afterAll(disposeCores);
 
@@ -160,14 +160,14 @@ describe('published operations deny by default', () => {
     expect(
       await unexpected(operations, { authorization: `${readOnly.authorization}x` }, [401])
     ).toEqual([]);
-  }, 120_000);
+  });
 
   it('answers no Workspace operation for a person outside the Workspace', async () => {
     // A-POL-23, A-POL-26: a known Workspace identity is not authority.
     const operations = PUBLISHED_OPERATIONS.filter(namesWorkspace);
     expect(operations.length).toBeGreaterThan(50);
     expect(await unexpected(operations, team.outsider.session, [403, 404])).toEqual([]);
-  }, 120_000);
+  });
 
   it('refuses every change through a read-only credential of the Workspace owner', async () => {
     // A-IDN-5, A-POL-79: the credential restricts its owner, whatever the owner may do.
@@ -178,7 +178,7 @@ describe('published operations deny by default', () => {
     );
     expect(operations.length).toBeGreaterThan(50);
     expect(await unexpected(operations, readOnly, [403])).toEqual([]);
-  }, 120_000);
+  });
 
   it('refuses every deployment operation for the owner of a Workspace', async () => {
     // A-POL-60, A-POL-62: Workspace ownership is not technical administration.
@@ -187,5 +187,5 @@ describe('published operations deny by default', () => {
     );
     expect(operations.length).toBeGreaterThan(20);
     expect(await unexpected(operations, team.owner.session, [403])).toEqual([]);
-  }, 120_000);
+  });
 });

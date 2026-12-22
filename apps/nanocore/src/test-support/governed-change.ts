@@ -1,0 +1,65 @@
+import { type Core, ok, type Person } from './core-process.js';
+
+/**
+ * One governed change that waits for a human decision: it restricts one shared Thread to named members.
+ * Before it applies, every member reads the Thread. After it applies, a member without a named association does not.
+ */
+export interface Raised {
+  readonly request: Readonly<Record<string, unknown>>;
+  readonly target: string;
+  readonly desk: string;
+  readonly approvalRequestId: string;
+  readonly turnId: string;
+}
+
+async function sharedThread(
+  core: Core,
+  workspaceId: string,
+  name: string,
+  author: Person
+): Promise<string> {
+  return ok(
+    await core.call('thread.create', { workspaceId, name, visibility: 'workspace' }, author.session)
+  ).id;
+}
+
+/** One person asks, on a shared Thread of its own, to restrict another shared Thread. */
+export async function raiseRestriction(
+  core: Core,
+  workspaceId: string,
+  requester: Person,
+  author: Person = requester
+): Promise<Raised> {
+  const target = await sharedThread(core, workspaceId, 'Target', author);
+  const desk = await sharedThread(core, workspaceId, 'Desk', author);
+  const owner = { kind: 'workspace', workspaceId };
+  const container = { owner, kind: 'thread', id: target };
+  const request = {
+    workspaceId,
+    threadId: desk,
+    change: {
+      resource: { family: 'thread', id: target },
+      replacement: {
+        schemaVersion: 1,
+        statements: [
+          {
+            id: `boundary-${target}`,
+            kind: 'managed-boundary',
+            author: { kind: 'human', id: requester.userId },
+            authority: { kind: 'human', userId: requester.userId },
+            authoredAt: '2026-12-22T00:00:00.000Z',
+            state: 'active',
+            scope: { subjects: [], actions: [], resources: [{ kind: 'container', container }] },
+            lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
+          },
+        ],
+      },
+    },
+  };
+  const raised = ok(
+    await core.call('workspace.resource-access-request', request, requester.session)
+  );
+  if (raised.status !== 'pending' || raised.threadId !== desk)
+    throw new Error(`The governed change does not wait for a decision: ${JSON.stringify(raised)}`);
+  return { request, target, desk, approvalRequestId: raised.id, turnId: raised.turnId };
+}

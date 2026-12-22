@@ -32,7 +32,7 @@ beforeAll(async () => {
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   await admitConversations(core, provider, team.administrator);
   await core.stop();
-}, 120_000);
+});
 
 afterAll(async () => {
   await disposeCores();
@@ -246,5 +246,5 @@ describe('accepted content after a crash', () => {
     );
     // The interrupted requests leave no partial record behind that breaks later work.
     await writeWorkspaceContent(core, workspaceId, owner);
-  }, 120_000);
+  });
 });

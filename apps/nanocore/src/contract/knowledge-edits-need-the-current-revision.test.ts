@@ -16,7 +16,7 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
   team = await seedTeam();
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-}, 120_000);
+});
 
 afterAll(disposeCores);
 

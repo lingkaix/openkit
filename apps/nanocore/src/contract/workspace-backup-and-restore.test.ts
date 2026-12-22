@@ -137,7 +137,7 @@ beforeAll(async () => {
   );
   await core.stop();
   captured = { dataRoot: core.dataRoot, backupId, later };
-}, 180_000);
+});
 
 afterAll(disposeCores);
 
@@ -272,7 +272,7 @@ describe('a Workspace backup', () => {
       await call(core, 'workspace.backup-capture', input, administrator.session)
     );
     expect(disposition).toBe('sealed');
-  }, 180_000);
+  });
 
   it('is refused when it is damaged, and leaves the Workspace as it is', async () => {
     // A-STO-120, A-FLT-57

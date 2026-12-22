@@ -137,7 +137,7 @@ beforeAll(async () => {
       ],
     })
   ).appId;
-}, 120_000);
+});
 
 afterAll(async () => {
   await disposeCores();

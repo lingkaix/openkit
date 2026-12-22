@@ -50,7 +50,7 @@ beforeAll(async () => {
   );
   expect(turn.status).toBe('completed');
   privateThread = { threadId: thread.id, turnId: turn.id, itemId: turn.items.at(-1).id };
-}, 120_000);
+});
 
 afterAll(async () => {
   await disposeCores();
