@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -16,6 +15,7 @@ import {
   TimestampSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import type Database from 'better-sqlite3';
@@ -64,7 +64,7 @@ export function snapshotStage({
 }: Omit<SnapshotRequest, 'deadline'>) {
   return join(
     dirname(dirname(lightAppRoot(dataRoot, workspaceId, appId))),
-    '.app-copy-' + snapshotId,
+    `.app-copy-${snapshotId}`,
     'copy'
   );
 }
@@ -111,7 +111,7 @@ export function publishSnapshot(
   syncCanonicalDirectory(root);
   writeDurableFile(
     join(root, `${snapshotId}.json`),
-    JSON.stringify(writeRetainedV1(metadata)) + '\n'
+    `${JSON.stringify(writeRetainedV1(metadata))}\n`
   );
 }
 
@@ -186,7 +186,7 @@ function snapshotRoot(dataRoot: string, workspaceId: string, appId: string): str
 
 /** Returns a SHA-256 digest of exact SQLite bytes. */
 function sqliteDigest(bytes: Buffer): string {
-  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  return `sha256:${sha256Hex(bytes)}`;
 }
 
 /** Checks a restored candidate before publication, including relational integrity. */

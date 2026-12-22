@@ -19,6 +19,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { publishNewApp } from '../storage/app-database.js';
 import { lightAppRoot, lightAppsRoot } from '../storage/app-db.js';
 import {
@@ -157,7 +158,7 @@ function kernel<T>(run: () => T): T {
     const mapped = mapAppSqliteError(error);
     if (mapped instanceof KernelCommandError)
       throw new StorageOperationRefusalError(
-        mapped.code === 'access_denied' ? 'workspace_access_denied' : mapped.code,
+        mapped.code === 'access_denied' ? WORKSPACE_ACCESS_DENIED.code : mapped.code,
         { owner: 'Light Apps', check: 'kernel', stage: 'execute' }
       );
     if (mapped instanceof z.ZodError || mapped instanceof URIError)

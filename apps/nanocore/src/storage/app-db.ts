@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -10,6 +9,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 
 import Database from 'better-sqlite3';
@@ -160,7 +160,7 @@ export function assertAppDefinitionDigestMatches(
     throw new KernelCommandError('unavailable', 'App definition bytes are missing.');
   }
   const bytes = readFileSync(definitionPath);
-  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const digest = `sha256:${sha256Hex(bytes)}`;
   if (digest !== schemaDigest) {
     throw new KernelCommandError('unavailable', 'App definition digest does not match.');
   }

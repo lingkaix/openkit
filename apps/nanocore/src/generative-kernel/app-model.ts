@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type CreateLightAppResponse,
   LIGHT_APP_CAPABILITIES,
@@ -243,7 +243,7 @@ export function verifyMetadata(
     !Number.isSafeInteger(row.appRevision) ||
     row.appRevision < 1 ||
     !['active', 'retired'].includes(row.lifecycle) ||
-    row.schemaDigest !== `sha256:${createHash('sha256').update(row.schemaJson).digest('hex')}`
+    row.schemaDigest !== `sha256:${sha256Hex(row.schemaJson)}`
   )
     throw new KernelCommandError('unavailable', 'Invalid Light App metadata.');
   const schema = parseSchema(row);

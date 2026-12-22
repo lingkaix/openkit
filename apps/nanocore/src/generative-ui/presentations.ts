@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   allocateEntityId,
   deriveEntityId,
@@ -10,6 +9,7 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
   GENERATIVE_UI_PROTOCOL_VERSION,
@@ -50,7 +50,7 @@ import {
 import { admitProducerMessages, assertExpandedSourceInstances } from './admit.js';
 
 export function digestText(text: string) {
-  return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+  return `sha256:${sha256Hex(text)}`;
 }
 export function readerFor(
   tx: StorageReadTx,

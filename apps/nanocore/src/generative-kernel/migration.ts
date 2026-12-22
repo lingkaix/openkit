@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { lightAppRoot, writeDurableFile } from '../storage/app-db.js';
 import { changeTables } from '../storage/control-store.js';
 import type { StorageWriteContext } from '../storage/core-write-operation-table.js';
@@ -29,7 +29,7 @@ export function updateSchema(
   const next = admitLightAppSchema(input.schema, app.appId, app.schemaRevision + 1, previous);
   const statements = additiveSchemaDdl(previous, next);
   const schemaJson = JSON.stringify(next);
-  const digest = createHash('sha256').update(schemaJson).digest('hex');
+  const digest = sha256Hex(schemaJson);
   const definitions = join(lightAppRoot(dataRoot, app.workspaceId, app.appId), 'definitions');
   const path = join(definitions, `${digest}.json`);
   if (realpathSync(definitions) !== definitions)

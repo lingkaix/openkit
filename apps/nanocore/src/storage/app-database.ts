@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
@@ -12,7 +11,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { type ActorRef, deriveEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { type AuditEventInput, appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -66,7 +65,7 @@ function sync(path: string) {
   }
 }
 
-/** Both the first answer and replay come from the published database, including later revisions. */
+/** Reconcile an interrupted publication using the original creation event, not a second receipt. */
 function readCreatedApp(creation: AppCreation) {
   const { dataRoot, workspaceId, appId, requestId } = creation;
   try {
@@ -122,7 +121,7 @@ export function publishNewApp(
   }
   const schema = admitLightAppSchema(creation.schema, appId, 1);
   const schemaJson = JSON.stringify(schema);
-  const hash = createHash('sha256').update(schemaJson).digest('hex');
+  const hash = sha256Hex(schemaJson);
   const event = prepareAuditEvent({
     ...attribution,
     auditEventId: creationEventId(creation),
