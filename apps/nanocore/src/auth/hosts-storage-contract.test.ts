@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
-import { canonicalWorkerLiveReport, WORKER_CONTRACT_V2 } from '@openkit/worker-protocol';
+import {
+  canonicalWorkerLiveReport,
+  WORKER_CONTRACT_V2,
+  WORKER_LIVE_STEER_FEATURE,
+} from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
@@ -535,6 +539,32 @@ describe('Hosts shared off-Main storage contract', () => {
         { previousCanonicalReport: canonical }
       )
     ).toThrowError(WorkerReleaseIncompatibleError);
+
+    // B1 regression (RG-B7): requiredFeatures must match the selected adapter, never another adapter in the report.
+    const twoAdapters = {
+      contract: WORKER_CONTRACT_V2,
+      adapters: [
+        { kind: 'codex', nativeVersion: '0.169.0', features: [] },
+        { kind: 'pi', nativeVersion: '1.5.2', features: [WORKER_LIVE_STEER_FEATURE] },
+      ],
+    };
+    expect(() =>
+      requireCompatibleWorkerContract(twoAdapters, {
+        requiredFeatures: [WORKER_LIVE_STEER_FEATURE],
+      })
+    ).toThrowError(WorkerReleaseIncompatibleError);
+    expect(() =>
+      requireCompatibleWorkerContract(twoAdapters, {
+        requiredAdapterKind: 'codex',
+        requiredFeatures: [WORKER_LIVE_STEER_FEATURE],
+      })
+    ).toThrowError(WorkerReleaseIncompatibleError);
+    expect(
+      requireCompatibleWorkerContract(twoAdapters, {
+        requiredAdapterKind: 'pi',
+        requiredFeatures: [WORKER_LIVE_STEER_FEATURE],
+      }).contract
+    ).toBe(WORKER_CONTRACT_V2);
   });
 
   it('wires all 6 Hosts operations and transport admission route through composition/hosts.ts without Main SQLite', async () => {
@@ -744,6 +774,105 @@ describe('Hosts shared off-Main storage contract', () => {
       receiptStoreId,
       hostSequence: 1,
       observedAt: '2026-12-22T03:00:06.000Z',
+    });
+    expect(ready2.ready).toBe(true);
+    expect(ready2.connectionGeneration).toBe(2);
+  });
+
+  it('refuses a first ready report when connection generation 1 was closed before any Epoch was reported (A1)', async () => {
+    const { dataRoot } = createHostsFixture();
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const epoch1 = allocateEntityId('hepoch');
+    const epoch2 = allocateEntityId('hepoch');
+    const deploymentId = allocateEntityId('dep');
+    const receiptStoreId = 'd'.repeat(64);
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_pre_close',
+      identityId: 'nh_pre_close',
+      deploymentId,
+      observedAt: '2026-12-22T04:00:00.000Z',
+    });
+
+    // Close generation 1 BEFORE any ready report (physical_epoch is still null).
+    const closed = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_pre_close',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T04:00:01.000Z',
+    });
+    expect(closed.ready).toBe(false);
+    expect(closed.physicalEpoch).toBeNull();
+
+    // First ready report arriving on closed generation 1 MUST refuse.
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_pre_close',
+        identityId: 'nh_pre_close',
+        deploymentId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        hostSequence: 1,
+        observedAt: '2026-12-22T04:00:02.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    // Stored Host remains Unreachable, ready=0, generation=1, closed_up_to_generation=1.
+    const nh = new Database(nhPath, { readonly: true });
+    try {
+      const targetRow = nh
+        .prepare(
+          'SELECT lifecycle_state, ready, connection_generation FROM nanohost_runtime_targets WHERE target_id = ?'
+        )
+        .get('nh_pre_close') as {
+        lifecycle_state: string;
+        ready: number;
+        connection_generation: number;
+      };
+      expect(targetRow).toEqual({
+        lifecycle_state: 'Unreachable',
+        ready: 0,
+        connection_generation: 1,
+      });
+      const floor = nh
+        .prepare(
+          'SELECT MAX(closed_up_to_generation) AS maxClosed FROM nanohost_physical_epochs WHERE runtime_target_id = ?'
+        )
+        .get('nh_pre_close') as { maxClosed: number };
+      expect(floor.maxClosed).toBe(1);
+    } finally {
+      nh.close();
+    }
+
+    // Allocating generation 2 succeeds and admits the new connection cleanly.
+    const alloc2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_pre_close',
+      identityId: 'nh_pre_close',
+      deploymentId,
+      observedAt: '2026-12-22T04:00:03.000Z',
+    });
+    expect(alloc2.connectionGeneration).toBe(2);
+    const ready2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_pre_close',
+      identityId: 'nh_pre_close',
+      deploymentId,
+      connectionGeneration: 2,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch2,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-22T04:00:04.000Z',
     });
     expect(ready2.ready).toBe(true);
     expect(ready2.connectionGeneration).toBe(2);

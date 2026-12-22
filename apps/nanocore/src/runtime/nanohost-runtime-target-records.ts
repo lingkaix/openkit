@@ -573,9 +573,19 @@ function mutateHostRuntimeTargetInTx(
     ) {
       refuseRuntimeTarget('allocate-identity-conflict');
     }
-    if (existing.connection_generation >= Number.MAX_SAFE_INTEGER) {
+    const closedFloor =
+      readTx.get<{ readonly closedUpToGeneration: number | null }>(
+        `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
+         FROM nanohost_physical_epochs
+         WHERE deployment_id = ? AND runtime_target_id = ?`,
+        existing.deployment_id,
+        existing.target_id
+      )?.closedUpToGeneration ?? 0;
+    const baseGeneration = Math.max(existing.connection_generation, closedFloor);
+    if (baseGeneration >= Number.MAX_SAFE_INTEGER) {
       refuseRuntimeTarget('allocate-generation-overflow');
     }
+    const nextGeneration = baseGeneration + 1;
     const preserveReattachEpoch =
       existing.lifecycle_state === 'Online' && existing.physical_epoch !== null;
     runObjectFactWrite(tx, {
@@ -584,12 +594,12 @@ function mutateHostRuntimeTargetInTx(
       ownerModule: 'Hosts',
       subjectKey,
       expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
-      originalKey: `host-allocate:${input.targetId}:${existing.connection_generation + 1}`,
+      originalKey: `host-allocate:${input.targetId}:${nextGeneration}`,
       recordOriginalCommit: false,
       decide: () => ({
         authorized: true,
         patch: {
-          connectionGeneration: existing.connection_generation + 1,
+          connectionGeneration: nextGeneration,
           predecessorFenced: false,
           ready: false,
           freshEmpty: false,
@@ -679,7 +689,9 @@ function mutateHostRuntimeTargetInTx(
     ) {
       refuseRuntimeTarget('close-generation-overflow');
     }
-    if (existing.physical_epoch !== null && input.closedGeneration > 0) {
+    if (input.closedGeneration > 0) {
+      // Persist the closure floor even when closing before any physical Epoch was reported.
+      const closureEpochKey = existing.physical_epoch ?? '__pre_epoch_closure__';
       tx.run(
         `INSERT INTO nanohost_physical_epochs (
            deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
@@ -688,7 +700,7 @@ function mutateHostRuntimeTargetInTx(
          DO UPDATE SET closed_up_to_generation = MAX(closed_up_to_generation, excluded.closed_up_to_generation)`,
         existing.deployment_id,
         existing.target_id,
-        existing.physical_epoch,
+        closureEpochKey,
         input.closedGeneration
       );
     }
@@ -1035,15 +1047,20 @@ export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations(
             error.message === RuntimeTargetRefusal.staleHostSequence
               ? 'nanohost_stale_host_sequence'
               : 'runtime_target_refused',
-            { owner: 'Hosts', check: 'runtime-target-refusal', stage: 'execute' }
+            { owner: 'Hosts', check: 'runtime-target-refusal', stage: 'execute' },
+            { cause: error }
           );
         }
         if (error instanceof LifecycleGateError) {
-          throw new StorageOperationRefusalError('runtime_target_refused', {
-            owner: 'Hosts',
-            check: 'host-lifecycle-gate',
-            stage: 'execute',
-          });
+          throw new StorageOperationRefusalError(
+            'runtime_target_refused',
+            {
+              owner: 'Hosts',
+              check: 'host-lifecycle-gate',
+              stage: 'execute',
+            },
+            { cause: error }
+          );
         }
         throw error;
       }

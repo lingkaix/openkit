@@ -63,6 +63,7 @@ import {
   readClassifiedWriteInputDigest,
 } from '../storage/nanohost-transport-utils.js';
 import type { StorageResult } from '../storage/storage-owner.js';
+import { readHarnessAdapterIdOffMain } from '../storage/worker-backend-session-storage-ops.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
   decodeExecutionJournalInvocation,
@@ -1568,7 +1569,9 @@ async function requireCurrentReadinessAsync(readiness: NanoHostPhysicalReadiness
       timeoutMs: 10_000,
     });
   } catch (cause) {
-    throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.', { cause });
+    throw new EffectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.', {
+      cause,
+    });
   }
   return assertCurrentReadiness(readiness, target);
 }
@@ -1629,6 +1632,7 @@ export function registerNanoHostSessionSemanticRoutes(
   const deliveries = new Map<string, HarnessDelivery>();
   // Tracks the first accepted canonical live Worker report per Sandbox session to enforce RG-B7 poll continuity.
   const acceptedHarnessReports = new Map<string, string>();
+  const acceptedHarnessAdapterKinds = new Map<string, string>();
   /** Drops private bytes and both bounded timers after settlement or loss of the live owner. */
   const releaseDelivery = (delivery: HarnessDelivery) => {
     if (deliveries.get(delivery.command.harnessInstanceId) !== delivery) return;
@@ -1953,8 +1957,22 @@ export function registerNanoHostSessionSemanticRoutes(
           if (!command) return context.body(null, 204);
           if (command.operation === 'session.open' && typeof command.body.adapterId === 'string') {
             await verifyWorkerContract({ requiredAdapterKind: command.body.adapterId });
+            acceptedHarnessAdapterKinds.set(command.harnessInstanceId, command.body.adapterId);
           } else if (command.operation === 'turn.steer') {
-            await verifyWorkerContract({ requiredFeatures: [WORKER_LIVE_STEER_FEATURE] });
+            const steerDataRoot =
+              input.nativeStorage?.state === 'ready'
+                ? (input.nativeStorage.value.dataRoot ?? input.coreDb.dataRoot)
+                : input.coreDb.dataRoot;
+            const adapterKind =
+              typeof command.body.adapterId === 'string'
+                ? command.body.adapterId
+                : (acceptedHarnessAdapterKinds.get(command.harnessInstanceId) ??
+                  (await readHarnessAdapterIdOffMain(steerDataRoot, command.harnessInstanceId)) ??
+                  undefined);
+            await verifyWorkerContract({
+              requiredAdapterKind: adapterKind,
+              requiredFeatures: [WORKER_LIVE_STEER_FEATURE],
+            });
           }
           const handed = command;
           const canHandOff = () => {
@@ -3193,12 +3211,21 @@ function isNormalizedRelativePath(value: string): boolean {
  * @param message Bounded private diagnostic.
  * @returns Tagged error consumed only by the private route projection.
  */
+class EffectTransportError extends Error {
+  readonly status: 400 | 403 | 409 | 413 | 500 | 503;
+
+  constructor(status: 400 | 403 | 409 | 413 | 500 | 503, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.status = status;
+  }
+}
+
 function effectTransportError(
   status: 400 | 403 | 409 | 413 | 500 | 503,
   message: string,
   options?: ErrorOptions
 ): Error {
-  return Object.assign(new Error(message, options), { status });
+  return new EffectTransportError(status, message, options);
 }
 
 /**

@@ -42,6 +42,7 @@ import {
   listWorkerBackendSessionsOffMain,
   listWorkspaceTurnBackendSessionsOffMain,
   mutateWorkerBackendSessionOffMain,
+  readHarnessAdapterIdOffMain,
   readWorkerBackendSessionOffMain,
 } from './worker-backend-session-storage-ops.js';
 import {
@@ -277,6 +278,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         attachmentGeneration: 1,
         cleanupProved: false,
         sandboxBindingRef: 'sbx_bind_1',
+        createOriginPhysicalEpoch: epoch,
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });
 
@@ -294,6 +296,43 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     await expect(mutateWorkerStorageBindingOffMain(dataRoot, release)).rejects.toThrow(
       LifecycleGateError
     );
+    // A second Sandbox cannot take the Volume while the first allocating Sandbox still holds it (A3).
+    const secondSandboxId = allocateEntityId('sbxi');
+    const c2 = prepareWorkerStorageContributor(
+      { storageRef: ref1, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      '2026-12-22T01:03:05.000Z',
+      2
+    );
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'reserve-existing',
+        storageRef: ref1,
+        expectedRevision: 3,
+        runtimeTargetId: 'nh_vol',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_vol_2',
+        sandboxBindingRef: 'sbx_bind_2',
+        authorizedContributorRefs: [c1.contributorRef, c2.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId: secondSandboxId,
+          sandboxBindingRef: 'sbx_bind_2',
+          sandboxIntegrationBindingRef: 'sbx_int_2',
+          sandboxCompatibilityKey: 'compat_vol_2',
+          originPhysicalEpoch: epoch,
+          imageDigest: `sha256:${'b'.repeat(64)}`,
+          createRequestId: 'req_create_vol_2',
+          allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T01:03:05.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'occupied' });
+
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'mark-unknown',
@@ -305,15 +344,25 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     ).rejects.toThrow(LifecycleGateError);
     stopAllocatingSandbox(nhPath, sandboxId, epoch);
     const { createOriginPhysicalEpoch: _epoch, ...withoutEpoch } = release;
-    await expect(mutateWorkerStorageBindingOffMain(dataRoot, withoutEpoch)).rejects.toThrow(
-      LifecycleGateError
-    );
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, withoutEpoch as unknown as typeof release)
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
     const released = await mutateWorkerStorageBindingOffMain(dataRoot, release);
     expect(released.state).toBe('idle');
     expect(released.revision).toBe(4);
     expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_1')).toBeNull();
 
-    // V5 (Ready -> Deleting) and V7 (Deleting -> Deleted), then terminal immutability.
+    // Materialized Volume refuses hostless V6 delete; enters Deleting via V5 and Deleted via V7 with live Epoch.
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-pending',
+        storageRef: ref1,
+        expectedRevision: 4,
+        hostless: true,
+        now: '2026-12-22T01:03:50.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'purge_blocked' });
+
     const deleting = await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'purge-pending',
       storageRef: ref1,
@@ -323,11 +372,34 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     expect(deleting.state).toBe('purge-pending');
     expect(deleting.revision).toBe(5);
 
+    // V7 requires the live online physical Epoch (missing or wrong Epoch refuses).
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-settle',
+        storageRef: ref1,
+        expectedRevision: 5,
+        outcome: 'purged',
+        now: '2026-12-22T01:04:30.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-settle',
+        storageRef: ref1,
+        expectedRevision: 5,
+        outcome: 'purged',
+        physicalEpoch: allocateEntityId('hepoch'),
+        now: '2026-12-22T01:04:40.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
     const deleted = await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'purge-settle',
       storageRef: ref1,
       expectedRevision: 5,
       outcome: 'purged',
+      physicalEpoch: epoch,
       now: '2026-12-22T01:05:00.000Z',
     });
     expect(deleted.state).toBe('purged');
@@ -341,7 +413,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       })
     ).rejects.toMatchObject({ code: 'purge_blocked' });
 
-    // V5 -> V8 (Deleting -> Lost) is terminal and immutable.
+    // V5 -> V8 (Deleting -> Lost) requires a materialized Volume and is terminal and immutable.
     const ref2 = 'vol_test_2';
     await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'create',
@@ -350,14 +422,16 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       runtimeTargetId: 'nh_vol',
       workspaceId,
       layout,
+      hostStoreId: 'a'.repeat(64),
       now: '2026-12-22T01:06:00.000Z',
     });
-    await mutateWorkerStorageBindingOffMain(dataRoot, {
+    const ref2Deleting = await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'purge-pending',
       storageRef: ref2,
       expectedRevision: 1,
       now: '2026-12-22T01:06:05.000Z',
     });
+    expect(ref2Deleting.state).toBe('purge-pending');
     const lost = await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'purge-settle',
       storageRef: ref2,
@@ -373,10 +447,11 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         storageRef: ref2,
         expectedRevision: 3,
         outcome: 'purged',
+        physicalEpoch: epoch,
       })
     ).rejects.toMatchObject({ code: 'revision_conflict' });
 
-    // V6 hostless direct delete via wipeDeletedWorkspaceVolumesOffMain.
+    // Uninitialized Volume deletes directly via V6 (never V5), even when hostless is omitted.
     const ref3 = 'vol_test_3';
     await mutateWorkerStorageBindingOffMain(dataRoot, {
       kind: 'create',
@@ -393,6 +468,107 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     });
     expect(wiped).toBe(1);
     expect((await readWorkerStorageBindingOffMain(dataRoot, ref3))?.state).toBe('purged');
+
+    // A2 regression: after fencing Host, activate and release refuse BOTH with and without createOriginPhysicalEpoch.
+    const ref4 = 'vol_test_4_fenced';
+    const sbx4 = allocateEntityId('sbxi');
+    const c4 = prepareWorkerStorageContributor(
+      { storageRef: ref4, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      '2026-12-22T01:08:00.000Z',
+      1
+    );
+    const attached4 = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      storageRef: ref4,
+      expectedRevision: 1,
+      deploymentId: 'dep_vol',
+      runtimeTargetId: 'nh_vol',
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId,
+      purpose: 'work',
+      launchId: 'launch_vol_4',
+      sandboxBindingRef: 'sbx_bind_4',
+      authorizedContributorRefs: [c4.contributorRef],
+      sandboxAllocation: {
+        sandboxRuntimeId: sbx4,
+        sandboxBindingRef: 'sbx_bind_4',
+        sandboxIntegrationBindingRef: 'sbx_int_4',
+        sandboxCompatibilityKey: 'compat_vol_4',
+        originPhysicalEpoch: epoch,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        createRequestId: 'req_create_vol_4',
+        allocDeadlineAt: '2026-12-22T01:20:00.000Z',
+        maxActiveTurns: 1,
+      },
+      now: '2026-12-22T01:08:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'fence',
+      targetId: 'nh_vol',
+      observedAt: '2026-12-22T01:08:30.000Z',
+      physicalIsolationAttested: true,
+      credentialRotationAttested: true,
+    });
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'activate',
+        storageRef: ref4,
+        expectedRevision: attached4.revision,
+        attachmentGeneration: 1,
+        sandboxBindingRef: 'sbx_bind_4',
+        createOriginPhysicalEpoch: epoch,
+        targets: attached4.targets.map((t) => ({ ...t, initialized: true })),
+        now: '2026-12-22T01:08:31.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'activate',
+        storageRef: ref4,
+        expectedRevision: attached4.revision,
+        attachmentGeneration: 1,
+        sandboxBindingRef: 'sbx_bind_4',
+        targets: attached4.targets.map((t) => ({ ...t, initialized: true })),
+        now: '2026-12-22T01:08:32.000Z',
+      } as unknown as Parameters<typeof mutateWorkerStorageBindingOffMain>[1])
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'release',
+        storageRef: ref4,
+        expectedRevision: attached4.revision,
+        attachmentGeneration: 1,
+        cleanupProved: true,
+        sandboxBindingRef: 'sbx_bind_4',
+        now: '2026-12-22T01:08:33.000Z',
+      } as unknown as Parameters<typeof mutateWorkerStorageBindingOffMain>[1])
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    const afterFencedAttempts = await readWorkerStorageBindingOffMain(dataRoot, ref4);
+    expect(afterFencedAttempts?.revision).toBe(attached4.revision);
+    expect(afterFencedAttempts?.state).toBe('attached');
+    expect(afterFencedAttempts?.targets.every((t) => !t.initialized)).toBe(true);
+
+    // Off-Main Harness adapter lookup returns the stored adapter kind and null when absent (B1).
+    const nhWrite = new Database(nhPath);
+    try {
+      nhWrite
+        .prepare(
+          `INSERT INTO harness_instance_records (
+             harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+             runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+             max_open_sessions, max_active_turns, open_session_count, active_turn_count,
+             lifecycle_state, drain_state, next_sequence, operation_state, created_at, updated_at
+           ) VALUES (?, ?, 'hbind_1', 'hcompat_1', 'codex', 'codex', '0.169.0', 1, '[]', 2, 1, 0, 0, 'open', 'accepting', 1, 'idle', ?, ?)`
+        )
+        .run('hinst_lookup_1', sbx4, '2026-12-22T01:08:40.000Z', '2026-12-22T01:08:40.000Z');
+    } finally {
+      nhWrite.close();
+    }
+    expect(await readHarnessAdapterIdOffMain(dataRoot, 'hinst_lookup_1')).toBe('codex');
+    expect(await readHarnessAdapterIdOffMain(dataRoot, 'hinst_missing')).toBeNull();
   });
 
   it('enforces Sandbox derived Ready/InUse transitions (S1, S4, S5, S6, S12) jointly with SandboxParticipant (J1, J2)', async () => {
@@ -730,6 +906,414 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         {}
       ).value;
       expect(stopped).toEqual({ id: sandboxId, state: 'stopped' });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces runner edge guards directly for V5 (materialized only), V7 (online Epoch), J2 (parent Epoch/loss), and H2 (closed generation)', async () => {
+    const { dataRoot, nhPath } = createNanoHostFixture();
+    const epoch = allocateEntityId('hepoch');
+    const wrongEpoch = allocateEntityId('hepoch');
+    const workspaceId = allocateEntityId('ws');
+    const sandboxId = allocateEntityId('sbxi');
+    const participantId = 'part_guard_1';
+    const participantKey = {
+      workspaceId,
+      dbGeneration: 1,
+      sandboxId,
+      sandboxIncarnation: sandboxId,
+      participantId,
+    };
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_guard',
+      identityId: 'nh_guard',
+      deploymentId: 'dep_guard',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_guard',
+      identityId: 'nh_guard',
+      deploymentId: 'dep_guard',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: 'f'.repeat(64),
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+
+    const layout: WorkerStorageLayout = {
+      family: 'openkit-base',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'x86_64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    };
+
+    // Uninitialized Volume must refuse V5 directly in VOLUME_BINDING.guards.V5.
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create',
+      storageRef: 'vol_uninit_guard',
+      deploymentId: 'dep_guard',
+      runtimeTargetId: 'nh_guard',
+      workspaceId,
+      layout,
+      now: '2026-12-22T01:01:00.000Z',
+    });
+
+    // Materialized Volume in Deleting must refuse V7 without matching online physical Epoch.
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create',
+      storageRef: 'vol_mat_guard',
+      deploymentId: 'dep_guard',
+      runtimeTargetId: 'nh_guard',
+      workspaceId,
+      layout,
+      hostStoreId: 'f'.repeat(64),
+      now: '2026-12-22T01:01:00.000Z',
+    });
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-pending',
+      storageRef: 'vol_mat_guard',
+      expectedRevision: 1,
+      now: '2026-12-22T01:01:05.000Z',
+    });
+
+    const guardOps = defineOwnerStorageOperations('Execution', {
+      v5Uninitialized: {
+        kind: 'write',
+        op: 'test.guard.v5-uninit',
+        families: ['nanohost'],
+        lifecycleObjects: ['Volume'],
+        effects: () => [
+          {
+            object: 'Volume',
+            subjectKey: { storageRef: 'vol_uninit_guard' },
+            endsIn: ['Deleting'],
+            expectedVersion: 1,
+          },
+        ],
+        validateInput: (p: unknown) => p as Record<string, never>,
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: () => 'vol_uninit_guard',
+          key: (r: string) => r,
+          project: () => 'vol_uninit_guard',
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx): void => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V5',
+            subjectKey: { storageRef: 'vol_uninit_guard' },
+            expectedVersion: 1,
+            originalKey: 'guard-v5-uninit',
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:02:00.000Z' } }),
+          });
+        },
+      },
+      v7BadEpoch: {
+        kind: 'write',
+        op: 'test.guard.v7-bad-epoch',
+        families: ['nanohost'],
+        lifecycleObjects: ['Volume'],
+        effects: () => [
+          {
+            object: 'Volume',
+            subjectKey: { storageRef: 'vol_mat_guard' },
+            endsIn: ['Deleted'],
+            expectedVersion: 2,
+          },
+        ],
+        validateInput: (p: unknown) => p as { readonly physicalEpoch: string | null },
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: () => 'vol_mat_guard',
+          key: (r: string) => r,
+          project: () => 'vol_mat_guard',
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx, p): void => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V7',
+            subjectKey: { storageRef: 'vol_mat_guard' },
+            expectedVersion: 2,
+            originalKey: `guard-v7:${p.physicalEpoch ?? 'none'}`,
+            evidence: { reports: 'erased', physicalEpoch: p.physicalEpoch },
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                purgedAt: '2026-12-22T01:02:00.000Z',
+                updatedAt: '2026-12-22T01:02:00.000Z',
+              },
+            }),
+          });
+        },
+      },
+      seedParticipantClosing: {
+        kind: 'write',
+        op: 'test.guard.seed-j1',
+        families: ['nanohost'],
+        lifecycleObjects: ['Sandbox', 'SandboxParticipant'],
+        effects: () => [
+          { object: 'Sandbox', subjectKey: { sandboxRuntimeId: sandboxId }, endsIn: ['InUse'] },
+          { object: 'SandboxParticipant', subjectKey: participantKey, endsIn: ['Closing'] },
+        ],
+        validateInput: (p: unknown) => p as Record<string, never>,
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as string,
+        answer: { requested: () => sandboxId, key: (r: string) => r, project: () => sandboxId },
+        receipt: { mode: 'none' },
+        handler: (ctx): void => {
+          runObjectFactWrite(ctx.tx, {
+            kind: 'create',
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            initialState: 'Allocating',
+            originalKey: `guard-sbx-create:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              data: {
+                runtimeTargetId: 'nh_guard',
+                originPhysicalEpoch: epoch,
+                sandboxBindingRef: 'guard_bind_1',
+                sandboxIntegrationBindingRef: 'guard_int_1',
+                sandboxCompatibilityKey: 'guard_compat_1',
+                imageDigest: `sha256:${'c'.repeat(64)}`,
+                environmentClass: 'default',
+                maxOpenSessions: 2,
+                maxHarnesses: 2,
+                maxActiveTurns: 1,
+                createdAt: '2026-12-22T01:01:00.000Z',
+                updatedAt: '2026-12-22T01:01:00.000Z',
+              },
+            }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S1',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 0,
+            originalKey: `guard-s1:${sandboxId}`,
+            evidence: { reports: 'ready', physicalEpoch: epoch },
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:01:01.000Z' } }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S4',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 1,
+            originalKey: `guard-s4:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:01:02.000Z' } }),
+          });
+          runObjectFactWrite(ctx.tx, {
+            kind: 'create',
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            subjectKey: participantKey,
+            initialState: 'Claimed',
+            originalKey: `guard-part-create:${participantId}`,
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              data: {
+                agentId: 'agent_1',
+                threadId: allocateEntityId('th'),
+                turnId: allocateEntityId('tu'),
+                runOccurrenceId: 'att_g1',
+                turnOccupied: true,
+                principalId: allocateEntityId('usr'),
+                role: 'worker',
+                sharingGroup: 'default',
+                exposureDigest: 'd'.repeat(64),
+                exposureVersion: '1',
+                physicalGroupId: 'grp_1',
+                originalLaunchRef: 'launch_g1',
+                launchSpecDigest: 'e'.repeat(64),
+                originalPlacementRef: 'worker_backend_sessions:att_g1',
+                attemptId: 'att_g1',
+                harnessHandleId: 'hnd_g1',
+                harnessInstanceId: 'hinst_g1',
+                harnessSequence: 1,
+              },
+            }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J1',
+            subjectKey: participantKey,
+            expectedVersion: 1,
+            originalKey: `guard-j1:${participantId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { harnessSequence: 2 } }),
+          });
+        },
+      },
+      j2Attempt: {
+        kind: 'write',
+        op: 'test.guard.j2',
+        families: ['nanohost'],
+        lifecycleObjects: ['Sandbox', 'SandboxParticipant'],
+        effects: () => [
+          {
+            object: 'Sandbox',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            endsIn: ['Ready'],
+            expectedVersion: 2,
+          },
+          {
+            object: 'SandboxParticipant',
+            subjectKey: participantKey,
+            endsIn: ['Disposed'],
+            expectedVersion: 2,
+          },
+        ],
+        validateInput: (p: unknown) =>
+          p as { readonly reports: 'stopped' | 'lost'; readonly physicalEpoch: string | null },
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: () => participantId,
+          key: (r: string) => r,
+          project: () => participantId,
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx, p): void => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S5',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 2,
+            originalKey: `guard-s5:${p.reports}:${p.physicalEpoch ?? 'none'}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:02:00.000Z' } }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J2',
+            subjectKey: participantKey,
+            expectedVersion: 2,
+            originalKey: `guard-j2:${p.reports}:${p.physicalEpoch ?? 'none'}`,
+            evidence: { reports: p.reports, physicalEpoch: p.physicalEpoch },
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              patch: { turnOccupied: false, harnessSequence: 3 },
+            }),
+          });
+        },
+      },
+    });
+
+    await shutdownAllCoreStorageClients();
+    const registry = createStorageOperationRegistry([guardOps]);
+    const db = new Database(nhPath);
+    try {
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.v5-uninit',
+          {}
+        )
+      ).toThrow(LifecycleGateError);
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.v7-bad-epoch',
+          { physicalEpoch: null }
+        )
+      ).toThrow(LifecycleGateError);
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.v7-bad-epoch',
+          { physicalEpoch: wrongEpoch }
+        )
+      ).toThrow(LifecycleGateError);
+
+      executeRegisteredStorageWrite(
+        registry,
+        db,
+        'nanohost',
+        'nanohost',
+        undefined,
+        'test.guard.seed-j1',
+        {}
+      );
+      // J2 refuses stopped with wrong/null Epoch and refuses lost while parent Sandbox and Host are Online/open.
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.j2',
+          { reports: 'stopped', physicalEpoch: wrongEpoch }
+        )
+      ).toThrow(LifecycleGateError);
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.j2',
+          { reports: 'lost', physicalEpoch: null }
+        )
+      ).toThrow(LifecycleGateError);
+      // J2 with exact origin physical Epoch succeeds.
+      expect(
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.j2',
+          { reports: 'stopped', physicalEpoch: epoch }
+        ).value
+      ).toBe(participantId);
     } finally {
       db.close();
     }

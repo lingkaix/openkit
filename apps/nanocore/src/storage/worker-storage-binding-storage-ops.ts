@@ -141,7 +141,7 @@ export type WorkerStorageBindingCommand =
       readonly attachmentGeneration: number;
       readonly sandboxBindingRef: string;
       readonly targets: readonly WorkerStorageTarget[];
-      readonly createOriginPhysicalEpoch?: string | undefined;
+      readonly createOriginPhysicalEpoch: string;
       readonly divertToStopping?: boolean | undefined;
       readonly idleExpiresAt?: string | undefined;
       readonly receiptDigest?: string | undefined;
@@ -153,10 +153,10 @@ export type WorkerStorageBindingCommand =
       readonly expectedRevision: number;
       readonly attachmentGeneration: number;
       readonly cleanupProved: boolean;
-      readonly sandboxBindingRef?: string | null | undefined;
+      readonly sandboxBindingRef: string;
       readonly sandboxStopPending?: boolean | undefined;
       readonly receiptDigest?: string | undefined;
-      readonly createOriginPhysicalEpoch?: string | undefined;
+      readonly createOriginPhysicalEpoch: string;
       readonly initializedTargets?: readonly WorkerStorageTarget[] | undefined;
       readonly workspaceCleanupReadbackVerified?: boolean | undefined;
       readonly proofKind?: 'stopped_ack' | 'host_fence_or_watermark' | undefined;
@@ -189,6 +189,7 @@ export type WorkerStorageBindingCommand =
       readonly storageRef: string;
       readonly expectedRevision: number;
       readonly outcome: 'purged' | 'retained' | 'unknown';
+      readonly physicalEpoch?: string | undefined;
       readonly now?: string | undefined;
     };
 
@@ -338,18 +339,24 @@ function assertOnlineHostForVolumeAttachmentInTx(
   }
 }
 
-function assertCurrentCreateStorageEpochInTx(
+function assertRequiredCreateStorageEpochInTx(
   readTx: StorageReadTx,
   binding: WorkerStorageBinding,
   originPhysicalEpoch: string | undefined
-): void {
-  if (originPhysicalEpoch === undefined) return;
+): string {
+  if (typeof originPhysicalEpoch !== 'string' || originPhysicalEpoch.trim().length === 0) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage transition requires the live Host physical Epoch.'
+    );
+  }
   assertOnlineHostForVolumeAttachmentInTx(
     readTx,
     binding.runtimeTargetId,
     binding.deploymentId,
     originPhysicalEpoch
   );
+  return originPhysicalEpoch;
 }
 
 function insertContributorInTx(
@@ -609,6 +616,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef },
       expectedVersion: 1,
       originalKey: `vol-v1:${storageRef}:1:${launchId}`,
+      evidence: { reports: 'ready', physicalEpoch: input.sandboxAllocation.originPhysicalEpoch },
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -679,6 +687,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v1:${binding.storageRef}:${input.expectedRevision}:${launchId}`,
+      evidence: { reports: 'ready', physicalEpoch: input.sandboxAllocation.originPhysicalEpoch },
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -766,7 +775,31 @@ function mutateVolumeInTx(
     if (binding.currentSandboxBindingRef !== expectedSandboxRef) {
       throw workerStorageRevisionConflict();
     }
-    assertCurrentCreateStorageEpochInTx(readTx, binding, input.createOriginPhysicalEpoch);
+    const liveEpoch = assertRequiredCreateStorageEpochInTx(
+      readTx,
+      binding,
+      input.createOriginPhysicalEpoch
+    );
+    const activeSandbox = readTx.get<{
+      readonly lifecycle_state: string;
+      readonly origin_physical_epoch: string;
+    }>(
+      `SELECT lifecycle_state, origin_physical_epoch
+       FROM sandbox_runtime_records
+       WHERE sandbox_binding_ref = ?`,
+      expectedSandboxRef
+    );
+    if (
+      !activeSandbox ||
+      (activeSandbox.lifecycle_state !== 'allocating' &&
+        activeSandbox.lifecycle_state !== 'open') ||
+      activeSandbox.origin_physical_epoch !== liveEpoch
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Attached Sandbox is not active on the live Host physical Epoch.'
+      );
+    }
     const retainedTargets = verifiedInitializedWorkerStorageTargets(binding, input.targets);
     if (JSON.stringify(binding.targets) === JSON.stringify(retainedTargets)) return;
     runObjectFactWrite(tx, {
@@ -805,7 +838,11 @@ function mutateVolumeInTx(
       input.attachmentGeneration,
       'attached'
     );
-    assertCurrentCreateStorageEpochInTx(readTx, binding, input.createOriginPhysicalEpoch);
+    const liveEpoch = assertRequiredCreateStorageEpochInTx(
+      readTx,
+      binding,
+      input.createOriginPhysicalEpoch
+    );
     if (binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)) {
       throw new WorkerStorageBindingError(
         'storage_fenced',
@@ -822,9 +859,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v2:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
-      evidence: input.createOriginPhysicalEpoch
-        ? { reports: 'detached', physicalEpoch: input.createOriginPhysicalEpoch }
-        : undefined,
+      evidence: { reports: 'detached', physicalEpoch: liveEpoch },
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -940,7 +975,15 @@ function mutateVolumeInTx(
         'Worker storage still has an attachment or surviving reference.'
       );
     }
-    const isHostless = Boolean(input.hostless && binding.targets.every((t) => !t.initialized));
+    const isMaterialized =
+      Boolean(binding.hostStoreId) || binding.targets.some((t) => t.initialized);
+    if (input.hostless === true && isMaterialized) {
+      throw new WorkerStorageBindingError(
+        'purge_blocked',
+        'Materialized Worker storage requires Host erasure through V5.'
+      );
+    }
+    const isHostless = !isMaterialized;
     const deleteRequestId =
       input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
     const deleteDeadlineAt =
@@ -994,6 +1037,7 @@ function mutateVolumeInTx(
     throw workerStorageRevisionConflict();
   }
   if (input.outcome === 'purged') {
+    const liveEpoch = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
@@ -1001,7 +1045,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}`,
-      evidence: { reports: 'erased', physicalEpoch: null },
+      evidence: { reports: 'erased', physicalEpoch: liveEpoch },
       committedAt: now,
       decide: () => ({
         authorized: true,

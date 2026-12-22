@@ -410,11 +410,21 @@ export async function activateWorkerStorageAttachment(
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
   const snapshot = structuredClone(input);
+  if (
+    typeof snapshot.createOriginPhysicalEpoch !== 'string' ||
+    snapshot.createOriginPhysicalEpoch.trim().length === 0
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage activation requires the live Host physical Epoch.'
+    );
+  }
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const prior = owner ? await readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
   return publish(
     {
       ...snapshot,
+      createOriginPhysicalEpoch: snapshot.createOriginPhysicalEpoch,
       targets: [...snapshot.targets],
       kind: 'activate',
     },
@@ -471,10 +481,27 @@ export async function releaseWorkerStorageAttachment(
   if (!snapshot.cleanupProved) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage cleanup is not proved.');
   }
-  if (admitted) {
-    return admitted({ ...snapshot, kind: 'release' });
+  if (
+    typeof snapshot.createOriginPhysicalEpoch !== 'string' ||
+    snapshot.createOriginPhysicalEpoch.trim().length === 0 ||
+    typeof snapshot.sandboxBindingRef !== 'string' ||
+    snapshot.sandboxBindingRef.trim().length === 0
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage release requires the attached Sandbox binding and live Host physical Epoch.'
+    );
   }
-  return mutateWorkerStorageBindingOffMain(coreDb.dataRoot, { ...snapshot, kind: 'release' });
+  const command = {
+    ...snapshot,
+    sandboxBindingRef: snapshot.sandboxBindingRef,
+    createOriginPhysicalEpoch: snapshot.createOriginPhysicalEpoch,
+    kind: 'release' as const,
+  };
+  if (admitted) {
+    return admitted(command);
+  }
+  return mutateWorkerStorageBindingOffMain(coreDb.dataRoot, command);
 }
 
 /** Publishes the V3/V4 (Attached/Ready -> Lost) Volume transition off-Main. */
@@ -559,6 +586,7 @@ export async function settleWorkerStoragePurge(
     readonly expectedRevision: number;
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
+    readonly physicalEpoch?: string;
     readonly storageRef: string;
     /** Worker-decided durable purge authority and expected binding state. */
     readonly purgeAuthority?: WorkerStoragePurgeAuthority;

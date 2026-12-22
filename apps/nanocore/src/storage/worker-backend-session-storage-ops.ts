@@ -705,6 +705,32 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
     },
   },
 
+  getHarnessAdapterId: {
+    kind: 'read',
+    op: 'execution.harness.get-adapter-id',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly harnessInstanceId: string } => {
+      const obj = assertObject(payload, 'execution.harness.get-adapter-id');
+      return {
+        harnessInstanceId: assertNonEmptyString(obj.harnessInstanceId, 'harnessInstanceId'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): string | null =>
+      value === null || typeof value === 'string' ? value : null,
+    handler: (ctx, p: { readonly harnessInstanceId: string }): string | null => {
+      const row = ctx.tx.get<{ readonly adapter_id: string }>(
+        `SELECT adapter_id FROM harness_instance_records WHERE harness_instance_id = ?`,
+        p.harnessInstanceId
+      );
+      return row?.adapter_id ?? null;
+    },
+  },
+
   mutate: {
     kind: 'write',
     op: 'execution.backend-session.mutate',
@@ -802,6 +828,18 @@ export async function getWorkerBackendSessionByPackageOffMain(
     nanohostTarget(dataRoot),
     workerBackendSessionStorageOps.getByPackage,
     { packageSnapshotId }
+  );
+}
+
+/** Reads the selected adapter kind for one Harness instance off-Main. */
+export async function readHarnessAdapterIdOffMain(
+  dataRoot: string,
+  harnessInstanceId: string
+): Promise<string | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerBackendSessionStorageOps.getHarnessAdapterId,
+    { harnessInstanceId }
   );
 }
 

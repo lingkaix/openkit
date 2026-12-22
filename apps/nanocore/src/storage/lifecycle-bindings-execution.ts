@@ -20,15 +20,43 @@ export interface HostReport {
   readonly physicalEpoch: string | null;
 }
 
-/** Physical Epoch of a Host that is online, or null. */
-function onlineEpoch(tx: StorageReadTx, runtimeTargetId: string): string | null {
-  return (
-    tx.get<{ physical_epoch: string | null }>(
-      `SELECT physical_epoch FROM nanohost_runtime_targets
-       WHERE target_id = ? AND lifecycle_state = 'Online'`,
-      runtimeTargetId
-    )?.physical_epoch ?? null
+/** Physical Epoch of a Host that is Online, ready, predecessor-fenced, and on an open connection generation. */
+function onlineEpoch(
+  tx: StorageReadTx,
+  runtimeTargetId: string,
+  deploymentId?: string
+): string | null {
+  const row = tx.get<{
+    readonly deployment_id: string;
+    readonly physical_epoch: string | null;
+    readonly connection_generation: number;
+  }>(
+    `SELECT deployment_id, physical_epoch, connection_generation
+     FROM nanohost_runtime_targets
+     WHERE target_id = ?
+       AND lifecycle_state = 'Online'
+       AND ready = 1
+       AND predecessor_fenced = 1
+       AND physical_epoch IS NOT NULL`,
+    runtimeTargetId
   );
+  if (!row || !row.physical_epoch) return null;
+  if (deploymentId !== undefined && row.deployment_id !== deploymentId) return null;
+  const closed = tx.get<{ readonly closedUpToGeneration: number | null }>(
+    `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ?`,
+    row.deployment_id,
+    runtimeTargetId
+  );
+  if (
+    closed?.closedUpToGeneration !== null &&
+    closed?.closedUpToGeneration !== undefined &&
+    row.connection_generation <= closed.closedUpToGeneration
+  ) {
+    return null;
+  }
+  return row.physical_epoch;
 }
 
 // ===========================================================================
@@ -220,40 +248,98 @@ function heldBySandbox(tx: StorageReadTx, volume: StoredVolumeRow): boolean {
   );
 }
 
-const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch }) =>
-  onlineEpoch(tx, current.runtime_target_id) === null
-    ? HOST_ONLINE
-    : heldBySandbox(tx, current)
-      ? 'no other Sandbox on the Volume'
-      : typeof patch.currentSandboxBindingRef === 'string'
-        ? null
-        : 'the Sandbox that takes the Volume';
+function hasActiveSandboxForBinding(tx: StorageReadTx, sandboxBindingRef: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM sandbox_runtime_records
+       WHERE sandbox_binding_ref = ? AND lifecycle_state <> 'stopped' LIMIT 1`,
+      sandboxBindingRef
+    ) !== undefined
+  );
+}
+
+function hasActiveParticipantForVolume(tx: StorageReadTx, storageRef: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM sandbox_participants
+       WHERE storage_ref = ? AND state <> 'disposed' LIMIT 1`,
+      storageRef
+    ) !== undefined
+  );
+}
+
+/** True only when the attached Sandbox record exists, is Stopped, and zero participants remain open. */
+function attachedSandboxIsStopped(tx: StorageReadTx, volume: StoredVolumeRow): boolean {
+  if (volume.current_sandbox_binding_ref === null) return false;
+  const counts = tx.get<{ readonly total: number; readonly nonStopped: number }>(
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN lifecycle_state <> 'stopped' THEN 1 ELSE 0 END) AS nonStopped
+     FROM sandbox_runtime_records
+     WHERE sandbox_binding_ref = ?`,
+    volume.current_sandbox_binding_ref
+  );
+  if (!counts || counts.total < 1 || (counts.nonStopped ?? 0) > 0) return false;
+  return !hasActiveParticipantForVolume(tx, volume.storage_ref);
+}
+
+function targetsHaveInitializedEntry(targetsJson: string): boolean {
+  return (JSON.parse(targetsJson) as readonly { initialized?: unknown }[]).some((target) =>
+    Boolean(target.initialized)
+  );
+}
+
+function volumeIsMaterialized(row: StoredVolumeRow): boolean {
+  return Boolean(row.host_store_id) || targetsHaveInitializedEntry(row.targets_json);
+}
+
+const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch, evidence }) => {
+  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
+  if (epoch === null) return HOST_ONLINE;
+  if (evidence?.reports !== 'ready' || evidence.physicalEpoch !== epoch) {
+    return 'a live online Host Epoch matching the attachment';
+  }
+  if (heldBySandbox(tx, current) || hasActiveParticipantForVolume(tx, current.storage_ref)) {
+    return 'no other Sandbox on the Volume';
+  }
+  if (
+    typeof patch.currentSandboxBindingRef !== 'string' ||
+    patch.currentSandboxBindingRef.length === 0
+  ) {
+    return 'the Sandbox that takes the Volume';
+  }
+  if (hasActiveSandboxForBinding(tx, patch.currentSandboxBindingRef)) {
+    return 'an unallocated Sandbox binding for the Volume';
+  }
+  return null;
+};
 
 const volumeMayDetach: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
-  const epoch = onlineEpoch(tx, current.runtime_target_id);
+  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
   if (epoch === null) return HOST_ONLINE;
-  if (heldBySandbox(tx, current)) return 'the attached Sandbox to be stopped';
+  if (!attachedSandboxIsStopped(tx, current)) return 'the attached Sandbox to be stopped';
   return evidence?.reports === 'detached' && evidence.physicalEpoch === epoch
     ? null
     : 'a report of the online Host that nothing uses the Volume';
 };
 
 const volumeMayBeLost: EdgeGuard<'Volume'> = ({ tx, current }) =>
-  heldBySandbox(tx, current) ? 'the attached Sandbox to be stopped' : null;
+  attachedSandboxIsStopped(tx, current) ? null : 'the attached Sandbox to be stopped';
+
+const volumeWasMaterialized: EdgeGuard<'Volume'> = ({ current }) =>
+  volumeIsMaterialized(current)
+    ? null
+    : 'a materialized Volume (uninitialized Volumes delete through V6)';
 
 const volumeWasNeverUsed: EdgeGuard<'Volume'> = ({ current }) =>
-  (JSON.parse(current.targets_json) as readonly { initialized?: unknown }[]).some(
-    (target) => target.initialized
-  )
-    ? 'a Volume that no Host initialized'
-    : null;
+  volumeIsMaterialized(current) ? 'a Volume that no Host initialized' : null;
 
-const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) =>
-  onlineEpoch(tx, current.runtime_target_id) === null
-    ? HOST_ONLINE
-    : evidence?.reports === 'erased'
-      ? null
-      : 'a report of the Host that the Volume is erased';
+const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
+  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
+  if (epoch === null) return HOST_ONLINE;
+  return evidence?.reports === 'erased' && evidence.physicalEpoch === epoch
+    ? null
+    : 'a report of the online Host Epoch that the Volume is erased';
+};
 
 export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
   object: 'Volume',
@@ -284,7 +370,7 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
     V2: volumeMayDetach,
     V3: volumeMayBeLost,
     V4: startStateOnly,
-    V5: startStateOnly,
+    V5: volumeWasMaterialized,
     V6: volumeWasNeverUsed,
     V7: volumeIsErased,
     V8: startStateOnly,
@@ -447,13 +533,26 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
     }
     return after;
   },
-  buildFactStatement: (_readTx, key, current, currentState, patch) => {
+  buildFactStatement: (readTx, key, current, currentState, patch) => {
     if (currentState === 'Deleted' || currentState === 'Lost') {
       throw new LifecycleGateError(
         'Execution',
         'Volume',
         'terminal_state_immutable',
         `Volume in terminal state ${currentState} cannot accept fact updates.`
+      );
+    }
+    if (
+      patch.targetsJson !== undefined &&
+      targetsHaveInitializedEntry(patch.targetsJson) &&
+      !targetsHaveInitializedEntry(current.targets_json) &&
+      onlineEpoch(readTx, current.runtime_target_id, current.deployment_id) === null
+    ) {
+      throw new LifecycleGateError(
+        'Execution',
+        'Volume',
+        'state_mismatch',
+        'Volume target initialization requires an online Host.'
       );
     }
     return {
@@ -1183,10 +1282,35 @@ export const SANDBOX_PARTICIPANT_BINDING: DeclarativeLifecycleBinding<'SandboxPa
   decodeVersion: (row) => row.harness_sequence,
   guards: {
     J1: startStateOnly,
-    J2: ({ evidence }) =>
-      evidence?.reports === 'stopped' || evidence?.reports === 'lost'
-        ? null
-        : 'a report that the member has stopped or its Host is lost',
+    J2: ({ tx, current, evidence }) => {
+      const sandbox = tx.get<{
+        readonly runtime_target_id: string;
+        readonly origin_physical_epoch: string;
+        readonly lifecycle_state: SandboxSqlState;
+      }>(
+        `SELECT runtime_target_id, origin_physical_epoch, lifecycle_state
+         FROM sandbox_runtime_records
+         WHERE sandbox_runtime_id = ?`,
+        current.sandbox_incarnation
+      );
+      if (!sandbox) return 'the parent Sandbox record';
+      if (evidence?.reports === 'stopped') {
+        const epoch = onlineEpoch(tx, sandbox.runtime_target_id);
+        return epoch !== null &&
+          epoch === sandbox.origin_physical_epoch &&
+          evidence.physicalEpoch === sandbox.origin_physical_epoch
+          ? null
+          : 'a stop report from the online Host Epoch that owns the Sandbox';
+      }
+      if (evidence?.reports === 'lost') {
+        return sandbox.lifecycle_state === 'lost' ||
+          sandbox.lifecycle_state === 'stopped' ||
+          onlineEpoch(tx, sandbox.runtime_target_id) === null
+          ? null
+          : 'a lost or stopped parent Sandbox or an unavailable Host';
+      }
+      return 'a report that the member has stopped or its Host is lost';
+    },
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Claimed') {

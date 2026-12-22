@@ -69,15 +69,9 @@ export function requireCompatibleWorkerContract(
       }
     }
   } else if (options?.requiredFeatures && options.requiredFeatures.length > 0) {
-    const hasMatch = supported.some((adapter) => {
-      const recognized = new Set<string>(recognizedWorkerFeatures(adapter.features));
-      return options.requiredFeatures!.every((feature) => recognized.has(feature));
-    });
-    if (!hasMatch) {
-      throw new WorkerReleaseIncompatibleError(
-        'Worker live report lacks required optional features on any supported adapter.'
-      );
-    }
+    throw new WorkerReleaseIncompatibleError(
+      'Required Worker features must be verified against a named adapter kind.'
+    );
   }
   if (
     options?.previousCanonicalReport !== undefined &&

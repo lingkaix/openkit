@@ -1,4 +1,5 @@
 import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
   type EdgeGuard,
@@ -112,19 +113,61 @@ function decodeHostStateStrict(row: StoredHostRow, edgeId?: LifecycleEdgeId): Ho
   return row.lifecycle_state;
 }
 
+function maxClosedGeneration(tx: StorageReadTx, deploymentId: string, targetId: string): number {
+  return (
+    tx.get<{ readonly closedUpToGeneration: number | null }>(
+      `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
+       FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ?`,
+      deploymentId,
+      targetId
+    )?.closedUpToGeneration ?? 0
+  );
+}
+
+function isPhysicalEpochFenced(
+  tx: StorageReadTx,
+  deploymentId: string,
+  targetId: string,
+  physicalEpoch: string
+): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
+         AND fenced_by_epoch IS NOT NULL
+       LIMIT 1`,
+      deploymentId,
+      targetId,
+      physicalEpoch
+    ) !== undefined
+  );
+}
+
 const isolationIsAttested: EdgeGuard<'Host'> = ({ evidence }) =>
   evidence?.physicalIsolationAttested === true && evidence.credentialRotationAttested === true
     ? null
     : 'an attestation that the Host is isolated and its credentials are rotated';
 
-const reportsReadyFromItsOwnStore: EdgeGuard<'Host'> = ({ current, patch }) =>
-  !patch.ready || patch.physicalEpoch === null
-    ? 'a ready report of one physical Epoch'
-    : current.receipt_store_id !== null &&
-        patch.receiptStoreId !== undefined &&
-        patch.receiptStoreId !== current.receipt_store_id
-      ? 'the receipt store that this Host registered'
-      : null;
+const reportsReadyFromItsOwnStore: EdgeGuard<'Host'> = ({ tx, current, patch }) => {
+  if (!patch.ready || !patch.predecessorFenced || !patch.physicalEpoch) {
+    return 'a ready report with fenced predecessor and one physical Epoch';
+  }
+  const nextGeneration = patch.connectionGeneration ?? current.connection_generation;
+  if (nextGeneration <= maxClosedGeneration(tx, current.deployment_id, current.target_id)) {
+    return 'an open connection generation newer than the recorded closure floor';
+  }
+  if (isPhysicalEpochFenced(tx, current.deployment_id, current.target_id, patch.physicalEpoch)) {
+    return 'an unfenced physical Epoch';
+  }
+  if (
+    current.receipt_store_id !== null &&
+    (patch.receiptStoreId === undefined || patch.receiptStoreId !== current.receipt_store_id)
+  ) {
+    return 'the receipt store that this Host registered';
+  }
+  return null;
+};
 
 export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
   object: 'Host',
@@ -295,7 +338,7 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
     }
     return after;
   },
-  buildFactStatement: (_readTx, key, current, currentState, patch) => {
+  buildFactStatement: (readTx, key, current, currentState, patch) => {
     if (currentState === 'Fenced') {
       throw new LifecycleGateError(
         'Hosts',
@@ -321,6 +364,46 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
         'state_mismatch',
         `Host in ${currentState} state cannot set ready=1 via fact update.`
       );
+    }
+    const nextPredecessorFenced =
+      patch.predecessorFenced !== undefined
+        ? patch.predecessorFenced
+          ? 1
+          : 0
+        : current.predecessor_fenced;
+    const nextPhysicalEpoch =
+      patch.physicalEpoch !== undefined ? patch.physicalEpoch : current.physical_epoch;
+    const nextReceiptStoreId =
+      patch.receiptStoreId !== undefined ? patch.receiptStoreId : current.receipt_store_id;
+    if (patch.ready === true) {
+      if (nextGeneration <= maxClosedGeneration(readTx, current.deployment_id, current.target_id)) {
+        throw new LifecycleGateError(
+          'Hosts',
+          'Host',
+          'generation_conflict',
+          'Closed Host connection generation cannot accept a ready fact update.'
+        );
+      }
+      if (
+        nextPredecessorFenced !== 1 ||
+        !nextPhysicalEpoch ||
+        isPhysicalEpochFenced(readTx, current.deployment_id, current.target_id, nextPhysicalEpoch)
+      ) {
+        throw new LifecycleGateError(
+          'Hosts',
+          'Host',
+          'state_mismatch',
+          'Ready Host fact update requires fenced predecessor and an unfenced physical Epoch.'
+        );
+      }
+      if (current.receipt_store_id !== null && nextReceiptStoreId !== current.receipt_store_id) {
+        throw new LifecycleGateError(
+          'Hosts',
+          'Host',
+          'state_mismatch',
+          'Ready Host fact update must match the registered receipt store.'
+        );
+      }
     }
     return {
       permits: [{ table: 'nanohost_runtime_targets', action: 'UPDATE' }],
