@@ -253,6 +253,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       configPath,
       originalConfigText,
       originalDigest,
+      runtimeConfig,
       runUpdate,
       readName,
     } = await setupWorkspaceFixture();
@@ -290,14 +291,25 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     expect(firstWrite.value.baseConfigDigest).toBe(originalDigest);
     expect(await readName()).toBe('Original Name');
 
-    // 3. A later rename completes.
+    // 3. An immediate retry of req1 refuses and writes no file.
+    await expect(
+      runUpdate({ workspaceId: ws.id, requestId: req1, name: 'First name' })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
+
+    // 4. A later rename completes in the file and in the runtime configuration.
     const req2 = randomUUID();
     expect(
       (await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })).name
     ).toBe('Later name');
     const laterText = readFileSync(configPath, 'utf8');
+    expect(JSON.parse(laterText).workspace.name).toBe('Later name');
+    expect(
+      runtimeConfig.current().workspaceConfigs.find((e) => e.workspaceId === ws.id)?.config
+        .workspace.name
+    ).toBe('Later name');
 
-    // 4. req1, the same or changed (A-PRT-106), with its receipt live, kept after expiry, or removed.
+    // 5. req1, the same or changed (A-PRT-106), with its receipt live, kept after expiry, or removed.
     for (const cut of ['live', 'kept', 'removed'] as const) {
       if (cut !== 'live') await endReceipt(wsRoot, ws.id, req1, cut);
       for (const name of ['First name', 'Changed name']) {
