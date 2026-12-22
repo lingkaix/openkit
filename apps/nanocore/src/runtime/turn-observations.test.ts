@@ -187,6 +187,38 @@ it('keeps what was received when the provider ends with an error that leaves it 
   expect(whole.content).toEqual([{ type: 'text', text: 'On Friday' }]);
 });
 
+it('adds every received part that the last message does not hold in full', async () => {
+  // A-STO-92, A-STO-94
+  const turn = await runningTurn();
+  const contentAfter = async (events: readonly object[], content: readonly object[]) => {
+    const call = capture(turn);
+    await call.request(REQUEST);
+    for (const event of events) await call.event(event as never);
+    await call.event({ type: 'error', message: { content } });
+    const last = (await stored(turn.id)).at(-1);
+    expect(last).toMatchObject({ event: 'error', content: { state: 'kept' } });
+    return JSON.parse(last!.text!).content;
+  };
+  const call = { id: 'call_1', name: 'read', arguments: {} };
+  const broken = { type: 'toolcall_delta', contentIndex: 1, delta: '{"path":"/no' };
+  expect(await contentAfter([broken], [{ type: 'toolCall', ...call }])).toEqual([
+    { type: 'toolCall', ...call },
+    { type: 'toolCall', partialArguments: '{"path":"/no' },
+  ]);
+  const whole = { ...broken, delta: '{"path":"/notes"}' };
+  const finished = { ...call, arguments: { path: '/notes' } };
+  expect(await contentAfter([whole], [{ type: 'toolCall', ...finished }])).toEqual([
+    { type: 'toolCall', ...finished },
+  ]);
+  const end = { type: 'toolcall_end', contentIndex: 1, toolCall: finished };
+  expect(await contentAfter([whole, end], [])).toEqual([{ type: 'toolCall', ...finished }]);
+  const text = { type: 'text_end', contentIndex: 0, content: 'On Friday' };
+  expect(await contentAfter([text], [])).toEqual([{ type: 'text', text: 'On Friday' }]);
+  // Two parts with the same text need two parts that show it.
+  const again = { ...text, contentIndex: 2 };
+  expect(await contentAfter([text, again], [{ type: 'text', text: 'On Friday' }])).toHaveLength(2);
+});
+
 it('says that the capture setting is not known when the Turn does not have one', async () => {
   // A-STO-92
   const turn = await runningTurn('unknown');

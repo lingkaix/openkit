@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
@@ -116,7 +117,8 @@ type Content =
 export class ModelCapture {
   private readonly history: HistoryScope;
   private readonly id = randomUUID();
-  private readonly partial = new Map<string, string[]>();
+  /** What was received so far, by the place of its part in the response. */
+  private readonly received = new Map<unknown, ReceivedPart>();
   private partialBytes = 0;
   private reportedModel: string | undefined;
   private setting: 'on' | 'off' | 'unknown' = 'unknown';
@@ -179,18 +181,7 @@ export class ModelCapture {
   /** Follows the response and records it once, when it ends. */
   public async event(event: ModelSemanticEvent): Promise<void> {
     if (typeof event.reportedModel === 'string') this.reportedModel = event.reportedModel;
-    if (typeof event.delta === 'string') {
-      this.partialBytes += Buffer.byteLength(event.delta);
-      if (this.setting !== 'on' || this.partialBytes > CONTENT_LIMIT_BYTES) {
-        this.partial.clear();
-        return;
-      }
-      const key = `${event.type}:${String(event.contentIndex)}`;
-      const parts = this.partial.get(key);
-      if (parts) parts.push(event.delta);
-      else this.partial.set(key, [event.delta]);
-      return;
-    }
+    if (this.receive(event)) return;
     if (!['done', 'error', 'interrupted', 'failed', 'truncated'].includes(event.type)) return;
     const response = this.observation(
       'response',
@@ -202,7 +193,7 @@ export class ModelCapture {
       },
       this.reportedModel ? { reportedModel: this.reportedModel } : {}
     );
-    this.partial.clear();
+    this.received.clear();
     try {
       await recordTurnObservations(this.history, this.context.turnId, [response]);
     } catch (error) {
@@ -211,21 +202,42 @@ export class ModelCapture {
     }
   }
 
+  /** Keeps one received piece of content until the response ends. */
+  private receive(event: ModelSemanticEvent): boolean {
+    const { type, delta, contentIndex } = event;
+    const finished =
+      type === 'text_end' ? event.content : type === 'toolcall_end' ? event.toolCall : undefined;
+    if (typeof delta !== 'string' && finished === undefined) return false;
+    const size = typeof delta === 'string' ? delta : (JSON.stringify(finished) ?? '');
+    this.partialBytes += Buffer.byteLength(size);
+    if (this.setting !== 'on' || this.partialBytes > CONTENT_LIMIT_BYTES) {
+      this.received.clear();
+      return true;
+    }
+    const part = this.received.get(contentIndex) ?? {
+      type: type.startsWith('text_') ? ('text' as const) : ('toolCall' as const),
+      pieces: [],
+    };
+    this.received.set(contentIndex, part);
+    if (typeof delta === 'string') part.pieces.push(delta);
+    else part.finished = finished;
+    return true;
+  }
+
   /**
    * What was received before the response stopped. The provider's last message counts first, and
-   * every received part that it leaves out is added, so that nothing seen is lost.
+   * every received part that it does not hold in full is added, so that nothing seen is lost.
    */
   private observed(message: unknown): Record<string, unknown> {
     const last = record(message);
     const kept: readonly unknown[] = Array.isArray(last.content) ? last.content : [];
-    const missing = [...this.partial].flatMap(([key, parts]) => {
-      const index = Number(key.slice(key.indexOf(':') + 1));
-      const type = key.startsWith('text_') ? 'text' : 'toolCall';
-      const text = parts.join('');
-      const part = record(kept[index]);
-      const covered =
-        part.type === type && (type === 'toolCall' || String(part.text ?? '').startsWith(text));
-      return covered ? [] : [{ type, text }];
+    // One part of the last message stands for one received part. Its place says nothing, because
+    // the message leaves out the parts that are not kept.
+    const open = kept.map(record);
+    const missing = [...this.received.values()].flatMap(receivedContents).filter((part) => {
+      const holder = open.findIndex((candidate) => holds(candidate, part));
+      if (holder >= 0) open.splice(holder, 1);
+      return holder < 0;
     });
     return { type: 'partial', ...last, content: [...kept, ...missing] };
   }
@@ -284,6 +296,55 @@ export class ModelCapture {
 }
 
 class ContentTooLargeError extends Error {}
+
+/** One part of a response as it arrived: in pieces, and as a whole when it was finished. */
+interface ReceivedPart {
+  readonly type: 'text' | 'toolCall';
+  readonly pieces: string[];
+  finished?: unknown;
+}
+
+type ReceivedContent =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'toolCall'; readonly partialArguments: string }
+  | (Readonly<Record<string, unknown>> & {
+      readonly type: 'toolCall';
+      readonly arguments: unknown;
+    });
+
+/** The content of one received part: the finished form, and the pieces unless it holds them. */
+function receivedContents({ type, pieces, finished }: ReceivedPart): ReceivedContent[] {
+  const text = pieces.join('');
+  const whole: ReceivedContent[] =
+    finished === undefined
+      ? []
+      : type === 'text'
+        ? [{ type, text: String(finished) }]
+        : [{ arguments: undefined, ...record(finished), type }];
+  if (!text) return whole;
+  const partial: ReceivedContent =
+    type === 'text' ? { type, text } : { type, partialArguments: text };
+  return whole[0] && holds(record(whole[0]), partial) ? whole : [...whole, partial];
+}
+
+/** Whether a part shows everything that a received one does. */
+function holds(part: Readonly<Record<string, unknown>>, received: ReceivedContent): boolean {
+  if (part.type !== received.type) return false;
+  if (received.type === 'text') return String(part.text ?? '').startsWith(String(received.text));
+  if (!('partialArguments' in received)) {
+    return (
+      part.id === received.id &&
+      part.name === received.name &&
+      isDeepStrictEqual(part.arguments, received.arguments)
+    );
+  }
+  try {
+    return isDeepStrictEqual(part.arguments, JSON.parse(String(received.partialArguments)));
+  } catch {
+    // Arguments that broke off are no value yet, so no finished call can hold them.
+    return false;
+  }
+}
 
 /** Positive-selects admitted request fields while preserving exact content strings and Tool JSON. */
 export function admittedModelRequest(value: unknown): Record<string, unknown> {
