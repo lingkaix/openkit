@@ -1,23 +1,28 @@
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  type ControlBackendSessionResult,
+  listWorkspaceTurnBackendSessionsOffMain,
+  readWorkerBackendSessionOffMain,
+} from './worker-backend-session-storage-ops.js';
 
-async function readBackendSessionSnapshot(dataRoot: string, attemptId: string) {
-  const result = await getControlStoreWorkerClient().readNanoHostSnapshot(
-    dataRoot,
-    'nanohost.backend-session',
-    { attemptId }
-  );
-  if (result.state !== 'ready')
+async function readBackendSessionSnapshot(
+  dataRoot: string,
+  attemptId: string
+): Promise<ControlBackendSessionResult | null> {
+  try {
+    return await readWorkerBackendSessionOffMain(dataRoot, attemptId);
+  } catch (error) {
     throw new OperationError(
       'operation_storage_unavailable',
       'NanoHost runtime storage is unavailable.',
-      503
+      503,
+      { cause: error }
     );
-  return result.value;
+  }
 }
 
 /** Resolved NanoHost backend-session handoff fact for one attempt. */
-export type WorkerContextHandoffSession = Awaited<ReturnType<typeof readBackendSessionSnapshot>>;
+export type WorkerContextHandoffSession = ControlBackendSessionResult | null;
 
 /** Suspended step reader used inside `withWorkerContextHandoffs` generators. */
 export type WorkerContextHandoffStepRead = (
@@ -89,14 +94,14 @@ export async function readWorkspaceTurnContextHandoffs(
 ): Promise<RecordedWorkerContextHandoffRead | undefined> {
   const uniqueTurnIds = [...new Set(turnIds)];
   if (uniqueTurnIds.length === 0) return undefined;
-  const result = await getControlStoreWorkerClient().readNanoHostSnapshot(
-    dataRoot,
-    'nanohost.workspace-turn-backend-sessions',
-    { workspaceId, turnIds: uniqueTurnIds }
-  );
-  if (result.state !== 'ready') return undefined;
+  let sessions: ControlBackendSessionResult[];
+  try {
+    sessions = await listWorkspaceTurnBackendSessionsOffMain(dataRoot, workspaceId, uniqueTurnIds);
+  } catch {
+    return undefined;
+  }
   const observed = new Map<string, WorkerContextHandoffSession>();
-  for (const session of result.value) {
+  for (const session of sessions) {
     observed.set(session.attemptId, session);
   }
   return (attemptId) => observed.get(attemptId) ?? null;

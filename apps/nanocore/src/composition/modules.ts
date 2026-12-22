@@ -1,5 +1,6 @@
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
+import { createFilesModule } from './files.js';
 import { createHistoryModule } from './history.js';
 import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
@@ -20,6 +21,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createPolicyModule(services),
     createVaultModule(services),
     createHistoryModule(services),
+    createFilesModule(services),
     createHostsModule(services),
   ];
   // Entry joins what the other owners offer, so it is the last one.

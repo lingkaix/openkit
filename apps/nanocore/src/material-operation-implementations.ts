@@ -5,7 +5,6 @@ import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from './operation-error.js';
-import type { CoreDb } from './storage/db.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import {
   ControlMaterialCommandInputSchema,
@@ -22,7 +21,7 @@ import {
 type BindingOutcome = 'bound' | 'unbound' | 'excluded' | 'included';
 
 function callerFromContext(
-  coreDb: CoreDb | undefined,
+  authorityOwner: { readonly dataRoot: string } | undefined,
   context: AdmittedOperationContext
 ): StorageCaller {
   if (context.kind === 'public' || context.kind === 'coordinator') {
@@ -30,7 +29,7 @@ function callerFromContext(
       kind: 'user',
       userId: context.actor.userId,
       isDeploymentAdministrator: Boolean(
-        coreDb && isCurrentDeploymentAdministrator(coreDb, context.actor)
+        authorityOwner && isCurrentDeploymentAdministrator(authorityOwner, context.actor)
       ),
     };
   }
@@ -42,14 +41,17 @@ function callerFromContext(
 
 /** Joins Material definitions to off-Main canonical storage operations on the shared path. */
 export function createMaterialOperationImplementations({
+  admission,
   coreDb,
   dataRoot: suppliedDataRoot,
 }: {
-  readonly coreDb?: CoreDb | undefined;
+  readonly admission?: { readonly dataRoot: string } | undefined;
+  readonly coreDb?: { readonly dataRoot: string } | undefined;
   readonly dataRoot?: string | undefined;
 }) {
+  const authorityOwner = admission ?? coreDb;
   const resolveDataRoot = (): string => {
-    const root = suppliedDataRoot ?? coreDb?.dataRoot;
+    const root = suppliedDataRoot ?? admission?.dataRoot ?? coreDb?.dataRoot;
     if (!root) {
       throw new OperationError('operation_storage_unavailable', 'Storage is unavailable.', 503);
     }
@@ -125,7 +127,7 @@ export function createMaterialOperationImplementations({
     const mode = command.slice('material.'.length);
     return withMaterialBoundary(async () => {
       const dataRoot = resolveDataRoot();
-      const caller = callerFromContext(coreDb, context);
+      const caller = callerFromContext(authorityOwner, context);
       const receipt = makeReceiptMeta(
         command,
         input.requestId,
@@ -171,7 +173,7 @@ export function createMaterialOperationImplementations({
         materials: await listWorkspaceMaterialsAsync(
           resolveDataRoot(),
           input.workspaceId,
-          callerFromContext(coreDb, context)
+          callerFromContext(authorityOwner, context)
         ),
       })),
     'material.create': (input, context) =>
@@ -197,7 +199,7 @@ export function createMaterialOperationImplementations({
             },
             receipt: { ...receipt, command: 'material.create', responseKind: 'material' },
           },
-          callerFromContext(coreDb, context)
+          callerFromContext(authorityOwner, context)
         );
         return result.value;
       }),
@@ -207,7 +209,7 @@ export function createMaterialOperationImplementations({
           resolveDataRoot(),
           input.workspaceId,
           input.materialId,
-          callerFromContext(coreDb, context)
+          callerFromContext(authorityOwner, context)
         ),
       })),
     'material.revision-list': (input, context) =>
@@ -216,13 +218,13 @@ export function createMaterialOperationImplementations({
           resolveDataRoot(),
           input.workspaceId,
           input.materialId,
-          callerFromContext(coreDb, context)
+          callerFromContext(authorityOwner, context)
         ),
       })),
     'material.revision-save': (input, context) =>
       withMaterialBoundary(async () => {
         const dataRoot = resolveDataRoot();
-        const caller = callerFromContext(coreDb, context);
+        const caller = callerFromContext(authorityOwner, context);
         if (context.delivery === 'model') {
           const sensitivity = await readWorkspaceMaterialSensitivityAsync(
             dataRoot,
@@ -265,7 +267,7 @@ export function createMaterialOperationImplementations({
     'material.revision-read': (input, context) =>
       withMaterialBoundary(async () => {
         const dataRoot = resolveDataRoot();
-        const caller = callerFromContext(coreDb, context);
+        const caller = callerFromContext(authorityOwner, context);
         if (context.delivery === 'model') {
           const sensitivity = await readWorkspaceMaterialSensitivityAsync(
             dataRoot,
@@ -291,7 +293,7 @@ export function createMaterialOperationImplementations({
           resolveDataRoot(),
           input.workspaceId,
           input.threadId,
-          callerFromContext(coreDb, context)
+          callerFromContext(authorityOwner, context)
         ),
       })),
     'material.bind': (input, context) =>

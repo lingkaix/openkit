@@ -47,7 +47,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -93,15 +93,15 @@ function commandFailure(error: unknown, code: string): Error {
 }
 
 function callerForContext(
-  coreDb: CoreDb | undefined,
+  authorityOwner: { readonly dataRoot: string } | undefined,
   context: AdmittedOperationContext
 ): StorageCaller {
   if (context.kind === 'public') {
     return {
       kind: 'user',
       userId: context.actor.userId,
-      isDeploymentAdministrator: coreDb
-        ? isCurrentDeploymentAdministrator(coreDb, context.actor)
+      isDeploymentAdministrator: authorityOwner
+        ? isCurrentDeploymentAdministrator(authorityOwner, context.actor)
         : false,
     };
   }
@@ -131,17 +131,20 @@ async function readSyncOffMain<T>(
 
 /** Joins the 15 synchronization App API definitions to the shared off-Main Files storage worker. */
 export function createWorkspaceSyncOperationImplementations({
+  admission,
   coreDb,
   dataRoot: explicitDataRoot,
 }: {
-  readonly coreDb: CoreDb | undefined;
+  readonly admission?: { readonly dataRoot: string } | undefined;
+  readonly coreDb?: { readonly dataRoot: string } | undefined;
   readonly dataRoot?: string | null | undefined;
   readonly inflightCommands?: unknown;
   readonly repositoryWorkspaceDb?: ((workspaceId: string) => WorkspaceDb) | undefined;
   readonly store?: unknown;
 }) {
+  const authorityOwner = admission ?? coreDb;
   const resolveDataRoot = (): string => {
-    const root = explicitDataRoot ?? coreDb?.dataRoot;
+    const root = explicitDataRoot ?? admission?.dataRoot ?? coreDb?.dataRoot;
     if (!root) {
       throw new OperationError(
         'operation_storage_unavailable',
@@ -158,7 +161,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceSyncReviewItem[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'reviews' }
         );
         return ListWorkspaceSyncReviewsResponseSchema.parse({ items });
@@ -171,7 +174,7 @@ export function createWorkspaceSyncOperationImplementations({
         const review = await readSyncOffMain<WorkspaceSyncReviewItem | null>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'review', reviewId: logicalInput.reviewId }
         );
         requireSelectedWorkspaceLineage(
@@ -189,7 +192,7 @@ export function createWorkspaceSyncOperationImplementations({
       try {
         const { workspaceId, reviewId, ...input } = logicalInput;
         const dataRoot = resolveDataRoot();
-        const caller = callerForContext(coreDb, context);
+        const caller = callerForContext(authorityOwner, context);
         const owner = await readSyncOffMain<WorkspaceSyncReviewItem | null>(
           dataRoot,
           workspaceId,
@@ -201,7 +204,7 @@ export function createWorkspaceSyncOperationImplementations({
           authorityActor: { kind: 'user', id: actor.id },
           ...(context.kind === 'public' ? { requestActor: context.actor as Actor } : {}),
           caller,
-          coreDb,
+          coreDb: authorityOwner,
           dataRoot,
           decidedAt: new Date().toISOString(),
           decision: input.decision,
@@ -209,17 +212,17 @@ export function createWorkspaceSyncOperationImplementations({
           reviewId,
           workspaceId,
         });
-        if (coreDb) {
+        if (authorityOwner) {
           const currentAuthority =
             context.kind === 'worker'
               ? currentWorkspaceAuthority(
-                  coreDb,
+                  authorityOwner,
                   workspaceId,
                   context.actorRef,
                   'review.apply',
                   true
                 )
-              : authorizeWorkspace(coreDb, context.actor, workspaceId, {
+              : authorizeWorkspace(authorityOwner, context.actor, workspaceId, {
                   mutating: true,
                   policyOperation: 'review.apply',
                 });
@@ -242,7 +245,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceInputSnapshot[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'input-snapshots' }
         );
         return ListWorkspaceInputSnapshotsResponseSchema.parse({ items });
@@ -255,7 +258,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceMaterializationRecord[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'materializations' }
         );
         return ListWorkspaceMaterializationRecordsResponseSchema.parse({ items });
@@ -268,7 +271,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<BackendWorkspaceHandle[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'backend-handles' }
         );
         return ListBackendWorkspaceHandlesResponseSchema.parse({ items });
@@ -281,7 +284,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkerOutputManifest[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'output-manifests' }
         );
         return ListWorkerOutputManifestsResponseSchema.parse({ items });
@@ -294,7 +297,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceChangeSet[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'change-sets' }
         );
         return ListWorkspaceChangeSetsResponseSchema.parse({ items });
@@ -307,7 +310,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<StagedWorkspaceReview[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'staged-reviews' }
         );
         return ListStagedWorkspaceReviewsResponseSchema.parse({ items });
@@ -320,7 +323,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceApplyResult[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'apply-results' }
         );
         return ListWorkspaceApplyResultsResponseSchema.parse({ items });
@@ -333,7 +336,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceApplyPlan[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'apply-plans' }
         );
         return ListWorkspaceApplyPlansResponseSchema.parse({ items });
@@ -346,7 +349,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceReconciliationRecord[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'reconciliations' }
         );
         return ListWorkspaceReconciliationRecordsResponseSchema.parse({ items });
@@ -358,7 +361,7 @@ export function createWorkspaceSyncOperationImplementations({
       try {
         const { workspaceId, reconciliationRecordId, ...input } = logicalInput;
         const dataRoot = resolveDataRoot();
-        const caller = callerForContext(coreDb, context);
+        const caller = callerForContext(authorityOwner, context);
         const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
         const outcome = await getCoreStorageClient(dataRoot).write(
           target,
@@ -385,7 +388,7 @@ export function createWorkspaceSyncOperationImplementations({
         const items = await readSyncOffMain<WorkspaceQuarantineRecord[]>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'quarantines' }
         );
         return ListWorkspaceQuarantineRecordsResponseSchema.parse({ items });
@@ -398,7 +401,7 @@ export function createWorkspaceSyncOperationImplementations({
         const result = await readSyncOffMain<WorkspaceApplyResult | null>(
           resolveDataRoot(),
           logicalInput.workspaceId,
-          callerForContext(coreDb, context),
+          callerForContext(authorityOwner, context),
           { kind: 'apply-result', applyResultId: logicalInput.applyResultId }
         );
         requireSelectedWorkspaceLineage(logicalInput.workspaceId, result?.workspaceId ?? null);

@@ -22,7 +22,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { WorkspaceDb } from '../storage/db.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   publishWorkspaceReviewDecision,
@@ -131,7 +131,7 @@ export async function decideWorkspaceSyncReview(input: {
   /** Authenticated public context for current credential re-evaluation; internal callers retain their actor authority path. */
   readonly requestActor?: Actor;
   readonly caller: StorageCaller;
-  readonly coreDb?: CoreDb | undefined;
+  readonly coreDb?: { readonly dataRoot: string } | undefined;
   readonly dataRoot: string;
   readonly decidedAt: string;
   readonly decision: WorkspaceSyncReviewDecision;

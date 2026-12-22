@@ -3,8 +3,8 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
+import { SandboxTurnAdmissionSchema } from '../runtime/execution-step-journal.js';
 import { readTurnT1RunningOriginalCommits } from './lifecycle-commit-p03.js';
-import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 export const LaunchEvidenceSchema = z.strictObject({
   launchId: LaunchIdSchema,
