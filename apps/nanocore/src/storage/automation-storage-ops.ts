@@ -29,9 +29,9 @@ import {
   type StorageWriteTx,
 } from './core-write-operation-table.js';
 import {
+  decideOccurrenceSettlement,
   type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
-  matchesOccurrence,
   occurrenceIdentity,
   RECURRING_DEADLINE_MS,
   type RecurringOccurrence,
@@ -952,16 +952,6 @@ function settleOutcomeInTx(
       stage: 'execute',
     });
   }
-  if (existing.outcome !== null) {
-    if (isDeepStrictEqual(existing.outcome, payload.outcome)) {
-      return existing;
-    }
-    throw new StorageOperationRefusalError('automation_conflict', {
-      owner: 'Execution',
-      check: 'outcome-contradiction',
-      stage: 'execute',
-    });
-  }
   const reservation = readSchedulerAdmissionByIdInTx(
     coreTx,
     existing.queueEntryId,
@@ -972,55 +962,25 @@ function settleOutcomeInTx(
     { kind: 'workspace', workspaceId: payload.workspaceId },
     existing.turnId
   );
-  if (payload.outcome.kind === 'accepted') {
-    if (
-      !reservation ||
-      (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
-      !matchesOccurrence(existing, reservation)
-    ) {
-      throw new StorageOperationRefusalError('automation_conflict', {
-        owner: 'Execution',
-        check: 'outcome-queue-reservation-proof',
-        stage: 'execute',
-      });
-    }
-    if (
-      !turnRow ||
-      turnRow.turn.id !== existing.turnId ||
-      turnRow.turn.threadId !== existing.snapshot.threadId ||
-      !isDeepStrictEqual(turnRow.turn.triggerActor, existing.snapshot.actor) ||
-      turnRow.turn.agentId !== reservation.requestedAgentId ||
-      (existing.snapshot.agentId !== undefined &&
-        turnRow.turn.agentId !== existing.snapshot.agentId) ||
-      (turnRow.turn.agentProfileId ?? null) !== (existing.snapshot.profileId ?? null) ||
-      (turnRow.turn.agentProfileId ?? null) !== reservation.profileRef
-    ) {
-      throw new StorageOperationRefusalError('automation_conflict', {
-        owner: 'Execution',
-        check: 'outcome-turn-proof',
-        stage: 'execute',
-      });
-    }
-  } else {
-    // A refusal cannot supersede an already published Turn or an active/retriable Core queue reservation.
-    if (turnRow) {
-      throw new StorageOperationRefusalError('automation_conflict', {
-        owner: 'Execution',
-        check: 'outcome-refusal-turn-exists',
-        stage: 'execute',
-      });
-    }
-    if (reservation && reservation.status !== 'cancelled') {
-      throw new StorageOperationRefusalError('automation_conflict', {
-        owner: 'Execution',
-        check: 'outcome-refusal-reservation-active',
-        stage: 'execute',
-      });
-    }
+  const decision = decideOccurrenceSettlement({
+    occurrence: existing,
+    requested: payload.outcome,
+    reservation,
+    turn: turnRow?.turn ?? null,
+  });
+  if (decision.action === 'replay') {
+    return decision.occurrence;
+  }
+  if (decision.action === 'conflict') {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: `outcome-${decision.reason}`,
+      stage: 'execute',
+    });
   }
   const settled: RecurringOccurrence = {
     ...existing,
-    outcome: payload.outcome,
+    outcome: decision.outcome,
   };
   const env = writeRetainedV1(settled);
   tx.run(

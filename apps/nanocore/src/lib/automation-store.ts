@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AutomationOccurrence } from '@openkit/app-api-schemas';
-import { type AuditEvent, allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
+import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import {
   type CreateAutomationRequest,
   CreateAutomationRequestSchema,
@@ -23,7 +23,8 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
 import {
-  matchesOccurrence,
+  canonicalScheduledTurnPublicationIssue,
+  decideProvedOccurrenceSettlement,
   type RecurringOccurrence,
   type Schedule,
 } from '../storage/recurring-records.js';
@@ -56,20 +57,7 @@ export async function scheduledHistoryPublicationIssue(
     if (!(error instanceof StoreRecordNotFoundError)) throw error;
     turn = null;
   }
-  if (!turn) return 'turn_missing';
-  if (
-    turn.id !== entry.turnId ||
-    workspaceIdForOwner(turn.owner) !== entry.workspaceId ||
-    turn.threadId !== entry.threadId ||
-    turn.agentId !== entry.requestedAgentId ||
-    (turn.agentProfileId ?? null) !== entry.profileRef ||
-    !isDeepStrictEqual(turn.triggerActor, entry.triggerActor) ||
-    (entry.reasoningEffort !== undefined && turn.reasoningEffort !== entry.reasoningEffort) ||
-    (entry.status === 'queued' && turn.status !== 'pending')
-  ) {
-    return 'turn_contradictory';
-  }
-  return null;
+  return canonicalScheduledTurnPublicationIssue(entry, turn);
 }
 
 /** A fenced schedule read cannot run until capture releases the Workspace. */
@@ -479,15 +467,20 @@ export async function verifyAutomationQueueEntryForDispatch(
   const occurrence = await schedules.occurrence(entry.workspaceId, {
     queueEntryId: entry.queueEntryId,
   });
-  if (
-    !occurrence ||
-    occurrence.outcome?.kind !== 'accepted' ||
-    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
-    !matchesOccurrence(occurrence, liveEntry)
-  ) {
+  if (!occurrence || occurrence.outcome?.kind !== 'accepted') {
     return null;
   }
-  const issue = await scheduledHistoryPublicationIssue(dataRoot, liveEntry, CORE_CALLER);
-  if (issue !== null) return null;
+  let turn: Awaited<ReturnType<typeof getTurnMetadata>> | null;
+  try {
+    turn = await getTurnMetadata(
+      workspaceHistory(dataRoot, liveEntry.workspaceId, CORE_CALLER),
+      liveEntry.turnId
+    );
+  } catch (error) {
+    if (!(error instanceof StoreRecordNotFoundError)) throw error;
+    turn = null;
+  }
+  const proved = decideProvedOccurrenceSettlement(occurrence, liveEntry, turn);
+  if (proved.kind !== 'accepted') return null;
   return { occurrence };
 }

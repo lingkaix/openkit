@@ -28,7 +28,12 @@ import {
 } from '../runtime/idempotent-command.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
-import { createAutomationTurn, createThread, createTurn } from '../runtime/work-history-writes.js';
+import {
+  cancelTurn,
+  createAutomationTurn,
+  createThread,
+  createTurn,
+} from '../runtime/work-history-writes.js';
 import * as schedulerRecords from '../scheduler-records.js';
 import { automationStorageOps } from './automation-storage-ops.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -1898,5 +1903,89 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect((await verifyAutomationQueueEntryForDispatch(store, exactEntry))?.occurrence.id).toBe(
       occExact.id
     );
+
+    // Replay of already decided acceptance stays idempotent even after the Turn is cancelled!
+    await cancelTurn(historyScope, occExact.turnId, { outcome: 'cancelled' });
+    expect(
+      (await store.settle(occExact, { kind: 'accepted', at: '2026-12-22T02:41:05.000Z' })).outcome
+    ).toEqual({ kind: 'accepted', at: '2026-12-22T02:41:05.000Z' });
+
+    // review2-n2-ad2ed44e6 A1: First settlement MUST refuse 'accepted' (and 'refused') when a queued
+    // reservation points to an already cancelled Turn!
+    const occCancelledBeforeSettle = await makeSlot('A1 cancelled before first settle', 45);
+    const queuedForCancel = await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      baseEnqueue(occCancelledBeforeSettle),
+      CORE_CALLER
+    );
+    const pendingBeforeCancel = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
+      queueEntryId: occCancelledBeforeSettle.queueEntryId,
+      generation: occCancelledBeforeSettle.generation,
+      turnId: occCancelledBeforeSettle.turnId,
+      threadId: occCancelledBeforeSettle.snapshot.threadId,
+      triggerActor: occCancelledBeforeSettle.snapshot.actor,
+      agentId: 'agent-default',
+      agentProfileId: null,
+      requestId: occCancelledBeforeSettle.requestId,
+    });
+    expect(pendingBeforeCancel.status).toBe('pending');
+    await cancelTurn(historyScope, occCancelledBeforeSettle.turnId, { outcome: 'cancelled' });
+    expect(await scheduledHistoryPublicationIssue(dataRoot, queuedForCancel)).toBe(
+      'turn_contradictory'
+    );
+    await expect(
+      store.settle(occCancelledBeforeSettle, {
+        kind: 'accepted',
+        at: '2026-12-22T02:46:05.000Z',
+      })
+    ).rejects.toThrow(AutomationMutationError);
+    await expect(
+      store.settle(occCancelledBeforeSettle, {
+        kind: 'refused',
+        at: '2026-12-22T02:46:06.000Z',
+        reason: 'thread_busy',
+      })
+    ).rejects.toThrow(AutomationMutationError);
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: occCancelledBeforeSettle.queueEntryId }))
+        ?.outcome
+    ).toBeNull();
+    expect(await verifyAutomationQueueEntryForDispatch(store, queuedForCancel)).toBeNull();
+
+    // Distinct 'admitted' reservation with a matched cancelled Turn still proves 'accepted' settlement.
+    const occAdmitted = await makeSlot('A1 admitted reservation control', 50);
+    await enqueueSchedulerAdmissionOffMain(dataRoot, baseEnqueue(occAdmitted), CORE_CALLER);
+    await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
+      queueEntryId: occAdmitted.queueEntryId,
+      generation: occAdmitted.generation,
+      turnId: occAdmitted.turnId,
+      threadId: occAdmitted.snapshot.threadId,
+      triggerActor: occAdmitted.snapshot.actor,
+      agentId: 'agent-default',
+      agentProfileId: null,
+      requestId: occAdmitted.requestId,
+    });
+    await cancelTurn(historyScope, occAdmitted.turnId, { outcome: 'cancelled' });
+    await shutdownAllCoreStorageClients();
+    const coreAdmit = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmit
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(occAdmitted.queueEntryId);
+    } finally {
+      coreAdmit.close();
+    }
+    const settledAdmitted = await store.settle(occAdmitted, {
+      kind: 'accepted',
+      at: '2026-12-22T02:51:05.000Z',
+    });
+    expect(settledAdmitted.outcome).toEqual({
+      kind: 'accepted',
+      at: '2026-12-22T02:51:05.000Z',
+    });
   });
 });

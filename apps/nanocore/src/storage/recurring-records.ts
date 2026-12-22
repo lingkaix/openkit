@@ -1,4 +1,11 @@
-import { deriveEntityId, readRetainedV1 } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  type ActorRef,
+  deriveEntityId,
+  readRetainedV1,
+  type TurnOwner,
+  workspaceIdForOwner,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -115,6 +122,105 @@ export function matchesOccurrence(r: RecurringOccurrence, e: CoreSchedulerQueueE
     e.triggerActor.responsibleUserId === r.snapshot.actor.responsibleUserId &&
     schedulerAdmissionInputHash(e) === e.inputHash
   );
+}
+
+/** Minimal canonical Turn facts needed to check scheduled publication and settlement. */
+export interface ScheduledTurnMetadataLike {
+  readonly id: string;
+  readonly owner: TurnOwner;
+  readonly threadId: string;
+  readonly agentId: string;
+  readonly agentProfileId?: string | null | undefined;
+  readonly triggerActor: ActorRef;
+  readonly reasoningEffort?: string | null | undefined;
+  readonly status: string;
+}
+
+/**
+ * Single authoritative publication check comparing a Core scheduler reservation with its canonical
+ * Workspace History Turn. A queued reservation requires a pending Turn; an admitted reservation
+ * preserves its matched Turn across later status transitions.
+ */
+export function canonicalScheduledTurnPublicationIssue(
+  entry: CoreSchedulerQueueEntry,
+  turn: ScheduledTurnMetadataLike | null
+): 'turn_missing' | 'turn_contradictory' | null {
+  if (!turn) return 'turn_missing';
+  if (
+    turn.id !== entry.turnId ||
+    workspaceIdForOwner(turn.owner) !== entry.workspaceId ||
+    turn.threadId !== entry.threadId ||
+    turn.agentId !== entry.requestedAgentId ||
+    (turn.agentProfileId ?? null) !== entry.profileRef ||
+    !isDeepStrictEqual(turn.triggerActor, entry.triggerActor) ||
+    (entry.reasoningEffort ?? null) !== (turn.reasoningEffort ?? null) ||
+    (entry.status === 'queued' && turn.status !== 'pending')
+  ) {
+    return 'turn_contradictory';
+  }
+  return null;
+}
+
+/** Proved settlement outcome derived strictly from the stored reservation and canonical Turn. */
+export type ProvedOccurrenceSettlement =
+  | { readonly kind: 'accepted' }
+  | { readonly kind: 'refused' }
+  | { readonly kind: 'contradiction'; readonly reason: string };
+
+/**
+ * Single authoritative decision returning the settlement outcome proved by the stored Core
+ * reservation and canonical Workspace Turn, or the contradiction between them.
+ */
+export function decideProvedOccurrenceSettlement(
+  occurrence: RecurringOccurrence,
+  reservation: CoreSchedulerQueueEntry | null,
+  turn: ScheduledTurnMetadataLike | null
+): ProvedOccurrenceSettlement {
+  if (!turn && (!reservation || reservation.status === 'cancelled')) {
+    return { kind: 'refused' };
+  }
+  if (!reservation) {
+    return { kind: 'contradiction', reason: 'turn_without_reservation' };
+  }
+  if (reservation.status !== 'queued' && reservation.status !== 'admitted') {
+    return { kind: 'contradiction', reason: `reservation_status_${reservation.status}` };
+  }
+  if (
+    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
+    !matchesOccurrence(occurrence, reservation)
+  ) {
+    return { kind: 'contradiction', reason: 'reservation_occurrence_mismatch' };
+  }
+  const issue = canonicalScheduledTurnPublicationIssue(reservation, turn);
+  if (issue !== null) {
+    return { kind: 'contradiction', reason: issue };
+  }
+  return { kind: 'accepted' };
+}
+
+/** Unified settlement decision covering first acceptance, refusal, replay, and contradiction. */
+export function decideOccurrenceSettlement(input: {
+  readonly occurrence: RecurringOccurrence;
+  readonly requested: NonNullable<RecurringOccurrence['outcome']>;
+  readonly reservation: CoreSchedulerQueueEntry | null;
+  readonly turn: ScheduledTurnMetadataLike | null;
+}):
+  | { readonly action: 'replay'; readonly occurrence: RecurringOccurrence }
+  | { readonly action: 'commit'; readonly outcome: NonNullable<RecurringOccurrence['outcome']> }
+  | { readonly action: 'conflict'; readonly reason: string } {
+  if (input.occurrence.outcome !== null) {
+    return isDeepStrictEqual(input.occurrence.outcome, input.requested)
+      ? { action: 'replay', occurrence: input.occurrence }
+      : { action: 'conflict', reason: 'outcome_contradiction' };
+  }
+  const proved = decideProvedOccurrenceSettlement(input.occurrence, input.reservation, input.turn);
+  if (proved.kind !== input.requested.kind) {
+    return {
+      action: 'conflict',
+      reason: proved.kind === 'contradiction' ? proved.reason : `proved_${proved.kind}`,
+    };
+  }
+  return { action: 'commit', outcome: input.requested };
 }
 
 type Owner = Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>;

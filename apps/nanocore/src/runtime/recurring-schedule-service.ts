@@ -17,7 +17,11 @@ import {
 } from '../operation-error.js';
 import { canPublishScheduledEvent } from '../policy/worker-lineage-authorizer.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
-import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
+import {
+  decideProvedOccurrenceSettlement,
+  matchesOccurrence,
+  type RecurringOccurrence,
+} from '../storage/recurring-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   findSchedulerAdmissionForStartOffMain,
@@ -28,7 +32,6 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 
 import { readOccupiedWorker } from './nanohost-attempt-records.js';
 import { startProductTurn } from './product-turn-start.js';
-import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createAutomationTurn, createThread } from './work-history-writes.js';
 
@@ -315,7 +318,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
         throw turnError;
       }
     }
-    if (recurringCanonicalTurnPublicationIssue(entry, turn)) throw hold();
+    if (decideProvedOccurrenceSettlement(r, entry, turn).kind !== 'accepted') throw hold();
     return schedules.settle(r, { kind: 'accepted', at: now() });
   }
   if (r.outcome) return r;
@@ -429,12 +432,9 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
         },
         onTurnCreated: async (turn) => {
           const accepted = await original();
-          if (
-            !accepted ||
-            !matchesOccurrence(r, accepted) ||
-            recurringCanonicalTurnPublicationIssue(accepted, turn)
-          )
+          if (decideProvedOccurrenceSettlement(r, accepted, turn).kind !== 'accepted') {
             throw hold();
+          }
           resolve(await schedules.settle(r, { kind: 'accepted', at: now() }));
         },
       }).catch(reject);
