@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   type ActorRef,
+  ActorRefSchema,
   type AuditEvent,
   allocateEntityId,
   type CapabilityCall,
@@ -496,6 +497,39 @@ const UsageListInputSchema = ScopeTargetSchema.extend({
   caller: z.unknown(),
   filterVisibleThreads: z.boolean().optional(),
 }).strict();
+
+const UsagePageInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    caller: z.unknown(),
+    filter: z
+      .object({
+        turnId: z.string().min(1).optional(),
+        itemId: z.string().min(1).optional(),
+        capabilityCallId: z.string().min(1).optional(),
+      })
+      .strict(),
+    callsAfter: z
+      .object({ startedAt: z.string(), id: z.string().min(1) })
+      .strict()
+      .nullable()
+      .optional(),
+    usageAfter: z
+      .object({ recordedAt: z.string(), id: z.string().min(1) })
+      .strict()
+      .nullable()
+      .optional(),
+    limit: z.number().int().positive().optional(),
+  })
+  .strict();
+
+/** One paged Workspace slice of capability calls and usage records, already Thread-filtered off Main. */
+export interface UsageEvidencePage {
+  readonly capabilityCalls: readonly CapabilityCallLedgerRecord[];
+  readonly moreCalls: boolean;
+  readonly usageRecords: readonly UsageRecord[];
+  readonly moreUsage: boolean;
+}
 
 const TurnEnvironmentReadInputSchema = z
   .object({
@@ -1025,10 +1059,12 @@ export function startCapabilityCallInTx(
   }
 ): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
   const { context } = input;
+  const incomingActor =
+    context.authorityActor == null ? null : ActorRefSchema.parse(context.authorityActor);
   assertWorkspaceCapabilityActor({
     scope,
     family: context.family,
-    authorityActor: context.authorityActor,
+    authorityActor: incomingActor,
   });
   const {
     authorityActor: _authorityActor,
@@ -1148,10 +1184,10 @@ export function startCapabilityCallInTx(
     dayEnd
   );
 
-  if (insertion.changes === 1 && context.authorityActor) {
+  if (insertion.changes === 1 && incomingActor) {
     const auditEvent = prepareAuditEvent({
       action: 'capability.admit',
-      actor: context.authorityActor,
+      actor: incomingActor,
       ...(context.authentication ? { authentication: context.authentication } : {}),
       agentId: protocolCall.agentId,
       launchId: protocolCall.launchId,
@@ -1228,10 +1264,10 @@ export function startCapabilityCallInTx(
     refuse('capability_call_conflict', 'attribution-conflict');
   }
 
-  const admittedActor =
-    readCapabilityAdmissionAttributionInTx(tx, stored.call_id).actor ??
-    context.authorityActor ??
-    null;
+  const storedActor = readCapabilityAdmissionAttributionInTx(tx, stored.call_id).actor ?? null;
+  if (!isDeepStrictEqual(storedActor, incomingActor)) {
+    refuse('capability_call_conflict', 'actor-conflict');
+  }
 
   const started: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> = {
     id: stored.call_id,
@@ -1239,7 +1275,7 @@ export function startCapabilityCallInTx(
     context: {
       agentId: stored.agent_id,
       launchId: stored.launch_id,
-      authorityActor: admittedActor,
+      authorityActor: storedActor,
       capabilityId: stored.capability_id,
       family: stored.family as CapabilityCallFamily,
       itemId: stored.item_id,
@@ -1281,36 +1317,39 @@ export function startCapabilityCallInTx(
 }
 
 function projectUsageRecord(
-  call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>,
+  subject: {
+    readonly stored: CapabilityCallRow;
+    readonly scope: 'core' | 'workspace';
+    readonly admittedActor: ActorRef | null;
+  },
   record: UsageMeasurementInput,
   recordedAt: string
 ): UsageRecord | ServerUsageRecord {
   assertNoUnsafeLedgerValue(record);
+  const { stored, scope, admittedActor } = subject;
   const fields = {
     id: record.usageId ?? allocateEntityId('use'),
-    responsibleUserId: call.context.authorityActor
-      ? responsibleUserIdForActor(call.context.authorityActor)
-      : null,
-    threadId: call.context.threadId ?? null,
-    turnId: call.context.turnId ?? null,
-    itemId: call.context.itemId ?? null,
-    capabilityCallId: call.id,
-    requestId: call.context.requestId ?? null,
-    agentId: call.context.agentId ?? null,
-    launchId: call.context.launchId ?? null,
-    sourceIds: normalizeSourceIds(call.context.sourceIds),
+    responsibleUserId: admittedActor ? responsibleUserIdForActor(admittedActor) : null,
+    threadId: stored.thread_id,
+    turnId: stored.turn_id,
+    itemId: stored.item_id,
+    capabilityCallId: stored.call_id,
+    requestId: stored.request_id,
+    agentId: stored.agent_id,
+    launchId: stored.launch_id,
+    sourceIds: parseSourceIdsJson(stored.source_ids_json),
     category: record.category,
     unit: record.unit,
     quantity: record.quantity,
     modelId: record.modelId ?? null,
     providerModel: record.providerModel ?? null,
-    providerRef: record.providerRef ?? call.context.providerRef ?? null,
+    providerRef: record.providerRef ?? stored.provider_ref ?? null,
     source: record.source ?? null,
     recordedAt,
   };
-  return 'owner' in call.context
-    ? ServerUsageRecordSchema.parse({ ...fields, owner: call.context.owner })
-    : UsageRecordSchema.parse({ ...fields, workspaceId: call.context.workspaceId });
+  return scope === 'core'
+    ? ServerUsageRecordSchema.parse({ ...fields, owner: { kind: 'server' } })
+    : UsageRecordSchema.parse({ ...fields, workspaceId: stored.workspace_id });
 }
 
 function findEquivalentUsageRecordInTx(
@@ -1361,12 +1400,22 @@ export function recordUsageInTx(
   ) {
     refuse('invalid_request', 'usage-owner-mismatch', 'validate');
   }
+  const stored = findCapabilityCallByIdInTx(tx, input.call.id);
+  if (
+    !stored ||
+    (scope === 'workspace'
+      ? !workspaceId || stored.workspace_id !== workspaceId
+      : stored.workspace_id !== null)
+  ) {
+    refuse('capability_call_not_found', 'usage-call-missing');
+  }
+  const admittedActor = readCapabilityAdmissionAttributionInTx(tx, stored.call_id).actor ?? null;
   const recordedAt = input.now ?? new Date().toISOString();
   const ids: string[] = [];
   for (const record of input.records) {
     let usage: UsageRecord | ServerUsageRecord;
     try {
-      usage = projectUsageRecord(input.call, record, recordedAt);
+      usage = projectUsageRecord({ stored, scope, admittedActor }, record, recordedAt);
     } catch (cause) {
       refuse('usage_record_failed', 'usage-validate', 'validate', cause);
     }
@@ -1441,6 +1490,7 @@ export function clearCapabilityCallItemInTx(tx: StorageWriteTx, callId: string):
 export function finishCapabilityCallInTx(
   tx: StorageWriteTx,
   scope: 'core' | 'workspace',
+  workspaceId: string | null,
   input: {
     readonly callId: string;
     readonly status: z.infer<typeof TerminalStatusSchema>;
@@ -1455,13 +1505,22 @@ export function finishCapabilityCallInTx(
 ): void {
   const completedAt = input.now ?? new Date().toISOString();
   const nowDate = new Date(completedAt);
+  const call = findCapabilityCallByIdInTx(tx, input.callId);
+  if (
+    !call ||
+    (scope === 'workspace'
+      ? !workspaceId || call.workspace_id !== workspaceId
+      : call.workspace_id !== null)
+  ) {
+    refuse('capability_call_not_found', 'finish-call-missing');
+  }
+  if (call.completed_at) {
+    return;
+  }
   if (input.clearItem) {
     clearCapabilityCallItemInTx(tx, input.callId);
   }
-  const call = findCapabilityCallByIdInTx(tx, input.callId);
-  if (!call || call.completed_at) {
-    return;
-  }
+  const itemId = input.clearItem ? null : call.item_id;
   const extensions =
     input.deliveredKnowledgeAnswer === undefined
       ? call.extensions_json
@@ -1474,6 +1533,7 @@ export function finishCapabilityCallInTx(
   capabilityCallFromRow(
     {
       ...call,
+      item_id: itemId,
       completed_at: completedAt,
       error_code: input.errorCode ?? null,
       status: input.status,
@@ -1509,7 +1569,7 @@ export function finishCapabilityCallInTx(
     capabilityCallId: call.call_id,
     category: 'capability',
     errorCode: input.errorCode ?? null,
-    itemId: call.item_id,
+    itemId,
     now: nowDate,
     occurredAt: nowDate,
     outcome: capabilityAuditOutcome(input.status),
@@ -1617,16 +1677,26 @@ export function writeGatewayRouteLineageInTx(
 export function writeCapabilityCallCacheInTx(
   tx: StorageWriteTx,
   input: {
+    readonly workspaceId?: string | undefined;
     readonly callId: string;
     readonly runtimeCacheLineageRef: string | null;
     readonly summary: string;
   }
 ): void {
-  const retainedCall = tx.get<{ schema_version: number }>(
-    'SELECT schema_version FROM capability_calls WHERE call_id = ?',
-    input.callId
-  );
-  if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  const retainedCall = input.workspaceId
+    ? tx.get<{ schema_version: number }>(
+        'SELECT schema_version FROM capability_calls WHERE call_id = ? AND workspace_id = ?',
+        input.callId,
+        input.workspaceId
+      )
+    : tx.get<{ schema_version: number }>(
+        'SELECT schema_version FROM capability_calls WHERE call_id = ?',
+        input.callId
+      );
+  if (!retainedCall) {
+    refuse('capability_call_not_found', 'cache-call-missing');
+  }
+  readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
   tx.run(
     'UPDATE capability_calls SET runtime_cache_lineage_ref = ?, summary = ? WHERE call_id = ?',
     input.runtimeCacheLineageRef,
@@ -1869,14 +1939,21 @@ export function assertWorkerRawOutputFinalStatusInTx(
 export function recoverRunningCapabilityCallsInTx(
   tx: StorageWriteTx,
   scope: 'core' | 'workspace',
+  workspaceId: string | null,
   now?: string
 ): number {
-  const calls = tx.all<CapabilityCallRow>(
-    "SELECT * FROM capability_calls WHERE status = 'running'"
-  );
+  const calls =
+    scope === 'workspace'
+      ? tx.all<CapabilityCallRow>(
+          "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id = ?",
+          workspaceId
+        )
+      : tx.all<CapabilityCallRow>(
+          "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id IS NULL"
+        );
   const completedAt = now ?? new Date().toISOString();
   for (const call of calls) {
-    finishCapabilityCallInTx(tx, scope, {
+    finishCapabilityCallInTx(tx, scope, workspaceId, {
       callId: call.call_id,
       errorCode: 'capability_call_recovered_after_restart',
       now: completedAt,
@@ -2436,6 +2513,139 @@ function threadVisibilityPredicate(
   };
 }
 
+const USAGE_PAGE_STEP = 200;
+
+function readNoContactCallIdsInTx(tx: StorageReadTx, workspaceId: string): Set<string> {
+  const noContact = new Set<string>();
+  const decisionRows = tx.all<{ context_summary_json: string | null }>(
+    `SELECT context_summary_json FROM permission_decisions
+     WHERE workspace_id = ? AND result = 'deny' AND reason_code = 'mcp_approval_submission_refused'`,
+    workspaceId
+  );
+  for (const row of decisionRows) {
+    if (!row.context_summary_json) continue;
+    try {
+      const parsed = JSON.parse(row.context_summary_json) as Record<string, unknown>;
+      if (parsed.upstreamContacted === false && typeof parsed.capabilityCallId === 'string') {
+        noContact.add(parsed.capabilityCallId);
+      }
+    } catch {
+      // Unreadable summary adds no no-contact annotation.
+    }
+  }
+  return noContact;
+}
+
+function readUsagePageInTx(
+  tx: StorageReadTx,
+  payload: z.infer<typeof UsagePageInputSchema> & { readonly caller: StorageCaller }
+): UsageEvidencePage {
+  const { workspaceId, caller, filter } = payload;
+  const limit = payload.limit ?? Number.POSITIVE_INFINITY;
+  const mayRead = threadVisibilityPredicate(tx, workspaceId, caller);
+
+  const capabilityCalls: CapabilityCallLedgerRecord[] = [];
+  let moreCalls = false;
+  if (payload.callsAfter !== null) {
+    const selectors = Object.entries({
+      workspace_id: workspaceId,
+      turn_id: filter.turnId,
+      item_id: filter.itemId,
+      call_id: filter.capabilityCallId,
+    }).filter(([, value]) => value != null);
+    let after = payload.callsAfter;
+    for (;;) {
+      const conditions = [
+        ...selectors.map(([column]) => `${column} = ?`),
+        ...(after ? ["(COALESCE(started_at, ''), call_id) > (?, ?)"] : []),
+      ];
+      const rows = tx.all<CapabilityCallRow>(
+        `SELECT * FROM capability_calls
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY COALESCE(started_at, '') ASC, call_id ASC LIMIT ${USAGE_PAGE_STEP}`,
+        ...selectors.map(([, value]) => value),
+        ...(after ? [after.startedAt, after.id] : [])
+      );
+      let reachedLimit = false;
+      for (const row of rows) {
+        const call = capabilityCallFromRow(row);
+        if (!mayRead(call.threadId)) continue;
+        if (capabilityCalls.length === limit) {
+          moreCalls = true;
+          reachedLimit = true;
+          break;
+        }
+        capabilityCalls.push(call);
+      }
+      if (reachedLimit) break;
+      const last = rows.at(-1);
+      if (!last || rows.length < USAGE_PAGE_STEP) break;
+      after = { startedAt: last.started_at ?? '', id: last.call_id };
+    }
+    if (capabilityCalls.length > 0) {
+      const noContact = readNoContactCallIdsInTx(tx, workspaceId);
+      if (noContact.size > 0) {
+        for (let i = 0; i < capabilityCalls.length; i++) {
+          const call = capabilityCalls[i]!;
+          if (noContact.has(call.id)) {
+            capabilityCalls[i] = { ...call, upstreamContacted: false as const };
+          }
+        }
+      }
+    }
+  }
+
+  const usageRecords: UsageRecord[] = [];
+  let moreUsage = false;
+  if (payload.usageAfter !== null) {
+    const selectors = Object.entries({
+      'u.workspace_id': workspaceId,
+      'u.turn_id': filter.turnId,
+      'u.item_id': filter.itemId,
+      'u.capability_call_id': filter.capabilityCallId,
+    }).filter(([, value]) => value != null);
+    let after = payload.usageAfter;
+    for (;;) {
+      const conditions = [
+        ...selectors.map(([column]) => `${column} = ?`),
+        ...(after ? ['(u.recorded_at, u.usage_id) > (?, ?)'] : []),
+      ];
+      const rows = tx.all<
+        Record<string, unknown> & {
+          readonly recorded_at: string;
+          readonly usage_id: string;
+          readonly call_thread_id: string | null;
+        }
+      >(
+        `SELECT u.*, c.thread_id AS call_thread_id
+         FROM usage_records u
+         LEFT JOIN capability_calls c ON c.call_id = u.capability_call_id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY u.recorded_at ASC, u.usage_id ASC LIMIT ${USAGE_PAGE_STEP}`,
+        ...selectors.map(([, value]) => value),
+        ...(after ? [after.recordedAt, after.id] : [])
+      );
+      let reachedLimit = false;
+      for (const row of rows) {
+        const usage = usageRecordFromRow(row);
+        if (!mayRead(usage.threadId) || !mayRead(row.call_thread_id ?? null)) continue;
+        if (usageRecords.length === limit) {
+          moreUsage = true;
+          reachedLimit = true;
+          break;
+        }
+        usageRecords.push(usage);
+      }
+      if (reachedLimit) break;
+      const last = rows.at(-1);
+      if (!last || rows.length < USAGE_PAGE_STEP) break;
+      after = { recordedAt: last.recorded_at, id: last.usage_id };
+    }
+  }
+
+  return { capabilityCalls, moreCalls, usageRecords, moreUsage };
+}
+
 /** Sealed Gateway storage operations registered in the storage worker (`storage-operations/gateway.ts`). */
 export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', {
   capabilityCallStart: {
@@ -2488,8 +2698,13 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.capability-call.finish',
     families: ['core', 'workspace'],
-    validateInput: (payload: unknown): z.infer<typeof CallFinishInputSchema> =>
-      CallFinishInputSchema.parse(payload),
+    validateInput: (payload: unknown): z.infer<typeof CallFinishInputSchema> => {
+      const parsed = CallFinishInputSchema.parse(payload);
+      if (parsed.usage && parsed.usage.call.id !== parsed.callId) {
+        refuse('capability_call_conflict', 'finish-usage-call-mismatch', 'validate');
+      }
+      return parsed;
+    },
     bindSubject: (payload: z.infer<typeof CallFinishInputSchema>) => scopeDbKey(payload),
     authorize: (ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) => {
       assertScopeMatch(ctx, payload);
@@ -2504,8 +2719,18 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     },
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallFinishInputSchema>) => {
+      const workspaceId = payload.workspaceId ?? null;
+      const targetCall = findCapabilityCallByIdInTx(ctx.tx, payload.callId);
+      if (
+        !targetCall ||
+        (payload.scope === 'workspace'
+          ? !workspaceId || targetCall.workspace_id !== workspaceId
+          : targetCall.workspace_id !== null)
+      ) {
+        refuse('capability_call_not_found', 'finish-call-missing');
+      }
       const usageIds = payload.usage
-        ? recordUsageInTx(ctx.tx, payload.scope, payload.workspaceId ?? null, {
+        ? recordUsageInTx(ctx.tx, payload.scope, workspaceId, {
             call: payload.usage.call as StartedCapabilityCall<
               GatewayCallContext | ServerGatewayCallContext
             >,
@@ -2513,7 +2738,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
             ...(payload.usage.now !== undefined ? { now: payload.usage.now } : {}),
           })
         : [];
-      finishCapabilityCallInTx(ctx.tx, payload.scope, {
+      finishCapabilityCallInTx(ctx.tx, payload.scope, workspaceId, {
         callId: payload.callId,
         status: payload.status,
         errorCode: payload.errorCode,
@@ -2640,7 +2865,12 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       ctx: StorageWriteContext,
       payload: z.infer<typeof CallRecoverRunningInputSchema>
     ) => ({
-      recoveredCount: recoverRunningCapabilityCallsInTx(ctx.tx, payload.scope, payload.now),
+      recoveredCount: recoverRunningCapabilityCallsInTx(
+        ctx.tx,
+        payload.scope,
+        payload.workspaceId ?? null,
+        payload.now
+      ),
     }),
   },
 
@@ -2727,25 +2957,10 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
           .map((row) => capabilityCallFromRow(row))
           .filter((call) => mayRead(call.threadId));
       }
-      const noContact = new Set<string>();
-      if (payload.selection !== 'unsettled') {
-        const decisionRows = ctx.tx.all<{ context_summary_json: string | null }>(
-          `SELECT context_summary_json FROM permission_decisions
-           WHERE workspace_id = ? AND result = 'deny' AND reason_code = 'mcp_approval_submission_refused'`,
-          workspaceId
-        );
-        for (const row of decisionRows) {
-          if (!row.context_summary_json) continue;
-          try {
-            const parsed = JSON.parse(row.context_summary_json) as Record<string, unknown>;
-            if (parsed.upstreamContacted === false && typeof parsed.capabilityCallId === 'string') {
-              noContact.add(parsed.capabilityCallId);
-            }
-          } catch {
-            // Unreadable summary adds no no-contact annotation.
-          }
-        }
-      }
+      const noContact =
+        payload.selection !== 'unsettled'
+          ? readNoContactCallIdsInTx(ctx.tx, workspaceId)
+          : new Set<string>();
       const unsettled = payload.selection === 'unsettled';
       const rows = ctx.tx.all<CapabilityCallRow>(
         `SELECT * FROM capability_calls
@@ -2801,12 +3016,41 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       const mayRead = payload.filterVisibleThreads
         ? threadVisibilityPredicate(ctx.tx, workspaceId, payload.caller)
         : () => true;
-      const rows = ctx.tx.all(
-        'SELECT * FROM usage_records WHERE workspace_id = ? ORDER BY recorded_at, usage_id',
+      const rows = ctx.tx.all<Record<string, unknown> & { readonly call_thread_id: string | null }>(
+        `SELECT u.*, c.thread_id AS call_thread_id
+         FROM usage_records u
+         LEFT JOIN capability_calls c ON c.call_id = u.capability_call_id
+         WHERE u.workspace_id = ?
+         ORDER BY u.recorded_at, u.usage_id`,
         workspaceId
       );
-      return rows.map((row) => usageRecordFromRow(row)).filter((usage) => mayRead(usage.threadId));
+      return rows
+        .filter(
+          (row) =>
+            mayRead((row.thread_id as string | null) ?? null) && mayRead(row.call_thread_id ?? null)
+        )
+        .map((row) => usageRecordFromRow(row));
     },
+  },
+
+  usagePageRead: {
+    kind: 'read',
+    op: 'gateway.usage.page',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const parsed = UsagePageInputSchema.parse(payload);
+      return { ...parsed, caller: parseStorageCaller(parsed.caller) };
+    },
+    bindSubject: (payload: { readonly workspaceId: string }) => `workspace:${payload.workspaceId}`,
+    authorize: (
+      ctx: StorageReadContext,
+      payload: { readonly workspaceId: string; readonly caller: StorageCaller }
+    ) => authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown) => value as UsageEvidencePage,
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof UsagePageInputSchema> & { readonly caller: StorageCaller }
+    ): UsageEvidencePage => readUsagePageInTx(ctx.tx, payload),
   },
 
   turnEnvironmentRead: {
@@ -3215,6 +3459,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallWriteCacheInputSchema>) => {
       writeCapabilityCallCacheInTx(ctx.tx, {
+        workspaceId: payload.workspaceId,
         callId: payload.callId,
         runtimeCacheLineageRef: payload.runtimeCacheLineageRef,
         summary: payload.summary,
@@ -3626,6 +3871,33 @@ export async function listUsageRecordsOffMain(
     ...(options.filterVisibleThreads !== undefined
       ? { filterVisibleThreads: options.filterVisibleThreads }
       : {}),
+  });
+}
+
+/** Off-Main wrapper for reading one paged Workspace usage/capability slice filtered by caller visibility. */
+export async function readUsagePageOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  request: {
+    readonly filter: {
+      readonly turnId?: string | undefined;
+      readonly itemId?: string | undefined;
+      readonly capabilityCallId?: string | undefined;
+    };
+    readonly callsAfter?: { readonly startedAt: string; readonly id: string } | null | undefined;
+    readonly usageAfter?: { readonly recordedAt: string; readonly id: string } | null | undefined;
+    readonly limit?: number | undefined;
+  }
+): Promise<UsageEvidencePage> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.usagePageRead, {
+    workspaceId,
+    caller,
+    filter: request.filter,
+    ...(request.callsAfter !== undefined ? { callsAfter: request.callsAfter } : {}),
+    ...(request.usageAfter !== undefined ? { usageAfter: request.usageAfter } : {}),
+    ...(request.limit !== undefined ? { limit: request.limit } : {}),
   });
 }
 

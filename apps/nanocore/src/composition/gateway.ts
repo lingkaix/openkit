@@ -7,20 +7,18 @@ import type {
 import {
   type CapabilityCall,
   CapabilityCallIdSchema,
-  compareCodeUnits,
-  type UsageRecord,
   UsageRecordIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import {
-  listCapabilityCallsOffMain,
-  listUsageRecordsOffMain,
+  readUsagePageOffMain,
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/gateway-storage.js';
 import { loadResourceCatalog } from '../catalog/resource-catalog.js';
 import { createComposerOperationImplementations } from '../composer-transcribe-operations.js';
+import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
 import { GatewayUsageTracker } from '../llm/gateway-usage.js';
@@ -52,6 +50,7 @@ import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from '../runtime/worker-mcp-gateway.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -59,9 +58,7 @@ type RouteLineageEntry = NonNullable<
   NonNullable<CapabilityCall['extensions']>['openkit.gateway/routeLineage']
 >['entries'][number];
 
-type TimelineEvidenceFilter = z.infer<typeof TimelineEvidenceFilterSchema>;
-
-const usageReadCursorSchema = z
+const UsageReadContinuation = z
   .tuple([
     z.literal('usage.read'),
     WorkspaceIdSchema,
@@ -239,99 +236,72 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       'usage.read': async (input, context) => {
         try {
           const workspaceId = input.workspaceId;
-          const position = decodeUsageReadCursor(input.cursor, workspaceId);
-          const filters = selectTimelineEvidenceFilter(input, position?.filters);
-          const owner = { scope: 'workspace' as const, dataRoot, workspaceId };
-          const [calls, usage] = await Promise.all([
-            listCapabilityCallsOffMain(owner, {
-              caller: context.caller,
-              filterVisibleThreads: true,
-            }),
-            listUsageRecordsOffMain(owner, {
-              caller: context.caller,
-              filterVisibleThreads: true,
-            }),
-          ]);
-          const visibleCalls = calls
-            .filter((call) => matchesTimelineEvidence(call, filters, call.id))
-            .map((call) => {
-              const { extensions, ...projection } = call;
-              const lineage = extensions?.['openkit.gateway/routeLineage'];
-              return {
-                ...projection,
-                ...(lineage
-                  ? {
-                      routeLineage: {
-                        logicalModelId: lineage.logicalModelId,
-                        entries: (lineage.entries as readonly RouteLineageEntry[]).map((entry) => {
-                          const common = {
-                            routeMemberId: entry.routeMemberId,
-                            selectionReason: entry.selectionReason,
-                            ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
-                          };
-                          return entry.kind === 'attempt'
-                            ? {
-                                ...common,
-                                kind: entry.kind,
-                                attemptOrder: entry.attemptOrder,
-                                retryIndex: entry.retryIndex,
-                                outputBegan: entry.outputBegan,
-                                terminalResult: entry.terminalResult,
-                                released: entry.outputBegan,
-                              }
-                            : { ...common, kind: entry.kind };
-                        }),
-                      },
-                    }
-                  : {}),
-              };
-            });
-          const visibleUsage = (usage as UsageRecord[]).filter((record) =>
-            matchesTimelineEvidence(record, filters)
+          const position = decodeContinuation(
+            input.cursor,
+            UsageReadContinuation,
+            ([, scope]) => scope === workspaceId
           );
-          const remainingCalls = !position
-            ? visibleCalls
-            : position.call === null
-              ? []
-              : visibleCalls.filter(
-                  (call) =>
-                    (compareCodeUnits(call.startedAt ?? '', position.call![0]) ||
-                      compareCodeUnits(call.id, position.call![1])) > 0
-                );
-          const remainingUsage = !position
-            ? visibleUsage
-            : position.usage === null
-              ? []
-              : visibleUsage.filter(
-                  (record) =>
-                    (compareCodeUnits(record.recordedAt, position.usage![0]) ||
-                      compareCodeUnits(record.id, position.usage![1])) > 0
-                );
-          const capabilityCalls =
-            input.limit === undefined ? remainingCalls : remainingCalls.slice(0, input.limit);
-          const usageRecords =
-            input.limit === undefined ? remainingUsage : remainingUsage.slice(0, input.limit);
-          const hasMoreCalls = capabilityCalls.length < remainingCalls.length;
-          const hasMoreUsage = usageRecords.length < remainingUsage.length;
+          const filter = evidenceFilter(input, position?.[2]);
+          const page = await readUsagePageOffMain(dataRoot, workspaceId, context.caller, {
+            filter,
+            ...(position
+              ? {
+                  callsAfter: position[3]
+                    ? { startedAt: position[3][0], id: position[3][1] }
+                    : null,
+                  usageAfter: position[4]
+                    ? { recordedAt: position[4][0], id: position[4][1] }
+                    : null,
+                }
+              : {}),
+            ...(input.limit === undefined ? {} : { limit: input.limit }),
+          });
+          const capabilityCalls = page.capabilityCalls.map((call) => {
+            const { extensions, ...projection } = call;
+            const lineage = extensions?.['openkit.gateway/routeLineage'];
+            return {
+              ...projection,
+              ...(lineage
+                ? {
+                    routeLineage: {
+                      logicalModelId: lineage.logicalModelId,
+                      entries: (lineage.entries as readonly RouteLineageEntry[]).map((entry) => {
+                        const common = {
+                          routeMemberId: entry.routeMemberId,
+                          selectionReason: entry.selectionReason,
+                          ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
+                        };
+                        return entry.kind === 'attempt'
+                          ? {
+                              ...common,
+                              kind: entry.kind,
+                              attemptOrder: entry.attemptOrder,
+                              retryIndex: entry.retryIndex,
+                              outputBegan: entry.outputBegan,
+                              terminalResult: entry.terminalResult,
+                              released: entry.outputBegan,
+                            }
+                          : { ...common, kind: entry.kind };
+                      }),
+                    },
+                  }
+                : {}),
+            };
+          });
+          const usageRecords = [...page.usageRecords];
+          const lastCall = capabilityCalls.at(-1);
+          const lastUsage = usageRecords.at(-1);
+          const nextCallPos =
+            page.moreCalls && lastCall ? ([lastCall.startedAt ?? '', lastCall.id] as const) : null;
+          const nextUsagePos =
+            page.moreUsage && lastUsage ? ([lastUsage.recordedAt, lastUsage.id] as const) : null;
           return {
             workspaceId,
             capabilityCalls,
             usageRecords,
             nextCursor:
-              hasMoreCalls || hasMoreUsage
-                ? Buffer.from(
-                    JSON.stringify([
-                      'usage.read',
-                      workspaceId,
-                      filters,
-                      hasMoreCalls
-                        ? [capabilityCalls.at(-1)!.startedAt ?? '', capabilityCalls.at(-1)!.id]
-                        : null,
-                      hasMoreUsage
-                        ? [usageRecords.at(-1)!.recordedAt, usageRecords.at(-1)!.id]
-                        : null,
-                    ])
-                  ).toString('base64url')
+              nextCallPos || nextUsagePos
+                ? encodeContinuation(['usage.read', workspaceId, filter, nextCallPos, nextUsagePos])
                 : null,
           };
         } catch (error) {
@@ -371,60 +341,27 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     },
     recover: async () => {
       await recoverRunningCapabilityCallsOffMain({ scope: 'core', dataRoot });
+      for (const target of await activeWorkspaceTargets(dataRoot)) {
+        const workspaceId = target.dbKey.slice('workspace:'.length);
+        try {
+          await recoverRunningCapabilityCallsOffMain({
+            scope: 'workspace',
+            dataRoot,
+            workspaceId,
+          });
+        } catch (error) {
+          console.warn(
+            `Gateway startup recovery skipped Workspace ${workspaceId}:`,
+            error instanceof Error ? error.message : String(error)
+          );
+        }
+      }
     },
     stop: async () => {
       await workerMcpGateway.close();
       await localAiSupervisor.close();
     },
   };
-}
-
-function selectTimelineEvidenceFilter(
-  input: TimelineEvidenceFilter,
-  retained?: TimelineEvidenceFilter
-): TimelineEvidenceFilter {
-  const supplied = TimelineEvidenceFilterSchema.parse({
-    turnId: input.turnId,
-    capabilityCallId: input.capabilityCallId,
-    itemId: input.itemId,
-  });
-  if (!retained) return supplied;
-  for (const key of ['turnId', 'capabilityCallId', 'itemId'] as const) {
-    if (supplied[key] !== undefined && supplied[key] !== retained[key]) {
-      throw new OperationError(
-        'invalid_request',
-        'An evidence continuation cannot change its selectors.',
-        400
-      );
-    }
-  }
-  return retained;
-}
-
-function matchesTimelineEvidence(
-  row: { turnId?: string | null; itemId?: string | null; capabilityCallId?: string | null },
-  filter: TimelineEvidenceFilter,
-  callId = row.capabilityCallId
-): boolean {
-  return (
-    (!filter.turnId || row.turnId === filter.turnId) &&
-    (!filter.itemId || row.itemId === filter.itemId) &&
-    (!filter.capabilityCallId || callId === filter.capabilityCallId)
-  );
-}
-
-function decodeUsageReadCursor(cursor: string | undefined, workspaceId: string) {
-  if (cursor === undefined) return undefined;
-  try {
-    const bytes = Buffer.from(cursor, 'base64url');
-    const position = usageReadCursorSchema.parse(JSON.parse(bytes.toString('utf8')));
-    if (bytes.toString('base64url') !== cursor || position[1] !== workspaceId) {
-      throw new Error('Invalid usage continuation.');
-    }
-    return { filters: position[2], call: position[3], usage: position[4] };
-  } catch (cause) {
-    throw new OperationError('invalid_request', 'Invalid usage continuation.', 400, { cause });
-  }
 }
 
 function usageReadFailure(error: unknown): never {
