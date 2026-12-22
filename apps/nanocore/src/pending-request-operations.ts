@@ -9,6 +9,7 @@ import {
   IdempotencyKeyConflictError,
   OperationError,
   TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import {
   answerGate,
@@ -73,12 +74,20 @@ export function createPendingRequestOperationImplementations({
           policyOperation: 'approval.respond',
         });
         if (!actorAuthority.policyPermits) {
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            WORKSPACE_ACCESS_DENIED.status
+          );
         }
         const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
         const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            WORKSPACE_ACCESS_DENIED.status
+          );
         }
         if (checkCommandIntent && input.decision === 'granted' && lineage.state === 'pending') {
           const current = await getGate(dataRoot, target, input.approvalRequestId, caller);
@@ -123,7 +132,11 @@ export function createPendingRequestOperationImplementations({
           policyOperation: 'approval.respond',
         });
         if (!actorAuthority.policyPermits) {
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            WORKSPACE_ACCESS_DENIED.status
+          );
         }
         const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
         const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId, caller);
@@ -162,7 +175,11 @@ export function createPendingRequestOperationImplementations({
           policyOperation: 'approval.respond',
         });
         if (!actorAuthority.policyPermits) {
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            WORKSPACE_ACCESS_DENIED.status
+          );
         }
         const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
         const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId, caller);

@@ -72,7 +72,10 @@ import {
   type EntryPort,
 } from './operation-invocation.js';
 import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
-import { createResourcePolicyOperationImplementations } from './policy/resource-policy-operations.js';
+import {
+  checkResourcePolicyOperationIntent,
+  createResourcePolicyOperationImplementations,
+} from './policy/resource-policy-operations.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { createEnvironmentOperationImplementations } from './runtime/environment-operation-implementations.js';
@@ -386,7 +389,15 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createPendingRequestOperationImplementations({
       ...dependencies.pendingRequestServices!,
       checkCommandIntent: async (record, actor) => {
-        checkVaultGrantCommandIntent(dependencies, record, actor);
+        checkVaultGrantCommandIntent(dependencies, record as never, actor);
+        if (dependencies.repositoryWorkspaceDb) {
+          const db = dependencies.repositoryWorkspaceDb(record.workspaceId);
+          try {
+            checkResourcePolicyOperationIntent(dependencies, db.sqlite, record as never, actor);
+          } finally {
+            db.sqlite.close();
+          }
+        }
         await dependencies.pendingRequestServices?.checkCommandIntent?.(record, actor);
       },
     }),

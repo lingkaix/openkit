@@ -375,8 +375,31 @@
             "readParticipantIdsClosedByCoverKey",
             "readTurnT1RunningOriginalCommits",
             "hasTurnSettledWithoutAdmitCommit",
+            "BoundLifecycleObject",
+            "StoredGateRow",
+            "StoredTurnRow",
+            "StoredItemRow",
+            "StoredControlEventRow",
+            "LifecycleStoredRowMap",
+            "LifecycleSubjectKeyMap",
+            "LifecycleExpectedVersionMap",
+            "GateCreateData",
+            "TurnCreateData",
+            "ItemCreateData",
+            "LifecycleCreateDataMap",
+            "GateTransitionPatch",
+            "TurnTransitionPatch",
+            "ItemTransitionPatch",
+            "LifecycleTransitionPatchMap",
+            "GateFactPatch",
+            "TurnFactPatch",
+            "ItemFactPatch",
+            "LifecycleFactPatchMap",
+            "AppendControlProductEventInput",
+            "hasLifecycleObjectBinding",
             "runLifecycleTransition",
             "runObjectFactWrite",
+            "appendControlProductEvent",
             "LifecycleTransitionSpec",
             "ObjectFactWriteSpec"
           ]
@@ -1330,12 +1353,15 @@
             "GateRecord",
             "PendingRequestRecord",
             "GateLineage",
-            "GateParentTurnView",
+            "DueGateExpiryEntry",
+            "CapturedGateCallInput",
             "CreateGateInput",
             "RespondGateInput",
             "AnswerGateInput",
             "WithdrawGateInput",
             "ExpireGateInput",
+            "isCommandIntentApproval",
+            "executionCallIdForGate",
             "projectApprovalRequest",
             "projectGateOutcome",
             "preflightPendingRequest",
@@ -1348,7 +1374,8 @@
             "getGate",
             "listGates",
             "readGateLineage",
-            "readGateParentTurn"
+            "sweepExpiredGates",
+            "startGateExpirySweep"
           ]
         },
         {
@@ -3512,6 +3539,12 @@
       "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
     },
     {
+      "from": "History",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/runtime/gate.ts"],
+      "targets": ["apps/nanocore/src/operation-error.ts"]
+    },
+    {
       "from": "Execution",
       "to": "Entry",
       "importers": ["apps/nanocore/src/runtime/turn-workspace-context.ts"],
@@ -3656,7 +3689,7 @@
         "owner": "History",
         "files": ["workspace"]
       },
-      "gate.read-turn": {
+      "gate.list-due": {
         "owner": "History",
         "files": ["workspace"]
       },

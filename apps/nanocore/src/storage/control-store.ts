@@ -90,10 +90,28 @@ export interface StorageTxBinding {
   readonly allowedObjects?: readonly CoreObjectName[] | undefined;
 }
 
+/** SQLite primitive parameter types permitted in runner-generated protected statements. */
+export type SqlPrimitive = string | number | bigint | Uint8Array | null;
+
+/** Exclusive runner write actions permitted on protected tables (DELETE is never permitted). */
+export type RunnerWriteAction = 'INSERT' | 'UPDATE';
+
+/** Narrow per-statement table/action permit opened ONLY around one fixed runner statement. */
+export interface RunnerWritePermit {
+  readonly table: string;
+  readonly action: RunnerWriteAction;
+}
+
+interface ConnectionBarrier {
+  readonly protectedTables: ReadonlySet<string>;
+  readonly getActivePermits: () => readonly RunnerWritePermit[] | null;
+  readonly setActivePermits: (permits: readonly RunnerWritePermit[] | null) => void;
+}
+
 interface InternalTxState {
   readonly sqlite: Database.Database;
   readonly mode: 'read' | 'write';
-  readonly guardedObjects: ReadonlySet<CoreObjectName>;
+  readonly barrier: ConnectionBarrier | null;
   expired: boolean;
   aborted: boolean;
   mutationCount: number;
@@ -125,307 +143,224 @@ const FORBIDDEN_PARTICIPANT_SQL_VERBS = new Set([
   'ALTER',
 ]);
 
-/** Internal TEMP guard identifiers forbidden in participant SQL so handlers cannot tamper with guards. */
-const FORBIDDEN_GUARD_IDENTIFIERS = /_openkit_lifecycle_guard|_openkit_lg_/i;
-
-interface LifecycleTableGuardSpec {
-  readonly object: CoreObjectName;
-  readonly table: string;
-  readonly pk: string;
-  /** SQLite expression over `OLD` / `NEW` computing canonical contract state name. */
-  readonly stateExpr: (row: 'OLD' | 'NEW') => string;
-  /** Extra condition for UPDATE firing (default: canonical state OR primary key changed). */
-  readonly updateWatchExpr?: string | undefined;
-  /** Whether INSERT of a row requires an active `create` guard from `runObjectFactWrite`. */
-  readonly guardInsert: boolean;
-  /** Whether DELETE of a lifecycle row is forbidden inside ordinary write transactions. */
-  readonly forbidDelete: boolean;
-}
+/** Internal barrier identifiers forbidden in participant SQL so handlers cannot touch barrier internals. */
+const FORBIDDEN_GUARD_IDENTIFIERS = /_openkit_lp_|_openkit_lifecycle_guard|_openkit_lg_/i;
 
 /**
- * Stateful entity tables guarded by connection-private SQLite TEMP triggers (CR-STORAGE-INV-1222 #4, A5).
+ * Protected-relation inventory across all stores (CR-LIFECYCLE-ENF-1222 Cut 1).
  *
- * Uses SQLite's own native trigger engine — no SQL parser, no per-statement allowlist, and no second
- * transition matrix. `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`) remains the single
- * authority over permitted edges; these triggers verify that every lifecycle-state mutation hits ONLY
- * the exact `(object, subjectId, expectedFrom, expectedTo)` row authorized by `runLifecycleTransition`
- * or `runObjectFactWrite`.
+ * Owner SQL receives ZERO INSERT/UPDATE/DELETE authority on every table in this inventory:
+ * - Bound stateful lifecycle tables (`pending_requests`, `control_turns`, `control_product_entries` in full)
+ * - Reserved unbound lifecycle tables (`workspace_registry`, `nanohost_runtime_targets`,
+ *   `sandbox_runtime_records`, `sandbox_participants`, `worker_storage_bindings`,
+ *   `goals`, `goal_card_tasks`, `control_threads`)
+ * - Success evidence & receipt tables (`lifecycle_original_commits`, `idempotency_requests`, `receipt_prune_horizon`)
  */
-const LIFECYCLE_TABLE_GUARDS: readonly LifecycleTableGuardSpec[] = [
-  {
-    object: 'Gate',
-    table: 'pending_requests',
-    pk: 'request_id',
-    stateExpr: (r) =>
-      `CASE WHEN ${r}.state = 'pending' THEN 'Pending' WHEN ${r}.state = 'resolved' AND ${r}.resolution IN ('granted', 'answered') THEN 'Approved' ELSE 'Denied' END`,
-    updateWatchExpr:
-      'OLD.state IS NOT NEW.state OR OLD.resolution IS NOT NEW.resolution OR OLD.ending IS NOT NEW.ending OR OLD.request_id IS NOT NEW.request_id',
-    guardInsert: true,
-    forbidDelete: true,
-  },
-  {
-    object: 'Turn',
-    table: 'control_turns',
-    pk: 'id',
-    stateExpr: (r) => `${r}.status`,
-    updateWatchExpr: 'OLD.status IS NOT NEW.status OR OLD.id IS NOT NEW.id',
-    guardInsert: true,
-    forbidDelete: true,
-  },
-  {
-    object: 'Workspace',
-    table: 'workspace_registry',
-    pk: 'workspace_id',
-    stateExpr: (r) =>
-      `CASE ${r}.lifecycle_state WHEN 'active' THEN 'Active' WHEN 'restoring' THEN 'Restoring' WHEN 'archiving' THEN 'Archiving' WHEN 'archived' THEN 'Archived' WHEN 'deleted' THEN 'Deleted' ELSE ${r}.lifecycle_state END`,
-    updateWatchExpr:
-      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.workspace_id IS NOT NEW.workspace_id',
-    guardInsert: true,
-    forbidDelete: false,
-  },
-  {
-    object: 'Host',
-    table: 'nanohost_runtime_targets',
-    pk: 'target_id',
-    stateExpr: (r) => `${r}.lifecycle_state`,
-    updateWatchExpr:
-      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.target_id IS NOT NEW.target_id',
-    guardInsert: true,
-    forbidDelete: false,
-  },
-  {
-    object: 'Sandbox',
-    table: 'sandbox_runtime_records',
-    pk: 'sandbox_runtime_id',
-    stateExpr: (r) =>
-      `CASE ${r}.lifecycle_state WHEN 'allocating' THEN 'Allocating' WHEN 'ready' THEN 'Ready' WHEN 'in_use' THEN 'InUse' WHEN 'stopping' THEN 'Stopping' WHEN 'lost' THEN 'Lost' WHEN 'stopped' THEN 'Stopped' ELSE ${r}.lifecycle_state END`,
-    updateWatchExpr:
-      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.sandbox_runtime_id IS NOT NEW.sandbox_runtime_id',
-    guardInsert: true,
-    forbidDelete: false,
-  },
-  {
-    object: 'SandboxParticipant',
-    table: 'sandbox_participants',
-    pk: 'participant_id',
-    stateExpr: (r) =>
-      `CASE ${r}.state WHEN 'claimed' THEN 'Claimed' WHEN 'closing' THEN 'Closing' WHEN 'disposed' THEN 'Disposed' ELSE ${r}.state END`,
-    updateWatchExpr: 'OLD.state IS NOT NEW.state OR OLD.participant_id IS NOT NEW.participant_id',
-    guardInsert: true,
-    forbidDelete: false,
-  },
-  {
-    object: 'Volume',
-    table: 'worker_storage_bindings',
-    pk: 'storage_ref',
-    stateExpr: (r) =>
-      `CASE ${r}.state WHEN 'ready' THEN 'Ready' WHEN 'attached' THEN 'Attached' WHEN 'deleting' THEN 'Deleting' WHEN 'deleted' THEN 'Deleted' WHEN 'lost' THEN 'Lost' ELSE ${r}.state END`,
-    updateWatchExpr: 'OLD.state IS NOT NEW.state OR OLD.storage_ref IS NOT NEW.storage_ref',
-    guardInsert: true,
-    forbidDelete: false,
-  },
-];
-
-/**
- * Closed set of lifecycle objects that have enforceable SQLite subject guards installed.
- * Lifecycle objects outside this set (e.g. Goal, Task, Agent until their owners migrate) are
- * refused at both registration and invocation time — never certified by mutation counts alone.
- */
-const GUARDED_LIFECYCLE_OBJECTS: ReadonlySet<CoreObjectName> = new Set<CoreObjectName>([
-  ...LIFECYCLE_TABLE_GUARDS.map((spec) => spec.object),
-  'Item',
+export const PROTECTED_LIFECYCLE_TABLES: readonly string[] = Object.freeze([
+  'pending_requests',
+  'control_turns',
+  'control_product_entries',
+  'workspace_registry',
+  'nanohost_runtime_targets',
+  'sandbox_runtime_records',
+  'sandbox_participants',
+  'worker_storage_bindings',
+  'goals',
+  'goal_card_tasks',
+  'control_threads',
+  'lifecycle_original_commits',
+  'idempotency_requests',
+  'receipt_prune_horizon',
 ]);
 
-/** Internal Database helper: reports whether `object` has an enforceable subject guard binding. */
-export function hasEnforceableLifecycleGuard(object: CoreObjectName): boolean {
-  return GUARDED_LIFECYCLE_OBJECTS.has(object);
-}
+const PROTECTED_LIFECYCLE_TABLE_SET: ReadonlySet<string> = new Set(PROTECTED_LIFECYCLE_TABLES);
 
-function itemJsonStatusToCanonicalState(jsonExpr: string): string {
-  return `CASE json_extract(${jsonExpr}, '$.status') WHEN 'in_progress' THEN 'Open' WHEN 'open' THEN 'Open' WHEN 'streaming' THEN 'Open' WHEN 'completed' THEN 'Complete' WHEN 'complete' THEN 'Complete' WHEN 'failed' THEN 'Incomplete' WHEN 'declined' THEN 'Incomplete' WHEN 'incomplete' THEN 'Incomplete' WHEN 'cancelled' THEN 'Incomplete' ELSE NULL END`;
+function normalizeTriggerSql(sql: string): string {
+  return sql.replace(/[`"]/g, '').replace(/\s+/g, ' ').replace(/;\s*$/, '').trim();
 }
 
 /**
- * Installs append-only logical prior/current revision triggers on `control_product_entries` for
- * `Item` (`kind = 'item'`). Preserves append-only history, permits legitimate first-revision
- * creation (including instant completed request Items) through `runObjectFactWrite(create)`,
- * enforces `runLifecycleTransition` (`I1`/`I2`) on state-changing revision inserts, enforces
- * `runObjectFactWrite(fact)` on same-state appends (`Open`/`Incomplete`), and blocks any mutation
- * of terminal `Complete` Items, in-place payload updates, `is_current` reversion, or deletes.
+ * Audited main-schema maintenance triggers permitted on protected tables (CR-LIFECYCLE-ENF-1222 Cut 2).
+ * Verified by BOTH `(table, name)` AND exact normalized SQL definition; any unknown or tampered
+ * main trigger attached to a protected table fails closed on connection admission.
  */
-function installAppendOnlyItemGuards(sqlite: Database.Database): void {
-  const newItemState = itemJsonStatusToCanonicalState('NEW.content_json');
-  const newItemMetaState = itemJsonStatusToCanonicalState('NEW.read_metadata_json');
-  const priorCurrentState = `(SELECT ${itemJsonStatusToCanonicalState('e.content_json')} FROM control_product_entries e WHERE e.kind = 'item' AND e.id = NEW.id AND e.is_current = 1)`;
-  const priorBeforeNewState = `(SELECT ${itemJsonStatusToCanonicalState('e.content_json')} FROM control_product_entries e WHERE e.kind = 'item' AND e.id = NEW.id AND e.revision < NEW.revision ORDER BY e.revision DESC LIMIT 1)`;
-  const priorMaxRev = `(SELECT MAX(e.revision) FROM control_product_entries e WHERE e.kind = 'item' AND e.id = NEW.id)`;
-  const priorCurrentRev = `(SELECT e.revision FROM control_product_entries e WHERE e.kind = 'item' AND e.id = NEW.id AND e.is_current = 1)`;
-  const priorCurrentTurn = `(SELECT e.turn_id FROM control_product_entries e WHERE e.kind = 'item' AND e.id = NEW.id AND e.is_current = 1)`;
+const AUDITED_PROTECTED_MAIN_TRIGGERS: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
+  [
+    'control_product_entries',
+    new Map([
+      [
+        'control_product_read_index_insert',
+        normalizeTriggerSql(
+          `CREATE TRIGGER control_product_read_index_insert AFTER INSERT ON control_product_entries BEGIN
+             UPDATE control_product_entries SET is_current=0 WHERE kind=NEW.kind AND id=NEW.id AND is_current=1;
+             UPDATE control_product_entries SET is_current=1,
+               turn_admission_order=(SELECT admission_order FROM control_turns WHERE id=NEW.turn_id),
+               item_order=(SELECT sequence FROM control_product_entries WHERE kind=NEW.kind AND id=NEW.id AND revision=1)
+               WHERE rowid=NEW.rowid;
+           END`
+        ),
+      ],
+    ]),
+  ],
+  [
+    'control_turns',
+    new Map([
+      [
+        'control_turns_assign_admission_order',
+        normalizeTriggerSql(
+          `CREATE TRIGGER control_turns_assign_admission_order AFTER INSERT ON control_turns
+           WHEN NEW.admission_order = 0
+           BEGIN
+             UPDATE control_turns SET admission_order = (SELECT max(admission_order) + 1 FROM control_turns) WHERE id = NEW.id;
+           END`
+        ),
+      ],
+      [
+        'control_turns_keep_admission_order',
+        normalizeTriggerSql(
+          `CREATE TRIGGER control_turns_keep_admission_order BEFORE UPDATE OF admission_order ON control_turns
+           WHEN OLD.admission_order > 0 AND NEW.admission_order != OLD.admission_order
+           BEGIN
+             SELECT RAISE(ABORT, 'Turn admission order is immutable');
+           END`
+        ),
+      ],
+      [
+        'control_turns_read_order_delete',
+        normalizeTriggerSql(
+          `CREATE TRIGGER control_turns_read_order_delete AFTER DELETE ON control_turns BEGIN
+             UPDATE control_turns SET thread_read_order=thread_read_order-1 WHERE thread_id=OLD.thread_id AND thread_read_order>OLD.thread_read_order;
+           END`
+        ),
+      ],
+      [
+        'control_turns_read_order_insert',
+        normalizeTriggerSql(
+          `CREATE TRIGGER control_turns_read_order_insert AFTER INSERT ON control_turns BEGIN
+             UPDATE control_turns SET thread_read_order=(SELECT coalesce(max(thread_read_order),0)+1 FROM control_turns WHERE thread_id=NEW.thread_id AND id<>NEW.id) WHERE id=NEW.id;
+           END`
+        ),
+      ],
+    ]),
+  ],
+  [
+    'pending_requests',
+    new Map([
+      [
+        'pending_requests_goal_scope_insert',
+        normalizeTriggerSql(
+          `CREATE TRIGGER pending_requests_goal_scope_insert AFTER INSERT ON pending_requests BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=NEW.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=NEW.thread_id LIMIT 1) WHERE request_id=NEW.request_id;
+           END`
+        ),
+      ],
+      [
+        'pending_requests_goal_scope_update',
+        normalizeTriggerSql(
+          `CREATE TRIGGER pending_requests_goal_scope_update AFTER UPDATE OF thread_id ON pending_requests BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=NEW.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=NEW.thread_id LIMIT 1) WHERE request_id=NEW.request_id;
+           END`
+        ),
+      ],
+    ]),
+  ],
+  [
+    'goals',
+    new Map([
+      [
+        'goals_attention_scope_delete',
+        normalizeTriggerSql(
+          `CREATE TRIGGER goals_attention_scope_delete AFTER DELETE ON goals BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=pending_requests.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=pending_requests.thread_id LIMIT 1) WHERE thread_id=OLD.thread_id;
+             UPDATE artifact_reviews SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=artifact_reviews.source_thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=artifact_reviews.source_thread_id LIMIT 1) WHERE source_thread_id=OLD.thread_id;
+           END`
+        ),
+      ],
+      [
+        'goals_attention_scope_insert',
+        normalizeTriggerSql(
+          `CREATE TRIGGER goals_attention_scope_insert AFTER INSERT ON goals BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=pending_requests.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=pending_requests.thread_id LIMIT 1) WHERE thread_id=NEW.thread_id;
+             UPDATE artifact_reviews SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=artifact_reviews.source_thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=artifact_reviews.source_thread_id LIMIT 1) WHERE source_thread_id=NEW.thread_id;
+           END`
+        ),
+      ],
+    ]),
+  ],
+  [
+    'goal_card_tasks',
+    new Map([
+      [
+        'goal_card_tasks_attention_scope_delete',
+        normalizeTriggerSql(
+          `CREATE TRIGGER goal_card_tasks_attention_scope_delete AFTER DELETE ON goal_card_tasks BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=pending_requests.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=pending_requests.thread_id LIMIT 1) WHERE thread_id=OLD.thread_id;
+             UPDATE artifact_reviews SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=artifact_reviews.source_thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=artifact_reviews.source_thread_id LIMIT 1) WHERE source_thread_id=OLD.thread_id;
+           END`
+        ),
+      ],
+      [
+        'goal_card_tasks_attention_scope_insert',
+        normalizeTriggerSql(
+          `CREATE TRIGGER goal_card_tasks_attention_scope_insert AFTER INSERT ON goal_card_tasks BEGIN
+             UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=pending_requests.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=pending_requests.thread_id LIMIT 1) WHERE thread_id=NEW.thread_id;
+             UPDATE artifact_reviews SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=artifact_reviews.source_thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=artifact_reviews.source_thread_id LIMIT 1) WHERE source_thread_id=NEW.thread_id;
+           END`
+        ),
+      ],
+    ]),
+  ],
+]);
 
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ins_item_valid
-     BEFORE INSERT ON "control_product_entries"
-     WHEN NEW.kind = 'item'
-       AND (
-         (${newItemState}) IS NULL
-         OR (
-           NEW.read_metadata_json IS NOT NULL
-           AND json_extract(NEW.read_metadata_json, '$.status') IS NOT NULL
-           AND (${newItemMetaState}) IS NOT (${newItemState})
-         )
-       )
-     BEGIN
-       SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:Item:invalid_state');
-     END`
-  );
-
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ins_item_create
-     BEFORE INSERT ON "control_product_entries"
-     WHEN NEW.kind = 'item'
-       AND NOT EXISTS (
-         SELECT 1 FROM control_product_entries
-         WHERE kind = 'item' AND id = NEW.id
-       )
-       AND (
-         NEW.revision != 1
-         OR NOT EXISTS (
-           SELECT 1 FROM temp._openkit_lifecycle_guard
-           WHERE object_name = 'Item'
-             AND mode = 'create'
-             AND subject_id = NEW.id
-             AND expected_to = (${newItemState})
-         )
-       )
-     BEGIN
-       SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:Item:unregistered_create');
-     END`
-  );
-
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ins_item_append
-     BEFORE INSERT ON "control_product_entries"
-     WHEN NEW.kind = 'item'
-       AND EXISTS (
-         SELECT 1 FROM control_product_entries
-         WHERE kind = 'item' AND id = NEW.id
-       )
-       AND (
-         (${priorCurrentRev}) IS NULL
-         OR (${priorCurrentRev}) != (${priorMaxRev})
-         OR NEW.revision <= (${priorMaxRev})
-         OR NEW.turn_id IS NOT (${priorCurrentTurn})
-         OR (${priorCurrentState}) IS NULL
-         OR (${priorCurrentState}) = 'Complete'
-         OR (
-           (${newItemState}) IS NOT (${priorCurrentState})
-           AND NOT EXISTS (
-             SELECT 1 FROM temp._openkit_lifecycle_guard
-             WHERE object_name = 'Item'
-               AND mode = 'transition'
-               AND subject_id = NEW.id
-               AND expected_from = (${priorCurrentState})
-               AND expected_to = (${newItemState})
-           )
-         )
-         OR (
-           (${newItemState}) = (${priorCurrentState})
-           AND NOT EXISTS (
-             SELECT 1 FROM temp._openkit_lifecycle_guard
-             WHERE object_name = 'Item'
-               AND mode = 'fact'
-               AND subject_id = NEW.id
-               AND expected_from = (${priorCurrentState})
-               AND expected_to = (${newItemState})
-           )
-         )
-       )
-     BEGIN
-       SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:Item:unregistered_transition');
-     END`
-  );
-
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ains_item
-     AFTER INSERT ON "control_product_entries"
-     WHEN NEW.kind = 'item'
-     BEGIN
-       UPDATE temp._openkit_lifecycle_guard
-       SET touched = touched + 1
-       WHERE object_name = 'Item'
-         AND subject_id = NEW.id
-         AND expected_to = (${newItemState})
-         AND (
-           (mode = 'create' AND (${priorBeforeNewState}) IS NULL)
-           OR (mode = 'transition' AND (${priorBeforeNewState}) IS NOT NULL AND expected_from = (${priorBeforeNewState}) AND expected_from IS NOT expected_to)
-           OR (mode = 'fact' AND (${priorBeforeNewState}) IS NOT NULL AND expected_from = (${priorBeforeNewState}) AND expected_from = expected_to)
-         );
-     END`
-  );
-
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_upd_item
-     BEFORE UPDATE ON "control_product_entries"
-     WHEN (OLD.kind = 'item' OR NEW.kind = 'item')
-       AND (
-         OLD.kind IS NOT NEW.kind
-         OR OLD.turn_id IS NOT NEW.turn_id
-         OR OLD.sequence IS NOT NEW.sequence
-         OR OLD.id IS NOT NEW.id
-         OR OLD.revision IS NOT NEW.revision
-         OR OLD.schema_version IS NOT NEW.schema_version
-         OR OLD.content_json IS NOT NEW.content_json
-         OR OLD.identity_json IS NOT NEW.identity_json
-         OR OLD.read_metadata_json IS NOT NEW.read_metadata_json
-         OR (
-           NEW.is_current = 1
-           AND NEW.revision < (
-             SELECT MAX(e.revision) FROM control_product_entries e
-             WHERE e.kind = 'item' AND e.id = NEW.id
-           )
-         )
-         OR (
-           OLD.is_current = 1
-           AND NEW.is_current = 0
-           AND OLD.revision = (
-             SELECT MAX(e.revision) FROM control_product_entries e
-             WHERE e.kind = 'item' AND e.id = OLD.id
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM temp._openkit_lifecycle_guard
-             WHERE object_name = 'Item'
-               AND mode = 'create'
-               AND subject_id = OLD.id
-           )
-         )
-       )
-     BEGIN
-       SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:Item:append_only_immutable');
-     END`
-  );
-
-  sqlite.exec(
-    `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_del_item
-     BEFORE DELETE ON "control_product_entries"
-     WHEN OLD.kind = 'item'
-     BEGIN
-       SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:Item:delete_forbidden');
-     END`
-  );
+/** Audits every `main` trigger attached to a protected table against the reviewed baseline definitions. */
+function auditProtectedMainTriggers(sqlite: Database.Database): void {
+  const triggers = sqlite
+    .prepare(`SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'`)
+    .all() as Array<{
+    readonly name: string;
+    readonly tbl_name: string;
+    readonly sql: string | null;
+  }>;
+  for (const trigger of triggers) {
+    if (!PROTECTED_LIFECYCLE_TABLE_SET.has(trigger.tbl_name)) continue;
+    const expectedByName = AUDITED_PROTECTED_MAIN_TRIGGERS.get(trigger.tbl_name);
+    const expectedSql = expectedByName?.get(trigger.name);
+    if (!expectedSql || !trigger.sql || normalizeTriggerSql(trigger.sql) !== expectedSql) {
+      throw new ControlStoreWorkerError('integrity', 'not-committed');
+    }
+  }
 }
 
-function installLifecycleTempGuards(sqlite: Database.Database): ReadonlySet<CoreObjectName> {
-  sqlite.exec(
-    `CREATE TEMP TABLE IF NOT EXISTS _openkit_lifecycle_guard (
-       guard_id INTEGER PRIMARY KEY AUTOINCREMENT,
-       object_name TEXT NOT NULL,
-       subject_id TEXT NOT NULL,
-       expected_from TEXT,
-       expected_to TEXT NOT NULL,
-       mode TEXT NOT NULL CHECK (mode IN ('create', 'transition', 'fact')),
-       touched INTEGER NOT NULL DEFAULT 0
-     )`
+/**
+ * Installs ONE blanket mechanical write barrier on all existing protected `main` tables
+ * (CR-LIFECYCLE-ENF-1222 Cuts 1 & 2).
+ *
+ * Registers a connection-private, non-deterministic read-only SQLite scalar function
+ * `_openkit_lp_allow(table, action)` backed by closure-private permit state that SQL cannot set.
+ * Default closed (`null` -> `0`). Every `BEFORE INSERT`, `BEFORE UPDATE`, and `BEFORE DELETE` on a
+ * protected table aborts before conflict resolution unless the runner explicitly opened the exact
+ * `(table, action)` permit around ONE fixed runner statement. `DELETE` is never permitted.
+ */
+function installConnectionLifecycleBarrier(sqlite: Database.Database): ConnectionBarrier {
+  auditProtectedMainTriggers(sqlite);
+
+  let activePermits: readonly RunnerWritePermit[] | null = null;
+  sqlite.function(
+    '_openkit_lp_allow',
+    { deterministic: false, varargs: false },
+    (table: unknown, action: unknown): number => {
+      if (activePermits === null) return 0;
+      if (typeof table !== 'string' || typeof action !== 'string') return 0;
+      if (action !== 'INSERT' && action !== 'UPDATE') return 0;
+      for (const permit of activePermits) {
+        if (permit.table === table && permit.action === action) {
+          return 1;
+        }
+      }
+      return 0;
+    }
   );
+
   const existingTables = new Set(
     (
       sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{
@@ -433,92 +368,43 @@ function installLifecycleTempGuards(sqlite: Database.Database): ReadonlySet<Core
       }>
     ).map((r) => r.name)
   );
-  const guarded = new Set<CoreObjectName>();
-  for (const spec of LIFECYCLE_TABLE_GUARDS) {
-    if (!existingTables.has(spec.table)) continue;
-    guarded.add(spec.object);
-    const oldState = spec.stateExpr('OLD');
-    const newState = spec.stateExpr('NEW');
-    const updateWhen =
-      spec.updateWatchExpr ??
-      `((${oldState}) IS NOT (${newState}) OR OLD.${spec.pk} IS NOT NEW.${spec.pk})`;
-
-    if (spec.guardInsert) {
-      sqlite.exec(
-        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ins_${spec.table}
-         BEFORE INSERT ON "${spec.table}"
-         WHEN NOT EXISTS (
-           SELECT 1 FROM temp._openkit_lifecycle_guard
-           WHERE object_name = '${spec.object}'
-             AND mode = 'create'
-             AND subject_id = NEW."${spec.pk}"
-             AND expected_to = (${newState})
-         )
-         BEGIN
-           SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:unregistered_create');
-         END`
-      );
-      sqlite.exec(
-        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ains_${spec.table}
-         AFTER INSERT ON "${spec.table}"
-         BEGIN
-           UPDATE temp._openkit_lifecycle_guard
-           SET touched = touched + 1
-           WHERE object_name = '${spec.object}'
-             AND mode = 'create'
-             AND subject_id = NEW."${spec.pk}"
-             AND expected_to = (${newState});
-         END`
-      );
-    }
-
+  const protectedTables = new Set<string>();
+  for (const table of PROTECTED_LIFECYCLE_TABLES) {
+    if (!existingTables.has(table)) continue;
+    protectedTables.add(table);
     sqlite.exec(
-      `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_upd_${spec.table}
-       BEFORE UPDATE ON "${spec.table}"
-       WHEN (${updateWhen})
-         AND NOT EXISTS (
-           SELECT 1 FROM temp._openkit_lifecycle_guard
-           WHERE object_name = '${spec.object}'
-             AND mode = 'transition'
-             AND subject_id = OLD."${spec.pk}"
-             AND subject_id = NEW."${spec.pk}"
-             AND expected_from = (${oldState})
-             AND expected_to = (${newState})
-         )
+      `CREATE TEMP TRIGGER IF NOT EXISTS "_openkit_lp_ins_${table}"
+       BEFORE INSERT ON main."${table}"
+       WHEN _openkit_lp_allow('${table}', 'INSERT') != 1
        BEGIN
-         SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:unregistered_transition');
+         SELECT RAISE(ABORT, 'LIFECYCLE_BARRIER:${table}:INSERT');
        END`
     );
     sqlite.exec(
-      `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_aupd_${spec.table}
-       AFTER UPDATE ON "${spec.table}"
-       WHEN (${updateWhen})
+      `CREATE TEMP TRIGGER IF NOT EXISTS "_openkit_lp_upd_${table}"
+       BEFORE UPDATE ON main."${table}"
+       WHEN _openkit_lp_allow('${table}', 'UPDATE') != 1
        BEGIN
-         UPDATE temp._openkit_lifecycle_guard
-         SET touched = touched + 1
-         WHERE object_name = '${spec.object}'
-           AND mode = 'transition'
-           AND subject_id = NEW."${spec.pk}"
-           AND expected_from = (${oldState})
-           AND expected_to = (${newState});
+         SELECT RAISE(ABORT, 'LIFECYCLE_BARRIER:${table}:UPDATE');
        END`
     );
+    sqlite.exec(
+      `CREATE TEMP TRIGGER IF NOT EXISTS "_openkit_lp_del_${table}"
+       BEFORE DELETE ON main."${table}"
+       WHEN _openkit_lp_allow('${table}', 'DELETE') != 1
+       BEGIN
+         SELECT RAISE(ABORT, 'LIFECYCLE_BARRIER:${table}:DELETE');
+       END`
+    );
+  }
 
-    if (spec.forbidDelete) {
-      sqlite.exec(
-        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_del_${spec.table}
-         BEFORE DELETE ON "${spec.table}"
-         BEGIN
-           SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:delete_forbidden');
-         END`
-      );
-    }
-  }
-  if (existingTables.has('control_product_entries')) {
-    installAppendOnlyItemGuards(sqlite);
-    guarded.add('Item');
-  }
-  return guarded;
+  return {
+    protectedTables,
+    getActivePermits: () => activePermits,
+    setActivePermits: (permits) => {
+      activePermits = permits;
+    },
+  };
 }
 
 /** Extracts the leading SQL keyword after skipping whitespace and SQL comments. */
@@ -609,13 +495,13 @@ function createReadOnlyView(state: InternalTxState): StorageReadTx {
 
 function createWriteTx(
   sqlite: Database.Database,
-  guardedObjects: ReadonlySet<CoreObjectName>,
+  barrier: ConnectionBarrier,
   binding?: StorageTxBinding
 ): { readonly tx: StorageWriteTx; readonly state: InternalTxState } {
   const state: InternalTxState = {
     sqlite,
     mode: 'write',
-    guardedObjects,
+    barrier,
     expired: false,
     aborted: false,
     mutationCount: 0,
@@ -644,7 +530,7 @@ function createWriteTx(
         }
         return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
       } catch (error) {
-        // Any statement failure (including SQLITE_CONSTRAINT_*, LIFECYCLE_GUARD aborts, syntax
+        // Any statement failure (including SQLITE_CONSTRAINT_*, LIFECYCLE_BARRIER aborts, syntax
         // errors, or forbidden commands) poisons the enclosing transaction immediately (A4).
         state.aborted = true;
         throw error;
@@ -662,7 +548,7 @@ function createReadTx(sqlite: Database.Database): {
   const state: InternalTxState = {
     sqlite,
     mode: 'read',
-    guardedObjects: new Set<CoreObjectName>(),
+    barrier: null,
     expired: false,
     aborted: false,
     mutationCount: 0,
@@ -752,81 +638,98 @@ export function asReadOnlyTx(tx: StorageWriteTx): StorageReadTx {
   return state.readOnlyView;
 }
 
-/**
- * Internal Database-only helper: reports whether `object` has active SQLite subject guard triggers
- * installed on `tx`'s live database connection (never true for unguarded objects or missing tables).
- */
-export function isLifecycleObjectGuardedOnTx(tx: StorageWriteTx, object: CoreObjectName): boolean {
-  const state = readInternalTxState(tx);
-  return state !== undefined && state.mode === 'write' && state.guardedObjects.has(object);
+function materializeSqlPrimitives(params: readonly SqlPrimitive[]): SqlPrimitive[] {
+  const out: SqlPrimitive[] = new Array(params.length);
+  for (let i = 0; i < params.length; i += 1) {
+    const value = params[i];
+    if (
+      value !== null &&
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'bigint' &&
+      !(value instanceof Uint8Array)
+    ) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    out[i] = value;
+  }
+  return out;
 }
 
 /**
- * Internal Database-only helper: acquires one connection-private SQLite TEMP guard row for a
- * verified lifecycle create, transition, or append-only fact write inside `runLifecycleTransition`
- * or `runObjectFactWrite`. Fails closed if `object` has no installed guard on this connection or
- * if an overlapping guard for `(object, subjectId)` is already active.
+ * Internal Database-only helper: reports whether `table` exists in `main` and is protected by the
+ * connection's blanket write barrier.
  */
-export function enterLifecycleGuard(
-  tx: StorageWriteTx,
-  guard: {
-    readonly object: CoreObjectName;
-    readonly subjectId: string;
-    readonly expectedFrom: string | null;
-    readonly expectedTo: string;
-    readonly mode: 'create' | 'transition' | 'fact';
-  }
-): { readonly guardId: number | bigint } {
+export function isProtectedTableOnTx(tx: StorageWriteTx, table: string): boolean {
   const state = readInternalTxState(tx);
-  if (!state || state.mode !== 'write') {
+  return (
+    state !== undefined &&
+    state.mode === 'write' &&
+    state.barrier !== null &&
+    state.barrier.protectedTables.has(table)
+  );
+}
+
+/**
+ * Internal Database-only helper (CR-LIFECYCLE-ENF-1222 Cut 2): executes ONE fixed runner-generated
+ * protected DML statement with already-materialized primitive parameters.
+ *
+ * Sets the narrow `(table, action)` connection-private permit ONLY around that single `stmt.run`,
+ * with ZERO owner callbacks or SQL inside, and unconditionally clears the permit in `finally`.
+ * Never grants `DELETE`. Never exposed on `StorageWriteTx` or any port outside `Database`.
+ */
+export function executeRunnerStatement(
+  tx: StorageWriteTx,
+  permits: readonly RunnerWritePermit[],
+  sql: string,
+  params: readonly SqlPrimitive[]
+): StorageStatementRunResult {
+  const state = readInternalTxState(tx);
+  if (!state || state.mode !== 'write' || !state.barrier) {
     throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
   assertTxStateAlive(state);
-  if (!state.guardedObjects.has(guard.object)) {
+  if (state.barrier.getActivePermits() !== null) {
+    state.aborted = true;
     throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
-  if (
-    (guard.mode === 'create' && guard.expectedFrom !== null) ||
-    (guard.mode === 'transition' &&
-      (guard.expectedFrom === null || guard.expectedFrom === guard.expectedTo)) ||
-    (guard.mode === 'fact' &&
-      (guard.expectedFrom === null || guard.expectedFrom !== guard.expectedTo))
-  ) {
+  if (!Array.isArray(permits) || permits.length === 0) {
+    state.aborted = true;
     throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
-  const active = state.sqlite
-    .prepare(
-      `SELECT 1 FROM temp._openkit_lifecycle_guard
-       WHERE object_name = ? AND subject_id = ? LIMIT 1`
-    )
-    .get(guard.object, guard.subjectId);
-  if (active !== undefined) {
-    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  for (const permit of permits) {
+    if (
+      (permit.action !== 'INSERT' && permit.action !== 'UPDATE') ||
+      !state.barrier.protectedTables.has(permit.table)
+    ) {
+      state.aborted = true;
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
   }
-  const info = state.sqlite
-    .prepare(
-      `INSERT INTO temp._openkit_lifecycle_guard (
-         object_name, subject_id, expected_from, expected_to, mode, touched
-       ) VALUES (?, ?, ?, ?, ?, 0)`
-    )
-    .run(guard.object, guard.subjectId, guard.expectedFrom, guard.expectedTo, guard.mode);
-  return { guardId: info.lastInsertRowid };
-}
-
-/**
- * Internal Database-only helper: reads the actual SQLite trigger-verified `touched` count for a
- * lifecycle guard row and removes the guard row cleanly.
- */
-export function exitLifecycleGuard(tx: StorageWriteTx, guardId: number | bigint): number {
-  const state = readInternalTxState(tx);
-  if (!state || state.mode !== 'write' || !state.sqlite.open || !state.sqlite.inTransaction) {
-    return 0;
+  const materialized = materializeSqlPrimitives(params);
+  try {
+    const stmt = state.sqlite.prepare(sql);
+    state.barrier.setActivePermits(permits);
+    let info: Database.RunResult;
+    try {
+      info = stmt.run(...materialized);
+    } finally {
+      state.barrier.setActivePermits(null);
+    }
+    state.mutationCount += info.changes;
+    if (!state.sqlite.inTransaction) {
+      state.aborted = true;
+      state.expired = true;
+      throw new ControlStoreWorkerError('sql-failed', 'not-committed');
+    }
+    return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+  } catch (error) {
+    state.aborted = true;
+    throw error;
   }
-  const row = state.sqlite
-    .prepare(`SELECT touched FROM temp._openkit_lifecycle_guard WHERE guard_id = ?`)
-    .get(guardId) as { readonly touched: number } | undefined;
-  state.sqlite.prepare(`DELETE FROM temp._openkit_lifecycle_guard WHERE guard_id = ?`).run(guardId);
-  return row?.touched ?? 0;
 }
 
 /** Options bounding one synchronous single-file write transaction inside `ControlStore.write`. */
@@ -891,7 +794,7 @@ export class ControlStore {
   private completeCheckpointAt: number | null = null;
   private successfulCommitMs = 0;
   private uncheckpointedSince: number | null = null;
-  private guardedObjects: ReadonlySet<CoreObjectName> | undefined;
+  private barrier: ConnectionBarrier | undefined;
 
   constructor(
     private readonly sqlite: Database.Database,
@@ -977,9 +880,9 @@ export class ControlStore {
       ? Math.max(0, Math.floor(clampRemainingMs(deadline, localLockCapMs)))
       : Math.max(0, Math.floor(localLockCapMs));
     const previousBusyTimeout = this.sqlite.pragma('busy_timeout', { simple: true }) as number;
-    this.guardedObjects ??= installLifecycleTempGuards(this.sqlite);
+    this.barrier ??= installConnectionLifecycleBarrier(this.sqlite);
 
-    const { tx, state } = createWriteTx(this.sqlite, this.guardedObjects, binding);
+    const { tx, state } = createWriteTx(this.sqlite, this.barrier, binding);
     let enteredTx = false;
     let enteredCommit = false;
     this.active = true;
@@ -994,10 +897,7 @@ export class ControlStore {
       if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      const leakedGuards = this.sqlite
-        .prepare(`SELECT COUNT(*) AS count FROM temp._openkit_lifecycle_guard`)
-        .get() as { readonly count: number };
-      if (leakedGuards.count !== 0) {
+      if (this.barrier.getActivePermits() !== null) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
 

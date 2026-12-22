@@ -18,7 +18,7 @@ import {
   type ControlStoreWriteOptions,
   controlStoreDriverFailure,
   controlStoreFor,
-  hasEnforceableLifecycleGuard,
+  executeRunnerStatement,
   markStorageTxAborted,
   type RejectAsync,
   type StorageReadTx,
@@ -27,6 +27,7 @@ import {
 } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
+import { hasLifecycleObjectBinding } from './lifecycle-commit-p03.js';
 import { APPROVED_STORAGE_REFUSALS, type ApprovedStorageRefusalCode } from './storage-refusals.js';
 
 export type { StorageReadTx, StorageWriteTx, SyncValue };
@@ -491,9 +492,9 @@ export function defineOwnerStorageOperations<
               `Storage write "${spec.op}" owned by ${owner} cannot declare lifecycle object "${object}" (owned by ${contract.ownerModule}).`
             );
           }
-          if (contract.states.length > 0 && !hasEnforceableLifecycleGuard(object)) {
+          if (contract.states.length > 0 && !hasLifecycleObjectBinding(object)) {
             throw new Error(
-              `Storage write "${spec.op}" cannot declare lifecycle object "${object}" without an enforceable subject guard.`
+              `Storage write "${spec.op}" cannot declare lifecycle object "${object}" without an enforceable subject binding.`
             );
           }
         }
@@ -1038,39 +1039,47 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         const expiresAt = new Date(nowMs + derived.ttlMs).toISOString();
         let writtenChanges: number;
         if (existing) {
-          // Expired receipt with verified absence of prior effect: replace closed metadata row.
-          writtenChanges = tx.run(
-            `UPDATE idempotency_requests
+          // Expired receipt with verified absence of prior effect: replace closed metadata row via runner permit.
+          writtenChanges = executeRunnerStatement(
+            tx,
+            [{ table: 'idempotency_requests', action: 'UPDATE' }],
+            `UPDATE OR ABORT idempotency_requests
              SET command_name = ?, request_id = ?, scope_json = ?, input_hash = ?,
                  response_kind = ?, response_id = ?, response_json = NULL,
                  created_at = ?, expires_at = ?, schema_version = 1
              WHERE request_key = ?`,
-            derived.commandName,
-            derived.requestId,
-            derived.scopeJson,
-            derived.inputHash,
-            derived.responseKind,
-            derived.responseId,
-            now,
-            expiresAt,
-            derived.requestKey
+            [
+              derived.commandName,
+              derived.requestId,
+              derived.scopeJson,
+              derived.inputHash,
+              derived.responseKind,
+              derived.responseId,
+              now,
+              expiresAt,
+              derived.requestKey,
+            ]
           ).changes;
         } else {
           // Store ONLY closed receipt metadata (`response_json = NULL`); never raw snapshots or secrets.
-          writtenChanges = tx.run(
-            `INSERT INTO idempotency_requests (
+          writtenChanges = executeRunnerStatement(
+            tx,
+            [{ table: 'idempotency_requests', action: 'INSERT' }],
+            `INSERT OR ABORT INTO idempotency_requests (
                request_key, command_name, request_id, scope_json, input_hash,
                response_kind, response_id, response_json, created_at, expires_at, schema_version
              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
-            derived.requestKey,
-            derived.commandName,
-            derived.requestId,
-            derived.scopeJson,
-            derived.inputHash,
-            derived.responseKind,
-            derived.responseId,
-            now,
-            expiresAt
+            [
+              derived.requestKey,
+              derived.commandName,
+              derived.requestId,
+              derived.scopeJson,
+              derived.inputHash,
+              derived.responseKind,
+              derived.responseId,
+              now,
+              expiresAt,
+            ]
           ).changes;
         }
         if (writtenChanges !== 1) {
@@ -1276,18 +1285,18 @@ export function serializeStorageError(
       ...(safeDiag ? { diagnostic: safeDiag } : {}),
     };
   }
-  // Map SQLite lifecycle-guard aborts and raw driver/unexpected errors strictly to closed worker codes.
+  // Map SQLite lifecycle-barrier aborts and raw driver/unexpected errors strictly to closed worker codes.
   if (
     error instanceof Error &&
     typeof error.message === 'string' &&
-    error.message.startsWith('LIFECYCLE_GUARD:')
+    (error.message.startsWith('LIFECYCLE_BARRIER:') || error.message.startsWith('LIFECYCLE_GUARD:'))
   ) {
     return {
       kind: 'ControlStoreWorkerError',
       code: 'constraint',
       commit: 'not-committed',
       message: 'Control database writer operation failed.',
-      diagnostic: safeDiag ?? { check: 'lifecycle-guard', stage: 'apply' },
+      diagnostic: safeDiag ?? { check: 'lifecycle-barrier', stage: 'apply' },
     };
   }
   const driverCode = controlStoreDriverFailure(error);
