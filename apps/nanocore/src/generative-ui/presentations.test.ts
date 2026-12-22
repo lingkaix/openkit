@@ -8,6 +8,7 @@ import {
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { projectOperationError } from '../operation-error.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
@@ -102,6 +103,15 @@ beforeEach(async () => {
   };
 });
 afterEach(() => fixture.close());
+
+it('A-GEN-12: malformed producer messages project a public 400 before any Items are written', async () => {
+  const malformed = { ...input, messages: [{ invalid: true }, {}] };
+  const result = await operations['generative-ui.publish'](malformed, context).catch(
+    projectOperationError
+  );
+  expect(result).toMatchObject({ code: 'validation_failed', status: 400 });
+  expect(await listThreadItems(history(), input.threadId)).toEqual([]);
+});
 
 it('A-GEN-12/13: one request names the committed presentation and its reference on replay', async () => {
   const result = await operations['generative-ui.publish'](input, context);

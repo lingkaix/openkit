@@ -13,12 +13,29 @@ import { lightAppTarget, workspaceTarget } from '../storage/workspace-target.js'
 import { boundedKernelResponse, unavailableCatalogItem } from './app-model.js';
 import { appInventoryOperations, kernelOperations, type Sender } from './app-operations.js';
 
+import { KernelCommandError } from './errors.js';
 import { withSnapshot } from './schema-update.js';
 import type { SnapshotProof } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
 
 const apps = appInventoryOperations.ops;
 const operations = kernelOperations.ops;
+
+/** Classify local validation just as the registered worker does, without disclosing submitted values. */
+export function validateKernelInput<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (!(error instanceof KernelCommandError)) throw error;
+    throw new OperationError(
+      error.code,
+      error.code === 'limit_exceeded'
+        ? 'Light App limit exceeded.'
+        : 'Invalid Light App or presentation input.',
+      error.status
+    );
+  }
+}
 
 export function appSender(context: AdmittedOperationContext): Sender {
   const source =
@@ -208,13 +225,15 @@ export function createKernelOperations(dataRoot: string) {
         items.push(item);
       }
       await context.recheckAdmission?.();
-      return boundedKernelResponse({
-        items,
-        page,
-        perPage,
-        totalItems,
-        totalPages: Math.ceil(totalItems / perPage),
-      });
+      return validateKernelInput(() =>
+        boundedKernelResponse({
+          items,
+          page,
+          perPage,
+          totalItems,
+          totalPages: Math.ceil(totalItems / perPage),
+        })
+      );
     },
     'kernel.apps.get': (input, context) => inspect(scope(input.workspaceId, context), input.appId),
     'kernel.apps.retire': async (input, context) =>

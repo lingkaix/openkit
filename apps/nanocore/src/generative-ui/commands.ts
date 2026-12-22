@@ -11,7 +11,11 @@ import {
   type LightAppAdmittedField,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { appSender, type createKernelOperations } from '../generative-kernel/commands.js';
+import {
+  appSender,
+  type createKernelOperations,
+  validateKernelInput,
+} from '../generative-kernel/commands.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -57,7 +61,7 @@ export function createPresentationOperations(
       throw new OperationError('schema_stale', 'The presentation source is not current.', 409);
     const collection = app.schema.collections.find((c) => c.id === collectionId);
     if (!collection) throw new OperationError('not_found', 'Source collection not found.', 404);
-    assertWriteForm(admitted, actions, source, collection.fields);
+    validateKernelInput(() => assertWriteForm(admitted, actions, source, collection.fields));
     const { items } = await kernel['kernel.records.list'](
       { workspaceId, appId, collection: collectionId, schemaRevision, ...query },
       context
@@ -66,7 +70,7 @@ export function createPresentationOperations(
     if (update && (items.length !== 1 || items[0]?.id !== update.recordId))
       throw new OperationError('conflict', 'The bound record is no longer in the source.', 409);
     const model = { records: items, schemaRevision };
-    assertExpandedSourceInstances(admitted.components, model);
+    validateKernelInput(() => assertExpandedSourceInstances(admitted.components, model));
     return model;
   }
   function result(p: GenerativePresentation, surfaceId: string, value: unknown) {
@@ -90,7 +94,7 @@ export function createPresentationOperations(
       throw new OperationError('not_found', 'Presentation not found.', 404);
     if (Buffer.byteLength(JSON.stringify(event)) > 64 * 1024)
       throw new OperationError('limit_exceeded', 'Action is too large.', 400);
-    return requireAction(p, event, kind);
+    return validateKernelInput(() => requireAction(p, event, kind));
   }
   return {
     'generative-ui.get': get,
@@ -104,7 +108,7 @@ export function createPresentationOperations(
     },
     'generative-ui.publish': async (input, context) => {
       const { workspaceId, source, actions } = input;
-      const admitted = admitProducerMessages(input);
+      const admitted = validateKernelInput(() => admitProducerMessages(input));
       const records =
         source.kind === 'kernel-records'
           ? (await observe(workspaceId, source, admitted, actions, context)).records
@@ -131,7 +135,9 @@ export function createPresentationOperations(
           observedAt: new Date().toISOString(),
           messages: p.messages.slice(2),
         };
-      const admitted = admitProducerMessages({ ...p, messages: p.messages.slice(0, 2) });
+      const admitted = validateKernelInput(() =>
+        admitProducerMessages({ ...p, messages: p.messages.slice(0, 2) })
+      );
       return result(
         p,
         input.action.surfaceId,
