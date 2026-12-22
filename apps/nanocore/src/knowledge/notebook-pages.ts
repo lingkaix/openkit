@@ -65,6 +65,8 @@ export interface NotebookPages {
   readonly revision: string;
   readonly knowledgeBaseId: string;
   readonly pageScopeId: string;
+  /** The exact scope schema of this revision. */
+  readonly scopeSchemaText: string;
   /** Who made this revision, from what. */
   readonly metadata: NotebookCommitMetadata;
   /** Every page except the ones for navigation. */
@@ -343,6 +345,7 @@ async function readCurrent(
     revision,
     knowledgeBaseId: head.knowledgeBaseId,
     pageScopeId,
+    scopeSchemaText,
     metadata,
     pages: all,
     overview,

@@ -3,6 +3,7 @@ import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-pa
 import { createKnowledgeQuestionOperations } from '../knowledge/knowledge-questions.js';
 import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retrieval.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
+import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -32,6 +33,10 @@ export function createKnowledgeModule(
       }),
       ...createKnowledgeQuestionOperations(services, gateway, turns),
       ...createKnowledgeRetrievalOperations({
+        dataRoot: services.dataRoot,
+        serverId: services.deploymentId,
+      }),
+      ...createKnowledgeUpkeepOperations({
         dataRoot: services.dataRoot,
         serverId: services.deploymentId,
       }),
