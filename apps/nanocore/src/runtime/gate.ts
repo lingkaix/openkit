@@ -19,6 +19,7 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
+  type StorageWriteContext,
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
@@ -33,6 +34,7 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import { endingFields } from './gate-outcomes.js';
 import {
   type GateItemStep,
   gateItemId,
@@ -1360,26 +1362,233 @@ export function preflightPendingRequest(input: {
  * Contains ZERO raw SQL writes to protected tables — all Gate, Turn, and Item writes execute
  * exclusively through `runObjectFactWrite` and `runLifecycleTransition`.
  */
+/** Lifecycle subjects of a write that raises a request. */
+export function gateCreationEffects(input: CreateGateInput): LifecycleEffect[] {
+  return [
+    { object: 'Gate', subjectKey: { requestId: input.requestId }, endsIn: ['Pending'] },
+    { object: 'Item', subjectKey: { id: input.requestItemId }, endsIn: ['Complete'] },
+    ...(input.blocking === false
+      ? []
+      : [
+          {
+            object: 'Turn' as const,
+            subjectKey: { id: input.raisingTurnId },
+            expectedVersion: input.expectedTurnRevision,
+            endsIn: ['Waiting'],
+          },
+        ]),
+  ];
+}
+
+/**
+ * Raises a request in the transaction of its cause: the Gate, its Item and, when it blocks, the Turn
+ * that waits. The operation that calls it declares `gateCreationEffects`.
+ */
+export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput): void {
+  const now = input.now ?? ctx.now;
+  assertSelectedGeneration(ctx.generation, input.expectedGeneration);
+  const { turn } = loadLiveParentTurn(
+    ctx.readTx,
+    input.workspaceId,
+    input.threadId,
+    input.raisingTurnId
+  );
+  const blocking = input.blocking !== false;
+  if (blocking && turn.status !== 'Running') {
+    throw new StorageOperationRefusalError('pending_request_parent_invalid', {
+      owner: 'History',
+      check: 'parent-turn-running',
+      stage: 'execute',
+    });
+  }
+  if (blocking && hasOpenItemOnTurn(ctx.readTx, turn.id)) {
+    // T4 guard (G-A5): zero Open Items may exist in the Turn when transitioning Running -> Waiting.
+    throw new StorageOperationRefusalError('pending_request_parent_invalid', {
+      owner: 'History',
+      check: 'turn-open-items',
+      stage: 'execute',
+    });
+  }
+  if (!blocking && turn.status !== 'Running' && turn.status !== 'Waiting') {
+    throw new StorageOperationRefusalError('pending_request_parent_invalid', {
+      owner: 'History',
+      check: 'parent-turn-active',
+      stage: 'execute',
+    });
+  }
+  const expiresAt = resolveClampedExpiresAt(now, input.expiresAt, turn.record_json);
+  const responsibleMembershipRevision = readActiveWorkspaceMemberRevision(
+    ctx.readTx,
+    input.workspaceId,
+    input.responsibleUserId
+  );
+  if (responsibleMembershipRevision === null) {
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+      owner: 'History',
+      check: 'responsible-member',
+      stage: 'execute',
+    });
+  }
+  const authContextJson = JSON.stringify({
+    expiresAt,
+    ...(input.policyVersionId && input.policyVersionId.trim().length > 0
+      ? { policyVersionId: input.policyVersionId }
+      : {}),
+    responsibleMembershipRevision,
+  });
+
+  try {
+    // Step 1: Birth Gate(Pending) exclusively through the shared runner.
+    const { record: createdRow } = runObjectFactWrite(ctx.tx, {
+      kind: 'create',
+      object: 'Gate',
+      ownerModule: 'History',
+      subjectKey: { requestId: input.requestId },
+      initialState: 'Pending',
+      originalKey: `gate:create:${input.requestId}`,
+      requestId: input.requestId,
+      committedAt: now,
+      decide: (readTx) => ({
+        authorized: hasLiveWorkspaceMemberAuthority(
+          readTx,
+          input.workspaceId,
+          input.responsibleUserId
+        ),
+        data: {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          raisingTurnId: input.raisingTurnId,
+          requestItemId: input.requestItemId,
+          kind: input.kind,
+          requesterKind: input.requesterKind,
+          agentId: input.agentId ?? null,
+          launchId: input.launchId ?? null,
+          responsibleUserId: input.responsibleUserId,
+          serverId: input.call?.serverId ?? null,
+          catalogRevision: input.call?.catalogRevision ?? null,
+          schemaSnapshotId: input.call?.schemaSnapshotId ?? null,
+          toolName: input.call?.toolName ?? input.toolName ?? null,
+          canonicalArgumentsJson: input.call?.canonicalArgumentsJson ?? null,
+          argumentsDigest: input.call?.argumentsDigest ?? null,
+          packageDigest: input.call?.packageDigest ?? null,
+          policyDecisionId: input.call?.policyDecisionId ?? null,
+          authorizationContextJson: authContextJson,
+          governedIntentJson: input.governedIntent ? JSON.stringify(input.governedIntent) : null,
+          questionsJson: input.questions ? JSON.stringify(input.questions) : null,
+          approvalKind: input.approval?.kind ?? null,
+          title: input.approval?.title ?? null,
+          description: input.approval?.description ?? null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      }),
+      intent: (row) => ({
+        requestId: row.request_id,
+        workspaceId: row.workspace_id,
+        threadId: row.thread_id,
+        raisingTurnId: row.raising_turn_id,
+        kind: row.kind,
+        expiresAt,
+        generation: ctx.generation,
+      }),
+    });
+
+    // Step 2 (A-PRT-55, T4): Append instant-Complete request Item via runner in same tx.
+    appendGateItem(
+      ctx.tx,
+      {
+        workspace_id: input.workspaceId,
+        thread_id: input.threadId,
+        raising_turn_id: input.raisingTurnId,
+      },
+      now,
+      input.requestItemId,
+      input.kind === 'approval'
+        ? {
+            type: 'approval-request',
+            approvalRequestId: input.requestId,
+            title: input.approval?.title ?? 'Approval required',
+            description: input.approval?.description ?? 'Approval required.',
+            kind: input.approval?.kind ?? 'permission',
+          }
+        : {
+            type: 'user-input-request',
+            responsibleUserId: input.responsibleUserId,
+            userInputRequestId: input.requestId,
+            prompt: promptOfQuestions(input.questions),
+            questions: input.questions ?? [],
+          }
+    );
+
+    // Step 3 (T4): Transition blocking parent Turn Running -> Waiting via runner in same tx.
+    if (blocking) {
+      runLifecycleTransition(ctx.tx, {
+        object: 'Turn',
+        ownerModule: 'History',
+        edgeId: 'T4',
+        subjectKey: { id: turn.id },
+        expectedVersion: input.expectedTurnRevision,
+        originalKey: `turn:T4:${input.raisingTurnId}:${input.requestId}`,
+        requestId: input.requestId,
+        committedAt: now,
+        decide: (readTx, currentTurn) => {
+          if (hasOpenItemOnTurn(readTx, currentTurn.id)) {
+            throw new StorageOperationRefusalError('pending_request_parent_invalid', {
+              owner: 'History',
+              check: 'turn-open-items',
+              stage: 'apply',
+            });
+          }
+          const nextRecord = parseTurnRecord(currentTurn);
+          const nowMs = parseIsoMs(now);
+          const deadlineMs =
+            typeof nextRecord.deadlineAt === 'string' ? parseIsoMs(nextRecord.deadlineAt) : null;
+          if (nowMs === null || (deadlineMs !== null && nowMs >= deadlineMs)) {
+            throw new StorageOperationRefusalError('pending_request_expired', {
+              owner: 'History',
+              check: 't4-turn-deadline',
+              stage: 'apply',
+            });
+          }
+          nextRecord.waitingGateId = input.requestId;
+          nextRecord.updatedAt = now;
+          return { authorized: true, patch: { record: nextRecord } };
+        },
+        intent: (_before, after) => ({
+          turnId: after.id,
+          waitingGateId: input.requestId,
+          revision: after.revision,
+        }),
+      });
+    }
+
+    // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
+    const record = rowToGateRecord(createdRow);
+    writeGateAuditInTx(ctx.tx, {
+      workspaceId: record.workspaceId,
+      threadId: record.threadId,
+      turnId: record.raisingTurnId,
+      itemId: record.requestItemId,
+      requestId: record.requestId,
+      actorKind: 'user',
+      actorId: record.responsibleUserId,
+      action: 'gate.create',
+      outcome: 'succeeded',
+      summary: `Created ${record.kind} gate ${record.requestId}.`,
+      now,
+    });
+  } catch (error) {
+    mapGateLifecycleError(error);
+  }
+}
+
 export const gateStorageOperations = defineOwnerStorageOperations('History', {
   create: {
     kind: 'write',
     op: 'gate.create',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
-    effects: (_ctx, input: CreateGateInput): LifecycleEffect[] => [
-      { object: 'Gate', subjectKey: { requestId: input.requestId }, endsIn: ['Pending'] },
-      { object: 'Item', subjectKey: { id: input.requestItemId }, endsIn: ['Complete'] },
-      ...(input.blocking === false
-        ? []
-        : [
-            {
-              object: 'Turn' as const,
-              subjectKey: { id: input.raisingTurnId },
-              expectedVersion: input.expectedTurnRevision,
-              endsIn: ['Waiting'],
-            },
-          ]),
-    ],
+    effects: (_ctx, input: CreateGateInput) => gateCreationEffects(input),
     validateInput: (payload: unknown): CreateGateInput => {
       const obj = assertObjectRecord(payload, 'CreateGateInput');
       assertNonEmptyString(obj.requestId, 'requestId');
@@ -1403,6 +1612,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         });
       }
       if (obj.call !== undefined) {
+        // Only an agent has a call that waits. Nobody would run one for a person or an Automation.
+        if (obj.requesterKind === 'person' || obj.requesterKind === 'automation') {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'History',
+            check: 'call-requester',
+            stage: 'validate',
+          });
+        }
         const callObj = assertObjectRecord(obj.call, 'call');
         validateCapturedCallTuple(
           assertNonEmptyString(callObj.serverId, 'call.serverId'),
@@ -1451,207 +1668,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         rowToGateRecord(selectGateRow(tx, input.requestId) as StoredGateRow),
     },
     receipt: { mode: 'none' },
-    handler: (ctx, input: CreateGateInput): void => {
-      const now = input.now ?? ctx.now;
-      assertSelectedGeneration(ctx.generation, input.expectedGeneration);
-      const { turn } = loadLiveParentTurn(
-        ctx.readTx,
-        input.workspaceId,
-        input.threadId,
-        input.raisingTurnId
-      );
-      const blocking = input.blocking !== false;
-      if (blocking && turn.status !== 'Running') {
-        throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-          owner: 'History',
-          check: 'parent-turn-running',
-          stage: 'execute',
-        });
-      }
-      if (blocking && hasOpenItemOnTurn(ctx.readTx, turn.id)) {
-        // T4 guard (G-A5): zero Open Items may exist in the Turn when transitioning Running -> Waiting.
-        throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-          owner: 'History',
-          check: 'turn-open-items',
-          stage: 'execute',
-        });
-      }
-      if (!blocking && turn.status !== 'Running' && turn.status !== 'Waiting') {
-        throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-          owner: 'History',
-          check: 'parent-turn-active',
-          stage: 'execute',
-        });
-      }
-      const expiresAt = resolveClampedExpiresAt(now, input.expiresAt, turn.record_json);
-      const responsibleMembershipRevision = readActiveWorkspaceMemberRevision(
-        ctx.readTx,
-        input.workspaceId,
-        input.responsibleUserId
-      );
-      if (responsibleMembershipRevision === null) {
-        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-          owner: 'History',
-          check: 'responsible-member',
-          stage: 'execute',
-        });
-      }
-      const authContextJson = JSON.stringify({
-        expiresAt,
-        ...(input.policyVersionId && input.policyVersionId.trim().length > 0
-          ? { policyVersionId: input.policyVersionId }
-          : {}),
-        responsibleMembershipRevision,
-      });
-
-      try {
-        // Step 1: Birth Gate(Pending) exclusively through the shared runner.
-        const { record: createdRow } = runObjectFactWrite(ctx.tx, {
-          kind: 'create',
-          object: 'Gate',
-          ownerModule: 'History',
-          subjectKey: { requestId: input.requestId },
-          initialState: 'Pending',
-          originalKey: `gate:create:${input.requestId}`,
-          requestId: input.requestId,
-          committedAt: now,
-          decide: (readTx) => ({
-            authorized: hasLiveWorkspaceMemberAuthority(
-              readTx,
-              input.workspaceId,
-              input.responsibleUserId
-            ),
-            data: {
-              workspaceId: input.workspaceId,
-              threadId: input.threadId,
-              raisingTurnId: input.raisingTurnId,
-              requestItemId: input.requestItemId,
-              kind: input.kind,
-              requesterKind: input.requesterKind,
-              agentId: input.agentId ?? null,
-              launchId: input.launchId ?? null,
-              responsibleUserId: input.responsibleUserId,
-              serverId: input.call?.serverId ?? null,
-              catalogRevision: input.call?.catalogRevision ?? null,
-              schemaSnapshotId: input.call?.schemaSnapshotId ?? null,
-              toolName: input.call?.toolName ?? input.toolName ?? null,
-              canonicalArgumentsJson: input.call?.canonicalArgumentsJson ?? null,
-              argumentsDigest: input.call?.argumentsDigest ?? null,
-              packageDigest: input.call?.packageDigest ?? null,
-              policyDecisionId: input.call?.policyDecisionId ?? null,
-              authorizationContextJson: authContextJson,
-              governedIntentJson: input.governedIntent
-                ? JSON.stringify(input.governedIntent)
-                : null,
-              questionsJson: input.questions ? JSON.stringify(input.questions) : null,
-              approvalKind: input.approval?.kind ?? null,
-              title: input.approval?.title ?? null,
-              description: input.approval?.description ?? null,
-              createdAt: now,
-              updatedAt: now,
-            },
-          }),
-          intent: (row) => ({
-            requestId: row.request_id,
-            workspaceId: row.workspace_id,
-            threadId: row.thread_id,
-            raisingTurnId: row.raising_turn_id,
-            kind: row.kind,
-            expiresAt,
-            generation: ctx.generation,
-          }),
-        });
-
-        // Step 2 (A-PRT-55, T4): Append instant-Complete request Item via runner in same tx.
-        appendGateItem(
-          ctx.tx,
-          {
-            workspace_id: input.workspaceId,
-            thread_id: input.threadId,
-            raising_turn_id: input.raisingTurnId,
-          },
-          now,
-          input.requestItemId,
-          input.kind === 'approval'
-            ? {
-                type: 'approval-request',
-                approvalRequestId: input.requestId,
-                title: input.approval?.title ?? 'Approval required',
-                description: input.approval?.description ?? 'Approval required.',
-                kind: input.approval?.kind ?? 'permission',
-              }
-            : {
-                type: 'user-input-request',
-                responsibleUserId: input.responsibleUserId,
-                userInputRequestId: input.requestId,
-                prompt: promptOfQuestions(input.questions),
-                questions: input.questions ?? [],
-              }
-        );
-
-        // Step 3 (T4): Transition blocking parent Turn Running -> Waiting via runner in same tx.
-        if (blocking) {
-          runLifecycleTransition(ctx.tx, {
-            object: 'Turn',
-            ownerModule: 'History',
-            edgeId: 'T4',
-            subjectKey: { id: turn.id },
-            expectedVersion: input.expectedTurnRevision,
-            originalKey: `turn:T4:${input.raisingTurnId}:${input.requestId}`,
-            requestId: input.requestId,
-            committedAt: now,
-            decide: (readTx, currentTurn) => {
-              if (hasOpenItemOnTurn(readTx, currentTurn.id)) {
-                throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-                  owner: 'History',
-                  check: 'turn-open-items',
-                  stage: 'apply',
-                });
-              }
-              const nextRecord = parseTurnRecord(currentTurn);
-              const nowMs = parseIsoMs(now);
-              const deadlineMs =
-                typeof nextRecord.deadlineAt === 'string'
-                  ? parseIsoMs(nextRecord.deadlineAt)
-                  : null;
-              if (nowMs === null || (deadlineMs !== null && nowMs >= deadlineMs)) {
-                throw new StorageOperationRefusalError('pending_request_expired', {
-                  owner: 'History',
-                  check: 't4-turn-deadline',
-                  stage: 'apply',
-                });
-              }
-              nextRecord.waitingGateId = input.requestId;
-              nextRecord.updatedAt = now;
-              return { authorized: true, patch: { record: nextRecord } };
-            },
-            intent: (_before, after) => ({
-              turnId: after.id,
-              waitingGateId: input.requestId,
-              revision: after.revision,
-            }),
-          });
-        }
-
-        // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
-        const record = rowToGateRecord(createdRow);
-        writeGateAuditInTx(ctx.tx, {
-          workspaceId: record.workspaceId,
-          threadId: record.threadId,
-          turnId: record.raisingTurnId,
-          itemId: record.requestItemId,
-          requestId: record.requestId,
-          actorKind: 'user',
-          actorId: record.responsibleUserId,
-          action: 'gate.create',
-          outcome: 'succeeded',
-          summary: `Created ${record.kind} gate ${record.requestId}.`,
-          now,
-        });
-      } catch (error) {
-        mapGateLifecycleError(error);
-      }
-    },
+    handler: createGateInTx,
   },
 
   respond: {
@@ -2552,11 +2569,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
 
         if (owningWaitingTurnId !== null) {
           appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'withdrawn'), {
-            type: 'status',
+            ...endingFields(updatedRow),
             causationId: updatedRow.request_item_id,
-            level: 'info',
-            title: 'Request withdrawn',
-            summary: updatedRow.title,
           });
         }
 
@@ -2746,11 +2760,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
 
         if (owningWaitingTurnId !== null) {
           appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'expired'), {
-            type: 'status',
+            ...endingFields(updatedRow),
             causationId: updatedRow.request_item_id,
-            level: 'warning',
-            title: 'Request expired',
-            summary: updatedRow.title,
           });
         }
 

@@ -2,6 +2,7 @@ import type { ActorRef, Item } from '@openkit/protocol';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { endingFields } from './gate-outcomes.js';
 import {
   endPendingGate,
   gateItemId,
@@ -98,14 +99,13 @@ export function endRequestsOfMember(
     ...requests.filter((request) => !request.waited),
     ...requests.filter((request) => request.waited),
   ]) {
-    endPendingGate(tx, gate, {
+    const ended = endPendingGate(tx, gate, {
       reason: 'member-removed',
       endingActor: actor,
       now,
       publicationTurnId: waited ? gate.raising_turn_id : null,
     });
     if (!waited) continue;
-    const summary = 'The person responsible for it left the Workspace.';
     endTurn(
       { tx, owner, contentRoot: null, now, requestId: null },
       gate.raising_turn_id,
@@ -114,7 +114,8 @@ export function endRequestsOfMember(
         completedAt: now,
         error: {
           code: 'pending_request_invalidated',
-          message: `The request that this Turn waited for ended. ${summary}`,
+          message:
+            'The request that this Turn waited for ended. The person responsible for it left the Workspace.',
         },
         items: [
           {
@@ -127,10 +128,7 @@ export function endRequestsOfMember(
             causationId: gate.request_item_id,
             createdAt: now,
             completedAt: now,
-            type: 'status',
-            level: 'warning',
-            title: 'Request ended',
-            summary: gate.title ? `${gate.title}: ${summary}` : summary,
+            ...endingFields(ended),
           } as Item,
         ],
       },

@@ -1,4 +1,5 @@
 import type { ActorRef, Item, Turn } from '@openkit/protocol';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { type GateItemStep, gateItemId } from './gate-records.js';
@@ -14,11 +15,13 @@ import { createTurn, endTurn, itemEffects } from './history-turns.js';
  * write that creates it.
  */
 
-/** What one Core-local Turn shows of one request. */
+/** What one Core-local Turn shows of one request. Each part is shown once, on one Turn. */
 export interface ShownOutcome {
   readonly gate: StoredGateRow;
   /** Its decision, its answer, or why it ended. */
   readonly outcome: boolean;
+  /** What became of the captured call that it approved. */
+  readonly result: boolean;
   /** Reason of an ending that this same write makes. The stored row does not have it yet. */
   readonly endsBy?: 'thread-archived' | undefined;
   /** Why an approval that nobody used is no longer valid. */
@@ -28,6 +31,34 @@ export interface ShownOutcome {
 /** Whether an approval permits a later command of its requester, instead of one captured call. */
 export function approvesCommand(gate: StoredGateRow): boolean {
   return gate.kind === 'approval' && gate.server_id === null && gate.governed_intent_json !== null;
+}
+
+/** Whether an approved call may still run, so that nobody can say yet what became of it (`A-PRT-64`). */
+export function isUnfinished(gate: StoredGateRow): boolean {
+  return gate.claim === 'claimed' && gate.disposition === null;
+}
+
+/**
+ * The parts of an outcome that its Thread does not show.
+ *
+ * A Turn that waited for the decision shows the decision itself, before the call ran. Then the result
+ * of the call is still missing.
+ */
+export function unshownParts(
+  tx: StorageReadTx,
+  gate: StoredGateRow
+): Pick<ShownOutcome, 'outcome' | 'result'> {
+  return {
+    outcome: gate.publication_turn_id === null,
+    result:
+      gate.resolution === 'granted' &&
+      gate.disposition !== null &&
+      !approvesCommand(gate) &&
+      tx.get(
+        `SELECT 1 FROM control_product_entries WHERE id = ? AND kind = 'item'`,
+        gateItemId(gate.request_id, 'disposition')
+      ) === undefined,
+  };
 }
 
 /**
@@ -63,9 +94,41 @@ const DISPOSITION_TEXT: Readonly<Record<NonNullable<StoredGateRow['disposition']
 
 type Place = Pick<HistoryWriter, 'owner' | 'now'>;
 
+/** What the Item of an ended request says: what ended it, who did that, and when. */
+export function endingFields(
+  gate: Pick<
+    StoredGateRow,
+    'title' | 'ending' | 'invalidating_event' | 'ending_actor_kind' | 'ending_actor_id' | 'ended_at'
+  >
+) {
+  const reason = gate.invalidating_event ?? gate.ending ?? '';
+  const actor = [gate.ending_actor_kind, gate.ending_actor_id].filter(Boolean).join(' ');
+  const facts = [actor && `by ${actor}`, gate.ended_at && `at ${gate.ended_at}`].filter(Boolean);
+  const text = [
+    ENDING_TEXT[reason] ?? 'It is no longer valid.',
+    ...(facts.length > 0 ? [`Ended ${facts.join(' ')}.`] : []),
+  ].join(' ');
+  return {
+    type: 'status' as const,
+    level: reason === 'expired' ? ('warning' as const) : ('info' as const),
+    title:
+      reason === 'withdrawn'
+        ? 'Request withdrawn'
+        : reason === 'expired'
+          ? 'Request expired'
+          : 'Request ended',
+    summary: gate.title ? `${gate.title}: ${text}` : text,
+  };
+}
+
 /** The Items that show one request, in the order in which they happened. */
-function outcomeItems({ owner, now }: Place, turnId: string, shown: ShownOutcome): Item[] {
-  const { gate, outcome, endsBy, unusedBecause } = shown;
+function outcomeItems(
+  { owner, now }: Place,
+  turn: { readonly id: string; readonly actor: ActorRef },
+  shown: ShownOutcome
+): Item[] {
+  const { gate, outcome, result, endsBy, unusedBecause } = shown;
+  const turnId = turn.id;
   const item = (step: GateItemStep, fields: Readonly<Record<string, unknown>>) =>
     ({
       id: gateItemId(gate.request_id, step),
@@ -88,8 +151,22 @@ function outcomeItems({ owner, now }: Place, turnId: string, shown: ShownOutcome
     });
   const items: Item[] = [];
   if (outcome && (endsBy || gate.state === 'ended')) {
-    const reason = endsBy ?? gate.invalidating_event ?? gate.ending ?? '';
-    items.push(status('ending', 'Request ended', ENDING_TEXT[reason] ?? 'It is no longer valid.'));
+    items.push(
+      item(
+        'ending',
+        endingFields(
+          endsBy
+            ? {
+                ...gate,
+                invalidating_event: endsBy,
+                ending_actor_kind: turn.actor.kind === 'user' ? 'user' : 'system',
+                ending_actor_id: turn.actor.id,
+                ended_at: now,
+              }
+            : gate
+        )
+      )
+    );
   } else if (outcome) {
     const actor = {
       kind: gate.deciding_actor_kind,
@@ -113,14 +190,14 @@ function outcomeItems({ owner, now }: Place, turnId: string, shown: ShownOutcome
             answeredAt: gate.decided_at,
           })
     );
-    // The effect of an approved command is shown by the owner of that command, never here.
-    if (gate.resolution === 'granted' && gate.disposition && !approvesCommand(gate)) {
-      items.push(
-        gate.execution_call_id
-          ? item('disposition', calledTool(gate, gate.disposition))
-          : status('disposition', 'Result of the approval', DISPOSITION_TEXT[gate.disposition])
-      );
-    }
+  }
+  // The effect of an approved command is shown by the owner of that command, never here.
+  if (result && gate.disposition) {
+    items.push(
+      gate.execution_call_id
+        ? item('disposition', calledTool(gate, gate.disposition))
+        : status('disposition', 'Result of the approval', DISPOSITION_TEXT[gate.disposition])
+    );
   }
   if (unusedBecause !== null) {
     items.push(
@@ -156,9 +233,13 @@ export function showOutcomesEffects(
   turnId: string,
   shown: readonly ShownOutcome[]
 ): LifecycleEffect[] {
-  // The effects name the Items and their states, so the time of the write does not matter here.
+  // The effects name the Items and their states. Who acts, and when, does not matter here.
   const place = { owner: reader.owner, now: '' };
-  const items = shown.flatMap((one) => outcomeItems(place, turnId, one));
+  const turn = {
+    id: turnId,
+    actor: { kind: 'system', id: 'core', responsibleUserId: null },
+  } as const;
+  const items = shown.flatMap((one) => outcomeItems(place, turn, one));
   return items.length === 0
     ? []
     : [
@@ -178,7 +259,7 @@ export function showOutcomes(
   },
   shown: readonly ShownOutcome[]
 ): void {
-  const items = shown.flatMap((one) => outcomeItems(writer, turn.id, one));
+  const items = shown.flatMap((one) => outcomeItems(writer, turn, one));
   if (items.length === 0) return;
   createTurn(writer, thread, {
     turn: {

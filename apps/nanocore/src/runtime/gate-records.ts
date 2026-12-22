@@ -132,7 +132,7 @@ export function endPendingGate(
   tx: StorageWriteTx,
   gate: StoredGateRow,
   { reason, endingActor, now, publicationTurnId = null }: PendingGateEnding
-): void {
+): StoredGateRow {
   const requestId = gate.request_id;
   const { after } = runLifecycleTransition(tx, {
     object: 'Gate',
@@ -176,4 +176,5 @@ export function endPendingGate(
         : 'Pending request ended with its Turn.',
     now,
   });
+  return after;
 }

@@ -13,9 +13,11 @@ import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-c
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   hasUnshownInvalidation,
+  isUnfinished,
   type ShownOutcome,
   showOutcomes,
   showOutcomesEffects,
+  unshownParts,
 } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';
@@ -32,8 +34,14 @@ import { readActiveTurnRow, readThreadRow } from './history-records.js';
 /** How many outcomes one Turn carries. The rest wait for the next one. */
 const OUTCOMES_PER_TURN = 16;
 
-const READY = `(
-  (state <> 'pending' AND delivery = 'undelivered' AND requester_kind IN ('person', 'automation'))
+/**
+ * Rows that may owe their Thread an Item. A decision that a waiting Turn received itself is not one of
+ * them: it is input of that Turn. `readyOutcomes` decides what is really missing.
+ */
+const CANDIDATE = `(
+  (state <> 'pending' AND delivery = 'undelivered' AND requester_kind IN ('person', 'automation')
+    AND (publication_turn_id IS NULL OR (server_id IS NOT NULL AND resolution = 'granted'))
+    AND NOT (claim = 'claimed' AND disposition IS NULL))
   OR (kind = 'approval' AND server_id IS NULL AND governed_intent_json IS NOT NULL
       AND resolution = 'granted' AND disposition = 'denied-not-executed'
       AND invalidation_turn_id IS NULL AND delivery <> 'closed-out')
@@ -56,20 +64,19 @@ function readyOutcomes(tx: StorageReadTx, input: DeliverRequest): ReadyOutcome[]
     return [];
   return tx
     .all<StoredGateRow>(
-      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE thread_id = ? AND ${READY}
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE thread_id = ? AND ${CANDIDATE}
        ORDER BY coalesce(decided_at, ended_at), request_id LIMIT ${OUTCOMES_PER_TURN}`,
       input.threadId
     )
-    .map((gate) => {
-      const delivers =
-        gate.delivery === 'undelivered' &&
-        (gate.requester_kind === 'person' || gate.requester_kind === 'automation');
-      return {
-        gate,
-        delivers,
-        outcome: delivers && gate.publication_turn_id === null,
-        unusedBecause: hasUnshownInvalidation(gate) ? (gate.disposition_reason ?? '') : null,
-      };
+    .flatMap((gate) => {
+      const forPerson = gate.requester_kind === 'person' || gate.requester_kind === 'automation';
+      const open = forPerson && gate.delivery === 'undelivered' && !isUnfinished(gate);
+      const parts = open ? unshownParts(tx, gate) : { outcome: false, result: false };
+      const unusedBecause = hasUnshownInvalidation(gate) ? (gate.disposition_reason ?? '') : null;
+      const delivers = parts.outcome || parts.result;
+      return delivers || unusedBecause !== null
+        ? [{ gate, delivers, ...parts, unusedBecause }]
+        : [];
     });
 }
 
@@ -184,7 +191,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
     handler: (ctx: StorageReadContext): readonly string[] =>
       ctx.tx
         .all<{ readonly thread_id: string }>(
-          `SELECT DISTINCT thread_id FROM pending_requests WHERE ${READY}`
+          `SELECT DISTINCT thread_id FROM pending_requests WHERE ${CANDIDATE}`
         )
         .map((row) => row.thread_id),
   },

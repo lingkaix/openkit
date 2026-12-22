@@ -58,7 +58,7 @@ export function createStorageFixture(memberIds: readonly string[]): StorageFixtu
   );
   workspace
     .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"team"}')`
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
     )
     .run(workspaceId);
   for (const userId of memberIds) {

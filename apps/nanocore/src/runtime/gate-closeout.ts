@@ -8,6 +8,7 @@ import {
   type ShownOutcome,
   showOutcomes,
   showOutcomesEffects,
+  unshownParts,
 } from './gate-outcomes.js';
 import { endPendingGatesOfTurn, SELECT_GATE_COLUMNS } from './gate-records.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
@@ -82,7 +83,7 @@ export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedR
         ends,
         revokes,
         undelivered,
-        outcome: undelivered && gate.publication_turn_id === null,
+        ...(undelivered ? unshownParts(tx, gate) : { outcome: false, result: false }),
         endsBy: ends ? ('thread-archived' as const) : undefined,
         unusedBecause: revokes
           ? 'thread-archived'

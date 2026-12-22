@@ -1,18 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { settleInterruptedCommands } from './approved-commands.js';
 import { listUnfinishedConversationTurns, submitConversationTurn } from './conversation-turns.js';
-import { type CreateGateInput, createGate, type GateRecord, respondGate } from './gate.js';
+import {
+  type CreateGateInput,
+  createGate,
+  type GateRecord,
+  getGate,
+  respondGate,
+  withdrawGate,
+} from './gate.js';
 import { deliverOutcomes, recoverOutcomes } from './gate-delivery.js';
-import { openThread } from './thread-commands.js';
+import { changeThread, openThread } from './thread-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
-import { createTurn, endTurn } from './work-history-writes.js';
+import { cancelTurn, createTurn, endTurn } from './work-history-writes.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const ACTOR = { kind: 'user' as const, id: USER };
+const AUTHORITY = {
+  isDeploymentAdministrator: false,
+  policyPermits: true,
+  policyVersionId: 'pol_v1',
+};
+const READER = { actorId: USER, actorAuthority: AUTHORITY };
 
 let fixture: StorageFixture;
 let threadId: string;
@@ -89,11 +104,7 @@ async function decide(gate: GateRecord, decision: 'granted' | 'denied'): Promise
     turnId: raisingTurnId,
     decision,
     actorId: USER,
-    actorAuthority: {
-      isDeploymentAdministrator: false,
-      policyPermits: true,
-      policyVersionId: 'pol_v1',
-    },
+    actorAuthority: AUTHORITY,
     requestId: randomUUID(),
     expectedUpdatedAt: gate.updatedAt,
     expectedGeneration: 1,
@@ -168,6 +179,73 @@ it('leaves the outcome of an agent for the next Turn of that agent', async () =>
   await decide(gate, 'granted');
   await deliver();
   expect(await laterTurns()).toEqual([]);
+});
+
+const CALL = {
+  serverId: 'mcp_srv_1',
+  toolName: 'workspace.exec',
+  canonicalArgumentsJson: '{"cmd":"ls"}',
+  argumentsDigest: sha256CanonicalJson({ cmd: 'ls' }),
+};
+
+it('adds nothing for a decision that the waiting Turn received itself', async () => {
+  // A-PRT-64
+  const gate = await ask(raisingTurnId, { blocking: true });
+  await decide(gate, 'denied');
+  await cancelTurn(core(), raisingTurnId, { outcome: 'cancelled' });
+  await deliver();
+  await recoverOutcomes(fixture.dataRoot);
+  expect(await laterTurns()).toEqual([]);
+  expect(await getGate(fixture.dataRoot, await target(), gate.requestId, READER)).toMatchObject({
+    delivery: 'undelivered',
+  });
+});
+
+it('shows with the archive what became of an approved call whose Turn ended first', async () => {
+  // A-PRT-60, A-PRT-68
+  const gate = await ask(raisingTurnId, { blocking: true, requesterKind: 'worker', call: CALL });
+  await decide(gate, 'granted');
+  await cancelTurn(core(), raisingTurnId, { outcome: 'cancelled' });
+  await settleInterruptedCommands(fixture.dataRoot);
+  await changeThread(person(), 'archive', {
+    actor: ACTOR,
+    authentication: null,
+    threadId,
+    requestId: randomUUID(),
+  });
+  expect(await laterTurns()).toMatchObject([
+    { status: 'completed', items: [{ type: 'tool-call', status: 'failed', tool: CALL.toolName }] },
+  ]);
+});
+
+it.each(['person', 'automation'] as const)('takes no captured call from a %s', async (kind) => {
+  await expect(ask(raisingTurnId, { requesterKind: kind, call: CALL })).rejects.toMatchObject({
+    code: 'invalid_request',
+  });
+});
+
+it('says who withdrew a request, and when', async () => {
+  // A-PRT-68
+  const gate = await ask(raisingTurnId);
+  const {
+    record: { endedAt },
+  } = await withdrawGate(fixture.dataRoot, await target(), {
+    pendingRequestId: gate.requestId,
+    workspaceId: fixture.workspaceId,
+    threadId,
+    expectedUpdatedAt: gate.updatedAt,
+    expectedGeneration: 1,
+    expectedTurnRevision: revisionOf(raisingTurnId),
+    actorId: USER,
+    actorAuthority: AUTHORITY,
+    requestId: randomUUID(),
+  });
+  await endTurn(core(), raisingTurnId, { outcome: 'completed' });
+  const [turn] = await laterTurns();
+  expect(turn?.items).toMatchObject([{ type: 'status', title: 'Request withdrawn' }]);
+  const [item] = turn!.items as { summary: string }[];
+  expect(item!.summary).toContain(USER);
+  expect(item!.summary).toContain(endedAt);
 });
 
 it.each(['assistant', 'goal-coordinator', 'administration-agent'])(
