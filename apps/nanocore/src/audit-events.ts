@@ -10,6 +10,7 @@ import {
   PolicyInvocationV1Schema,
   PolicyWriteOutcomeV1Schema,
   RequestIdSchema,
+  SupplyPublicationEvidenceV1Schema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
@@ -79,6 +80,8 @@ export interface AuditEventInput {
   policyWriteOutcome?: AuditEvent['policyWriteOutcome'];
   /** Exact redacted lifecycle facts owned by the Core Audit store. */
   kernelEvidence?: KernelAuditEvent['kernelEvidence'];
+  /** Versioned per-target Supply publication proof carried on Core and Workspace completion rows. */
+  supplyPublication?: KernelAuditEvent['supplyPublication'];
   /** Event outcome. */
   outcome: AuditEvent['outcome'];
   /** Event severity. */
@@ -133,6 +136,9 @@ export function prepareAuditEvent(input: AuditEventInput): PreparedAuditEvent {
       ? {}
       : { policyWriteOutcome: input.policyWriteOutcome }),
     ...(input.kernelEvidence === undefined ? {} : { kernelEvidence: input.kernelEvidence }),
+    ...(input.supplyPublication === undefined
+      ? {}
+      : { supplyPublication: input.supplyPublication }),
     outcome: input.outcome,
     severity: input.severity ?? 'info',
     summary: input.summary,
@@ -186,6 +192,9 @@ export function appendAuditEvent(tx: Pick<StorageWriteTx, 'run'>, input: KernelA
     ...(event.kernelEvidence === undefined
       ? {}
       : { kernel_evidence_json: JSON.stringify(event.kernelEvidence) }),
+    ...(event.supplyPublication === undefined
+      ? {}
+      : { supply_publication_json: JSON.stringify(event.supplyPublication) }),
     outcome: event.outcome,
     severity: event.severity,
     summary: event.summary,
@@ -505,6 +514,7 @@ export function auditEventFromRow(row: unknown): KernelAuditEvent {
 /** Projects a native Audit event into the settled App read shape. */
 export function projectPublicAuditEvent({
   kernelEvidence: _evidence,
+  supplyPublication: _supplyPublication,
   ...event
 }: KernelAuditEvent): AuditEvent {
   return event;
@@ -516,13 +526,20 @@ export function projectPublicAuditEvent({
  * @param value Value to inspect recursively.
  */
 function assertNoUnsafeAuditValue(value: unknown): void {
-  const { policyInvocation, policyWriteOutcome, authentication, kernelEvidence, ...ordinary } =
-    value as Record<string, unknown>;
+  const {
+    policyInvocation,
+    policyWriteOutcome,
+    authentication,
+    kernelEvidence,
+    supplyPublication,
+    ...ordinary
+  } = value as Record<string, unknown>;
   // The closed typed payload admits credential kind, never credential material or arbitrary bodies.
   if (policyInvocation !== undefined) PolicyInvocationV1Schema.parse(policyInvocation);
   if (policyWriteOutcome !== undefined) PolicyWriteOutcomeV1Schema.parse(policyWriteOutcome);
   if (authentication !== undefined) AuditAuthenticationSchema.parse(authentication);
   if (kernelEvidence !== undefined) KernelAuditEvidenceSchema.parse(kernelEvidence);
+  if (supplyPublication !== undefined) SupplyPublicationEvidenceV1Schema.parse(supplyPublication);
   if (findUnsafeAuditKey(ordinary)) {
     throw new Error('Audit event values must be redacted before recording.');
   }

@@ -13,6 +13,7 @@ import {
   PolicyWriteOutcomeV1Schema,
   RequestIdSchema,
   readRetainedV1,
+  SupplyPublicationEvidenceV1Schema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -102,6 +103,7 @@ const AuditEventRetainedV1Schema = z.object({
   policyInvocation: historicalInvocation.optional(),
   policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
   kernelEvidence: KernelAuditEvidenceSchema.optional(),
+  supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
   outcome: z.enum(['succeeded', 'failed', 'denied', 'cancelled', 'unknown']),
   severity: z.enum(['info', 'warning', 'error']),
   summary: z.string().min(1),
@@ -223,6 +225,9 @@ export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRe
         : {}),
       ...(row.kernel_evidence_json != null
         ? { kernelEvidence: JSON.parse(String(row.kernel_evidence_json)) }
+        : {}),
+      ...(row.supply_publication_json != null
+        ? { supplyPublication: JSON.parse(String(row.supply_publication_json)) }
         : {}),
       outcome: row.outcome,
       severity: row.severity,

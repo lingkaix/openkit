@@ -24,12 +24,20 @@ function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Data
   mkdirSync(dirname(path), { recursive: true });
   const sqlite = new Database(path);
   sqlite.pragma('journal_mode = WAL');
-  sqlite.exec(
+  const journal = JSON.parse(
     readFileSync(
-      fileURLToPath(new URL(`../../drizzle/${family}/0000_baseline.sql`, import.meta.url)),
+      fileURLToPath(new URL(`../../drizzle/${family}/meta/_journal.json`, import.meta.url)),
       'utf8'
     )
-  );
+  ) as { readonly entries: ReadonlyArray<{ readonly tag: string }> };
+  for (const entry of journal.entries) {
+    sqlite.exec(
+      readFileSync(
+        fileURLToPath(new URL(`../../drizzle/${family}/${entry.tag}.sql`, import.meta.url)),
+        'utf8'
+      )
+    );
+  }
   // Each test arranges only the rows that it needs.
   sqlite.pragma('foreign_keys = OFF');
   return sqlite;

@@ -3,6 +3,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   type CatalogProducer,
+  type CatalogTargetKey,
+  CatalogTargetKeySchema,
+  type CatalogTargetKind,
   digestMcpConfig,
   digestOpenKitTree,
   EMPTY_RESOURCE_CATALOG,
@@ -35,7 +38,8 @@ import {
   type ConnectorSelection,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
-import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
@@ -198,6 +202,159 @@ export function validateLightAppDefinitionCatalog(catalog: ResourceCatalogDocume
   }
 }
 
+/** One stable Supply target identity tracked by per-target publication proofs. */
+export interface CatalogTargetRef {
+  readonly targetKind: CatalogTargetKind;
+  readonly targetId: string;
+}
+
+/** Admission Audit stamp recorded on `catalog.json` for every target touched by a publication. */
+export interface CatalogPublicationAuditStamp {
+  readonly admissionAuditEventId: string;
+  readonly targets: readonly CatalogTargetRef[];
+}
+
+/** Returns the validated stable `publicationAuditRefs` key for one Supply target. */
+export function catalogTargetKey(target: CatalogTargetRef): CatalogTargetKey {
+  return CatalogTargetKeySchema.parse(`${target.targetKind}:${target.targetId}`);
+}
+
+/**
+ * Computes the canonical SHA-256 digest (`sha256:<hex>`) of one target inside a validated
+ * catalog document. Covers the target key, owner scope, complete entry, sorted version set,
+ * complete binding/pin/connection/disabled state, and explicit absent/removed states while
+ * excluding document revision, `publicationAuditRefs`, unrelated targets, and descriptive
+ * extensions. Never copies raw secret material.
+ */
+export function computeCatalogTargetDigest(
+  catalog: ResourceCatalogDocument,
+  owner: ResourceCatalogOwner,
+  target: CatalogTargetRef
+): string {
+  const view = ResourceCatalogDocumentViewSchema.parse(catalog);
+  const ownerKey =
+    owner.kind === 'server'
+      ? { kind: 'server' as const }
+      : { kind: 'workspace' as const, workspaceId: owner.workspaceId };
+  const targetKey = catalogTargetKey(target);
+
+  switch (target.targetKind) {
+    case 'skill': {
+      const entry = view.skills.entries.find((item) => item.id === target.targetId) ?? null;
+      const versions = view.skills.versions
+        .filter((item) => item.entryId === target.targetId)
+        .sort((a, b) => compareCodeUnits(a.digest, b.digest));
+      const pin = view.skills.pins.find((item) => item.entryId === target.targetId) ?? null;
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'skill',
+        targetId: target.targetId,
+        entry,
+        versions,
+        pin,
+      })}`;
+    }
+    case 'skill-candidate': {
+      const candidate = view.skills.candidates.find((item) => item.id === target.targetId) ?? null;
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'skill-candidate',
+        targetId: target.targetId,
+        candidate,
+      })}`;
+    }
+    case 'mcp': {
+      const entry = view.mcp.entries.find((item) => item.id === target.targetId) ?? null;
+      const versions = view.mcp.versions
+        .filter((item) => item.entryId === target.targetId)
+        .sort((a, b) => compareCodeUnits(a.digest, b.digest));
+      const binding = view.mcp.bindings.find((item) => item.entryId === target.targetId) ?? null;
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'mcp',
+        targetId: target.targetId,
+        entry,
+        versions,
+        binding,
+      })}`;
+    }
+    case 'shared-mcp-disable': {
+      const disabled = view.mcp.disabledServerIds.includes(target.targetId);
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'shared-mcp-disable',
+        targetId: target.targetId,
+        disabled,
+      })}`;
+    }
+    case 'plugin': {
+      const entry = view.plugins.entries.find((item) => item.id === target.targetId) ?? null;
+      const versions = view.plugins.versions
+        .filter((item) => item.entryId === target.targetId)
+        .sort((a, b) => compareCodeUnits(a.digest, b.digest));
+      const installation =
+        view.plugins.installations.find((item) => item.pluginId === target.targetId) ?? null;
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'plugin',
+        targetId: target.targetId,
+        entry,
+        versions,
+        installation,
+      })}`;
+    }
+    case 'connector': {
+      const entry = view.connectors?.entries.find((item) => item.id === target.targetId) ?? null;
+      const versions = (view.connectors?.versions ?? [])
+        .filter((item) => item.entryId === target.targetId)
+        .sort((a, b) => compareCodeUnits(a.digest, b.digest));
+      return `sha256:${sha256CanonicalJson({
+        version: 1,
+        owner: ownerKey,
+        targetKey,
+        targetKind: 'connector',
+        targetId: target.targetId,
+        entry,
+        versions,
+      })}`;
+    }
+  }
+}
+
+function mergePublicationAuditRefs(
+  current: ResourceCatalogDocument['publicationAuditRefs'],
+  candidate: ResourceCatalogDocument['publicationAuditRefs'],
+  stamp?: CatalogPublicationAuditStamp | undefined
+): Record<CatalogTargetKey, string> | undefined {
+  const merged = new Map<CatalogTargetKey, string>();
+  for (const source of [current, candidate]) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== undefined) {
+        merged.set(CatalogTargetKeySchema.parse(key), value);
+      }
+    }
+  }
+  if (stamp) {
+    for (const target of stamp.targets) {
+      merged.set(catalogTargetKey(target), stamp.admissionAuditEventId);
+    }
+  }
+  if (merged.size === 0) return undefined;
+  const sortedEntries = [...merged.entries()].sort(([a], [b]) => compareCodeUnits(a, b));
+  return Object.fromEntries(sortedEntries) as Record<CatalogTargetKey, string>;
+}
+
 type ConnectorCatalog = NonNullable<ResourceCatalogDocument['connectors']>;
 
 /** Validate every retained digest and the complete scoped selection before exposing any entry. */
@@ -236,6 +393,7 @@ type ConnectorPublishInput = {
   readonly owner: ResourceCatalogOwner;
   readonly expectedRevision: number;
   readonly entryId: string;
+  readonly publicationAuditAdmissionId?: string | undefined;
 } & (
   | { kind: 'stage'; declaration: unknown }
   | {
@@ -329,6 +487,14 @@ function publishConnector(input: ConnectorPublishInput) {
     owner: input.owner,
     expectedRevision: input.expectedRevision,
     catalog: prepared.catalog,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'connector', targetId: input.entryId }],
+          },
+        }
+      : {}),
   });
   return {
     ...published,
@@ -399,6 +565,7 @@ function publishResourceCatalog(input: {
   readonly dataRoot: string;
   readonly expectedRevision: number;
   readonly owner: ResourceCatalogOwner;
+  readonly publicationAudit?: CatalogPublicationAuditStamp | undefined;
 }): ResourceCatalogDocument {
   const path = resourceCatalogDocumentPath(input.dataRoot, input.owner);
   // First publication follows immutable payload installation. Existing mutators read authority before installing those payloads.
@@ -408,8 +575,15 @@ function publishResourceCatalog(input: {
       : readResourceCatalog(input.dataRoot, input.owner);
   if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   assertCatalogScope(input.catalog, input.owner);
+  const publicationAuditRefs = mergePublicationAuditRefs(
+    current.publicationAuditRefs,
+    input.catalog.publicationAuditRefs,
+    input.publicationAudit
+  );
+  const { publicationAuditRefs: _ignoredRefs, ...catalogWithoutRefs } = input.catalog;
   const next = parseResourceCatalogDocument({
-    ...input.catalog,
+    ...catalogWithoutRefs,
+    ...(publicationAuditRefs ? { publicationAuditRefs } : {}),
     revision: current.revision + 1,
   });
   validateLightAppDefinitionCatalog(current);
@@ -417,7 +591,29 @@ function publishResourceCatalog(input: {
   validateConnectors(next, input.owner);
   ensureCanonicalDirectory(dirname(path), 0o777);
   writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-  return ResourceCatalogDocumentViewSchema.parse(next);
+  const readBack = readResourceCatalog(input.dataRoot, input.owner);
+  if (readBack.revision !== next.revision) {
+    throw new CatalogIntegrityError('Catalog publication read-back revision mismatch.');
+  }
+  if (input.publicationAudit) {
+    for (const target of input.publicationAudit.targets) {
+      const key = catalogTargetKey(target);
+      if (readBack.publicationAuditRefs?.[key] !== input.publicationAudit.admissionAuditEventId) {
+        throw new CatalogIntegrityError(
+          `Catalog publication read-back marker mismatch for ${key}.`
+        );
+      }
+      if (
+        computeCatalogTargetDigest(readBack, input.owner, target) !==
+        computeCatalogTargetDigest(next, input.owner, target)
+      ) {
+        throw new CatalogIntegrityError(
+          `Catalog publication read-back target digest mismatch for ${key}.`
+        );
+      }
+    }
+  }
+  return ResourceCatalogDocumentViewSchema.parse(readBack);
 }
 
 /** Writes a Workspace catalog after its Skill or plugin payloads exist. */
@@ -425,6 +621,7 @@ export function publishWorkspaceResourceCatalog(input: {
   readonly catalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly expectedRevision: number;
+  readonly publicationAudit?: CatalogPublicationAuditStamp | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   return publishResourceCatalog({
@@ -515,6 +712,7 @@ export function importWorkspaceSkill(input: {
   readonly pluginMemberKey?: string | null;
   readonly pluginVersionDigest?: string | null;
   readonly producer: CatalogProducer;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly sourceCommit?: string | null;
   readonly sourceLocator?: string;
   readonly sourceSubpath?: string | null;
@@ -587,6 +785,14 @@ export function importWorkspaceSkill(input: {
     catalog: nextCatalog,
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'skill', targetId: id }],
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
   // Public results use the known-field projection; retained annotations stay in catalog storage.
@@ -636,12 +842,14 @@ export function inspectWorkspaceSkillCandidateSubmit(input: {
 /** Submits a Skill candidate without changing the current pointer. */
 export function submitWorkspaceSkillCandidate(input: {
   readonly baseDigest: string | null;
+  readonly candidateId?: string | undefined;
   readonly createdAt: string;
   readonly dataRoot: string;
   readonly entryId: string;
   readonly evidenceRefs?: readonly string[];
   readonly expectedRevision: number;
   readonly producer: CatalogProducer;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly summary: string;
   readonly submitter?: CatalogProducer;
   readonly tree: readonly CatalogTreeFile[];
@@ -663,7 +871,7 @@ export function submitWorkspaceSkillCandidate(input: {
   }
   if (entry && input.baseDigest === null)
     throw new CatalogInputError('An existing Skill requires an exact candidate base digest.');
-  const candidateId = allocateEntityId('cand');
+  const candidateId = input.candidateId ?? allocateEntityId('cand');
   const imported = importWorkspaceSkill({
     activate: false,
     baseCatalog: current,
@@ -702,6 +910,17 @@ export function submitWorkspaceSkillCandidate(input: {
     },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [
+              { targetKind: 'skill-candidate', targetId: candidate.id },
+              { targetKind: 'skill', targetId: input.entryId },
+            ],
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
   return { candidate, catalog };
@@ -768,6 +987,7 @@ export function decideWorkspaceSkillCandidate(input: {
   readonly configurationOwner?: boolean;
   readonly expectedCurrentDigest?: string | null;
   readonly expectedRevision: number;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   if (!input.decisionContext)
@@ -788,6 +1008,13 @@ export function decideWorkspaceSkillCandidate(input: {
     expectedRevision: input.expectedRevision,
     workspaceId: input.workspaceId,
   });
+  const decisionTargets: CatalogTargetRef[] =
+    input.decision === 'promoted'
+      ? [
+          { targetKind: 'skill-candidate', targetId: candidate.id },
+          { targetKind: 'skill', targetId: candidate.entryId },
+        ]
+      : [{ targetKind: 'skill-candidate', targetId: candidate.id }];
   return publishWorkspaceResourceCatalog({
     catalog: {
       ...current,
@@ -810,6 +1037,14 @@ export function decideWorkspaceSkillCandidate(input: {
     },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: decisionTargets,
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
 }
@@ -850,6 +1085,7 @@ export function setWorkspaceSkillPin(input: {
   readonly expectedPinDigest?: string | null;
   /** Winning command admission; omitted attribution stays unknown. */
   readonly pinAuditRef?: string;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillPin(input);
@@ -868,10 +1104,19 @@ export function setWorkspaceSkillPin(input: {
             ...(input.pinAuditRef === undefined ? {} : { pinAuditRef: input.pinAuditRef }),
           },
         ];
+  const admissionId = input.publicationAuditAdmissionId ?? input.pinAuditRef;
   return publishWorkspaceResourceCatalog({
     catalog: { ...current, skills: { ...current.skills, pins } },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(admissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: admissionId,
+            targets: [{ targetKind: 'skill', targetId: input.entryId }],
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
 }
@@ -910,6 +1155,7 @@ export function selectWorkspaceSkillDefault(input: {
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly expectedCurrentDigest?: string | null;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillDefault(input);
@@ -925,6 +1171,14 @@ export function selectWorkspaceSkillDefault(input: {
     },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'skill', targetId: input.entryId }],
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
 }
@@ -1012,6 +1266,7 @@ export function removeWorkspaceSkill(input: {
   readonly dataRoot: string;
   readonly entryId: string;
   readonly expectedRevision: number;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillRemove(input);
@@ -1029,6 +1284,14 @@ export function removeWorkspaceSkill(input: {
     },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'skill', targetId: input.entryId }],
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
 }
@@ -1094,6 +1357,7 @@ function finalizeWorkspaceSkillPurgeSync(
     readonly digest: string;
     readonly entryId: string;
     readonly expectedRevision: number;
+    readonly publicationAuditAdmissionId?: string | undefined;
     readonly workspaceId: string;
   },
   current: ResourceCatalogDocument
@@ -1115,6 +1379,14 @@ function finalizeWorkspaceSkillPurgeSync(
       },
       dataRoot: input.dataRoot,
       expectedRevision: input.expectedRevision,
+      ...(input.publicationAuditAdmissionId
+        ? {
+            publicationAudit: {
+              admissionAuditEventId: input.publicationAuditAdmissionId,
+              targets: [{ targetKind: 'skill', targetId: input.entryId }],
+            },
+          }
+        : {}),
       workspaceId: input.workspaceId,
     });
   } catch (cause) {
@@ -1134,6 +1406,7 @@ export function purgeWorkspaceSkillVersionSync(input: {
   readonly digest: string;
   readonly entryId: string;
   readonly expectedRevision: number;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly retainedReferences: readonly string[] | null | (() => readonly string[] | null);
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
@@ -1219,6 +1492,7 @@ export function createMcpConfig(input: {
   readonly persist?: boolean;
   readonly pluginMemberKey?: string | null;
   readonly pluginVersionDigest?: string | null;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly selectCurrent?: boolean;
   readonly owner: ResourceCatalogOwner;
 }): { catalog: ResourceCatalogDocument; version: McpConfigVersionRecord } {
@@ -1297,6 +1571,14 @@ export function createMcpConfig(input: {
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
     owner: input.owner,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'mcp', targetId: id }],
+          },
+        }
+      : {}),
   });
   return { catalog, version };
 }
@@ -1362,6 +1644,7 @@ export function updateMcpBinding(input: {
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly owner: ResourceCatalogOwner;
+  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const { current, nextBinding, packageDataKey } = inspectMcpBindingUpdate(input);
   prepareMcpData(input.dataRoot, input.owner, packageDataKey);
@@ -1379,6 +1662,14 @@ export function updateMcpBinding(input: {
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
     owner: input.owner,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'mcp', targetId: input.entryId }],
+          },
+        }
+      : {}),
   });
 }
 
@@ -1420,6 +1711,7 @@ export function selectMcpVersion(input: {
   readonly expectedRevision: number;
   readonly expectedCurrentDigest?: string | null;
   readonly owner: ResourceCatalogOwner;
+  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const current = inspectMcpVersionSelect(input);
   return publishResourceCatalog({
@@ -1435,6 +1727,14 @@ export function selectMcpVersion(input: {
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
     owner: input.owner,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'mcp', targetId: input.entryId }],
+          },
+        }
+      : {}),
   });
 }
 
@@ -1448,12 +1748,14 @@ export function importWorkspacePlugin(input: {
   /** Explicit scoped targets preserve original package names without normalization. */
   readonly pluginId?: string;
   readonly memberIds?: Readonly<Record<string, string>>;
+  readonly publicationAuditAdmissionId?: string | undefined;
   readonly selectedPackageKeys?: readonly string[];
   readonly treeRoot: string;
   readonly workspaceId: string;
 }): {
   catalog: ResourceCatalogDocument;
   diagnostics: Array<{ packageKey: string; reason: string }>;
+  touchedTargets: readonly CatalogTargetRef[];
   version: PluginVersionRecord;
 } {
   const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
@@ -1631,6 +1933,11 @@ export function importWorkspacePlugin(input: {
         versionDigest: version.digest,
       }
     : undefined;
+  const touchedTargets: CatalogTargetRef[] = [
+    { targetKind: 'plugin', targetId: pluginId },
+    ...skills.map((skill) => ({ targetKind: 'skill' as const, targetId: skill.id })),
+    ...mcpMembers.map((mcp) => ({ targetKind: 'mcp' as const, targetId: mcp.id })),
+  ];
   catalog = publishWorkspaceResourceCatalog({
     catalog: {
       ...catalog,
@@ -1666,9 +1973,17 @@ export function importWorkspacePlugin(input: {
     },
     dataRoot: input.dataRoot,
     expectedRevision: input.expectedRevision,
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: touchedTargets,
+          },
+        }
+      : {}),
     workspaceId: input.workspaceId,
   });
-  return { catalog, diagnostics: parsed.diagnostics, version };
+  return { catalog, diagnostics: parsed.diagnostics, touchedTargets, version };
 }
 
 /** Projects enabled MCP bindings into the Gateway's effective catalog. */
@@ -1847,6 +2162,7 @@ export function setSharedMcpDisabled(input: {
   readonly mcpId: string;
   readonly disabled: boolean;
   readonly expectedRevision: number;
+  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const current = inspectSharedMcpSetDisabled(input);
@@ -1856,6 +2172,14 @@ export function setSharedMcpDisabled(input: {
     ...input,
     owner,
     catalog: { ...current, mcp: { ...current.mcp, disabledServerIds } },
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'shared-mcp-disable', targetId: input.mcpId }],
+          },
+        }
+      : {}),
   });
 }
 
@@ -1879,6 +2203,7 @@ export function removeMcpEntry(input: {
   readonly owner: ResourceCatalogOwner;
   readonly mcpId: string;
   readonly expectedRevision: number;
+  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const current = inspectMcpRemove(input);
   return publishResourceCatalog({
@@ -1897,6 +2222,14 @@ export function removeMcpEntry(input: {
         ),
       },
     },
+    ...(input.publicationAuditAdmissionId
+      ? {
+          publicationAudit: {
+            admissionAuditEventId: input.publicationAuditAdmissionId,
+            targets: [{ targetKind: 'mcp', targetId: input.mcpId }],
+          },
+        }
+      : {}),
   });
 }
 
@@ -2275,6 +2608,49 @@ export function inspectPluginPackageTree(tree: readonly CatalogTreeFile[]): {
   };
 }
 
+/** Resolves the plugin and member targets a plugin import touches without enforcing `expectedRevision`. */
+export function resolvePluginImportTargets(input: {
+  readonly dataRoot: string;
+  readonly pluginId?: string;
+  readonly memberIds?: Readonly<Record<string, string>>;
+  readonly tree: readonly CatalogTreeFile[];
+  readonly workspaceId: string;
+}): readonly CatalogTargetRef[] {
+  const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const parsed = parsePluginPackage(treeFilesToEntries(input.tree));
+  const parsedId = ResourceCatalogIdSchema.safeParse(input.pluginId ?? parsed.displayName);
+  if (!parsedId.success) {
+    throw new CatalogInputError('Plugin catalog id requires explicit remapping.');
+  }
+  const pluginId = parsedId.data;
+  const mapping = new Map<string, string>();
+  for (const version of current.plugins.versions.filter((item) => item.entryId === pluginId)) {
+    for (const member of version.members) {
+      if (!mapping.has(member.packageKey)) {
+        mapping.set(member.packageKey, member.catalogId);
+      }
+    }
+  }
+  const targets: CatalogTargetRef[] = [{ targetKind: 'plugin', targetId: pluginId }];
+  for (const skill of parsed.skills) {
+    const id = ResourceCatalogIdSchema.safeParse(
+      input.memberIds?.[skill.packageKey] ?? mapping.get(skill.packageKey) ?? skill.displayName
+    );
+    if (id.success) {
+      targets.push({ targetKind: 'skill', targetId: id.data });
+    }
+  }
+  for (const mcp of parsed.mcp) {
+    const id = ResourceCatalogIdSchema.safeParse(
+      input.memberIds?.[mcp.packageKey] ?? mapping.get(mcp.packageKey) ?? mcp.displayName
+    );
+    if (id.success) {
+      targets.push({ targetKind: 'mcp', targetId: id.data });
+    }
+  }
+  return targets;
+}
+
 /** Validates Agent Plugin import preconditions in memory without staging snapshots or publishing. */
 export function inspectWorkspacePluginImport(input: {
   readonly dataRoot: string;
@@ -2289,6 +2665,7 @@ export function inspectWorkspacePluginImport(input: {
   readonly pluginId: string;
   readonly digest: string;
   readonly diagnostics: Array<{ packageKey: string; reason: string }>;
+  readonly touchedTargets: readonly CatalogTargetRef[];
 } {
   const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
   if (current.revision !== input.expectedRevision) {
@@ -2400,7 +2777,12 @@ export function inspectWorkspacePluginImport(input: {
         );
     }
   }
-  return { pluginId, digest, diagnostics: parsed.diagnostics };
+  const touchedTargets: CatalogTargetRef[] = [
+    { targetKind: 'plugin', targetId: pluginId },
+    ...skills.map((skill) => ({ targetKind: 'skill' as const, targetId: skill.id })),
+    ...mcpMembers.map((mcp) => ({ targetKind: 'mcp' as const, targetId: mcp.id })),
+  ];
+  return { pluginId, digest, diagnostics: parsed.diagnostics, touchedTargets };
 }
 
 /** Projects redacted plugin entries from a loaded resource catalog. */

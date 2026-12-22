@@ -12,7 +12,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
+import { catalogTargetKey, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import {
   readResourceCatalogOffMain,
   verifyWorkspacePluginPackageDigestOffMain,
@@ -123,7 +123,11 @@ export async function previewMcpDiscovery(
           dataRoot,
           scope,
           context.caller,
-          context.signal
+          context.signal,
+          {
+            requireConfirmed: true,
+            confirmedTargetKeys: [catalogTargetKey({ targetKind: 'mcp', targetId: input.mcpId })],
+          }
         );
         const entry = catalog.mcp.entries.find((candidate) => candidate.id === input.mcpId);
         const version = catalog.mcp.versions.find(

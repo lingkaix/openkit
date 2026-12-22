@@ -26,6 +26,60 @@ export const ResourceCatalogIdSchema = z.string().regex(CATALOG_ID);
 /** Canonical lowercase SHA-256 digest. */
 export const ResourceDigestSchema = z.string().regex(SHA256_DIGEST);
 
+/** Closed Supply catalog target kinds tracked by per-target publication audit proofs. */
+export const CatalogTargetKindSchema = z.enum([
+  'skill',
+  'skill-candidate',
+  'mcp',
+  'shared-mcp-disable',
+  'plugin',
+  'connector',
+]);
+export type CatalogTargetKind = z.infer<typeof CatalogTargetKindSchema>;
+
+/** Stable per-target publication audit key (`<targetKind>:<targetId>`). */
+export const CatalogTargetKeySchema = z.string().superRefine((value, context) => {
+  const separator = value.indexOf(':');
+  if (separator <= 0 || separator === value.length - 1) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Catalog target key must use <targetKind>:<targetId> format.',
+    });
+    return;
+  }
+  const kind = value.slice(0, separator);
+  const id = value.slice(separator + 1);
+  if (kind === 'skill-candidate') {
+    if (!ResourceCandidateIdSchema.safeParse(id).success) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Skill candidate target key requires a valid candidate ID.',
+      });
+    }
+    return;
+  }
+  if (
+    kind === 'skill' ||
+    kind === 'mcp' ||
+    kind === 'shared-mcp-disable' ||
+    kind === 'plugin' ||
+    kind === 'connector'
+  ) {
+    if (!ResourceCatalogIdSchema.safeParse(id).success || id.length > 128) {
+      context.addIssue({
+        code: 'custom',
+        message: `Catalog target key for ${kind} requires a valid catalog ID.`,
+      });
+    }
+    return;
+  }
+  context.addIssue({
+    code: 'custom',
+    message: `Unsupported catalog target kind: ${kind}.`,
+  });
+});
+export type CatalogTargetKey = z.infer<typeof CatalogTargetKeySchema>;
+
 /** Actor recorded on catalog provenance. */
 export const CatalogProducerSchema = z
   .object({
@@ -332,6 +386,8 @@ export const ResourceCatalogDocumentSchema = z
         versions: z.array(PluginVersionRecordSchema).default([]),
       })
       .strict(),
+    /** Latest admission Audit event ID stamped per published Supply target. */
+    publicationAuditRefs: z.record(CatalogTargetKeySchema, AuditEventIdSchema).optional(),
     revision: z.number().int().nonnegative(),
     scope: z.enum(['workspace', 'server']),
     schemaVersion: z.literal(1),

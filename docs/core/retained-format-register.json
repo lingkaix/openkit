@@ -168,9 +168,9 @@
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "pre-reset audit usage and evidence owner",
       "class": "retained evidence",
-      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in the current baseline; boot and Vault Audit retain their separate marker boundaries",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook and mediated semantics stay closed. Native containment Audit records in C/storage/core-journal-native.ts use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts",
+      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) through 0001_supply_publication_audit (nullable supply_publication_json with version 1); boot and Vault Audit retain their separate marker boundaries",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Native containment Audit records in C/storage/core-journal-native.ts use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
     {
@@ -368,9 +368,9 @@
       "predecessorLocation": "`W/db/workspace.sqlite`",
       "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner; docs/core/vault.md",
       "class": "canonical decisions and evidence",
-      "versionMarkerOrIdentity": "J(workspace) current baseline; Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
+      "versionMarkerOrIdentity": "J(workspace) through 0002_supply_publication_audit (nullable supply_publication_json with version 1); Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
       "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/vault/vault-use-records.ts retains its own validator",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts",
+      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair."
     },
     {
@@ -558,7 +558,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): one `0000_baseline`; J(workspace): one `0000_baseline`; J(user): one `0000_baseline`; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0001_supply_publication_audit; J(workspace): 0000_baseline..0002_supply_publication_audit; J(user): one `0000_baseline`; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
@@ -574,6 +574,18 @@
       "readerBoundary": "The Workspace configuration owner saves the existing catalog. Dispatch joins the exact captured root and commit to its current marked entry before Worker materialization. No new record, migration, or secondary authority.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Existing authored manifest references retain precedence."
+    }
+  ],
+  "supplyCatalogPublication": [
+    {
+      "family": "Supply catalog per-target publication markers and completion lineage",
+      "predecessorLocation": "`server/catalog/catalog.json` and `W/catalog/catalog.json` (`publicationAuditRefs`); `audit_events.supply_publication_json` in Core (`0001_supply_publication_audit`) and Workspace (`0002_supply_publication_audit`)",
+      "predecessorOwner": "docs/core/agent-supply.md; docs/core/protocol.md",
+      "class": "additive retained catalog marker and completion Audit lineage evidence",
+      "versionMarkerOrIdentity": "ResourceCatalogDocument schemaVersion 1 optional `publicationAuditRefs` map (`<targetKind>:<targetId>` -> admission Audit ID); `audit_events.supply_publication_json` version 1 (`scope`, `admissionAuditEventId`, `commandInputDigest`, `baseRevision`, `publishedRevision`, per-target `previousCompletionAuditEventId` and canonical `postPublicationDigest`)",
+      "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates closed target keys and Audit IDs; C/catalog/resource-catalog.ts computes canonical per-target digests excluding document revision, unrelated targets, and descriptive extensions; C/catalog/supply-storage.ts verifies unbroken linear per-target completion chains on every write pre-guard, first answer, live receipt hit, and expired lookup, failing closed with recovery_required without back-filling history.",
+      "fixtureSources": "C/catalog/supply-storage.contract.test.ts",
+      "gapOrLimit": "Pre-CR completion Audit rows without supply_publication_json v1 cannot prove file continuity and refuse replay with recovery_required; old catalog files without publicationAuditRefs remain readable."
     }
   ]
 }

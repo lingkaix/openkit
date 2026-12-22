@@ -193,9 +193,70 @@ export const AuditEventSchema = z
  */
 export type AuditEvent = z.infer<typeof AuditEventSchema>;
 
+/** Closed Supply catalog target kinds proven on completion Audit records. */
+export const SupplyPublicationTargetKindSchema = z.enum([
+  'skill',
+  'skill-candidate',
+  'mcp',
+  'shared-mcp-disable',
+  'plugin',
+  'connector',
+]);
+export type SupplyPublicationTargetKind = z.infer<typeof SupplyPublicationTargetKindSchema>;
+
+/** Per-target completion lineage and post-publication digest stored on a Supply completion Audit row. */
+export const SupplyPublicationTargetEvidenceV1Schema = z
+  .object({
+    targetKind: SupplyPublicationTargetKindSchema,
+    targetId: z.string().min(1).max(128),
+    previousCompletionAuditEventId: AuditEventIdSchema.nullable(),
+    postPublicationDigest: PolicyDigestV1Schema,
+  })
+  .strict();
+export type SupplyPublicationTargetEvidenceV1 = z.infer<
+  typeof SupplyPublicationTargetEvidenceV1Schema
+>;
+
+/** Versioned per-target Supply publication proof carried on Core and Workspace completion Audit rows. */
+export const SupplyPublicationEvidenceV1Schema = z
+  .object({
+    version: z.literal(1),
+    scope: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('server') }).strict(),
+      z.object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }).strict(),
+    ]),
+    admissionAuditEventId: AuditEventIdSchema,
+    commandInputDigest: PolicyDigestV1Schema,
+    baseRevision: z.number().int().nonnegative(),
+    publishedRevision: z.number().int().positive(),
+    targets: z.array(SupplyPublicationTargetEvidenceV1Schema).min(1),
+  })
+  .strict()
+  .superRefine((evidence, context) => {
+    if (evidence.publishedRevision !== evidence.baseRevision + 1) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Supply publication publishedRevision must advance baseRevision by 1.',
+      });
+    }
+    const seen = new Set<string>();
+    for (const target of evidence.targets) {
+      const key = `${target.targetKind}:${target.targetId}`;
+      if (seen.has(key)) {
+        context.addIssue({
+          code: 'custom',
+          message: `Duplicate Supply publication target: ${key}.`,
+        });
+      }
+      seen.add(key);
+    }
+  });
+export type SupplyPublicationEvidenceV1 = z.infer<typeof SupplyPublicationEvidenceV1Schema>;
+
 /** Native Audit carriage for required kernel lifecycle facts, independent of the App read contract. */
 export const KernelAuditEventSchema = AuditEventSchema.extend({
   kernelEvidence: KernelAuditEvidenceSchema.optional(),
+  supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
 });
 
 export type KernelAuditEvent = z.infer<typeof KernelAuditEventSchema>;

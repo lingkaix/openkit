@@ -1017,16 +1017,34 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    // Candidate decision interruption: decision.auditRef points to committed admission Audit and retry stays recovery_required.
+    // Writing a new command onto the unconfirmed target refuses recovery_required before mutating.
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-import'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 2,
+            displayName: 'Purge Safety Skill',
+            activate: true,
+            tree: skillTree('purge-safety-skill', 'v2 blocked by unconfirmed target'),
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Candidate decision interruption on an independent healthy Skill: decision.auditRef points
+    // to committed admission Audit and retry stays recovery_required.
     const v2 = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
           expectedRevision: 2,
-          displayName: 'Purge Safety Skill',
+          displayName: 'Candidate Safety Skill',
           activate: true,
-          tree: skillTree('purge-safety-skill', 'v2 active'),
+          tree: skillTree('candidate-safety-skill', 'v2 active'),
         },
         ctx
       )
@@ -1040,7 +1058,7 @@ describe('Supply storage and composition contract', () => {
           skillId: v2.entry.id,
           baseDigest: v2.version.digest,
           summary: 'Propose v3',
-          tree: skillTree('purge-safety-skill', 'v3 candidate'),
+          tree: skillTree('candidate-safety-skill', 'v3 candidate'),
         },
         ctx
       )
@@ -1380,7 +1398,8 @@ describe('Supply storage and composition contract', () => {
       .run(selectReqId);
     fixture.workspace
       .prepare(
-        `UPDATE audit_events SET summary = 'Legacy summary without input digest.'
+        `UPDATE audit_events
+         SET summary = 'Legacy summary without input digest.', supply_publication_json = NULL
          WHERE request_id = ? AND action = 'catalog.skill-select'`
       )
       .run(selectReqId);
@@ -1388,7 +1407,8 @@ describe('Supply storage and composition contract', () => {
       runAs(fixture, ownerId, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
-    // Remote-source import classifies expired replay and conflict via findReplay BEFORE stale-revision or acquisition.
+    // Legacy completed Audit without v1 per-target evidence refuses same-input replay (no back-fill)
+    // and still classifies changed input on the same completed key as idempotency_key_conflict.
     const remoteReqId = randomUUID();
     const remoteInput = {
       workspaceId: fixture.workspaceId,
@@ -1419,11 +1439,9 @@ describe('Supply storage and composition contract', () => {
       );
     });
 
-    const remoteReplayed = await runAs(fixture, ownerId, (ctx) =>
-      ops['catalog.skill-import'](remoteInput, ctx)
-    );
-    expect(remoteReplayed.revision).toBe(1);
-    expect(remoteReplayed.version.digest).toBe(v1.version.digest);
+    await expect(
+      runAs(fixture, ownerId, (ctx) => ops['catalog.skill-import'](remoteInput, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
     await expect(
       runAs(fixture, ownerId, (ctx) =>

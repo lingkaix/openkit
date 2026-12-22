@@ -65,6 +65,8 @@ export const auditEvents = sqliteTable(
     policyInvocationJson: text('policy_invocation_json'),
     /** Policy candidate validation, persistence and activation evidence. */
     policyWriteOutcomeJson: text('policy_write_outcome_json'),
+    /** Versioned per-target Supply catalog publication proof on Core and Workspace completion rows. */
+    supplyPublicationJson: text('supply_publication_json'),
     /** Event outcome. */
     outcome: text('outcome').$type<AuditEventOutcome>().notNull(),
     /** Event severity. */
