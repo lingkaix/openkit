@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import type { KnowledgeMount } from '@openkit/config-schema';
+import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
   ConfigDeleteResult,
@@ -41,6 +41,7 @@ import type {
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
+  SerializedAepSnapshotRecord,
   WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import type {
@@ -108,7 +109,11 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'prepare-backup-download-stream' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-backup-download-chunk' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'close-backup-download-stream' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'close-backup-download-stream' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'record-aep-snapshot' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'find-aep-snapshot' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -130,7 +135,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'stage-workspace-restore-tree' ||
     request.kind === 'swap-workspace-restore-roots' ||
     request.kind === 'inspect-and-reverse-workspace-restore' ||
-    request.kind === 'retire-workspace-restore-slot'
+    request.kind === 'retire-workspace-restore-slot' ||
+    request.kind === 'record-aep-snapshot'
   );
 }
 
@@ -932,6 +938,63 @@ export function fileWorkerReadBackupDownloadChunk(
 ): Promise<FileWorkerBackupDownloadChunkResult> {
   return sharedFileWorker.call<FileWorkerBackupDownloadChunkResult>(
     { kind: 'read-backup-download-chunk', ...input },
+    signal
+  );
+}
+
+export function fileWorkerRecordAepSnapshot(
+  input: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly environmentPackage: AgentEnvironmentPackage;
+    readonly createdAt: string;
+  },
+  signal?: AbortSignal
+): Promise<SerializedAepSnapshotRecord> {
+  return sharedFileWorker.call<SerializedAepSnapshotRecord>(
+    { kind: 'record-aep-snapshot', ...input },
+    signal
+  );
+}
+
+export function fileWorkerFindAepSnapshot(
+  input: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly launchId: string;
+    readonly snapshotId: string;
+  },
+  signal?: AbortSignal
+): Promise<SerializedAepSnapshotRecord | null> {
+  return sharedFileWorker.call<SerializedAepSnapshotRecord | null>(
+    { kind: 'find-aep-snapshot', ...input },
+    signal
+  );
+}
+
+export function fileWorkerListAepSnapshots(
+  input: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+  },
+  signal?: AbortSignal
+): Promise<SerializedAepSnapshotRecord[]> {
+  return sharedFileWorker.call<SerializedAepSnapshotRecord[]>(
+    { kind: 'list-aep-snapshots', ...input },
+    signal
+  );
+}
+
+export function fileWorkerReadAepSnapshotById(
+  input: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly snapshotId: string;
+  },
+  signal?: AbortSignal
+): Promise<SerializedAepSnapshotRecord | null> {
+  return sharedFileWorker.call<SerializedAepSnapshotRecord | null>(
+    { kind: 'read-aep-snapshot-by-id', ...input },
     signal
   );
 }

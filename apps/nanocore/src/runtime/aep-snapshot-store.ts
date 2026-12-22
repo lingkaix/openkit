@@ -1,367 +1,134 @@
-import { lstat, mkdir, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import type { AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord } from '@openkit/app-api-schemas';
-import {
-  type AgentEnvironmentPackage,
-  AgentEnvironmentPackageSchema,
-  RetainedAgentEnvironmentPackageSchema,
-  redactAgentEnvironmentPackageSnapshot,
-} from '@openkit/config-schema';
-import {
-  compareCodeUnits,
-  LaunchIdSchema,
-  readRetainedV1,
-  ThreadIdSchema,
-  TimestampSchema,
-  TurnIdSchema,
-  WorkspaceIdSchema,
-  writeRetainedV1,
-} from '@openkit/protocol';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { sha256Hex } from '@openkit/protocol/digest';
-import {
-  readCanonicalTextFileAsync,
-  syncCanonicalDirectoryAsync,
-  syncCanonicalTreeAsync,
-  writeCanonicalFileAtomicAsync,
-} from '@openkit/storage';
-import { z } from 'zod';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from '../storage/agent-environment-snapshot-errors.js';
-import { assertSafeWorkspacePathSegment } from '../storage/workspace-path-segment.js';
+import {
+  FileWorkerError,
+  fileWorkerFindAepSnapshot,
+  fileWorkerListAepSnapshots,
+  fileWorkerReadAepSnapshotById,
+  fileWorkerRecordAepSnapshot,
+} from '../storage/file-worker-client.js';
+import type { SerializedAepSnapshotRecord } from '../storage/file-worker-protocol.js';
+import type {
+  AgentEnvironmentPackageSnapshotReadRecord,
+  AgentEnvironmentPackageSnapshotRecord,
+} from './aep-snapshot-worker-ops.js';
 
-export { AgentEnvironmentSnapshotPreparationError, AgentEnvironmentSnapshotReadError };
-
-const StoredAgentEnvironmentSnapshotV1Schema = z
-  .object({
-    snapshotId: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    turnId: TurnIdSchema,
-    threadId: ThreadIdSchema,
-    launchId: LaunchIdSchema,
-    agentId: z.string().min(1),
-    packageId: z.string().min(1),
-    runtimeKind: z.string().min(1),
-    backendKind: z.string().min(1),
-    contentDigest: z.string().min(1),
-    snapshot: z.record(z.string(), z.any()),
-    createdAt: TimestampSchema,
-  })
-  .strip();
-
-/** Durable Workspace-owned AEP snapshot record with its validated known-field view. */
-export type AgentEnvironmentPackageSnapshotRecord = Omit<
-  AppApiAgentEnvironmentPackageSnapshotRecord,
-  'snapshot'
-> & { readonly snapshot: AgentEnvironmentPackage };
-
-/** Ledger read retaining the digest-covered original JSON as a non-enumerable property. */
-export type AgentEnvironmentPackageSnapshotReadRecord = AgentEnvironmentPackageSnapshotRecord & {
-  readonly retainedSnapshot: AgentEnvironmentPackage;
+export {
+  type AgentEnvironmentPackageSnapshotReadRecord,
+  type AgentEnvironmentPackageSnapshotRecord,
+  AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
 };
-
-function launchesRootAtDatabasePath(databasePath: string): string {
-  return join(dirname(dirname(databasePath)), 'runtime', 'launches');
-}
-
-function snapshotDigest(snapshot: Readonly<Record<string, unknown>>): string {
-  return sha256Hex(JSON.stringify(snapshot));
-}
 
 /** Identity of the Policy that a package was admitted with, in the serialization of its snapshot. */
 export const admittedPolicyDigest = ({ policy }: AgentEnvironmentPackage): string =>
-  `sha256:${snapshotDigest(policy)}`;
+  `sha256:${sha256Hex(JSON.stringify(policy))}`;
 
-function isEnoent(error: unknown): boolean {
-  return (
-    error !== null &&
-    typeof error === 'object' &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  );
-}
-
-async function lstatOrNull(path: string) {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (isEnoent(error)) return null;
-    throw error;
-  }
-}
-
-function validateSnapshotRecord(
-  workspaceId: string,
-  value: unknown
+function attachRetainedSnapshot(
+  serialized: SerializedAepSnapshotRecord
 ): AgentEnvironmentPackageSnapshotReadRecord {
-  const candidate = value as AgentEnvironmentPackageSnapshotReadRecord;
-  const hasRetainedSnapshot =
-    candidate &&
-    typeof candidate === 'object' &&
-    Object.getOwnPropertyDescriptor(candidate, 'retainedSnapshot')?.enumerable === false;
-  const parsed = StoredAgentEnvironmentSnapshotV1Schema.parse(
-    hasRetainedSnapshot ? { ...candidate, snapshot: candidate.retainedSnapshot } : value
-  );
-  if (parsed.contentDigest !== snapshotDigest(parsed.snapshot)) {
-    throw new Error(`Agent environment package snapshot digest mismatch: ${parsed.snapshotId}`);
-  }
-  const snapshot = RetainedAgentEnvironmentPackageSchema.parse(parsed.snapshot);
-  if (
-    hasRetainedSnapshot &&
-    !isDeepStrictEqual(snapshot, RetainedAgentEnvironmentPackageSchema.parse(candidate.snapshot))
-  ) {
-    throw new Error(
-      `Agent environment package snapshot retained core mismatch: ${parsed.snapshotId}`
-    );
-  }
-  if (
-    !isDeepStrictEqual(
-      parsed.snapshot,
-      redactAgentEnvironmentPackageSnapshot(parsed.snapshot as AgentEnvironmentPackage)
-    )
-  ) {
-    throw new Error(`Agent environment package snapshot is not redacted: ${parsed.snapshotId}`);
-  }
-  const record: AgentEnvironmentPackageSnapshotRecord = { ...parsed, snapshot };
-  if (record.workspaceId !== workspaceId) {
-    throw new Error(`Workspace snapshot owner mismatch: ${workspaceId}`);
-  }
-  assertSafeWorkspacePathSegment(record.launchId, 'launch ID');
-  assertSafeWorkspacePathSegment(record.snapshotId, 'snapshot id');
-  if (
-    record.snapshotId !== snapshot.snapshotId ||
-    record.workspaceId !== snapshot.scope.workspaceId ||
-    record.turnId !== snapshot.scope.turnId ||
-    record.threadId !== snapshot.scope.threadId ||
-    record.launchId !== snapshot.scope.launchId ||
-    record.agentId !== snapshot.agent.agentId ||
-    record.packageId !== snapshot.packageId ||
-    record.runtimeKind !== snapshot.agent.runtimeKind ||
-    record.backendKind !== snapshot.backend.preferred
-  ) {
-    throw new Error(`Agent environment package snapshot lineage mismatch: ${record.snapshotId}`);
-  }
+  const record: AgentEnvironmentPackageSnapshotRecord = { ...serialized.record };
   return Object.defineProperty(record, 'retainedSnapshot', {
-    value: parsed.snapshot,
+    value: serialized.retainedSnapshot,
   }) as AgentEnvironmentPackageSnapshotReadRecord;
 }
 
-async function readSnapshotFile(
-  workspaceId: string,
-  path: string,
-  launchId: string,
-  snapshotId: string,
-  signal?: AbortSignal
-): Promise<AgentEnvironmentPackageSnapshotReadRecord> {
-  const entry = await lstat(path);
-  if (!entry.isFile()) {
-    throw new Error(`Agent environment package snapshot is not a regular file: ${snapshotId}`);
-  }
-  const raw = await readCanonicalTextFileAsync(path, signal);
-  let record: AgentEnvironmentPackageSnapshotReadRecord;
-  try {
-    record = readRetainedV1(JSON.parse(raw), (value) => validateSnapshotRecord(workspaceId, value));
-  } catch (cause) {
-    if (cause instanceof SyntaxError || cause instanceof z.ZodError || cause instanceof TypeError) {
-      throw new AgentEnvironmentSnapshotReadError(cause);
+function mapAepWorkerError(error: unknown): never {
+  if (error instanceof FileWorkerError) {
+    if (error.code === 'invalid_request' && error.message === 'aep_snapshot_preparation_error') {
+      throw new AgentEnvironmentSnapshotPreparationError(error);
     }
-    throw cause;
+    if (error.code === 'not_found' && error.message === 'aep_snapshot_read_error') {
+      throw new AgentEnvironmentSnapshotReadError(error);
+    }
   }
-  if (record.launchId !== launchId || record.snapshotId !== snapshotId) {
-    throw new Error(`Agent environment package snapshot path mismatch: ${snapshotId}`);
-  }
-  return record;
+  throw error;
 }
 
-async function ensureCanonicalParents(
-  root: string,
-  launchId: string,
-  createMissing: boolean
-): Promise<'present' | 'created'> {
-  const parents = [
-    dirname(root),
-    root,
-    join(root, launchId),
-    join(root, launchId, 'aep-snapshots'),
-  ];
-  let created = false;
-  for (const directory of parents) {
-    const entry = await lstatOrNull(directory);
-    if (entry) {
-      if (!entry.isDirectory()) {
-        throw new Error(
-          `Agent environment package snapshot parent is not a directory: ${launchId}`
-        );
-      }
-      continue;
-    }
-    if (!createMissing) {
-      throw new Error(`Agent environment package snapshot parent is missing: ${launchId}`);
-    }
-    await mkdir(directory, { recursive: false }).catch(async (error) => {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const existing = await lstat(directory);
-      if (!existing.isDirectory()) {
-        throw new Error(
-          `Agent environment package snapshot parent is not a directory: ${launchId}`
-        );
-      }
-    });
-    created = true;
-  }
-  return created ? 'created' : 'present';
-}
-
-/** Persists one redacted AEP snapshot asynchronously into the selected Workspace tree. */
+/** Persists one redacted AEP snapshot off-Main inside the shared file worker. */
 export async function recordAgentEnvironmentPackageSnapshotOffMain(
   scope: { readonly workspaceId: string; readonly databasePath: string },
   input: { readonly environmentPackage: AgentEnvironmentPackage; readonly createdAt: string },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotRecord> {
-  let record: AgentEnvironmentPackageSnapshotReadRecord;
   try {
-    const snapshot = AgentEnvironmentPackageSchema.parse(
-      redactAgentEnvironmentPackageSnapshot(input.environmentPackage)
-    );
-    record = validateSnapshotRecord(scope.workspaceId, {
-      snapshotId: snapshot.snapshotId,
-      workspaceId: snapshot.scope.workspaceId,
-      turnId: snapshot.scope.turnId,
-      threadId: snapshot.scope.threadId,
-      launchId: snapshot.scope.launchId,
-      agentId: snapshot.agent.agentId,
-      packageId: snapshot.packageId,
-      runtimeKind: snapshot.agent.runtimeKind,
-      backendKind: snapshot.backend.preferred,
-      contentDigest: snapshotDigest(snapshot),
-      snapshot,
-      createdAt: input.createdAt,
-    });
-  } catch (cause) {
-    throw new AgentEnvironmentSnapshotPreparationError(cause);
-  }
-  const root = launchesRootAtDatabasePath(scope.databasePath);
-  const path = join(root, record.launchId, 'aep-snapshots', `${record.snapshotId}.json`);
-  const parentStatus = await ensureCanonicalParents(root, record.launchId, true);
-  const checkMatch = async () => {
-    const existing = await readSnapshotFile(
-      scope.workspaceId,
-      path,
-      record.launchId,
-      record.snapshotId,
+    const serialized = await fileWorkerRecordAepSnapshot(
+      {
+        workspaceId: scope.workspaceId,
+        databasePath: scope.databasePath,
+        environmentPackage: input.environmentPackage,
+        createdAt: input.createdAt,
+      },
       signal
     );
-    if (
-      existing.contentDigest === record.contentDigest &&
-      JSON.stringify(existing.retainedSnapshot) === JSON.stringify(record.retainedSnapshot)
-    ) {
-      await syncCanonicalTreeAsync(path);
-      await syncCanonicalDirectoryAsync(dirname(path));
-      return existing;
-    }
-    throw new Error(`Agent environment package snapshot conflict: ${record.snapshotId}`);
-  };
-  if (parentStatus === 'present' && (await lstatOrNull(path))) {
-    return checkMatch();
-  }
-  const serialized = `${JSON.stringify(
-    writeRetainedV1({ ...record, snapshot: record.retainedSnapshot }),
-    null,
-    2
-  )}\n`;
-  const byteLength = Buffer.byteLength(serialized, 'utf8');
-  signal?.throwIfAborted();
-  try {
-    await writeCanonicalFileAtomicAsync(
-      path,
-      serialized,
-      byteLength,
-      undefined,
-      undefined,
-      'create',
-      signal
-    );
+    return attachRetainedSnapshot(serialized);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    return checkMatch();
+    mapAepWorkerError(error);
   }
-  return readSnapshotFile(scope.workspaceId, path, record.launchId, record.snapshotId, signal);
 }
 
-/** Reads the snapshot of one launch, or answers null when that launch has none with this id. */
+/** Reads the snapshot of one launch off-Main inside the shared file worker, or answers null when absent. */
 export async function findAgentEnvironmentPackageSnapshotOffMain(
   scope: { readonly workspaceId: string; readonly databasePath: string },
   { launchId, snapshotId }: { readonly launchId: string; readonly snapshotId: string },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
-  assertSafeWorkspacePathSegment(launchId, 'launch ID');
-  assertSafeWorkspacePathSegment(snapshotId, 'snapshot id');
-  const root = launchesRootAtDatabasePath(scope.databasePath);
-  const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
-  if (!(await lstatOrNull(path))) return null;
-  await ensureCanonicalParents(root, launchId, false);
-  return readSnapshotFile(scope.workspaceId, path, launchId, snapshotId, signal);
+  try {
+    const serialized = await fileWorkerFindAepSnapshot(
+      {
+        workspaceId: scope.workspaceId,
+        databasePath: scope.databasePath,
+        launchId,
+        snapshotId,
+      },
+      signal
+    );
+    return serialized ? attachRetainedSnapshot(serialized) : null;
+  } catch (error) {
+    mapAepWorkerError(error);
+  }
 }
 
-/** Lists redacted AEP snapshots asynchronously from the selected Workspace tree in stable order. */
+/** Lists redacted AEP snapshots off-Main inside the shared file worker in stable order. */
 export async function listExportableAgentEnvironmentPackageSnapshotsOffMain(
   scope: { readonly workspaceId: string; readonly databasePath: string },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord[]> {
-  const root = launchesRootAtDatabasePath(scope.databasePath);
-  const rootEntry = await lstatOrNull(root);
-  if (!rootEntry) return [];
-  if (!rootEntry.isDirectory()) {
-    throw new Error('Agent environment package session root must be a directory.');
+  try {
+    const items = await fileWorkerListAepSnapshots(
+      {
+        workspaceId: scope.workspaceId,
+        databasePath: scope.databasePath,
+      },
+      signal
+    );
+    return items.map(attachRetainedSnapshot);
+  } catch (error) {
+    mapAepWorkerError(error);
   }
-  const records: AgentEnvironmentPackageSnapshotReadRecord[] = [];
-  for (const sessionEntry of await readdir(root, { withFileTypes: true })) {
-    signal?.throwIfAborted();
-    if (sessionEntry.isSymbolicLink()) {
-      throw new Error(`Agent environment package session path is symbolic: ${sessionEntry.name}`);
-    }
-    if (!sessionEntry.isDirectory()) continue;
-    const snapshotsRoot = join(root, sessionEntry.name, 'aep-snapshots');
-    const snapshotsEntry = await lstatOrNull(snapshotsRoot);
-    if (!snapshotsEntry) continue;
-    if (!snapshotsEntry.isDirectory()) {
-      throw new Error(
-        `Agent environment package snapshot root must be a directory: ${sessionEntry.name}`
-      );
-    }
-    for (const snapshotEntry of await readdir(snapshotsRoot, { withFileTypes: true })) {
-      signal?.throwIfAborted();
-      if (snapshotEntry.isSymbolicLink()) {
-        throw new Error(
-          `Agent environment package snapshot path is symbolic: ${snapshotEntry.name}`
-        );
-      }
-      if (!snapshotEntry.isFile() || !snapshotEntry.name.endsWith('.json')) continue;
-      const snapshotId = snapshotEntry.name.slice(0, -'.json'.length);
-      records.push(
-        await readSnapshotFile(
-          scope.workspaceId,
-          join(snapshotsRoot, snapshotEntry.name),
-          sessionEntry.name,
-          snapshotId,
-          signal
-        )
-      );
-    }
+}
+
+/** Reads a single redacted AEP snapshot by id off-Main inside the shared file worker. */
+export async function readAgentEnvironmentPackageSnapshotByIdOffMain(
+  scope: { readonly workspaceId: string; readonly databasePath: string },
+  snapshotId: string,
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
+  try {
+    const serialized = await fileWorkerReadAepSnapshotById(
+      {
+        workspaceId: scope.workspaceId,
+        databasePath: scope.databasePath,
+        snapshotId,
+      },
+      signal
+    );
+    return serialized ? attachRetainedSnapshot(serialized) : null;
+  } catch (error) {
+    mapAepWorkerError(error);
   }
-  records.sort(
-    (left, right) =>
-      compareCodeUnits(left.createdAt, right.createdAt) ||
-      compareCodeUnits(left.snapshotId, right.snapshotId)
-  );
-  const seen = new Set<string>();
-  for (const record of records) {
-    if (seen.has(record.snapshotId)) {
-      throw new Error(`Duplicate agent environment package snapshot: ${record.snapshotId}`);
-    }
-    seen.add(record.snapshotId);
-  }
-  return records;
 }

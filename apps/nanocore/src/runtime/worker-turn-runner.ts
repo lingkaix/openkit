@@ -1104,11 +1104,13 @@ export function createWorkerTurnRunner(deps: {
     const launchAuthorized = await verifyLiveLaunchAuthority();
     if (shutdown.aborted) return;
     if (!launchAuthorized) {
+      // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
+      // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
         terminalCause: 'authority_denied',
-        admissionStatus: 'denied',
+        ...(storedTurn.triggerActor.kind === 'automation' ? {} : { admissionStatus: 'denied' }),
       }).catch(() => {});
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
@@ -1224,11 +1226,13 @@ export function createWorkerTurnRunner(deps: {
     const postSlotAuthorized = await verifyLiveLaunchAuthority();
     if (shutdown.aborted) return;
     if (!postSlotAuthorized) {
+      // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
+      // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
         terminalCause: 'authority_denied',
-        admissionStatus: 'denied',
+        ...(storedTurn.triggerActor.kind === 'automation' ? {} : { admissionStatus: 'denied' }),
       }).catch(() => {});
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
@@ -1361,26 +1365,49 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 4b. Persist the redacted Agent Environment Package snapshot before launching.
+    // 4b. Enter Workspace exclusion (B1), resolve target inside it, and durably persist redacted
+    //     AEP snapshot off-Main inside the file worker (A4). Fail closed before launch on error (A3).
     try {
-      const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
-        access: 'write',
-        signal: shutdown,
-      });
-      await recordAgentEnvironmentPackageSnapshotOffMain(
-        { workspaceId, databasePath: wsTarget.dbPath },
-        { environmentPackage, createdAt: now },
-        shutdown
-      );
-    } catch (error) {
-      if (!shutdown.aborted) {
-        logRedactedErrorCause('worker_aep_snapshot_write_failed', error, {
-          workspaceId,
-          turnId,
-          launchId,
-          packageSnapshotId,
+      const leaveWorkspace = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
+      try {
+        const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+          access: 'write',
+          signal: shutdown,
         });
+        await recordAgentEnvironmentPackageSnapshotOffMain(
+          { workspaceId, databasePath: wsTarget.dbPath },
+          { environmentPackage, createdAt: now },
+          shutdown
+        );
+      } finally {
+        leaveWorkspace();
       }
+    } catch (error) {
+      if (shutdown.aborted) return;
+      logRedactedErrorCause('worker_aep_snapshot_write_failed', error, {
+        workspaceId,
+        turnId,
+        launchId,
+        packageSnapshotId,
+      });
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'aep_snapshot_write_failed',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'worker_package_snapshot_failed',
+          message: errorMessageOf(
+            error,
+            'Worker environment package snapshot could not be persisted.'
+          ),
+        },
+        requestId: start.requestId,
+      });
+      return;
     }
 
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
@@ -2917,7 +2944,16 @@ export function createWorkerTurnRunner(deps: {
       shutdown
     );
     if (claim.status === 'already-owned') {
-      return;
+      // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
+      // (open + not_accepted) once; preserve exclusion for any accepted, unknown, or closing attempt (9f9083994 A1).
+      if (
+        claim.phase !== 'open' ||
+        claim.disposition !== 'not_accepted' ||
+        activeRuns.has(turnId) ||
+        queue.some((item) => item.turn.turnId === turnId)
+      ) {
+        return;
+      }
     }
     queue.push({
       turn: { workspaceId, threadId, turnId },

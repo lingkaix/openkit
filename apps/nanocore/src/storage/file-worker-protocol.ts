@@ -1,4 +1,4 @@
-import type { WorkspaceExportManifest } from '@openkit/config-schema';
+import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -7,6 +7,7 @@ import type {
   ConfigSaveInput,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type {
   WorkspaceExportSnapshotOutput,
   WorkspaceExportWorkerAdmission,
@@ -347,6 +348,35 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'close-backup-download-stream';
       readonly streamId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'record-aep-snapshot';
+      readonly workspaceId: string;
+      readonly databasePath: string;
+      readonly environmentPackage: AgentEnvironmentPackage;
+      readonly createdAt: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'find-aep-snapshot';
+      readonly workspaceId: string;
+      readonly databasePath: string;
+      readonly launchId: string;
+      readonly snapshotId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'list-aep-snapshots';
+      readonly workspaceId: string;
+      readonly databasePath: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-aep-snapshot-by-id';
+      readonly workspaceId: string;
+      readonly databasePath: string;
+      readonly snapshotId: string;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -459,7 +489,7 @@ export interface FileWorkerBackupDownloadChunkResult {
   readonly done: boolean;
 }
 
-export type { RawWorkspaceConfigFiles };
+export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {

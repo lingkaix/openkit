@@ -37,6 +37,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { createEnvironmentOperationImplementations } from './environment-operation-implementations.js';
 import { admitStartedTurn } from './turn-commands.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread } from './work-history-writes.js';
@@ -1520,5 +1521,111 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       String(h3.state.lastCaptureIdentity.collectionId)
     );
     expect(falseCol?.unstable).toBe(false);
+  });
+
+  it('fails closed before launch when AEP snapshot persistence fails, enters Workspace exclusion, and serves snapshots via file worker (review2-n2-9f9083994 A3, A4, B1)', async () => {
+    // 1. A3: replacing runtime/launches with a regular file forces snapshot persistence failure ->
+    // fails closed BEFORE launch with ZERO Worker launches and ZERO open attempts/Sandboxes.
+    const h = createFaultHarness({
+      startupMs: 3_000,
+      executionMs: 3_000,
+      interruptGraceMs: 1_000,
+      stopWaitMs: 2_000,
+    });
+    harnesses.push(h);
+    const wsTarget = await workspaceTarget(h.fixture.dataRoot, h.fixture.workspaceId, {
+      access: 'write',
+    });
+    const runtimeDir = join(dirname(dirname(wsTarget.dbPath)), 'runtime');
+    mkdirSync(runtimeDir, { recursive: true });
+    writeFileSync(join(runtimeDir, 'launches'), 'not-a-directory', 'utf8');
+
+    const blocked = await h.admitTask('Snapshot persistence fails');
+    await h.runner.turnExecution.begin(blocked, {
+      requestId: blocked.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const blockedEnded = await h.waitForTurnTerminal(blocked.turnId);
+    expect(blockedEnded.status).toBe('failed');
+    expect(blockedEnded.error?.code).toBe('worker_package_snapshot_failed');
+    expect(h.state.createCalls).toBe(0);
+    expect(await listOpenWorkerAttemptsOffMain(h.fixture.dataRoot)).toEqual([]);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toEqual([]);
+    harnesses.pop();
+    await h.cleanup();
+
+    // 2. B1 + A4: frozen Workspace refuses AEP snapshot write before launch (enterWorkspace),
+    // and an ordinary run persists + reads snapshots through the off-Main shared file worker.
+    const h2 = createFaultHarness({
+      startupMs: 3_000,
+      executionMs: 3_000,
+      interruptGraceMs: 1_000,
+      stopWaitMs: 2_000,
+    });
+    harnesses.push(h2);
+    const okTask = await h2.admitTask('Snapshot persists and reads off-Main');
+    await h2.runner.turnExecution.begin(okTask, {
+      requestId: okTask.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const okEnded = await h2.waitForTurnTerminal(okTask.turnId);
+    expect(okEnded.status).toBe('completed');
+
+    const envOps = createEnvironmentOperationImplementations({ dataRoot: h2.fixture.dataRoot });
+    const listed = await envOps['environment.snapshot-list'](
+      { workspaceId: h2.fixture.workspaceId },
+      { signal: h2.shutdown.signal } as never
+    );
+    expect(listed.items).toHaveLength(1);
+    const snap = listed.items[0]!;
+    expect(snap.turnId).toBe(okTask.turnId);
+    const readOne = await envOps['environment.snapshot-read'](
+      { workspaceId: h2.fixture.workspaceId, snapshotId: snap.snapshotId },
+      { signal: h2.shutdown.signal } as never
+    );
+    expect(readOne.snapshotId).toBe(snap.snapshotId);
+    expect(readOne.contentDigest).toBe(snap.contentDigest);
+
+    // Verify B1: snapshot publication enters Workspace exclusion (enterWorkspace) BEFORE writing,
+    // and fails closed with ZERO Sandbox creates if the Workspace is frozen.
+    const storageClient = getCoreStorageClient(h2.fixture.dataRoot);
+    const enterSpy = vi.spyOn(storageClient, 'enterWorkspace');
+    try {
+      const normalTask = await h2.admitTask('Enters Workspace exclusion for snapshot');
+      await h2.runner.turnExecution.begin(normalTask, {
+        requestId: normalTask.requestId,
+        modelId: 'smart',
+        storageChoice: null,
+        credential: null,
+        serverAdminTokenId: null,
+      });
+      expect((await h2.waitForTurnTerminal(normalTask.turnId)).status).toBe('completed');
+      expect(enterSpy).toHaveBeenCalledWith(h2.fixture.workspaceId);
+      const createsBeforeFreeze = h2.state.createCalls;
+
+      enterSpy.mockImplementationOnce(() => {
+        throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
+      });
+      const frozenTask = await h2.admitTask('Blocked by Workspace freeze during snapshot');
+      await h2.runner.turnExecution.begin(frozenTask, {
+        requestId: frozenTask.requestId,
+        modelId: 'smart',
+        storageChoice: null,
+        credential: null,
+        serverAdminTokenId: null,
+      });
+      const frozenEnded = await h2.waitForTurnTerminal(frozenTask.turnId);
+      expect(frozenEnded.status).toBe('failed');
+      expect(frozenEnded.error?.code).toBe('worker_package_snapshot_failed');
+      expect(h2.state.createCalls).toBe(createsBeforeFreeze);
+    } finally {
+      enterSpy.mockRestore();
+    }
   });
 });

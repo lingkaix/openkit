@@ -98,12 +98,22 @@ import {
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { decodeSourcePointer } from '../knowledge/source-pointers.js';
-import { listExportableAgentEnvironmentPackageSnapshotsOffMain } from '../runtime/aep-snapshot-store.js';
+import {
+  findAgentEnvironmentPackageSnapshotInWorker,
+  listExportableAgentEnvironmentPackageSnapshotsInWorker,
+  readAgentEnvironmentPackageSnapshotByIdInWorker,
+  recordAgentEnvironmentPackageSnapshotInWorker,
+  serializeAepSnapshotRecord,
+} from '../runtime/aep-snapshot-worker-ops.js';
 import { decodeEventBody, decodeItemBody } from '../runtime/history-records.js';
 import type {
   WorkspaceExportSnapshotOutput,
   WorkspaceExportWorkerAdmission,
 } from '../storage-operations/workspace.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
+} from './agent-environment-snapshot-errors.js';
 import { readArtifactVersionRecord } from './artifacts/artifact-version-records.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import {
@@ -1264,7 +1274,7 @@ async function prepareWorkspaceExportPlanAsync(input: {
   // 9. Portable redacted Worker AEP snapshots + admission & Context Package verification (A3).
   const threadIds = new Set(snapshot.threads.map((thread) => thread.id));
   const turnToThread = new Map(snapshot.turns.map((turn) => [turn.id, turn.threadId]));
-  const aepSnapshots = await listExportableAgentEnvironmentPackageSnapshotsOffMain({
+  const aepSnapshots = await listExportableAgentEnvironmentPackageSnapshotsInWorker({
     workspaceId,
     databasePath,
   });
@@ -4709,6 +4719,69 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'close-backup-download-stream': {
       closeBackupDownloadStreamSync(request.streamId);
       return { ok: true };
+    }
+
+    case 'record-aep-snapshot': {
+      try {
+        const record = await recordAgentEnvironmentPackageSnapshotInWorker(
+          { workspaceId: request.workspaceId, databasePath: request.databasePath },
+          { environmentPackage: request.environmentPackage, createdAt: request.createdAt }
+        );
+        return serializeAepSnapshotRecord(record);
+      } catch (error) {
+        if (error instanceof AgentEnvironmentSnapshotPreparationError) {
+          throw new WorkerTaskError('invalid_request', 'aep_snapshot_preparation_error');
+        }
+        if (error instanceof AgentEnvironmentSnapshotReadError) {
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+        }
+        throw error;
+      }
+    }
+
+    case 'find-aep-snapshot': {
+      try {
+        const record = await findAgentEnvironmentPackageSnapshotInWorker(
+          { workspaceId: request.workspaceId, databasePath: request.databasePath },
+          { launchId: request.launchId, snapshotId: request.snapshotId }
+        );
+        return record ? serializeAepSnapshotRecord(record) : null;
+      } catch (error) {
+        if (error instanceof AgentEnvironmentSnapshotReadError) {
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+        }
+        throw error;
+      }
+    }
+
+    case 'list-aep-snapshots': {
+      try {
+        const records = await listExportableAgentEnvironmentPackageSnapshotsInWorker({
+          workspaceId: request.workspaceId,
+          databasePath: request.databasePath,
+        });
+        return records.map(serializeAepSnapshotRecord);
+      } catch (error) {
+        if (error instanceof AgentEnvironmentSnapshotReadError) {
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+        }
+        throw error;
+      }
+    }
+
+    case 'read-aep-snapshot-by-id': {
+      try {
+        const record = await readAgentEnvironmentPackageSnapshotByIdInWorker(
+          { workspaceId: request.workspaceId, databasePath: request.databasePath },
+          request.snapshotId
+        );
+        return record ? serializeAepSnapshotRecord(record) : null;
+      } catch (error) {
+        if (error instanceof AgentEnvironmentSnapshotReadError) {
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+        }
+        throw error;
+      }
     }
   }
 }

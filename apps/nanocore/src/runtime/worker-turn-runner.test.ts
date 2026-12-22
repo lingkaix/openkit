@@ -26,6 +26,7 @@ import {
   eventually,
   openBeforeTheHost,
   openWorkers,
+  scheduleWork,
   seedWorkers,
   WORKER_AGENT,
   type WorkerSeed,
@@ -650,5 +651,135 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     } finally {
       verifyCore.close();
     }
+  });
+
+  it('reattaches a claimed scheduled Turn across Core kill/restart before Host connects (review2-n2-9f9083994 A1)', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const due = new Date(Date.now() + 1_500).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
+
+    // Wait until the Automation scan commits admission-accepted and claims the Turn while Host is offline.
+    const historyOf = async (c: Core) =>
+      (ok(
+        await c.call('automation.history', { automationId: scheduled.automationId }, owner.session)
+      ).items[0]?.record ?? null) as {
+        readonly state: string;
+        readonly turnId: string | null;
+      } | null;
+    let acceptedTurnId: string | null = null;
+    await eventually(
+      'scheduled occurrence accepted while Host offline',
+      async () => {
+        const rec = await historyOf(core);
+        if (rec?.state === 'admission-accepted' && rec.turnId) {
+          acceptedTurnId = rec.turnId;
+          return true;
+        }
+        return undefined;
+      },
+      host,
+      20_000
+    );
+    await eventually(
+      'scheduled Turn claimed before kill',
+      async () => {
+        const attempts = await listOpenWorkerAttemptsOffMain(core.dataRoot);
+        return attempts.some(
+          (a) =>
+            a.turnId === acceptedTurnId && a.phase === 'open' && a.disposition === 'not_accepted'
+        )
+          ? true
+          : undefined;
+      },
+      host,
+      10_000
+    );
+
+    const dataRoot = core.dataRoot;
+    await core.kill();
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const ended = await endOfTask(
+      restarted,
+      host,
+      { workspaceId, threadId: scheduled.threadId, turnId: acceptedTurnId! },
+      owner
+    );
+    expect(ended.status).toBe('completed');
+    expect(host.turns).toHaveLength(1);
+    expect(host.turns[0]?.lineage.turnId).toBe(acceptedTurnId);
+
+    await host.disconnect();
+    await restarted.stop();
+  });
+
+  it('preserves original acceptance and terminal Turn link in automation.history when owner loses launch authority before Host connects (review2-n2-9f9083994 A2)', async () => {
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const due = new Date(Date.now() + 1_500).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, member, due);
+
+    const historyOf = async (c: Core) =>
+      (ok(
+        await c.call('automation.history', { automationId: scheduled.automationId }, owner.session)
+      ).items[0]?.record ?? null) as {
+        readonly state: string;
+        readonly turnId: string | null;
+        readonly publicationIssue: string | null;
+        readonly schedulerStatus: string | null;
+      } | null;
+
+    let acceptedTurnId: string | null = null;
+    await eventually(
+      'member schedule accepted while Host offline',
+      async () => {
+        const rec = await historyOf(core);
+        if (rec?.state === 'admission-accepted' && rec.turnId) {
+          acceptedTurnId = rec.turnId;
+          return true;
+        }
+        return undefined;
+      },
+      host,
+      20_000
+    );
+
+    // Disable the member while the accepted occurrence waits for the Host to connect.
+    ok(await core.call('user.disable', { targetUserId: member.userId }, administrator.session));
+    await host.connect();
+
+    // Post-slot launch authority refuses launch and fails the Turn with workspace_access_denied.
+    const ended = await endOfTask(
+      core,
+      host,
+      { workspaceId, threadId: scheduled.threadId, turnId: acceptedTurnId! },
+      owner
+    );
+    expect(ended.status).toBe('failed');
+    expect(ended.error).toMatchObject({ code: 'workspace_access_denied' });
+    expect(host.turns).toHaveLength(0);
+
+    // Public automation.history MUST preserve admission-accepted and the terminal Turn link (NOT pending / null!).
+    const liveHistory = await historyOf(core);
+    expect(liveHistory).toMatchObject({
+      state: 'admission-accepted',
+      turnId: acceptedTurnId,
+      publicationIssue: null,
+    });
+
+    // Check the exact same public history after Core restart.
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    const afterRestartHistory = await historyOf(restarted);
+    expect(afterRestartHistory).toMatchObject({
+      state: 'admission-accepted',
+      turnId: acceptedTurnId,
+      publicationIssue: null,
+    });
+    await restarted.stop();
   });
 });

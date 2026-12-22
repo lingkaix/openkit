@@ -26,6 +26,7 @@ import {
   runAutomationScanOnce,
   submitExternalPollEvent,
 } from '../runtime/automation-admission.js';
+import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import {
   storageIdempotencyKey as exportedIdempotencyKey,
   type IdempotentCommandStoreLike,
@@ -2279,6 +2280,110 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         prompt: 'Changed prompt for PR #101',
       })
     ).rejects.toMatchObject({ code: 'automation_conflict', status: 409 });
+
+    // review2-n2-5f4758cdc A1: cross-poll duplicate through automation.event-admit MUST return
+    // the original first poll's sourceTurnId, not the second poll's turnId.
+    await endTurn(historyScope, pollSlot!.turnId, {
+      outcome: 'completed',
+      completedAt: '2026-12-22T05:01:30.000Z',
+    });
+    const reopenedStore2 = new AutomationStore(coreDb, () => '2026-12-22T05:05:10.000Z');
+    const [pollSlot2] = await reopenedStore2.collectScanCandidates('2026-12-22T05:05:10.000Z');
+    expect(pollSlot2).toBeDefined();
+    expect(pollSlot2!.turnId).not.toBe(pollSlot!.turnId);
+    const pollPub2 = await publishAutomationOccurrence(
+      { ...deps, schedules: reopenedStore2 },
+      pollSlot2!
+    );
+    expect(pollPub2.status).toBe('accepted');
+    await recordTurn(historyScope, pollSlot2!.turnId, { start: true });
+    await shutdownAllCoreStorageClients();
+    const coreAdmitPoll2 = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmitPoll2
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(pollSlot2!.queueEntryId);
+    } finally {
+      coreAdmitPoll2.close();
+    }
+    const poll2Source = {
+      workspaceId,
+      threadId,
+      turnId: pollSlot2!.turnId,
+      launchId: allocateEntityId('launch'),
+      packageSnapshotId: 'pkg_poll_snap_2',
+      triggerActor: pollSlot2!.snapshot.actor,
+    };
+    const triggerOps = createExternalTriggerOperationImplementations({
+      dataRoot,
+      automationStore: reopenedStore2,
+      resolveSelection: deps.resolveSelection,
+      beginAutomationTurn: async () => {},
+      verifyPollWorker: deps.verifyPollWorker,
+    });
+    const crossPollDup = await triggerOps['automation.event-admit'](
+      {
+        workspaceId,
+        threadId,
+        turnId: poll2Source.turnId,
+        eventKey: 'github:pr-101',
+        input: 'Review PR #101',
+      },
+      {
+        kind: 'worker',
+        actor: poll2Source.triggerActor,
+        lineage: {
+          workspaceId,
+          threadId,
+          turnId: poll2Source.turnId,
+          launchId: poll2Source.launchId,
+          packageSnapshotId: poll2Source.packageSnapshotId,
+        },
+      } as never
+    );
+    expect(crossPollDup.duplicate).toBe(true);
+    expect(crossPollDup.turnId).toBe(firstPoll.turn.id);
+    expect(crossPollDup.sourceTurnId).toBe(pollSlot!.turnId);
+
+    // review2-n2-5f4758cdc B1: if the poll Turn stops during the publication wait,
+    // automation.event-admit refuses 403 external_event_denied while preserving any accepted child work.
+    const stoppingTriggerOps = createExternalTriggerOperationImplementations({
+      dataRoot,
+      automationStore: reopenedStore2,
+      resolveSelection: async (occ) => {
+        await endTurn(historyScope, poll2Source.turnId, {
+          outcome: 'completed',
+          completedAt: '2026-12-22T05:05:30.000Z',
+        });
+        return deps.resolveSelection(occ);
+      },
+      beginAutomationTurn: async () => {},
+      verifyPollWorker: deps.verifyPollWorker,
+    });
+    await expect(
+      stoppingTriggerOps['automation.event-admit'](
+        {
+          workspaceId,
+          threadId,
+          turnId: poll2Source.turnId,
+          eventKey: 'github:pr-102',
+          input: 'Review PR #102',
+        },
+        {
+          kind: 'worker',
+          actor: poll2Source.triggerActor,
+          lineage: {
+            workspaceId,
+            threadId,
+            turnId: poll2Source.turnId,
+            launchId: poll2Source.launchId,
+            packageSnapshotId: poll2Source.packageSnapshotId,
+          },
+        } as never
+      )
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
   });
 
   it('review2-n3-0cf0f2dc2 A1: unproved selection refusal holds an idle slot open across restart without committing refusal', async () => {

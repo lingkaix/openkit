@@ -91,6 +91,13 @@ export function createExternalTriggerOperationImplementations(deps: {
           409
         );
       }
+      if (result.occurrence.source.kind !== 'event') {
+        throw new OperationError(
+          'recovery_required',
+          'Admitted external event occurrence has unexpected source kind.',
+          409
+        );
+      }
       await beginAutomationTurn({
         workspaceId: result.occurrence.workspaceId,
         threadId: result.occurrence.snapshot.threadId,
@@ -100,7 +107,7 @@ export function createExternalTriggerOperationImplementations(deps: {
       return AdmitExternalTriggerResponseSchema.parse({
         scheduleId: result.occurrence.scheduleId,
         eventKey: input.eventKey,
-        sourceTurnId: input.turnId,
+        sourceTurnId: result.occurrence.source.sourceTurnId,
         queueEntryId: result.occurrence.queueEntryId,
         threadId: result.occurrence.snapshot.threadId,
         turnId: result.turn.id,
