@@ -3,7 +3,11 @@ import type {
   KERNEL_REMAINING_OPERATION_DEFINITIONS,
   OperationInput,
 } from '@openkit/app-api-schemas';
-import { type GetLightAppResponse, LIGHT_APP_CAPABILITIES } from '@openkit/protocol/retained';
+import {
+  type GetLightAppResponse,
+  LIGHT_APP_CAPABILITIES,
+  type LightAppCatalogItem,
+} from '@openkit/protocol/retained';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -214,7 +218,7 @@ export function createKernelOperations(dataRoot: string) {
       const access = scope(input.workspaceId, context);
       const { page = 1, perPage = 30 } = input;
       const { ids, totalItems } = await pageOfApps(access, input);
-      const items = [];
+      const items: LightAppCatalogItem[] = [];
       for (const id of ids) {
         const {
           schema: _schema,
