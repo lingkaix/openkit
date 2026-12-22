@@ -18,12 +18,16 @@ import type {
   ConfigSaveInput,
   ConfigSaveResult,
 } from '../config/runtime-config-file-ops.js';
+import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
 import type {
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerWorkspaceExportPublishResult,
+  FileWorkerWorkspaceExportVerifyResult,
+  WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import type {
   KnowledgePackageFile,
@@ -69,7 +73,10 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'publish-workspace-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -84,7 +91,9 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'append-text-durable' ||
     request.kind === 'install-package-files' ||
     request.kind === 'remove-package-files' ||
-    request.kind === 'write-knowledge-package-format'
+    request.kind === 'write-knowledge-package-format' ||
+    request.kind === 'publish-workspace-export' ||
+    request.kind === 'remove-workspace-export'
   );
 }
 
@@ -614,4 +623,48 @@ export function fileWorkerVerifyKnowledgePackageFormat(
       signal
     )
     .then((res) => res.manifest);
+}
+
+export function fileWorkerPublishWorkspaceExport(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly exportId: string;
+    readonly createdAt: string;
+    readonly snapshot: WorkspaceExportSnapshotOutput;
+    readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceExportPublishResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceExportPublishResult>(
+    { kind: 'publish-workspace-export', ...input },
+    signal
+  );
+}
+
+export function fileWorkerVerifyWorkspaceExport(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly exportId: string;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceExportVerifyResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceExportVerifyResult>(
+    { kind: 'verify-workspace-export', ...input },
+    signal
+  );
+}
+
+export function fileWorkerRemoveWorkspaceExport(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly exportId: string;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'remove-workspace-export', ...input }, signal)
+    .then(() => undefined);
 }

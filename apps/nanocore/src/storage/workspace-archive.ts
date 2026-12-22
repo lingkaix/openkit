@@ -1,8 +1,45 @@
 import { posix } from 'node:path';
+import {
+  AGENT_RESOURCE_CATALOG_FEATURE,
+  WORKSPACE_RESOURCE_POLICY_FEATURE,
+} from '@openkit/config-schema';
+import { RECURRING_PORTABLE_FEATURE } from './recurring-portable-history.js';
+import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
 
 /** Canonical media type for portable Workspace archives. */
 export const WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE =
   'application/vnd.openkit.workspace-export+tar.zstd';
+
+/** File name for the root Workspace export manifest. */
+export const WORKSPACE_EXPORT_MANIFEST_FILE = 'openkit-workspace-export.json';
+
+/** Retired record paths refused by the current Workspace export format. */
+export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
+  'records/injection-plans.jsonl',
+  'records/injection-receipts.jsonl',
+  'catalog/catalog.json',
+  'records/knowledge-retrieval-traces.jsonl',
+  'records/knowledge-observations.jsonl',
+  'records/knowledge-claims.jsonl',
+  'records/knowledge-conflicts.jsonl',
+  'records/knowledge-proposals.jsonl',
+  'records/knowledge-proposal-reviews.jsonl',
+  'records/workspace.json',
+  'workspace.json',
+  'workspace-files/workspace.json',
+] as const;
+
+/** Portable feature markers understood by the Workspace export reader and verifier. */
+export const SUPPORTED_WORKSPACE_EXPORT_FEATURES = [
+  AGENT_RESOURCE_CATALOG_FEATURE,
+  RECURRING_PORTABLE_FEATURE,
+  ...THREAD_REQUIRED_FEATURES,
+  WORKSPACE_RESOURCE_POLICY_FEATURE,
+  'workspace.generative-kernel.v1',
+  'workspace.generative-ui.native-v1',
+  'openkit.work-observations.v1',
+  'openkit.work-observation-truncation.v1',
+] as const;
 
 /** Validates and normalizes one regular-file or directory tar path. */
 function validateTarPath(name: string, directory: boolean): string {

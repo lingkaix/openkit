@@ -10,12 +10,22 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  rmSync,
   writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { parentPort } from 'node:worker_threads';
-import { UserConfigSchema, WorkspaceConfigSchema } from '@openkit/config-schema';
+import {
+  parseWorkspaceExportManifest,
+  type RequiredFeatureId,
+  UserConfigSchema,
+  WORKSPACE_EXPORT_FORMAT_VERSION,
+  WORKSPACE_RESOURCE_POLICY_FEATURE,
+  WorkspaceConfigSchema,
+  type WorkspaceExportManifest,
+  WorkspaceExportManifestSchema,
+} from '@openkit/config-schema';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -27,6 +37,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import {
   assertCanonicalDirectory,
   createPrivateMetadataDirectory,
+  ensureCanonicalDirectory,
   measureCanonicalFile,
   readCanonicalTextFile,
   removeKnowledgePackageFilesSync,
@@ -34,10 +45,17 @@ import {
   STORAGE_LIMITS,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
+  verifyPrivateFileCopy,
   writeCanonicalFileAtomic,
   writePrivateMetadataText,
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
+import {
+  AGENT_RESOURCE_CATALOG_EXPORT_PATH,
+  emptyPortableAgentResourceCatalog,
+  projectWorkspaceCatalogExport,
+  WORKSPACE_EXPORT_CATALOG_FEATURE,
+} from '../catalog/catalog-portability.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
 import {
@@ -47,21 +65,43 @@ import {
   readConfigTreeSync,
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
+import { decodeControlKnowledgeHead } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
-import { parseOkfDocument } from '../knowledge/okf.js';
+import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
+import { decodeSourcePointer } from '../knowledge/source-pointers.js';
+import { decodeEventBody, decodeItemBody } from '../runtime/history-records.js';
+import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
+import { artifactFilePayloadPath } from './artifacts/file-records.js';
+import { CONTENT_BODY_LIMITS, type ContentOwner, contentMount } from './content-body.js';
 import type {
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerWorkspaceExportPublishResult,
+  FileWorkerWorkspaceExportVerifyResult,
+  WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
+import { readDataRootLayoutMarker, resolveDataRootPath } from './fs-layout.js';
+import { readImmutableContentBytes } from './immutable-content-read.js';
 import {
   isKnowledgePackagePath,
   type KnowledgePackageFile,
   verifyKnowledgePackageFormat,
   writeKnowledgePackageFormat,
 } from './knowledge-package/format.js';
+import {
+  RECURRING_PORTABLE_FEATURE,
+  RECURRING_PORTABLE_PATHS,
+} from './recurring-portable-history.js';
+import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import {
+  assertWorkspaceArchiveFilePath,
+  SUPPORTED_WORKSPACE_EXPORT_FEATURES,
+  UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS,
+  WORKSPACE_EXPORT_MANIFEST_FILE,
+} from './workspace-archive.js';
 
 class WorkerTaskError extends Error {
   constructor(
@@ -205,6 +245,747 @@ export function installPackageFilesSync(
 
 function digestOf(bytes: Uint8Array): string {
   return `sha256:${sha256Hex(bytes)}`;
+}
+
+function sha256TextDigest(text: string): string {
+  return `sha256:${sha256Hex(text)}`;
+}
+
+function listRegularExportFilesSync(rootDir: string): string[] {
+  const files: string[] = [];
+  const walk = (dirPath: string): void => {
+    assertCanonicalDirectory(dirPath);
+    const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    );
+    for (const entry of entries) {
+      const fullPath = join(dirPath, entry.name);
+      const stat = lstatSync(fullPath);
+      if (stat.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', 'Export tree contains a symbolic link.');
+      }
+      if (stat.isDirectory()) {
+        walk(fullPath);
+      } else if (stat.isFile()) {
+        if (stat.nlink !== 1) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            'Export tree contains a hard-linked file.'
+          );
+        }
+        const rel = relative(rootDir, fullPath).split(sep).join('/');
+        files.push(rel);
+      } else {
+        throw new WorkerTaskError('recovery_required', 'Export tree contains a special file.');
+      }
+    }
+  };
+  walk(rootDir);
+  files.sort(compareCodeUnits);
+  return files;
+}
+
+/**
+ * Verifies one published Workspace export tree on disk (manifest schema, supported features,
+ * inventory digest, banned/required paths, exact file bijection, and streaming file digests).
+ */
+export function verifyWorkspaceExportTreeSync(input: {
+  readonly exportRoot: string;
+  readonly expectedWorkspaceId?: string | undefined;
+  readonly expectedExportId?: string | undefined;
+}): {
+  readonly manifest: WorkspaceExportManifest;
+  readonly manifestByteLength: number;
+  readonly manifestDigest: string;
+  readonly totalBytes: number;
+  readonly checkedFiles: readonly string[];
+} {
+  const rootStat = lstatSync(input.exportRoot, { throwIfNoEntry: false });
+  if (!rootStat) {
+    throw new WorkerTaskError('not_found', 'Workspace export not found.');
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new WorkerTaskError('recovery_required', 'Workspace export root must be a directory.');
+  }
+  assertCanonicalDirectory(input.exportRoot);
+  const manifestPath = join(input.exportRoot, WORKSPACE_EXPORT_MANIFEST_FILE);
+  if (!lstatSync(manifestPath, { throwIfNoEntry: false })) {
+    throw new WorkerTaskError('not_found', 'Workspace export manifest not found.');
+  }
+  const manifestMeasured = measureCanonicalFile(manifestPath);
+  const manifestText = readCanonicalTextFile(manifestPath);
+  let originalManifest: unknown;
+  try {
+    originalManifest = JSON.parse(manifestText);
+  } catch {
+    throw new WorkerTaskError('recovery_required', 'Workspace export manifest is not valid JSON.');
+  }
+  let manifest: WorkspaceExportManifest;
+  try {
+    manifest = parseWorkspaceExportManifest(originalManifest, {
+      supportedFeatures: [...SUPPORTED_WORKSPACE_EXPORT_FEATURES],
+    });
+  } catch (error) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error ? error.message : 'Workspace export manifest is invalid.'
+    );
+  }
+  if (
+    (input.expectedWorkspaceId !== undefined &&
+      manifest.workspaceId !== input.expectedWorkspaceId) ||
+    (input.expectedExportId !== undefined && manifest.id !== input.expectedExportId)
+  ) {
+    throw new WorkerTaskError('recovery_required', 'Workspace export manifest identity mismatch.');
+  }
+  const rawInventory = (originalManifest as { contentInventory?: unknown }).contentInventory;
+  if (manifest.contentDigest !== sha256TextDigest(JSON.stringify(rawInventory))) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export manifest content digest does not match its inventory.'
+    );
+  }
+  const inventoryPaths = new Set(manifest.contentInventory.map((entry) => entry.path));
+  for (const unsupportedPath of UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS) {
+    if (inventoryPaths.has(unsupportedPath)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Unsupported Workspace export record path: ${unsupportedPath}`
+      );
+    }
+  }
+  if (
+    manifest.contentInventory.some(
+      (entry) =>
+        entry.path.startsWith('catalog/plugin-snapshots/') ||
+        entry.path.startsWith('catalog/mcp-data/')
+    )
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export must not include plugin roots or MCP package data.'
+    );
+  }
+  if (
+    manifest.requiredFeatures.includes(WORKSPACE_EXPORT_CATALOG_FEATURE) &&
+    !inventoryPaths.has(AGENT_RESOURCE_CATALOG_EXPORT_PATH)
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export is missing records/agent-resource-catalog.json.'
+    );
+  }
+  const hasRecurringFeature = manifest.requiredFeatures.includes(RECURRING_PORTABLE_FEATURE);
+  for (const recurringPath of Object.values(RECURRING_PORTABLE_PATHS)) {
+    if (inventoryPaths.has(recurringPath) !== hasRecurringFeature) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Recurring portable files require their feature and all three families.'
+      );
+    }
+  }
+  const hasLightAppFiles =
+    inventoryPaths.has('records/light-apps.jsonl') ||
+    inventoryPaths.has('records/light-app-records.jsonl') ||
+    inventoryPaths.has('records/light-app-snapshots.jsonl') ||
+    inventoryPaths.has('records/light-app-audit-events.jsonl');
+  if (hasLightAppFiles && !manifest.requiredFeatures.includes('workspace.generative-kernel.v1')) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Light App export requires workspace.generative-kernel.v1 feature declaration.'
+    );
+  }
+  if (
+    inventoryPaths.has('records/turn-observations.jsonl') &&
+    !manifest.requiredFeatures.includes('openkit.work-observations.v1')
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Work observations require openkit.work-observations.v1 feature declaration.'
+    );
+  }
+  if (!inventoryPaths.has('workspace-files/config/workspace.jsonc')) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export is missing workspace-files/config/workspace.jsonc.'
+    );
+  }
+
+  const actualFiles = listRegularExportFilesSync(input.exportRoot).filter(
+    (relPath) => relPath !== WORKSPACE_EXPORT_MANIFEST_FILE
+  );
+  const actualSet = new Set(actualFiles);
+  for (const entry of manifest.contentInventory) {
+    assertWorkspaceArchiveFilePath(entry.path);
+  }
+  for (const relPath of actualFiles) {
+    assertWorkspaceArchiveFilePath(relPath);
+    if (!inventoryPaths.has(relPath)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Workspace export contains an undeclared file: ${relPath}`
+      );
+    }
+  }
+  let totalBytes = 0;
+  for (const entry of manifest.contentInventory) {
+    if (!actualSet.has(entry.path)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Workspace export is missing inventoried file: ${entry.path}`
+      );
+    }
+    const measured = measureCanonicalFile(join(input.exportRoot, ...entry.path.split('/')));
+    if (measured.byteLength !== entry.bytes || measured.contentDigest !== entry.digest) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Workspace export file integrity mismatch: ${entry.path}`
+      );
+    }
+    totalBytes += measured.byteLength;
+  }
+
+  // Validate required Workspace config and system record shapes on disk.
+  const configText = readCanonicalTextFile(
+    join(input.exportRoot, 'workspace-files', 'config', 'workspace.jsonc')
+  );
+  const parsedConfig = parseJsoncObject(configText, 'workspace-files/config/workspace.jsonc');
+  const validatedConfig = readRetainedV1(parsedConfig, (record) =>
+    WorkspaceConfigSchema.parse(record)
+  );
+  if (validatedConfig.workspace.name.trim().length === 0) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export config must contain a non-empty workspace name.'
+    );
+  }
+  if (inventoryPaths.has('records/workspace-record.json')) {
+    const wsRecord = JSON.parse(
+      readCanonicalTextFile(join(input.exportRoot, 'records', 'workspace-record.json'))
+    ) as Record<string, unknown>;
+    if (
+      !wsRecord ||
+      typeof wsRecord !== 'object' ||
+      Array.isArray(wsRecord) ||
+      'name' in wsRecord ||
+      'defaultAgentId' in wsRecord ||
+      'defaults' in wsRecord
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Workspace export system record must not contain moved config fields.'
+      );
+    }
+  }
+
+  return {
+    manifest,
+    manifestByteLength: manifestMeasured.byteLength,
+    manifestDigest: manifestMeasured.contentDigest,
+    totalBytes,
+    checkedFiles: actualFiles,
+  };
+}
+
+async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly workspaceRoot: string;
+  readonly exportRoot: string;
+  readonly knowledgeHead: WorkspaceExportSnapshotOutput['knowledgeHead'];
+  readonly mounts: readonly {
+    readonly name: string;
+    readonly backend: string;
+    readonly root: string;
+    readonly default: boolean;
+    readonly knowledgeBaseId: string;
+  }[];
+  readonly ensureExportParent: (filePath: string) => void;
+  readonly writeExportText: (relPath: string, text: string) => void;
+  readonly writeExportJsonl: (
+    relPath: string,
+    rows: readonly unknown[],
+    allowEmpty?: boolean
+  ) => void;
+}): Promise<string | undefined> {
+  const {
+    workspaceId,
+    workspaceRoot,
+    exportRoot,
+    knowledgeHead,
+    mounts,
+    ensureExportParent,
+    writeExportText,
+    writeExportJsonl,
+  } = input;
+  const knowledgeRoot = join(workspaceRoot, 'knowledge');
+  const repoPath = join(knowledgeRoot, 'notebook.git');
+  if (knowledgeHead === null) {
+    if (lstatSync(repoPath, { throwIfNoEntry: false })) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Orphaned Knowledge Notebook repository exists without a recorded head.'
+      );
+    }
+    return undefined;
+  }
+  const head = decodeControlKnowledgeHead(knowledgeHead.record);
+  if (head.workspaceId !== workspaceId || head.knowledgeBaseId !== knowledgeHead.knowledgeBaseId) {
+    throw new WorkerTaskError('recovery_required', 'Knowledge Notebook head identity mismatch.');
+  }
+  const repoStat = lstatSync(repoPath, { throwIfNoEntry: false });
+  if (!repoStat || !repoStat.isDirectory() || repoStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Recorded Knowledge Notebook repository is missing.'
+    );
+  }
+  const contentRoot = resolve(join(knowledgeRoot, 'content'));
+  const schemaFilePath = resolve(contentRoot, head.schemaContent.reference.locator.path);
+  const schemaRel = relative(contentRoot, schemaFilePath);
+  if (!schemaRel || schemaRel.startsWith('..') || isAbsolute(schemaRel)) {
+    throw new WorkerTaskError('recovery_required', 'Knowledge schema path escapes content root.');
+  }
+  const schemaMeasured = measureCanonicalFile(schemaFilePath);
+  if (
+    schemaMeasured.byteLength !== head.schemaContent.byteLength ||
+    schemaMeasured.contentDigest !== head.schemaContent.reference.contentDigest
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Knowledge schema content failed integrity check.'
+    );
+  }
+  const scopeSchemaText = readCanonicalTextFile(schemaFilePath);
+  if (!parseScopeKnowledgeSchema(scopeSchemaText).ok) {
+    throw new WorkerTaskError('recovery_required', 'Knowledge scope schema is invalid.');
+  }
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: repoPath,
+    selectedRevision: head.notebookCommit,
+  });
+  const [rev, rawSources] = await Promise.all([
+    notebook.readRevisionAsync(head.notebookCommit),
+    notebook.readSourcePointersAsync(head.notebookCommit),
+  ]);
+  writeExportText('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
+  const knowledgePageRecords: Array<Record<string, unknown>> = [];
+  for (const pagePath of Object.keys(rev.files).sort(compareCodeUnits)) {
+    const content = rev.files[pagePath]!;
+    const bytes = Buffer.from(content, 'utf8');
+    writeExportText(posix.join('knowledge/pages', pagePath), content);
+    knowledgePageRecords.push({
+      path: pagePath,
+      revision: head.notebookCommit,
+      digest: digestOf(bytes),
+      bytes: bytes.byteLength,
+    });
+  }
+  const knowledgeSourceRecords: Array<Record<string, unknown>> = [];
+  for (const sourceId of Object.keys(rawSources).sort(compareCodeUnits)) {
+    const pointerRaw = rawSources[sourceId]!;
+    writeExportText(posix.join('knowledge/sources', `${sourceId}.md`), pointerRaw);
+    const pointer = decodeSourcePointer({
+      ownerScope: { kind: 'workspace', workspaceId },
+      knowledgeBaseId: head.knowledgeBaseId,
+      scopeSchemaText,
+      id: sourceId,
+      content: pointerRaw,
+    });
+    const ref = pointer.fields.contentRef;
+    const mountRecord = mounts.find((candidate) => candidate.name === ref.locator.mount);
+    if (!mountRecord) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Knowledge Source "${sourceId}" names an unknown mount.`
+      );
+    }
+    if (ref.availability !== 'available' || !mountRecord.default) {
+      knowledgeSourceRecords.push({
+        ...pointer.source,
+        originalAvailability: ref.availability,
+        locatorPath: ref.locator.path,
+      });
+      continue;
+    }
+    if (
+      mountRecord.backend !== 'local' ||
+      mountRecord.root !== 'raw' ||
+      !ref.locator.path.startsWith('sources/')
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Knowledge Source "${sourceId}" has invalid managed raw mount binding.`
+      );
+    }
+    const rawRoot = resolve(knowledgeRoot, 'raw');
+    const rawPath = resolve(rawRoot, ref.locator.path);
+    const rel = relative(rawRoot, rawPath);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Knowledge Source "${sourceId}" raw path escapes root.`
+      );
+    }
+    let dirCursor = rawRoot;
+    assertCanonicalDirectory(dirCursor);
+    for (const segment of ref.locator.path.split('/').slice(0, -1)) {
+      dirCursor = join(dirCursor, segment);
+      assertCanonicalDirectory(dirCursor);
+    }
+    const destRel = posix.join('workspace-files/knowledge/raw', ref.locator.path);
+    assertWorkspaceArchiveFilePath(destRel);
+    const destPath = join(exportRoot, ...destRel.split('/'));
+    ensureExportParent(destPath);
+    await verifyPrivateFileCopy(
+      rawPath,
+      { byteLength: pointer.fields.byteLength, contentDigest: ref.contentDigest },
+      destPath
+    );
+    syncInstalledFile(destPath);
+    knowledgeSourceRecords.push({
+      ...pointer.source,
+      originalAvailability: 'available',
+      locatorPath: ref.locator.path,
+    });
+  }
+  writeExportJsonl('records/knowledge-pages.jsonl', knowledgePageRecords);
+  writeExportJsonl('records/knowledge-sources.jsonl', knowledgeSourceRecords);
+  return head.notebookCommit;
+}
+
+async function publishWorkspaceExportAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly exportId: string;
+  readonly createdAt: string;
+  readonly snapshot: WorkspaceExportSnapshotOutput;
+  readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+}): Promise<FileWorkerWorkspaceExportPublishResult> {
+  const { dataRoot, workspaceId, exportId, createdAt, snapshot, lightApps } = input;
+  const marker = readDataRootLayoutMarker(dataRoot);
+  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+  const exportsRoot = resolveDataRootPath(dataRoot, 'server', 'exports');
+  const wsConfigPath = join(workspaceRoot, 'config', 'workspace.jsonc');
+  if (!lstatSync(wsConfigPath, { throwIfNoEntry: false })) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace export requires config/workspace.jsonc.'
+    );
+  }
+  const wsConfigText = readCanonicalTextFile(wsConfigPath);
+  const parsedWsConfig = readRetainedV1(parseJsoncObject(wsConfigText, wsConfigPath), (record) =>
+    WorkspaceConfigSchema.parse(record)
+  );
+  if (parsedWsConfig.workspace.name.trim().length === 0) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace config/workspace.jsonc must contain a non-empty workspace name.'
+    );
+  }
+
+  ensureCanonicalDirectory(exportsRoot);
+  ensureCanonicalDirectory(join(exportsRoot, 'workspaces'));
+  const workspaceExportsDir = join(exportsRoot, 'workspaces', workspaceId);
+  ensureCanonicalDirectory(workspaceExportsDir);
+  const exportRoot = join(workspaceExportsDir, exportId);
+  // Exclusive creation guarantees cleanup only removes this call's own export directory.
+  mkdirSync(exportRoot, { mode: 0o700 });
+
+  const syncedDirs = new Set<string>([exportRoot, workspaceExportsDir]);
+  const ensureExportParent = (filePath: string): void => {
+    const parent = dirname(filePath);
+    ensureCanonicalDirectory(parent);
+    let cursor = parent;
+    while (cursor.startsWith(exportRoot) && cursor.length >= exportRoot.length) {
+      syncedDirs.add(cursor);
+      const next = dirname(cursor);
+      if (next === cursor) break;
+      cursor = next;
+    }
+  };
+  const writeExportText = (relPath: string, text: string): void => {
+    assertWorkspaceArchiveFilePath(relPath);
+    const dest = join(exportRoot, ...relPath.split('/'));
+    ensureExportParent(dest);
+    atomicWrite(dest, text);
+  };
+  const writeExportJson = (relPath: string, value: unknown): void => {
+    writeExportText(relPath, `${JSON.stringify(value)}\n`);
+  };
+  const writeExportJsonl = (
+    relPath: string,
+    rows: readonly unknown[],
+    allowEmpty = false
+  ): void => {
+    if (rows.length === 0 && !allowEmpty) return;
+    writeExportText(
+      relPath,
+      rows.length === 0 ? '' : `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`
+    );
+  };
+
+  try {
+    // 1. Authored Workspace config files (non-secret only).
+    writeExportText('workspace-files/config/workspace.jsonc', wsConfigText);
+    for (const optionalConfig of ['data-sources.jsonc', 'catalog.jsonc'] as const) {
+      const cfgPath = join(workspaceRoot, 'config', optionalConfig);
+      if (lstatSync(cfgPath, { throwIfNoEntry: false })) {
+        writeExportText(`workspace-files/config/${optionalConfig}`, readCanonicalTextFile(cfgPath));
+      }
+    }
+
+    // 2. Portable Agent Resource Catalog + retained Skill payloads.
+    const catalogFile = join(workspaceRoot, 'config', 'catalog.jsonc');
+    const catalogExport = lstatSync(catalogFile, { throwIfNoEntry: false })
+      ? projectWorkspaceCatalogExport(dataRoot, workspaceId)
+      : { catalog: emptyPortableAgentResourceCatalog(), payloads: [] };
+    writeExportJson(AGENT_RESOURCE_CATALOG_EXPORT_PATH, catalogExport.catalog);
+    for (const captured of catalogExport.payloads) {
+      writeExportJson(captured.path, captured.payload);
+    }
+
+    // 3. System Workspace record (no moved name/defaultAgentId/defaults fields) + full History.
+    writeExportJson('records/workspace-record.json', snapshot.workspace);
+    writeExportJsonl('records/threads.jsonl', snapshot.threads);
+    writeExportJsonl('records/turns.jsonl', snapshot.turns);
+
+    const owner: ContentOwner = { kind: 'workspace', workspaceId };
+    const mount = contentMount(dataRoot, owner);
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    const currentItems: unknown[] = [];
+    const itemRevisions: unknown[] = [];
+    const turnEvents: unknown[] = [];
+    for (const entry of snapshot.productEntries) {
+      if (entry.kind === 'item') {
+        const item =
+          'value' in entry
+            ? entry.value
+            : decodeItemBody(
+                owner,
+                utf8.decode(
+                  readImmutableContentBytes(
+                    mount,
+                    owner,
+                    entry.file.content,
+                    CONTENT_BODY_LIMITS.fileBytes
+                  )
+                ),
+                entry.file
+              );
+        itemRevisions.push({
+          turnId: entry.turnId,
+          threadId: entry.threadId,
+          sequence: entry.sequence,
+          id: entry.id,
+          revision: entry.revision,
+          isCurrent: entry.isCurrent,
+          item,
+        });
+        if (entry.isCurrent) currentItems.push(item);
+      } else {
+        const event =
+          'value' in entry
+            ? entry.value
+            : decodeEventBody(
+                owner,
+                utf8.decode(
+                  readImmutableContentBytes(
+                    mount,
+                    owner,
+                    entry.file.content,
+                    CONTENT_BODY_LIMITS.fileBytes
+                  )
+                ),
+                entry.file
+              );
+        turnEvents.push({
+          turnId: entry.turnId,
+          threadId: entry.threadId,
+          sequence: entry.sequence,
+          id: entry.id,
+          revision: entry.revision,
+          event,
+        });
+      }
+    }
+    writeExportJsonl('records/items.jsonl', currentItems);
+    writeExportJsonl('records/item-revisions.jsonl', itemRevisions);
+    writeExportJsonl('records/turn-events.jsonl', turnEvents);
+
+    // 4. Turn observations (hydrating file-backed bodies off-Main).
+    const hydratedObservations: Array<Record<string, unknown>> = [];
+    for (const obs of snapshot.observations) {
+      const { body, ...rest } = obs;
+      if (!body) {
+        hydratedObservations.push(rest);
+      } else if ('representation' in body.reference) {
+        hydratedObservations.push({ ...rest, bodyText: body.reference.body });
+      } else {
+        const bytes = readImmutableContentBytes(mount, owner, body, CONTENT_BODY_LIMITS.fileBytes);
+        hydratedObservations.push({ ...rest, bodyText: utf8.decode(bytes) });
+      }
+    }
+    writeExportJsonl('records/turn-observations.jsonl', hydratedObservations);
+
+    // 5. Recurring portable history (all three canonical families).
+    writeExportJsonl(RECURRING_PORTABLE_PATHS.schedules, snapshot.recurring.schedules, true);
+    writeExportJsonl(RECURRING_PORTABLE_PATHS.occurrences, snapshot.recurring.occurrences, true);
+    writeExportJsonl(
+      RECURRING_PORTABLE_PATHS.expiredRanges,
+      snapshot.recurring.expiredRanges,
+      true
+    );
+
+    // 6. Artifacts and streaming verified file-backed payloads.
+    writeExportJsonl('records/artifact-versions.jsonl', snapshot.artifactVersions);
+    for (const versionRecord of snapshot.artifactVersions) {
+      const { artifact } = versionRecord;
+      if (artifact.content.format === 'file') {
+        const payloadPath = artifactFilePayloadPath(workspaceRoot, artifact.id, artifact.version);
+        const destRel = posix.join(
+          'artifacts',
+          artifact.id,
+          'versions',
+          String(artifact.version),
+          'payload'
+        );
+        assertWorkspaceArchiveFilePath(destRel);
+        const destPath = join(exportRoot, ...destRel.split('/'));
+        ensureExportParent(destPath);
+        await verifyPrivateFileCopy(
+          payloadPath,
+          { byteLength: artifact.content.byteLength, contentDigest: artifact.contentDigest },
+          destPath
+        );
+        syncInstalledFile(destPath);
+      }
+    }
+
+    // 7. Knowledge Notebook pages, Sources, and verified raw originals (strict A5 fail-closed).
+    const knowledgeNotebookRevision = await exportWorkspaceKnowledgeIntoTreeAsync({
+      dataRoot,
+      workspaceId,
+      workspaceRoot,
+      exportRoot,
+      knowledgeHead: snapshot.knowledgeHead,
+      mounts: parsedWsConfig.workspace.knowledgeMounts ?? [],
+      ensureExportParent,
+      writeExportText,
+      writeExportJsonl,
+    });
+
+    // 8. Light Apps (metadata, snapshots, records, AND app-local audit_events).
+    const lightAppMetadata = lightApps.map((entry) => entry.app);
+    const lightAppSnapshots = lightApps.flatMap((entry) =>
+      entry.snapshots.map((snap) => ({ appId: entry.app.appId, ...snap }))
+    );
+    const lightAppRecords = lightApps.flatMap((entry) => entry.records);
+    const lightAppAuditEvents = lightApps.flatMap((entry) =>
+      entry.auditEvents.map((event) => ({ appId: entry.app.appId, ...event }))
+    );
+    writeExportJsonl('records/light-apps.jsonl', lightAppMetadata);
+    writeExportJsonl('records/light-app-snapshots.jsonl', lightAppSnapshots);
+    writeExportJsonl('records/light-app-records.jsonl', lightAppRecords);
+    writeExportJsonl('records/light-app-audit-events.jsonl', lightAppAuditEvents);
+
+    // 9. Vault metadata (never secret material) and remaining raw Workspace tables.
+    writeExportJsonl('records/vault-references.jsonl', snapshot.vaultReferences);
+    writeExportJsonl('records/vault-grants.jsonl', snapshot.vaultGrants);
+    for (const dump of snapshot.tables) {
+      if (dump.table === 'recurring_schedules' || dump.table === 'recurring_occurrences') continue;
+      writeExportJsonl(`records/tables/${dump.table}.jsonl`, dump.rows);
+    }
+
+    // 10. Measure every file on disk, compute requiredFeatures, write manifest LAST, sync, and verify.
+    const writtenFiles = listRegularExportFilesSync(exportRoot).filter(
+      (relPath) => relPath !== WORKSPACE_EXPORT_MANIFEST_FILE
+    );
+    const contentInventory = writtenFiles.map((relPath) => {
+      assertWorkspaceArchiveFilePath(relPath);
+      const measured = measureCanonicalFile(join(exportRoot, ...relPath.split('/')));
+      return {
+        path: relPath,
+        digest: measured.contentDigest,
+        bytes: measured.byteLength,
+      };
+    });
+    const requiredFeatures: RequiredFeatureId[] = [
+      WORKSPACE_EXPORT_CATALOG_FEATURE,
+      RECURRING_PORTABLE_FEATURE,
+      ...THREAD_REQUIRED_FEATURES,
+    ];
+    if (parsedWsConfig.workspace.policy?.mediation?.statements.length) {
+      requiredFeatures.push(WORKSPACE_RESOURCE_POLICY_FEATURE);
+    }
+    if (lightApps.length > 0) {
+      requiredFeatures.push('workspace.generative-kernel.v1');
+    }
+    if (
+      snapshot.tables.some(
+        (dump) => dump.table === 'generative_presentations' && dump.rows.length > 0
+      )
+    ) {
+      requiredFeatures.push('workspace.generative-ui.native-v1');
+    }
+    if (hydratedObservations.length > 0) {
+      requiredFeatures.push('openkit.work-observations.v1');
+    }
+    const manifest: WorkspaceExportManifest = WorkspaceExportManifestSchema.parse({
+      schemaVersion: 1,
+      recordType: 'workspace-export',
+      id: exportId,
+      ownerScope: 'workspace',
+      lineage: { workspaceId },
+      createdAt,
+      updatedAt: createdAt,
+      contentDigest: sha256TextDigest(JSON.stringify(contentInventory)),
+      redactionLevel: 'metadata',
+      sensitivity: 'internal',
+      requiredFeatures,
+      extensions: {},
+      sourceDeploymentId: marker.deploymentId,
+      ...(knowledgeNotebookRevision ? { knowledgeNotebookRevision } : {}),
+      workspaceId,
+      exportCreatedAt: createdAt,
+      exportFormatVersion: WORKSPACE_EXPORT_FORMAT_VERSION,
+      contentInventory,
+    });
+    atomicWrite(
+      join(exportRoot, WORKSPACE_EXPORT_MANIFEST_FILE),
+      `${JSON.stringify(manifest, null, 2)}\n`
+    );
+    const orderedDirs = [...syncedDirs].sort(
+      (a, b) => b.length - a.length || compareCodeUnits(a, b)
+    );
+    for (const dir of orderedDirs) {
+      syncCanonicalDirectory(dir);
+    }
+
+    const verified = verifyWorkspaceExportTreeSync({
+      exportRoot,
+      expectedWorkspaceId: workspaceId,
+      expectedExportId: exportId,
+    });
+    return {
+      manifest: verified.manifest,
+      fileCount: verified.checkedFiles.length,
+      totalBytes: verified.totalBytes,
+      checkedFiles: verified.checkedFiles,
+    };
+  } catch (error) {
+    try {
+      rmSync(exportRoot, { recursive: true, force: true });
+      syncCanonicalDirectory(workspaceExportsDir);
+    } catch {
+      // Preserve the primary publication error.
+    }
+    if (error instanceof WorkerTaskError) throw error;
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error ? error.message : 'Workspace export publication failed.'
+    );
+  }
 }
 
 function atomicWrite(path: string, content: string | Uint8Array): void {
@@ -784,6 +1565,46 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           error instanceof Error ? error.message : 'Invalid Knowledge package format.'
         );
       }
+    }
+
+    case 'publish-workspace-export': {
+      return publishWorkspaceExportAsync(request);
+    }
+
+    case 'verify-workspace-export': {
+      const marker = readDataRootLayoutMarker(request.dataRoot);
+      const exportsRoot = resolveDataRootPath(request.dataRoot, 'server', 'exports');
+      const exportRoot = join(exportsRoot, 'workspaces', request.workspaceId, request.exportId);
+      const verified = verifyWorkspaceExportTreeSync({
+        exportRoot,
+        expectedWorkspaceId: request.workspaceId,
+        expectedExportId: request.exportId,
+      });
+      return {
+        manifest: verified.manifest,
+        manifestByteLength: verified.manifestByteLength,
+        manifestDigest: verified.manifestDigest,
+        fileCount: verified.checkedFiles.length,
+        totalBytes: verified.totalBytes,
+        checkedFiles: verified.checkedFiles,
+        deploymentId: marker.deploymentId,
+        ...(marker.predecessorDeploymentId
+          ? { predecessorDeploymentId: marker.predecessorDeploymentId }
+          : {}),
+      } satisfies FileWorkerWorkspaceExportVerifyResult;
+    }
+
+    case 'remove-workspace-export': {
+      const exportsRoot = resolveDataRootPath(request.dataRoot, 'server', 'exports');
+      const workspaceExportsDir = join(exportsRoot, 'workspaces', request.workspaceId);
+      const exportRoot = join(workspaceExportsDir, request.exportId);
+      if (lstatSync(exportRoot, { throwIfNoEntry: false })) {
+        rmSync(exportRoot, { recursive: true, force: true });
+        if (lstatSync(workspaceExportsDir, { throwIfNoEntry: false })) {
+          syncCanonicalDirectory(workspaceExportsDir);
+        }
+      }
+      return { ok: true };
     }
   }
 }

@@ -329,6 +329,7 @@ export function registerWorkspaceRoutes(
           workspaceId: parsed.workspaceId,
           exportId: parsed.exportId,
           caller: makeUserCaller(owner, actor, context),
+          signal: context.signal,
         });
       });
     } catch (error) {

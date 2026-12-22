@@ -1,3 +1,4 @@
+import type { WorkspaceExportManifest } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -5,6 +6,7 @@ import type {
   ConfigReadTreeInput,
   ConfigSaveInput,
 } from '../config/runtime-config-file-ops.js';
+import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
 import type {
   KnowledgePackageFile,
   KnowledgePackageLimits,
@@ -186,7 +188,59 @@ export type FileWorkerRequest =
       readonly kind: 'verify-knowledge-package-format';
       readonly directory: string;
       readonly limits: KnowledgePackageLimits;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'publish-workspace-export';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly exportId: string;
+      readonly createdAt: string;
+      readonly snapshot: WorkspaceExportSnapshotOutput;
+      readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'verify-workspace-export';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly exportId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'remove-workspace-export';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly exportId: string;
     };
+
+/** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
+export interface WorkspaceExportLightAppSnapshot {
+  readonly app: Record<string, unknown>;
+  readonly snapshots: readonly Record<string, unknown>[];
+  readonly records: readonly Record<string, unknown>[];
+  readonly auditEvents: readonly Record<string, unknown>[];
+}
+
+/** Result of off-Main Workspace export publication and on-disk readback verification. */
+export interface FileWorkerWorkspaceExportPublishResult {
+  readonly manifest: WorkspaceExportManifest;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly checkedFiles: readonly string[];
+}
+
+/** Result of off-Main Workspace export verification before archive streaming. */
+export interface FileWorkerWorkspaceExportVerifyResult {
+  readonly manifest: WorkspaceExportManifest;
+  readonly manifestByteLength: number;
+  readonly manifestDigest: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly checkedFiles: readonly string[];
+  readonly deploymentId: string;
+  readonly predecessorDeploymentId?: string | undefined;
+}
 
 /** Result of off-Main Knowledge package original installation (always includes partial tracking). */
 export interface FileWorkerInstallPackageFilesResult {
