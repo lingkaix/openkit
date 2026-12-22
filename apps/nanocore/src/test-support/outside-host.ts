@@ -12,7 +12,15 @@ import {
   type HostObjectStatus,
   NANOHOST_OBJECT_BYTE_PATHS,
 } from '@openkit/worker-protocol';
-import { type Core, copyRoot, ok, type Person, seedTeam, startCore } from './core-process.js';
+import {
+  type Core,
+  copyRoot,
+  ok,
+  type Person,
+  partOfSetup,
+  seedTeam,
+  startCore,
+} from './core-process.js';
 import { type ModelProvider, useModelProvider } from './model-provider-stub.js';
 import { placeVaultKey } from './stored-credentials.js';
 
@@ -725,7 +733,10 @@ export function activateImage(core: Core, { session }: Person, prepared: any) {
   return core.call('worker-environment.activate', input, session);
 }
 
-/** Seeds a team whose Host has the Worker environment ready, and stops Core and the Host. */
+/**
+ * Seeds a team whose Host has the Worker environment ready, and stops Core and the Host.
+ * When the Host does not become ready, `needHost` throws the reason where a case needs the Host.
+ */
 export async function seedWorkers(provider: ModelProvider) {
   const team = await seedTeam();
   const { administrator, dataRoot } = team;
@@ -733,28 +744,38 @@ export async function seedWorkers(provider: ModelProvider) {
   await placeVaultKey(dataRoot);
   const place = await configureHost(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  await enrollHost(core, administrator);
   const host = new OutsideHost(place);
-  await host.connect();
-  const preparation = await prepareImage(core, host, administrator);
-  if (preparation.state !== 'resolved')
-    throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
-  ok(await activateImage(core, administrator, preparation.result));
+  const needHost = await partOfSetup(async () => {
+    await enrollHost(core, administrator);
+    await host.connect();
+    const preparation = await prepareImage(core, host, administrator);
+    if (preparation.state !== 'resolved')
+      throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
+    ok(await activateImage(core, administrator, preparation.result));
+  });
   await host.disconnect();
   await core.stop();
-  return { team, place, host };
+  return { team, place, host, needHost };
 }
 
 export type WorkerSeed = Awaited<ReturnType<typeof seedWorkers>>;
 
-/** Starts one more copy of a seeded deployment, so that a case can lose its Core or its Host. */
-export async function openWorkers(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
+/** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
+export async function openBeforeTheHost(
+  seed: WorkerSeed
+): Promise<{ core: Core; host: OutsideHost }> {
   const dataRoot = await copyRoot(seed.team.dataRoot);
   const place = await configureHost(dataRoot, seed.place.slots);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  const host = new OutsideHost(place, seed.host);
-  await host.connect();
-  return { core, host };
+  return { core, host: new OutsideHost(place, seed.host) };
+}
+
+/** Starts one more copy of a seeded deployment with its Host, so that a case can lose its Core or its Host. */
+export async function openWorkers(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
+  seed.needHost();
+  const opened = await openBeforeTheHost(seed);
+  await opened.host.connect();
+  return opened;
 }
 
 /** One Turn of a Task, in a Thread that the whole Workspace sees. */

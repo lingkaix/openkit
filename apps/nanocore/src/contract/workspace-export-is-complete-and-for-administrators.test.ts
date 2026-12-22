@@ -8,6 +8,7 @@ import {
   disposeCores,
   ok,
   type Person,
+  partOfSetup,
   startCore,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -20,6 +21,7 @@ import {
   eventually,
   firstRun,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
   scheduleWork,
   seedWorkers,
@@ -52,6 +54,8 @@ let workspaceId: string;
 let administrator: Person;
 let owner: Person;
 let member: Person;
+/** Throws where a case needs all the content and a part of it could not be written. */
+let needContent: () => void;
 
 const exportFor = ({ session }: Person) => core.call('workspace.export', { workspaceId }, session);
 
@@ -71,20 +75,24 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   ({ workspaceId, administrator, owner, member } = seed.team);
-  ({ core, host } = await openWorkers(seed));
+  ({ core, host } = await openBeforeTheHost(seed));
   await writeWorkspaceContent(core, workspaceId, owner);
-  await writeKnowledge(core, workspaceId, owner);
   const thread = { workspaceId, name: 'Private launch curlew', visibility: 'private' };
   ok(await core.call('thread.create', thread, member.session));
   const secret = { workspaceId, secretKind: 'api-key', material: SECRET };
   ok(await core.call('vault.secret-create', secret, administrator.session));
-  host.worker = async (turn) => {
-    await turn.start();
-    turn.say('Work gadwall');
-    accepted(await turn.finish());
-  };
-  await endOfTask(core, host, await startTask(core, workspaceId, owner), owner);
-  host.worker = completeTurn;
+  needContent = await partOfSetup(async () => {
+    await writeKnowledge(core, workspaceId, owner);
+    seed.needHost();
+    await host.connect();
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say('Work gadwall');
+      accepted(await turn.finish());
+    };
+    await endOfTask(core, host, await startTask(core, workspaceId, owner), owner);
+    host.worker = completeTurn;
+  });
 }, 200_000);
 
 afterAll(async () => {
@@ -100,6 +108,7 @@ describe('the export of a Workspace', () => {
 
   it('holds everything that people and Workers wrote, and no stored secret', async () => {
     // A-POL-25, A-STO-95
+    needContent();
     const text = [...(await linesOf(ok(await exportFor(administrator))))].join('\n');
     for (const written of WRITTEN) expect(text, written).toContain(written);
     expect(text).not.toContain(SECRET);

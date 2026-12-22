@@ -11,6 +11,7 @@ import {
   ok,
   openSession,
   type Person,
+  partOfSetup,
   startCore,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
@@ -26,7 +27,7 @@ import {
   eventually,
   firstRun,
   type OutsideHost,
-  openWorkers,
+  openBeforeTheHost,
   preparationOfTheImage,
   scheduleWork,
   seedWorkers,
@@ -64,6 +65,8 @@ const REPOSITORY = 'https://github.com/example/launch.git';
 
 let core: Core;
 let host: OutsideHost;
+/** Throws where a case needs the Host and Core did not let it in. */
+let needHost: () => void;
 /** The Task whose Worker asked a question that is still open at the crash. */
 let open: { readonly task: WorkerTask; readonly requestId: string };
 let provider: ModelProvider;
@@ -92,19 +95,27 @@ const keeper =
 
 const GROUPS: Readonly<Record<string, Write>> = {
   'the content of a Workspace': async () => {
-    // Workspace and Thread records, Materials, Knowledge, files and the decision on a restriction.
+    // Workspace and Thread records, Materials, files and the decision on a restriction.
     const kept: Kept[] = [];
     const keep = keeper(kept);
-    const content = [
-      ...(await writeWorkspaceContent(core, workspaceId, owner)),
-      ...(await writeKnowledge(core, workspaceId, owner)),
-    ];
-    for (const { operation, input, marker } of content) keep(operation, marker, input);
+    for (const { operation, input, marker } of await writeWorkspaceContent(
+      core,
+      workspaceId,
+      owner
+    ))
+      keep(operation, marker, input);
     keep('workspace.member-list', member.userId);
     // The member finds every shared Thread but the restricted one.
     await restrictThread(core, workspaceId, owner);
     keeper(kept, member)('thread.list', 'Shared launch heron');
+    return kept;
+  },
 
+  'Knowledge and its proposals': async () => {
+    const kept: Kept[] = [];
+    const keep = keeper(kept);
+    for (const { operation, input, marker } of await writeKnowledge(core, workspaceId, owner))
+      keep(operation, marker, input);
     const { knowledgeBaseId, notebookRevision } = await call(
       'knowledge.notebook.list',
       { workspaceId },
@@ -216,6 +227,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
 
   'the work of a Worker': async () => {
     // Turns with their Items, usage, evidence, the captured setup, a presentation, a report and an open question.
+    needHost();
     const kept: Kept[] = [];
     const requestId = randomUUID();
     let presentationId = '';
@@ -295,6 +307,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
   },
 
   'a schedule and its past runs': async () => {
+    needHost();
     const scheduledAt = new Date(Date.now() + 2000).toISOString();
     const scheduled = await scheduleWork(core, workspaceId, owner, scheduledAt);
     const { automationId } = scheduled;
@@ -349,6 +362,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
   },
 
   'a prepared Worker image': async () => {
+    needHost();
     const input = await preparationOfTheImage(core, administrator);
     const { session: reader } = administrator;
     const operation = 'worker-environment.prepare';
@@ -410,7 +424,11 @@ beforeAll(async () => {
   workspaceId = seed.team.workspaceId;
   await discord.configure(dataRoot);
 
-  ({ core, host } = await openWorkers(seed));
+  ({ core, host } = await openBeforeTheHost(seed));
+  needHost = await partOfSetup(async () => {
+    seed.needHost();
+    await host.connect();
+  });
   // The public HTTPS address of a deployment with Discord needs new Web sessions.
   administrator = await openSession(core, 'administrator');
   owner = await openSession(core, 'owner');
@@ -460,6 +478,7 @@ describe('a deployment that starts again after a crash', () => {
 
   it('lets the known Host finish the open work without a new enrollment', async () => {
     // A-FLT-57, A-PRT-67
+    needHost();
     let input = '';
     host.worker = async (turn) => {
       input = turn.input;
