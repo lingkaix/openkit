@@ -26,7 +26,7 @@ import { compareCodeUnits } from '@openkit/protocol';
 import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
-import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { OperationError } from '../operation-error.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-contract-check.js';
@@ -45,12 +45,14 @@ import {
   failWorkerEnvironmentPrepareOffMain,
   listPendingWorkerEnvironmentPreparationsOffMain,
   type PendingWorkerEnvironmentPreparation,
+  type PreparationCredentialRef,
   readWorkerEnvironmentAuthoredForRecoveryOffMain,
   readWorkerEnvironmentCandidatePairOffMain,
   readWorkerEnvironmentPreparationOffMain,
   recoverWorkerEnvironmentPrepareOffMain,
   type StoredWorkerEnvironmentCandidatePair,
   sameWorkerEnvCandidateBaseline,
+  verifyPendingWorkerEnvironmentPrepareOffMain,
 } from './worker-environment-storage-ops.js';
 
 export type { PendingWorkerEnvironmentPreparation };
@@ -149,7 +151,7 @@ function buildPreparationResponse(
   });
 }
 
-type ConfigFiles = Pick<RuntimeConfigFileService, 'readFile'>;
+type ConfigFiles = Pick<AsyncRuntimeConfigFileService, 'readFile'>;
 type RuntimeImage = AgentEnvironmentPackage['runtime']['image'];
 
 /** Current caller context for one private environment preparation operation. */
@@ -222,8 +224,12 @@ export interface CreateWorkerEnvironmentPreparationInput {
   readonly shutdown?: AbortSignal | undefined;
   /** Rechecks current usable deployment-administrator authority for a live caller or throws. */
   readonly requireCurrentAdministrator: (actor: Actor) => Promise<void>;
-  /** Checks whether a stored User remains an active deployment administrator for boot recovery. */
-  readonly isUserStillAdministrator: (userId: string) => Promise<boolean>;
+  /** Rehydrates and rechecks the exact initiating credential reference for background continuation. */
+  readonly resumeActor: (
+    workspaceId: string,
+    userId: string,
+    originalAuth: PreparationCredentialRef
+  ) => Promise<WorkerEnvironmentPreparationContext | null>;
   /** Resolves the authenticated user's personal Workspace id off-Main. */
   readonly resolvePersonalWorkspaceId: (userId: string) => Promise<string>;
   /** Derives the exact current resident association group selected by replaceNow. */
@@ -262,17 +268,17 @@ export interface WorkerEnvironmentPreparation {
   resumePendingInWorkspaces(workspaceIds: readonly string[]): Promise<void>;
 }
 
-/** Reads and validates one exact current Server Agent manifest revision. */
-export function readWorkerEnvironmentTargetManifest(
+/** Reads and validates one exact current Server Agent manifest revision off Main. */
+export async function readWorkerEnvironmentTargetManifest(
   configFiles: ConfigFiles,
   input: {
     readonly configuration: WorkerEnvironmentConfiguration;
     readonly target: WorkerEnvironmentTarget;
   }
-): AuthoredAgentConfig {
-  let read: ReturnType<ConfigFiles['readFile']>;
+): Promise<AuthoredAgentConfig> {
+  let read: Awaited<ReturnType<ConfigFiles['readFile']>>;
   try {
-    read = configFiles.readFile(input.configuration.fileId);
+    read = await configFiles.readFile(input.configuration.fileId);
   } catch (error) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
@@ -367,37 +373,67 @@ export function createWorkerEnvironmentPreparation(
     return row;
   }
 
-  async function requireBaseline(
-    userId: string,
-    authored: WorkerEnvironmentAuthoredCandidateArtifact,
-    liveContext: WorkerEnvironmentPreparationContext | null
+  async function requireLiveBaseline(
+    context: WorkerEnvironmentPreparationContext,
+    authored: WorkerEnvironmentAuthoredCandidateArtifact
   ): Promise<void> {
-    if (liveContext) {
-      await dependencies.requireCurrentAdministrator(liveContext.actor);
-      const current = canonicalWorkerEnvAffectedStorage(
-        await dependencies.deriveAffectedStorage({
-          actor: liveContext.actor,
-          caller: liveContext.caller,
-          configuration: authored.configuration,
-          replaceNow: authored.replaceNow,
-          target: authored.target,
-          signal: liveContext.signal,
-        })
+    await dependencies.requireCurrentAdministrator(context.actor);
+    const current = canonicalWorkerEnvAffectedStorage(
+      await dependencies.deriveAffectedStorage({
+        actor: context.actor,
+        caller: context.caller,
+        configuration: authored.configuration,
+        replaceNow: authored.replaceNow,
+        target: authored.target,
+        signal: context.signal,
+      })
+    );
+    if (JSON.stringify(current) !== JSON.stringify(authored.affectedStorage)) {
+      throw new WorkerEnvironmentOperationError(
+        'revision_conflict',
+        'Affected Worker environment revisions changed during preparation.'
       );
-      if (JSON.stringify(current) !== JSON.stringify(authored.affectedStorage)) {
-        throw new WorkerEnvironmentOperationError(
-          'revision_conflict',
-          'Affected Worker environment revisions changed during preparation.'
-        );
+    }
+    await dependencies.requireCurrentAdministrator(context.actor);
+    await readWorkerEnvironmentTargetManifest(
+      dependencies.configFilesForUser(context.actor.userId),
+      {
+        configuration: authored.configuration,
+        target: authored.target,
       }
-      await dependencies.requireCurrentAdministrator(liveContext.actor);
-    } else if (!(await dependencies.isUserStillAdministrator(userId))) {
+    );
+  }
+
+  async function requirePendingBaseline(
+    pending: PendingWorkerEnvironmentPreparation,
+    authored: WorkerEnvironmentAuthoredCandidateArtifact
+  ): Promise<WorkerEnvironmentPreparationContext> {
+    if (!pending.originalAuth) {
+      throw recoveryRequired('Missing exact preparation acceptance.');
+    }
+    const verified = await verifyPendingWorkerEnvironmentPrepareOffMain(dataRoot, {
+      workspaceId: pending.workspaceId,
+      userId: pending.userId,
+      threadId: pending.threadId,
+      turnId: pending.turnId,
+      requestId: pending.requestId,
+      authoredCandidate: pending.authoredCandidate,
+      originalAuth: pending.originalAuth,
+      signal: shutdown,
+    });
+    if (!verified.valid) {
+      throw recoveryRequired('Missing exact preparation acceptance.');
+    }
+    const resumed = await dependencies.resumeActor(
+      pending.workspaceId,
+      pending.userId,
+      pending.originalAuth
+    );
+    if (!resumed) {
       throw recoveryRequired('Preparation authority unavailable.');
     }
-    readWorkerEnvironmentTargetManifest(dependencies.configFilesForUser(userId), {
-      configuration: authored.configuration,
-      target: authored.target,
-    });
+    await requireLiveBaseline(resumed, authored);
+    return resumed;
   }
 
   async function desiredImage(
@@ -457,12 +493,11 @@ export function createWorkerEnvironmentPreparation(
 
   function startContinuation(
     pending: PendingWorkerEnvironmentPreparation,
-    liveContext: WorkerEnvironmentPreparationContext | null,
     waitForHost: boolean
   ): Promise<void> {
     const existing = continuations.get(pending.turnId);
     if (existing) return existing;
-    const job = runContinuation(pending, liveContext, waitForHost).finally(() => {
+    const job = runContinuation(pending, waitForHost).finally(() => {
       continuations.delete(pending.turnId);
     });
     continuations.set(pending.turnId, job);
@@ -471,12 +506,27 @@ export function createWorkerEnvironmentPreparation(
 
   async function runContinuation(
     pending: PendingWorkerEnvironmentPreparation,
-    liveContext: WorkerEnvironmentPreparationContext | null,
     waitForHost: boolean
   ): Promise<void> {
     if (shutdown?.aborted) return;
     try {
-      if (pending.hasResolvedArtifact) {
+      if (!pending.originalAuth) {
+        throw recoveryRequired('Missing exact preparation acceptance.');
+      }
+      const verified = await verifyPendingWorkerEnvironmentPrepareOffMain(dataRoot, {
+        workspaceId: pending.workspaceId,
+        userId: pending.userId,
+        threadId: pending.threadId,
+        turnId: pending.turnId,
+        requestId: pending.requestId,
+        authoredCandidate: pending.authoredCandidate,
+        originalAuth: pending.originalAuth,
+        signal: shutdown,
+      });
+      if (!verified.valid) {
+        throw recoveryRequired('Missing exact preparation acceptance.');
+      }
+      if (pending.hasResolvedArtifact || verified.hasResolvedArtifact) {
         // Closeout-only recovery when the resolved Artifact was already stored before crash.
         await failWorkerEnvironmentPrepareOffMain(dataRoot, {
           workspaceId: pending.workspaceId,
@@ -497,9 +547,6 @@ export function createWorkerEnvironmentPreparation(
         if (shutdown?.aborted) return;
       }
       const authoredBody = parseStoredAuthoredBody(pending.authoredBodyJson);
-      await requireBaseline(pending.userId, authoredBody, liveContext);
-      if (shutdown?.aborted) return;
-
       const runtimeImage = materializeRuntimeImage(authoredBody.declaration);
       const binding = imageBinding(
         pending.workspaceId,
@@ -507,10 +554,24 @@ export function createWorkerEnvironmentPreparation(
         pending.authoredCandidate,
         runtimeImage
       );
+      const initialAuthority = await dependencies.resumeActor(
+        pending.workspaceId,
+        pending.userId,
+        pending.originalAuth
+      );
+      if (!initialAuthority) {
+        // Withdrawal of original authority stops new admission and B publication without discarding an already-admitted desire.
+        const admitted = await readBoundImage(binding);
+        if (admitted) await imageObjects.result(admitted).catch(() => {});
+        throw recoveryRequired('Preparation authority unavailable.');
+      }
+      await requirePendingBaseline(pending, authoredBody);
+      if (shutdown?.aborted) return;
+
       const authorize = async (): Promise<boolean> => {
         try {
           if (shutdown?.aborted) return false;
-          await requireBaseline(pending.userId, authoredBody, liveContext);
+          await requirePendingBaseline(pending, authoredBody);
           return !shutdown?.aborted;
         } catch {
           return false;
@@ -519,7 +580,7 @@ export function createWorkerEnvironmentPreparation(
 
       const inspected = await desiredImage(binding, runtimeImage, authorize, true);
       if (shutdown?.aborted) return;
-      await requireBaseline(pending.userId, authoredBody, liveContext);
+      await requirePendingBaseline(pending, authoredBody);
       if (shutdown?.aborted) return;
 
       const resolvedBody = WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
@@ -587,8 +648,12 @@ export function createWorkerEnvironmentPreparation(
         signal: context.signal,
       });
       if (existing.status === 'replayed') {
+        if (existing.pending && !continuations.has(existing.accepted.turnId)) {
+          void startContinuation(existing.pending, false).catch(() => {});
+        }
         return existing.accepted;
       }
+      const credentialRef = credentialRefFromActor(context.actor);
       const declaration = requireExactAuthoredImage(request.declaration);
       const affectedStorage = canonicalWorkerEnvAffectedStorage(
         await dependencies.deriveAffectedStorage({
@@ -601,10 +666,13 @@ export function createWorkerEnvironmentPreparation(
         })
       );
       await dependencies.requireCurrentAdministrator(context.actor);
-      readWorkerEnvironmentTargetManifest(dependencies.configFilesForUser(context.actor.userId), {
-        configuration: request.configuration,
-        target: request.target,
-      });
+      await readWorkerEnvironmentTargetManifest(
+        dependencies.configFilesForUser(context.actor.userId),
+        {
+          configuration: request.configuration,
+          target: request.target,
+        }
+      );
       const authoredBody = WorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
         affectedStorage,
         configuration: request.configuration,
@@ -620,12 +688,13 @@ export function createWorkerEnvironmentPreparation(
         threadId: request.administrationThreadId,
         requestId: request.requestId,
         authoredBody,
+        credentialRef,
         semanticInput: request,
         signal: context.signal,
       });
       if (!accepted.replayed) {
         const authoredBodyJson = JSON.stringify(authoredBody);
-        const pending: PendingWorkerEnvironmentPreparation = {
+        const pending: PendingWorkerEnvironmentPreparation = accepted.pending ?? {
           workspaceId: accepted.workspaceId,
           threadId: request.administrationThreadId,
           turnId: accepted.turnId,
@@ -638,8 +707,11 @@ export function createWorkerEnvironmentPreparation(
           },
           authoredBodyJson,
           hasResolvedArtifact: false,
+          originalAuth: credentialRef,
         };
-        void startContinuation(pending, context, false).catch(() => {});
+        void startContinuation(pending, false).catch(() => {});
+      } else if (accepted.pending && !continuations.has(accepted.turnId)) {
+        void startContinuation(accepted.pending, false).catch(() => {});
       }
       return { workspaceId: accepted.workspaceId, turnId: accepted.turnId };
     },
@@ -663,7 +735,7 @@ export function createWorkerEnvironmentPreparation(
       if (!observed) return undefined;
       if (observed.state === 'pending') {
         if (!continuations.has(input.turnId)) {
-          void startContinuation(observed.resume, context, true).catch(() => {});
+          void startContinuation(observed.resume, true).catch(() => {});
         }
         return { state: 'pending' };
       }
@@ -697,20 +769,35 @@ export function createWorkerEnvironmentPreparation(
         semanticInput: request,
         signal: context.signal,
       });
-      if (inspected.status === 'replayed' || inspected.status === 'existing-resolved') {
+      if (inspected.status === 'replayed') {
         return buildPreparationResponse(
           request.requestId,
           parseStoredCandidatePair(inspected.pair)
         );
       }
+      if (inspected.status === 'existing-resolved') {
+        const parsedPair = parseStoredCandidatePair(inspected.pair);
+        const recovered = await recoverWorkerEnvironmentPrepareOffMain(dataRoot, {
+          workspaceId,
+          caller: context.caller,
+          administrationThreadId: request.administrationThreadId,
+          requestId: request.requestId,
+          authoredCandidate: inspected.authoredCandidate,
+          authoredRequestId: inspected.authoredRequestId,
+          resolvedBody: parsedPair.resolved,
+          semanticInput: request,
+          signal: context.signal,
+        });
+        return buildPreparationResponse(request.requestId, parseStoredCandidatePair(recovered));
+      }
       const authored = parseStoredAuthoredBody(inspected.authoredBodyJson);
-      await requireBaseline(context.actor.userId, authored, context);
+      await requireLiveBaseline(context, authored);
       const runtimeImage = materializeRuntimeImage(authored.declaration);
       let image: PreparedWorkerEnvironmentImage;
       const authorize = async (): Promise<boolean> => {
         try {
           if (shutdown?.aborted) return false;
-          await requireBaseline(context.actor.userId, authored, context);
+          await requireLiveBaseline(context, authored);
           return !shutdown?.aborted;
         } catch {
           return false;
@@ -743,7 +830,7 @@ export function createWorkerEnvironmentPreparation(
           authorize,
         });
       }
-      await requireBaseline(context.actor.userId, authored, context);
+      await requireLiveBaseline(context, authored);
       const resolvedBody = WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
         affectedStorage: authored.affectedStorage,
         authoredCandidate: inspected.authoredCandidate,
@@ -795,11 +882,25 @@ export function createWorkerEnvironmentPreparation(
           continue;
         }
         for (const pending of pendingList) {
-          void startContinuation(pending, null, true).catch(() => {});
+          void startContinuation(pending, true).catch(() => {});
         }
       }
     },
   };
+}
+
+function credentialRefFromActor(actor: Actor): PreparationCredentialRef {
+  if (actor.kind === 'local') return { kind: 'local' };
+  if (actor.kind === 'session') {
+    if (!actor.sessionId) {
+      throw recoveryRequired('A durable initiating credential is required.');
+    }
+    return { kind: 'session', id: actor.sessionId };
+  }
+  if (!actor.tokenId || actor.tokenScope !== 'server-admin') {
+    throw recoveryRequired('A durable initiating credential is required.');
+  }
+  return { kind: 'token', id: actor.tokenId };
 }
 
 function imageInspection(image: PreparedWorkerEnvironmentImage) {

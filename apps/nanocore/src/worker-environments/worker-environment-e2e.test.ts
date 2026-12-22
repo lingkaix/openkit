@@ -4,22 +4,33 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { coreDbPath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
   ok,
+  openSession,
   type Person,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   activateImage,
+  CANCELLED,
   eventually,
   OutsideHost,
+  openWorkers,
   preparationOfTheImage,
   prepareImage,
+  seedWorkers,
+  startTask,
+  workerTurn,
 } from '../test-support/outside-host.js';
+import { startWorkerEnvironmentActivateOffMain } from './worker-environment-storage-ops.js';
 
 afterAll(async () => {
   await disposeCores();
@@ -224,6 +235,415 @@ describe('off-Main worker-environment operations', () => {
     } finally {
       await host.disconnect();
       await core.stop();
+    }
+  });
+
+  it('A1 & A6: ended initiating session cannot admit/publish across restart even when another admin session observes, and result-only recovery binds fresh requestId for already-resolved candidates', async () => {
+    const team = await seedTeam();
+    const { administrator, dataRoot } = team;
+    const place = await configureTestHost(dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const host = new OutsideHost(place);
+
+    try {
+      await enrollTestHost(core, administrator);
+      // Open a second independent admin session that stays active throughout.
+      const sessionB = await openSession(core, 'administrator');
+
+      // Keep Host offline while Session A accepts a preparation.
+      const prepareInputA = await preparationOfTheImage(core, administrator);
+      const reqA = randomUUID();
+      const acceptedA = ok(
+        await core.call('worker-environment.prepare', prepareInputA, administrator.session, reqA)
+      );
+      const turnRefA = {
+        workspaceId: acceptedA.workspaceId,
+        threadId: prepareInputA.administrationThreadId,
+        turnId: acceptedA.turnId,
+      };
+      await core.stop();
+
+      // End Session A in core.sqlite while keeping Session B (newest session) and admin token alive.
+      const db = new Database(coreDbPath(dataRoot));
+      try {
+        const sessions = db
+          .prepare('SELECT id FROM session WHERE user_id = ? ORDER BY created_at ASC, id ASC')
+          .all(administrator.userId) as Array<{ id: string }>;
+        expect(sessions.length).toBeGreaterThanOrEqual(2);
+        db.prepare('DELETE FROM session WHERE id = ?').run(sessions[0]!.id);
+      } finally {
+        db.close();
+      }
+
+      // Restart Core with Host online and let Session B observe the Turn.
+      const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+      try {
+        await host.connect();
+        const observedA = await eventually(
+          'ended-session preparation refusal',
+          async () => {
+            const read = ok(await restarted.call('turn.read', turnRefA, sessionB.session));
+            return read.preparation?.state && read.preparation.state !== 'pending'
+              ? read.preparation
+              : undefined;
+          },
+          host
+        );
+        expect(observedA.state).toBe('recovery-required');
+        expect(observedA).not.toHaveProperty('result');
+
+        // Confirm ZERO image desired objects were admitted for Session A's preparation.
+        const inspectDb = new Database(coreDbPath(dataRoot), { readonly: true });
+        try {
+          const admittedImages = inspectDb
+            .prepare(`SELECT COUNT(*) AS count FROM host_desired_objects WHERE kind = 'image'`)
+            .get() as { count: number };
+          expect(admittedImages.count).toBe(0);
+        } finally {
+          inspectDb.close();
+        }
+
+        // --- A6: Result-only recovery binds fresh recovery requestId even when resolved Artifact already exists ---
+        const adminThreadId = prepareInputA.administrationThreadId;
+        const prep1Input = { ...prepareInputA, administrationThreadId: adminThreadId };
+        const accepted1 = ok(
+          await restarted.call(
+            'worker-environment.prepare',
+            prep1Input,
+            sessionB.session,
+            randomUUID()
+          )
+        );
+        const resolved1 = await eventually(
+          'candidate 1 resolved',
+          async () => {
+            const read = ok(
+              await restarted.call(
+                'turn.read',
+                {
+                  workspaceId: accepted1.workspaceId,
+                  threadId: adminThreadId,
+                  turnId: accepted1.turnId,
+                },
+                sessionB.session
+              )
+            );
+            return read.preparation?.state && read.preparation.state !== 'pending'
+              ? read.preparation
+              : undefined;
+          },
+          host
+        );
+        expect(resolved1.state).toBe('resolved');
+
+        const accepted2 = ok(
+          await restarted.call(
+            'worker-environment.prepare',
+            prep1Input,
+            sessionB.session,
+            randomUUID()
+          )
+        );
+        const resolved2 = await eventually(
+          'candidate 2 resolved',
+          async () => {
+            const read = ok(
+              await restarted.call(
+                'turn.read',
+                {
+                  workspaceId: accepted2.workspaceId,
+                  threadId: adminThreadId,
+                  turnId: accepted2.turnId,
+                },
+                sessionB.session
+              )
+            );
+            return read.preparation?.state && read.preparation.state !== 'pending'
+              ? read.preparation
+              : undefined;
+          },
+          host
+        );
+        expect(resolved2.state).toBe('resolved');
+        expect(resolved1.result.authoredCandidate.artifactId).not.toBe(
+          resolved2.result.authoredCandidate.artifactId
+        );
+
+        const recoverReqId = randomUUID();
+        const recovered1 = ok(
+          await restarted.call(
+            'worker-environment.recover',
+            {
+              administrationThreadId: adminThreadId,
+              recoverFrom: resolved1.result.authoredCandidate,
+            },
+            sessionB.session,
+            recoverReqId
+          )
+        );
+        expect(recovered1.resolvedCandidate).toEqual(resolved1.result.resolvedCandidate);
+
+        // Exact repeat replays cleanly.
+        const replayedRecover1 = ok(
+          await restarted.call(
+            'worker-environment.recover',
+            {
+              administrationThreadId: adminThreadId,
+              recoverFrom: resolved1.result.authoredCandidate,
+            },
+            sessionB.session,
+            recoverReqId
+          )
+        );
+        expect(replayedRecover1).toEqual(recovered1);
+
+        // Reusing the SAME recovery requestId for a second already-resolved candidate MUST refuse 409!
+        const conflictRecover2 = await restarted.call(
+          'worker-environment.recover',
+          {
+            administrationThreadId: adminThreadId,
+            recoverFrom: resolved2.result.authoredCandidate,
+          },
+          sessionB.session,
+          recoverReqId
+        );
+        expect(conflictRecover2.status).toBe(409);
+        expect(conflictRecover2.body?.code).toBe('idempotency_key_conflict');
+      } finally {
+        await host.disconnect();
+        await restarted.stop();
+      }
+    } finally {
+      await host.disconnect();
+      await core.stop();
+    }
+  });
+
+  it('A4: closes an interrupted Running activation Turn on boot without repeating config effects and unblocks fresh activations', async () => {
+    const team = await seedTeam();
+    const { administrator, dataRoot } = team;
+    const place = await configureTestHost(dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const host = new OutsideHost(place);
+
+    try {
+      await enrollTestHost(core, administrator);
+      await host.connect();
+      const prepareInput = await preparationOfTheImage(core, administrator);
+      const accepted = ok(
+        await core.call(
+          'worker-environment.prepare',
+          prepareInput,
+          administrator.session,
+          randomUUID()
+        )
+      );
+      const resolved = await eventually(
+        'resolved candidate for A4',
+        async () => {
+          const read = ok(
+            await core.call(
+              'turn.read',
+              {
+                workspaceId: accepted.workspaceId,
+                threadId: prepareInput.administrationThreadId,
+                turnId: accepted.turnId,
+              },
+              administrator.session
+            )
+          );
+          return read.preparation?.state && read.preparation.state !== 'pending'
+            ? read.preparation
+            : undefined;
+        },
+        host
+      );
+      expect(resolved.state).toBe('resolved');
+      await host.disconnect();
+      await core.stop();
+
+      const configPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+      const configBeforeBoot = await readFile(configPath, 'utf8');
+
+      // Simulate a crash right after startActivate left a Running administration Turn.
+      const interruptedReqId = randomUUID();
+      const activateInput = {
+        affectedStorage: resolved.result.affectedStorage,
+        configuration: resolved.result.configuration,
+        confirmation: resolved.result.activationConfirmation,
+        replaceNow: resolved.result.replaceNow,
+        resolvedCandidate: resolved.result.resolvedCandidate,
+        target: resolved.result.target,
+      };
+      const started = await startWorkerEnvironmentActivateOffMain(dataRoot, {
+        workspaceId: accepted.workspaceId,
+        caller: {
+          kind: 'user',
+          userId: administrator.userId,
+          isDeploymentAdministrator: true,
+        },
+        threadId: prepareInput.administrationThreadId,
+        request: { ...activateInput, requestId: interruptedReqId },
+      });
+      await shutdownAllCoreStorageClients();
+
+      // Restart Core: boot recovery closes the Running activation Turn (T11) before listeners open.
+      const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+      try {
+        await host.connect();
+        // Config file was NOT mutated by boot recovery.
+        expect(await readFile(configPath, 'utf8')).toBe(configBeforeBoot);
+
+        // Original interrupted activation Turn is now terminal (interrupted).
+        const interruptedTurn = ok(
+          await restarted.call(
+            'turn.read',
+            {
+              workspaceId: accepted.workspaceId,
+              threadId: prepareInput.administrationThreadId,
+              turnId: started.turnId,
+            },
+            administrator.session
+          )
+        );
+        expect(interruptedTurn.status).toBe('interrupted');
+        expect(interruptedTurn.error?.code).toBe('worker_environment_activation_interrupted');
+
+        // Retrying the same activation requestId returns 409 recovery_required.
+        const sameRetry = await restarted.call(
+          'worker-environment.activate',
+          activateInput,
+          administrator.session,
+          interruptedReqId
+        );
+        expect(sameRetry.status).toBe(409);
+        expect(sameRetry.body?.code).toBe('recovery_required');
+
+        // A fresh activation requestId succeeds cleanly (NO thread_busy!).
+        const freshActivate = await restarted.call(
+          'worker-environment.activate',
+          activateInput,
+          administrator.session,
+          randomUUID()
+        );
+        expect(freshActivate.status, freshActivate.raw).toBe(200);
+      } finally {
+        await host.disconnect();
+        await restarted.stop();
+      }
+    } finally {
+      await host.disconnect();
+      await core.stop();
+    }
+  });
+
+  it('B2: immediate replaceNow activation fences the live resident Worker and starts its successor Turn', async () => {
+    const provider = await startModelProvider();
+    try {
+      const seed = await seedWorkers(provider);
+      const { core, host } = await openWorkers(seed);
+      const { administrator } = seed.team;
+      let releaseWorker: (() => void) | undefined;
+      const workerReleased = new Promise<void>((resolve) => {
+        releaseWorker = resolve;
+      });
+      try {
+        const adminWorkspaceId = ok(
+          await core.call('workspace.create', { name: 'Admin ReplaceNow' }, administrator.session)
+        ).id as string;
+        // Hold the first Worker Turn open until Core delivers turn.interrupt to the Harness.
+        let finishInterruptedWorker: (() => void) | undefined;
+        host.worker = async (turn) => {
+          await turn.start();
+          finishInterruptedWorker = () => {
+            void turn.finish(CANCELLED);
+          };
+          await workerReleased;
+        };
+        const firstTask = await startTask(core, adminWorkspaceId, administrator);
+        await workerTurn(host, firstTask);
+
+        // Prepare with replaceNow targeting the live resident Thread.
+        const basePrepare = await preparationOfTheImage(core, administrator);
+        const replaceNow = {
+          workspaceId: adminWorkspaceId,
+          threadId: firstTask.threadId,
+          prompt: 'Continue on the updated Worker environment.',
+        };
+        const prepAccepted = ok(
+          await core.call(
+            'worker-environment.prepare',
+            { ...basePrepare, replaceNow },
+            administrator.session,
+            randomUUID()
+          )
+        );
+        const resolved = await eventually(
+          'replaceNow candidate resolved',
+          async () => {
+            const read = ok(
+              await core.call(
+                'turn.read',
+                {
+                  workspaceId: prepAccepted.workspaceId,
+                  threadId: basePrepare.administrationThreadId,
+                  turnId: prepAccepted.turnId,
+                },
+                administrator.session
+              )
+            );
+            return read.preparation?.state && read.preparation.state !== 'pending'
+              ? read.preparation
+              : undefined;
+          },
+          host
+        );
+        expect(resolved.state).toBe('resolved');
+        expect(resolved.result.affectedStorage).toHaveLength(1);
+
+        // When the writer fence sends turn.interrupt, the first Worker exits cancelled; the successor completes normally.
+        host.answer = async (command) => {
+          if (command.operation === 'turn.interrupt') {
+            finishInterruptedWorker?.();
+            releaseWorker?.();
+          }
+          return undefined;
+        };
+        host.worker = async (turn) => {
+          await turn.start();
+          turn.say('Running on updated environment.');
+          await turn.finish();
+        };
+
+        // Activate with replaceNow: fences the first Worker and admits the successor Turn!
+        const activated = ok(await activateImage(core, administrator, resolved.result));
+        expect(activated.affected).toHaveLength(1);
+        expect(
+          ['fenced', 'reattached'],
+          `affected=${JSON.stringify(activated.affected)}\n--- CORE OUTPUT ---\n${core.output()}`
+        ).toContain(activated.affected[0]?.disposition);
+
+        // Original Turn was interrupted by the writer fence, and successor Turn started with the replaceNow prompt.
+        const originalTurn = ok(await core.call('turn.read', firstTask, administrator.session));
+        expect(['interrupted', 'cancelled']).toContain(originalTurn.status);
+        const successorWorker = await eventually(
+          'successor Worker started',
+          async () =>
+            host.turns.find(
+              (turn) =>
+                turn.lineage.threadId === firstTask.threadId &&
+                turn.lineage.turnId !== firstTask.turnId
+            ),
+          host
+        );
+        expect(successorWorker.input).toContain('Continue on the updated Worker environment.');
+      } finally {
+        releaseWorker?.();
+        await host.disconnect();
+        await core.stop();
+      }
+    } finally {
+      await provider.close();
     }
   });
 });

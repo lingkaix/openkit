@@ -10,11 +10,15 @@ import type {
   WorkerEnvironmentResolvedCandidateArtifact,
 } from '@openkit/app-api-schemas';
 import {
+  AccessTokenIdSchema,
   ArtifactIdSchema,
   type ArtifactVersionRecord,
+  AuditAuthenticationSchema,
+  AuthenticationSessionIdSchema,
   compareCodeUnits,
   deriveEntityId,
   type Item,
+  isEntityId,
   isSealedTurnTerminal,
   RequestIdSchema,
   ThreadIdSchema,
@@ -25,6 +29,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { artifactReference, createArtifact } from '../artifact-storage-operations.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import type { HistoryReader, HistoryWriter } from '../runtime/history-events.js';
 import { putItems } from '../runtime/history-items.js';
@@ -35,6 +40,7 @@ import {
   readActiveTurnRow,
   readThreadRow,
   readTurnRow,
+  type TurnRow,
 } from '../runtime/history-records.js';
 import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../runtime/history-turns.js';
 import {
@@ -46,6 +52,7 @@ import { contentMount } from '../storage/content-body.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type EarlierRequest,
   type StorageAuthorityDecision,
@@ -79,6 +86,18 @@ export interface StoredWorkerEnvironmentCandidatePair {
   readonly workspaceId: string;
 }
 
+/** Permitted non-secret initiating credential reference retained for direct preparation. */
+export const PreparationCredentialRefSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('local') }),
+  z.strictObject({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }),
+  z.strictObject({ kind: z.literal('token'), id: AccessTokenIdSchema }),
+]);
+export type PreparationCredentialRef = z.infer<typeof PreparationCredentialRefSchema>;
+
+/** Closed purge outcome persisted alongside the command receipt through expiry. */
+export const PurgeOutcomeSchema = z.enum(['purged', 'retained', 'unknown']);
+export type PurgeOutcome = z.infer<typeof PurgeOutcomeSchema>;
+
 /** Resumable facts for an in-progress direct preparation Turn. */
 export interface PendingWorkerEnvironmentPreparation {
   readonly workspaceId: string;
@@ -89,6 +108,8 @@ export interface PendingWorkerEnvironmentPreparation {
   readonly authoredCandidate: WorkerEnvironmentCandidateRef;
   readonly authoredBodyJson: string;
   readonly hasResolvedArtifact: boolean;
+  /** Original initiating credential reference; null when durable acceptance proof is missing. */
+  readonly originalAuth: PreparationCredentialRef | null;
 }
 
 /** Raw observation returned by `history.worker-env.read-preparation`. */
@@ -487,6 +508,216 @@ function findDirectPreparationSource(
   return null;
 }
 
+function samePreparationCredentialRef(
+  left: PreparationCredentialRef,
+  right: PreparationCredentialRef
+): boolean {
+  if (left.kind !== right.kind) return false;
+  return left.kind === 'local' || (right.kind !== 'local' && left.id === right.id);
+}
+
+function readDirectPreparationAcceptanceInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly userId: string;
+    readonly requestId: string;
+    readonly authoredArtifactId: string;
+    readonly authoredBodyJson: string;
+  }
+): { readonly originalAuth: PreparationCredentialRef; readonly receipt: StoredReceiptRow } | null {
+  const scope = {
+    actorId: input.userId,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+  };
+  const receipt = readIdempotencyReceipt(tx, 'worker_environment.prepare', input.requestId, scope);
+  if (
+    !receipt ||
+    receipt.responseKind !== 'artifact' ||
+    receipt.responseId !== input.authoredArtifactId
+  ) {
+    return null;
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = parseJsonObject(input.authoredBodyJson, 'prepare-authored-body');
+  } catch {
+    return null;
+  }
+  if (
+    body.configuration === undefined ||
+    body.declaration === undefined ||
+    body.target === undefined
+  ) {
+    return null;
+  }
+  const canonicalRequest = {
+    administrationThreadId: input.threadId,
+    configuration: body.configuration,
+    declaration: body.declaration,
+    mode: 'prepare',
+    replaceNow: body.replaceNow ?? null,
+    requestId: input.requestId,
+    target: body.target,
+  };
+  if (receipt.inputHash !== sha256CanonicalJson(canonicalRequest)) {
+    return null;
+  }
+  const auditRow = tx.get<{
+    readonly authenticationJson: string | null;
+    readonly requestId: string | null;
+    readonly resource: string | null;
+  }>(
+    `SELECT authentication_json AS authenticationJson, request_id AS requestId, resource
+     FROM audit_events
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+       AND action = 'worker_environment.prepare.accepted'
+       AND outcome = 'succeeded'
+     ORDER BY created_at ASC, audit_event_id ASC
+     LIMIT 1`,
+    input.workspaceId,
+    input.threadId,
+    input.turnId
+  );
+  if (
+    !auditRow ||
+    auditRow.requestId !== input.requestId ||
+    auditRow.resource !== input.authoredArtifactId ||
+    !auditRow.authenticationJson
+  ) {
+    return null;
+  }
+  let parsedAuthJson: unknown;
+  try {
+    parsedAuthJson = JSON.parse(auditRow.authenticationJson);
+  } catch {
+    return null;
+  }
+  const parsedAuth = AuditAuthenticationSchema.safeParse(parsedAuthJson);
+  if (!parsedAuth.success) return null;
+  const auth = parsedAuth.data;
+  if (auth.credentialKind === 'local' && auth.credentialId === null) {
+    return { originalAuth: { kind: 'local' }, receipt };
+  }
+  if (
+    auth.credentialKind === 'session' &&
+    auth.credentialId !== null &&
+    isEntityId('auth', auth.credentialId)
+  ) {
+    return { originalAuth: { kind: 'session', id: auth.credentialId }, receipt };
+  }
+  if (
+    auth.credentialKind === 'token' &&
+    auth.credentialId !== null &&
+    isEntityId('tok', auth.credentialId)
+  ) {
+    return { originalAuth: { kind: 'token', id: auth.credentialId }, receipt };
+  }
+  return null;
+}
+
+const StoredPurgeDecisionSchema = z.strictObject({
+  inputHash: z.string().regex(/^[0-9a-f]{64}$/),
+  outcome: PurgeOutcomeSchema,
+  storageRef: z.string().min(1),
+});
+
+function readPriorPurgeDecisionInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly actorId: string;
+    readonly storageRef: string;
+    readonly requestId: string;
+  }
+): {
+  readonly inputHash: string;
+  readonly outcome: PurgeOutcome;
+  readonly storageRef: string;
+} | null {
+  const rows = tx.all<{
+    readonly actorJson: string | null;
+    readonly resource: string | null;
+    readonly summary: string;
+  }>(
+    `SELECT actor_json AS actorJson, resource, summary
+     FROM audit_events
+     WHERE workspace_id = ?
+       AND action = 'worker_environment.purge.recorded'
+       AND request_id = ?
+       AND resource = ?
+     ORDER BY created_at ASC, audit_event_id ASC`,
+    input.workspaceId,
+    input.requestId,
+    input.storageRef
+  );
+  for (const row of rows) {
+    if (!row.actorJson) continue;
+    let actor: unknown;
+    try {
+      actor = JSON.parse(row.actorJson);
+    } catch {
+      continue;
+    }
+    if (
+      !actor ||
+      typeof actor !== 'object' ||
+      (actor as { kind?: unknown }).kind !== 'user' ||
+      (actor as { id?: unknown }).id !== input.actorId
+    ) {
+      continue;
+    }
+    let summary: unknown;
+    try {
+      summary = JSON.parse(row.summary);
+    } catch {
+      refuseWorkerEnv('recovery_required', 'purge-prior-summary-json', 'load');
+    }
+    const parsed = StoredPurgeDecisionSchema.safeParse(summary);
+    if (!parsed.success || parsed.data.storageRef !== input.storageRef) {
+      refuseWorkerEnv('recovery_required', 'purge-prior-summary-shape', 'load');
+    }
+    return parsed.data;
+  }
+  return null;
+}
+
+const INTERRUPTED_ACTIVATION_ERROR = {
+  code: 'worker_environment_activation_interrupted',
+  message:
+    'Core restarted during Worker environment activation; configuration and replacement outcome is unknown.',
+} as const;
+
+function findInterruptedActivationTurnsInTx(
+  tx: StorageReadTx,
+  owner: { readonly kind: 'workspace'; readonly workspaceId: string },
+  contentRoot: string
+): TurnRow[] {
+  const unfinished = listUnfinishedTurnRows(tx, owner);
+  const interrupted: TurnRow[] = [];
+  for (const row of unfinished) {
+    if (row.state !== 'Running') continue;
+    if (row.turn.agentId !== null || row.turn.triggerActor.kind !== 'user') continue;
+    const threadRow = readThreadRow(tx, owner, row.turn.threadId);
+    if (!threadRow || threadRow.thread.entryPath !== 'administration') continue;
+    const items = readAllTurnItems(tx, owner, contentRoot, row.turn.id);
+    if (items.some((item) => item.type === 'artifact-reference')) continue;
+    const hasActivationStatus = items.some(
+      (item) =>
+        item.type === 'status' &&
+        item.title === 'Activating Worker environment' &&
+        typeof item.summary === 'string' &&
+        item.summary.startsWith('Worker environment activation request sha256:')
+    );
+    if (!hasActivationStatus) continue;
+    interrupted.push(row);
+  }
+  return interrupted;
+}
+
 function readActivationResultJsonInTx(
   tx: StorageReadTx,
   request: {
@@ -563,9 +794,31 @@ const AcceptPrepareInputSchema = z.strictObject({
   requestId: RequestIdSchema,
   targetAgentId: z.string().min(1),
   authoredBodyJson: z.string().min(2),
+  credentialRef: PreparationCredentialRefSchema,
   semanticInput: z.record(z.string(), z.unknown()),
 });
 type AcceptPrepareInput = z.output<typeof AcceptPrepareInputSchema>;
+
+const VerifyPendingPrepareInputSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceRoot: directorySchema,
+  contentRoot: directorySchema,
+  userId: UserIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  requestId: RequestIdSchema,
+  authoredCandidate: candidateRefSchema,
+  originalAuth: PreparationCredentialRefSchema,
+});
+type VerifyPendingPrepareInput = z.output<typeof VerifyPendingPrepareInputSchema>;
+
+const CloseInterruptedActivationsInputSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  caller: z.unknown().transform(parseStorageCaller),
+  contentRoot: directorySchema,
+});
+type CloseInterruptedActivationsInput = z.output<typeof CloseInterruptedActivationsInputSchema>;
 
 const CompletePrepareInputSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -702,6 +955,7 @@ const RecordPurgeReceiptInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   storageRef: z.string().min(1),
   requestId: RequestIdSchema,
+  outcome: PurgeOutcomeSchema,
   semanticInput: z.record(z.string(), z.unknown()),
 });
 type RecordPurgeReceiptInput = z.output<typeof RecordPurgeReceiptInputSchema>;
@@ -819,7 +1073,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as
-        | { readonly status: 'replayed'; readonly accepted: WorkerEnvironmentAccepted }
+        | {
+            readonly status: 'replayed';
+            readonly accepted: WorkerEnvironmentAccepted;
+            readonly pending?: PendingWorkerEnvironmentPreparation | undefined;
+          }
         | { readonly status: 'ready' },
     handler: (ctx, input: CheckPrepareInput, grant) => {
       const caller = grant as Extract<StorageCaller, { readonly kind: 'user' }>;
@@ -829,30 +1087,32 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         workspaceId: input.workspaceId,
         threadId: input.threadId,
       };
+      const turnId = workerEnvPreparationTurnId(caller.userId, input.threadId, input.requestId);
+      const expectedAuthoredId = workerEnvAuthoredArtifactId(
+        input.workspaceId,
+        input.threadId,
+        input.requestId
+      );
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const turn = readTurnRow(ctx.tx, owner, turnId);
+      const nonterminal = Boolean(turn && !isSealedTurnTerminal(turn.turn.status));
       const receipt = readIdempotencyReceipt(
         ctx.tx,
         'worker_environment.prepare',
         input.requestId,
         scope
       );
-      if (receipt && isReceiptLive(receipt, Date.now())) {
+      // Nonterminal retention exception: an in-progress preparation keeps its original receipt active past expiry.
+      if (receipt && (isReceiptLive(receipt, Date.now()) || nonterminal)) {
         if (receipt.inputHash !== sha256CanonicalJson(input.semanticInput)) {
           refuseWorkerEnv('idempotency_key_conflict', 'prepare-replay-input', 'load');
         }
         if (receipt.responseKind !== 'artifact') {
           refuseWorkerEnv('recovery_required', 'prepare-replay-kind', 'load');
         }
-        const turnId = workerEnvPreparationTurnId(caller.userId, input.threadId, input.requestId);
-        const expectedAuthoredId = workerEnvAuthoredArtifactId(
-          input.workspaceId,
-          input.threadId,
-          input.requestId
-        );
         if (receipt.responseId !== expectedAuthoredId) {
           refuseWorkerEnv('recovery_required', 'prepare-replay-artifact-id', 'load');
         }
-        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-        const turn = readTurnRow(ctx.tx, owner, turnId);
         const authored = readArtifactVersion(
           { tx: ctx.tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
           expectedAuthoredId,
@@ -862,11 +1122,44 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           !turn ||
           !authored ||
           authored.artifact.origin.kind !== 'turn-output' ||
+          authored.artifact.content.format !== 'json' ||
           authored.artifact.origin.requestId !== input.requestId ||
           authored.artifact.origin.turnId !== turnId ||
           authored.artifact.origin.threadId !== input.threadId
         ) {
           refuseWorkerEnv('recovery_required', 'prepare-replay-lineage', 'load');
+        }
+        if (nonterminal) {
+          const acceptance = readDirectPreparationAcceptanceInTx(ctx.tx, {
+            workspaceId: input.workspaceId,
+            threadId: input.threadId,
+            turnId,
+            userId: caller.userId,
+            requestId: input.requestId,
+            authoredArtifactId: expectedAuthoredId,
+            authoredBodyJson: authored.artifact.content.body,
+          });
+          if (!acceptance) {
+            refuseWorkerEnv('recovery_required', 'prepare-replay-acceptance', 'load');
+          }
+          const authoredRef = workerEnvCandidateRef(authored.artifact);
+          const resolvedId = workerEnvResolvedArtifactId(authoredRef);
+          const hasResolvedArtifact = currentArtifactVersion(ctx.tx, resolvedId) !== null;
+          return {
+            status: 'replayed' as const,
+            accepted: { workspaceId: input.workspaceId, turnId },
+            pending: {
+              workspaceId: input.workspaceId,
+              threadId: input.threadId,
+              turnId,
+              userId: caller.userId,
+              requestId: input.requestId,
+              authoredCandidate: authoredRef,
+              authoredBodyJson: authored.artifact.content.body,
+              hasResolvedArtifact,
+              originalAuth: acceptance.originalAuth,
+            },
+          };
         }
         return {
           status: 'replayed' as const,
@@ -878,7 +1171,9 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         refuseWorkerEnv('idempotency_key_conflict', 'prepare-earlier-conflict', 'load');
       }
       if (earlier) {
-        const turnId = workerEnvPreparationTurnId(caller.userId, input.threadId, input.requestId);
+        if (nonterminal) {
+          refuseWorkerEnv('recovery_required', 'prepare-nonterminal-missing-receipt', 'load');
+        }
         return {
           status: 'replayed' as const,
           accepted: { workspaceId: input.workspaceId, turnId },
@@ -917,7 +1212,10 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       ];
     },
     validateOutput: (value: unknown) =>
-      value as WorkerEnvironmentAccepted & { readonly authoredArtifactId: string },
+      value as WorkerEnvironmentAccepted & {
+        readonly authoredArtifactId: string;
+        readonly pending?: PendingWorkerEnvironmentPreparation | undefined;
+      },
     answer: {
       requested: (_ctx, input: AcceptPrepareInput) => acceptPrepareAuthoredId(input),
       key: (value: WorkerEnvironmentAccepted & { readonly authoredArtifactId: string }) =>
@@ -925,7 +1223,17 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       project: (
         tx: StorageReadTx,
         input: AcceptPrepareInput
-      ): WorkerEnvironmentAccepted & { readonly authoredArtifactId: string } => {
+      ): WorkerEnvironmentAccepted & {
+        readonly authoredArtifactId: string;
+        readonly pending?: PendingWorkerEnvironmentPreparation | undefined;
+      } => {
+        if (input.caller.kind !== 'user') {
+          refuseWorkerEnv(
+            'deployment_admin_required',
+            'accept-prepare-project-caller',
+            'authorize'
+          );
+        }
         const turnId = acceptPrepareTurnId(input);
         const authoredId = acceptPrepareAuthoredId(input);
         requireAdminThread(tx, input.workspaceId, input.threadId, input.caller);
@@ -935,8 +1243,43 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           authoredId,
           1
         );
-        if (!turn || !authored || authored.artifact.origin.kind !== 'turn-output') {
+        if (
+          !turn ||
+          !authored ||
+          authored.artifact.origin.kind !== 'turn-output' ||
+          authored.artifact.content.format !== 'json'
+        ) {
           refuseWorkerEnv('recovery_required', 'accept-prepare-project', 'execute');
+        }
+        if (!isSealedTurnTerminal(turn.turn.status)) {
+          const acceptance = readDirectPreparationAcceptanceInTx(tx, {
+            workspaceId: input.workspaceId,
+            threadId: input.threadId,
+            turnId,
+            userId: input.caller.userId,
+            requestId: input.requestId,
+            authoredArtifactId: authoredId,
+            authoredBodyJson: authored.artifact.content.body,
+          });
+          const authoredRef = workerEnvCandidateRef(authored.artifact);
+          const resolvedId = workerEnvResolvedArtifactId(authoredRef);
+          const hasResolvedArtifact = currentArtifactVersion(tx, resolvedId) !== null;
+          return {
+            workspaceId: input.workspaceId,
+            turnId,
+            authoredArtifactId: authoredId,
+            pending: {
+              workspaceId: input.workspaceId,
+              threadId: input.threadId,
+              turnId,
+              userId: input.caller.userId,
+              requestId: input.requestId,
+              authoredCandidate: authoredRef,
+              authoredBodyJson: authored.artifact.content.body,
+              hasResolvedArtifact,
+              originalAuth: acceptance?.originalAuth ?? input.credentialRef,
+            },
+          };
         }
         return { workspaceId: input.workspaceId, turnId, authoredArtifactId: authoredId };
       },
@@ -962,8 +1305,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       },
       authorizeReplay: (ctx, input: AcceptPrepareInput) =>
         authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (tx, input: AcceptPrepareInput) => {
+      checkPriorEffectOnMiss: (tx, input: AcceptPrepareInput, expired) => {
         if (input.caller.kind !== 'user') return undefined;
+        if (expired && expired.inputHash !== sha256CanonicalJson(input.semanticInput)) {
+          return 'key-used';
+        }
         return classifyEarlierPrepare(tx, input, input.caller.userId);
       },
     },
@@ -1039,6 +1385,26 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         at: ctx.now,
       });
       putItems(writer, turnId, [statusItem, referenceItem]);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          turnId,
+          requestId: input.requestId,
+          actor,
+          authentication: {
+            credentialKind: input.credentialRef.kind,
+            credentialId: input.credentialRef.kind === 'local' ? null : input.credentialRef.id,
+          },
+          category: 'system',
+          action: 'worker_environment.prepare.accepted',
+          resource: authoredId,
+          outcome: 'succeeded',
+          summary: 'Worker environment preparation accepted.',
+          now: new Date(ctx.now),
+        })
+      );
     },
   },
 
@@ -1126,6 +1492,28 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       if (row.state !== 'Running') {
         refuseWorkerEnv('conflict', 'complete-prepare-not-running', 'execute');
       }
+      const source = findDirectPreparationSource(ctx.tx, input, row);
+      if (
+        !source ||
+        source.requestId !== input.requestId ||
+        source.authoredArtifact.id !== input.authoredCandidate.artifactId ||
+        source.authoredArtifact.contentDigest !== input.authoredCandidate.contentDigest ||
+        source.authoredArtifact.content.format !== 'json'
+      ) {
+        refuseWorkerEnv('recovery_required', 'complete-prepare-authored', 'execute');
+      }
+      const acceptance = readDirectPreparationAcceptanceInTx(ctx.tx, {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        userId: input.userId,
+        requestId: input.requestId,
+        authoredArtifactId: source.authoredArtifact.id,
+        authoredBodyJson: source.authoredArtifact.content.body,
+      });
+      if (!acceptance) {
+        refuseWorkerEnv('recovery_required', 'complete-prepare-acceptance', 'execute');
+      }
       const resolvedArtifact =
         existing?.artifact ??
         createArtifact(
@@ -1199,22 +1587,6 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             ]
           : [];
       }
-      const resolvedId = workerEnvResolvedArtifactId(input.authoredCandidate);
-      const existing = readArtifactVersion(
-        { tx: ctx.tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
-        resolvedId,
-        1
-      );
-      if (existing) {
-        return [
-          { object: 'Turn', subjectKey: { id: input.turnId }, endsIn: ['Completed'] },
-          {
-            object: 'Item',
-            subjectKey: { id: artifactReferenceItemId(resolvedId, input.turnId) },
-            endsIn: ['Complete'],
-          },
-        ];
-      }
       const reader: HistoryReader = { tx: ctx.tx, owner, contentRoot: input.contentRoot };
       return endTurnEffects(reader, input.turnId, { outcome: 'failed', error: input.error });
     },
@@ -1244,31 +1616,80 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         requestId: null,
         now: ctx.now,
       };
-      const resolvedId = workerEnvResolvedArtifactId(input.authoredCandidate);
-      const existing = readArtifactVersion(
-        { tx: ctx.tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
-        resolvedId,
-        1
-      );
-      if (existing) {
-        const referenceItem = artifactReference(existing.artifact, {
-          owner,
-          threadId: input.threadId,
-          turnId: input.turnId,
-          at: existing.artifact.createdAt,
-        });
-        endTurn(writer, input.turnId, {
-          outcome: 'completed',
-          completedAt: existing.artifact.createdAt,
-          items: [referenceItem],
-        });
-        return;
-      }
       endTurn(writer, input.turnId, {
         outcome: 'failed',
         completedAt: ctx.now,
         error: input.error,
       });
+    },
+  },
+
+  verifyPendingPrepare: {
+    kind: 'read',
+    op: 'history.worker-env.verify-pending-prepare',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (payload: unknown): VerifyPendingPrepareInput =>
+      parseInput(VerifyPendingPrepareInputSchema, payload, 'verify-pending-prepare-input'),
+    bindSubject: (input: VerifyPendingPrepareInput) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: VerifyPendingPrepareInput) =>
+      authorizeCorePersonalUser(ctx, input.workspaceId, input.userId, input.caller),
+    validateOutput: (value: unknown) =>
+      value as { readonly valid: boolean; readonly hasResolvedArtifact: boolean },
+    handler: (
+      ctx,
+      input: VerifyPendingPrepareInput
+    ): { readonly valid: boolean; readonly hasResolvedArtifact: boolean } => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const turnRow = readTurnRow(ctx.tx, owner, input.turnId);
+      if (
+        !turnRow ||
+        turnRow.state !== 'Running' ||
+        turnRow.turn.threadId !== input.threadId ||
+        turnRow.turn.triggerActor.kind !== 'user' ||
+        turnRow.turn.triggerActor.id !== input.userId
+      ) {
+        return { valid: false, hasResolvedArtifact: false };
+      }
+      let source: ReturnType<typeof findDirectPreparationSource>;
+      try {
+        source = findDirectPreparationSource(ctx.tx, input, turnRow);
+      } catch {
+        return { valid: false, hasResolvedArtifact: false };
+      }
+      if (
+        !source ||
+        source.requestId !== input.requestId ||
+        source.authoredArtifact.id !== input.authoredCandidate.artifactId ||
+        source.authoredArtifact.contentDigest !== input.authoredCandidate.contentDigest ||
+        source.authoredArtifact.content.format !== 'json'
+      ) {
+        return { valid: false, hasResolvedArtifact: false };
+      }
+      const acceptance = readDirectPreparationAcceptanceInTx(ctx.tx, {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        userId: input.userId,
+        requestId: input.requestId,
+        authoredArtifactId: source.authoredArtifact.id,
+        authoredBodyJson: source.authoredArtifact.content.body,
+      });
+      if (
+        !acceptance ||
+        !samePreparationCredentialRef(acceptance.originalAuth, input.originalAuth)
+      ) {
+        return { valid: false, hasResolvedArtifact: false };
+      }
+      const resolvedId = workerEnvResolvedArtifactId(input.authoredCandidate);
+      const hasResolvedArtifact =
+        source.items.some(
+          (item) =>
+            item.type === 'artifact-reference' &&
+            item.artifactId === resolvedId &&
+            item.artifactVersion === 1
+        ) || currentArtifactVersion(ctx.tx, resolvedId) !== null;
+      return { valid: true, hasResolvedArtifact };
     },
   },
 
@@ -1307,6 +1728,22 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           item.artifactVersion === 1
       );
       if (!isSealedTurnTerminal(turnRow.turn.status)) {
+        const authoredBodyJson =
+          source.authoredArtifact.content.format === 'json'
+            ? source.authoredArtifact.content.body
+            : '';
+        const acceptance = readDirectPreparationAcceptanceInTx(ctx.tx, {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          turnId: input.turnId,
+          userId: caller.userId,
+          requestId: source.requestId,
+          authoredArtifactId: source.authoredArtifact.id,
+          authoredBodyJson,
+        });
+        if (!acceptance) {
+          return { state: 'recovery-required', authoredCandidate: authoredRef };
+        }
         return {
           state: 'pending',
           resume: {
@@ -1316,11 +1753,9 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             userId: caller.userId,
             requestId: source.requestId,
             authoredCandidate: authoredRef,
-            authoredBodyJson:
-              source.authoredArtifact.content.format === 'json'
-                ? source.authoredArtifact.content.body
-                : '',
+            authoredBodyJson,
             hasResolvedArtifact,
+            originalAuth: acceptance.originalAuth,
           },
         };
       }
@@ -1394,6 +1829,19 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
               item.artifactId === resolvedId &&
               item.artifactVersion === 1
           ) || currentArtifactVersion(ctx.tx, resolvedId) !== null;
+        const authoredBodyJson =
+          source.authoredArtifact.content.format === 'json'
+            ? source.authoredArtifact.content.body
+            : '';
+        const acceptance = readDirectPreparationAcceptanceInTx(ctx.tx, {
+          workspaceId: input.workspaceId,
+          threadId: turnRow.turn.threadId,
+          turnId: turnRow.turn.id,
+          userId,
+          requestId: source.requestId,
+          authoredArtifactId: source.authoredArtifact.id,
+          authoredBodyJson,
+        });
         result.push({
           workspaceId: input.workspaceId,
           threadId: turnRow.turn.threadId,
@@ -1401,11 +1849,9 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           userId,
           requestId: source.requestId,
           authoredCandidate: authoredRef,
-          authoredBodyJson:
-            source.authoredArtifact.content.format === 'json'
-              ? source.authoredArtifact.content.body
-              : '',
+          authoredBodyJson,
           hasResolvedArtifact,
+          originalAuth: acceptance?.originalAuth ?? null,
         });
       }
       return result;
@@ -1451,6 +1897,8 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         | {
             readonly status: 'existing-resolved';
             readonly pair: StoredWorkerEnvironmentCandidatePair;
+            readonly authoredCandidate: WorkerEnvironmentCandidateRef;
+            readonly authoredRequestId: string;
           }
         | {
             readonly status: 'ready';
@@ -1554,7 +2002,12 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, caller },
           workerEnvCandidateRef(existingResolved.artifact)
         );
-        return { status: 'existing-resolved' as const, pair };
+        return {
+          status: 'existing-resolved' as const,
+          pair,
+          authoredCandidate: workerEnvCandidateRef(authoredArtifact),
+          authoredRequestId: authoredArtifact.origin.requestId,
+        };
       }
       const directSource = findDirectPreparationSource(ctx.tx, input, sourceTurn);
       return {
@@ -2148,6 +2601,61 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     },
   },
 
+  closeInterruptedActivations: {
+    kind: 'write',
+    op: 'history.worker-env.close-interrupted-activations',
+    families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Item'],
+    validateInput: (payload: unknown): CloseInterruptedActivationsInput =>
+      parseInput(
+        CloseInterruptedActivationsInputSchema,
+        payload,
+        'close-interrupted-activations-input'
+      ),
+    bindSubject: (input: CloseInterruptedActivationsInput) => `workspace:${input.workspaceId}`,
+    authorize: (
+      _ctx,
+      input: CloseInterruptedActivationsInput
+    ): StorageAuthorityDecision<StorageCaller> =>
+      input.caller.kind === 'core'
+        ? { allowed: true, grant: CORE_CALLER }
+        : { allowed: false, refusal: 'forbidden' },
+    effects: (ctx, input: CloseInterruptedActivationsInput): LifecycleEffect[] => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const reader: HistoryReader = { tx: ctx.tx, owner, contentRoot: input.contentRoot };
+      const turns = findInterruptedActivationTurnsInTx(ctx.tx, owner, input.contentRoot);
+      return turns.flatMap((row) =>
+        endTurnEffects(reader, row.turn.id, {
+          outcome: 'interrupted',
+          error: INTERRUPTED_ACTIVATION_ERROR,
+        })
+      );
+    },
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, input: CloseInterruptedActivationsInput): null => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const turns = findInterruptedActivationTurnsInTx(ctx.tx, owner, input.contentRoot);
+      if (turns.length === 0) return null;
+      const writer: HistoryWriter = {
+        tx: ctx.tx,
+        owner,
+        contentRoot: input.contentRoot,
+        requestId: null,
+        now: ctx.now,
+      };
+      for (const row of turns) {
+        endTurn(writer, row.turn.id, {
+          outcome: 'interrupted',
+          completedAt: ctx.now,
+          error: INTERRUPTED_ACTIVATION_ERROR,
+        });
+      }
+      return null;
+    },
+  },
+
   readAudienceAndWork: {
     kind: 'read',
     op: 'history.worker-env.read-audience-and-work',
@@ -2190,9 +2698,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     bindSubject: (input: z.output<typeof CheckPurgeReceiptInputSchema>) =>
       `workspace:${input.workspaceId}`,
     authorize: (ctx, input) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as { readonly storageRef: string } | null,
+    validateOutput: (value: unknown) =>
+      value as { readonly storageRef: string; readonly outcome: PurgeOutcome | null } | null,
     handler: (ctx, input) => {
       if (input.caller.kind !== 'user') return null;
+      const incomingHash = sha256CanonicalJson(input.semanticInput);
       const scope = {
         actorId: input.caller.userId,
         storageRef: input.storageRef,
@@ -2204,14 +2714,34 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         input.requestId,
         scope
       );
-      if (!receipt || !isReceiptLive(receipt, Date.now())) return null;
-      if (receipt.inputHash !== sha256CanonicalJson(input.semanticInput)) {
-        refuseWorkerEnv('idempotency_key_conflict', 'purge-replay-input', 'load');
+      const prior = readPriorPurgeDecisionInTx(ctx.tx, {
+        workspaceId: input.workspaceId,
+        actorId: input.caller.userId,
+        storageRef: input.storageRef,
+        requestId: input.requestId,
+      });
+      if (receipt && isReceiptLive(receipt, Date.now())) {
+        if (receipt.inputHash !== incomingHash) {
+          refuseWorkerEnv('idempotency_key_conflict', 'purge-replay-input', 'load');
+        }
+        if (receipt.responseKind !== 'worker_environment') {
+          refuseWorkerEnv('recovery_required', 'purge-replay-kind', 'load');
+        }
+        if (
+          prior &&
+          (prior.inputHash !== incomingHash || prior.storageRef !== receipt.responseId)
+        ) {
+          refuseWorkerEnv('recovery_required', 'purge-replay-prior-mismatch', 'load');
+        }
+        return { storageRef: receipt.responseId, outcome: prior?.outcome ?? null };
       }
-      if (receipt.responseKind !== 'worker_environment') {
-        refuseWorkerEnv('recovery_required', 'purge-replay-kind', 'load');
+      if (prior) {
+        if (prior.inputHash !== incomingHash) {
+          refuseWorkerEnv('idempotency_key_conflict', 'purge-expired-replay-input', 'load');
+        }
+        return { storageRef: prior.storageRef, outcome: prior.outcome };
       }
-      return { storageRef: receipt.responseId };
+      return null;
     },
   },
 
@@ -2224,11 +2754,23 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     bindSubject: (input: RecordPurgeReceiptInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: RecordPurgeReceiptInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as { readonly storageRef: string },
+    validateOutput: (value: unknown) =>
+      value as { readonly storageRef: string; readonly outcome: PurgeOutcome },
     answer: {
       requested: (_ctx, input: RecordPurgeReceiptInput) => input.storageRef,
       key: (value: { readonly storageRef: string }) => value.storageRef,
-      project: (_tx, input: RecordPurgeReceiptInput) => ({ storageRef: input.storageRef }),
+      project: (tx: StorageReadTx, input: RecordPurgeReceiptInput) => {
+        if (input.caller.kind !== 'user') {
+          refuseWorkerEnv('deployment_admin_required', 'record-purge-project', 'authorize');
+        }
+        const prior = readPriorPurgeDecisionInTx(tx, {
+          workspaceId: input.workspaceId,
+          actorId: input.caller.userId,
+          storageRef: input.storageRef,
+          requestId: input.requestId,
+        });
+        return { storageRef: input.storageRef, outcome: prior?.outcome ?? input.outcome };
+      },
     },
     receipt: {
       mode: 'required',
@@ -2251,9 +2793,41 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       },
       authorizeReplay: (ctx, input: RecordPurgeReceiptInput) =>
         authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: () => {},
+      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput) => {
+        if (input.caller.kind !== 'user') return undefined;
+        const prior = readPriorPurgeDecisionInTx(tx, {
+          workspaceId: input.workspaceId,
+          actorId: input.caller.userId,
+          storageRef: input.storageRef,
+          requestId: input.requestId,
+        });
+        if (!prior) return undefined;
+        return prior.inputHash === sha256CanonicalJson(input.semanticInput)
+          ? { repeats: prior.storageRef }
+          : 'key-used';
+      },
     },
-    handler: (): void => {},
+    handler: (ctx, input: RecordPurgeReceiptInput, grant): void => {
+      const caller = grant as Extract<StorageCaller, { readonly kind: 'user' }>;
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          actor: { kind: 'user', id: caller.userId },
+          category: 'system',
+          action: 'worker_environment.purge.recorded',
+          resource: input.storageRef,
+          outcome: input.outcome === 'unknown' ? 'unknown' : 'succeeded',
+          summary: JSON.stringify({
+            inputHash: sha256CanonicalJson(input.semanticInput),
+            outcome: input.outcome,
+            storageRef: input.storageRef,
+          }),
+          now: new Date(ctx.now),
+        })
+      );
+    },
   },
 });
 
@@ -2281,7 +2855,11 @@ export async function checkWorkerEnvironmentPrepareOffMain(
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<
-  | { readonly status: 'replayed'; readonly accepted: WorkerEnvironmentAccepted }
+  | {
+      readonly status: 'replayed';
+      readonly accepted: WorkerEnvironmentAccepted;
+      readonly pending?: PendingWorkerEnvironmentPreparation | undefined;
+    }
   | { readonly status: 'ready' }
 > {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
@@ -2312,11 +2890,16 @@ export async function acceptWorkerEnvironmentPrepareOffMain(
     readonly threadId: string;
     readonly requestId: string;
     readonly authoredBody: WorkerEnvironmentAuthoredCandidateArtifact;
+    readonly credentialRef: PreparationCredentialRef;
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<
-  WorkerEnvironmentAccepted & { readonly authoredArtifactId: string; readonly replayed: boolean }
+  WorkerEnvironmentAccepted & {
+    readonly authoredArtifactId: string;
+    readonly pending?: PendingWorkerEnvironmentPreparation | undefined;
+    readonly replayed: boolean;
+  }
 > {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'write',
@@ -2334,11 +2917,48 @@ export async function acceptWorkerEnvironmentPrepareOffMain(
       requestId: input.requestId,
       targetAgentId: input.authoredBody.target.agentId,
       authoredBodyJson: JSON.stringify(input.authoredBody),
+      credentialRef: input.credentialRef,
       semanticInput: input.semanticInput,
     },
     { signal: input.signal }
   );
   return { ...value, replayed };
+}
+
+export async function verifyPendingWorkerEnvironmentPrepareOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly requestId: string;
+    readonly authoredCandidate: WorkerEnvironmentCandidateRef;
+    readonly originalAuth: PreparationCredentialRef;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly valid: boolean; readonly hasResolvedArtifact: boolean }> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'read',
+    signal: input.signal,
+  });
+  const paths = workspacePaths(dataRoot, input.workspaceId);
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    ops.verifyPendingPrepare,
+    {
+      workspaceId: input.workspaceId,
+      caller: CORE_CALLER,
+      ...paths,
+      userId: input.userId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      requestId: input.requestId,
+      authoredCandidate: input.authoredCandidate,
+      originalAuth: input.originalAuth,
+    },
+    { signal: input.signal }
+  );
 }
 
 export async function completeWorkerEnvironmentPrepareOffMain(
@@ -2657,6 +3277,21 @@ export async function finishWorkerEnvironmentActivateOffMain(
   return value;
 }
 
+export async function closeInterruptedWorkerEnvironmentActivationsOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+  const { contentRoot } = workspacePaths(dataRoot, workspaceId);
+  await getCoreStorageClient(dataRoot).write(
+    target,
+    ops.closeInterruptedActivations,
+    { workspaceId, caller: CORE_CALLER, contentRoot },
+    { signal }
+  );
+}
+
 export async function readWorkerEnvironmentAudienceAndWorkOffMain(
   dataRoot: string,
   input: {
@@ -2694,7 +3329,7 @@ export async function checkWorkerEnvironmentPurgeReceiptOffMain(
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly storageRef: string } | null> {
+): Promise<{ readonly storageRef: string; readonly outcome: PurgeOutcome | null } | null> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'read',
     signal: input.signal,
@@ -2720,10 +3355,11 @@ export async function recordWorkerEnvironmentPurgeReceiptOffMain(
     readonly caller: StorageCaller;
     readonly storageRef: string;
     readonly requestId: string;
+    readonly outcome: PurgeOutcome;
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly storageRef: string }> {
+): Promise<{ readonly storageRef: string; readonly outcome: PurgeOutcome }> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'write',
     signal: input.signal,
@@ -2736,6 +3372,7 @@ export async function recordWorkerEnvironmentPurgeReceiptOffMain(
       caller: input.caller,
       storageRef: input.storageRef,
       requestId: input.requestId,
+      outcome: input.outcome,
       semanticInput: input.semanticInput,
     },
     { signal: input.signal }

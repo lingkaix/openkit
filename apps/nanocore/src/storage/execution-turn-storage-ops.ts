@@ -237,6 +237,7 @@ export interface OpenExecutionSandboxSummary {
   readonly originPhysicalEpoch: string;
   readonly sandboxBindingRef: string;
   readonly sandboxIntegrationBindingRef: string;
+  readonly imageDigest: string;
   readonly lifecycleState: string;
   readonly stopRequestId: string | null;
   readonly storageRef: string | null;
@@ -1486,6 +1487,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.origin_physical_epoch AS originPhysicalEpoch,
                 s.sandbox_binding_ref AS sandboxBindingRef,
                 s.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+                s.image_digest AS imageDigest,
                 s.lifecycle_state AS lifecycleState,
                 s.stop_request_id AS stopRequestId,
                 v.storage_ref AS storageRef,

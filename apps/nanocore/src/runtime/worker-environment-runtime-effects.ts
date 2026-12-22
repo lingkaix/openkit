@@ -95,6 +95,7 @@ export type WorkerStorageInspector = (input: {
   >;
   readonly commandRequestId: string;
   readonly retirementInspection?: HostStorageRunRequest['retirementInspection'];
+  readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
   readonly signal?: AbortSignal;
 }) => Promise<WorkerEnvironmentStorageInspection>;
 
@@ -309,6 +310,7 @@ export function createWorkerEnvironmentRuntimeEffects(
           ...(input.retirementInspection
             ? { retirementInspection: input.retirementInspection }
             : {}),
+          ...(input.volumeTarget ? { volumeTarget: input.volumeTarget } : {}),
           ...(input.signal ? { signal: input.signal } : {}),
         })
       );

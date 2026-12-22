@@ -1,14 +1,25 @@
+import { isSealedTurnTerminal } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
-import type { Actor } from '../auth/identity.js';
+import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
-import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
+import {
+  authorizeWorkspace,
+  isWorkspaceOperationAuthorized,
+  requireAdministratorOperation,
+} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAutomationOperationImplementations } from '../automation-operations.js';
 import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import {
+  type AsyncRuntimeConfigFileService,
+  RuntimeConfigFileService,
+} from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
@@ -24,13 +35,16 @@ import { createExecutionAttentionSource } from '../runtime/execution-attention.j
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
-import type { TurnExecution } from '../runtime/turn-execution.js';
+import { admitStartedTurn } from '../runtime/turn-commands.js';
+import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { automationStorageOps } from '../storage/automation-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
@@ -38,16 +52,26 @@ import {
   findWorkerAdmissionForInferenceOffMain,
   listOpenExecutionSandboxesOffMain,
 } from '../storage/execution-turn-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { readWorkerStorageBindingOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
+  type ReplaceWorkerEnvironmentResidentWork,
 } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
-import { createWorkerEnvironmentPreparation } from '../worker-environments/worker-environment-preparation.js';
+import {
+  createWorkerEnvironmentPreparation,
+  type WorkerEnvironmentPreparationContext,
+} from '../worker-environments/worker-environment-preparation.js';
+import {
+  closeInterruptedWorkerEnvironmentActivationsOffMain,
+  type PreparationCredentialRef,
+  readWorkerEnvironmentAudienceAndWorkOffMain,
+} from '../worker-environments/worker-environment-storage-ops.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 import type { HostsCoreModule } from './hosts.js';
@@ -84,26 +108,100 @@ export function createExecutionModule(
     );
   };
 
-  const isUserStillAdministrator = async (userId: string): Promise<boolean> => {
+  const resumePreparationActor = async (
+    workspaceId: string,
+    userId: string,
+    originalAuth: PreparationCredentialRef
+  ): Promise<WorkerEnvironmentPreparationContext | null> => {
     try {
+      if (originalAuth.kind === 'local') {
+        if (mode !== 'local') return null;
+        const authority = await readCoreAuthorityOffMain(dataRoot, {
+          dataRoot,
+          mode: 'none',
+          extraUserIds: [userId],
+        });
+        const user = authority.authority.users[userId];
+        if (!user?.active || user.kind !== 'local' || user.personalWorkspaceId !== workspaceId) {
+          return null;
+        }
+        const actor: Actor = { kind: 'local', userId };
+        await requireCurrentAdministrator(actor);
+        return {
+          actor,
+          caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+          signal: shutdown,
+        };
+      }
+      if (originalAuth.kind === 'session') {
+        const authority = await readCoreAuthorityOffMain(dataRoot, {
+          dataRoot,
+          mode: 'none',
+          actor: { kind: 'session', userId, sessionId: originalAuth.id },
+          includeAdminTokensForUserIds: [userId],
+        });
+        const user = authority.authority.users[userId];
+        const session = authority.authority.presentedSession;
+        const now = new Date();
+        if (
+          !user?.active ||
+          user.personalWorkspaceId !== workspaceId ||
+          !session ||
+          session.userId !== userId ||
+          session.expiresAt <= now.getTime()
+        ) {
+          return null;
+        }
+        const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
+          (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
+        );
+        const adminTokenId =
+          user.defaultServerAdminTokenId &&
+          usableTokens.some((token) => token.tokenId === user.defaultServerAdminTokenId)
+            ? user.defaultServerAdminTokenId
+            : usableTokens[0]?.tokenId;
+        if (mode === 'server' && !adminTokenId) return null;
+        const actor: Actor = {
+          kind: 'session',
+          userId,
+          sessionId: originalAuth.id,
+          ...(adminTokenId ? { adminTokenId } : {}),
+        };
+        await requireCurrentAdministrator(actor);
+        return {
+          actor,
+          caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+          signal: shutdown,
+        };
+      }
       const authority = await readCoreAuthorityOffMain(dataRoot, {
         dataRoot,
         mode: 'none',
-        extraUserIds: [userId],
-        includeAdminTokensForUserIds: [userId],
+        actor: {
+          kind: 'token',
+          userId,
+          tokenId: originalAuth.id,
+          tokenScope: 'server-admin',
+        },
       });
       const user = authority.authority.users[userId];
-      if (!user?.active) return false;
-      if (mode === 'local') return true;
-      const tokens = user.ownedServerAdminTokens ?? [];
-      const nowMs = Date.now();
-      return tokens.some(
-        (token) =>
-          token.revokedAt === null &&
-          (token.expiresAt === null || Date.parse(token.expiresAt) > nowMs)
-      );
+      if (!user?.active || user.personalWorkspaceId !== workspaceId) {
+        return null;
+      }
+      const actor: Actor = {
+        kind: 'token',
+        userId,
+        tokenId: originalAuth.id,
+        tokenScope: 'server-admin',
+      };
+      await requireCurrentAdministrator(actor);
+      return {
+        actor,
+        caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+        signal: shutdown,
+      };
     } catch {
-      return false;
+      return null;
     }
   };
 
@@ -119,7 +217,7 @@ export function createExecutionModule(
     return reader(userId);
   };
 
-  const configFilesForUser = (userId: string, actor?: Actor) =>
+  const configFilesForUser = (userId: string, actor?: Actor): AsyncRuntimeConfigFileService =>
     new RuntimeConfigFileService({
       actor: { kind: 'user', id: actor?.userId ?? userId },
       dataRoot,
@@ -127,7 +225,7 @@ export function createExecutionModule(
       userId,
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
-    });
+    }).asyncView();
 
   const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects(
     { objectExchange: hosts.objectExchange },
@@ -184,12 +282,271 @@ export function createExecutionModule(
       },
     },
     requireCurrentAdministrator,
-    isUserStillAdministrator,
+    resumeActor: resumePreparationActor,
     resolvePersonalWorkspaceId,
     deriveAffectedStorage,
     configFilesForUser: (userId) => configFilesForUser(userId),
     runtimeEffects: workerEnvironmentRuntimeEffects,
   });
+
+  let turnRunnerRef: WorkerTurnRunner | null = null;
+
+  const replaceResidentWork: ReplaceWorkerEnvironmentResidentWork = async (input) => {
+    const runner = turnRunnerRef;
+    if (!runner) throw new Error('Worker turn runner is unavailable.');
+    const { actor, affectedStorage, residentMembers, replaceNow, requestId, target } = input;
+    if (affectedStorage.length !== 1) {
+      throw new Error('Resident storage group is unavailable.');
+    }
+    const expected = affectedStorage[0]!;
+    const caller: StorageCaller = {
+      kind: 'user',
+      userId: actor.userId,
+      isDeploymentAdministrator: isDeploymentAdminActor(actor),
+    };
+    const requireAuthority = async () => {
+      const candidate = await workerEnvironmentPreparation.readResolved(
+        { actor, caller, signal: shutdown },
+        input.resolvedCandidate
+      );
+      await requireCurrentAdministrator(actor);
+      await withWorkerWorkspaceMembership(
+        admission,
+        {
+          ...workspaceAuthority(admission, actor),
+          mode: 'workspace',
+          workspaceId: replaceNow.workspaceId,
+        },
+        () => {
+          if (
+            !isWorkspaceOperationAuthorized(admission, actor, replaceNow.workspaceId, {
+              authentication: 'deployment-admin',
+              mutating: true,
+              policyOperation: 'workspace.configure',
+            })
+          ) {
+            throw new Error('Worker environment authority changed.');
+          }
+        }
+      );
+      const binding = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef);
+      if (!binding || binding.workspaceId !== replaceNow.workspaceId) {
+        throw new Error('Worker storage association is unavailable.');
+      }
+      const threadIds = [
+        replaceNow.threadId,
+        ...binding.contributors.map((contributor) => contributor.threadId),
+      ];
+      const { visibleThreadIds } = await readWorkerEnvironmentAudienceAndWorkOffMain(dataRoot, {
+        workspaceId: replaceNow.workspaceId,
+        caller,
+        threadIds,
+        turnIds: [],
+        signal: shutdown,
+      });
+      const visible = new Set(visibleThreadIds);
+      if (
+        !visible.has(replaceNow.threadId) ||
+        !binding.contributors.every(
+          (contributor) =>
+            contributor.workspaceId === replaceNow.workspaceId &&
+            contributor.responsibleUserId === actor.userId &&
+            visible.has(contributor.threadId)
+        )
+      ) {
+        throw new Error('Worker source audience changed.');
+      }
+      return { binding, candidate };
+    };
+
+    const { binding: before, candidate } = await requireAuthority();
+    if (before.revision !== expected.expectedRevision) {
+      throw new Error('Worker storage changed.');
+    }
+    const history = workspaceHistory(dataRoot, replaceNow.workspaceId, caller);
+    for (const member of residentMembers) {
+      if (!member.turnId) continue;
+      await requireAuthority();
+      const turn = await getTurnMetadata(history, member.turnId);
+      if (isSealedTurnTerminal(turn.status)) continue;
+      await services.invoke(
+        'turn.interrupt',
+        {
+          workspaceId: replaceNow.workspaceId,
+          threadId: member.threadId,
+          turnId: member.turnId,
+          requestId: deterministicUuid([
+            'worker_environment.activate.interrupt',
+            requestId,
+            member.threadId,
+            member.turnId,
+          ]),
+        },
+        { kind: 'public', actor }
+      );
+    }
+    const deadline = Date.now() + 20_000;
+    for (const member of residentMembers) {
+      if (!member.turnId) continue;
+      for (;;) {
+        if (shutdown.aborted) throw new Error('Core is shutting down.');
+        const turn = await getTurnMetadata(history, member.turnId);
+        if (isSealedTurnTerminal(turn.status)) break;
+        if (Date.now() >= deadline) {
+          throw new Error('Worker still requires human intervention.');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    // Wait briefly for exact_stop Volume release to settle if the Turn just ended.
+    let released = (await requireAuthority()).binding;
+    const releaseDeadline = Math.min(deadline, Date.now() + 5_000);
+    while (
+      released.state === 'attached' &&
+      released.revision === before.revision &&
+      Date.now() < releaseDeadline &&
+      !shutdown.aborted
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      released = (await requireAuthority()).binding;
+    }
+    if (
+      released.scopeDigest !== before.scopeDigest ||
+      released.layoutDigest !== before.layoutDigest ||
+      released.attachmentGeneration !== before.attachmentGeneration ||
+      !(
+        (released.revision === before.revision &&
+          released.state === before.state &&
+          released.currentSandboxBindingRef === before.currentSandboxBindingRef) ||
+        (released.revision === before.revision + 1 &&
+          released.state === 'idle' &&
+          released.currentSandboxBindingRef === null)
+      )
+    ) {
+      throw new Error('Worker storage changed during interruption.');
+    }
+
+    const snapshot = runtimeConfig.current();
+    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
+    await withWorkerWorkspaceMembership(
+      admission,
+      {
+        ...workspaceAuthority(admission, actor),
+        mode: 'workspace',
+        workspaceId: replaceNow.workspaceId,
+      },
+      () => {
+        if (
+          !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
+            mutating: true,
+            policyOperation: 'runtime.launch',
+          })
+        ) {
+          throw new Error('Worker launch authority denied.');
+        }
+      }
+    );
+    const workspaceConfig = findWorkspaceConfig(snapshot, replaceNow.workspaceId)?.config;
+    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
+    const selectedAgent = selectAgent(
+      { defaultAgentId: resolveDefaultAgentId(snapshot, replaceNow.workspaceId, actor.userId) },
+      { agentId: target.agentId },
+      snapshot.agentManifests
+    );
+    if (!('id' in selectedAgent) || !isAgentLaunchable(computeReadiness(selectedAgent))) {
+      throw new Error('Target Agent is not ready for replacement.');
+    }
+    const { setup, diagnostics } = resolveAgentSetup(selectedAgent, {
+      supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
+      gatewayConfig: snapshot.gatewayConfig,
+      providerRegistry: snapshot.providerRegistry,
+      providerCredentialConfigured: gateway.providerCredentialConfigured,
+      subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+      selectedProfileId: null,
+      requestedLogicalModelId: null,
+      workspaceId: replaceNow.workspaceId,
+      ...(workspaceConfig ? { workspaceConfig } : {}),
+      ...(userConfig ? { userConfig } : {}),
+    });
+    if (!setup || diagnostics.length > 0) {
+      throw new Error('Target Agent setup is not ready for replacement.');
+    }
+    const workerStorageChoice = {
+      kind: 'selected' as const,
+      storageRef: before.storageRef,
+      expectedRevision: released.revision,
+      purpose: 'work' as const,
+      goalId: null,
+      taskId: null,
+    };
+    const { turn } = await admitStartedTurn(history, 'turn.start', {
+      requestId,
+      threadId: replaceNow.threadId,
+      actor: { kind: 'user', id: actor.userId },
+      authentication: auditAuthenticationFromActor(actor),
+      choices: {
+        agentId: target.agentId,
+        workerStorageChoice,
+      },
+      facts: {
+        agentId: selectedAgent.id,
+        text: replaceNow.prompt,
+        agentProfileId: null,
+        configVersion: snapshot.version,
+        captureCoverage: captureCoverageOf(snapshot, replaceNow.workspaceId),
+        ...(setup.manifest.models.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: setup.manifest.models.reasoningEffort }),
+      },
+    });
+    await runner.turnExecution.begin(
+      { workspaceId: replaceNow.workspaceId, threadId: replaceNow.threadId, turnId: turn.id },
+      {
+        requestId,
+        modelId: null,
+        storageChoice: workerStorageChoice,
+        ...credentialOfActor(actor),
+      }
+    );
+
+    let after = (await requireAuthority()).binding;
+    let openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(() => []);
+    let liveSandbox =
+      after.currentSandboxBindingRef !== null
+        ? openSandboxes.find((row) => row.sandboxBindingRef === after.currentSandboxBindingRef)
+        : undefined;
+    const attachDeadline = Math.min(deadline, Date.now() + 5_000);
+    while (
+      after.state === 'attached' &&
+      after.attachmentGeneration > before.attachmentGeneration &&
+      liveSandbox?.lifecycleState === 'allocating' &&
+      Date.now() < attachDeadline &&
+      !shutdown.aborted
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      after = (await requireAuthority()).binding;
+      openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(() => []);
+      liveSandbox =
+        after.currentSandboxBindingRef !== null
+          ? openSandboxes.find((row) => row.sandboxBindingRef === after.currentSandboxBindingRef)
+          : undefined;
+    }
+    const disposition =
+      after.state === 'attached' &&
+      after.attachmentGeneration > before.attachmentGeneration &&
+      liveSandbox &&
+      liveSandbox.imageDigest === candidate.resolved.image.digest &&
+      liveSandbox.lifecycleState === 'open'
+        ? ('reattached' as const)
+        : after.state === 'idle' && after.currentSandboxBindingRef === null
+          ? ('fenced' as const)
+          : after.state === 'attached' &&
+              after.currentSandboxBindingRef === before.currentSandboxBindingRef &&
+              after.attachmentGeneration === before.attachmentGeneration
+            ? ('unchanged' as const)
+            : ('unknown' as const);
+    return [{ ...expected, disposition }];
+  };
 
   const workerEnvironmentActivation = createWorkerEnvironmentActivation({
     dataRoot,
@@ -198,10 +555,9 @@ export function createExecutionModule(
     configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
     preparation: workerEnvironmentPreparation,
     requireCurrentAdministrator,
+    replaceResidentWork,
     reloadRuntimeConfig: () => runtimeConfig.reload({ dryRun: false, mode: 'safe' }),
   });
-
-  let turnRunnerRef: WorkerTurnRunner | null = null;
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);
   const workerHarnessBroker = createWorkerHarnessBroker({
@@ -441,6 +797,20 @@ export function createExecutionModule(
     attention: createExecutionAttentionSource(dataRoot),
     recover: async () => {
       await turnRunner.recover();
+      const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);
+      for (const target of targets) {
+        if (shutdown.aborted) break;
+        const workspaceId = target.dbKey.slice('workspace:'.length);
+        await closeInterruptedWorkerEnvironmentActivationsOffMain(
+          dataRoot,
+          workspaceId,
+          shutdown
+        ).catch((error) => {
+          if (!shutdown.aborted) {
+            logRedactedErrorCause('worker_env_activation_recovery_error', error, { workspaceId });
+          }
+        });
+      }
     },
     start: () => {
       turnRunner.start();
@@ -464,4 +834,29 @@ export function createExecutionModule(
       await turnRunner.stop();
     },
   };
+}
+
+function credentialOfActor(actor: Actor): Pick<TurnStart, 'credential' | 'serverAdminTokenId'> {
+  const { kind, tokenId, tokenScope, sessionId, adminTokenId } = actor;
+  if (kind === 'token') {
+    return {
+      credential: tokenId ? { kind, id: tokenId } : null,
+      serverAdminTokenId: tokenScope === 'server-admin' ? (tokenId ?? null) : null,
+    };
+  }
+  return {
+    credential: kind === 'session' && sessionId ? { kind, id: sessionId } : null,
+    serverAdminTokenId: kind === 'session' ? (adminTokenId ?? null) : null,
+  };
+}
+
+function deterministicUuid(parts: readonly string[]): string {
+  const hex = sha256CanonicalJson(parts);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `5${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
 }

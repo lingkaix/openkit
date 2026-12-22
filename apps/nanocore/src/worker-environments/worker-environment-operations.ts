@@ -23,6 +23,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   type WorkerStorageBinding,
@@ -395,12 +396,14 @@ export function createWorkerEnvironmentOperations(
             );
           }
         }
-        const outcome =
+        const outcome: 'purged' | 'retained' | 'unknown' =
           binding.state === 'purged'
             ? 'purged'
             : binding.state === 'unknown'
               ? 'unknown'
-              : 'retained';
+              : replayed.outcome === 'retained'
+                ? 'retained'
+                : 'unknown';
         return purgeResponse(input.requestId, binding, outcome);
       }
 
@@ -477,7 +480,59 @@ export function createWorkerEnvironmentOperations(
           }
         }
 
-        const authorize = async (): Promise<boolean> => {
+        // Never-materialized storage already completed V6 directly in the Volume owner.
+        if (!inspectOnly && pending.state === 'purged') {
+          await recordWorkerEnvironmentPurgeReceiptOffMain(dataRoot, {
+            workspaceId: context.workspaceId,
+            caller: context.caller,
+            storageRef,
+            requestId: input.requestId,
+            outcome: 'purged',
+            semanticInput,
+            signal: context.signal,
+          });
+          await requireOperationAuthority(context, true);
+          return purgeResponse(input.requestId, pending, 'purged');
+        }
+        if (pending.state !== 'purge-pending') {
+          throw purgeRevisionConflict();
+        }
+
+        const readPinnedHostTarget = async () => {
+          const target = await readNanoHostRuntimeTargetOffMain(dataRoot, pending.runtimeTargetId, {
+            signal: context.signal,
+          });
+          if (
+            !pending.hostStoreId ||
+            !target ||
+            target.fenced ||
+            !target.ready ||
+            !target.predecessorFenced ||
+            !target.physicalEpoch ||
+            target.targetId !== pending.runtimeTargetId ||
+            target.deploymentId !== pending.deploymentId ||
+            target.receiptStoreId !== pending.hostStoreId
+          ) {
+            return { pinned: null, hostFenced: Boolean(target?.fenced) };
+          }
+          return {
+            pinned: {
+              physicalEpoch: target.physicalEpoch,
+              receiptStoreId: pending.hostStoreId,
+              volumeTarget: {
+                targetId: target.targetId,
+                identityId: target.identityId,
+                deploymentId: target.deploymentId,
+                connectionGeneration: target.connectionGeneration,
+                physicalEpoch: target.physicalEpoch,
+                hostStoreId: pending.hostStoreId,
+              },
+            },
+            hostFenced: false,
+          };
+        };
+
+        const authorizeCallerAndBinding = async (): Promise<boolean> => {
           if (refusal) return false;
           try {
             const current = await readCurrent();
@@ -487,6 +542,7 @@ export function createWorkerEnvironmentOperations(
               current.attachmentGeneration !== pending.attachmentGeneration ||
               current.runtimeTargetId !== pending.runtimeTargetId ||
               current.deploymentId !== pending.deploymentId ||
+              current.hostStoreId !== pending.hostStoreId ||
               current.scopeDigest !== pending.scopeDigest ||
               current.layoutDigest !== pending.layoutDigest
             ) {
@@ -511,32 +567,71 @@ export function createWorkerEnvironmentOperations(
           }
         };
 
-        if (!(await authorize())) throw refusal;
-        let outcome: 'purged' | 'retained' | 'unknown';
-        try {
-          const effect = {
-            authorize,
-            binding: pending,
-            commandRequestId: input.requestId,
-          };
-          if (inspectOnly) {
-            const inspection = await runtimeEffects.inspectStorage(effect);
-            outcome = classifyPendingPurgeInspection(pending, inspection);
-          } else {
-            const result = await runtimeEffects.purgeStorage(effect);
-            outcome =
-              result.storageRef !== storageRef
-                ? 'unknown'
-                : result.state === 'purged'
-                  ? 'purged'
-                  : result.state === 'retained'
-                    ? 'retained'
-                    : 'unknown';
+        if (!(await authorizeCallerAndBinding())) throw refusal;
+        const { pinned: pinnedTarget, hostFenced } = await readPinnedHostTarget();
+        const authorizeHostEffect = async (): Promise<boolean> => {
+          if (!pinnedTarget) return false;
+          if (!(await authorizeCallerAndBinding())) return false;
+          try {
+            const currentHost = await readNanoHostRuntimeTargetOffMain(
+              dataRoot,
+              pending.runtimeTargetId,
+              { signal: context.signal }
+            );
+            return Boolean(
+              currentHost &&
+                !currentHost.fenced &&
+                currentHost.ready &&
+                currentHost.predecessorFenced &&
+                currentHost.targetId === pinnedTarget.volumeTarget.targetId &&
+                currentHost.deploymentId === pinnedTarget.volumeTarget.deploymentId &&
+                currentHost.connectionGeneration ===
+                  pinnedTarget.volumeTarget.connectionGeneration &&
+                currentHost.physicalEpoch === pinnedTarget.physicalEpoch &&
+                currentHost.receiptStoreId === pinnedTarget.receiptStoreId
+            );
+          } catch {
+            return false;
           }
-        } catch {
+        };
+
+        let outcome: 'purged' | 'retained' | 'unknown';
+        if (!pinnedTarget) {
           outcome = 'unknown';
+        } else {
+          if (!(await authorizeHostEffect())) {
+            if (refusal) throw refusal;
+            outcome = 'unknown';
+          } else {
+            try {
+              const effect = {
+                authorize: authorizeHostEffect,
+                binding: pending,
+                commandRequestId: inspectOnly
+                  ? input.requestId
+                  : (pending.deleteRequestId ?? input.requestId),
+                volumeTarget: pinnedTarget.volumeTarget,
+              };
+              if (inspectOnly) {
+                const inspection = await runtimeEffects.inspectStorage(effect);
+                outcome = classifyPendingPurgeInspection(pending, inspection);
+              } else {
+                const result = await runtimeEffects.purgeStorage(effect);
+                outcome =
+                  result.storageRef !== storageRef
+                    ? 'unknown'
+                    : result.state === 'purged'
+                      ? 'purged'
+                      : result.state === 'retained'
+                        ? 'retained'
+                        : 'unknown';
+              }
+            } catch {
+              outcome = 'unknown';
+            }
+          }
         }
-        if (!(await authorize())) throw refusal;
+        if (!(await authorizeCallerAndBinding())) throw refusal;
 
         const deleteDeadlineMs = pending.deleteDeadlineAt
           ? Date.parse(pending.deleteDeadlineAt)
@@ -545,8 +640,8 @@ export function createWorkerEnvironmentOperations(
           Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
         let settled: WorkerStorageBinding;
         let responseOutcome: 'purged' | 'retained' | 'unknown';
-        if (outcome === 'purged' || v8DeadlineExpired) {
-          responseOutcome = outcome === 'purged' ? 'purged' : 'unknown';
+        if ((outcome === 'purged' && pinnedTarget) || v8DeadlineExpired || hostFenced) {
+          responseOutcome = outcome === 'purged' && pinnedTarget ? 'purged' : 'unknown';
           try {
             settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
               kind: 'purge-settle',
@@ -554,6 +649,12 @@ export function createWorkerEnvironmentOperations(
               expectedRevision: pending.revision,
               outcome: responseOutcome,
               deleteRequestId: pending.deleteRequestId ?? input.requestId,
+              ...(responseOutcome === 'purged' && pinnedTarget
+                ? {
+                    physicalEpoch: pinnedTarget.physicalEpoch,
+                    receiptStoreId: pinnedTarget.receiptStoreId,
+                  }
+                : {}),
             });
           } catch (error) {
             if (
@@ -582,6 +683,7 @@ export function createWorkerEnvironmentOperations(
           caller: context.caller,
           storageRef,
           requestId: input.requestId,
+          outcome: responseOutcome,
           semanticInput,
           signal: context.signal,
         });

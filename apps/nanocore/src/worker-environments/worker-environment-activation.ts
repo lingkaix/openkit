@@ -18,7 +18,7 @@ import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
@@ -44,7 +44,7 @@ import {
   startWorkerEnvironmentActivateOffMain,
 } from './worker-environment-storage-ops.js';
 
-type ConfigFiles = Pick<RuntimeConfigFileService, 'readFile' | 'updateFile'>;
+type ConfigFiles = Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
 type EstablishedConfiguration = NonNullable<ActivateWorkerEnvironmentResponse['configuration']>;
 type AffectedResult = ActivateWorkerEnvironmentResponse['affected'][number];
 
@@ -158,7 +158,7 @@ export function createWorkerEnvironmentActivation(
       requireExactAffectedStorage(request.affectedStorage, group?.affectedStorage ?? []);
 
       const configFiles = dependencies.configFilesForActor(context.actor);
-      const configurationUpdate = prepareAgentConfigurationUpdate(
+      const configurationUpdate = await prepareAgentConfigurationUpdate(
         configFiles,
         request.configuration,
         request.target,
@@ -205,7 +205,7 @@ export function createWorkerEnvironmentActivation(
       if (recheck.status === 'replayed') {
         return recheck.response;
       }
-      prepareAgentConfigurationUpdate(
+      await prepareAgentConfigurationUpdate(
         configFiles,
         request.configuration,
         request.target,
@@ -628,17 +628,18 @@ function canonicalCandidateFacts(input: {
   };
 }
 
-function prepareAgentConfigurationUpdate(
+async function prepareAgentConfigurationUpdate(
   configFiles: ConfigFiles,
   configuration: WorkerEnvironmentConfiguration,
   target: WorkerEnvironmentTarget,
   image: ReadWorkerEnvironmentResolvedCandidate['resolved']['image']
-):
+): Promise<
   | { readonly content: string; readonly configuration: null }
-  | { readonly content: null; readonly configuration: EstablishedConfiguration } {
-  let read: ReturnType<ConfigFiles['readFile']>;
+  | { readonly content: null; readonly configuration: EstablishedConfiguration }
+> {
+  let read: Awaited<ReturnType<ConfigFiles['readFile']>>;
   try {
-    read = configFiles.readFile(configuration.fileId);
+    read = await configFiles.readFile(configuration.fileId);
   } catch (cause) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
