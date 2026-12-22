@@ -76,13 +76,17 @@ export class SkillCandidateArtifactError extends Error {
   public readonly status: number;
 
   /** Constructs one bounded source error. */
-  public constructor(public readonly code: 'source_unavailable' | 'stale' | 'invalid_request') {
+  public constructor(
+    public readonly code: 'source_unavailable' | 'stale' | 'invalid_request',
+    options?: ErrorOptions
+  ) {
     super(
       code === 'stale'
         ? 'Selected Skill Artifact changed.'
         : code === 'invalid_request'
           ? 'Skill Artifact input is invalid.'
-          : 'Skill Artifact is unavailable.'
+          : 'Skill Artifact is unavailable.',
+      options
     );
     this.name = 'SkillCandidateArtifactError';
     this.status = code === 'stale' ? 409 : code === 'invalid_request' ? 400 : 503;
@@ -172,7 +176,7 @@ export async function requireSkillCandidateArtifactAccess(
     return artifact;
   } catch (error) {
     if (error instanceof SkillCandidateArtifactError) throw error;
-    throw new SkillCandidateArtifactError('source_unavailable');
+    throw new SkillCandidateArtifactError('source_unavailable', { cause: error });
   }
 }
 
@@ -192,8 +196,8 @@ async function readBoundedUtf8Body(
   }
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
-  } catch {
-    throw new SkillCandidateArtifactError('invalid_request');
+  } catch (cause) {
+    throw new SkillCandidateArtifactError('invalid_request', { cause });
   }
 }
 
@@ -266,8 +270,8 @@ export async function readSkillCandidateArtifact(
       // JSON cannot carry undefined: optional keys are absent or have their validated value.
       tree = CatalogTreeFileSchema.array().max(1024).parse(JSON.parse(body)) as CatalogTreeFile[];
       digest = validateCatalogTree(tree).digest;
-    } catch {
-      throw new SkillCandidateArtifactError('invalid_request');
+    } catch (cause) {
+      throw new SkillCandidateArtifactError('invalid_request', { cause });
     }
     let producer: ActorRef | null = null;
     let producingTurn: SkillCandidateArtifactInput['producingTurn'] = null;
@@ -318,6 +322,6 @@ export async function readSkillCandidateArtifact(
     };
   } catch (error) {
     if (error instanceof SkillCandidateArtifactError) throw error;
-    throw new SkillCandidateArtifactError('source_unavailable');
+    throw new SkillCandidateArtifactError('source_unavailable', { cause: error });
   }
 }

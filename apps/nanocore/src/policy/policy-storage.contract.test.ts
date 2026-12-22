@@ -32,7 +32,10 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import {
+  shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
+} from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, openCoreDb, type UserDb } from '../storage/db.js';
 import { userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
@@ -1118,5 +1121,85 @@ describe('Policy Tier 1 storage contracts', () => {
     });
     expect(prepareSpy).not.toHaveBeenCalled();
     expect(wsPrepareSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps an exhausted personal permission statement used up after a storage worker restart (family 31)', async () => {
+    const { dataRoot, coreDb, workspaceDb, userDb, ownerUserId } = setupCoreWithUserAndWorkspace(
+      'openkit-pol-contract-user-restart-'
+    );
+    // Close test-only fixture SQLite handles so clean-at-rest restart closes WAL files cleanly.
+    userDb.sqlite.close();
+    workspaceDb.sqlite.close();
+    coreDb.sqlite.close();
+
+    const statementRef = {
+      id: 'stmt.personal.once',
+      digest: policyDigest({ id: 'stmt.personal.once', limit: 1, scope: 'user' }),
+    };
+
+    const recordPersonalUse = () =>
+      recordProductPermissionDecision({
+        userDb,
+        decisionId: allocateEntityId('pd'),
+        ownerScope: 'user',
+        policyEngineVersion: 'nanocore-policy:v1',
+        policySnapshotId: policyDigest({ schemaVersion: 1, statements: [] }),
+        subjectSummary: { principal: { kind: 'human', id: ownerUserId } },
+        action: 'memory.write',
+        resourceSummary: { kind: 'user', userId: ownerUserId },
+        contextSummary: { operation: 'memory.write' },
+        result: 'allow',
+        reasonCode: 'granted',
+        enforcementPoint: 'memory.write@decide',
+        mediation: {
+          operation: 'memory.write',
+          stage: 'decide',
+          proposalDigest: policyDigest({ op: 'memory.write', scope: 'user' }),
+          authorizationRevision: policyDigest({ rev: 1 }),
+          subject: {
+            principal: { kind: 'human', id: ownerUserId },
+            onBehalfOf: null,
+            actor: { kind: 'user', id: ownerUserId },
+            process: null,
+            credentialKind: 'session',
+            responsibleHumanId: ownerUserId,
+          },
+          role: 'final',
+          kernel: { effect: 'allow', reason: 'granted' },
+          invocations: [],
+          consumedStatements: [statementRef],
+        },
+        uses: [{ statement: statementRef, limit: 1 }],
+        auditActor: { kind: 'user', id: ownerUserId },
+      });
+
+    await recordPersonalUse();
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'user', userId: ownerUserId },
+        statementRef
+      )
+    ).toBe(1);
+
+    // Simulate a Core restart by shutting down the storage worker completely.
+    await shutdownCoreStorageClient(dataRoot);
+
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'user', userId: ownerUserId },
+        statementRef
+      )
+    ).toBe(1);
+
+    await expect(recordPersonalUse()).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'user', userId: ownerUserId },
+        statementRef
+      )
+    ).toBe(1);
   });
 });

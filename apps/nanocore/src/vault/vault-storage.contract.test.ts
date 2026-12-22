@@ -25,6 +25,7 @@ import { configureOwnedSqlite } from '../storage/control-store-config.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
 } from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '../storage/db.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
@@ -37,6 +38,7 @@ import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
 import {
   advanceVaultReferenceOffMain,
+  changeVaultCredentialWriterOffMain,
   createVaultGrantOffMain,
   createVaultInjectionPlanOffMain,
   createVaultInjectionReceiptOffMain,
@@ -1640,10 +1642,10 @@ describe('Vault Tier 1 storage contracts', () => {
         );
         expect(replayedNarrow.grant.grantId).toBe(narrowed.grant.grantId);
 
-        // Expiring the receipt (with valid created_at <= expires_at) refuses 409 recovery_required via subject/audit prior-effect check.
+        // Expiring the receipt (exact 7-day default TTL window in the past) refuses 409 recovery_required via subject/audit prior-effect check.
         coreDb.sqlite
           .prepare(
-            "UPDATE idempotency_requests SET created_at = '1999-01-01T00:00:00.000Z', expires_at = '2000-01-01T00:00:00.000Z' WHERE request_id = ?"
+            "UPDATE idempotency_requests SET created_at = '2000-01-01T00:00:00.000Z', expires_at = '2000-01-08T00:00:00.000Z' WHERE request_id = ?"
           )
           .run(requestId);
         await expect(
@@ -1828,5 +1830,110 @@ describe('Vault Tier 1 storage contracts', () => {
       .prepare("SELECT key FROM server_settings WHERE key LIKE 'vault.%'")
       .all();
     expect(fenceRows).toEqual([]);
+  });
+
+  it('retains delegated credential-family writer across storage worker restart and refuses rotation with credential_family_busy (family 16)', async () => {
+    const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
+      setupVaultFixture();
+    // Close test-only fixture handles so clean-at-rest restart can checkpoint and close WAL files.
+    workspaceDb.sqlite.close();
+    coreDb.sqlite.close();
+    const vaultOps = createVaultOperationImplementations({
+      coreDb: { dataRoot },
+      dataRoot,
+      vaultUnlockState: unlockState,
+      policyInterception: new PolicyInterception(),
+      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    });
+
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'all', actor: localActor },
+      async () => {
+        const created = await vaultOps['vault.secret-create'](
+          {
+            workspaceId,
+            displayName: 'Provider refresh family secret',
+            secretKind: 'http-bearer',
+            material: `provider-root-v1-${randomBytes(8).toString('hex')}`,
+          },
+          context
+        );
+
+        const receiptId = `receipt_${randomUUID()}`;
+        const delegated = await changeVaultCredentialWriterOffMain(dataRoot, {
+          referenceId: created.referenceId,
+          owner: { ownerScope: 'workspace', workspaceId },
+          action: 'delegate',
+          receiptId,
+          expectedGeneration: 0,
+          expectedVersion: 1,
+        });
+        expect(delegated.credentialWriter).toEqual({
+          generation: 1,
+          mode: 'gateway',
+          holder: receiptId,
+          state: 'pending',
+        });
+
+        // Simulate a Core restart by shutting down the storage worker completely.
+        await shutdownCoreStorageClient(dataRoot);
+
+        const afterRestart = await getVaultReferenceOffMain(
+          dataRoot,
+          { ownerScope: 'workspace', workspaceId },
+          created.referenceId
+        );
+        expect(afterRestart?.credentialWriter).toEqual({
+          generation: 1,
+          mode: 'gateway',
+          holder: receiptId,
+          state: 'pending',
+        });
+
+        // Both public rotation and direct owner advance must refuse 409 credential_family_busy after restart.
+        await expect(
+          vaultOps['vault.secret-rotate'](
+            {
+              workspaceId,
+              referenceId: created.referenceId,
+              material: `provider-root-v2-${randomBytes(8).toString('hex')}`,
+            },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'credential_family_busy', status: 409 });
+
+        await expect(
+          advanceVaultReferenceOffMain(dataRoot, {
+            referenceId: created.referenceId,
+            owner: { ownerScope: 'workspace', workspaceId },
+            currentVersion: 2,
+            expectedWriterGeneration: 1,
+          })
+        ).rejects.toMatchObject({ code: 'credential_family_busy', status: 409 });
+
+        // Releasing the unsent delegation survives restart and restores Core rotation.
+        await changeVaultCredentialWriterOffMain(dataRoot, {
+          referenceId: created.referenceId,
+          owner: { ownerScope: 'workspace', workspaceId },
+          action: 'release',
+          receiptId,
+          expectedGeneration: 1,
+          expectedVersion: 1,
+          neverSentReceiptId: receiptId,
+        });
+        await shutdownCoreStorageClient(dataRoot);
+
+        const rotated = await vaultOps['vault.secret-rotate'](
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            material: `provider-root-v2-${randomBytes(8).toString('hex')}`,
+          },
+          context
+        );
+        expect(rotated.currentVersion).toBe(2);
+      }
+    );
   });
 });

@@ -202,8 +202,8 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         selection = JSON.parse(
           ref.slice(ARTIFACT_EVIDENCE_PREFIX.length)
         ) as SkillCandidateArtifactSelection;
-      } catch {
-        throw new SkillCandidateArtifactError('source_unavailable');
+      } catch (cause) {
+        throw new SkillCandidateArtifactError('source_unavailable', { cause });
       }
       if (
         !selection ||
