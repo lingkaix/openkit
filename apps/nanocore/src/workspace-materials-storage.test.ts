@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -342,6 +342,105 @@ describe('Files Material off-Main storage operations', () => {
     expect(
       await getThreadMaterialAsync(dataRoot, workspaceId, privateThreadId, ownerCaller)
     ).toBeNull();
+  });
+
+  it('A-PRT-105: makes no second change when a request comes again after its receipt is gone', async () => {
+    const { dataRoot, workspaceId, ownerId, threadId } = createMaterialFixture();
+    const operations = createMaterialOperationImplementations({ dataRoot });
+    const caller = { kind: 'user', userId: ownerId, isDeploymentAdministrator: false } as const;
+    const context = {
+      kind: 'public',
+      actor: { userId: ownerId, displayName: 'Owner', authMethod: 'session' },
+      actorRef: { kind: 'user', id: ownerId },
+      caller,
+      scope: { kind: 'workspace' },
+    } as never;
+    const forgetReceipts = async () => {
+      await shutdownAllCoreStorageClients();
+      const db = openWorkspaceDb(dataRoot, workspaceId);
+      db.sqlite.prepare('DELETE FROM idempotency_requests').run();
+      db.sqlite.close();
+    };
+    const digest = (text: string) =>
+      `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+
+    const create = {
+      workspaceId,
+      requestId: randomUUID(),
+      title: 'Source',
+      kind: 'text',
+      sensitivity: 'internal',
+    } as const;
+    const { materialId } = await operations['material.create'](create, context);
+    const content = '\uFEFFA😀\r\nB';
+    const save = {
+      workspaceId,
+      materialId,
+      requestId: randomUUID(),
+      expectedRevisionId: null,
+      content,
+      contentDigest: digest(content),
+    };
+    const { revisionId } = await operations['material.revision-save'](save, context);
+    const thread = { workspaceId, threadId, materialId };
+    const unbind = { ...thread, requestId: randomUUID(), expectedBindingState: 'bound' } as const;
+    const bind = () =>
+      operations['material.bind'](
+        { ...thread, requestId: randomUUID(), expectedBindingState: 'not_bound' },
+        context
+      );
+    await bind();
+    await operations['material.unbind'](unbind, context);
+    await bind();
+    await forgetReceipts();
+
+    expect(await operations['material.create'](create, context)).toEqual({ materialId });
+    expect(await operations['material.revision-save'](save, context)).toEqual({
+      materialId,
+      revisionId,
+    });
+    expect(await operations['material.unbind'](unbind, context)).toMatchObject({
+      outcome: 'unbound',
+    });
+    // Another person bound the Material again, and the late request does not undo that.
+    expect(
+      (await getThreadMaterialAsync(dataRoot, workspaceId, threadId, caller))?.resource.materialId
+    ).toBe(materialId);
+    for (const changed of [
+      () => operations['material.create']({ ...create, title: 'Other' }, context),
+      () =>
+        operations['material.revision-save'](
+          { ...save, content: 'Other', contentDigest: digest('Other') },
+          context
+        ),
+    ])
+      await expect(changed()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // A range counts UTF-16 units, and a request never carries half of a character.
+    const correct = (start: number, end: number, originalText: string) =>
+      operations['material.range-correct'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          decision: 'apply',
+          replacementText: 'C',
+          note: null,
+          extensions: {},
+          target: {
+            kind: 'material-range',
+            materialId,
+            revisionId,
+            contentDigest: digest(content),
+            start,
+            end,
+            originalText,
+          },
+        },
+        context
+      );
+    await expect(correct(2, 3, '\ud83d')).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(correct(2, 3, '😀')).rejects.toMatchObject({ code: 'stale' });
+    expect((await correct(2, 4, '😀')).judgement.choice).toMatchObject({ outcome: 'apply' });
   });
 
   it('confines Material mutations strictly to registered storage worker transactions (A2)', () => {

@@ -908,6 +908,27 @@ export interface PreparedStorageReadRequest {
   readonly payload: unknown;
 }
 
+function hashRequestInput(owner: CoreOwnerModuleId, input: unknown): string {
+  try {
+    return sha256CanonicalJson(input);
+  } catch (error: unknown) {
+    if (!hasBrokenText(input)) throw error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner, check: 'text', stage: 'validate' },
+      { cause: error }
+    );
+  }
+}
+
+/** Finds text with half of a character, which JSON can carry but no owner can store. */
+function hasBrokenText(value: unknown): boolean {
+  if (typeof value === 'string')
+    return !(value as string & { isWellFormed(): boolean }).isWellFormed();
+  if (typeof value !== 'object' || value === null) return false;
+  return Object.entries(value).some(([key, item]) => hasBrokenText(key) || hasBrokenText(item));
+}
+
 function validateAndDeriveReceipt(
   entry: RegisteredWriteEntry,
   validatedPayload: unknown
@@ -932,7 +953,7 @@ function validateAndDeriveReceipt(
   }
   const commandName = entry.receipt.commandName;
   const requestKey = storageIdempotencyKey(commandName, descriptor.requestId, descriptor.scope);
-  const inputHash = sha256CanonicalJson(descriptor.semanticInput);
+  const inputHash = hashRequestInput(entry.owner, descriptor.semanticInput);
   const scopeJson = JSON.stringify(descriptor.scope);
   const { ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS } = entry.receipt;
 

@@ -13,15 +13,16 @@ import { type ChannelProof, requireChannelProof } from '../channels/discord-stor
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
+  compareWithEarlier,
   DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
-  type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import {
   DECIDABLE_TURN_STATES,
@@ -993,37 +994,77 @@ function authorizeGateDecisionRequest(
   };
 }
 
-function checkPriorGateEffectOnReceiptMiss(
+/** What a person decided about one Gate, in the form in which each command asks for it. */
+const decided = {
+  approval: (row: StoredGateRow) => ({
+    approvalRequestId: row.request_id,
+    decision: row.state === 'resolved' ? row.resolution : null,
+    threadId: row.thread_id,
+    turnId: row.raising_turn_id,
+    workspaceId: row.workspace_id,
+  }),
+  answer: (row: StoredGateRow, answers: unknown) => ({
+    answers,
+    threadId: row.thread_id,
+    userInputRequestId: row.request_id,
+    workspaceId: row.workspace_id,
+  }),
+  withdrawal: (row: StoredGateRow) => ({
+    pendingRequestId: row.request_id,
+    threadId: row.thread_id,
+    workspaceId: row.workspace_id,
+  }),
+};
+
+const respondedInput = (input: RespondGateInput) => ({
+  approvalRequestId: input.approvalRequestId,
+  decision: input.decision,
+  threadId: input.threadId,
+  turnId: input.turnId,
+  workspaceId: input.workspaceId,
+});
+
+const answeredInput = (input: AnswerGateInput) => ({
+  answers: input.answers,
+  threadId: input.threadId,
+  userInputRequestId: input.userInputRequestId,
+  workspaceId: input.workspaceId,
+});
+
+const withdrawnInput = (input: WithdrawGateInput) => ({
+  pendingRequestId: input.pendingRequestId,
+  threadId: input.threadId,
+  workspaceId: input.workspaceId,
+});
+
+/**
+ * Finds the decision that this request made, when its receipt is gone. The commit of a decision names
+ * its Gate and its request, and a decided Gate never changes, so both together prove what was asked.
+ *
+ * @param earlier What the Gate says was asked, or null when another command ended it.
+ */
+function findEarlierDecision(
   tx: StorageReadTx,
   gateId: string,
   requestId: string,
-  expiredReceipt: StoredIdempotencyReceipt | null
-): void {
+  earlier: (row: StoredGateRow) => unknown,
+  now: unknown
+): EarlierRequest | undefined {
+  const commit = tx.get(
+    `SELECT 1 FROM lifecycle_original_commits
+     WHERE object_name = 'Gate' AND original_key IN (?, ?)`,
+    `gate:G_1:${gateId}:${requestId}`,
+    `gate:G_2:${gateId}:${requestId}`
+  );
+  if (!commit) return undefined;
   const row = selectGateRow(tx, gateId);
-  if (expiredReceipt !== null && row && row.state !== 'pending') {
+  if (!row || row.state === 'pending')
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'History',
-      check: 'expired-receipt-effect',
+      check: 'earlier-decision',
       stage: 'replay',
     });
-  }
-  const hasOriginalCommitTable =
-    tx.get(
-      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
-    ) !== undefined;
-  if (hasOriginalCommitTable) {
-    const priorCommit = tx.get(
-      `SELECT 1 FROM lifecycle_original_commits WHERE request_id = ? AND object_name = 'Gate' LIMIT 1`,
-      requestId
-    );
-    if (priorCommit !== undefined) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'History',
-        check: 'prior-original-commit',
-        stage: 'replay',
-      });
-    }
-  }
+  return compareWithEarlier(gateId, earlier(row), now);
 }
 
 /** Lifecycle subjects that ending one Gate changes: the Gate, its Item, and a Turn that waits for it. */
@@ -1754,14 +1795,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             stage: 'project',
           });
         }
-        const canonicalRowHash = sha256CanonicalJson({
-          approvalRequestId: row.request_id,
-          decision: row.resolution,
-          threadId: row.thread_id,
-          turnId: row.raising_turn_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt?.inputHash) {
+        const canonicalRowHash = sha256CanonicalJson(decided.approval(row));
+        if (receipt && canonicalRowHash !== receipt.inputHash) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'History',
             check: 'answer-hash',
@@ -1782,13 +1817,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           turnId: input.turnId,
           approvalRequestId: input.approvalRequestId,
         },
-        semanticInput: {
-          approvalRequestId: input.approvalRequestId,
-          decision: input.decision,
-          threadId: input.threadId,
-          turnId: input.turnId,
-          workspaceId: input.workspaceId,
-        },
+        semanticInput: respondedInput(input),
         responseKind: 'approval',
         responseId: input.approvalRequestId,
       }),
@@ -1821,14 +1850,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: RespondGateInput, expiredReceipt) => {
-        checkPriorGateEffectOnReceiptMiss(
+      checkPriorEffectOnMiss: (readTx, input: RespondGateInput) =>
+        findEarlierDecision(
           readTx,
           input.approvalRequestId,
           input.requestId,
-          expiredReceipt
-        );
-      },
+          decided.approval,
+          respondedInput(input)
+        ),
     },
     handler: (ctx, input: RespondGateInput): void => {
       const now = input.now ?? ctx.now;
@@ -2119,13 +2148,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             { cause }
           );
         }
-        const canonicalRowHash = sha256CanonicalJson({
-          answers: parsedAnswers,
-          threadId: row.thread_id,
-          userInputRequestId: row.request_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt?.inputHash) {
+        const canonicalRowHash = sha256CanonicalJson(decided.answer(row, parsedAnswers));
+        if (receipt && canonicalRowHash !== receipt.inputHash) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'History',
             check: 'answer-hash',
@@ -2145,12 +2169,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           threadId: input.threadId,
           userInputRequestId: input.userInputRequestId,
         },
-        semanticInput: {
-          answers: input.answers,
-          threadId: input.threadId,
-          userInputRequestId: input.userInputRequestId,
-          workspaceId: input.workspaceId,
-        },
+        semanticInput: answeredInput(input),
         responseKind: 'pending_request',
         responseId: input.userInputRequestId,
       }),
@@ -2182,14 +2201,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: AnswerGateInput, expiredReceipt) => {
-        checkPriorGateEffectOnReceiptMiss(
+      checkPriorEffectOnMiss: (readTx, input: AnswerGateInput) =>
+        findEarlierDecision(
           readTx,
           input.userInputRequestId,
           input.requestId,
-          expiredReceipt
-        );
-      },
+          (row) =>
+            row.resolution === 'answered' && row.answer_map_json !== null
+              ? decided.answer(row, JSON.parse(row.answer_map_json))
+              : null,
+          answeredInput(input)
+        ),
     },
     handler: (ctx, input: AnswerGateInput): void => {
       const now = input.now ?? ctx.now;
@@ -2399,12 +2421,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             stage: 'project',
           });
         }
-        const canonicalRowHash = sha256CanonicalJson({
-          pendingRequestId: row.request_id,
-          threadId: row.thread_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt?.inputHash) {
+        const canonicalRowHash = sha256CanonicalJson(decided.withdrawal(row));
+        if (receipt && canonicalRowHash !== receipt.inputHash) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'History',
             check: 'answer-hash',
@@ -2424,11 +2442,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           threadId: input.threadId,
           pendingRequestId: input.pendingRequestId,
         },
-        semanticInput: {
-          pendingRequestId: input.pendingRequestId,
-          threadId: input.threadId,
-          workspaceId: input.workspaceId,
-        },
+        semanticInput: withdrawnInput(input),
         responseKind: 'pending_request',
         responseId: input.pendingRequestId,
       }),
@@ -2457,14 +2471,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput, expiredReceipt) => {
-        checkPriorGateEffectOnReceiptMiss(
+      checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput) =>
+        findEarlierDecision(
           readTx,
           input.pendingRequestId,
           input.requestId,
-          expiredReceipt
-        );
-      },
+          (row) => (row.ending === 'withdrawn' ? decided.withdrawal(row) : null),
+          withdrawnInput(input)
+        ),
     },
     handler: (ctx, input: WithdrawGateInput): void => {
       const now = input.now ?? ctx.now;
@@ -2867,9 +2881,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       if (!receipt?.expiresAt) return false;
       const created = Date.parse(receipt.createdAt);
       const expires = Date.parse(receipt.expiresAt);
-      return (
-        expires > Date.now() && expires > created && expires - created <= DEFAULT_IDEMPOTENCY_TTL_MS
-      );
+      return expires > Date.now() && expires - created === DEFAULT_IDEMPOTENCY_TTL_MS;
     },
   },
 

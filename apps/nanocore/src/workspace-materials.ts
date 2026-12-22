@@ -48,6 +48,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
+import { appendAuditEvent, prepareAuditEvent } from './audit-events.js';
 import {
   appendMaterialJudgement,
   correctMaterialRange,
@@ -58,12 +59,13 @@ import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
+  compareWithEarlier,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   type ReceiptDescriptor,
   StorageOperationRefusalError,
   type StorageReadTx,
   type StorageWriteTx,
-  type StoredIdempotencyReceipt,
 } from './storage/core-write-operation-table.js';
 import type { WorkspaceDb } from './storage/db.js';
 import {
@@ -740,75 +742,102 @@ function materialResultKey(result: ControlMaterialCommandResult): string | null 
   }
 }
 
-function checkMaterialPriorEffectOnMiss(
+/** The Audit fields that identify one change of a Thread binding. */
+function bindingChange(workspaceId: string, command: BindingChange) {
+  const { threadId, materialId, requestId } = command.input;
+  // The other commands say everything by their name.
+  const revision = command.mode === 'exclude' ? `/${command.input.expectedQueuedRevisionId}` : '';
+  return {
+    workspaceId,
+    threadId,
+    requestId,
+    action: `material.${command.mode}`,
+    resource: `material:${materialId}${revision}`,
+  };
+}
+
+type BindingChange = Extract<
+  IdempotentMaterialCommand,
+  { mode: 'bind' | 'unbind' | 'exclude' | 'restore' }
+>;
+
+/**
+ * Finds what this request already did, when its receipt is gone. A Material, a revision and a
+ * judgement never change what was asked for them. A binding changes back and forth, so its Audit
+ * record is the proof: without it, a late resend could undo the change of another person.
+ */
+function findEarlierMaterialCommand(
   tx: StorageReadTx,
   workspaceId: string,
   command: IdempotentMaterialCommand
-): void {
+): EarlierRequest | undefined {
   const db: MaterialReadDb = { workspaceId, tx };
+  const { responseId } = describeMaterialCommandReceipt(workspaceId, command);
   switch (command.mode) {
     case 'create': {
-      const materialId = deriveEntityId('mat', [
-        'material.create',
-        command.input.actor,
-        workspaceId,
-        command.input.requestId,
-      ]);
-      if (findMaterial(db, materialId)) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Files',
-          check: 'material-prior-create',
-          stage: 'receipt',
-        });
-      }
-      return;
+      const material = findMaterial(db, responseId);
+      if (!material) return undefined;
+      const { title, kind, sensitivity } = command.input;
+      return compareWithEarlier(
+        responseId,
+        { title: material.title, kind: material.kind, sensitivity: material.sensitivity },
+        { title, kind, sensitivity }
+      );
     }
     case 'save': {
-      const revisionId = deriveEntityId('mrev', [
-        'material.save',
-        command.input.actor,
-        workspaceId,
-        command.input.materialId,
-        command.input.requestId,
-      ]);
-      if (findRevision(db, command.input.materialId, revisionId)) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Files',
-          check: 'material-prior-save',
-          stage: 'receipt',
-        });
-      }
-      return;
+      const revision = findRevision(db, command.input.materialId, responseId);
+      if (!revision) return undefined;
+      const { expectedRevisionId, contentDigest } = command.input;
+      return compareWithEarlier(
+        responseId,
+        [revision.parentRevisionId, revision.contentDigest],
+        [expectedRevisionId, contentDigest]
+      );
     }
     case 'bind':
     case 'unbind':
     case 'exclude':
     case 'restore': {
-      const binding = findBinding(db, command.input.threadId, command.input.materialId);
-      if (binding?.lastMutationRequestId === command.input.requestId) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Files',
-          check: 'material-prior-binding',
-          stage: 'receipt',
-        });
-      }
-      return;
+      const change = bindingChange(workspaceId, command);
+      const material = `material:${responseId}`;
+      const earlier = tx.get<{ resource: string }>(
+        `SELECT resource FROM audit_events
+         WHERE request_id = ? AND action = ? AND thread_id = ? AND substr(resource, 1, ?) = ?
+         LIMIT 1`,
+        change.requestId,
+        change.action,
+        change.threadId,
+        material.length,
+        material
+      );
+      return earlier
+        ? compareWithEarlier(responseId, earlier.resource, change.resource)
+        : undefined;
     }
     case 'range-judgement':
     case 'range-correct': {
-      if (command.input.target.kind !== 'material-range') return;
+      const { target } = command.input;
+      if (target.kind !== 'material-range') return undefined;
       try {
-        if (readMaterialJudgement(db, command.input.target, command.receipt.requestId)) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Files',
-            check: 'material-prior-judgement',
-            stage: 'receipt',
-          });
-        }
+        const earlier = readMaterialJudgement(db, target, command.receipt.requestId);
+        if (!earlier) return undefined;
+        // A correction keeps its result, not the text that the person sent.
+        if (command.mode === 'range-correct') return 'key-used';
+        const asked = ({ kind, choice, note, extensions, actor }: typeof command.input) => ({
+          kind,
+          choice,
+          note,
+          extensions,
+          actor,
+        });
+        return compareWithEarlier(
+          responseId,
+          asked(earlier as typeof command.input),
+          asked(command.input)
+        );
       } catch (error: unknown) {
-        if (error instanceof StorageOperationRefusalError) throw error;
+        return mapMaterialErrorToStorageRefusal(error, 'receipt');
       }
-      return;
     }
   }
 }
@@ -1008,12 +1037,12 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
       requested: (_ctx, payload: MaterialCommandStoragePayload) =>
         describeMaterialCommandReceipt(payload.workspaceId, payload.command).responseId,
       key: materialResultKey,
-      project: (tx, payload: MaterialCommandStoragePayload, { receipt }) =>
+      project: (tx, payload: MaterialCommandStoragePayload) =>
         projectMaterialResult(
           tx,
           payload.workspaceId,
           payload.command,
-          (receipt as StoredIdempotencyReceipt).responseId,
+          describeMaterialCommandReceipt(payload.workspaceId, payload.command).responseId,
           payload.caller
         ),
     },
@@ -1025,7 +1054,7 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
       authorizeReplay: (ctx, payload: MaterialCommandStoragePayload) =>
         authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
       checkPriorEffectOnMiss: (tx, payload: MaterialCommandStoragePayload) =>
-        checkMaterialPriorEffectOnMiss(tx, payload.workspaceId, payload.command),
+        findEarlierMaterialCommand(tx, payload.workspaceId, payload.command),
     },
     handler: (ctx, payload: MaterialCommandStoragePayload): void => {
       const db: MaterialWriteDb = { workspaceId: payload.workspaceId, tx: ctx.tx };
@@ -1048,16 +1077,16 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
             return;
           case 'bind':
             bindThreadMaterial(db, command.input);
-            return;
+            break;
           case 'unbind':
             unbindThreadMaterial(db, command.input);
-            return;
+            break;
           case 'exclude':
             excludeThreadMaterial(db, command.input);
-            return;
+            break;
           case 'restore':
             restoreThreadMaterial(db, command.input);
-            return;
+            break;
           case 'range-judgement':
             appendMaterialJudgement(db, command.input);
             return;
@@ -1065,6 +1094,18 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
             correctMaterialRange(db, command.input);
             return;
         }
+        const { caller } = payload;
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            ...bindingChange(payload.workspaceId, command),
+            ...(caller.kind === 'user' ? { actor: { kind: 'user', id: caller.userId } } : {}),
+            category: 'command',
+            outcome: 'succeeded',
+            summary: 'Material binding of the Thread changed.',
+            now: new Date(ctx.now),
+          })
+        );
       } catch (error: unknown) {
         mapMaterialErrorToStorageRefusal(error, 'execute');
       }
