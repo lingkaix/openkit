@@ -45,7 +45,7 @@ Before Phase R fills owners in parallel, how does the repository make sure that 
 
 - `scripts/check-object-model.mjs`: repository mode with the member, hold and refusal ratchet; `--root` and `--write-baseline` options; a positional model path still validates only. The printed counts are unchanged.
 - `scripts/object-model-baseline.json`: new; 29 facts with 99 writers, 4 holds, 307 refusal site keys (316 sites).
-- `docs/core/object-model.md`: describes the ratchet.
+- [Module map](../core/module-map.md) (retargeted from retired `object-model.md`): describes the module ownership and operation structure.
 - `docs/core/module-map.json` and `docs/core/module-map.md`: new `operations` section with `registry`, `families` and `entries`.
 - `scripts/check-module-deps.mjs`: the operation entry, private-registry, single-dispatch, transaction, route and scope-guard checks.
 

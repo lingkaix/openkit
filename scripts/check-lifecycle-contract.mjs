@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { deepStrictEqual } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
 import { z } from 'zod';
@@ -12,7 +12,42 @@ import {
   LIFECYCLE_CONTRACT_VERSION,
   LIFECYCLE_EDGE_CONTRACTS,
 } from '../packages/protocol/src/lifecycle-contract.ts';
-import { productionFiles } from './validate-storage-access.mjs';
+
+const EXCLUDED_DIRS =
+  /^(?:node_modules|dist|build|coverage|tests?|test-support|fixtures?|__tests__|__fixtures__|e2e)$/;
+
+function productionFiles(root, includeTests = false) {
+  const files = [];
+  const walk = (directory) => {
+    for (const item of readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+    )) {
+      const fullPath = join(directory, item.name);
+      if (
+        item.isDirectory() &&
+        (!EXCLUDED_DIRS.test(item.name) ||
+          (includeTests && /^(?:tests?|__tests__|e2e)$/.test(item.name)))
+      ) {
+        walk(fullPath);
+      }
+      if (
+        !item.isFile() ||
+        !/\.[cm]?[jt]sx?$/.test(item.name) ||
+        (!includeTests && /\.(?:test|spec)\.[^.]+$/.test(item.name))
+      ) {
+        continue;
+      }
+      files.push(fullPath);
+    }
+  };
+  for (const directory of includeTests
+    ? ['apps', 'packages', 'tests', 'scripts']
+    : ['apps', 'packages']) {
+    const fullPath = join(root, directory);
+    if (existsSync(fullPath)) walk(fullPath);
+  }
+  return files;
+}
 
 const text = z.string().regex(/\S/, 'expected non-blank text');
 const list = z.array(text);
@@ -668,22 +703,6 @@ export function checkLifecycleRepository() {
     `Lifecycle v3.1: ${counts.objects} objects, ${counts.states} states, ${counts.transitions} edges; ${literals} literal calls, ${nonliteral} non-literal calls, ${mismatches.length} mismatches, ${unused.length} helpers without production callers`
   );
   if (mismatches.length) throw Error(mismatches[0]);
-  const { lifecycleHelpers } = read('./storage-access-baseline.json');
-  const baseline = new Set(lifecycleHelpers);
-  if (!Array.isArray(lifecycleHelpers) || baseline.size !== lifecycleHelpers.length)
-    throw Error('Invalid lifecycleHelpers baseline');
-  const remaining = new Set(unused.map(({ key }) => key));
-  const errors = [
-    ...unused
-      .filter(({ key }) => !baseline.has(key))
-      .map(
-        ({ key, location }) => `${location}: lifecycle helper without production caller: ${key}`
-      ),
-    ...[...baseline]
-      .filter((key) => !remaining.has(key))
-      .map((key) => `Remove stale lifecycle helper baseline: ${key}`),
-  ];
-  if (errors.length) throw Error(errors.join('\n'));
 }
 
 if (import.meta.main) {

@@ -42,7 +42,7 @@ A-2. The archived cookbook `legacy:docs/cookbooks/claude-design-web-ui-loop.md` 
 - `scripts/validate-doc-model.mjs` classifies regular root file `DESIGN.md` as `design-standard` without admitting other root files.
 - `scripts/generate-doc-index.mjs` adds the `Design Standard` section and regenerates `docs/INDEX.md`.
 - `tests/doc-fields.test.mjs` and `tests/doc-model.test.mjs` cover the new `design-standard` type and enforce that no general root-file mechanism is admitted.
-- `docs/core/convergence-inventory.json`, `docs/core/convergence-baseline.json`, and `docs/core/truth-index.md` retire `docsmap-stale-19-design-unclassified` (`stale: 1 -> 0`).
+- `docs/core/convergence-inventory.json`, `docs/core/convergence-baseline.json`, and `docs/core/truth-index.json` retire `docsmap-stale-19-design-unclassified` (`stale: 1 -> 0`).
 
 ## Reasoning
 

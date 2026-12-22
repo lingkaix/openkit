@@ -36,7 +36,7 @@ A gateway belongs to one physical Epoch. Several packages can share a Sandbox. A
 - [Sandbox](../core/sandbox.md) assigns the locator to the Environment provider and states the single-Worker configuration and live-change boundary.
 - [Runtime Model](../core/runtime-model.md#environment-provider-and-worker-shim) specifies the provider declaration and the scope of absence proof.
 - [Fault Tolerance](../core/fault-tolerance.md#fencing-release-and-replacement) covers the independent seed obligation, restart cost and the hold table's write boundaries.
-- [The truth index](../core/truth-index.md) links the physical formats to their owner.
+- [The truth index](../core/truth-index.json) links the physical formats to their owner.
 - [Retained format register](../core/retained-format-register.json) records Sandbox name v1, both reverse labels, the Host receipt binding and original Native identity columns.
 - The Sandbox participant and Stop record readers accept incarnation keys. The NanoHost extension keys package membership by incarnation and package. The OpenShell transport assumptions and [upgrade checks](../cookbooks/openshell-upgrade.md) cover request admission and replay.
 

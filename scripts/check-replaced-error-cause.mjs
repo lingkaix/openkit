@@ -205,10 +205,6 @@ knowledge/scoped-notebook-publication.ts 4b824f2377fc989d | Notebook validation 
 knowledge/source-pointers.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 knowledge/source-publication.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 knowledge/user-memory-agent-maintenance.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
-lib/store.ts 60af4fd5bfc0ee1d 60af4fd5bfc0ee1d 60af4fd5bfc0ee1d 60af4fd5bfc0ee1d | Invalid Knowledge page evidence becomes the existing validation refusal without retaining parser details.
-lib/store.ts b68c0ff7939ce844 b68c0ff7939ce844 7cfff40be45c0020 b68c0ff7939ce844 b68c0ff7939ce844 b68c0ff7939ce844 | The Knowledge owner treats unavailable Proposal authority as a recovery condition.
-lib/store.ts 901a1bc9847fc180 | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
-lib/store.ts e2bef7a026a05b7c | Artifact cleanup passes the failure list through its own constructor.
 llm/gateway-decision.ts ddf5bc6153229c09 e2faf572b0cd0888 fc3e24de48e6c727 e2faf572b0cd0888 | The gateway transport exposes a closed decision failure classification.
 llm/gateway-execution.ts d71cfb3baed437aa | Route exhaustion reports the final provider failure kind across multiple attempts.
 llm/gateway-execution.ts 58985da8dedf34ec bd12a92b3502315d 32a0a85af8a53db9 d32cdcc330ad84e1 | The gateway constructor takes the original error directly and installs its own cause.
@@ -242,7 +238,6 @@ operation-resolvers.ts 6ce9513c631fa5cb b07ac826fdffc22d 27d2f51a26c1c385 27d2f5
 pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
 providers/vault-credential-resolver.ts d5599827d146ba61 | The provider adapter translates a vault refusal without exposing credential internals.
 retrieval-knowledge-adapter.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
-runtime/administrator-cleanup-view.ts 341bc02f1e135807 | The cleanup view maps unreadable state to its unavailable response.
 runtime/aep-snapshot-ledger.ts 9d5e3cce1bc8da24 | The snapshot error constructor already accepts the original failure directly.
 runtime/agent-environment.ts 19dbe223fb18c386 | Agent preparation passes the published message through the deterministic refusal.
 runtime/agent-environment.ts 645bd51c5b6e361a a421aac717e8b970 | Workspace source admission maps unavailable authority to a blocked source.
@@ -256,7 +251,6 @@ runtime/nanohost-session-dispatch.ts 25d035762a0d2e43 138f79cf970c7b24 e1ae1276d
 runtime/nanohost-session-dispatch.ts abb369d4e51388b7 | Session dispatch exposes the existing normalized failure message across the host boundary.
 runtime/openkit-work-mcp.ts 7a2c969e92daee0a | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 runtime/orchestrator.ts c6c3848696927b92 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
-runtime/pending-request-flow.ts b6f1e4e39d0a3b11 | A missing request association must be reported as a recovery gap.
 runtime/product-turn-start.ts 3d78a62f3bacdc52 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 runtime/recurring-schedule-service.ts ada9a12dda31f947 | Schedule evaluation must preserve its existing hold result.
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
@@ -280,14 +274,12 @@ runtime/worker-governance-turn-executor.ts 6e7af28ae2a03270 | A secondary failur
 runtime/worker-governance-turn-executor.ts 07b1fc6f7a1b9d9f 2261e3d3361abc97 014917758d21059b 31390e13147e7f8a | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.
 runtime/worker-governance-turn-executor.ts 5cc5f8ff32610415 | Preserve the selected Worker closeout hold or the original failure.
 runtime/worker-governance-turn-executor.ts 857fdc1c10fc985f | Preserve the Worker final closeout hold when acceptance has already occurred.
-runtime/worker-image-settlements-records.ts 08b958f41a8acef3 | The settlement reader signals a conflict for inconsistent image evidence.
 runtime/worker-mcp-gateway.ts 53f56af58c0ada8d fbb50e034db84164 | MCP normalization retains upstream delivery and cancellation state.
 runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 | MCP cleanup attaches upstream effect state to its recovery error.
 runtime/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery failures into MCP list errors.
 runtime/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
 runtime/worker-mcp-gateway.ts c1765f194f5e6c66 | MCP cleanup combines authorization and cleanup failures in one aggregate cause.
 runtime/worker-raw-output.ts cd6c1753e3c39aca cd6c1753e3c39aca | The gateway preserves separate raw output authority, budget and cancellation signals.
-runtime/worker-recovery.ts 602ecca5c605c278 e27230f3fb49ae4b 7ea52497266b0be3 | Worker recovery delegates missing checkpoint evidence to the proof refusal factory.
 runtime/worker-transcript.ts 86242b53cd9b7b87 | Worker transcript validation reports contradictory authority via its recovery factory.
 runtime/worker-turn-failure.ts d2d68e05a8e49152 | The recovery error holds an aggregate containing both the initial and cleanup failures.
 runtime/worker-turn-failure.ts d31fadaa1ca445ac | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.
@@ -296,21 +288,7 @@ runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a
 server-thread-operations.ts 2143ee27fc97fd88 6a59d1b8ea4c5028 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 skill-candidate-artifact.ts 5a70b7b9b3cec906 24707c526e899ed4 24707c526e899ed4 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/control-store-capability.ts 5227d4c8a3399e34 | The capability boundary reconstructs its typed refusal from the published message.
-storage/control-store-checkpoints.ts 4dc437dec7dbe212 | Interrupted Worker retry preserves the checkpoint recovery classification.
-storage/control-store-products.ts 98b9e64520eb0afc | The item delta protocol identifies the affected Turn in its refusal.
-storage/control-store-worker-client.ts 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 62d144d76fb0b338 | Local predecessor, lifecycle-binding, registry, filesystem, or schema validation translates to the worker precondition refusal.
-storage/control-store-worker-client.ts 3e246b24366ccd04 3e246b24366ccd04 3e246b24366ccd04 | Local admission, path, or input validation translates to the worker invalid-request refusal.
-storage/control-store-worker-client.ts 64473ab2f8fc50d9 | Harness refusal construction passes the caught failure as its cause before metadata assignment.
-storage/control-store-worker-client.ts 0c044062c394e475 c89fdfdeea0f81aa 68ca412c0615bf7c d17a368ed3fdaced e4b9a0530f55a1aa a50d8cbeed8a660e d17a368ed3fdaced fbdc9a76cd72165d e90f48c99a2d47a6 8dcc6964dfabf656 e44b586b243cf088 5e5e3319730b67af 933a7176e59479a7 732aec7b3991c9f0 4116b09b52484d0d 4f13b9512352405d bf01ce8b1c2f40e2 6e70ebc013e2753c 3af1569771b2c9a2 ea429eb9d5ad489d fbdc9a76cd72165d 5cf24292c163ab4e f9acd73c6d0e6df6 ee794a7cdb7a8b86 41f6430545bafbab 623442760d09215a 2d4b5e632ecd895c bf01ce8b1c2f40e2 74127d85db22aa97 fa9ec1f3a402329d 05b87917f995edaa f5de1cd6e32cf9ad 564ec4d408e9c6a7 e0ac163930cc6cbb 3417146a23db3263 b9e56958b8d35881 5e649cc9d8527bed 2ef32069f7e670dc bf01ce8b1c2f40e2 ec70c3eed4a2692c 8fb88bb912cfef9c 39361a845a0874c8 01e2537c39edc7dc 978d0fe2b04956d2 070b1b572ab7d476 e7918bf1f4cfd273 080f9cbdcc7fc048 ee38f582754968a9 c9fe622841d65ede d95db13e47f279ea 8b4db8f9f145570f 950491f4754499e9 e5cf9ddbae9cfb53 155fe2642e7e5355 b5f2cda9b8f2887c 023301d6f198afc9 ac6f4373bd75f975 73e08e8dbe127f39 b7de678f18d02fd4 5d032c46aaf0b4d7 f6866b1ce5590a21 a62295b8e8e3ba3c 91d6f49486093093 61a11e17cca73702 | Worker replies reconstruct typed domain refusals from the transport envelope. Preserve the wire boundary until those mappings migrate.
-storage/control-store-worker-client.ts 94286704ce9bc7cd | The client reconstructs the EEXIST code from the domain response.
-storage/control-store-worker-client.ts 6e7af28ae2a03270 | A secondary failure preserves the primary outer error.
-storage/control-store-worker-client.ts 6beccecc67e4b44f | The worker client reconstructs the typed control capability failure from its wire details.
-storage/control-store-worker-client.ts 0fb4feb0b3e56b23 c96fb38fadaef0b9 887e96847770354c | Worker transport reconstructs a domain refusal from wire data.
-storage/control-store-worker.ts 15e2240b30401ca9 47f5147acfc8f114 ef16b905bea0d739 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
-storage/control-store-worker.ts 937844e2225ffc2e | Admission inspection aggregates the primary and cleanup failures when both occur.
 storage/core-journal-native.ts 47f5147acfc8f114 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
-storage/evaluation-candidate-native.ts 9a7da09f0c8d4b09 | The owner translates missing or contradictory evidence into a recovery refusal.
 storage/host-desired-obligations.ts 72b9cf5cca3f3e95 760c0cc2ce08194f 057aded190ada5c4 | Host obligation checks translate invalid journal facts to an integrity refusal.
 storage/index-rebuild.ts a9b39e852f949dbb a9b39e852f949dbb c582c784389d2b16 | Retrieval returns an unavailable trace without exposing source evidence.
 storage/knowledge-package/operations.ts 4b824f2377fc989d 53193f1e45135db7 | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
@@ -323,10 +301,8 @@ storage/workspace-file-records.ts b1fee17e4fd3932a d7c35e9e075298c5 | Workspace 
 storage/workspace-file-records.ts 87c1851d1b8a4b0c | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.
 storage/workspace-file-records.ts 047414c2ad36b816 | File publication unwraps the canonical publication error to its original failure.
 storage/workspace-file-records.ts cc174cad567efbbb cc174cad567efbbb | The snapshot error constructor already accepts the original failure directly.
-storage/workspace-recovery-decision-native.ts 89663fb0cacd308e 6cd431f94055d51b b9b717cc27ebb6bc c75260324237f485 95e5976d19203ed1 d734015d306d115e | Workspace recovery maps invalid retained records to its existing decision refusal.
 storage/workspace-review-finish.ts 331bf97e53ef93dc | Review completion reports a changed base through the existing conflict result.
 storage/workspace-stage-review-native.ts 5dc9044010627366 | Native stage review may translate the failure into a Review refusal.
-storage/workspace-takeover-native.ts 061e0bab5f39b981 | Workspace takeover uses a refusal bound to the requested snapshot.
 turn-operation-implementations.ts 969c16738e47a62f d6ace7208641ead8 0c5a2dfa68b83efa | Turn classification can return an owner refusal before using the fallback.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.

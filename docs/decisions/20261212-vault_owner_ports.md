@@ -54,7 +54,7 @@ A grant can refer to a different owner's reference. Core retains delivery eviden
 - Vault `storage/vault-derived-native.ts` → Identity `auth/access-token-store.ts` → `revokeOpenKitAccessTokenRecord` (P68): withdraw only tokens linked to the revoked origin.
 - Workspace `storage/workspace-deletion-native.ts` → Vault `storage/vault-derived-native.ts` → `sealWorkspaceVault` (P69): close derived supply on deletion.
 
-`docs/core/convergence-inventory.json` and `docs/core/truth-index.md` follow the current `vault_references` and `vault_injection_plans` schema declarations and their existing witnesses. These citations change no test expectation.
+`docs/core/convergence-inventory.json` and `docs/core/truth-index.json` follow the current `vault_references` and `vault_injection_plans` schema declarations and their existing witnesses. These citations change no test expectation.
 
 No new `scripts/module-boundary-baseline.json` allowance. The storage-access and Main inventories re-key the owner read. The User open and local transaction move inside Database; neither is a new permission to open a tenant on Main.
 

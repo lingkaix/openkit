@@ -48,6 +48,7 @@ it('keeps uncontended normal Task Main-loop p99 at or below 20 ms [S5-V4-L2-F8-P
     process.stdout.write(`S5-V4-L2-F8-P99 ${JSON.stringify(result)}\n`);
     expect(result.samples).toBeGreaterThan(0);
     expect(result.p99Ms).toBeLessThanOrEqual(20);
+    expect(result.p999Ms).toBeLessThanOrEqual(50);
     const response = await live.interruptTurn('019af588-0201-7000-8000-000000000006', turnId);
     expect(response.status).toBe(200);
     await live.native.executionFor(turnId).completion.promise;

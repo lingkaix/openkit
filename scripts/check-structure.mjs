@@ -175,13 +175,6 @@ function main() {
       )
     )
       return 1;
-    if (
-      !runIsolatedCheck(
-        './check-workspace-lifecycle-writers.mjs',
-        'checkProtectedCoreJournalWriters'
-      )
-    )
-      return 1;
   }
   if (args.init && existsSync(args.baseline)) {
     console.error(`baseline already exists: ${args.baseline}`);

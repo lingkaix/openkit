@@ -272,7 +272,7 @@ Standalone Workspace Thread archive checks its original receipt only at the data
 
 ## v0.2.0 Owner Ports
 
-[Control Kernel](control-kernel-port.ts), [Server work](server-work-port.ts), [communication](communication-port.ts), [security trigger](security-trigger-port.ts), [NanoHost](nanohost-port.ts), and [OpenAI Agents](openai-agents-port.ts) declare the storage cutover interfaces. These interfaces describe typed handles and receipt boundaries for the owner switch. The existing serving path still opens its current files until the owner lanes integrate the ports.
+[Core Storage Entry](core-write-entry.ts), [Storage Worker](storage-worker.ts), [Operation Table](core-write-operation-table.ts), [Control Store](control-store.ts), [Lifecycle Runner](lifecycle-commit-p03.ts), and [Worker Composition Entry](../storage-worker-entry.ts) provide the single generic off-Main SQLite transport (`open`, `close`, `write`, `read`), confined transaction handles, and table-driven lifecycle runner for all storage scopes.
 
 The source owner commits an intent before posting. Use [the shared request ID helper](storage-owner.ts) for internal cross-owner commands. Inspect the original intent after a lost acknowledgement. A verified complete history can return absence. A restored or incomplete history returns unknown and holds dependent effects. The source owner matches the receipt and digest before it settles or publishes. See [Cross-Owner Command Settlement](legacy:docs/specs/20261019-durable_execution_and_control_store.md#cross-owner-command-settlement).
 
