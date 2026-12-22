@@ -130,6 +130,22 @@ export async function buildControlStoreWorker(
   });
 }
 
+/**
+ * Builds the shared off-Main file worker bundle next to the storage worker.
+ *
+ * @param {string} [outfile] Destination in a dist/storage-shaped directory.
+ * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
+ */
+export async function buildFileWorker(
+  outfile = join(storageOutput, 'file-worker-entry.bundle.mjs')
+) {
+  return buildNativeWorkerBundle({
+    entryPoint: 'src/storage/file-worker-entry.ts',
+    outfile,
+    allowPdfDynamicImport: false,
+  });
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  await buildControlStoreWorker();
+  await Promise.all([buildControlStoreWorker(), buildFileWorker()]);
 }

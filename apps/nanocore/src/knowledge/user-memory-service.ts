@@ -578,12 +578,6 @@ async function readUserEvidenceOffMain(
   userId: string,
   caller: StorageCaller,
   options?: {
-    readonly receiptCheck?: {
-      readonly commandName: string;
-      readonly requestId: string;
-      readonly scope: Readonly<Record<string, unknown>>;
-      readonly semanticInput: Readonly<Record<string, unknown>>;
-    };
     readonly priorAdmissionRequestId?: string;
     readonly proposalDecisionCheck?: { readonly requestId: string; readonly proposalId: string };
     readonly signal?: AbortSignal | undefined;
@@ -596,7 +590,6 @@ async function readUserEvidenceOffMain(
     {
       userId,
       caller,
-      ...(options?.receiptCheck ? { receiptCheck: options.receiptCheck } : {}),
       ...(options?.priorAdmissionRequestId
         ? { priorAdmissionRequestId: options.priorAdmissionRequestId }
         : {}),
@@ -1145,7 +1138,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
   }) {
     const { userId, requestId, baseRevision, summary, operation, semanticInput, context } = input;
     const ownerScope = { kind: 'user' as const, userId };
-    const receiptScope = { userId, actorId: userId };
     const commitOp =
       operation === 'knowledge.notebook.create'
         ? userMemoryStorageOperations.ops.createCommit
@@ -1156,13 +1148,18 @@ export function createUserMemoryOperationImplementations(dependencies: {
             : userMemoryStorageOperations.ops.deleteCommit;
 
     return withUserMemoryGate(dataRoot, userId, async () => {
-      const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
-        receiptCheck: { commandName: operation, requestId, scope: receiptScope, semanticInput },
-        signal: context.signal,
-      });
-      if (evidence.receipt.status === 'conflict') {
-        throw new IdempotencyKeyConflictError();
-      }
+      const replay = await getCoreStorageClient(dataRoot).findReplay(
+        userTarget(dataRoot, userId),
+        commitOp,
+        {
+          userId,
+          caller: context.caller,
+          requestId,
+          actor: { kind: 'user', id: userId },
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
       const loaded = await loadExistingUserMemoryAsync(
         dataRoot,
         userId,
@@ -1170,10 +1167,10 @@ export function createUserMemoryOperationImplementations(dependencies: {
         context.signal
       );
       if (!loaded) {
-        throw new NotebookError('conflict');
+        throw new NotebookError(replay ? 'recovery_required' : 'conflict');
       }
-      if (evidence.receipt.status === 'match') {
-        const revision = evidence.receipt.responseId;
+      if (replay) {
+        const revision = replay.value.responseId;
         const before = await loaded.notebook.readContentAsync(baseRevision);
         const after = await loaded.notebook.readContentAsync(revision);
         const changedPaths = [...new Set([...Object.keys(before), ...Object.keys(after)])]
@@ -1669,21 +1666,20 @@ export function createUserMemoryOperationImplementations(dependencies: {
           if (!dirExists) {
             assertFreshPreDbState(dataRoot, userId, true);
           }
-          const receiptScope = { userId, actorId: userId };
-          const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
-            receiptCheck: {
-              commandName: 'knowledge.notebook.create',
+          const replay = await getCoreStorageClient(dataRoot).findReplay(
+            userTarget(dataRoot, userId),
+            userMemoryStorageOperations.ops.createCommit,
+            {
+              userId,
+              caller: context.caller,
               requestId: input.requestId,
-              scope: receiptScope,
+              actor: { kind: 'user', id: userId },
               semanticInput,
             },
-            signal: context.signal,
-          });
-          if (evidence.receipt.status === 'conflict') {
-            throw new IdempotencyKeyConflictError();
-          }
-          if (evidence.receipt.status === 'match') {
-            const revision = evidence.receipt.responseId;
+            { signal: context.signal }
+          );
+          if (replay) {
+            const revision = replay.value.responseId;
             assertPagesNotSuppressed(memoryRoot, userId, [path]);
             const notebook = new KnowledgeNotebook({
               repositoryPath: userNotebookRepoPath(dataRoot, userId),
@@ -1708,6 +1704,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
               },
             });
           }
+          const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
+            signal: context.signal,
+          });
           if (dirExists) {
             throw new NotebookError('conflict');
           }
@@ -1889,7 +1888,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
           title: input.title,
           contentDigest,
         };
-        const receiptScope = { userId, actorId: userId };
 
         return await withUserMemoryGate(dataRoot, userId, async () => {
           const memoryRoot = userMemoryRoot(dataRoot, userId);
@@ -1897,20 +1895,20 @@ export function createUserMemoryOperationImplementations(dependencies: {
           if (!dirExists) {
             assertFreshPreDbState(dataRoot, userId, true);
           }
-          const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
-            receiptCheck: {
-              commandName: 'knowledge.source.register',
+          const replay = await getCoreStorageClient(dataRoot).findReplay(
+            userTarget(dataRoot, userId),
+            userMemoryStorageOperations.ops.sourceRegisterCommit,
+            {
+              userId,
+              caller: context.caller,
               requestId: input.requestId,
-              scope: receiptScope,
+              actor: { kind: 'user', id: userId },
+              responseId: sourceId,
               semanticInput,
             },
-            priorAdmissionRequestId: input.requestId,
-            signal: context.signal,
-          });
-          if (evidence.receipt.status === 'conflict') {
-            throw new IdempotencyKeyConflictError();
-          }
-          if (evidence.receipt.status === 'match') {
+            { signal: context.signal }
+          );
+          if (replay) {
             const loaded = await loadExistingUserMemoryAsync(
               dataRoot,
               userId,
@@ -1921,19 +1919,23 @@ export function createUserMemoryOperationImplementations(dependencies: {
             const rawSources = await loaded.notebook.readSourcePointersAsync(
               loaded.notebookRevision
             );
-            const existingRaw = rawSources[evidence.receipt.responseId];
+            const existingRaw = rawSources[replay.value.responseId];
             if (!existingRaw) throw new NotebookError('recovery_required');
             const pointer = decodeSourcePointer({
               ownerScope,
               knowledgeBaseId: loaded.knowledgeBaseId,
               scopeSchemaText: loaded.scopeSchemaText,
-              id: evidence.receipt.responseId,
+              id: replay.value.responseId,
               content: existingRaw,
             });
             return MEMORY_OPERATION_DEFINITIONS['memory.source.register'].outputSchema.parse({
               source: { ...pointer.source, ownerScope, kind: 'document' },
             });
           }
+          const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
+            priorAdmissionRequestId: input.requestId,
+            signal: context.signal,
+          });
           if (evidence.priorSourceAdmission !== null) {
             throw new NotebookError('recovery_required');
           }
@@ -2904,16 +2906,19 @@ export function createUserMemoryOperationImplementations(dependencies: {
           digest: intent.digest,
         };
         const replayPublishedForget = async () => {
-          const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
-            receiptCheck: {
-              commandName: 'knowledge.notebook.delete',
+          const replay = await getCoreStorageClient(dataRoot).findReplay(
+            userTarget(dataRoot, userId),
+            userMemoryStorageOperations.ops.deleteCommit,
+            {
+              userId,
+              caller: context.caller,
               requestId: intent.requestId,
-              scope: { userId, actorId: userId },
+              actor: { kind: 'user', id: userId },
               semanticInput: forgetSemanticInput,
             },
-            signal: context.signal,
-          });
-          if (evidence.receipt.status !== 'match') {
+            { signal: context.signal }
+          );
+          if (!replay) {
             throw new PendingRequestCommandError(
               'recovery_required',
               'The completed Memory forget result is unavailable.',
@@ -2924,7 +2929,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             outcome: 'published',
             ownerScope: intent.ownerScope,
             baseRevision: intent.notebookRevision,
-            notebookRevision: evidence.receipt.responseId,
+            notebookRevision: replay.value.responseId,
             changedPageIds: [intent.pageId],
             receiptRef: {
               operation: 'knowledge.notebook.delete',

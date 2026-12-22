@@ -1,6 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
-import { dirname, join, posix } from 'node:path';
+import { join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -24,8 +23,6 @@ import {
   measureCanonicalFile,
   readCanonicalTextFile,
   removeKnowledgePackageFilesSync,
-  syncCanonicalDirectory,
-  syncCanonicalTreeAsync,
   writePrivateMetadataText,
 } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
@@ -38,7 +35,6 @@ import { registerAppApiRoute } from '../openapi.js';
 import { prepareOperation } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import {
-  IdempotencyKeyConflictError,
   OperationError,
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
@@ -49,6 +45,7 @@ import {
   writeFileAtomic,
 } from '../storage/canonical-write-capacity.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { fileWorkerSyncTree, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   createKnowledgePackageStaging,
@@ -98,7 +95,7 @@ import {
   loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
-  withWorkspaceKnowledgeGate,
+  withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
 
@@ -573,8 +570,15 @@ export async function exportKnowledgePackageOffMain(input: {
   const readRes = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
   let head = readRes.head;
   if (!head) {
-    head = await withWorkspaceKnowledgeGate(dataRoot, workspaceId, async () => {
-      const recheck = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
+    head = await withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async (admission) => {
+      const writeTarget = await workspaceTarget(dataRoot, workspaceId, {
+        access: 'write',
+        signal,
+      });
+      const recheck = await readHeadOffMain(dataRoot, workspaceId, caller, {
+        target: writeTarget,
+        signal,
+      });
       return (
         recheck.head ??
         ensureWorkspaceKnowledgeInitialized(
@@ -582,7 +586,9 @@ export async function exportKnowledgePackageOffMain(input: {
           workspaceId,
           caller,
           recheck.workspaceName,
-          signal
+          signal,
+          admission,
+          writeTarget
         )
       );
     });
@@ -815,30 +821,47 @@ export async function importKnowledgePackageOffMain(input: {
     workspaceId,
     manifestDigest: `sha256:${sha256CanonicalJson(manifest)}`,
   };
-  const receiptScope = { workspaceId, actorId: actor.id };
-
-  return withWorkspaceKnowledgeGate(dataRoot, workspaceId, async () => {
-    const readRes = await readHeadOffMain(dataRoot, workspaceId, caller, {
-      receiptCheck: {
-        commandName: 'knowledge.package.import',
-        requestId,
-        scope: receiptScope,
-        semanticInput,
-      },
+  return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async (admission) => {
+    const writeTarget = await workspaceTarget(dataRoot, workspaceId, {
+      access: 'write',
       signal,
     });
-    if (readRes.receipt.status === 'conflict') {
-      throw new IdempotencyKeyConflictError();
-    }
-    if (readRes.receipt.status === 'match') {
-      if (!readRes.head) throw new NotebookError('recovery_required');
+    const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+    const replay = await getCoreStorageClient(dataRoot).findReplay(
+      writeTarget,
+      knowledgeStorageOperations.ops.packageImportCommit,
+      {
+        workspaceId,
+        caller,
+        requestId,
+        actor,
+        semanticInput,
+      },
+      { signal }
+    );
+    if (replay) {
+      const loadedReplay = await loadNotebookForHead(workspaceRoot, replay.value.head, signal);
+      await loadedReplay.notebook
+        .syncPublishedRefAsync(replay.value.head.notebookCommit)
+        .catch(() => undefined);
+      await loadedReplay.notebook
+        .assertPublishedAncestryAsync(replay.value.notebookRevision)
+        .catch((error) => {
+          throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+            cause: error,
+          });
+        });
       return KnowledgePackageImportResponseSchema.parse({
         workspaceId,
-        knowledgeBaseId: readRes.head.knowledgeBaseId,
-        notebookRevision: readRes.receipt.responseId,
+        knowledgeBaseId: replay.value.head.knowledgeBaseId,
+        notebookRevision: replay.value.notebookRevision,
       });
     }
 
+    const readRes = await readHeadOffMain(dataRoot, workspaceId, caller, {
+      target: writeTarget,
+      signal,
+    });
     const head =
       readRes.head ??
       (await ensureWorkspaceKnowledgeInitialized(
@@ -846,11 +869,12 @@ export async function importKnowledgePackageOffMain(input: {
         workspaceId,
         caller,
         readRes.workspaceName,
-        signal
+        signal,
+        admission,
+        writeTarget
       ));
-    const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
     const knowledgeRoot = join(workspaceRoot, 'knowledge');
-    const loaded = await loadNotebookForHead(workspaceRoot, head);
+    const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
     const knowledgeBaseId = loaded.head.knowledgeBaseId;
 
     const seed = await requireBootstrapSeedOffMain({
@@ -1029,13 +1053,11 @@ export async function importKnowledgePackageOffMain(input: {
         knowledgeBaseId,
         workspaceId,
         Buffer.from(schema, 'utf8'),
-        'text/yaml'
+        'text/yaml',
+        signal
       );
-      await mkdir(dirname(schemaProjectionPath), { recursive: true });
-      writeFileAtomic(schemaProjectionPath, schema);
-      syncCanonicalDirectory(dirname(schemaProjectionPath));
-      writeFileAtomic(configPath, nextConfig);
-      syncCanonicalDirectory(dirname(configPath));
+      await fileWorkerWriteAtomic(schemaProjectionPath, schema, { signal });
+      await fileWorkerWriteAtomic(configPath, nextConfig, { signal });
       stagedDiskWrites = true;
 
       const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -1069,7 +1091,7 @@ export async function importKnowledgePackageOffMain(input: {
         baseRevision: seed.revision,
         candidateRevision,
       });
-      await syncCanonicalTreeAsync(join(knowledgeRoot, 'notebook.git'));
+      await fileWorkerSyncTree(join(knowledgeRoot, 'notebook.git'), signal);
 
       const nextHead: ControlKnowledgeHead = {
         workspaceId,
@@ -1103,10 +1125,6 @@ export async function importKnowledgePackageOffMain(input: {
 
       await recheckAdmission?.();
       await reservation.assertAvailableAsync();
-      const writeTarget = await workspaceTarget(dataRoot, workspaceId, {
-        access: 'write',
-        signal,
-      });
       const committed = await getCoreStorageClient(dataRoot).write(
         writeTarget,
         knowledgeStorageOperations.ops.packageImportCommit,
@@ -1115,6 +1133,7 @@ export async function importKnowledgePackageOffMain(input: {
           caller,
           requestId,
           actor,
+          committedRevision: candidateRevision,
           expectedHead: loaded.head,
           nextHead,
           semanticInput,
@@ -1123,7 +1142,7 @@ export async function importKnowledgePackageOffMain(input: {
         { signal }
       );
       await loaded.notebook
-        .syncPublishedRefAsync(committed.value.notebookRevision)
+        .syncPublishedRefAsync(committed.value.head.notebookCommit)
         .catch(() => undefined);
 
       return KnowledgePackageImportResponseSchema.parse({

@@ -1,4 +1,5 @@
 import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
+import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -7,9 +8,10 @@ import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
 } from '../knowledge/workspace-knowledge-service.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Knowledge: Workspace Notebook, Sources, Proposals, packages, review attention, and self User Memory. */
+/** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, review attention, and self User Memory. */
 export function createKnowledgeModule(services: CoreServices): CoreModule {
   return {
     owner: 'Knowledge',
@@ -28,5 +30,9 @@ export function createKnowledgeModule(services: CoreServices): CoreModule {
       }),
     },
     attention: createKnowledgeReviewAttentionSource(services.dataRoot),
+    search: searchWorkspaceKnowledge(services.dataRoot),
+    stop: async () => {
+      await shutdownFileWorker();
+    },
   };
 }

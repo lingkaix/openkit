@@ -5,7 +5,7 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { prepareNativeCredentialHelper } from '../../tests/support/native-credential-helper.mjs';
-import { buildControlStoreWorker } from './scripts/build-control-store-worker.mjs';
+import { buildControlStoreWorker, buildFileWorker } from './scripts/build-control-store-worker.mjs';
 
 /** Compile the single generic off-Main storage worker once per Vitest invocation. */
 export default async function setup() {
@@ -65,10 +65,16 @@ export default async function setup() {
       logLevel: 'warning',
     }),
     buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker-entry.bundle.mjs')),
+    buildFileWorker(join(root, 'dist', 'storage', 'file-worker-entry.bundle.mjs')),
     build({
       ...options,
       entryPoints: ['src/storage-worker-entry.ts'],
       outfile: join(root, 'dist', 'storage', 'storage-worker-entry.mjs'),
+    }),
+    build({
+      ...options,
+      entryPoints: ['src/storage/file-worker-entry.ts'],
+      outfile: join(root, 'dist', 'storage', 'file-worker-entry.mjs'),
     }),
   ]);
 }
