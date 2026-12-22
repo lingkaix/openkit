@@ -5,42 +5,210 @@ import {
   type EdgeGuard,
   requireNonEmptyId,
   ruleNotWritten,
-  startStateOnly,
 } from './lifecycle-binding.js';
 
 /**
- * What the Host reported about one subject. The database records what Core decided, so only a report
- * can say what is true on the machine.
- *
- * `physicalEpoch` names the running Host that reported. A report of another Epoch is about another
- * machine state and refuses. It is null only where the operation does not carry one yet.
+ * Discriminated authenticated evidence for Volume, Sandbox, and SandboxParticipant lifecycle edges
+ * (CR-HOST-GUARD-1222). Each guard binds the evidence to the exact stored subject, Host store pin,
+ * Epoch, generation, and original intent before allowing a commit.
  */
-export interface HostReport {
-  readonly reports: 'ready' | 'stopped' | 'detached' | 'lost' | 'erased';
-  readonly physicalEpoch: string | null;
+export type HostReport =
+  | {
+      readonly kind: 'volume-attach';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly expectedAttachmentGeneration: number;
+      readonly inspectedClean?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'volume-detach';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly attachmentGeneration: number;
+      readonly sandboxBindingRef: string;
+    }
+  | {
+      readonly kind: 'volume-attached-loss';
+      readonly cause: 'host-fenced';
+      readonly storageRef: string;
+      readonly attachmentGeneration: number;
+      readonly sandboxBindingRef: string;
+    }
+  | {
+      readonly kind: 'volume-attached-loss';
+      readonly cause: 'definite-loss';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly attachmentGeneration: number;
+      readonly sandboxBindingRef: string;
+    }
+  | {
+      readonly kind: 'volume-idle-loss';
+      readonly cause: 'host-fenced';
+      readonly storageRef: string;
+      readonly hostFenceAttested?: true | undefined;
+    }
+  | {
+      readonly kind: 'volume-idle-loss';
+      readonly cause: 'definite-loss';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+    }
+  | {
+      readonly kind: 'volume-erased';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly attachmentGeneration: number;
+      readonly deleteRequestId: string;
+    }
+  | {
+      readonly kind: 'volume-delete-loss';
+      readonly cause: 'host-fenced';
+      readonly storageRef: string;
+      readonly hostFenceAttested?: true | undefined;
+    }
+  | {
+      readonly kind: 'volume-delete-loss';
+      readonly cause: 'deadline-expired';
+      readonly storageRef: string;
+      readonly deleteRequestId: string;
+    }
+  | {
+      readonly kind: 'volume-delete-loss';
+      readonly cause: 'permanent-error-or-mismatch';
+      readonly storageRef: string;
+      readonly physicalEpoch: string;
+      readonly deleteRequestId: string;
+    }
+  | {
+      readonly kind: 'sandbox-ready';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly createRequestId?: string | null | undefined;
+    }
+  | {
+      readonly kind: 'sandbox-stop-intent';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+    }
+  | {
+      readonly kind: 'sandbox-host-loss';
+      readonly targetId: string;
+      readonly physicalEpoch: string;
+    }
+  | {
+      readonly kind: 'sandbox-idle-quiescent';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+      readonly warmAuthorityConfirmed: true;
+    }
+  | {
+      readonly kind: 'sandbox-stop-expired';
+      readonly sandboxRuntimeId: string;
+    }
+  | {
+      readonly kind: 'sandbox-stop-ambiguous';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+    }
+  | {
+      readonly kind: 'sandbox-stopped';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly workspaceCleanupVerified: true;
+    }
+  | {
+      readonly kind: 'sandbox-lost-stopped';
+      readonly sandboxRuntimeId: string;
+      readonly workspaceCleanupVerified: true;
+      readonly proof:
+        | {
+            readonly kind: 'same-epoch-exact';
+            readonly physicalEpoch: string;
+            readonly receiptStoreId: string;
+          }
+        | {
+            readonly kind: 'qualified-replacement';
+            readonly successorPhysicalEpoch: string;
+            readonly receiptStoreId: string;
+            readonly highestCarriedGeneration: number;
+          }
+        | {
+            readonly kind: 'host-fenced';
+          };
+    }
+  | {
+      readonly kind: 'participant-close';
+      readonly sandboxIncarnation: string;
+      readonly participantId: string;
+      readonly closeRef: string;
+    }
+  | {
+      readonly kind: 'participant-dispose';
+      readonly sandboxIncarnation: string;
+      readonly participantId: string;
+      readonly workspaceCleanupVerified: true;
+      readonly proof:
+        | {
+            readonly kind: 'member-stopped';
+            readonly physicalEpoch: string;
+            readonly receiptStoreId: string;
+          }
+        | {
+            readonly kind: 'whole-cover';
+            readonly hostFenced?: true | undefined;
+            readonly physicalEpoch?: string | undefined;
+            readonly receiptStoreId?: string | undefined;
+            readonly highestCarriedGeneration?: number | undefined;
+          }
+        | {
+            readonly kind: 'never-sent-pre-t1';
+            readonly noAuthorizedLaunchProved: true;
+          };
+    };
+
+/** Full subject facts for a Host that is Online, ready, predecessor-fenced, open, and pinned. */
+export interface OnlineHostSubject {
+  readonly targetId: string;
+  readonly deploymentId: string;
+  readonly physicalEpoch: string;
+  readonly receiptStoreId: string;
+  readonly connectionGeneration: number;
+  readonly slotCount: number;
 }
 
-/** Physical Epoch of a Host that is Online, ready, predecessor-fenced, and on an open connection generation. */
-function onlineEpoch(
+/** Reads the full current online Host subject; returns null when Host is offline, reattaching, closed, or unpinned. */
+export function onlineHostSubject(
   tx: StorageReadTx,
   runtimeTargetId: string,
   deploymentId?: string
-): string | null {
+): OnlineHostSubject | null {
   const row = tx.get<{
     readonly deployment_id: string;
     readonly physical_epoch: string | null;
+    readonly receipt_store_id: string | null;
     readonly connection_generation: number;
+    readonly slot_count: number;
   }>(
-    `SELECT deployment_id, physical_epoch, connection_generation
+    `SELECT deployment_id, physical_epoch, receipt_store_id, connection_generation, slot_count
      FROM nanohost_runtime_targets
      WHERE target_id = ?
        AND lifecycle_state = 'Online'
        AND ready = 1
        AND predecessor_fenced = 1
-       AND physical_epoch IS NOT NULL`,
+       AND reattach_pending = 0
+       AND physical_epoch IS NOT NULL
+       AND receipt_store_id IS NOT NULL`,
     runtimeTargetId
   );
-  if (!row || !row.physical_epoch) return null;
+  if (!row || !row.physical_epoch || !row.receipt_store_id) return null;
   if (deploymentId !== undefined && row.deployment_id !== deploymentId) return null;
   const closed = tx.get<{ readonly closedUpToGeneration: number | null }>(
     `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
@@ -56,7 +224,77 @@ function onlineEpoch(
   ) {
     return null;
   }
-  return row.physical_epoch;
+  const fencedEpoch = tx.get(
+    `SELECT 1 FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
+       AND fenced_by_epoch IS NOT NULL
+     LIMIT 1`,
+    row.deployment_id,
+    runtimeTargetId,
+    row.physical_epoch
+  );
+  if (fencedEpoch !== undefined) return null;
+  return {
+    targetId: runtimeTargetId,
+    deploymentId: row.deployment_id,
+    physicalEpoch: row.physical_epoch,
+    receiptStoreId: row.receipt_store_id,
+    connectionGeneration: row.connection_generation,
+    slotCount: row.slot_count,
+  };
+}
+
+function hostLifecycleRow(
+  tx: StorageReadTx,
+  runtimeTargetId: string,
+  deploymentId?: string
+): {
+  readonly deployment_id: string;
+  readonly lifecycle_state: string;
+  readonly physical_epoch: string | null;
+  readonly receipt_store_id: string | null;
+} | null {
+  const row = tx.get<{
+    readonly deployment_id: string;
+    readonly lifecycle_state: string;
+    readonly physical_epoch: string | null;
+    readonly receipt_store_id: string | null;
+  }>(
+    `SELECT deployment_id, lifecycle_state, physical_epoch, receipt_store_id
+     FROM nanohost_runtime_targets
+     WHERE target_id = ?`,
+    runtimeTargetId
+  );
+  if (!row) return null;
+  if (deploymentId !== undefined && row.deployment_id !== deploymentId) return null;
+  return row;
+}
+
+/** Checks exact per-Epoch closure watermark against carried generations for qualified S13 replacement. */
+function epochClosedPastCarriedGeneration(
+  tx: StorageReadTx,
+  deploymentId: string,
+  runtimeTargetId: string,
+  originPhysicalEpoch: string,
+  highestCarriedGeneration: number,
+  observingGeneration: number
+): boolean {
+  if (!Number.isSafeInteger(highestCarriedGeneration) || highestCarriedGeneration < 1) {
+    return false;
+  }
+  const row = tx.get<{ readonly closed_up_to_generation: number }>(
+    `SELECT closed_up_to_generation
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?`,
+    deploymentId,
+    runtimeTargetId,
+    originPhysicalEpoch
+  );
+  if (!row) return false;
+  return (
+    row.closed_up_to_generation >= highestCarriedGeneration &&
+    observingGeneration > row.closed_up_to_generation
+  );
 }
 
 // ===========================================================================
@@ -288,18 +526,75 @@ function targetsHaveInitializedEntry(targetsJson: string): boolean {
   );
 }
 
-function volumeIsMaterialized(row: StoredVolumeRow): boolean {
-  return Boolean(row.host_store_id) || targetsHaveInitializedEntry(row.targets_json);
+function countNonStoppedSandboxesOnHost(tx: StorageReadTx, runtimeTargetId: string): number {
+  return tx.get<{ readonly count: number }>(
+    `SELECT COUNT(*) AS count FROM sandbox_runtime_records
+     WHERE runtime_target_id = ? AND lifecycle_state <> 'stopped'`,
+    runtimeTargetId
+  )!.count;
+}
+
+function hasContributorsForVolume(tx: StorageReadTx, storageRef: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM worker_storage_contributors WHERE storage_ref = ? LIMIT 1`,
+      storageRef
+    ) !== undefined
+  );
+}
+
+function hasAnyNonStoppedSandboxForVolume(tx: StorageReadTx, volume: StoredVolumeRow): boolean {
+  if (heldBySandbox(tx, volume)) return true;
+  if (hasActiveParticipantForVolume(tx, volume.storage_ref)) return true;
+  return (
+    tx.get(
+      `SELECT 1 FROM worker_storage_bindings b
+       JOIN sandbox_runtime_records s ON s.sandbox_binding_ref = b.current_sandbox_binding_ref
+       WHERE b.storage_ref = ? AND s.lifecycle_state <> 'stopped'
+       LIMIT 1`,
+      volume.storage_ref
+    ) !== undefined
+  );
 }
 
 const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch, evidence }) => {
-  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
-  if (epoch === null) return HOST_ONLINE;
-  if (evidence?.reports !== 'ready' || evidence.physicalEpoch !== epoch) {
-    return 'a live online Host Epoch matching the attachment';
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  if (host === null) return HOST_ONLINE;
+  if (
+    evidence?.kind !== 'volume-attach' ||
+    evidence.storageRef !== current.storage_ref ||
+    evidence.physicalEpoch !== host.physicalEpoch ||
+    evidence.receiptStoreId !== host.receiptStoreId ||
+    evidence.expectedAttachmentGeneration !== current.attachment_generation
+  ) {
+    return 'an authenticated online Host attachment subject matching store, Epoch, and generation';
   }
-  if (heldBySandbox(tx, current) || hasActiveParticipantForVolume(tx, current.storage_ref)) {
-    return 'no other Sandbox on the Volume';
+  if (current.host_store_id !== null) {
+    if (current.host_store_id !== host.receiptStoreId) {
+      return 'the Host receipt store that owns this pinned Volume';
+    }
+    if (patch.hostStoreId !== undefined && patch.hostStoreId !== current.host_store_id) {
+      return 'an unchanged host_store_id pin on a pinned Volume';
+    }
+    if (evidence.inspectedClean !== true) {
+      return 'a fresh clean inspection before reusing a pinned Volume';
+    }
+  } else {
+    if (current.attachment_generation !== 0 || targetsHaveInitializedEntry(current.targets_json)) {
+      return 'pristine unpinned Volume history before first pin';
+    }
+    if (patch.hostStoreId !== host.receiptStoreId) {
+      return 'first attachment to pin host_store_id to the authenticated Host receipt store';
+    }
+  }
+  if (patch.attachmentGeneration !== current.attachment_generation + 1) {
+    return 'the exact next attachment generation';
+  }
+  if (hasAnyNonStoppedSandboxForVolume(tx, current)) {
+    return 'no other Sandbox or participant on the Volume';
+  }
+  if (countNonStoppedSandboxesOnHost(tx, current.runtime_target_id) >= host.slotCount) {
+    return 'an available Host slot below configured capacity';
   }
   if (
     typeof patch.currentSandboxBindingRef !== 'string' ||
@@ -314,31 +609,145 @@ const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch, evidence }) 
 };
 
 const volumeMayDetach: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
-  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
-  if (epoch === null) return HOST_ONLINE;
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  if (host === null) return HOST_ONLINE;
+  if (current.host_store_id === null || current.host_store_id !== host.receiptStoreId) {
+    return 'the Host receipt store that owns this pinned Volume';
+  }
   if (!attachedSandboxIsStopped(tx, current)) return 'the attached Sandbox to be stopped';
-  return evidence?.reports === 'detached' && evidence.physicalEpoch === epoch
+  return evidence?.kind === 'volume-detach' &&
+    evidence.storageRef === current.storage_ref &&
+    evidence.physicalEpoch === host.physicalEpoch &&
+    evidence.receiptStoreId === current.host_store_id &&
+    evidence.attachmentGeneration === current.attachment_generation &&
+    evidence.sandboxBindingRef === current.current_sandbox_binding_ref
     ? null
-    : 'a report of the online Host that nothing uses the Volume';
+    : 'a report of the online Host store and Epoch matching the exact attachment that detached';
 };
 
-const volumeMayBeLost: EdgeGuard<'Volume'> = ({ tx, current }) =>
-  attachedSandboxIsStopped(tx, current) ? null : 'the attached Sandbox to be stopped';
-
-const volumeWasMaterialized: EdgeGuard<'Volume'> = ({ current }) =>
-  volumeIsMaterialized(current)
+const volumeMayBeLostAttached: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
+  if (!attachedSandboxIsStopped(tx, current)) return 'the attached Sandbox to be stopped';
+  if (
+    evidence?.kind !== 'volume-attached-loss' ||
+    evidence.storageRef !== current.storage_ref ||
+    evidence.attachmentGeneration !== current.attachment_generation ||
+    evidence.sandboxBindingRef !== current.current_sandbox_binding_ref
+  ) {
+    return 'exact attached Volume loss evidence bound to this attachment';
+  }
+  if (evidence.cause === 'host-fenced') {
+    const host = hostLifecycleRow(tx, current.runtime_target_id, current.deployment_id);
+    return host?.lifecycle_state === 'Fenced'
+      ? null
+      : 'a Fenced Host proving loss of the attached Volume';
+  }
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  return host !== null &&
+    current.host_store_id !== null &&
+    current.host_store_id === host.receiptStoreId &&
+    evidence.physicalEpoch === host.physicalEpoch &&
+    evidence.receiptStoreId === current.host_store_id
     ? null
-    : 'a materialized Volume (uninitialized Volumes delete through V6)';
+    : 'definite loss reported by the pinned online Host store and Epoch';
+};
 
-const volumeWasNeverUsed: EdgeGuard<'Volume'> = ({ current }) =>
-  volumeIsMaterialized(current) ? 'a Volume that no Host initialized' : null;
+const volumeMayBeLostIdle: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
+  if (current.host_store_id === null) {
+    return 'a pinned Volume (unpinned Volumes delete through V6)';
+  }
+  if (evidence?.kind !== 'volume-idle-loss' || evidence.storageRef !== current.storage_ref) {
+    return 'idle Volume loss evidence bound to this Volume';
+  }
+  if (evidence.cause === 'host-fenced') {
+    const host = hostLifecycleRow(tx, current.runtime_target_id, current.deployment_id);
+    return host?.lifecycle_state === 'Fenced' || evidence.hostFenceAttested === true
+      ? null
+      : 'a Fenced Host proving loss of the pinned Volume';
+  }
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  return host !== null &&
+    current.host_store_id === host.receiptStoreId &&
+    evidence.physicalEpoch === host.physicalEpoch &&
+    evidence.receiptStoreId === current.host_store_id
+    ? null
+    : 'definite loss reported by the pinned online Host store and Epoch';
+};
+
+const volumeMayEnterDeleting: EdgeGuard<'Volume'> = ({ tx, current, patch }) => {
+  if (current.host_store_id === null) {
+    return 'a pinned Volume with a recorded host_store_id (unpinned Volumes delete through V6)';
+  }
+  if (hasAnyNonStoppedSandboxForVolume(tx, current)) {
+    return 'no live Sandbox or participant referencing the Volume';
+  }
+  if (
+    typeof patch.deleteRequestId !== 'string' ||
+    patch.deleteRequestId.length === 0 ||
+    typeof patch.deleteDeadlineAt !== 'string' ||
+    patch.deleteDeadlineAt.length === 0
+  ) {
+    return 'an original delete request id and bounded delete deadline';
+  }
+  return null;
+};
+
+const volumeWasNeverUsed: EdgeGuard<'Volume'> = ({ tx, current }) => {
+  if (
+    current.host_store_id !== null ||
+    current.attachment_generation !== 0 ||
+    targetsHaveInitializedEntry(current.targets_json) ||
+    hasContributorsForVolume(tx, current.storage_ref) ||
+    hasAnyNonStoppedSandboxForVolume(tx, current)
+  ) {
+    return 'a pristine Volume that was never pinned, attached, or initialized';
+  }
+  return null;
+};
 
 const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
-  const epoch = onlineEpoch(tx, current.runtime_target_id, current.deployment_id);
-  if (epoch === null) return HOST_ONLINE;
-  return evidence?.reports === 'erased' && evidence.physicalEpoch === epoch
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  if (host === null) return HOST_ONLINE;
+  if (current.host_store_id === null || current.host_store_id !== host.receiptStoreId) {
+    return 'the pinned Host receipt store that owns this Volume';
+  }
+  if (current.delete_request_id === null) {
+    return 'an original committed delete request id on the Deleting Volume';
+  }
+  return evidence?.kind === 'volume-erased' &&
+    evidence.storageRef === current.storage_ref &&
+    evidence.physicalEpoch === host.physicalEpoch &&
+    evidence.receiptStoreId === current.host_store_id &&
+    evidence.attachmentGeneration === current.attachment_generation &&
+    evidence.deleteRequestId === current.delete_request_id
     ? null
-    : 'a report of the online Host Epoch that the Volume is erased';
+    : 'an authenticated erasure report matching the pinned Host store, Epoch, Volume, generation, and delete request';
+};
+
+const volumeDeleteLost: EdgeGuard<'Volume'> = ({ tx, current, evidence, at }) => {
+  if (evidence?.kind !== 'volume-delete-loss' || evidence.storageRef !== current.storage_ref) {
+    return 'a qualified V8 delete-loss trigger bound to this Volume';
+  }
+  if (evidence.cause === 'host-fenced') {
+    const host = hostLifecycleRow(tx, current.runtime_target_id, current.deployment_id);
+    return host?.lifecycle_state === 'Fenced' || evidence.hostFenceAttested === true
+      ? null
+      : 'a Fenced Host proving permanent cleanup loss';
+  }
+  if (evidence.cause === 'deadline-expired') {
+    return current.delete_request_id !== null &&
+      evidence.deleteRequestId === current.delete_request_id &&
+      current.delete_deadline_at !== null &&
+      Date.parse(at) >= Date.parse(current.delete_deadline_at)
+      ? null
+      : 'an elapsed delete deadline for the original delete request';
+  }
+  const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
+  return host !== null &&
+    current.delete_request_id !== null &&
+    evidence.deleteRequestId === current.delete_request_id &&
+    evidence.physicalEpoch === host.physicalEpoch
+    ? null
+    : 'a permanent wipe error or definite mismatch reported by the online Host Epoch';
 };
 
 export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
@@ -368,12 +777,12 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
   guards: {
     V1: volumeMayAttach,
     V2: volumeMayDetach,
-    V3: volumeMayBeLost,
-    V4: startStateOnly,
-    V5: volumeWasMaterialized,
+    V3: volumeMayBeLostAttached,
+    V4: volumeMayBeLostIdle,
+    V5: volumeMayEnterDeleting,
     V6: volumeWasNeverUsed,
     V7: volumeIsErased,
-    V8: startStateOnly,
+    V8: volumeDeleteLost,
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Ready') {
@@ -443,6 +852,19 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
         'Volume',
         'terminal_state_immutable',
         `Volume in terminal state ${currentState} is immutable.`,
+        edgeId
+      );
+    }
+    if (
+      current.host_store_id !== null &&
+      patch.hostStoreId !== undefined &&
+      patch.hostStoreId !== current.host_store_id
+    ) {
+      throw new LifecycleGateError(
+        'Execution',
+        'Volume',
+        'state_mismatch',
+        'Volume host_store_id pin is immutable once assigned.',
         edgeId
       );
     }
@@ -542,18 +964,33 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
         `Volume in terminal state ${currentState} cannot accept fact updates.`
       );
     }
-    if (
-      patch.targetsJson !== undefined &&
-      targetsHaveInitializedEntry(patch.targetsJson) &&
-      !targetsHaveInitializedEntry(current.targets_json) &&
-      onlineEpoch(readTx, current.runtime_target_id, current.deployment_id) === null
-    ) {
+    if (patch.hostStoreId !== undefined && patch.hostStoreId !== current.host_store_id) {
       throw new LifecycleGateError(
         'Execution',
         'Volume',
         'state_mismatch',
-        'Volume target initialization requires an online Host.'
+        'Volume host_store_id cannot be changed by a fact update.'
       );
+    }
+    if (
+      patch.targetsJson !== undefined &&
+      targetsHaveInitializedEntry(patch.targetsJson) &&
+      !targetsHaveInitializedEntry(current.targets_json)
+    ) {
+      const host = onlineHostSubject(readTx, current.runtime_target_id, current.deployment_id);
+      if (
+        current.state !== 'attached' ||
+        host === null ||
+        current.host_store_id === null ||
+        current.host_store_id !== host.receiptStoreId
+      ) {
+        throw new LifecycleGateError(
+          'Execution',
+          'Volume',
+          'state_mismatch',
+          'Volume target initialization requires an attached Volume pinned to the current online Host store.'
+        );
+      }
     }
     return {
       permits: [{ table: 'worker_storage_bindings', action: 'UPDATE' }],
@@ -705,8 +1142,7 @@ const SELECT_STORED_SANDBOX_COLUMNS = `
   s.delete_repeat_count, s.delete_next_repeat_at, s.idle_expires_at,
   (SELECT COUNT(*) FROM sandbox_participants p
    WHERE p.sandbox_incarnation = s.sandbox_runtime_id
-     AND p.state IN ('claimed', 'closing')
-     AND p.turn_occupied = 1) AS occupied_participant_count
+     AND p.state IN ('claimed', 'closing')) AS occupied_participant_count
 `;
 
 function decodeSandboxStateStrict(
@@ -768,8 +1204,12 @@ function encodeSandboxSqlState(state: string, edgeId?: LifecycleEdgeId): Sandbox
   }
 }
 
-function sandboxHostIsOnline(tx: StorageReadTx, sandbox: StoredSandboxRow): boolean {
-  return onlineEpoch(tx, sandbox.runtime_target_id) !== null;
+function sandboxHostIsOnlineOnOrigin(
+  tx: StorageReadTx,
+  sandbox: StoredSandboxRow
+): OnlineHostSubject | null {
+  const host = onlineHostSubject(tx, sandbox.runtime_target_id);
+  return host !== null && host.physicalEpoch === sandbox.origin_physical_epoch ? host : null;
 }
 
 /** Members that have not left, by state. */
@@ -782,21 +1222,110 @@ function openMembers(tx: StorageReadTx, sandboxId: string, state?: SandboxPartic
   )!.count;
 }
 
-/** The report comes from the Epoch that created this Sandbox, and that Epoch is still online. */
-const reportedByItsEpoch =
-  (reports: 'ready' | 'stopped'): EdgeGuard<'Sandbox'> =>
-  ({ tx, current, evidence }) =>
-    onlineEpoch(tx, current.runtime_target_id) === current.origin_physical_epoch &&
-    evidence?.reports === reports &&
-    evidence.physicalEpoch === current.origin_physical_epoch
-      ? null
-      : `a report of its own Host Epoch that the Sandbox is ${reports}`;
-
-const sandboxHostOnline: EdgeGuard<'Sandbox'> = ({ tx, current }) =>
-  sandboxHostIsOnline(tx, current) ? null : HOST_ONLINE;
+function sandboxHostLossConfirmed(
+  tx: StorageReadTx,
+  current: StoredSandboxRow,
+  evidence: HostReport | undefined
+): boolean {
+  const host = hostLifecycleRow(tx, current.runtime_target_id);
+  if (!host) return false;
+  if (host.lifecycle_state === 'Unreachable' || host.lifecycle_state === 'Fenced') {
+    return true;
+  }
+  return (
+    evidence?.kind === 'sandbox-host-loss' &&
+    evidence.targetId === current.runtime_target_id &&
+    evidence.physicalEpoch === current.origin_physical_epoch &&
+    host.physical_epoch === current.origin_physical_epoch
+  );
+}
 
 const sandboxIsEmpty: EdgeGuard<'Sandbox'> = ({ tx, current }) =>
   openMembers(tx, current.sandbox_runtime_id) === 0 ? null : 'no member in the Sandbox';
+
+const sandboxReadyGuard: EdgeGuard<'Sandbox'> = ({ tx, current, evidence, at }) => {
+  const host = sandboxHostIsOnlineOnOrigin(tx, current);
+  if (host === null) return 'its own online Host Epoch';
+  if (
+    evidence?.kind !== 'sandbox-ready' ||
+    evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
+    evidence.physicalEpoch !== current.origin_physical_epoch ||
+    evidence.receiptStoreId !== host.receiptStoreId
+  ) {
+    return 'a ready report from its own Host store and Epoch for this Sandbox';
+  }
+  if (
+    current.create_request_id !== null &&
+    evidence.createRequestId !== current.create_request_id
+  ) {
+    return 'the original Create request identity for this Sandbox';
+  }
+  if (openMembers(tx, current.sandbox_runtime_id) !== 0) {
+    return 'a clean empty census before Ready';
+  }
+  if (
+    current.alloc_deadline_at !== null &&
+    Date.parse(at) > Date.parse(current.alloc_deadline_at)
+  ) {
+    return 'a live allocation deadline before Ready';
+  }
+  return null;
+};
+
+const sandboxStoppedGuard: EdgeGuard<'Sandbox'> = ({ tx, current, evidence }) => {
+  const host = sandboxHostIsOnlineOnOrigin(tx, current);
+  if (host === null) return 'its own online Host Epoch';
+  if (openMembers(tx, current.sandbox_runtime_id) !== 0) {
+    return 'all participants Disposed before Sandbox Stopped';
+  }
+  return evidence?.kind === 'sandbox-stopped' &&
+    evidence.sandboxRuntimeId === current.sandbox_runtime_id &&
+    evidence.physicalEpoch === current.origin_physical_epoch &&
+    evidence.receiptStoreId === host.receiptStoreId &&
+    evidence.workspaceCleanupVerified === true
+    ? null
+    : 'an authenticated StoppedAck from its own Host store and Epoch with verified Workspace cleanup';
+};
+
+const sandboxLostToStoppedGuard: EdgeGuard<'Sandbox'> = ({ tx, current, evidence }) => {
+  if (openMembers(tx, current.sandbox_runtime_id) !== 0) {
+    return 'all participants Disposed before Lost Sandbox release';
+  }
+  if (
+    evidence?.kind !== 'sandbox-lost-stopped' ||
+    evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
+    evidence.workspaceCleanupVerified !== true
+  ) {
+    return 'verified Workspace cleanup and a qualified S13 physical release proof';
+  }
+  const { proof } = evidence;
+  if (proof.kind === 'host-fenced') {
+    const host = hostLifecycleRow(tx, current.runtime_target_id);
+    return host?.lifecycle_state === 'Fenced' ? null : 'a terminally Fenced Host for S13 release';
+  }
+  const host = onlineHostSubject(tx, current.runtime_target_id);
+  if (host === null) return HOST_ONLINE;
+  if (proof.kind === 'same-epoch-exact') {
+    return host.physicalEpoch === current.origin_physical_epoch &&
+      proof.physicalEpoch === current.origin_physical_epoch &&
+      proof.receiptStoreId === host.receiptStoreId
+      ? null
+      : 'an exact same-Epoch stop proof from the pinned online Host store';
+  }
+  return host.physicalEpoch !== current.origin_physical_epoch &&
+    proof.successorPhysicalEpoch === host.physicalEpoch &&
+    proof.receiptStoreId === host.receiptStoreId &&
+    epochClosedPastCarriedGeneration(
+      tx,
+      host.deploymentId,
+      current.runtime_target_id,
+      current.origin_physical_epoch,
+      proof.highestCarriedGeneration,
+      host.connectionGeneration
+    )
+    ? null
+    : 'a qualified successor Epoch whose predecessor closed past every carried effect generation';
+};
 
 export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
   object: 'Sandbox',
@@ -826,28 +1355,98 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
   decodeState: (row, edgeId) => decodeSandboxStateStrict(row, edgeId),
   decodeVersion: (row) => row.membership_revision,
   guards: {
-    S1: reportedByItsEpoch('ready'),
-    S2: sandboxHostOnline,
-    S3: startStateOnly,
-    S4: sandboxIsEmpty,
+    S1: sandboxReadyGuard,
+    S2: ({ tx, current, patch, evidence }) =>
+      sandboxHostIsOnlineOnOrigin(tx, current) === null
+        ? 'its own online Host Epoch'
+        : evidence?.kind !== 'sandbox-stop-intent' ||
+            evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
+            evidence.physicalEpoch !== current.origin_physical_epoch ||
+            typeof patch.stopDeadlineAt !== 'string' ||
+            patch.stopDeadlineAt.length === 0
+          ? 'a stop intent with bounded deadline on its own Host Epoch'
+          : null,
+    S3: ({ tx, current, evidence }) =>
+      sandboxHostLossConfirmed(tx, current, evidence)
+        ? null
+        : 'Host loss or fence for this Sandbox Epoch',
+    S4: ({ tx, current }) =>
+      sandboxHostIsOnlineOnOrigin(tx, current) === null
+        ? 'its own online Host Epoch'
+        : current.whole_retirement_pinned !== 0 || current.drain_state !== 'accepting'
+          ? 'an accepting untainted Sandbox'
+          : sandboxIsEmpty({ tx, current, patch: { updatedAt: '' }, evidence: undefined, at: '' }),
     // The last member is already closing; its end follows in the same transaction.
-    S5: ({ tx, current }) =>
-      !sandboxHostIsOnline(tx, current)
-        ? HOST_ONLINE
+    S5: ({ tx, current, evidence }) =>
+      sandboxHostIsOnlineOnOrigin(tx, current) === null
+        ? 'its own online Host Epoch'
         : openMembers(tx, current.sandbox_runtime_id, 'claimed') > 0 ||
-            openMembers(tx, current.sandbox_runtime_id) > 1
-          ? 'no other member in the Sandbox'
-          : current.whole_retirement_pinned
+            openMembers(tx, current.sandbox_runtime_id) !== 1
+          ? 'exact last Closing member in the Sandbox'
+          : current.whole_retirement_pinned !== 0 || current.drain_state !== 'accepting'
             ? 'a Sandbox that is not being retired'
+            : evidence?.kind === 'sandbox-idle-quiescent' &&
+                evidence.sandboxRuntimeId === current.sandbox_runtime_id &&
+                evidence.physicalEpoch === current.origin_physical_epoch &&
+                evidence.warmAuthorityConfirmed === true
+              ? null
+              : 'confirmed guest quiescence and continuing warm authority on its own Host Epoch',
+    S6: ({ tx, current, patch }) =>
+      sandboxHostIsOnlineOnOrigin(tx, current) === null
+        ? 'its own online Host Epoch'
+        : openMembers(tx, current.sandbox_runtime_id) !== 0
+          ? 'no member in the Sandbox'
+          : typeof patch.stopDeadlineAt !== 'string' || patch.stopDeadlineAt.length === 0
+            ? 'a bounded stop deadline'
             : null,
-    S6: (input) => sandboxHostOnline(input) ?? sandboxIsEmpty(input),
-    S7: sandboxHostOnline,
-    S8: startStateOnly,
-    S9: startStateOnly,
-    S10: startStateOnly,
+    S7: ({ tx, current, patch }) => {
+      const host = hostLifecycleRow(tx, current.runtime_target_id);
+      if (
+        !host ||
+        host.lifecycle_state !== 'Online' ||
+        host.physical_epoch !== current.origin_physical_epoch
+      ) {
+        return 'its own Online Host Epoch (including pre-reattach boot survivor drain)';
+      }
+      if (typeof patch.stopDeadlineAt !== 'string' || patch.stopDeadlineAt.length === 0) {
+        return 'a bounded stop deadline';
+      }
+      return patch.wholeRetirementPinned === 1 || current.whole_retirement_pinned === 1
+        ? null
+        : 'pinned whole withdrawal before Stopping an InUse Sandbox';
+    },
+    S8: ({ tx, current, evidence }) =>
+      sandboxHostLossConfirmed(tx, current, evidence)
+        ? null
+        : 'Host loss or fence for this Sandbox Epoch',
+    S9: ({ tx, current, evidence }) =>
+      !sandboxHostLossConfirmed(tx, current, evidence)
+        ? 'Host loss or fence for this Sandbox Epoch'
+        : openMembers(tx, current.sandbox_runtime_id, 'claimed') > 0
+          ? 'all Claimed participants moved to Closing in the same transaction'
+          : null,
+    S10: ({ tx, current, evidence, at }) => {
+      if (sandboxHostLossConfirmed(tx, current, evidence)) return null;
+      if (
+        evidence?.kind === 'sandbox-stop-expired' &&
+        evidence.sandboxRuntimeId === current.sandbox_runtime_id &&
+        current.stop_deadline_at !== null &&
+        Date.parse(at) >= Date.parse(current.stop_deadline_at)
+      ) {
+        return null;
+      }
+      if (
+        evidence?.kind === 'sandbox-stop-ambiguous' &&
+        evidence.sandboxRuntimeId === current.sandbox_runtime_id &&
+        evidence.physicalEpoch === current.origin_physical_epoch
+      ) {
+        return null;
+      }
+      return 'Host loss, elapsed stop deadline, or ambiguous stop evidence on this Sandbox';
+    },
     S11: ruleNotWritten,
-    S12: (input) => reportedByItsEpoch('stopped')(input) ?? sandboxIsEmpty(input),
-    S13: ruleNotWritten,
+    S12: sandboxStoppedGuard,
+    S13: sandboxLostToStoppedGuard,
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Allocating') {
@@ -1281,7 +1880,21 @@ export const SANDBOX_PARTICIPANT_BINDING: DeclarativeLifecycleBinding<'SandboxPa
   decodeState: (row, edgeId) => decodeParticipantStateStrict(row, edgeId),
   decodeVersion: (row) => row.harness_sequence,
   guards: {
-    J1: startStateOnly,
+    J1: ({ tx, current, evidence }) => {
+      const sandbox = tx.get<{ readonly lifecycle_state: SandboxSqlState }>(
+        `SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`,
+        current.sandbox_incarnation
+      );
+      if (!sandbox || sandbox.lifecycle_state === 'stopped') {
+        return 'a non-Stopped parent Sandbox';
+      }
+      return evidence?.kind === 'participant-close' &&
+        evidence.sandboxIncarnation === current.sandbox_incarnation &&
+        evidence.participantId === current.participant_id &&
+        evidence.closeRef.trim().length > 0
+        ? null
+        : 'a pinned participant close reference matching this member';
+    },
     J2: ({ tx, current, evidence }) => {
       const sandbox = tx.get<{
         readonly runtime_target_id: string;
@@ -1294,22 +1907,63 @@ export const SANDBOX_PARTICIPANT_BINDING: DeclarativeLifecycleBinding<'SandboxPa
         current.sandbox_incarnation
       );
       if (!sandbox) return 'the parent Sandbox record';
-      if (evidence?.reports === 'stopped') {
-        const epoch = onlineEpoch(tx, sandbox.runtime_target_id);
-        return epoch !== null &&
-          epoch === sandbox.origin_physical_epoch &&
-          evidence.physicalEpoch === sandbox.origin_physical_epoch
-          ? null
-          : 'a stop report from the online Host Epoch that owns the Sandbox';
+      if (
+        evidence?.kind !== 'participant-dispose' ||
+        evidence.sandboxIncarnation !== current.sandbox_incarnation ||
+        evidence.participantId !== current.participant_id ||
+        evidence.workspaceCleanupVerified !== true
+      ) {
+        return 'verified Workspace cleanup and a positive J2 disposal proof for this participant';
       }
-      if (evidence?.reports === 'lost') {
-        return sandbox.lifecycle_state === 'lost' ||
-          sandbox.lifecycle_state === 'stopped' ||
-          onlineEpoch(tx, sandbox.runtime_target_id) === null
+      const { proof } = evidence;
+      if (proof.kind === 'never-sent-pre-t1') {
+        return proof.noAuthorizedLaunchProved === true
           ? null
-          : 'a lost or stopped parent Sandbox or an unavailable Host';
+          : 'proved unused pre-T1 placement exclusion';
       }
-      return 'a report that the member has stopped or its Host is lost';
+      if (proof.kind === 'member-stopped') {
+        const host = onlineHostSubject(tx, sandbox.runtime_target_id);
+        return host !== null &&
+          host.physicalEpoch === sandbox.origin_physical_epoch &&
+          proof.physicalEpoch === sandbox.origin_physical_epoch &&
+          proof.receiptStoreId === host.receiptStoreId
+          ? null
+          : 'an attributed member stop from the pinned online Host store and Epoch';
+      }
+      // proof.kind === 'whole-cover'
+      if (sandbox.lifecycle_state === 'stopped') return null;
+      if (sandbox.lifecycle_state === 'lost') {
+        if (proof.hostFenced === true) {
+          const host = hostLifecycleRow(tx, sandbox.runtime_target_id);
+          return host?.lifecycle_state === 'Fenced' ? null : 'a Fenced Host whole cover';
+        }
+        const host = onlineHostSubject(tx, sandbox.runtime_target_id);
+        if (host === null) return 'an online Host or Fenced Host proving whole-Sandbox cover';
+        if (
+          proof.physicalEpoch === sandbox.origin_physical_epoch &&
+          host.physicalEpoch === sandbox.origin_physical_epoch &&
+          proof.receiptStoreId === host.receiptStoreId
+        ) {
+          return null;
+        }
+        if (
+          proof.physicalEpoch === host.physicalEpoch &&
+          host.physicalEpoch !== sandbox.origin_physical_epoch &&
+          proof.receiptStoreId === host.receiptStoreId &&
+          proof.highestCarriedGeneration !== undefined &&
+          epochClosedPastCarriedGeneration(
+            tx,
+            host.deploymentId,
+            sandbox.runtime_target_id,
+            sandbox.origin_physical_epoch,
+            proof.highestCarriedGeneration,
+            host.connectionGeneration
+          )
+        ) {
+          return null;
+        }
+      }
+      return 'a Stopped parent Sandbox or qualified whole-Sandbox release cover';
     },
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {

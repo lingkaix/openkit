@@ -11,10 +11,19 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import {
+  hostReadinessSequenceKey,
+  isKnownUnfencedPhysicalEpoch,
+  maxHostReadinessSequence,
+} from '../storage/lifecycle-bindings-hosts.js';
+import {
   type LifecycleEffect,
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import {
+  hostLossExecutionEffectsInTx,
+  quarantineHostExecutionChildrenInTx,
+} from '../storage/worker-storage-binding-storage-ops.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 
 export type HostLifecycleState = 'Online' | 'Unreachable' | 'Fenced';
@@ -40,7 +49,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       freshEmpty: z.boolean(),
       physicalEpoch: NanoHostPhysicalEpochSchema,
       receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
-      hostSequence: z.number().int().positive().safe().optional(),
+      hostSequence: z.number().int().positive().safe(),
       slotCount: z.union([z.literal(1), z.literal(2)]).optional(),
       liveSandboxes: z.array(id).optional(),
       liveMounts: z.array(id).optional(),
@@ -60,7 +69,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('lease-expired'),
       targetId: id,
-      expectedPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
+      expectedPhysicalEpoch: NanoHostPhysicalEpochSchema,
       ...observed,
     })
     .strict(),
@@ -197,8 +206,8 @@ export interface UpsertNanoHostRuntimeTargetInput {
   readonly receiptStoreId: string;
   /** Observation timestamp. */
   readonly observedAt: string;
-  /** Optional Host-reported monotonic readiness sequence. */
-  readonly hostSequence?: number | undefined;
+  /** Required Host-reported strictly monotonic readiness sequence per store and boot Epoch. */
+  readonly hostSequence: number;
   /** Optional capacity carried with this readiness observation. */
   readonly slotCount?: 1 | 2 | undefined;
   /** Optional Host-reported live Sandbox locators for reattach reconciliation. */
@@ -430,8 +439,12 @@ function hostMutationEffects(
           ),
         },
       ];
-    case 'ready':
+    case 'ready': {
       if (!existing || existing.lifecycle_state === 'Fenced') return [];
+      const bootChanged =
+        existing.lifecycle_state === 'Online' &&
+        existing.physical_epoch !== null &&
+        existing.physical_epoch !== input.physicalEpoch;
       return [
         {
           object: 'Host',
@@ -442,24 +455,22 @@ function hostMutationEffects(
             existing.connection_generation
           ),
         },
+        ...(bootChanged ? hostLossExecutionEffectsInTx(ctx.tx, input.targetId, 'host-loss') : []),
       ];
+    }
     case 'close': {
       if (!existing || existing.lifecycle_state === 'Fenced') return [];
-      const closesCurrent = input.closedGeneration === existing.connection_generation;
-      const movesToUnreachable =
-        closesCurrent &&
-        input.authoritativeGeneration === null &&
-        existing.lifecycle_state === 'Online';
+      // Ordinary disconnect revokes placement (ready=0, reattachPending=1) without inventing H1 Host loss.
       return [
         {
           object: 'Host',
           subjectKey,
-          endsIn: [movesToUnreachable ? 'Unreachable' : existing.lifecycle_state],
+          endsIn: [existing.lifecycle_state],
           expectedVersion: hostVersionToken(
             existing.lifecycle_state,
             existing.connection_generation
           ),
-          optional: !movesToUnreachable,
+          optional: true,
         },
       ];
     }
@@ -467,8 +478,7 @@ function hostMutationEffects(
       if (
         !existing ||
         existing.lifecycle_state !== 'Online' ||
-        (input.expectedPhysicalEpoch !== undefined &&
-          existing.physical_epoch !== input.expectedPhysicalEpoch)
+        existing.physical_epoch !== input.expectedPhysicalEpoch
       ) {
         return [];
       }
@@ -479,6 +489,7 @@ function hostMutationEffects(
           endsIn: ['Unreachable'],
           expectedVersion: hostVersionToken('Online', existing.connection_generation),
         },
+        ...hostLossExecutionEffectsInTx(ctx.tx, input.targetId, 'host-loss'),
       ];
     case 'fence':
       if (!existing) return [];
@@ -495,6 +506,7 @@ function hostMutationEffects(
             existing.connection_generation
           ),
         },
+        ...hostLossExecutionEffectsInTx(ctx.tx, input.targetId, 'host-fence'),
       ];
   }
 }
@@ -619,6 +631,14 @@ function mutateHostRuntimeTargetInTx(
   if (input.kind === 'fence') {
     if (existing.lifecycle_state === 'Fenced') return;
     const edgeId = existing.lifecycle_state === 'Online' ? ('H3' as const) : ('H4' as const);
+    const fenceKeyPrefix = `host-fence:${input.targetId}:${existing.connection_generation}`;
+    quarantineHostExecutionChildrenInTx(tx, readTx, {
+      targetId: input.targetId,
+      physicalEpoch: existing.physical_epoch,
+      kind: 'host-fence',
+      originalKeyPrefix: fenceKeyPrefix,
+      observedAt: input.observedAt,
+    });
     runLifecycleTransition(tx, {
       object: 'Host',
       ownerModule: 'Hosts',
@@ -628,6 +648,7 @@ function mutateHostRuntimeTargetInTx(
       originalKey: `host-fence:${input.targetId}`,
       recordOriginalCommit: false,
       evidence: {
+        kind: 'host-fence',
         physicalIsolationAttested: input.physicalIsolationAttested,
         credentialRotationAttested: input.credentialRotationAttested,
       },
@@ -653,19 +674,31 @@ function mutateHostRuntimeTargetInTx(
   if (input.kind === 'lease-expired') {
     if (
       existing.lifecycle_state !== 'Online' ||
-      (input.expectedPhysicalEpoch !== undefined &&
-        existing.physical_epoch !== input.expectedPhysicalEpoch)
+      existing.physical_epoch !== input.expectedPhysicalEpoch
     ) {
       return;
     }
+    const lossKeyPrefix = `host-lease-expired:${input.targetId}:${existing.connection_generation}:${input.observedAt}`;
+    quarantineHostExecutionChildrenInTx(tx, readTx, {
+      targetId: input.targetId,
+      physicalEpoch: existing.physical_epoch,
+      kind: 'host-loss',
+      originalKeyPrefix: lossKeyPrefix,
+      observedAt: input.observedAt,
+    });
     runLifecycleTransition(tx, {
       object: 'Host',
       ownerModule: 'Hosts',
       edgeId: 'H1',
       subjectKey,
       expectedVersion: hostVersionToken('Online', existing.connection_generation),
-      originalKey: `host-lease-expired:${input.targetId}:${existing.connection_generation}:${input.observedAt}`,
+      originalKey: lossKeyPrefix,
       recordOriginalCommit: false,
+      evidence: {
+        kind: 'host-loss',
+        cause: 'lease-expired',
+        expectedPhysicalEpoch: input.expectedPhysicalEpoch,
+      },
       decide: () => ({
         authorized: true,
         patch: {
@@ -690,8 +723,12 @@ function mutateHostRuntimeTargetInTx(
       refuseRuntimeTarget('close-generation-overflow');
     }
     if (input.closedGeneration > 0) {
-      // Persist the closure floor even when closing before any physical Epoch was reported.
-      const closureEpochKey = existing.physical_epoch ?? '__pre_epoch_closure__';
+      // Advance a physical Epoch's closure watermark only when this generation was actually Ready on it;
+      // pre-Ready staged closes record the generation floor without fabricating Epoch closure for S13.
+      const closureEpochKey =
+        existing.ready === 1 && existing.physical_epoch !== null
+          ? existing.physical_epoch
+          : '__pre_epoch_closure__';
       tx.run(
         `INSERT INTO nanohost_physical_epochs (
            deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
@@ -709,33 +746,11 @@ function mutateHostRuntimeTargetInTx(
       input.authoritativeGeneration === existing.connection_generation ||
       (closesCurrent && input.authoritativeGeneration === null);
     if (!closesCurrent && !provesPredecessorFenced) return;
-    if (
+    const keepEpochForReattach =
       closesCurrent &&
       input.authoritativeGeneration === null &&
-      existing.lifecycle_state === 'Online'
-    ) {
-      runLifecycleTransition(tx, {
-        object: 'Host',
-        ownerModule: 'Hosts',
-        edgeId: 'H1',
-        subjectKey,
-        expectedVersion: hostVersionToken('Online', existing.connection_generation),
-        originalKey: `host-close:${input.targetId}:${input.closedGeneration}:${input.observedAt}`,
-        recordOriginalCommit: false,
-        decide: () => ({
-          authorized: true,
-          patch: {
-            predecessorFenced: existing.predecessor_fenced === 1 || provesPredecessorFenced,
-            ready: false,
-            freshEmpty: false,
-            physicalEpoch: null,
-            observedAt: input.observedAt,
-            reattachPending: false,
-          },
-        }),
-      });
-      return;
-    }
+      existing.lifecycle_state === 'Online' &&
+      existing.physical_epoch !== null;
     runObjectFactWrite(tx, {
       kind: 'fact',
       object: 'Host',
@@ -752,8 +767,8 @@ function mutateHostRuntimeTargetInTx(
             ? {
                 ready: false,
                 freshEmpty: false,
-                physicalEpoch: null,
-                reattachPending: false,
+                physicalEpoch: keepEpochForReattach ? existing.physical_epoch : null,
+                reattachPending: keepEpochForReattach,
               }
             : {}),
           observedAt: input.observedAt,
@@ -794,82 +809,100 @@ function mutateHostRuntimeTargetInTx(
   if (existing.ready === 1 && existing.physical_epoch !== input.physicalEpoch) {
     refuseRuntimeTarget('ready-epoch-changed-while-ready');
   }
-  const sameEpoch = existing.physical_epoch === input.physicalEpoch;
+  const sameEpoch =
+    existing.physical_epoch === input.physicalEpoch ||
+    (existing.lifecycle_state === 'Unreachable' &&
+      isKnownUnfencedPhysicalEpoch(
+        readTx,
+        existing.deployment_id,
+        existing.target_id,
+        input.physicalEpoch
+      ));
   if (!isNanoHostReadyObservation(input, sameEpoch)) {
     refuseRuntimeTarget('ready-observation-invalid');
   }
-  const sequencePrefix = `host-readiness-seq:${input.targetId}:${input.physicalEpoch}:`;
-  if (input.hostSequence !== undefined) {
-    const last = readTx.get<{ readonly originalKey: string }>(
-      `SELECT original_key AS originalKey
-       FROM lifecycle_original_commits
-       WHERE original_key BETWEEN ? AND ?
-       ORDER BY length(original_key) DESC, original_key DESC
-       LIMIT 1`,
-      `${sequencePrefix}1`,
-      `${sequencePrefix}:`
-    );
-    const watermark = last ? Number(last.originalKey.slice(sequencePrefix.length)) : 0;
-    if (!Number.isSafeInteger(watermark) || input.hostSequence <= watermark) {
-      refuseRuntimeTarget('ready-stale-host-sequence', 'nanohost_stale_host_sequence');
-    }
-  }
-
-  tx.run(
-    `INSERT OR IGNORE INTO nanohost_physical_epochs (
-       deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
-     ) VALUES (?, ?, ?, 0)`,
-    existing.deployment_id,
-    existing.target_id,
+  const watermark = maxHostReadinessSequence(
+    readTx,
+    input.targetId,
+    input.receiptStoreId,
     input.physicalEpoch
   );
+  if (input.hostSequence <= watermark) {
+    refuseRuntimeTarget('ready-stale-host-sequence', 'nanohost_stale_host_sequence');
+  }
 
   const bootIdChangedOnReattach =
     existing.lifecycle_state === 'Online' &&
     existing.physical_epoch !== null &&
     existing.physical_epoch !== input.physicalEpoch;
 
+  const liveSandboxes = input.liveSandboxes ?? [];
+  const liveMounts = input.liveMounts ?? [];
+  const readyEvidence = {
+    kind: 'host-ready' as const,
+    connectionGeneration: input.connectionGeneration,
+    physicalEpoch: input.physicalEpoch,
+    receiptStoreId: input.receiptStoreId,
+    hostSequence: input.hostSequence,
+    freshEmpty: input.freshEmpty,
+    liveSandboxes,
+    liveMounts,
+  };
   const readyPatch = {
     predecessorFenced: input.predecessorFenced,
     ready: input.ready,
     freshEmpty: input.freshEmpty,
     physicalEpoch: input.physicalEpoch,
     receiptStoreId: input.receiptStoreId,
+    hostSequence: input.hostSequence,
     observedAt: input.observedAt,
     slotCount: input.slotCount ?? 1,
     lastFreshReadyAt: input.observedAt,
     reattachPending: false,
   };
-  const sequenceCommit =
-    input.hostSequence !== undefined
-      ? {
-          originalKey: `${sequencePrefix}${input.hostSequence}`,
-          requestId: `${input.targetId}:${input.physicalEpoch}:${input.hostSequence}`,
-          recordOriginalCommit: true,
-          committedAt: input.observedAt,
-          intent: () => ({
-            targetId: input.targetId,
-            physicalEpoch: input.physicalEpoch,
-            hostSequence: input.hostSequence,
-            slotCount: input.slotCount ?? 1,
-            liveSandboxes: input.liveSandboxes ?? [],
-            liveMounts: input.liveMounts ?? [],
-          }),
-        }
-      : {
-          originalKey: `host-ready:${input.targetId}:${input.connectionGeneration}:${input.physicalEpoch}:${input.observedAt}`,
-          recordOriginalCommit: false,
-        };
+  const sequenceCommit = {
+    originalKey: hostReadinessSequenceKey(
+      input.targetId,
+      input.receiptStoreId,
+      input.physicalEpoch,
+      input.hostSequence
+    ),
+    requestId: `${input.targetId}:${input.receiptStoreId}:${input.physicalEpoch}:${input.hostSequence}`,
+    recordOriginalCommit: true,
+    committedAt: input.observedAt,
+    intent: () => ({
+      targetId: input.targetId,
+      receiptStoreId: input.receiptStoreId,
+      physicalEpoch: input.physicalEpoch,
+      hostSequence: input.hostSequence,
+      slotCount: input.slotCount ?? 1,
+      liveSandboxes,
+      liveMounts,
+    }),
+  };
 
   if (bootIdChangedOnReattach) {
+    const lossKeyPrefix = `host-reattach-loss:${input.targetId}:${input.connectionGeneration}:${existing.physical_epoch}:${input.observedAt}`;
+    quarantineHostExecutionChildrenInTx(tx, readTx, {
+      targetId: input.targetId,
+      physicalEpoch: existing.physical_epoch,
+      kind: 'host-loss',
+      originalKeyPrefix: lossKeyPrefix,
+      observedAt: input.observedAt,
+    });
     runLifecycleTransition(tx, {
       object: 'Host',
       ownerModule: 'Hosts',
       edgeId: 'H1',
       subjectKey,
       expectedVersion: hostVersionToken('Online', existing.connection_generation),
-      originalKey: `host-reattach-loss:${input.targetId}:${input.connectionGeneration}:${existing.physical_epoch}:${input.observedAt}`,
+      originalKey: lossKeyPrefix,
       recordOriginalCommit: false,
+      evidence: {
+        kind: 'host-loss',
+        cause: 'boot-changed',
+        expectedPhysicalEpoch: existing.physical_epoch!,
+      },
       decide: () => ({
         authorized: true,
         patch: {
@@ -888,34 +921,43 @@ function mutateHostRuntimeTargetInTx(
       edgeId: 'H2',
       subjectKey,
       expectedVersion: hostVersionToken('Unreachable', existing.connection_generation),
+      evidence: readyEvidence,
       ...sequenceCommit,
       decide: () => ({ authorized: true, patch: readyPatch }),
     });
-    return;
-  }
-
-  if (existing.lifecycle_state === 'Unreachable') {
+  } else if (existing.lifecycle_state === 'Unreachable') {
     runLifecycleTransition(tx, {
       object: 'Host',
       ownerModule: 'Hosts',
       edgeId: 'H2',
       subjectKey,
       expectedVersion: hostVersionToken('Unreachable', existing.connection_generation),
+      evidence: readyEvidence,
       ...sequenceCommit,
       decide: () => ({ authorized: true, patch: readyPatch }),
     });
-    return;
+  } else {
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Host',
+      ownerModule: 'Hosts',
+      subjectKey,
+      expectedVersion: hostVersionToken('Online', existing.connection_generation),
+      ...sequenceCommit,
+      decide: () => ({ authorized: true, patch: readyPatch }),
+    });
   }
 
-  runObjectFactWrite(tx, {
-    kind: 'fact',
-    object: 'Host',
-    ownerModule: 'Hosts',
-    subjectKey,
-    expectedVersion: hostVersionToken('Online', existing.connection_generation),
-    ...sequenceCommit,
-    decide: () => ({ authorized: true, patch: readyPatch }),
-  });
+  // Record admitted physical Epoch AFTER H2 / fact admission succeeds so a brand-new boot never passes
+  // the same-boot check on its own first report.
+  tx.run(
+    `INSERT OR IGNORE INTO nanohost_physical_epochs (
+       deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
+     ) VALUES (?, ?, ?, 0)`,
+    existing.deployment_id,
+    existing.target_id,
+    input.physicalEpoch
+  );
 }
 
 /**
@@ -1007,7 +1049,7 @@ export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations(
     kind: 'write',
     op: 'hosts.runtime-target.mutate',
     families: ['nanohost'],
-    lifecycleObjects: ['Host'],
+    lifecycleObjects: ['Host', 'Sandbox', 'SandboxParticipant', 'Volume'],
     effects: hostMutationEffects,
     validateInput: (payload: unknown): ControlRuntimeTargetInput => {
       const parsed = ControlRuntimeTargetInputSchema.safeParse(payload);

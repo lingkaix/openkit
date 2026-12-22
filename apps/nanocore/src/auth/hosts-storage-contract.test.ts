@@ -390,6 +390,7 @@ describe('Hosts shared off-Main storage contract', () => {
         freshEmpty: true,
         physicalEpoch: epoch2,
         receiptStoreId: receiptStore,
+        hostSequence: 1,
         observedAt: '2026-12-22T01:02:15.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -414,7 +415,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch2,
     });
 
-    // 5. Close on current generation with no remaining authority transitions Online -> Unreachable (H1).
+    // 5. Ordinary close revokes placement without inventing H1 Host loss; lease expiry triggers H1.
     const closed = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'close',
       targetId: 'nh_1',
@@ -423,6 +424,18 @@ describe('Hosts shared off-Main storage contract', () => {
       observedAt: '2026-12-22T01:04:00.000Z',
     });
     expect(closed).toMatchObject({
+      connectionGeneration: 2,
+      ready: false,
+      physicalEpoch: epoch2,
+      predecessorFenced: true,
+    });
+    const lost = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'lease-expired',
+      targetId: 'nh_1',
+      expectedPhysicalEpoch: epoch2,
+      observedAt: '2026-12-22T01:04:30.000Z',
+    });
+    expect(lost).toMatchObject({
       connectionGeneration: 2,
       ready: false,
       physicalEpoch: null,
@@ -467,6 +480,7 @@ describe('Hosts shared off-Main storage contract', () => {
         freshEmpty: true,
         physicalEpoch: epoch2,
         receiptStoreId: receiptStore,
+        hostSequence: 2,
         observedAt: '2026-12-22T01:06:30.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -589,6 +603,7 @@ describe('Hosts shared off-Main storage contract', () => {
       freshEmpty: true,
       physicalEpoch: epoch,
       receiptStoreId: 'd'.repeat(64),
+      hostSequence: 1,
       observedAt: '2026-12-22T02:00:05.000Z',
     });
 
@@ -729,17 +744,23 @@ describe('Hosts shared off-Main storage contract', () => {
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
 
-    // Stored Host row remains Unreachable, not ready, generation 1, closed_up_to_generation 1.
+    // Stored Host row remains Online (reattach_pending=1, ready=0), generation 1, closed_up_to_generation 1.
     const nh = new Database(nhPath, { readonly: true });
     try {
       const targetRow = nh
         .prepare(
-          'SELECT lifecycle_state, ready, connection_generation FROM nanohost_runtime_targets WHERE target_id = ?'
+          'SELECT lifecycle_state, ready, reattach_pending, connection_generation FROM nanohost_runtime_targets WHERE target_id = ?'
         )
-        .get('nh_a4') as { lifecycle_state: string; ready: number; connection_generation: number };
+        .get('nh_a4') as {
+        lifecycle_state: string;
+        ready: number;
+        reattach_pending: number;
+        connection_generation: number;
+      };
       expect(targetRow).toEqual({
-        lifecycle_state: 'Unreachable',
+        lifecycle_state: 'Online',
         ready: 0,
+        reattach_pending: 1,
         connection_generation: 1,
       });
       const epochRow = nh
@@ -876,5 +897,199 @@ describe('Hosts shared off-Main storage contract', () => {
     });
     expect(ready2.ready).toBe(true);
     expect(ready2.connectionGeneration).toBe(2);
+  });
+
+  it('CR-HOST-GUARD-1222: enforces required monotonic sequence (A2), same-boot nonempty return after H1, and pre-Ready closure separation', async () => {
+    const { dataRoot } = createHostsFixture();
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const epoch1 = allocateEntityId('hepoch');
+    const epoch2 = allocateEntityId('hepoch');
+    const deploymentId = allocateEntityId('dep');
+    const receiptStoreId = 'e'.repeat(64);
+    const liveSbx = allocateEntityId('sbxi');
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      observedAt: '2026-12-22T05:00:00.000Z',
+    });
+
+    // Omitting hostSequence is refused at validation (review-n2-0c6c50437 A2).
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_seq',
+        identityId: 'nh_seq',
+        deploymentId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        observedAt: '2026-12-22T05:00:01.000Z',
+      } as never)
+    ).rejects.toThrow();
+
+    // Brand-new boot Epoch cannot report nonempty liveSandboxes on first H2.
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_seq',
+        identityId: 'nh_seq',
+        deploymentId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: false,
+        liveSandboxes: [liveSbx],
+        liveMounts: [],
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        hostSequence: 20,
+        observedAt: '2026-12-22T05:00:01.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    // Valid first H2 at sequence 20 succeeds.
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch1,
+      receiptStoreId,
+      hostSequence: 20,
+      observedAt: '2026-12-22T05:00:02.000Z',
+    });
+
+    // Close generation 1, allocate generation 2, and close generation 2 BEFORE Ready:
+    // epoch1 closure watermark must stay 1 (NOT advance to 2 from staged pre-Ready close!).
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_seq',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T05:00:03.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      observedAt: '2026-12-22T05:00:04.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_seq',
+      closedGeneration: 2,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T05:00:05.000Z',
+    });
+    const nhCheck = new Database(nhPath, { readonly: true });
+    try {
+      const epochRow = nhCheck
+        .prepare(
+          'SELECT closed_up_to_generation FROM nanohost_physical_epochs WHERE runtime_target_id = ? AND physical_epoch = ?'
+        )
+        .get('nh_seq', epoch1) as { closed_up_to_generation: number };
+      expect(epochRow.closed_up_to_generation).toBe(1);
+    } finally {
+      nhCheck.close();
+    }
+
+    // Lease expiry transitions Online -> Unreachable (H1).
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'lease-expired',
+      targetId: 'nh_seq',
+      expectedPhysicalEpoch: epoch1,
+      observedAt: '2026-12-22T05:00:06.000Z',
+    });
+    const alloc3 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      observedAt: '2026-12-22T05:00:07.000Z',
+    });
+    expect(alloc3.connectionGeneration).toBe(3);
+
+    // Lower sequence 19 and omitted sequence both refuse on generation 3 (A2).
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_seq',
+        identityId: 'nh_seq',
+        deploymentId,
+        connectionGeneration: 3,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        hostSequence: 19,
+        observedAt: '2026-12-22T05:00:08.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'nanohost_stale_host_sequence', status: 409 });
+
+    // Same-boot nonempty return after H1 with strictly higher sequence 21 SUCCEEDS!
+    const returned = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      connectionGeneration: 3,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: false,
+      liveSandboxes: [liveSbx],
+      liveMounts: [],
+      physicalEpoch: epoch1,
+      receiptStoreId,
+      hostSequence: 21,
+      observedAt: '2026-12-22T05:00:09.000Z',
+    });
+    expect(returned.ready).toBe(true);
+    expect(returned.freshEmpty).toBe(false);
+    expect(returned.physicalEpoch).toBe(epoch1);
+
+    // A brand-new boot Epoch (epoch2) with nonempty liveSandboxes still refuses after H1.
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'lease-expired',
+      targetId: 'nh_seq',
+      expectedPhysicalEpoch: epoch1,
+      observedAt: '2026-12-22T05:00:10.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_seq',
+      identityId: 'nh_seq',
+      deploymentId,
+      observedAt: '2026-12-22T05:00:11.000Z',
+    });
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_seq',
+        identityId: 'nh_seq',
+        deploymentId,
+        connectionGeneration: 4,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: false,
+        liveSandboxes: [liveSbx],
+        liveMounts: [],
+        physicalEpoch: epoch2,
+        receiptStoreId,
+        hostSequence: 1,
+        observedAt: '2026-12-22T05:00:12.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
   });
 });

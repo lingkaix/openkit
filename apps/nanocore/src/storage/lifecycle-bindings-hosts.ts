@@ -1,10 +1,9 @@
-import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import { isEntityId, type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
 import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
   type EdgeGuard,
   requireNonEmptyId,
-  startStateOnly,
 } from './lifecycle-binding.js';
 
 export type HostLifecycleState = 'Online' | 'Unreachable' | 'Fenced';
@@ -49,11 +48,28 @@ export interface HostTransitionPatch {
   readonly reattachPending: boolean;
 }
 
-/** What the operator attested before a Host is fenced for good. Removing the record alone proves nothing. */
-export interface HostEdgeEvidence {
-  readonly physicalIsolationAttested: true;
-  readonly credentialRotationAttested: true;
-}
+/** Authenticated or attested evidence required by each Host lifecycle edge (CR-HOST-GUARD-1222). */
+export type HostEdgeEvidence =
+  | {
+      readonly kind: 'host-loss';
+      readonly cause: 'lease-expired' | 'boot-changed' | 'self-fence' | 'store-loss';
+      readonly expectedPhysicalEpoch: string;
+    }
+  | {
+      readonly kind: 'host-ready';
+      readonly connectionGeneration: number;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      readonly hostSequence: number;
+      readonly freshEmpty: boolean;
+      readonly liveSandboxes: readonly string[];
+      readonly liveMounts: readonly string[];
+    }
+  | {
+      readonly kind: 'host-fence';
+      readonly physicalIsolationAttested: true;
+      readonly credentialRotationAttested: true;
+    };
 
 export interface HostFactPatch {
   readonly connectionGeneration?: number | undefined;
@@ -62,6 +78,7 @@ export interface HostFactPatch {
   readonly freshEmpty?: boolean | undefined;
   readonly physicalEpoch?: string | null | undefined;
   readonly receiptStoreId?: string | null | undefined;
+  readonly hostSequence?: number | undefined;
   readonly observedAt?: string | undefined;
   readonly slotCount?: number | undefined;
   readonly lastFreshReadyAt?: string | null | undefined;
@@ -113,6 +130,68 @@ function decodeHostStateStrict(row: StoredHostRow, edgeId?: LifecycleEdgeId): Ho
   return row.lifecycle_state;
 }
 
+const RECEIPT_STORE_ID_RE = /^[0-9a-f]{64}$/;
+
+/** Canonical original-commit key scoping Host readiness sequence per target, store, and boot Epoch. */
+export function hostReadinessSequenceKey(
+  targetId: string,
+  receiptStoreId: string,
+  physicalEpoch: string,
+  hostSequence: number
+): string {
+  return `host-readiness-seq:${targetId}:${receiptStoreId}:${physicalEpoch}:${hostSequence}`;
+}
+
+function maxSequenceForPrefix(tx: StorageReadTx, prefix: string): number {
+  const row = tx.get<{ readonly originalKey: string }>(
+    `SELECT original_key AS originalKey
+     FROM lifecycle_original_commits
+     WHERE original_key BETWEEN ? AND ?
+     ORDER BY length(original_key) DESC, original_key DESC
+     LIMIT 1`,
+    `${prefix}1`,
+    `${prefix}:`
+  );
+  if (!row) return 0;
+  const parsed = Number(row.originalKey.slice(prefix.length));
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : Number.MAX_SAFE_INTEGER;
+}
+
+/** Highest accepted Host readiness sequence for this target, receipt store, and boot Epoch. */
+export function maxHostReadinessSequence(
+  tx: StorageReadTx,
+  targetId: string,
+  receiptStoreId: string,
+  physicalEpoch: string
+): number {
+  const scoped = maxSequenceForPrefix(
+    tx,
+    `host-readiness-seq:${targetId}:${receiptStoreId}:${physicalEpoch}:`
+  );
+  const legacy = maxSequenceForPrefix(tx, `host-readiness-seq:${targetId}:${physicalEpoch}:`);
+  return Math.max(scoped, legacy);
+}
+
+/** True when `physicalEpoch` was previously admitted on this target and has not been fenced. */
+export function isKnownUnfencedPhysicalEpoch(
+  tx: StorageReadTx,
+  deploymentId: string,
+  targetId: string,
+  physicalEpoch: string
+): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
+         AND fenced_by_epoch IS NULL
+       LIMIT 1`,
+      deploymentId,
+      targetId,
+      physicalEpoch
+    ) !== undefined
+  );
+}
+
 function maxClosedGeneration(tx: StorageReadTx, deploymentId: string, targetId: string): number {
   return (
     tx.get<{ readonly closedUpToGeneration: number | null }>(
@@ -144,27 +223,149 @@ function isPhysicalEpochFenced(
   );
 }
 
-const isolationIsAttested: EdgeGuard<'Host'> = ({ evidence }) =>
-  evidence?.physicalIsolationAttested === true && evidence.credentialRotationAttested === true
-    ? null
-    : 'an attestation that the Host is isolated and its credentials are rotated';
+function unquarantinedHostWorkReason(
+  tx: StorageReadTx,
+  targetId: string,
+  includeFenceVolumes: boolean
+): string | null {
+  if (
+    tx.get(
+      `SELECT 1 FROM sandbox_runtime_records
+       WHERE runtime_target_id = ?
+         AND lifecycle_state IN ('allocating', 'open', 'closing')
+       LIMIT 1`,
+      targetId
+    ) !== undefined
+  ) {
+    return 'all live Sandboxes on this Host to be quarantined as Lost in the same transaction';
+  }
+  if (
+    tx.get(
+      `SELECT 1 FROM sandbox_participants p
+       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+       WHERE s.runtime_target_id = ? AND p.state = 'claimed'
+       LIMIT 1`,
+      targetId
+    ) !== undefined
+  ) {
+    return 'all Claimed participants on this Host to be moved to Closing in the same transaction';
+  }
+  if (
+    includeFenceVolumes &&
+    tx.get(
+      `SELECT 1 FROM worker_storage_bindings
+       WHERE runtime_target_id = ?
+         AND (state = 'purge-pending' OR (state = 'idle' AND host_store_id IS NOT NULL))
+       LIMIT 1`,
+      targetId
+    ) !== undefined
+  ) {
+    return 'all pinned idle or deleting Volumes on this Host to be marked Lost in the same transaction';
+  }
+  return null;
+}
 
-const reportsReadyFromItsOwnStore: EdgeGuard<'Host'> = ({ tx, current, patch }) => {
+const hostLossQuarantinesLiveWork: EdgeGuard<'Host'> = ({ tx, current, patch, evidence }) => {
+  if (evidence?.kind !== 'host-loss') {
+    return 'an authenticated Host loss cause bound to the current physical Epoch';
+  }
+  if (
+    current.physical_epoch === null ||
+    evidence.expectedPhysicalEpoch !== current.physical_epoch
+  ) {
+    return 'the current admitted physical Epoch of the Online Host';
+  }
+  if (patch.ready || patch.physicalEpoch !== null || patch.reattachPending) {
+    return 'Host loss patch clearing readiness, physical Epoch, and reattach state';
+  }
+  return unquarantinedHostWorkReason(tx, current.target_id, false);
+};
+
+const isolationIsAttested: EdgeGuard<'Host'> = ({ tx, current, patch, evidence }) => {
+  if (
+    evidence?.kind !== 'host-fence' ||
+    evidence.physicalIsolationAttested !== true ||
+    evidence.credentialRotationAttested !== true
+  ) {
+    return 'an attestation that the Host is isolated and its credentials are rotated';
+  }
+  if (
+    patch.ready ||
+    patch.physicalEpoch !== null ||
+    !patch.predecessorFenced ||
+    patch.reattachPending
+  ) {
+    return 'Host fence patch clearing readiness and physical Epoch with predecessor fenced';
+  }
+  return unquarantinedHostWorkReason(tx, current.target_id, true);
+};
+
+const reportsReadyFromItsOwnStore: EdgeGuard<'Host'> = ({ tx, current, patch, evidence }) => {
+  if (evidence?.kind !== 'host-ready') {
+    return 'an authenticated Host ready report with sequence, store, and inventory';
+  }
   if (!patch.ready || !patch.predecessorFenced || !patch.physicalEpoch) {
     return 'a ready report with fenced predecessor and one physical Epoch';
   }
+  if (
+    !isEntityId('hepoch', evidence.physicalEpoch) ||
+    evidence.physicalEpoch !== patch.physicalEpoch
+  ) {
+    return 'a valid physical Epoch matching the ready patch';
+  }
+  if (
+    typeof evidence.receiptStoreId !== 'string' ||
+    !RECEIPT_STORE_ID_RE.test(evidence.receiptStoreId) ||
+    patch.receiptStoreId !== evidence.receiptStoreId
+  ) {
+    return 'a valid receipt store identifier matching the ready patch';
+  }
+  if (current.receipt_store_id !== null && evidence.receiptStoreId !== current.receipt_store_id) {
+    return 'the receipt store that this Host registered';
+  }
   const nextGeneration = patch.connectionGeneration ?? current.connection_generation;
+  if (
+    nextGeneration !== current.connection_generation ||
+    evidence.connectionGeneration !== current.connection_generation
+  ) {
+    return 'the current allocated connection generation';
+  }
   if (nextGeneration <= maxClosedGeneration(tx, current.deployment_id, current.target_id)) {
     return 'an open connection generation newer than the recorded closure floor';
   }
-  if (isPhysicalEpochFenced(tx, current.deployment_id, current.target_id, patch.physicalEpoch)) {
+  if (isPhysicalEpochFenced(tx, current.deployment_id, current.target_id, evidence.physicalEpoch)) {
     return 'an unfenced physical Epoch';
   }
   if (
-    current.receipt_store_id !== null &&
-    (patch.receiptStoreId === undefined || patch.receiptStoreId !== current.receipt_store_id)
+    !Number.isSafeInteger(evidence.hostSequence) ||
+    evidence.hostSequence < 1 ||
+    evidence.hostSequence <=
+      maxHostReadinessSequence(
+        tx,
+        current.target_id,
+        evidence.receiptStoreId,
+        evidence.physicalEpoch
+      )
   ) {
-    return 'the receipt store that this Host registered';
+    return 'a strictly newer Host readiness sequence for this store and boot Epoch';
+  }
+  if (!evidence.liveSandboxes.every((id) => isEntityId('sbxi', id))) {
+    return 'valid Sandbox incarnation identifiers in the Host inventory';
+  }
+  const emptyInventory = evidence.liveSandboxes.length === 0 && evidence.liveMounts.length === 0;
+  if (evidence.freshEmpty !== patch.freshEmpty || evidence.freshEmpty !== emptyInventory) {
+    return 'a consistent freshEmpty flag matching the reported Host inventory';
+  }
+  if (
+    !emptyInventory &&
+    !isKnownUnfencedPhysicalEpoch(
+      tx,
+      current.deployment_id,
+      current.target_id,
+      evidence.physicalEpoch
+    )
+  ) {
+    return 'an empty inventory for a new physical boot Epoch';
   }
   return null;
 };
@@ -194,7 +395,7 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
   decodeState: (row, edgeId) => decodeHostStateStrict(row, edgeId),
   decodeVersion: (row) => hostVersionToken(decodeHostStateStrict(row), row.connection_generation),
   guards: {
-    H1: startStateOnly,
+    H1: hostLossQuarantinesLiveWork,
     H2: reportsReadyFromItsOwnStore,
     H3: isolationIsAttested,
     H4: isolationIsAttested,
@@ -375,6 +576,14 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
       patch.physicalEpoch !== undefined ? patch.physicalEpoch : current.physical_epoch;
     const nextReceiptStoreId =
       patch.receiptStoreId !== undefined ? patch.receiptStoreId : current.receipt_store_id;
+    if (current.receipt_store_id !== null && nextReceiptStoreId !== current.receipt_store_id) {
+      throw new LifecycleGateError(
+        'Hosts',
+        'Host',
+        'state_mismatch',
+        'Host receipt_store_id pin is immutable.'
+      );
+    }
     if (patch.ready === true) {
       if (nextGeneration <= maxClosedGeneration(readTx, current.deployment_id, current.target_id)) {
         throw new LifecycleGateError(
@@ -387,21 +596,29 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
       if (
         nextPredecessorFenced !== 1 ||
         !nextPhysicalEpoch ||
+        !nextReceiptStoreId ||
+        !RECEIPT_STORE_ID_RE.test(nextReceiptStoreId) ||
         isPhysicalEpochFenced(readTx, current.deployment_id, current.target_id, nextPhysicalEpoch)
       ) {
         throw new LifecycleGateError(
           'Hosts',
           'Host',
           'state_mismatch',
-          'Ready Host fact update requires fenced predecessor and an unfenced physical Epoch.'
+          'Ready Host fact update requires fenced predecessor, receipt store, and an unfenced physical Epoch.'
         );
       }
-      if (current.receipt_store_id !== null && nextReceiptStoreId !== current.receipt_store_id) {
+      if (
+        typeof patch.hostSequence !== 'number' ||
+        !Number.isSafeInteger(patch.hostSequence) ||
+        patch.hostSequence < 1 ||
+        patch.hostSequence <=
+          maxHostReadinessSequence(readTx, current.target_id, nextReceiptStoreId, nextPhysicalEpoch)
+      ) {
         throw new LifecycleGateError(
           'Hosts',
           'Host',
-          'state_mismatch',
-          'Ready Host fact update must match the registered receipt store.'
+          'generation_conflict',
+          'Ready Host fact update requires a strictly newer Host readiness sequence.'
         );
       }
     }

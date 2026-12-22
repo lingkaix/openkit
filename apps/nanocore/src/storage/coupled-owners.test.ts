@@ -25,6 +25,7 @@ const AT = '2026-12-22T01:05:00.000Z';
 let dataRoot: string;
 let path: string;
 let sandbox: string;
+let physicalEpoch: string;
 
 function createDatabase(file: string, baseline: string): void {
   mkdirSync(dirname(file), { recursive: true });
@@ -45,7 +46,7 @@ beforeEach(async () => {
   path = serverStoragePath(dataRoot, 'nanohost');
   createDatabase(coreDbPath(dataRoot), 'core');
   createDatabase(path, 'extensions/nanohost');
-  const physicalEpoch = allocateEntityId('hepoch');
+  physicalEpoch = allocateEntityId('hepoch');
   sandbox = allocateEntityId('sbxi');
   const target = { targetId: HOST, identityId: HOST, deploymentId: 'dep' };
   await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
@@ -62,6 +63,7 @@ beforeEach(async () => {
     freshEmpty: true,
     physicalEpoch,
     receiptStoreId: 'a'.repeat(64),
+    hostSequence: 1,
     observedAt: '2026-12-22T01:00:05.000Z',
   });
   const work = {
@@ -132,6 +134,23 @@ function loseHost(options: { readonly sandbox: 'lost' | 'refused' | 'refusal-cau
       answer: { requested: () => HOST, key: (id: unknown) => id as string, project: () => HOST },
       receipt: { mode: 'none' },
       handler: ({ tx }): void => {
+        if (options.sandbox !== 'left') {
+          try {
+            runLifecycleTransition(tx, {
+              object: 'Sandbox',
+              ownerModule: 'Execution',
+              edgeId: 'S3',
+              subjectKey: { sandboxRuntimeId: sandbox },
+              expectedVersion: options.sandbox === 'lost' ? 0 : 7,
+              originalKey: 'test-sandbox-lost',
+              evidence: { kind: 'sandbox-host-loss', targetId: HOST, physicalEpoch },
+              committedAt: AT,
+              decide: () => ({ authorized: true, patch: { updatedAt: AT } }),
+            });
+          } catch (error) {
+            if (options.sandbox !== 'refusal-caught') throw error;
+          }
+        }
         runLifecycleTransition(tx, {
           object: 'Host',
           ownerModule: 'Hosts',
@@ -143,6 +162,11 @@ function loseHost(options: { readonly sandbox: 'lost' | 'refused' | 'refusal-cau
             HOST
           )!.version,
           originalKey: 'test-host-lost',
+          evidence: {
+            kind: 'host-loss',
+            cause: 'lease-expired',
+            expectedPhysicalEpoch: physicalEpoch,
+          },
           committedAt: AT,
           decide: () => ({
             authorized: true,
@@ -156,21 +180,6 @@ function loseHost(options: { readonly sandbox: 'lost' | 'refused' | 'refusal-cau
             },
           }),
         });
-        if (options.sandbox === 'left') return;
-        try {
-          runLifecycleTransition(tx, {
-            object: 'Sandbox',
-            ownerModule: 'Execution',
-            edgeId: 'S3',
-            subjectKey: { sandboxRuntimeId: sandbox },
-            expectedVersion: options.sandbox === 'lost' ? 0 : 7,
-            originalKey: 'test-sandbox-lost',
-            committedAt: AT,
-            decide: () => ({ authorized: true, patch: { updatedAt: AT } }),
-          });
-        } catch (error) {
-          if (options.sandbox !== 'refusal-caught') throw error;
-        }
       },
     },
   });

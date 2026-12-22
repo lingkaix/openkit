@@ -32,6 +32,11 @@ import {
   type StorageWriteTx,
 } from './core-write-operation-table.js';
 import {
+  type OnlineHostSubject,
+  onlineHostSubject,
+  type SandboxParticipantSubjectKey,
+} from './lifecycle-bindings-execution.js';
+import {
   type LifecycleEffect,
   runLifecycleTransition,
   runObjectFactWrite,
@@ -116,6 +121,7 @@ export type WorkerStorageBindingCommand =
       readonly adjudicatedThreadIds?: readonly string[] | undefined;
       readonly authorizedContributorRefs: readonly string[];
       readonly sandboxAllocation: VolumeSandboxAllocationInput;
+      readonly inspectedClean?: boolean | undefined;
       readonly now?: string | undefined;
     }
   | {
@@ -157,6 +163,7 @@ export type WorkerStorageBindingCommand =
       readonly sandboxStopPending?: boolean | undefined;
       readonly receiptDigest?: string | undefined;
       readonly createOriginPhysicalEpoch: string;
+      readonly receiptStoreId?: string | undefined;
       readonly initializedTargets?: readonly WorkerStorageTarget[] | undefined;
       readonly workspaceCleanupReadbackVerified?: boolean | undefined;
       readonly proofKind?: 'stopped_ack' | 'host_fence_or_watermark' | undefined;
@@ -169,6 +176,8 @@ export type WorkerStorageBindingCommand =
       readonly attachmentGeneration: number;
       readonly clearOccupant?: boolean | undefined;
       readonly hostLost?: boolean | undefined;
+      readonly physicalEpoch?: string | undefined;
+      readonly receiptStoreId?: string | undefined;
       readonly deleteLossReason?: string | undefined;
       readonly receiptDigest?: string | undefined;
       readonly sandboxBindingRef?: string | null | undefined;
@@ -190,6 +199,8 @@ export type WorkerStorageBindingCommand =
       readonly expectedRevision: number;
       readonly outcome: 'purged' | 'retained' | 'unknown';
       readonly physicalEpoch?: string | undefined;
+      readonly receiptStoreId?: string | undefined;
+      readonly deleteRequestId?: string | undefined;
       readonly now?: string | undefined;
     };
 
@@ -287,76 +298,286 @@ function requireVolumeBindingInTx(readTx: StorageReadTx, storageRef: string): Wo
   return binding;
 }
 
-function assertOnlineHostForVolumeAttachmentInTx(
+function requireOnlineHostForVolumeInTx(
   readTx: StorageReadTx,
   runtimeTargetId: string,
   deploymentId: string,
   expectedPhysicalEpoch: string
-): void {
-  const target = readTx.get<{
-    readonly deployment_id: string;
-    readonly lifecycle_state: string;
-    readonly ready: 0 | 1;
-    readonly predecessor_fenced: 0 | 1;
-    readonly physical_epoch: string | null;
-    readonly connection_generation: number;
-  }>(
-    `SELECT deployment_id, lifecycle_state, ready, predecessor_fenced, physical_epoch, connection_generation
-     FROM nanohost_runtime_targets
-     WHERE target_id = ?`,
-    runtimeTargetId
-  );
-  if (
-    !target ||
-    target.deployment_id !== deploymentId ||
-    target.lifecycle_state !== 'Online' ||
-    target.ready !== 1 ||
-    target.predecessor_fenced !== 1 ||
-    target.physical_epoch === null ||
-    target.physical_epoch !== expectedPhysicalEpoch
-  ) {
+): OnlineHostSubject {
+  const host = onlineHostSubject(readTx, runtimeTargetId, deploymentId);
+  if (!host || host.physicalEpoch !== expectedPhysicalEpoch) {
     throw new WorkerStorageBindingError(
       'storage_fenced',
-      'Host is not Online on the requested physical Epoch for Volume attachment.'
+      'Host is not Online on the requested physical Epoch and store for Volume transition.'
     );
   }
-  const closed = readTx.get<{ readonly closedUpToGeneration: number | null }>(
-    `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
-     FROM nanohost_physical_epochs
-     WHERE deployment_id = ? AND runtime_target_id = ?`,
-    deploymentId,
-    runtimeTargetId
-  );
-  if (
-    closed?.closedUpToGeneration !== null &&
-    closed?.closedUpToGeneration !== undefined &&
-    target.connection_generation <= closed.closedUpToGeneration
-  ) {
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Host connection generation is closed for Volume attachment.'
-    );
-  }
+  return host;
 }
 
 function assertRequiredCreateStorageEpochInTx(
   readTx: StorageReadTx,
   binding: WorkerStorageBinding,
   originPhysicalEpoch: string | undefined
-): string {
+): OnlineHostSubject {
   if (typeof originPhysicalEpoch !== 'string' || originPhysicalEpoch.trim().length === 0) {
     throw new WorkerStorageBindingError(
       'storage_fenced',
       'Worker storage transition requires the live Host physical Epoch.'
     );
   }
-  assertOnlineHostForVolumeAttachmentInTx(
+  return requireOnlineHostForVolumeInTx(
     readTx,
     binding.runtimeTargetId,
     binding.deploymentId,
     originPhysicalEpoch
   );
-  return originPhysicalEpoch;
+}
+
+/**
+ * Declares all Execution child lifecycle effects that must commit atomically in the same
+ * transaction as a Hosts H1 loss or H3/H4 fence (CR-HOST-GUARD-1222).
+ */
+export function hostLossExecutionEffectsInTx(
+  tx: StorageReadTx,
+  targetId: string,
+  kind: 'host-loss' | 'host-fence'
+): LifecycleEffect[] {
+  const effects: LifecycleEffect[] = [];
+  const participants = tx.all<{
+    readonly workspace_id: string;
+    readonly db_generation: number;
+    readonly sandbox_id: string;
+    readonly sandbox_incarnation: string;
+    readonly participant_id: string;
+    readonly harness_sequence: number;
+  }>(
+    `SELECT p.workspace_id, p.db_generation, p.sandbox_id, p.sandbox_incarnation,
+            p.participant_id, p.harness_sequence
+     FROM sandbox_participants p
+     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+     WHERE s.runtime_target_id = ? AND p.state = 'claimed'
+     ORDER BY p.sandbox_incarnation, p.participant_id`,
+    targetId
+  );
+  for (const participant of participants) {
+    const subjectKey: SandboxParticipantSubjectKey = {
+      workspaceId: participant.workspace_id,
+      dbGeneration: participant.db_generation,
+      sandboxId: participant.sandbox_id,
+      sandboxIncarnation: participant.sandbox_incarnation,
+      participantId: participant.participant_id,
+    };
+    effects.push({
+      object: 'SandboxParticipant',
+      subjectKey,
+      endsIn: ['Closing'],
+      expectedVersion: participant.harness_sequence,
+    });
+  }
+  const sandboxes = tx.all<{
+    readonly sandbox_runtime_id: string;
+    readonly membership_revision: number;
+  }>(
+    `SELECT sandbox_runtime_id, membership_revision
+     FROM sandbox_runtime_records
+     WHERE runtime_target_id = ? AND lifecycle_state IN ('allocating', 'open', 'closing')
+     ORDER BY sandbox_runtime_id`,
+    targetId
+  );
+  for (const sandbox of sandboxes) {
+    effects.push({
+      object: 'Sandbox',
+      subjectKey: { sandboxRuntimeId: sandbox.sandbox_runtime_id },
+      endsIn: ['Lost'],
+      expectedVersion: sandbox.membership_revision,
+    });
+  }
+  if (kind === 'host-fence') {
+    const volumes = tx.all<{ readonly storage_ref: string; readonly revision: number }>(
+      `SELECT storage_ref, revision
+       FROM worker_storage_bindings
+       WHERE runtime_target_id = ?
+         AND (state = 'purge-pending' OR (state = 'idle' AND host_store_id IS NOT NULL))
+       ORDER BY storage_ref`,
+      targetId
+    );
+    for (const volume of volumes) {
+      effects.push({
+        object: 'Volume',
+        subjectKey: { storageRef: volume.storage_ref },
+        endsIn: ['Lost'],
+        expectedVersion: volume.revision,
+      });
+    }
+  }
+  return effects;
+}
+
+/**
+ * Transitions all affected Execution Sandboxes, Claimed participants, and (for H3/H4) pinned
+ * idle/deleting Volumes inside the enclosing Hosts transaction, under `ownerModule: 'Execution'`.
+ */
+export function quarantineHostExecutionChildrenInTx(
+  tx: StorageWriteTx,
+  readTx: StorageReadTx,
+  input: {
+    readonly targetId: string;
+    readonly physicalEpoch: string | null;
+    readonly kind: 'host-loss' | 'host-fence';
+    readonly originalKeyPrefix: string;
+    readonly observedAt: string;
+  }
+): void {
+  const participants = readTx.all<{
+    readonly workspace_id: string;
+    readonly db_generation: number;
+    readonly sandbox_id: string;
+    readonly sandbox_incarnation: string;
+    readonly participant_id: string;
+    readonly harness_sequence: number;
+  }>(
+    `SELECT p.workspace_id, p.db_generation, p.sandbox_id, p.sandbox_incarnation,
+            p.participant_id, p.harness_sequence
+     FROM sandbox_participants p
+     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+     WHERE s.runtime_target_id = ? AND p.state = 'claimed'
+     ORDER BY p.sandbox_incarnation, p.participant_id`,
+    input.targetId
+  );
+  for (const participant of participants) {
+    runLifecycleTransition(tx, {
+      object: 'SandboxParticipant',
+      ownerModule: 'Execution',
+      edgeId: 'J1',
+      subjectKey: {
+        workspaceId: participant.workspace_id,
+        dbGeneration: participant.db_generation,
+        sandboxId: participant.sandbox_id,
+        sandboxIncarnation: participant.sandbox_incarnation,
+        participantId: participant.participant_id,
+      },
+      expectedVersion: participant.harness_sequence,
+      originalKey: `${input.originalKeyPrefix}:j1:${participant.sandbox_incarnation}:${participant.participant_id}`,
+      evidence: {
+        kind: 'participant-close',
+        sandboxIncarnation: participant.sandbox_incarnation,
+        participantId: participant.participant_id,
+        closeRef: input.originalKeyPrefix,
+      },
+      committedAt: input.observedAt,
+      decide: () => ({
+        authorized: true,
+        patch: { harnessSequence: participant.harness_sequence + 1 },
+      }),
+    });
+  }
+
+  const sandboxes = readTx.all<{
+    readonly sandbox_runtime_id: string;
+    readonly origin_physical_epoch: string;
+    readonly lifecycle_state: 'allocating' | 'open' | 'closing';
+    readonly membership_revision: number;
+    readonly active_members: number;
+  }>(
+    `SELECT s.sandbox_runtime_id, s.origin_physical_epoch, s.lifecycle_state, s.membership_revision,
+            (SELECT COUNT(*) FROM sandbox_participants p
+             WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+               AND p.state IN ('claimed', 'closing')) AS active_members
+     FROM sandbox_runtime_records s
+     WHERE s.runtime_target_id = ? AND s.lifecycle_state IN ('allocating', 'open', 'closing')
+     ORDER BY s.sandbox_runtime_id`,
+    input.targetId
+  );
+  for (const sandbox of sandboxes) {
+    const edgeId =
+      sandbox.lifecycle_state === 'allocating'
+        ? ('S3' as const)
+        : sandbox.lifecycle_state === 'closing'
+          ? ('S10' as const)
+          : sandbox.active_members > 0
+            ? ('S9' as const)
+            : ('S8' as const);
+    runLifecycleTransition(tx, {
+      object: 'Sandbox',
+      ownerModule: 'Execution',
+      edgeId,
+      subjectKey: { sandboxRuntimeId: sandbox.sandbox_runtime_id },
+      expectedVersion: sandbox.membership_revision,
+      originalKey: `${input.originalKeyPrefix}:${edgeId.toLowerCase()}:${sandbox.sandbox_runtime_id}`,
+      evidence: {
+        kind: 'sandbox-host-loss',
+        targetId: input.targetId,
+        physicalEpoch: input.physicalEpoch ?? sandbox.origin_physical_epoch,
+      },
+      committedAt: input.observedAt,
+      decide: () => ({
+        authorized: true,
+        patch: { updatedAt: input.observedAt },
+      }),
+    });
+  }
+
+  if (input.kind === 'host-fence') {
+    const volumes = readTx.all<{
+      readonly storage_ref: string;
+      readonly state: 'idle' | 'purge-pending';
+      readonly revision: number;
+    }>(
+      `SELECT storage_ref, state, revision
+       FROM worker_storage_bindings
+       WHERE runtime_target_id = ?
+         AND (state = 'purge-pending' OR (state = 'idle' AND host_store_id IS NOT NULL))
+       ORDER BY storage_ref`,
+      input.targetId
+    );
+    for (const volume of volumes) {
+      if (volume.state === 'idle') {
+        runLifecycleTransition(tx, {
+          object: 'Volume',
+          ownerModule: 'Execution',
+          edgeId: 'V4',
+          subjectKey: { storageRef: volume.storage_ref },
+          expectedVersion: volume.revision,
+          originalKey: `${input.originalKeyPrefix}:v4:${volume.storage_ref}`,
+          evidence: {
+            kind: 'volume-idle-loss',
+            cause: 'host-fenced',
+            storageRef: volume.storage_ref,
+            hostFenceAttested: true,
+          },
+          committedAt: input.observedAt,
+          decide: () => ({
+            authorized: true,
+            patch: { deleteLossReason: 'host_fenced', updatedAt: input.observedAt },
+          }),
+        });
+      } else {
+        runLifecycleTransition(tx, {
+          object: 'Volume',
+          ownerModule: 'Execution',
+          edgeId: 'V8',
+          subjectKey: { storageRef: volume.storage_ref },
+          expectedVersion: volume.revision,
+          originalKey: `${input.originalKeyPrefix}:v8:${volume.storage_ref}`,
+          evidence: {
+            kind: 'volume-delete-loss',
+            cause: 'host-fenced',
+            storageRef: volume.storage_ref,
+            hostFenceAttested: true,
+          },
+          committedAt: input.observedAt,
+          decide: () => ({
+            authorized: true,
+            patch: {
+              purgedAt: null,
+              deleteLossReason: 'host_fenced',
+              updatedAt: input.observedAt,
+            },
+          }),
+        });
+      }
+    }
+  }
 }
 
 function insertContributorInTx(
@@ -505,8 +726,9 @@ function volumeMutationEffects(
         {
           object: 'Volume',
           subjectKey: { storageRef: input.storageRef },
-          endsIn: [input.outcome === 'purged' ? 'Deleted' : 'Lost'],
+          endsIn: input.outcome === 'purged' ? ['Deleted'] : ['Deleting', 'Lost'],
           expectedVersion: input.expectedRevision,
+          optional: input.outcome === 'unknown',
         },
       ];
   }
@@ -536,6 +758,7 @@ function mutateVolumeInTx(
         'Worker storage RuntimeTarget is unavailable.'
       );
     }
+    let attachHost: OnlineHostSubject | null = null;
     if (input.kind === 'create-and-reserve') {
       const sandboxBindingRef = requireWorkerStorageIdentity(
         input.sandboxBindingRef,
@@ -547,12 +770,22 @@ function mutateVolumeInTx(
           'Coupled Sandbox allocation binding does not match Volume attachment.'
         );
       }
-      assertOnlineHostForVolumeAttachmentInTx(
+      attachHost = requireOnlineHostForVolumeInTx(
         readTx,
         runtimeTargetId,
         deploymentId,
         input.sandboxAllocation.originPhysicalEpoch
       );
+      if (
+        input.hostStoreId !== undefined &&
+        input.hostStoreId !== null &&
+        input.hostStoreId !== attachHost.receiptStoreId
+      ) {
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Volume host_store_id does not match the current online Host receipt store.'
+        );
+      }
     }
     const targets: WorkerStorageTarget[] = layout.targets.map(({ target: targetPath }) => ({
       active: true,
@@ -584,7 +817,8 @@ function mutateVolumeInTx(
           ownerGid: layout.gid,
           workingDirectory: layout.workingDirectory,
           targetsJson: JSON.stringify(targets),
-          hostStoreId: input.hostStoreId ?? null,
+          // For create-and-reserve, V1 pins host_store_id atomically on first attachment.
+          hostStoreId: input.kind === 'create' ? (input.hostStoreId ?? null) : null,
           createdAt: now,
           updatedAt: now,
         },
@@ -616,12 +850,19 @@ function mutateVolumeInTx(
       subjectKey: { storageRef },
       expectedVersion: 1,
       originalKey: `vol-v1:${storageRef}:1:${launchId}`,
-      evidence: { reports: 'ready', physicalEpoch: input.sandboxAllocation.originPhysicalEpoch },
+      evidence: {
+        kind: 'volume-attach',
+        storageRef,
+        physicalEpoch: attachHost!.physicalEpoch,
+        receiptStoreId: attachHost!.receiptStoreId,
+        expectedAttachmentGeneration: 0,
+      },
       committedAt: now,
       decide: () => ({
         authorized: true,
         patch: {
           attachmentGeneration: 1,
+          hostStoreId: attachHost!.receiptStoreId,
           currentWorkSlotRef: workSlotRef,
           currentSandboxBindingRef: sandboxBindingRef,
           updatedAt: now,
@@ -656,12 +897,18 @@ function mutateVolumeInTx(
         'Coupled Sandbox allocation binding does not match Volume attachment.'
       );
     }
-    assertOnlineHostForVolumeAttachmentInTx(
+    const attachHost = requireOnlineHostForVolumeInTx(
       readTx,
       runtimeTargetId,
       binding.deploymentId,
       input.sandboxAllocation.originPhysicalEpoch
     );
+    if (binding.hostStoreId && binding.hostStoreId !== attachHost.receiptStoreId) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Pinned Worker storage belongs to a different Host receipt store.'
+      );
+    }
     if (binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER) {
       throw new WorkerStorageBindingError(
         'revision_conflict',
@@ -687,12 +934,20 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v1:${binding.storageRef}:${input.expectedRevision}:${launchId}`,
-      evidence: { reports: 'ready', physicalEpoch: input.sandboxAllocation.originPhysicalEpoch },
+      evidence: {
+        kind: 'volume-attach',
+        storageRef: binding.storageRef,
+        physicalEpoch: attachHost.physicalEpoch,
+        receiptStoreId: attachHost.receiptStoreId,
+        expectedAttachmentGeneration: binding.attachmentGeneration,
+        ...(binding.hostStoreId ? { inspectedClean: input.inspectedClean } : {}),
+      },
       committedAt: now,
       decide: () => ({
         authorized: true,
         patch: {
           attachmentGeneration: generation,
+          ...(!binding.hostStoreId ? { hostStoreId: attachHost.receiptStoreId } : {}),
           layoutDigest: workerStorageLayoutDigest(nextLayout),
           layoutFamily: nextLayout.family,
           layoutVersion: nextLayout.version,
@@ -775,11 +1030,17 @@ function mutateVolumeInTx(
     if (binding.currentSandboxBindingRef !== expectedSandboxRef) {
       throw workerStorageRevisionConflict();
     }
-    const liveEpoch = assertRequiredCreateStorageEpochInTx(
+    const liveHost = assertRequiredCreateStorageEpochInTx(
       readTx,
       binding,
       input.createOriginPhysicalEpoch
     );
+    if (!binding.hostStoreId || binding.hostStoreId !== liveHost.receiptStoreId) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage activation requires a matching Host receipt store pin.'
+      );
+    }
     const activeSandbox = readTx.get<{
       readonly lifecycle_state: string;
       readonly origin_physical_epoch: string;
@@ -793,7 +1054,7 @@ function mutateVolumeInTx(
       !activeSandbox ||
       (activeSandbox.lifecycle_state !== 'allocating' &&
         activeSandbox.lifecycle_state !== 'open') ||
-      activeSandbox.origin_physical_epoch !== liveEpoch
+      activeSandbox.origin_physical_epoch !== liveHost.physicalEpoch
     ) {
       throw new WorkerStorageBindingError(
         'storage_fenced',
@@ -838,11 +1099,22 @@ function mutateVolumeInTx(
       input.attachmentGeneration,
       'attached'
     );
-    const liveEpoch = assertRequiredCreateStorageEpochInTx(
+    const liveHost = assertRequiredCreateStorageEpochInTx(
       readTx,
       binding,
       input.createOriginPhysicalEpoch
     );
+    const reportedStoreId = input.receiptStoreId ?? liveHost.receiptStoreId;
+    if (
+      !binding.hostStoreId ||
+      binding.hostStoreId !== liveHost.receiptStoreId ||
+      reportedStoreId !== binding.hostStoreId
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage release requires a matching Host receipt store.'
+      );
+    }
     if (binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)) {
       throw new WorkerStorageBindingError(
         'storage_fenced',
@@ -859,7 +1131,14 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v2:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
-      evidence: { reports: 'detached', physicalEpoch: liveEpoch },
+      evidence: {
+        kind: 'volume-detach',
+        storageRef: binding.storageRef,
+        physicalEpoch: liveHost.physicalEpoch,
+        receiptStoreId: reportedStoreId,
+        attachmentGeneration: input.attachmentGeneration,
+        sandboxBindingRef: input.sandboxBindingRef,
+      },
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -877,6 +1156,11 @@ function mutateVolumeInTx(
 
   if (input.kind === 'mark-unknown') {
     const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    const hostRow = readTx.get<{ readonly lifecycle_state: string }>(
+      `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
+      binding.runtimeTargetId
+    );
+    const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
     if (binding.state === 'unknown') {
       assertExactWorkerStorageAttachment(
         binding,
@@ -905,8 +1189,21 @@ function mutateVolumeInTx(
       }
       return;
     }
-    if (binding.state === 'idle' && input.hostLost) {
+    if (binding.state === 'idle') {
       if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
+      const evidence = hostIsFenced
+        ? ({
+            kind: 'volume-idle-loss',
+            cause: 'host-fenced',
+            storageRef: binding.storageRef,
+          } as const)
+        : ({
+            kind: 'volume-idle-loss',
+            cause: 'definite-loss',
+            storageRef: binding.storageRef,
+            physicalEpoch: input.physicalEpoch ?? '',
+            receiptStoreId: input.receiptStoreId ?? '',
+          } as const);
       runLifecycleTransition(tx, {
         object: 'Volume',
         ownerModule: 'Execution',
@@ -914,11 +1211,13 @@ function mutateVolumeInTx(
         subjectKey: { storageRef: binding.storageRef },
         expectedVersion: input.expectedRevision,
         originalKey: `vol-v4:${binding.storageRef}:${input.expectedRevision}`,
+        evidence,
         committedAt: now,
         decide: () => ({
           authorized: true,
           patch: {
-            deleteLossReason: input.deleteLossReason ?? 'host_lost',
+            deleteLossReason:
+              input.deleteLossReason ?? (hostIsFenced ? 'host_fenced' : 'definite_loss'),
             updatedAt: now,
           },
         }),
@@ -943,6 +1242,23 @@ function mutateVolumeInTx(
         'Worker storage Sandbox binding does not match.'
       );
     }
+    const attachedEvidence = hostIsFenced
+      ? ({
+          kind: 'volume-attached-loss',
+          cause: 'host-fenced',
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          sandboxBindingRef: binding.currentSandboxBindingRef ?? '',
+        } as const)
+      : ({
+          kind: 'volume-attached-loss',
+          cause: 'definite-loss',
+          storageRef: binding.storageRef,
+          physicalEpoch: input.physicalEpoch ?? '',
+          receiptStoreId: input.receiptStoreId ?? '',
+          attachmentGeneration: binding.attachmentGeneration,
+          sandboxBindingRef: binding.currentSandboxBindingRef ?? '',
+        } as const);
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
@@ -950,6 +1266,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v3:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
+      evidence: attachedEvidence,
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -958,7 +1275,7 @@ function mutateVolumeInTx(
             ? { currentWorkSlotRef: null, currentSandboxBindingRef: null }
             : {}),
           deleteLossReason:
-            input.deleteLossReason ?? (input.hostLost ? 'host_lost' : 'attachment_lost'),
+            input.deleteLossReason ?? (hostIsFenced ? 'host_fenced' : 'attachment_lost'),
           updatedAt: now,
         },
       }),
@@ -975,15 +1292,24 @@ function mutateVolumeInTx(
         'Worker storage still has an attachment or surviving reference.'
       );
     }
-    const isMaterialized =
-      Boolean(binding.hostStoreId) || binding.targets.some((t) => t.initialized);
-    if (input.hostless === true && isMaterialized) {
+    const hasHistoryOrPin =
+      Boolean(binding.hostStoreId) ||
+      binding.attachmentGeneration > 0 ||
+      binding.targets.some((t) => t.initialized) ||
+      binding.contributors.length > 0;
+    if (input.hostless === true && hasHistoryOrPin) {
       throw new WorkerStorageBindingError(
         'purge_blocked',
-        'Materialized Worker storage requires Host erasure through V5.'
+        'Materialized or previously reserved Worker storage cannot take hostless V6 deletion.'
       );
     }
-    const isHostless = !isMaterialized;
+    const isHostless = !hasHistoryOrPin;
+    if (!isHostless && !binding.hostStoreId) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage has prior history without a host_store_id pin and requires recovery inspection.'
+      );
+    }
     const deleteRequestId =
       input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
     const deleteDeadlineAt =
@@ -1037,15 +1363,36 @@ function mutateVolumeInTx(
     throw workerStorageRevisionConflict();
   }
   if (input.outcome === 'purged') {
-    const liveEpoch = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
+    const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
+    const reportedStoreId = input.receiptStoreId ?? liveHost.receiptStoreId;
+    const reportedDeleteRequestId = input.deleteRequestId ?? binding.deleteRequestId ?? '';
+    if (
+      !binding.hostStoreId ||
+      binding.hostStoreId !== liveHost.receiptStoreId ||
+      reportedStoreId !== binding.hostStoreId ||
+      !binding.deleteRequestId ||
+      reportedDeleteRequestId !== binding.deleteRequestId
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Volume erasure requires matching pinned Host store, Epoch, and original delete request.'
+      );
+    }
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
       edgeId: 'V7',
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
-      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}`,
-      evidence: { reports: 'erased', physicalEpoch: liveEpoch },
+      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}:${binding.deleteRequestId}`,
+      evidence: {
+        kind: 'volume-erased',
+        storageRef: binding.storageRef,
+        physicalEpoch: liveHost.physicalEpoch,
+        receiptStoreId: reportedStoreId,
+        attachmentGeneration: binding.attachmentGeneration,
+        deleteRequestId: reportedDeleteRequestId,
+      },
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -1055,7 +1402,8 @@ function mutateVolumeInTx(
         },
       }),
     });
-  } else {
+  } else if (input.outcome === 'retained') {
+    const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
@@ -1063,12 +1411,61 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}`,
+      evidence: {
+        kind: 'volume-delete-loss',
+        cause: 'permanent-error-or-mismatch',
+        storageRef: binding.storageRef,
+        physicalEpoch: liveHost.physicalEpoch,
+        deleteRequestId: input.deleteRequestId ?? binding.deleteRequestId ?? '',
+      },
       committedAt: now,
       decide: () => ({
         authorized: true,
         patch: {
           purgedAt: null,
-          deleteLossReason: input.outcome === 'retained' ? 'erase_retained' : 'unresolved_cleanup',
+          deleteLossReason: 'erase_retained',
+          updatedAt: now,
+        },
+      }),
+    });
+  } else {
+    // outcome === 'unknown': only transition Deleting -> Lost when Host is Fenced or delete deadline elapsed.
+    const hostRow = readTx.get<{ readonly lifecycle_state: string }>(
+      `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
+      binding.runtimeTargetId
+    );
+    const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
+    const deadlineElapsed =
+      binding.deleteDeadlineAt !== null && Date.parse(now) >= Date.parse(binding.deleteDeadlineAt);
+    if (!hostIsFenced && !deadlineElapsed) {
+      // Transient uncertainty within delete bound keeps Deleting unchanged (no write).
+      return;
+    }
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V8',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}`,
+      evidence: hostIsFenced
+        ? {
+            kind: 'volume-delete-loss',
+            cause: 'host-fenced',
+            storageRef: binding.storageRef,
+          }
+        : {
+            kind: 'volume-delete-loss',
+            cause: 'deadline-expired',
+            storageRef: binding.storageRef,
+            deleteRequestId: binding.deleteRequestId ?? '',
+          },
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          purgedAt: null,
+          deleteLossReason: hostIsFenced ? 'host_fenced' : 'unresolved_cleanup',
           updatedAt: now,
         },
       }),
@@ -1345,7 +1742,11 @@ export async function wipeDeletedWorkspaceVolumesOffMain(
       kind: 'purge-pending',
       storageRef: binding.storageRef,
       expectedRevision: binding.revision,
-      hostless: !binding.hostStoreId && binding.targets.every((target) => !target.initialized),
+      hostless:
+        !binding.hostStoreId &&
+        binding.attachmentGeneration === 0 &&
+        binding.contributors.length === 0 &&
+        binding.targets.every((target) => !target.initialized),
       ...(input.now ? { now: input.now } : {}),
     });
     wiped += 1;

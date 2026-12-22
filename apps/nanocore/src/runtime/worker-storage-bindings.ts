@@ -350,6 +350,7 @@ export async function reserveWorkerStorageAttachment(
     readonly runtimeTargetId: string;
     readonly sandboxBindingRef: string;
     readonly sandboxAllocation: SandboxVolumeAllocationInput;
+    readonly inspectedClean?: boolean;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
@@ -467,6 +468,7 @@ export async function releaseWorkerStorageAttachment(
     readonly receiptDigest?: string;
     readonly storageRef: string;
     readonly createOriginPhysicalEpoch?: string;
+    readonly receiptStoreId?: string;
     readonly initializedTargets?: readonly WorkerStorageTarget[];
     readonly workspaceCleanupReadbackVerified?: boolean;
     readonly proofKind?: 'stopped_ack' | 'host_fence_or_watermark';
@@ -512,6 +514,8 @@ export async function markWorkerStorageAttachmentUnknown(
     readonly clearOccupant?: boolean;
     readonly expectedRevision: number;
     readonly hostLost?: boolean;
+    readonly physicalEpoch?: string;
+    readonly receiptStoreId?: string;
     readonly receiptDigest?: string;
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
@@ -587,6 +591,8 @@ export async function settleWorkerStoragePurge(
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
     readonly physicalEpoch?: string;
+    readonly receiptStoreId?: string;
+    readonly deleteRequestId?: string;
     readonly storageRef: string;
     /** Worker-decided durable purge authority and expected binding state. */
     readonly purgeAuthority?: WorkerStoragePurgeAuthority;
