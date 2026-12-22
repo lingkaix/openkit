@@ -51,7 +51,7 @@ import {
   requirePlainJsonObject,
   ruleNotWritten,
 } from './lifecycle-binding.js';
-import { AGENT_BINDING } from './lifecycle-bindings-agents.js';
+import { AGENT_BINDING, GOAL_BINDING } from './lifecycle-bindings-agents.js';
 import {
   SANDBOX_BINDING,
   SANDBOX_PARTICIPANT_BINDING,
@@ -363,6 +363,7 @@ const LIFECYCLE_OBJECT_BINDINGS: Readonly<{
   readonly [K in BoundLifecycleObject]: DeclarativeLifecycleBinding<K>;
 }> = Object.freeze({
   Agent: AGENT_BINDING,
+  Goal: GOAL_BINDING,
   Gate: GATE_BINDING,
   Turn: TURN_BINDING,
   Item: ITEM_BINDING,

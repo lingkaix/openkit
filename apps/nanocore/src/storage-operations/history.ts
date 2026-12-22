@@ -7,6 +7,7 @@ import { conversationTurnOperations } from '../runtime/conversation-turn-operati
 import { evidenceBundleReadOperations } from '../runtime/evidence-bundle-reads.js';
 import { gateStorageOperations } from '../runtime/gate.js';
 import { gateDeliveryOperations } from '../runtime/gate-delivery-operations.js';
+import { goalOperations } from '../runtime/goal-commands.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
 import { historyWriteOperations } from '../runtime/history-write-operations.js';
 import { readableCountOperations } from '../runtime/readable-counts.js';
@@ -26,6 +27,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   evidenceBundleReadOperations,
   gateDeliveryOperations,
   gateStorageOperations,
+  goalOperations,
   historyReadOperations,
   historyWriteOperations,
   presentationWrites,

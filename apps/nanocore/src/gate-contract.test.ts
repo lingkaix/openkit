@@ -3139,10 +3139,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
 
   it('Inv4-A1: refuses lifecycle registration, invocation, and raw writes for every unbound lifecycle object and missing table', () => {
     // Part 1: Registration fails closed for every stateful lifecycle object without a registered declarative binding.
-    const unboundByOwner = [
-      { owner: 'History', object: 'Goal' },
-      { owner: 'History', object: 'Task' },
-    ] as const;
+    const unboundByOwner = [{ owner: 'History', object: 'Task' }] as const;
     for (const { owner, object } of unboundByOwner) {
       expect(() =>
         defineOwnerStorageOperations(owner, {
@@ -3165,6 +3162,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     // Every bound object must refuse registration when effects are omitted.
     const boundByOwner = [
       { owner: 'History', object: 'Agent', family: 'workspace' },
+      { owner: 'History', object: 'Goal', family: 'workspace' },
       { owner: 'Hosts', object: 'Host', family: 'nanohost' },
       { owner: 'Execution', object: 'Sandbox', family: 'nanohost' },
       { owner: 'Execution', object: 'SandboxParticipant', family: 'nanohost' },
@@ -3210,8 +3208,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       })
     ).toThrow(/cannot declare lifecycle object/i);
 
-    // Part 2: Direct runner invocation on unbound Goal fails closed, AND raw writes on reserved
-    // unbound tables (`goals`, `goal_card_tasks`, `control_threads`) are blocked by the blanket barrier!
+    // An invalid Goal key and a stateless write cannot bypass the bound lifecycle.
     const fixture = createPublicGateFixture();
     const sqlite = new Database(fixture.dbPath);
     try {
@@ -3244,7 +3241,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       expect(transitionError).toBeInstanceOf(LifecycleGateError);
       expect((transitionError as LifecycleGateError).code).toBe('object_mismatch');
 
-      // Direct runObjectFactWrite(create / fact / stateless) on unbound Goal must all fail closed!
+      // A request id cannot identify a Goal.
       expect(() =>
         store.write((tx) =>
           runObjectFactWrite(tx, {
@@ -3277,7 +3274,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         )
       ).toThrow(LifecycleGateError);
 
-      // Reserved unbound tables reject raw owner writes immediately!
+      // The protected table still rejects direct owner writes.
       expect(() =>
         store.write((tx) => {
           tx.run(

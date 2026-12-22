@@ -6,6 +6,7 @@ import { createEntryModule } from './entry.js';
 import { createExecutionModule } from './execution.js';
 import { createFilesModule } from './files.js';
 import { createGatewayModule } from './gateway.js';
+import { createGoalsModule } from './goals.js';
 import { createHistoryModule } from './history.js';
 import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
@@ -30,6 +31,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createVaultModule(services, gateway),
     createHistoryModule(services),
     createAgentsModule(services),
+    createGoalsModule(services),
     createFilesModule(services),
     createHostsModule(services),
     createExecutionModule(services),

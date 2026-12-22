@@ -1,165 +1,57 @@
-import type {
-  GOAL_OPERATION_DEFINITIONS,
-  OperationDefinition,
-  OperationInput,
-} from '@openkit/app-api-schemas';
+import type { GOAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
-  authorizeWorkspace,
-  isCurrentDeploymentAdministrator,
-} from './auth/operation-authorizer.js';
-import { isThreadIdVisible } from './auth/thread-visibility.js';
-import type { OperationInvocationDependencies } from './operation-composition.js';
-import {
+  type AdmittedOperationContext,
   type FamilyImplementations,
-  type OperationInvocationContext,
   publicOperationActor,
 } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
-import { GoalCommandError } from './runtime/goal-error.js';
-import {
-  executeGoalOperation,
-  type GoalOperationId,
-  type GoalOperationInput,
-  requireCoordinatorGoal,
-} from './runtime/goal-owner.js';
+import { type Change, goalOperations } from './runtime/goal-commands.js';
+import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { workspaceTarget } from './storage/workspace-target.js';
 
-type AssertBidirectional<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-const _assertGoalOperationInputEquivalence: {
-  [K in GoalOperationId]: AssertBidirectional<OperationInput<K>, GoalOperationInput<K>>;
-} = {
-  'goal.create': true,
-  'goal.intent.revise': true,
-  'goal.card.create': true,
-  'goal.card.edit': true,
-  'goal.card.cancel': true,
-  'goal.plan.propose': true,
-  'goal.plan.approve': true,
-  'goal.cancel': true,
-  'goal.completion.accept': true,
-  'goal.read': true,
-};
-void _assertGoalOperationInputEquivalence;
+type OmitAuthority<T> = T extends Change ? Omit<T, 'caller' | 'actor'> : never;
 
-import { IdempotencyKeyConflictError } from './runtime/idempotent-command.js';
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
-
-/** Supplies exact Goal identity facts and only the bindings declared by the selected operation. */
-export function coordinatorOperationBindings(
-  context: Extract<OperationInvocationContext, { kind: 'coordinator' }>,
-  definition: OperationDefinition
-): {
-  readonly identity: Readonly<Record<string, unknown>>;
-  readonly bindings: Readonly<Record<string, unknown>>;
-} {
-  const bindings = {
-    workspaceId: context.workspaceId,
-    threadId: context.threadId,
-    goalId: context.goalId,
-    ...(definition.mutating ? { requestId: context.requestId } : {}),
-  };
-  return {
-    identity: { ...bindings, requestId: context.requestId },
-    bindings: Object.fromEntries(
-      Object.entries(bindings).filter(([field]) =>
-        Object.hasOwn(definition.inputSchema.shape, field)
-      )
-    ),
-  };
-}
-
-/** Revalidates the live Goal, Thread, credential and mutation fence before collection discovery. */
-export function resolveCoordinatorWorkspaceCandidates(
-  dependencies: Pick<OperationInvocationDependencies, 'coreDb' | 'store' | 'repositoryWorkspaceDb'>,
-  entry: Extract<OperationInvocationContext, { kind: 'coordinator' }>,
-  definition: OperationDefinition
-): readonly string[] | null {
-  const { coreDb, store, repositoryWorkspaceDb } = dependencies;
-  if (
-    !coreDb ||
-    !store ||
-    !repositoryWorkspaceDb ||
-    isWorkspaceMutationGateClosed(
-      getControlStoreWorkerClient(),
-      coreDb.dataRoot,
-      entry.workspaceId
-    ) ||
-    !authorizeWorkspace(coreDb, entry.actor, entry.workspaceId, definition)
-  )
-    return null;
-  const db = repositoryWorkspaceDb(entry.workspaceId);
-  try {
-    requireCoordinatorGoal(store, db, entry);
-    try {
-      if (
-        !isThreadIdVisible(
-          store,
-          entry.workspaceId,
-          entry.threadId,
-          entry.actor.userId,
-          isCurrentDeploymentAdministrator(coreDb, entry.actor),
-          definition.policyOperation,
-          { kind: 'user', userId: entry.actor.userId }
-        )
-      )
-        throw new OperationError('not_found', 'Thread not found.', 404);
-    } catch (cause) {
-      throw new OperationError('not_found', 'Thread not found.', 404, { cause });
-    }
-  } finally {
-    db.sqlite.close();
+/** Only the operation entry supplies a person. A Coordinator needs its own live Turn proof. */
+export function createGoalOperationImplementations(dataRoot: string) {
+  async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
+    if (context.kind !== 'public')
+      throw new OperationError('forbidden', 'A person must issue this Goal command.', 403);
+    const target = await workspaceTarget(dataRoot, input.workspaceId, {
+      access: 'write',
+      signal: context.signal,
+    });
+    await context.recheckAdmission?.();
+    const result = await getCoreStorageClient(dataRoot).write(
+      target,
+      goalOperations.ops[input.operation],
+      { ...input, caller: context.caller, actor: publicOperationActor(context) },
+      { signal: context.signal }
+    );
+    return result.value;
   }
-  // Candidate restriction precedes the Agent owner's content reads, including administrator discovery.
-  return [entry.workspaceId];
-}
-
-/** Exact ten-key join to the sole Goal domain owner. */
-export function createGoalOperationImplementations(
-  dependencies: Pick<
-    OperationInvocationDependencies,
-    'repositoryWorkspaceDb' | 'store' | 'goalServices' | 'coreDb' | 'inflightCommands'
-  >
-) {
-  const execute = async <K extends GoalOperationId>(
-    id: K,
-    input: OperationInput<K>,
-    context: OperationInvocationContext
-  ): Promise<import('@openkit/protocol/retained').GoalView> => {
-    const db = dependencies.repositoryWorkspaceDb!(input.workspaceId);
-    try {
-      return await executeGoalOperation(
-        id,
-        input as GoalOperationInput<K>,
-        {
-          actor: publicOperationActor(context),
-          ...(context.kind === 'coordinator' ? { coordinatorTurnId: context.turnId } : {}),
-        },
-        dependencies.store!,
-        db,
-        {
-          ...dependencies.goalServices,
-          ...(dependencies.coreDb ? { coreDb: dependencies.coreDb } : {}),
-          inflightCommands: dependencies.inflightCommands!,
-        }
-      );
-    } catch (error) {
-      if (error instanceof GoalCommandError || error instanceof IdempotencyKeyConflictError)
-        throw new OperationError(error.code, error.message, error.status, { cause: error });
-      throw error;
-    } finally {
-      db.sqlite.close();
-    }
-  };
   return {
-    'goal.create': (input, context) => execute('goal.create', input, context),
-    'goal.intent.revise': (input, context) => execute('goal.intent.revise', input, context),
-    'goal.card.create': (input, context) => execute('goal.card.create', input, context),
-    'goal.card.edit': (input, context) => execute('goal.card.edit', input, context),
-    'goal.card.cancel': (input, context) => execute('goal.card.cancel', input, context),
-    'goal.plan.propose': (input, context) => execute('goal.plan.propose', input, context),
-    'goal.plan.approve': (input, context) => execute('goal.plan.approve', input, context),
-    'goal.cancel': (input, context) => execute('goal.cancel', input, context),
-    'goal.completion.accept': (input, context) => execute('goal.completion.accept', input, context),
-    'goal.read': (input, context) => execute('goal.read', input, context),
-  } satisfies FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>;
+    'goal.create': (input, context) => command(context, { ...input, operation: 'goal.create' }),
+    'goal.intent.revise': (input, context) =>
+      command(context, { ...input, operation: 'goal.intent.revise' }),
+    'goal.card.create': (input, context) =>
+      command(context, { ...input, operation: 'goal.card.create' }),
+    'goal.card.edit': (input, context) =>
+      command(context, { ...input, operation: 'goal.card.edit' }),
+    'goal.card.cancel': (input, context) =>
+      command(context, { ...input, operation: 'goal.card.cancel' }),
+    'goal.cancel': (input, context) => command(context, { ...input, operation: 'goal.cancel' }),
+    'goal.read': async (input, context) => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'read',
+        signal: context.signal,
+      });
+      await context.recheckAdmission?.();
+      return getCoreStorageClient(dataRoot).read(
+        target,
+        goalOperations.ops.read,
+        { ...input, caller: context.caller },
+        { signal: context.signal }
+      );
+    },
+  } satisfies Partial<FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>>;
 }

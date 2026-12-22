@@ -1,0 +1,446 @@
+import {
+  deriveEntityId,
+  RequestIdSchema,
+  ThreadIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import { GoalActorContextSchema, type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import {
+  agentScopeKey,
+  type GoalFact,
+  type GoalRow,
+  goalState,
+  readAgent,
+} from '../storage/lifecycle-bindings-agents.js';
+import {
+  type LifecycleEffect,
+  runLifecycleTransition,
+  runObjectFactWrite,
+} from '../storage/lifecycle-commit-p03.js';
+import {
+  authorizeWorkspaceCaller,
+  mayReadThreadRecord,
+  parseStorageCaller,
+} from '../storage/storage-caller.js';
+import { stopAgent, stopAgentEffects } from './agent-stop.js';
+import { projectGoal, readCard, visibleGoal } from './goal-records.js';
+import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
+import { readThreadRow } from './history-records.js';
+import { createThread } from './history-turns.js';
+
+const id = z.string().min(1).max(160);
+const text = z.string().trim().min(1).max(16000);
+const revision = z.int().nonnegative();
+const scope = { workspaceId: WorkspaceIdSchema, caller: z.unknown().transform(parseStorageCaller) };
+const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.optional() });
+type Lookup = z.output<typeof lookup>;
+const command = { ...scope, actor: GoalActorContextSchema, requestId: RequestIdSchema };
+const address = { ...command, threadId: ThreadIdSchema, goalId: id };
+const card = { ...address, cardId: id, expectedRevision: revision };
+const changes = z.discriminatedUnion('operation', [
+  z.strictObject({
+    ...command,
+    operation: z.literal('goal.create'),
+    intent: text,
+    originThreadId: ThreadIdSchema.optional(),
+  }),
+  z.strictObject({
+    ...address,
+    operation: z.literal('goal.intent.revise'),
+    intent: text,
+    expectedRevision: revision,
+  }),
+  z.strictObject({
+    ...address,
+    operation: z.literal('goal.card.create'),
+    description: text,
+    priority: z.int(),
+  }),
+  z.strictObject({
+    ...card,
+    operation: z.literal('goal.card.edit'),
+    description: text,
+    priority: z.int(),
+  }),
+  z.strictObject({ ...card, operation: z.literal('goal.card.cancel'), reason: text }),
+  z.strictObject({
+    ...address,
+    operation: z.literal('goal.cancel'),
+    reason: text,
+    expectedRevision: revision,
+  }),
+]);
+export type Change = z.output<typeof changes>;
+export type GoalCommand = Change['operation'];
+function addressOf(input: Change) {
+  const { workspaceId, requestId } = input;
+  return input.operation === 'goal.create'
+    ? { workspaceId, goalId: `g_${requestId}`, threadId: deriveEntityId('th', ['goal', requestId]) }
+    : { workspaceId, goalId: input.goalId, threadId: input.threadId };
+}
+function agentOf(input: Change, generation: number | undefined) {
+  const { workspaceId, goalId, threadId } = addressOf(input);
+  if (!generation) throw new StorageOperationRefusalError('recovery_required');
+  return { threadId, scopeKey: agentScopeKey(workspaceId, generation, 'goal', goalId) };
+}
+function allowed(ctx: StorageReadContext, input: Change) {
+  const { workspaceId, caller } = input;
+  if (caller.kind !== 'user' || input.actor.userId !== caller.userId)
+    throw new StorageOperationRefusalError('forbidden');
+  const decision = authorizeWorkspaceCaller(ctx, workspaceId, caller);
+  if (!decision.allowed) return decision;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const { threadId } = addressOf(input);
+  const thread = readThreadRow(ctx.tx, owner, threadId)?.thread;
+  if (!mayReadThreadRecord(thread ?? { id: threadId, owner }, caller))
+    throw new StorageOperationRefusalError('not_found');
+  if (input.operation === 'goal.create') {
+    if (input.originThreadId) {
+      const origin = readThreadRow(ctx.tx, owner, input.originThreadId)?.thread;
+      if (!origin || !mayReadThreadRecord(origin, caller))
+        throw new StorageOperationRefusalError('not_found');
+    }
+  } else if (!thread || thread.status !== 'active')
+    throw new StorageOperationRefusalError('not_found');
+  return decision;
+}
+function original(input: Change) {
+  return JSON.stringify([input.operation, input.actor.userId, input.requestId]);
+}
+function current(tx: StorageReadTx, input: Change) {
+  const row = visibleGoal(tx, addressOf(input), input.caller);
+  if (!row) throw new StorageOperationRefusalError('not_found');
+  return row;
+}
+function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
+  const { workspaceId, goalId } = addressOf(input);
+  const subjectKey = { workspaceId, goalId };
+  if (input.operation === 'goal.create')
+    return [
+      { object: 'Goal', subjectKey, endsIn: ['Blocked'] },
+      { object: 'Agent', subjectKey: agentOf(input, ctx.generation), endsIn: ['Active'] },
+    ];
+  const row = current(ctx.tx, input);
+  if (row.goal.disposition || row.goal.stopping)
+    throw new StorageOperationRefusalError('goal_closed');
+  const expectedVersion = row.goal.changeRevision;
+  if (input.operation !== 'goal.cancel')
+    return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] }];
+  // A cancellation cannot stand in for a child Task drain or an unanswered decision.
+  if (row.pending || ctx.tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
+    throw new StorageOperationRefusalError('goal_drain_unavailable');
+  const key = agentOf(input, ctx.generation);
+  if (!readAgent(ctx.tx, key)) throw new StorageOperationRefusalError('recovery_required');
+  const reader = {
+    tx: ctx.tx,
+    owner: { kind: 'workspace' as const, workspaceId },
+    contentRoot: null,
+  };
+  return [
+    { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Stopping', 'Cancelled'] },
+    ...stopAgentEffects(reader, key),
+  ];
+}
+function expectRevision(actual: number, expected: number) {
+  if (actual !== expected) throw new StorageOperationRefusalError('revision_conflict');
+}
+function create(ctx: StorageWriteContext, input: Extract<Change, { operation: 'goal.create' }>) {
+  const { workspaceId, threadId, goalId } = addressOf(input);
+  const { intent, actor, requestId } = input;
+  const { tx, now } = ctx;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  if (readThreadRow(tx, owner, threadId))
+    throw new StorageOperationRefusalError('revision_conflict');
+  createThread(
+    { tx, now, owner, contentRoot: null, requestId },
+    {
+      id: threadId,
+      owner,
+      entryPath: 'conversation',
+      name: intent.slice(0, 100),
+      preview: intent.slice(0, 100),
+      status: 'active',
+      visibility: 'workspace',
+      ...(input.originThreadId ? { parentThreadId: input.originThreadId } : {}),
+      createdAt: now,
+      updatedAt: now,
+    }
+  );
+  const originalKey = original(input);
+  const goal: GoalFact = {
+    goalId,
+    workspaceId,
+    threadId,
+    responsibleUserId: actor.userId,
+    responsibleActorContext: actor,
+    intent,
+    intentRevision: 0,
+    intentHistory: [{ revision: 0, intent, actorId: actor.userId, at: now }],
+    proposedPlanVersionId: null,
+    activePlanVersionId: null,
+    disposition: null,
+    changeRevision: 1,
+    consideredRevision: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  runObjectFactWrite(tx, {
+    kind: 'create',
+    object: 'Goal',
+    ownerModule: 'History',
+    subjectKey: { workspaceId, goalId },
+    originalKey,
+    committedAt: now,
+    requestId,
+    initialState: 'Blocked',
+    decide: () => ({ authorized: true, data: goal }),
+  });
+  const key = agentOf(input, ctx.generation);
+  runObjectFactWrite(tx, {
+    kind: 'create',
+    object: 'Agent',
+    ownerModule: 'History',
+    subjectKey: key,
+    originalKey: `goal-agent:${goalId}`,
+    committedAt: now,
+    requestId,
+    initialState: 'Active',
+    decide: () => ({ authorized: true, data: { originalKey, turnId: null } }),
+  });
+}
+function cancel(
+  ctx: StorageWriteContext,
+  input: Extract<Change, { operation: 'goal.cancel' }>,
+  row: GoalRow
+) {
+  const { tx, now, generation } = ctx;
+  const { goal } = row;
+  const { requestId, workspaceId, goalId, actor, reason } = input;
+  expectRevision(goal.changeRevision, input.expectedRevision);
+  if (!generation) throw new StorageOperationRefusalError('recovery_required');
+  const key = agentOf(input, generation);
+  const common = {
+    object: 'Goal' as const,
+    ownerModule: 'History' as const,
+    requestId,
+    committedAt: now,
+    subjectKey: { workspaceId, goalId },
+    evidence: { generation },
+  };
+  const facts = { actorId: actor.userId, reason, at: now };
+  const stopping = {
+    ...goal,
+    changeRevision: goal.changeRevision + 1,
+    updatedAt: now,
+    stopping: { ...facts, target_terminal: 'Cancelled' as const },
+  };
+  runLifecycleTransition(tx, {
+    ...common,
+    originalKey: original(input),
+    expectedVersion: goal.changeRevision,
+    edgeId: goalState(row) === 'Active' ? 'G3_' : 'G4_',
+    decide: () => ({ authorized: true, patch: stopping }),
+  });
+  stopAgent(
+    {
+      tx,
+      owner: { kind: 'workspace', workspaceId },
+      now,
+      requestId,
+      contentRoot: null,
+      generation,
+    },
+    key,
+    new Date(Date.parse(now) + 30000).toISOString()
+  );
+  if (readAgent(tx, key)?.fact.state !== 'Stopped') return;
+  runLifecycleTransition(tx, {
+    ...common,
+    originalKey: `goal-cancelled:${goalId}`,
+    expectedVersion: stopping.changeRevision,
+    edgeId: 'G7_',
+    decide: () => ({
+      authorized: true,
+      patch: {
+        ...stopping,
+        stopping: null,
+        changeRevision: stopping.changeRevision + 1,
+        disposition: { ...facts, kind: 'cancelled' },
+      },
+    }),
+  });
+}
+function apply(ctx: StorageWriteContext, input: Change) {
+  if (input.operation === 'goal.create') return create(ctx, input);
+  const { tx, now } = ctx;
+  const row = current(tx, input);
+  if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
+  const { goal } = row;
+  const { goalId, workspaceId, requestId } = input;
+  const patch = { ...goal, updatedAt: now, changeRevision: goal.changeRevision + 1 };
+  if (input.operation === 'goal.intent.revise') {
+    expectRevision(goal.intentRevision, input.expectedRevision);
+    patch.intent = input.intent;
+    patch.intentRevision++;
+    patch.intentHistory = [
+      ...goal.intentHistory,
+      {
+        revision: patch.intentRevision,
+        intent: input.intent,
+        actorId: input.actor.userId,
+        at: now,
+      },
+    ];
+  } else if (input.operation === 'goal.card.create') {
+    const cardId = `gc_${requestId}`;
+    const value = StoredGoalCardV1Schema.parse({
+      cardId,
+      goalId,
+      description: input.description,
+      priority: input.priority,
+      revision: 0,
+      cancelled: false,
+      cancellationReason: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    tx.run(
+      'INSERT INTO goal_cards(card_id,goal_id,payload_json,schema_version) VALUES(?,?,?,1)',
+      cardId,
+      goalId,
+      JSON.stringify(value)
+    );
+  } else {
+    const { cardId } = input;
+    const { record, payload } = readCard(tx, goalId, cardId);
+    expectRevision(record.revision, input.expectedRevision);
+    if (record.cancelled || record.stopping)
+      throw new StorageOperationRefusalError('card_cancelled');
+    if (
+      input.operation === 'goal.card.cancel' &&
+      tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=? AND card_id=?', goalId, cardId)
+    )
+      throw new StorageOperationRefusalError('goal_drain_unavailable');
+    const update =
+      input.operation === 'goal.card.cancel'
+        ? { cancelled: true, cancellationReason: input.reason }
+        : { description: input.description, priority: input.priority };
+    const after = { ...record, ...update, revision: record.revision + 1, updatedAt: now };
+    if (
+      tx.run(
+        'UPDATE goal_cards SET payload_json=? WHERE goal_id=? AND card_id=? AND payload_json=?',
+        JSON.stringify(after),
+        goalId,
+        cardId,
+        payload
+      ).changes !== 1
+    )
+      throw new StorageOperationRefusalError('revision_conflict');
+  }
+  runObjectFactWrite(tx, {
+    kind: 'fact',
+    object: 'Goal',
+    ownerModule: 'History',
+    subjectKey: { workspaceId, goalId },
+    expectedVersion: goal.changeRevision,
+    originalKey: original(input),
+    requestId,
+    committedAt: now,
+    decide: () => ({ authorized: true, patch }),
+  });
+}
+
+function write<K extends GoalCommand>(operation: K) {
+  return {
+    kind: 'write' as const,
+    op: `history.${operation}` as const,
+    families: ['workspace'] as const,
+    lifecycleObjects: ['Goal', 'Agent', 'Turn', 'Item', 'Gate'] as const,
+    bindSubject: (input: Change) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => {
+      const p = changes.safeParse(payload);
+      if (!p.success || p.data.operation !== operation)
+        throw new StorageOperationRefusalError('invalid_request');
+      return p.data;
+    },
+    validateOutput: (value: unknown) => GoalViewSchema.parse(value),
+    authorize: allowed,
+    effects,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
+      key: (view: GoalView) => view.goal?.goalId ?? '',
+      project: (tx: StorageReadTx, input: Change) =>
+        projectGoal(tx, current(tx, input), input.caller),
+    },
+    receipt: {
+      mode: 'required' as const,
+      commandName: operation,
+      keyFromInput: (input: Change) => {
+        const { caller: _caller, actor, requestId, ...semanticInput } = input;
+        return {
+          requestId,
+          scope: { workspaceId: input.workspaceId, actorId: actor.userId },
+          semanticInput,
+          responseKind: 'goal',
+          responseId: addressOf(input).goalId,
+        };
+      },
+      authorizeReplay: allowed,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Change) => {
+        if (
+          tx.get('SELECT 1 FROM lifecycle_original_commits WHERE original_key=?', original(input))
+        )
+          throw new StorageOperationRefusalError('recovery_required');
+      },
+    },
+    handler: (ctx: StorageWriteContext, input: Change) => {
+      apply(ctx, input);
+      const { workspaceId, threadId, goalId } = addressOf(input);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          actor: { kind: 'user', id: input.actor.userId },
+          workspaceId,
+          threadId,
+          resource: goalId,
+          requestId: input.requestId,
+          category: 'command',
+          action: operation,
+          outcome: 'succeeded',
+          summary: 'Recorded a Goal command.',
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  };
+}
+
+export const goalOperations = defineOwnerStorageOperations('History', {
+  read: {
+    kind: 'read',
+    op: 'history.goal.read',
+    families: ['workspace'],
+    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => lookup.parse(payload),
+    validateOutput: (value: unknown) => GoalViewSchema.parse(value),
+    authorize: (ctx: StorageReadContext, input: Lookup) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: Lookup) =>
+      projectGoal(ctx.tx, visibleGoal(ctx.tx, input, input.caller), input.caller),
+  },
+  'goal.create': write('goal.create'),
+  'goal.intent.revise': write('goal.intent.revise'),
+  'goal.card.create': write('goal.card.create'),
+  'goal.card.edit': write('goal.card.edit'),
+  'goal.card.cancel': write('goal.card.cancel'),
+  'goal.cancel': write('goal.cancel'),
+});

@@ -12,6 +12,10 @@ import type {
   AgentKey,
   AgentRow,
   AgentSlot,
+  GoalEvidence,
+  GoalFact,
+  GoalKey,
+  GoalRow,
 } from './lifecycle-bindings-agents.js';
 import type {
   HostReport,
@@ -63,6 +67,7 @@ export type BoundLifecycleObject = keyof LifecycleStoredRowMap;
 
 /** Typed maps for the declarative bindings of currently bound stateful objects. */
 export interface LifecycleStoredRowMap {
+  readonly Goal: GoalRow;
   readonly Agent: AgentRow;
   readonly Gate: StoredGateRow;
   readonly Turn: StoredTurnRow;
@@ -75,6 +80,7 @@ export interface LifecycleStoredRowMap {
 }
 
 export interface LifecycleSubjectKeyMap {
+  readonly Goal: GoalKey;
   readonly Agent: AgentKey;
   readonly Gate: { readonly requestId: string };
   readonly Turn: { readonly id: string };
@@ -87,6 +93,7 @@ export interface LifecycleSubjectKeyMap {
 }
 
 export interface LifecycleExpectedVersionMap {
+  readonly Goal: number;
   readonly Agent: number;
   readonly Gate: string;
   readonly Turn: number;
@@ -99,6 +106,7 @@ export interface LifecycleExpectedVersionMap {
 }
 
 export interface LifecycleCreateDataMap {
+  readonly Goal: GoalFact;
   readonly Agent: AgentCreate;
   readonly Gate: GateCreateData;
   readonly Turn: TurnCreateData;
@@ -111,6 +119,7 @@ export interface LifecycleCreateDataMap {
 }
 
 export interface LifecycleTransitionPatchMap {
+  readonly Goal: GoalFact;
   readonly Agent: null;
   readonly Gate: GateTransitionPatch;
   readonly Turn: TurnTransitionPatch;
@@ -123,6 +132,7 @@ export interface LifecycleTransitionPatchMap {
 }
 
 export interface LifecycleFactPatchMap {
+  readonly Goal: GoalFact;
   readonly Agent: AgentSlot;
   readonly Gate: GateFactPatch;
   readonly Turn: TurnFactPatch;
@@ -136,6 +146,7 @@ export interface LifecycleFactPatchMap {
 
 /** Edges of each bound object. A guard table is complete over them, so a missing guard does not compile. */
 export interface LifecycleEdgeMap {
+  readonly Goal: Extract<LifecycleEdgeId, `G${number}_`>;
   readonly Agent: Extract<LifecycleEdgeId, `A${number}`>;
   readonly Gate: Extract<LifecycleEdgeId, `G_${number}`>;
   readonly Turn: Extract<LifecycleEdgeId, `T${number}`>;
@@ -153,6 +164,7 @@ export interface LifecycleEdgeMap {
  * A guard compares it with the stored row, so evidence about another subject or version refuses.
  */
 export interface LifecycleEvidenceMap {
+  readonly Goal: GoalEvidence;
   readonly Agent: AgentActivation;
   readonly Gate: never;
   readonly Turn: { readonly generation: number | undefined };
