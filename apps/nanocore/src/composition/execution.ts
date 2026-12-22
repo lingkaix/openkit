@@ -19,6 +19,8 @@ import {
   runAutomationScanOnce,
 } from '../runtime/automation-admission.js';
 import { createEnvironmentOperationImplementations } from '../runtime/environment-operation-implementations.js';
+import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
+import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
@@ -387,6 +389,13 @@ export function createExecutionModule(
         automationStore,
         dataRoot,
       }),
+      ...createExternalTriggerOperationImplementations({
+        dataRoot,
+        automationStore,
+        resolveSelection: resolveAutomationSelection,
+        beginAutomationTurn: (input) => turnRunner.beginAutomationTurn(input),
+        shutdown,
+      }),
       ...createSchedulerAdmissionOperationImplementations({
         dataRoot,
         runtimeConfig,
@@ -416,6 +425,7 @@ export function createExecutionModule(
         };
       },
     },
+    attention: createExecutionAttentionSource(dataRoot),
     recover: async () => {
       await turnRunner.recover();
     },

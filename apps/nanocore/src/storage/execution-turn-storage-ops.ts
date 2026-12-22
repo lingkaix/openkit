@@ -141,6 +141,7 @@ export interface OpenWorkerAttemptSummary {
   readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
   readonly terminalCause: string | null;
   readonly requestId: string | null;
+  readonly backendId: string;
   readonly requestedAgentId: string;
   readonly modelId: string | null;
   readonly workerStorageChoiceJson: string | null;
@@ -694,6 +695,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 a.disposition,
                 a.terminal_cause AS terminalCause,
                 e.request_id AS requestId,
+                e.backend_id AS backendId,
                 e.requested_agent_id AS requestedAgentId,
                 e.model_id AS modelId,
                 e.worker_storage_choice_json AS workerStorageChoiceJson,

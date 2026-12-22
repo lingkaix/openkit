@@ -2,12 +2,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HumanAttentionRowSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
+import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
+import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { readFrozenSchedulerInputOffMain } from '../runtime/scheduler-dispatch-frozen-input.js';
@@ -4082,6 +4085,180 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           timestamp: '2026-12-22T08:03:05.000Z',
         })
       ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('projects Execution attention rows cleanly (admissions, closing attempts, checkpoints with retry only when eligible) and refuses unauthorized automation.event-admit calls', async () => {
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([memberId]);
+    roots.push(fixture.dataRoot);
+    try {
+      fixture.core
+        .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
+        .run(memberId, 'Member', `${memberId}@example.invalid`);
+      const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+      const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const attemptId = allocateEntityId('attempt');
+      const launchId = allocateEntityId('launch');
+      await createThread(historyScope, {
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Attention thread',
+        preview: 'Attention thread',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T09:00:00.000Z',
+        updatedAt: '2026-12-22T09:00:00.000Z',
+        status: 'active',
+      } as never);
+      await createTurn(historyScope, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId,
+          triggerActor: { kind: 'user', id: memberId },
+          error: null,
+          agentId: 'agent-default',
+          agentProfileId: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Attention turn',
+        start: true,
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+            backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+            workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+            requested_agent_id, enqueued_at, status, denial_reason, schema_version
+          ) VALUES ('openshell', ?, 'q_att_1', 'req_att_1', ?, '[]', ?, ?, ?, 'in_att_1', ?, 'agent-default', '2026-12-22T09:00:00.000Z', 'denied', 'queue-full', 1)`
+        )
+        .run(
+          'a'.repeat(64),
+          JSON.stringify({ kind: 'user', id: memberId }),
+          fixture.workspaceId,
+          threadId,
+          turnId,
+          'b'.repeat(64)
+        );
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+            attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id,
+            phase, disposition, operation_id, created_at, schema_version
+          ) VALUES (?, 'q_att_1', ?, ?, ?, ?, 'closing', 'unknown', 'op_att_1', '2026-12-22T09:00:01.000Z', 1)`
+        )
+        .run(attemptId, fixture.workspaceId, threadId, turnId, launchId);
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        requestId: 'req_att_1',
+        requestInputHash: 'c'.repeat(64),
+        now: () => '2026-12-22T09:00:02.000Z',
+      });
+      await bindWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        workerSessionId: launchId,
+        now: () => '2026-12-22T09:00:03.000Z',
+      });
+      await cancelTurn(historyScope, turnId, { outcome: 'interrupted' });
+
+      const attention = createExecutionAttentionSource(fixture.dataRoot);
+      const rows = await attention({
+        workspaceId: fixture.workspaceId,
+        context: {
+          caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+        } as never,
+      });
+      for (const row of rows) {
+        expect(HumanAttentionRowSchema.safeParse(row).success, row.id).toBe(true);
+      }
+      expect(rows.map((row) => row.id).sort()).toEqual([
+        `checkpoint:${fixture.workspaceId}:${threadId}:${turnId}`,
+        `execution-attempt:${attemptId}`,
+        'scheduler-admission:q_att_1',
+      ]);
+      // While attempt is still closing, checkpoint MUST NOT offer retry_from_checkpoint.
+      const ckptBefore = rows.find((row) => row.kind === 'checkpoint_recovery')!;
+      expect(ckptBefore.actions.some((a) => a.kind === 'retry_from_checkpoint')).toBe(false);
+
+      // Once attempt closes cleanly as interrupted, checkpoint offers retry_from_checkpoint and attempt row clears.
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed', disposition = 'accepted', terminal_cause = 'interrupted'
+           WHERE attempt_id = ?`
+        )
+        .run(attemptId);
+      const rowsAfter = await attention({
+        workspaceId: fixture.workspaceId,
+        context: {
+          caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+        } as never,
+      });
+      expect(rowsAfter.some((row) => row.id === `execution-attempt:${attemptId}`)).toBe(false);
+      const ckptAfter = rowsAfter.find((row) => row.kind === 'checkpoint_recovery')!;
+      expect(ckptAfter.actions.some((a) => a.kind === 'retry_from_checkpoint')).toBe(true);
+
+      // automation.event-admit refuses non-worker or mismatched lineage callers with 403.
+      const extOps = createExternalTriggerOperationImplementations({
+        dataRoot: fixture.dataRoot,
+        automationStore: {} as never,
+        resolveSelection: () => ({ kind: 'refused', reason: 'authority_denied' }),
+        beginAutomationTurn: async () => {},
+      });
+      await expect(
+        extOps['automation.event-admit'](
+          {
+            workspaceId: fixture.workspaceId,
+            threadId,
+            turnId,
+            eventKey: 'evt/1',
+            input: 'Handle event 1.',
+          },
+          {
+            kind: 'public',
+            caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+          } as never
+        )
+      ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+      await expect(
+        extOps['automation.event-admit'](
+          {
+            workspaceId: fixture.workspaceId,
+            threadId,
+            turnId,
+            eventKey: 'evt/1',
+            input: 'Handle event 1.',
+          },
+          {
+            kind: 'worker',
+            actor: {
+              kind: 'automation',
+              id: allocateEntityId('auto'),
+              responsibleUserId: memberId,
+            },
+            lineage: {
+              workspaceId: fixture.workspaceId,
+              threadId,
+              turnId: allocateEntityId('tu'),
+              launchId,
+              packageSnapshotId: 'aep_other',
+            },
+          } as never
+        )
+      ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
     } finally {
       await fixture.close();
     }
