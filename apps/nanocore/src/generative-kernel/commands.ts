@@ -54,19 +54,30 @@ async function target(access: Access, mode: 'read' | 'write') {
   return workspace;
 }
 
+async function existingTarget(access: Access, appId: string, mode: 'read' | 'write') {
+  const { dataRoot, workspaceId, caller, signal } = access;
+  const workspace = await target(access, mode);
+  if (
+    !(await getCoreStorageClient(dataRoot).read(
+      workspace,
+      apps.present,
+      { caller, input: { workspaceId, appId } },
+      { signal }
+    ))
+  )
+    throw new OperationError('not_found', 'Light App not found.', 404);
+  return lightAppTarget(dataRoot, workspaceId, appId);
+}
+
 /** Only an identified, damaged app has an unavailable catalog entry. Losing a read is not an empty catalog. */
 async function inspect(access: Access, appId: string): Promise<GetLightAppResponse> {
   const { dataRoot, workspaceId, caller, signal } = access;
-  const client = getCoreStorageClient(dataRoot);
-  const input = { workspaceId, appId };
-  const workspace = await target(access, 'read');
-  if (!(await client.read(workspace, apps.present, { caller, input }, { signal })))
-    throw new OperationError('not_found', 'Light App not found.', 404);
+  const db = await existingTarget(access, appId, 'read');
   try {
-    return await client.read(
-      lightAppTarget(dataRoot, workspaceId, appId),
+    return await getCoreStorageClient(dataRoot).read(
+      db,
       operations.get,
-      { caller, input },
+      { caller, input: { workspaceId, appId } },
       { signal }
     );
   } catch (error) {
@@ -110,8 +121,7 @@ export function createKernelOperations(dataRoot: string) {
     context: AdmittedOperationContext,
     mode: 'read' | 'write'
   ) => {
-    await target(scope(input.workspaceId, context), mode);
-    return lightAppTarget(dataRoot, input.workspaceId, input.appId);
+    return existingTarget(scope(input.workspaceId, context), input.appId, mode);
   };
   const command = <I>(input: I, context: AdmittedOperationContext) => ({
     caller: context.caller,
@@ -121,9 +131,10 @@ export function createKernelOperations(dataRoot: string) {
   return {
     'kernel.apps.create': async (input, context) => {
       const appId = allocateAppId(input.workspaceId, input.requestId);
+      await target(scope(input.workspaceId, context), 'write');
       return (
         await client().write(
-          await app({ workspaceId: input.workspaceId, appId }, context, 'write'),
+          lightAppTarget(dataRoot, input.workspaceId, appId),
           apps.create,
           command(input, context),
           { signal: context.signal }

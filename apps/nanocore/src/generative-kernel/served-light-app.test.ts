@@ -35,5 +35,14 @@ it('A-GEN-27/29: Core serves Light App records through JSON after a restart', as
   const next = await startCore({ dataRoot });
   const saved = ok(await next.call('kernel.records.get', { ...target, recordId: id }));
   expect(saved).toMatchObject({ id, revision: 1, data: { note: 'Retained.' } });
+  const { id: other } = ok(await next.call('workspace.create', { name: 'Another' }));
+  const foreign = { ...target, workspaceId: other };
+  expect.soft((await next.call('kernel.records.list', foreign)).status).toBe(404);
+  expect
+    .soft((await next.call('kernel.records.get', { ...foreign, recordId: id })).status)
+    .toBe(404);
+  expect
+    .soft((await next.call('kernel.snapshots.list', { workspaceId: other, appId })).status)
+    .toBe(404);
   expect(await next.stop()).toBe(0);
 }, 30000);
