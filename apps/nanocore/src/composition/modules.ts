@@ -2,6 +2,7 @@ import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
 import { createExecutionModule } from './execution.js';
 import { createFilesModule } from './files.js';
+import { createGatewayModule } from './gateway.js';
 import { createHistoryModule } from './history.js';
 import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
@@ -17,11 +18,13 @@ import { createWorkspaceModule } from './workspace.js';
  * argument, so its creator is above it in this list.
  */
 export function createModules(services: CoreServices): readonly CoreModule[] {
+  const gateway = createGatewayModule(services);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
     createPolicyModule(services),
-    createVaultModule(services),
+    gateway,
+    createVaultModule(services, gateway),
     createHistoryModule(services),
     createFilesModule(services),
     createHostsModule(services),

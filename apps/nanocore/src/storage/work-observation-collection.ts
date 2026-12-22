@@ -23,6 +23,18 @@ export const ObservationTruncationSchema = z
     { message: 'Observation omission count does not match its intake range' }
   );
 
+/** Delivered after the native owner's FULL acknowledgement, never from a rolled-back savepoint. */
+export class ObservationCollectionStoppedError extends Error {
+  readonly code = 'observation_limit_reached';
+  constructor(
+    readonly disposition: 'truncated' | 'closed',
+    readonly truncation: ObservationTruncation | null
+  ) {
+    super('Work observation collection is closed.');
+    this.name = 'ObservationCollectionStoppedError';
+  }
+}
+
 export type ObservationTruncation = z.infer<typeof ObservationTruncationSchema>;
 
 export const WORK_OBSERVATION_TRUNCATION_FEATURE = 'openkit.work-observations.truncation.v1';

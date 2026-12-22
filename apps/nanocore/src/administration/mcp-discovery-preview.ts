@@ -3,9 +3,14 @@ import { existsSync } from 'node:fs';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { digestOpenKitTree } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
-import { authorizeWorkspace, requireAdministratorOperation } from '../auth/operation-authorizer.js';
+import { allocateEntityId } from '@openkit/protocol';
+import { recordServerAuditEvent } from '../audit-events.js';
+import {
+  type AuthorityDataRoot,
+  authorizeWorkspace,
+  requireAdministratorOperation,
+} from '../auth/operation-authorizer.js';
 import { loadResourceCatalog, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -15,59 +20,81 @@ import {
   type WorkerMcpGatewayCredentials,
   type WorkerMcpGatewayServerInput,
 } from '../runtime/worker-mcp-gateway.js';
-import {
-  ControlStoreWorkerError,
-  getControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration, resolveDataRootPath } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
-import { recordVaultAuditEvent as recordServerAuditEvent } from '../vault/vault-admin-audit-events.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
-import { getVaultGrant } from '../vault/vault-grants.js';
-import { getVaultReference } from '../vault/vault-references.js';
+import {
+  createVaultInjectionPlanOffMain,
+  createVaultInjectionReceiptOffMain,
+  getVaultGrantOffMain,
+  getVaultReferenceOffMain,
+} from '../vault/vault-storage.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 
 type Input = OperationInput<'administration.mcp-discovery-preview'>;
 
+/** Dependencies for off-Main MCP discovery preview. */
+export interface McpDiscoveryPreviewDependencies {
+  readonly dataRoot?: string | undefined;
+  readonly coreDb?: AuthorityDataRoot | undefined;
+  readonly vaultUnlockState?: VaultUnlockState | undefined;
+}
+
 /** Observe one canonical configuration through a fresh existing Gateway; no Worker admission is fabricated. */
 export async function previewMcpDiscovery(
-  dependencies: OperationInvocationDependencies,
+  dependencies: McpDiscoveryPreviewDependencies,
   input: Input,
   context: AdmittedOperationContext
-) {
+): Promise<OperationOutput<'administration.mcp-discovery-preview'>> {
   try {
-    const coreDb = dependencies.coreDb;
-    const dataRoot = dependencies.dataRoot ?? dependencies.store?.getDataRoot();
-    if (!coreDb || !dataRoot)
+    const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
+    if (!dataRoot) {
       throw new OperationError('storage_unavailable', 'MCP preview storage is unavailable.', 503);
+    }
+    const owner: AuthorityDataRoot = { dataRoot };
     const actor = publicOperationActor(context);
     const scope = input.catalogScope;
     const workspaceId = scope.kind === 'workspace' ? scope.workspaceId : null;
+    const vaultOwner =
+      scope.kind === 'server'
+        ? ({ ownerScope: 'server' } as const)
+        : ({ ownerScope: 'workspace', workspaceId: scope.workspaceId } as const);
     const previewId = randomUUID();
+
     const currentAdmin = () => {
       try {
-        return requireAdministratorOperation(coreDb, actor, 'api.call', undefined, 'mcp');
+        return requireAdministratorOperation(owner, actor, 'api.call', undefined, 'mcp');
       } catch (cause) {
         throw new OperationError('forbidden', 'Current administrator authority is required.', 403, {
           cause,
         });
       }
     };
-    /** Compare exact retained authority before contacting upstream and after every asynchronous discovery boundary. */
-    const current = () => {
+
+    const current = async () => {
       currentAdmin();
       if (workspaceId) {
+        let hasActiveTarget = false;
+        try {
+          await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+          hasActiveTarget = true;
+        } catch {
+          hasActiveTarget = false;
+        }
         if (
+          !hasActiveTarget ||
           !isActiveWorkspaceGeneration(dataRoot, workspaceId) ||
-          !dependencies.store?.getWorkspace(workspaceId) ||
-          !authorizeWorkspace(coreDb, actor, workspaceId, {
+          !authorizeWorkspace(owner, actor, workspaceId, {
             policyOperation: 'workspace.read',
             mutating: false,
           })
-        )
+        ) {
           throw new OperationError('not_found', 'MCP preview Workspace is unavailable.', 404);
+        }
       }
       const catalog = loadResourceCatalog(dataRoot, scope);
       const entry = catalog.mcp.entries.find((candidate) => candidate.id === input.mcpId);
@@ -78,23 +105,27 @@ export async function previewMcpDiscovery(
       if (
         catalog.revision !== input.expectedRevision ||
         (binding?.revision ?? null) !== input.expectedBindingRevision
-      )
+      ) {
         throw new OperationError(
           'conflict',
           'MCP preview identity is stale. Read current configuration.',
           409
         );
-      if (!entry || entry.availability === 'removed' || !version)
+      }
+      if (!entry || entry.availability === 'removed' || !version) {
         throw new OperationError('not_found', 'MCP preview configuration is unavailable.', 404);
-      if (version.declaration.kind !== 'http')
+      }
+      if (version.declaration.kind !== 'http') {
         throw new OperationError(
           'forbidden',
           'Retained stdio is inactive. Create a new HTTP entry.',
           403
         );
+      }
       return { catalog, version };
     };
-    const source = current();
+
+    const source = await current();
     const backend = dependencies.vaultUnlockState?.backend();
     const headers: Record<string, string> = {};
     const query: Record<string, string> = {};
@@ -111,10 +142,12 @@ export async function previewMcpDiscovery(
     const transport = mcpTransportFromDeclaration(source.version.declaration);
     const sinks = new Set<string>();
     const slots = new Set<string>();
-    /** Human preview cannot satisfy a Worker target or borrow another scope's grant. */
-    const authority = (grantId: string) => {
-      const grant = getVaultGrant(coreDb, grantId);
-      const reference = grant ? getVaultReference(coreDb, grant.vaultReferenceId) : null;
+
+    const authority = async (grantId: string) => {
+      const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, grantId);
+      const reference = grant
+        ? await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId)
+        : null;
       const expiry = grant?.expiresAt ? Date.parse(grant.expiresAt) : null;
       if (
         !backend ||
@@ -133,7 +166,7 @@ export async function previewMcpDiscovery(
         grant.ownerScope !== scope.kind ||
         grant.lifetime !== scope.kind ||
         (workspaceId !== null &&
-          !authorizeWorkspace(coreDb, actor, workspaceId, {
+          !authorizeWorkspace(owner, actor, workspaceId, {
             policyOperation: 'vault.use',
             mutating: true,
           })) ||
@@ -149,12 +182,13 @@ export async function previewMcpDiscovery(
         grant.allowedInjectionPaths[0] !== 'gateway-only' ||
         reference.backendKind !== backend.kind ||
         (scope.kind === 'server' && !isCurrentServerMcpMaterial(backend, reference))
-      )
+      ) {
         throw new OperationError(
           'forbidden',
           'MCP preview credential authority is unavailable.',
           403
         );
+      }
       const inventory = backend
         .listReferences({ ownerScope: scope.kind, ...(workspaceId ? { workspaceId } : {}) })
         .find((candidate) => candidate.referenceId === reference.referenceId);
@@ -166,29 +200,32 @@ export async function previewMcpDiscovery(
         (inventory.workspaceId ?? null) !== workspaceId ||
         inventory.userId !== undefined ||
         inventory.providerSubscriptionAccount !== undefined
-      )
+      ) {
         throw new OperationError(
           'forbidden',
           'MCP preview credential authority is unavailable.',
           403
         );
+      }
       return { grant, reference };
     };
+
     const materialChanged = () =>
       new OperationError('forbidden', 'MCP preview material changed.', 403);
-    /** Same full-injection authority check before and after the temporary upstream exchange. */
-    const assertCurrentInjections = () => {
-      current();
+
+    const assertCurrentInjections = async () => {
+      await current();
       for (const item of injections) {
-        const now = authority(item.grantId);
+        const now = await authority(item.grantId);
         if (
           now.reference.referenceId !== item.referenceId ||
           now.reference.currentVersion !== item.version
-        )
+        ) {
           throw materialChanged();
+        }
       }
     };
-    // Validate every sink and grant before resolving any material or making a connection.
+
     for (const binding of input.credentialBindings) {
       const sinkKey = `${binding.sink.kind}:${binding.sink.kind === 'header' ? binding.sink.name.toLowerCase() : binding.sink.name}`;
       if (
@@ -197,22 +234,25 @@ export async function previewMcpDiscovery(
         !['header', 'query'].includes(binding.sink.kind) ||
         (new URL(transport.endpoint).protocol !== 'https:' &&
           !['localhost', '127.0.0.1', '[::1]'].includes(new URL(transport.endpoint).hostname))
-      )
+      ) {
         throw new OperationError(
           'forbidden',
           'MCP preview credential binding is unavailable.',
           403
         );
+      }
       slots.add(binding.slot);
       sinks.add(sinkKey);
-      authority(binding.vaultGrantId);
+      await authority(binding.vaultGrantId);
     }
+
     if (source.version.packageRootDigest) {
       const plugin = source.catalog.plugins.versions.find(
         (candidate) => candidate.digest === source.version.packageRootDigest
       );
-      if (!workspaceId || !plugin)
+      if (!workspaceId || !plugin) {
         throw new OperationError('not_found', 'MCP preview package is unavailable.', 404);
+      }
       const packageRoot = resolveDataRootPath(
         dataRoot,
         'workspaces',
@@ -222,21 +262,23 @@ export async function previewMcpDiscovery(
         plugin.entryId,
         plugin.digest.slice('sha256:'.length)
       );
-      if (!existsSync(packageRoot))
+      if (!existsSync(packageRoot)) {
         throw new OperationError('not_found', 'MCP preview package is unavailable.', 404);
+      }
       if (
         digestOpenKitTree(packageRoot, { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 }).digest !==
         source.version.packageRootDigest
-      )
+      ) {
         throw new OperationError(
           'mcp_preview_unavailable',
           'MCP preview package integrity is unavailable.',
           503
         );
+      }
     }
+
     const audit = async (outcome: 'succeeded' | 'failed', summary: string) =>
-      await recordServerAuditEvent({
-        coreDb,
+      recordServerAuditEvent(dataRoot, {
         actor: context.actorRef,
         authentication: context.authentication,
         workspaceId,
@@ -246,39 +288,44 @@ export async function previewMcpDiscovery(
         outcome,
         summary,
       });
+
     const deadline = AbortSignal.timeout(input.timeoutMs);
     const signal = context.signal ? AbortSignal.any([context.signal, deadline]) : deadline;
     await audit(
       'succeeded',
       'Explicit temporary MCP discovery started; no tool execution is authorized.'
     );
-    const gateway = createDefaultWorkerMcpGateway(coreDb, {
+
+    const gateway = createDefaultWorkerMcpGateway(owner, {
       actor: context.actorRef,
       ...(context.authentication ? { authentication: context.authentication } : {}),
       workspaceId,
       requestId: previewId,
     });
+
     let delivered = false;
     let cleanupProved = false;
     let failure: OperationError | undefined;
     let observation: OperationOutput<'administration.mcp-discovery-preview'> | undefined;
+
     try {
       for (const binding of input.credentialBindings) {
-        const { grant, reference } = authority(binding.vaultGrantId);
+        const { grant, reference } = await authority(binding.vaultGrantId);
         const recheck = async () => {
           await context.recheckAdmission?.();
-          current();
-          const fresh = authority(binding.vaultGrantId);
+          await current();
+          const fresh = await authority(binding.vaultGrantId);
           if (
             fresh.reference.referenceId !== reference.referenceId ||
             fresh.reference.currentVersion !== reference.currentVersion
-          )
+          ) {
             throw materialChanged();
+          }
           signal.throwIfAborted();
         };
         await recheck();
-        const planId = randomUUID();
-        await createVaultInjectionPlan(coreDb, {
+        const planId = `plan_${randomUUID()}`;
+        await createVaultInjectionPlanOffMain(dataRoot, {
           planId,
           grantId: grant.grantId,
           capabilityId: 'mcp.list-tools',
@@ -289,37 +336,25 @@ export async function previewMcpDiscovery(
           backendCapabilityRequirement: `mcp-gateway:${transport.kind}`,
         });
         await recheck();
-        const db = workspaceId ? dependencies.repositoryWorkspaceDb?.(workspaceId) : coreDb;
-        if (!db)
-          throw new OperationError(
-            'storage_unavailable',
-            'MCP preview evidence is unavailable.',
-            503
-          );
-        let value: string;
-        try {
-          const material = await createVaultUseAuditedBackend({
-            backend: backend!,
-            db,
-            ownerScope: scope.kind,
-            ...(workspaceId ? { workspaceId } : {}),
-            actor: context.actorRef,
-            resolvingPath: 'grant',
-            grantId: grant.grantId,
-            planId,
-          }).resolve({ referenceId: reference.referenceId, version: reference.currentVersion });
-          value = vaultSecretMaterialToString(material);
-        } finally {
-          // The application factory opens a request-owned Workspace handle; Core remains shared.
-          if (workspaceId) db.sqlite.close();
-        }
+        const material = await createVaultUseAuditedBackend({
+          backend: backend!,
+          db: owner,
+          ownerScope: scope.kind,
+          ...(workspaceId ? { workspaceId } : {}),
+          actor: context.actorRef,
+          resolvingPath: 'grant',
+          grantId: grant.grantId,
+          planId,
+        }).resolve({ referenceId: reference.referenceId, version: reference.currentVersion });
+        const value = vaultSecretMaterialToString(material);
         await recheck();
-        if (!value.length)
+        if (!value.length) {
           throw new OperationError(
             'forbidden',
             'MCP preview credential material is unavailable.',
             403
           );
+        }
         if (binding.presentation === 'bearer') bearer = value;
         else if (binding.sink.kind === 'header') headers[binding.sink.name] = value;
         else query[binding.sink.name] = value;
@@ -328,27 +363,28 @@ export async function previewMcpDiscovery(
           referenceId: reference.referenceId,
           version: reference.currentVersion,
           planId,
-          receiptId: randomUUID(),
+          receiptId: `receipt_${randomUUID()}`,
           injectedAt: new Date().toISOString(),
           expiresAt: grant.expiresAt,
         });
       }
+
       const credentials: WorkerMcpGatewayCredentials = {
         ...(bearer !== undefined ? { bearer } : {}),
         headers,
         query,
       };
       const connection: WorkerMcpGatewayServerInput = {
-        // The invocation owns authority; the Gateway repeats this after its starting Audit wait.
         recheckAdmission: async () => {
           await context.recheckAdmission?.();
-          assertCurrentInjections();
-          if (signal.aborted)
+          await assertCurrentInjections();
+          if (signal.aborted) {
             throw new OperationError(
               'mcp_preview_unavailable',
               'MCP preview was interrupted.',
               503
             );
+          }
         },
         workspaceId: workspaceId ?? previewId,
         server: {
@@ -362,22 +398,25 @@ export async function previewMcpDiscovery(
         credentials,
         signal,
       };
-      if (signal.aborted)
+      if (signal.aborted) {
         throw new OperationError('mcp_preview_unavailable', 'MCP preview was interrupted.', 503);
+      }
       await context.recheckAdmission?.();
-      assertCurrentInjections();
-      if (signal.aborted)
+      await assertCurrentInjections();
+      if (signal.aborted) {
         throw new OperationError('mcp_preview_unavailable', 'MCP preview was interrupted.', 503);
+      }
       const live = await gateway.listTools(connection);
       delivered = true;
-      assertCurrentInjections();
-      if (signal.aborted)
+      await assertCurrentInjections();
+      if (signal.aborted) {
         throw new OperationError('mcp_preview_unavailable', 'MCP preview was interrupted.', 503);
+      }
       await gateway.close();
       cleanupProved = true;
-      current();
+      await current();
       for (const item of injections) {
-        const now = authority(item.grantId);
+        const now = await authority(item.grantId);
         if (now.reference.currentVersion !== item.version) throw materialChanged();
       }
       observation = {
@@ -387,15 +426,17 @@ export async function previewMcpDiscovery(
         serverVersion: live.serverVersion,
         tools: McpDiscoveryToolsSchema.parse(live.tools),
       };
-      if (Buffer.byteLength(JSON.stringify(observation), 'utf8') > MCP_RESULT_MAX_BYTES)
+      if (Buffer.byteLength(JSON.stringify(observation), 'utf8') > MCP_RESULT_MAX_BYTES) {
         throw new OperationError(
           'mcp_preview_unavailable',
           'MCP preview observation exceeds the response limit.',
           503
         );
+      }
     } catch (error) {
-      if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized)
+      if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
         delivered = true;
+      }
       failure =
         error instanceof OperationError
           ? error
@@ -406,7 +447,7 @@ export async function previewMcpDiscovery(
               { cause: error }
             );
     }
-    // Cleanup has its own outcome and cannot be hidden by either a successful list or an earlier refusal.
+
     try {
       if (!cleanupProved) {
         await gateway.close();
@@ -421,18 +462,18 @@ export async function previewMcpDiscovery(
           cause: new AggregateError(
             failure ? [failure, error] : [error],
             'MCP preview cleanup failed.',
-            {
-              cause: previewUnknownCommit(failure) ?? error,
-            }
+            { cause: previewUnknownCommit(failure) ?? error }
           ),
         }
       );
     }
+
     try {
-      if (delivered)
+      if (delivered) {
         for (const item of injections) {
-          const deliveryAudit = await recordServerAuditEvent({
-            coreDb,
+          const auditEventId = allocateEntityId('aud');
+          await recordServerAuditEvent(dataRoot, {
+            auditEventId,
             actor: context.actorRef,
             authentication: context.authentication,
             workspaceId,
@@ -444,19 +485,18 @@ export async function previewMcpDiscovery(
             summary:
               'Gateway-only material reached the temporary MCP transport; this does not prove preview success or tool execution.',
           });
-          await getControlStoreWorkerClient().vault(coreDb, 'preview-receipt-create', {
-            referenceId: item.referenceId,
-            receipt: {
-              auditEventId: deliveryAudit.id,
-              receiptId: item.receiptId,
-              planId: item.planId,
-              grantId: item.grantId,
-              backendSummary: `mcp-gateway:${transport.kind}:preview`,
-              injectedAt: item.injectedAt,
-              expiresAt: item.expiresAt,
-            },
+          await createVaultInjectionReceiptOffMain(dataRoot, {
+            auditEventId,
+            receiptId: item.receiptId,
+            planId: item.planId,
+            grantId: item.grantId,
+            backendSummary: `mcp-gateway:${transport.kind}:preview`,
+            injectedAt: item.injectedAt,
+            expiresAt: item.expiresAt,
+            revocationStatus: 'active',
           });
         }
+      }
     } catch (error) {
       failure = new OperationError(
         'recovery_required',
@@ -466,19 +506,20 @@ export async function previewMcpDiscovery(
           cause: new AggregateError(
             failure ? [failure, error] : [error],
             'MCP preview delivery evidence failed.',
-            {
-              cause: previewUnknownCommit(failure) ?? error,
-            }
+            { cause: previewUnknownCommit(failure) ?? error }
           ),
         }
       );
     }
-    if (signal.aborted && !failure)
+
+    if (signal.aborted && !failure) {
       failure = new OperationError(
         'mcp_preview_unavailable',
         'MCP preview exceeded its deadline or was interrupted.',
         503
       );
+    }
+
     try {
       await audit(
         failure ? 'failed' : 'succeeded',
@@ -490,17 +531,20 @@ export async function previewMcpDiscovery(
       if (failure && previewUnknownCommit(failure)) throw failure;
       throw error;
     }
+
     if (failure) throw failure;
-    if (!observation)
+    if (!observation) {
       throw new OperationError('mcp_preview_unavailable', 'MCP preview is unavailable.', 503);
+    }
     await context.recheckAdmission?.();
-    assertCurrentInjections();
-    if (signal.aborted)
+    await assertCurrentInjections();
+    if (signal.aborted) {
       throw new OperationError(
         'mcp_preview_unavailable',
         'MCP preview exceeded its deadline or was interrupted.',
         503
       );
+    }
     return observation;
   } catch (error) {
     if (error instanceof OperationError) throw error;
@@ -516,7 +560,7 @@ export async function previewMcpDiscovery(
 /** Reads only actual native unknown errors through the private causal chain; public preview fields remain fixed. */
 function previewUnknownCommit(error: unknown): ControlStoreWorkerError | undefined {
   const visited = new Set<Error>();
-  let current = error;
+  let current: unknown = error;
   while (current instanceof Error && !visited.has(current)) {
     if (current instanceof ControlStoreWorkerError && current.commit === 'unknown') return current;
     visited.add(current);

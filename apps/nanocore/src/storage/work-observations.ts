@@ -62,6 +62,7 @@ import {
   isObservationCompanion,
   mergeReapCall,
   NATIVE_OBSERVATION_BYTES,
+  ObservationCollectionStoppedError,
   ObservationCounterSchema,
   ObservationCutoffSchema,
   type ObservationOmissionResultSchema,
@@ -257,17 +258,7 @@ export type ControlWorkObservationResult =
   | RetainedWorkObservation
   | z.infer<typeof ObservationOmissionResultSchema>;
 
-/** Delivered after the native owner's FULL acknowledgement, never from a rolled-back savepoint. */
-export class ObservationCollectionStoppedError extends Error {
-  readonly code = 'observation_limit_reached';
-  constructor(
-    readonly disposition: 'truncated' | 'closed',
-    readonly truncation: ObservationTruncation | null
-  ) {
-    super('Work observation collection is closed.');
-    this.name = 'ObservationCollectionStoppedError';
-  }
-}
+export { ObservationCollectionStoppedError };
 
 export function requireRetainedObservation<
   T extends Pick<RetainedWorkObservation, 'disposition' | 'observation'>,

@@ -18,7 +18,12 @@ import {
   LogicalModelRoutesExhaustedError,
 } from '../llm/gateway-execution.js';
 import { dispatchLogicalModel, projectGatewayFailure } from '../llm/gateway-routes.js';
-import { openServerGatewayCall, type ServerGatewayCallLedger } from '../llm/gateway-server-work.js';
+import {
+  openServerGatewayCall,
+  type ServerGatewayCallLedger,
+  serverWorkUnavailable,
+  withServerWorkProducer,
+} from '../llm/gateway-server-work.js';
 import { recordInternalLlmGatewayUsage } from '../llm/gateway-usage.js';
 import {
   type LogicalModelSupply,
@@ -36,9 +41,6 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { serverWorkUnavailable, withServerWorkProducer } from '../storage/server-work-command.js';
 import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
 import type {
   AgentAssistantMessage,
@@ -129,12 +131,7 @@ export function createInternalAgentGatewayProvider(
         : context && ('owner' in context || context.workspaceId !== captureDb.workspaceId)
     )
       throw new ModelCaptureError();
-    // The bounded role can release capture before the cancelled Provider finishes unwinding.
-    // Keep the existing ledger connection alive through this call's own terminal write.
-    const workspaceDb =
-      !context || captureDb.scope === 'core'
-        ? captureDb
-        : openAdmittedWorkspaceReadDb(captureDb.dataRoot, captureDb.workspaceId);
+    const workspaceDb = captureDb;
     const captureStop = new AbortController();
     const onCollectionStop = (error: ObservationCollectionStoppedError) => {
       if (captureStop.signal.aborted) return;
@@ -142,25 +139,7 @@ export function createInternalAgentGatewayProvider(
       options.capture.onCollectionStop?.(error);
     };
     const requireObservationAdmission = async () => {
-      const cutoff =
-        workspaceDb.scope === 'workspace'
-          ? await (async () => {
-              const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
-                workspaceDb.dataRoot,
-                workspaceDb.workspaceId,
-                'workspace.observation-cutoff',
-                {
-                  workspaceId: workspaceDb.workspaceId,
-                  threadId: lineage.threadId,
-                  turnId: lineage.turnId,
-                }
-              );
-              if (reply.state !== 'value') {
-                throw new Error(`Unable to read Workspace observation cutoff (${reply.state}).`);
-              }
-              return reply.value ?? undefined;
-            })()
-          : await serverCapture!.readCutoff();
+      const cutoff = workspaceDb.scope === 'core' ? await serverCapture!.readCutoff() : undefined;
       if (!cutoff) return;
       const error = new ObservationCollectionStoppedError('closed', cutoff);
       onCollectionStop(error);
@@ -477,8 +456,6 @@ export function createInternalAgentGatewayProvider(
         // Optional diagnostics must preserve the original product failure and closeout.
       }
       throw error;
-    } finally {
-      if (workspaceDb !== captureDb) workspaceDb.sqlite.close();
     }
   };
   return (request) =>

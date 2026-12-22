@@ -1,17 +1,60 @@
 import { WorkerControlGatewayError } from '../operation-error.js';
-import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
-import type {
-  ControlWorkerFinalStatusCommand,
-  ControlWorkerFinalStatusResult,
-} from '../storage/worker-control-final-status-codecs.js';
-import type {
-  ControlWorkerHeartbeatCommand,
-  ControlWorkerHeartbeatResult,
-} from '../storage/worker-control-heartbeat-codecs.js';
-import type {
-  ControlWorkerOperationCommand,
-  ControlWorkerOperationResult,
-} from '../storage/worker-control-record-codecs.js';
+import { ObservationCollectionStoppedError } from '../storage/work-observation-collection.js';
+
+/** Structural callback contract for durable worker control sequence operations. */
+export interface ControlWorkerOperationCommand {
+  readonly lineage: WorkerLineage;
+  readonly sandboxBindingRef: string;
+  readonly tokenHash: string;
+  readonly payload: {
+    readonly operation: string;
+    readonly sequence: number;
+    readonly [key: string]: unknown;
+  };
+  readonly fingerprint: string;
+  readonly omitObservation?: boolean | undefined;
+}
+
+export interface ControlWorkerOperationResult {
+  readonly duplicate: boolean;
+  readonly nextExpectedSequence: number;
+  readonly record?: unknown;
+}
+
+export interface ControlWorkerHeartbeatCommand {
+  readonly lineage: WorkerLineage;
+  readonly sandboxBindingRef: string;
+  readonly tokenHash: string;
+  readonly payload: {
+    readonly request: unknown;
+    readonly acceptedAt?: string | undefined;
+    readonly reconnectProcessKeyHash?: string | undefined;
+  };
+}
+
+export interface ControlWorkerHeartbeatResult {
+  readonly duplicate: boolean;
+  readonly nextExpectedSequence: number;
+  readonly acceptedAt: string;
+}
+
+export interface ControlWorkerFinalStatusCommand {
+  readonly lineage: WorkerLineage;
+  readonly sandboxBindingRef: string;
+  readonly tokenHash: string;
+  readonly payload: {
+    readonly terminalData: unknown;
+    readonly sequence: number;
+    readonly acceptedAt: string;
+    readonly eventAcceptedAt: string;
+  };
+}
+
+export interface ControlWorkerFinalStatusResult {
+  readonly duplicate: boolean;
+  readonly nextFinalStatusSequence: number;
+  readonly nextEventSequence: number;
+}
 
 export { WorkerControlGatewayError } from '../operation-error.js';
 
@@ -1121,8 +1164,13 @@ export class WorkerControlGateway {
           let original = state.snapshot.artifacts.find(
             (candidate) => candidate.sequence === input.sequence
           );
-          if (!original && sequence.record && 'artifactId' in sequence.record) {
-            original = sequence.record;
+          if (
+            !original &&
+            sequence.record &&
+            typeof sequence.record === 'object' &&
+            'artifactId' in sequence.record
+          ) {
+            original = sequence.record as WorkerControlArtifactNotice;
             state.snapshot.artifacts.push(original);
           }
           if (!original)
@@ -1238,8 +1286,13 @@ export class WorkerControlGateway {
           let original = state.snapshot.supplyRefreshAcks.find(
             (candidate) => candidate.sequence === input.sequence
           );
-          if (!original && sequence.record && 'refreshId' in sequence.record) {
-            original = sequence.record;
+          if (
+            !original &&
+            sequence.record &&
+            typeof sequence.record === 'object' &&
+            'refreshId' in sequence.record
+          ) {
+            original = sequence.record as WorkerControlSupplyRefreshAck;
             state.snapshot.supplyRefreshAcks.push(original);
           }
           if (!original)

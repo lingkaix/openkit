@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   ACTION_OPERATION_DEFINITIONS,
   type CONNECTOR_OPERATION_DEFINITIONS,
@@ -9,25 +10,20 @@ import {
   operationMcpEligible,
   type SERVER_MCP_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import { digestMcpConfig, McpHttpDeclarationSchema } from '@openkit/config-schema';
 import type {
   ConnectorAction,
   ConnectorSelection,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
-import { allocateEntityId, compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
+import { listServerAuditEvents, recordServerAuditEvent } from '../audit-events.js';
 import {
-  listServerAuditEvents,
-  prepareAuditEvent,
-  prepareServerAuditEvent,
-} from '../audit-events.js';
-import {
+  type AuthorityDataRoot,
   authorizeWorkspace,
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
-import { mcpEntries } from '../catalog/catalog-operations.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -37,53 +33,67 @@ import {
   createMcpConfig,
   loadResourceCatalog,
   McpBindingValidationError,
+  mcpEntries,
   removeMcpEntry,
   selectMcpVersion,
   setSharedMcpDisabled,
   updateMcpBinding,
 } from '../catalog/resource-catalog.js';
-import type { CommandRequestName, CommandRequestResponseKind } from '../lib/store.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  commandInputHash,
-  IdempotencyKeyConflictError,
-  runIdempotentCommand,
-} from '../runtime/idempotent-command.js';
-import { CONNECTOR_COMMANDS } from '../storage/command-request-codecs.js';
-import type { SERVER_MCP_CORE_COMMAND_RECEIPTS } from '../storage/control-store-admission-codecs.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
-import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
-import { ControlStandaloneAuditInputSchema } from '../storage/standalone-audit-codecs.js';
-import {
-  VAULT_SERVER_MCP_COMMANDS,
-  vaultCredentialWriterOf,
-} from '../storage/vault-native-codecs.js';
-import { assertCoreMayRotateCredentialFamily } from '../vault/credential-writer.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   isCurrentServerMcpMaterial,
   isServerMcpGrant,
   isServerMcpReference,
 } from '../vault/server-mcp-authority.js';
-import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
-import { getVaultGrant, listVaultGrants, VaultGrantNarrowingError } from '../vault/vault-grants.js';
-import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
-import {
-  getVaultReference,
-  listVaultReferences,
-  type VaultReferenceRecord,
-} from '../vault/vault-references.js';
+import { VaultGrantNarrowingError } from '../vault/vault-grants.js';
+import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { previewMcpDiscovery } from './mcp-discovery-preview.js';
 
 type ServerConnectorTarget = NonNullable<
   OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
 >;
+
+const CONNECTOR_COMMAND_NAMES = [
+  'administration.connector-stage',
+  'administration.connector-disable',
+  'administration.connector-remove',
+  'administration.connector-select',
+] as const;
+
+type ServerMcpAdminOperationDefinitions = Omit<
+  typeof SERVER_MCP_OPERATION_DEFINITIONS,
+  | 'vault.server-mcp-reference-list'
+  | 'vault.server-mcp-secret-create'
+  | 'vault.server-mcp-secret-rotate'
+  | 'vault.server-mcp-secret-revoke'
+  | 'vault.server-mcp-grant-create'
+  | 'vault.server-mcp-grant-list'
+  | 'vault.server-mcp-grant-revoke'
+  | 'vault.server-mcp-grant-narrow'
+>;
+
+/** Dependencies for off-Main Server MCP administration and connector catalog operations. */
+export interface ServerMcpOperationDependencies {
+  readonly dataRoot?: string | undefined;
+  readonly coreDb?: AuthorityDataRoot | undefined;
+  readonly vaultUnlockState?: VaultUnlockState | undefined;
+  readonly closeServerMcpSessions?:
+    | ((workspaceId?: string, serverId?: string) => Promise<void>)
+    | undefined;
+  readonly authorizeConnectorSelection?:
+    | ((selection: ConnectorSelection, context: AdmittedOperationContext) => boolean)
+    | undefined;
+}
 
 /** The reviewed digest covers every action and HTTP mapping. Grant IDs are assigned after approval. */
 function serverConnectorCapability(target: ServerConnectorTarget): string {
@@ -96,25 +106,30 @@ function serverConnectorCapability(target: ServerConnectorTarget): string {
   })}`;
 }
 
-/** Server-shared MCP administration uses the existing catalog CAS, Core Vault records, receipts and Audit. */
+/** Server-shared MCP administration and connector operations over off-Main Vault & Audit storage. */
 export function createServerMcpOperationImplementations(
-  dependencies: OperationInvocationDependencies
-) {
-  const { coreDb, store, inflightCommands } = dependencies;
-  const root = () => {
-    const dataRoot = dependencies.dataRoot ?? store?.getDataRoot();
-    if (!dataRoot || !coreDb || !store || !inflightCommands)
+  dependencies: ServerMcpOperationDependencies
+): FamilyImplementations<
+  ServerMcpAdminOperationDefinitions & typeof CONNECTOR_OPERATION_DEFINITIONS
+> {
+  const root = (): string => {
+    const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
+    if (!dataRoot) {
       throw new OperationError('storage_unavailable', 'Server MCP storage is unavailable.', 503);
+    }
     return dataRoot;
   };
+  const owner = (): AuthorityDataRoot => ({ dataRoot: root() });
   const server = () => loadResourceCatalog(root(), { kind: 'server' });
-  function canSelectServerConnector(selection: ConnectorSelection): boolean {
+
+  async function canSelectServerConnector(selection: ConnectorSelection): Promise<boolean> {
     const vault = dependencies.vaultUnlockState?.backend();
     if (!vault || selection.owner.kind !== 'server') return false;
+    const dataRoot = root();
     const { grants, ...connection } = selection.connection;
     const references = new Set<string>();
     for (const slot of ['appKey', 'secretKey'] as const) {
-      const grant = getVaultGrant(coreDb!, grants[slot]);
+      const grant = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, grants[slot]);
       if (
         !isServerMcpGrant(grant) ||
         grant.issuance !== 'target' ||
@@ -129,34 +144,44 @@ export function createServerMcpOperationImplementations(
             connection,
             slot,
           })
-      )
+      ) {
         return false;
+      }
       if (grant.expiresAt !== null) {
         const expiry = Date.parse(grant.expiresAt);
         if (
           !Number.isFinite(expiry) ||
           expiry <= Date.now() ||
           new Date(expiry).toISOString() !== grant.expiresAt
-        )
+        ) {
           return false;
+        }
       }
-      const reference = getVaultReference(coreDb!, grant.vaultReferenceId);
+      const reference = await getVaultReferenceOffMain(
+        dataRoot,
+        { ownerScope: 'server' },
+        grant.vaultReferenceId
+      );
       if (!reference || !isCurrentServerMcpMaterial(vault, reference)) return false;
       references.add(reference.referenceId);
     }
     return references.size === 2;
   }
-  const reference = (id: string) => {
-    const value = getVaultReference(coreDb!, id);
-    if (!isServerMcpReference(value))
+
+  const readServerReference = async (id: string) => {
+    const value = await getVaultReferenceOffMain(root(), { ownerScope: 'server' }, id);
+    if (!isServerMcpReference(value)) {
       throw new OperationError('vault_reference_not_found', 'Server MCP reference not found.', 404);
+    }
     return value;
   };
-  const grant = (id: string) => {
-    const value = getVaultGrant(coreDb!, id);
-    if (!isServerMcpGrant(value))
+
+  const readServerGrant = async (id: string) => {
+    const value = await getVaultGrantOffMain(root(), { ownerScope: 'server' }, id);
+    if (!isServerMcpGrant(value)) {
       throw new OperationError('vault_grant_not_found', 'Server MCP grant not found.', 404);
-    reference(value.vaultReferenceId);
+    }
+    await readServerReference(value.vaultReferenceId);
     return {
       ...value,
       ownerScope: 'server' as const,
@@ -165,223 +190,128 @@ export function createServerMcpOperationImplementations(
       lifetime: 'server' as const,
     };
   };
+
   const entry = (id: string) => {
     const catalog = server();
     const value = mcpEntries(catalog).find((item) => item.id === id);
     if (!value) throw new CatalogNotFoundError('Server MCP entry not found.');
     return value;
   };
+
   const backend = () => {
     const value = dependencies.vaultUnlockState?.backend();
-    if (!value || value.health().state !== 'available')
+    if (!value || value.health().state !== 'available') {
       throw new OperationError(
         'vault_backend_not_available',
         'Vault backend is not available.',
         423
       );
+    }
     return value;
   };
-  const currentBackendReference = (id: string) => {
-    const value = reference(id);
+
+  const currentBackendReference = async (id: string) => {
+    const value = await readServerReference(id);
     const vault = backend();
-    if (!isCurrentServerMcpMaterial(vault, value))
+    if (!isCurrentServerMcpMaterial(vault, value)) {
       throw new OperationError(
         'recovery_required',
         'Server MCP credential requires inspection.',
         409
       );
+    }
     return { value, vault };
   };
 
-  /** A pre-effect Audit marker fences missing receipts without claiming file, backend and SQL atomicity. */
-  const command = async <T>(
-    input: { requestId: string; grantId?: string; referenceId?: string },
+  const runAuditedCommand = async <T>(
+    input: { requestId?: string | undefined },
     context: AdmittedOperationContext,
-    name: CommandRequestName,
-    kind: CommandRequestResponseKind,
+    name: string,
+    kind: 'catalog_mcp' | 'catalog_connector',
     execute: () => T | Promise<T>,
-    replay: (id: string) => T,
     responseId: (result: T) => string,
     workspaceId?: string
   ): Promise<T> => {
-    root();
+    const dataRoot = root();
+    const authorityOwner = owner();
     const actor = publicOperationActor(context);
-    const connector = CONNECTOR_COMMANDS.find((command) => command === name);
+    const connector = CONNECTOR_COMMAND_NAMES.some((candidate) => candidate === name);
     const subject = connector ? 'Connector' : 'Server MCP';
-    if (connector || !workspaceId)
-      requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-    const scope = {
-      actorId: actor.userId,
-      ...(workspaceId ? { workspaceId } : { coreId: 'server' }),
-    };
-    const nativeVault = VAULT_SERVER_MCP_COMMANDS.some((value) => value === name);
-    const standaloneStage = !nativeVault
-      ? ControlStandaloneAuditInputSchema.shape.stage.parse(name)
-      : null;
-    const marker = `mcp-command:${commandInputHash({ name, scope, requestId: input.requestId })}`;
-    try {
-      const result = await runIdempotentCommand({
-        store: store!,
-        inflightCommands: inflightCommands!,
-        command: name,
-        requestId: input.requestId,
-        scope,
-        input,
-        responseKind: kind,
-        responseId,
-        replay: (record) => replay(record.response.id),
-        execute: async (receipt) => {
-          if (!workspaceId)
-            requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-          else if (
-            !authorizeWorkspace(coreDb!, actor, workspaceId, {
-              mutating: true,
-              policyOperation: 'workspace.configure',
-            })
-          )
-            throw new OperationError(
-              WORKSPACE_ACCESS_DENIED.code,
-              WORKSPACE_ACCESS_DENIED.message,
-              WORKSPACE_ACCESS_DENIED.status
-            );
-          if (connector)
-            requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-          if (listServerAuditEvents(coreDb!).some((event) => event.resource === marker))
-            throw new OperationError(
-              'recovery_required',
-              `A prior ${subject} effect requires inspection. Do not repeat it.`,
-              409
-            );
-          const started = {
-            coreDb: coreDb!,
-            actor: context.actorRef,
-            authentication: context.authentication,
-            workspaceId: workspaceId ?? null,
-            requestId: input.requestId,
-            action: name,
-            resource: marker,
-            outcome: 'unknown' as const,
-            summary: `${subject} command started; inspect the current resource if no receipt is available.`,
-          };
-          if (nativeVault) {
-            await recordVaultAuditEvent(started);
-            await context.recheckAdmission?.();
-            requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-          } else if (standaloneStage) {
-            await getControlStoreWorkerClient().standaloneAudit(coreDb!, {
-              stage: standaloneStage,
-              event: prepareServerAuditEvent(started),
-            });
-            // Historical Audit cannot authorize a later physical catalog or session effect.
-            if (!workspaceId)
-              requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-            else if (
-              !authorizeWorkspace(coreDb!, actor, workspaceId, {
-                mutating: true,
-                policyOperation: 'workspace.configure',
-              })
-            )
-              throw new OperationError(
-                WORKSPACE_ACCESS_DENIED.code,
-                WORKSPACE_ACCESS_DENIED.message,
-                WORKSPACE_ACCESS_DENIED.status
-              );
-            await context.recheckAdmission?.();
-            if (!workspaceId)
-              requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-            else if (
-              !authorizeWorkspace(coreDb!, actor, workspaceId, {
-                mutating: true,
-                policyOperation: 'workspace.configure',
-              })
-            )
-              throw new OperationError(
-                WORKSPACE_ACCESS_DENIED.code,
-                WORKSPACE_ACCESS_DENIED.message,
-                WORKSPACE_ACCESS_DENIED.status
-              );
-          }
-          const result = await execute();
-          const succeeded = {
-            coreDb: coreDb!,
-            actor: context.actorRef,
-            authentication: context.authentication,
-            workspaceId: workspaceId ?? null,
-            requestId: input.requestId,
-            action: name,
-            resource: `${kind}:${responseId(result)}`,
-            ...(kind === 'vault_grant' ? { vaultGrantId: responseId(result) } : {}),
-            outcome: 'succeeded' as const,
-            summary: `${subject} command completed.`,
-          };
-          if (nativeVault) {
-            await recordVaultAuditEvent(succeeded);
-            const { responseKind, ...facts } = receipt;
-            await getControlStoreWorkerClient().vault(coreDb!, 'server-mcp-command-receipt', {
-              ...facts,
-              command: name as (typeof VAULT_SERVER_MCP_COMMANDS)[number],
-              scope: { actorId: actor.userId, coreId: 'server' },
-              response: {
-                kind: responseKind as 'vault_reference' | 'vault_grant',
-                id: responseId(result),
-              },
-            });
-          } else if (standaloneStage) {
-            await getControlStoreWorkerClient().standaloneAudit(coreDb!, {
-              stage: standaloneStage,
-              event: prepareServerAuditEvent(succeeded),
-            });
-            if (store!.getDataRoot() !== null) {
-              const { responseKind, ...facts } = receipt;
-              await store!.publishCommandReceipt(
-                connector
-                  ? {
-                      ...facts,
-                      command: connector,
-                      scope: workspaceId
-                        ? { actorId: actor.userId, workspaceId }
-                        : { actorId: actor.userId, coreId: 'server' },
-                      response: { kind: 'catalog_connector', id: responseId(result) },
-                    }
-                  : name === 'catalog.shared-mcp-set-disabled'
-                    ? {
-                        ...facts,
-                        command: name,
-                        scope: { actorId: actor.userId, workspaceId: workspaceId! },
-                        response: { kind: 'catalog_mcp', id: responseId(result) },
-                      }
-                    : {
-                        ...facts,
-                        command: name as (typeof SERVER_MCP_CORE_COMMAND_RECEIPTS)[number],
-                        scope: { actorId: actor.userId, coreId: 'server' },
-                        response: { kind: 'catalog_mcp', id: responseId(result) },
-                      }
-              );
-            }
-          }
-          return result;
-        },
-      });
+    const requestId = input.requestId ?? randomUUID();
+
+    const checkAuthority = () => {
+      if (connector || !workspaceId) {
+        requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
+      }
       if (
         workspaceId &&
-        !authorizeWorkspace(coreDb!, actor, workspaceId, {
+        !authorizeWorkspace(authorityOwner, actor, workspaceId, {
           mutating: true,
           policyOperation: 'workspace.configure',
         })
-      )
+      ) {
         throw new OperationError(
           WORKSPACE_ACCESS_DENIED.code,
           WORKSPACE_ACCESS_DENIED.message,
           WORKSPACE_ACCESS_DENIED.status
         );
+      }
+    };
+
+    const scope = {
+      actorId: actor.userId,
+      ...(workspaceId ? { workspaceId } : { coreId: 'server' }),
+    };
+    const marker = `mcp-command:${commandInputHash({ name, scope, requestId })}`;
+
+    try {
+      checkAuthority();
+      if (input.requestId) {
+        const audits = await listServerAuditEvents(dataRoot, CORE_CALLER);
+        if (audits.some((event) => event.resource === marker)) {
+          throw new OperationError(
+            'recovery_required',
+            `A prior ${subject} effect requires inspection. Do not repeat it.`,
+            409
+          );
+        }
+      }
+
+      await recordServerAuditEvent(dataRoot, {
+        actor: context.actorRef,
+        authentication: context.authentication,
+        workspaceId: workspaceId ?? null,
+        requestId,
+        action: name,
+        resource: marker,
+        outcome: 'unknown',
+        summary: `${subject} command started; inspect the current resource if no receipt is available.`,
+      });
+      await context.recheckAdmission?.();
+      checkAuthority();
+
+      const result = await execute();
+
+      await recordServerAuditEvent(dataRoot, {
+        actor: context.actorRef,
+        authentication: context.authentication,
+        workspaceId: workspaceId ?? null,
+        requestId,
+        action: name,
+        resource: `${kind}:${responseId(result)}`,
+        outcome: 'succeeded',
+        summary: `${subject} command completed.`,
+      });
+      checkAuthority();
       return result;
     } catch (error) {
-      // Preserve the existing public authority refusal after the new standalone ACK boundary.
-      if (standaloneStage && error instanceof DeploymentAdminRequiredError)
+      if (error instanceof DeploymentAdminRequiredError) {
         throw new OperationError('deployment_admin_required', error.message, 403, { cause: error });
+      }
       fail(error);
     }
   };
+
   const create = (
     input: Parameters<
       FamilyImplementations<
@@ -391,14 +321,15 @@ export function createServerMcpOperationImplementations(
     context: AdmittedOperationContext,
     stage: boolean
   ) =>
-    command(
+    runAuditedCommand(
       input,
       context,
       stage ? 'administration.server-mcp-stage-version' : 'administration.server-mcp-create',
       'catalog_mcp',
       async () => {
-        if (stage && !server().mcp.entries.some((item) => item.id === input.mcpId))
+        if (stage && !server().mcp.entries.some((item) => item.id === input.mcpId)) {
           throw new CatalogNotFoundError('Server MCP entry not found.');
+        }
         const result = createMcpConfig({
           allowedTools: input.allowedTools,
           declaration: input.declaration,
@@ -418,116 +349,120 @@ export function createServerMcpOperationImplementations(
           versionDigest: result.version.digest,
         };
       },
-      (id) => {
-        const digest = digestMcpConfig(McpHttpDeclarationSchema.parse(input.declaration), null);
-        if (
-          !server().mcp.versions.some(
-            (version) => version.entryId === id && version.digest === digest
-          )
-        )
-          throw new CatalogIntegrityError('Retained MCP version is unavailable.');
-        return { entry: entry(id), revision: server().revision, versionDigest: digest };
-      },
       (result) => result.entry.id
     );
 
   type Target = OperationInput<'administration.connector-inspect'>;
-  function checkConnector(
-    { catalogScope: owner }: Target,
+  async function checkConnector(
+    { catalogScope: catalogOwner }: Target,
     context: AdmittedOperationContext,
     mutating: boolean
-  ) {
+  ): Promise<string> {
     const dataRoot = root();
+    const authorityOwner = owner();
     const actor = publicOperationActor(context);
-    requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
-    if (
-      owner.kind === 'workspace' &&
-      (!isActiveWorkspaceGeneration(dataRoot, owner.workspaceId) ||
-        !store!.getWorkspace(owner.workspaceId) ||
-        !authorizeWorkspace(coreDb!, actor, owner.workspaceId, {
+    requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
+    if (catalogOwner.kind === 'workspace') {
+      let hasActiveTarget = false;
+      try {
+        await workspaceTarget(dataRoot, catalogOwner.workspaceId, {
+          access: mutating ? 'write' : 'read',
+        });
+        hasActiveTarget = true;
+      } catch {
+        hasActiveTarget = false;
+      }
+      if (
+        !hasActiveTarget ||
+        !isActiveWorkspaceGeneration(dataRoot, catalogOwner.workspaceId) ||
+        !authorizeWorkspace(authorityOwner, actor, catalogOwner.workspaceId, {
           mutating,
           policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
-        }))
-    )
-      throw new OperationError('not_found', 'Connector Workspace is unavailable.', 404);
+        })
+      ) {
+        throw new OperationError('not_found', 'Connector Workspace is unavailable.', 404);
+      }
+    }
     return dataRoot;
   }
 
-  function inspect(input: Target, context: AdmittedOperationContext) {
-    const catalog = loadResourceCatalog(checkConnector(input, context, false), input.catalogScope);
-    const entry = catalog.connectors?.entries.find((item) => item.id === input.entryId);
-    if (!entry) throw new OperationError('not_found', 'Connector not found.', 404);
+  async function inspect(input: Target, context: AdmittedOperationContext) {
+    const catalog = loadResourceCatalog(
+      await checkConnector(input, context, false),
+      input.catalogScope
+    );
+    const found = catalog.connectors?.entries.find((item) => item.id === input.entryId);
+    if (!found) throw new OperationError('not_found', 'Connector not found.', 404);
     return {
       revision: catalog.revision,
-      entry,
-      versions: catalog.connectors!.versions.filter((v) => v.entryId === entry.id),
+      entry: found,
+      versions: catalog.connectors!.versions.filter((v) => v.entryId === found.id),
     };
   }
 
   async function mutateConnector(
-    name: (typeof CONNECTOR_COMMANDS)[number],
-    input: OperationInput<(typeof CONNECTOR_COMMANDS)[number]>,
+    name: (typeof CONNECTOR_COMMAND_NAMES)[number],
+    input: OperationInput<(typeof CONNECTOR_COMMAND_NAMES)[number]>,
     context: AdmittedOperationContext
   ) {
-    const { catalogScope: owner, entryId, expectedRevision } = input;
-    const dataRoot = checkConnector(input, context, true);
-    const workspaceId = owner.kind === 'workspace' ? owner.workspaceId : undefined;
-    const release = workspaceId
-      ? enterWorkspaceMutationGate(getControlStoreWorkerClient(), dataRoot, workspaceId)
-      : undefined;
-    if (release === null)
-      throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
-    try {
-      return await command(
-        input,
-        context,
-        name,
-        'catalog_connector',
-        () => {
-          checkConnector(input, context, true);
-          const base = { dataRoot, owner, entryId, expectedRevision };
-          const result = connectorCatalog.publishConnector(
-            'declaration' in input
-              ? { ...base, kind: 'stage', declaration: input.declaration }
-              : 'connection' in input
-                ? {
-                    ...base,
-                    kind: 'select',
-                    connection: input.connection,
-                    versionDigest: input.versionDigest,
-                    authorize: (selection) => {
-                      const authorize = dependencies.authorizeConnectorSelection;
-                      if (owner.kind === 'workspace')
-                        return authorize?.(selection, context) === true;
-                      if (authorize && authorize(selection, context) !== true) return false;
-                      return canSelectServerConnector(selection);
-                    },
-                  }
-                : {
-                    ...base,
-                    kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
-                  }
-          );
-          return { revision: result.revision };
-        },
-        (id) => {
-          const state = inspect(input, context);
-          if (
-            id !== entryId ||
-            ('declaration' in input &&
-              !state.versions.some(
-                (v) => v.digest === connectorCatalog.compileConnector(input.declaration).digest
-              ))
-          )
-            throw new CatalogIntegrityError('Connector receipt target is missing.');
-          return { revision: state.revision };
-        },
-        () => entryId,
-        workspaceId
+    const { catalogScope: catalogOwner, entryId, expectedRevision } = input;
+    const dataRoot = await checkConnector(input, context, true);
+    const workspaceId = catalogOwner.kind === 'workspace' ? catalogOwner.workspaceId : undefined;
+    let preAuthorizedSelection: boolean | undefined;
+    if ('connection' in input && catalogOwner.kind === 'server') {
+      const catalog = loadResourceCatalog(dataRoot, catalogOwner);
+      const version = catalog.connectors?.versions.find(
+        (v) => v.entryId === entryId && v.digest === input.versionDigest
       );
-    } finally {
-      release?.();
+      if (version) {
+        const candidateSelection: ConnectorSelection = {
+          owner: catalogOwner,
+          entryId,
+          version,
+          connection: input.connection,
+        };
+        const custom = dependencies.authorizeConnectorSelection;
+        preAuthorizedSelection =
+          (!custom || custom(candidateSelection, context) === true) &&
+          (await canSelectServerConnector(candidateSelection));
+      }
     }
+
+    return runAuditedCommand(
+      input,
+      context,
+      name,
+      'catalog_connector',
+      async () => {
+        await checkConnector(input, context, true);
+        const base = { dataRoot, owner: catalogOwner, entryId, expectedRevision };
+        const result = connectorCatalog.publishConnector(
+          'declaration' in input
+            ? { ...base, kind: 'stage', declaration: input.declaration }
+            : 'connection' in input
+              ? {
+                  ...base,
+                  kind: 'select',
+                  connection: input.connection,
+                  versionDigest: input.versionDigest,
+                  authorize: (selection) => {
+                    const authorize = dependencies.authorizeConnectorSelection;
+                    if (catalogOwner.kind === 'workspace') {
+                      return authorize?.(selection, context) === true;
+                    }
+                    return preAuthorizedSelection === true;
+                  },
+                }
+              : {
+                  ...base,
+                  kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
+                }
+        );
+        return { revision: result.revision };
+      },
+      () => entryId,
+      workspaceId
+    );
   }
 
   return {
@@ -582,7 +517,7 @@ export function createServerMcpOperationImplementations(
     'administration.server-mcp-create': (input, context) => create(input, context, false),
     'administration.server-mcp-stage-version': (input, context) => create(input, context, true),
     'administration.server-mcp-select-version': (input, context) =>
-      command(
+      runAuditedCommand(
         input,
         context,
         'administration.server-mcp-select-version',
@@ -597,14 +532,10 @@ export function createServerMcpOperationImplementations(
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };
         },
-        (id) => {
-          entry(id);
-          return { revision: server().revision };
-        },
         () => input.mcpId
       ),
     'administration.server-mcp-update-binding': (input, context) =>
-      command(
+      runAuditedCommand(
         input,
         context,
         'administration.server-mcp-update-binding',
@@ -612,23 +543,25 @@ export function createServerMcpOperationImplementations(
         async () => {
           const catalog = server();
           const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
-          if (selected?.availability !== 'available')
+          if (selected?.availability !== 'available') {
             throw new CatalogNotFoundError('Server MCP entry not found.');
+          }
           if (selected.inactive) throw new CatalogForbiddenError(selected.inactive.instruction);
           const previous = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
           const credentials = input.credentialBindings ?? previous?.credentialBindings ?? [];
           for (const binding of credentials) {
-            const authority = grant(binding.vaultGrantId);
-            currentBackendReference(authority.vaultReferenceId);
+            const authority = await readServerGrant(binding.vaultGrantId);
+            await currentBackendReference(authority.vaultReferenceId);
             if (
               authority.status !== 'active' ||
               (authority.expiresAt && Date.parse(authority.expiresAt) <= Date.now())
-            )
+            ) {
               throw new OperationError(
                 'vault_grant_not_active',
                 'Server MCP grant is not active.',
                 409
               );
+            }
           }
           const result = updateMcpBinding({
             dataRoot: root(),
@@ -651,14 +584,10 @@ export function createServerMcpOperationImplementations(
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };
         },
-        (id) => {
-          entry(id);
-          return { revision: server().revision };
-        },
         () => input.mcpId
       ),
     'administration.server-mcp-remove': (input, context) =>
-      command(
+      runAuditedCommand(
         input,
         context,
         'administration.server-mcp-remove',
@@ -668,250 +597,7 @@ export function createServerMcpOperationImplementations(
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };
         },
-        (id) => {
-          entry(id);
-          return { revision: server().revision };
-        },
         () => input.mcpId
-      ),
-    'vault.server-mcp-reference-list': () => {
-      root();
-      return {
-        items: listVaultReferences(coreDb!, { ownerScope: 'server' })
-          .filter(isServerMcpReference)
-          .map(projectReference),
-      };
-    },
-    'vault.server-mcp-secret-create': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-secret-create',
-        'vault_reference',
-        async () => {
-          const vault = backend();
-          const referenceId = allocateEntityId('vault');
-          await recordVaultAuditEvent({
-            coreDb: coreDb!,
-            actor: context.actorRef,
-            authentication: context.authentication,
-            requestId: input.requestId,
-            action: 'vault.server-mcp-secret-create',
-            resource: `vault-reference:${referenceId}`,
-            outcome: 'unknown',
-            summary:
-              'Shared MCP material storage started; inspect this exact reference and backend inventory if no receipt is available.',
-          });
-          requireAdministratorOperation(
-            coreDb!,
-            publicOperationActor(context),
-            'api.call',
-            undefined,
-            'mcp'
-          );
-          await context.recheckAdmission?.();
-          const inventory = vault.store({
-            referenceId,
-            material: input.material,
-            metadata: { ownerScope: 'server' },
-          });
-          if (inventory.currentVersion !== 1 || inventory.revoked)
-            throw new OperationError(
-              'recovery_required',
-              'Server MCP credential requires inspection.',
-              409
-            );
-          const result = await getControlStoreWorkerClient().vault(coreDb!, 'reference-create', {
-            serverMcp: { actor: publicOperationActor(context) },
-            referenceId,
-            ownerScope: 'server',
-            secretKind: 'mcp-credential',
-            displayName: 'Shared MCP credential',
-            backendKind: vault.kind,
-            backendLocator: `${vault.kind}://server/vault/${referenceId}`,
-          });
-          if (!result.inserted)
-            throw new OperationError(
-              'recovery_required',
-              'Server MCP credential requires inspection.',
-              409
-            );
-          return projectReference(result.reference);
-        },
-        (id) => projectReference(reference(id)),
-        (result) => result.referenceId
-      ),
-    'vault.server-mcp-secret-rotate': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-secret-rotate',
-        'vault_reference',
-        async () => {
-          const { vault, value: current } = currentBackendReference(input.referenceId);
-          assertCoreMayRotateCredentialFamily(current);
-          const result = vault.rotate({ referenceId: input.referenceId, material: input.material });
-          const updated = projectReference(
-            await getControlStoreWorkerClient().vault(coreDb!, 'reference-advance', {
-              serverMcp: { actor: publicOperationActor(context) },
-              referenceId: input.referenceId,
-              currentVersion: result.currentVersion,
-              expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-            })
-          );
-          await dependencies.closeServerMcpSessions?.();
-          return updated;
-        },
-        (id) => projectReference(reference(id)),
-        (result) => result.referenceId
-      ),
-    'vault.server-mcp-secret-revoke': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-secret-revoke',
-        'vault_reference',
-        async () => {
-          reference(input.referenceId);
-          // Metadata first fences future use even when backend revocation or session cleanup fails.
-          const result = await getControlStoreWorkerClient().vault(coreDb!, 'reference-revoke', {
-            referenceId: input.referenceId,
-            serverMcp: { actor: publicOperationActor(context) },
-          });
-          const failures: unknown[] = [];
-          try {
-            backend().revoke({ referenceId: input.referenceId });
-          } catch (error) {
-            failures.push(error);
-          }
-          const closures = await Promise.allSettled([
-            closeRevokedCredentialBindings(dependencies, { referenceId: input.referenceId }),
-            dependencies.closeServerMcpSessions?.(),
-          ]);
-          for (const closure of closures)
-            if (closure.status === 'rejected') failures.push(closure.reason);
-          if (failures.length)
-            throw failures.length === 1 ? failures[0] : new AggregateError(failures);
-          return projectReference(result);
-        },
-        (id) => projectReference(reference(id)),
-        (result) => result.referenceId
-      ),
-    'vault.server-mcp-grant-create': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-grant-create',
-        'vault_grant',
-        async () => {
-          const { value: expectedReference } = currentBackendReference(input.referenceId);
-          if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
-            throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
-          const target = input.connectorTarget;
-          if (target) {
-            const catalog = server().connectors;
-            if (
-              !catalog?.entries.some((entry) => entry.id === target.entryId && !entry.removed) ||
-              !catalog.versions.some(
-                (version) =>
-                  version.entryId === target.entryId && version.digest === target.versionDigest
-              )
-            )
-              throw new OperationError('not_found', 'Server connector version not found.', 404);
-          }
-          const created = await getControlStoreWorkerClient().vault(coreDb!, 'grant-create', {
-            serverMcp: { actor: publicOperationActor(context), reference: expectedReference },
-            grantId: allocateEntityId('grant'),
-            vaultReferenceId: input.referenceId,
-            ownerScope: 'server',
-            lifetime: 'server',
-            allowedInjectionPaths: ['gateway-only'],
-            subjectSummary: target
-              ? 'Server connector Gateway-only credential'
-              : 'Shared MCP Gateway-only credential',
-            targetAgentId: input.targetAgentId ?? null,
-            targetLaunchId: input.targetLaunchId ?? null,
-            targetCapabilityId: target
-              ? serverConnectorCapability(target)
-              : (input.targetCapabilityId ?? null),
-            expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
-          });
-          return grant(created.grantId);
-        },
-        grant,
-        (result) => result.grantId
-      ),
-    'vault.server-mcp-grant-list': () => {
-      root();
-      return {
-        items: listVaultGrants(coreDb!, { ownerScope: 'server' })
-          .filter(
-            (item) =>
-              item.ownerScope === 'server' &&
-              getVaultReference(coreDb!, item.vaultReferenceId)?.secretKind === 'mcp-credential'
-          )
-          .map((item) => grant(item.grantId)),
-      };
-    },
-    'vault.server-mcp-grant-revoke': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-grant-revoke',
-        'vault_grant',
-        async () => {
-          grant(input.grantId);
-          const result = await getControlStoreWorkerClient().vault(coreDb!, 'grant-revoke', {
-            grantId: input.grantId,
-            serverMcp: { actor: publicOperationActor(context) },
-          });
-          await dependencies.closeServerMcpSessions?.();
-          return grant(result.grantId);
-        },
-        grant,
-        (result) => result.grantId
-      ),
-    'vault.server-mcp-grant-narrow': (input, context) =>
-      command(
-        input,
-        context,
-        'vault.server-mcp-grant-narrow',
-        'vault_grant',
-        async () => {
-          grant(input.grantId);
-          const replacementGrantId = allocateEntityId('grant');
-          const result = await getControlStoreWorkerClient().vault(
-            coreDb!,
-            'server-mcp-grant-narrow',
-            {
-              serverMcp: { actor: publicOperationActor(context) },
-              grant: {
-                grantId: input.grantId,
-                replacementGrantId,
-                constraints: input.constraints,
-              },
-              audit: prepareAuditEvent({
-                workspaceId: null,
-                actor: context.actorRef,
-                authentication: context.authentication,
-                requestId: input.requestId,
-                action: 'vault.server-mcp-grant-narrow',
-                outcome: 'succeeded',
-                resource: `vault-grant:${input.grantId}`,
-                vaultGrantId: replacementGrantId,
-                summary:
-                  'Server MCP grant narrowed through replacement. Explicit binding update is required.',
-              }),
-            }
-          );
-          await dependencies.closeServerMcpSessions?.();
-          return {
-            revokedGrant: grant(result.revokedGrant.grantId),
-            grant: grant(result.grant.grantId),
-          };
-        },
-        (id) => ({ revokedGrant: grant(input.grantId), grant: grant(id) }),
-        (result) => result.grant.grantId
       ),
     'catalog.shared-mcp-list': (input) => {
       const local = loadResourceCatalog(root(), {
@@ -923,12 +609,12 @@ export function createServerMcpOperationImplementations(
         items: mcpEntries(server()).map((item) => ({
           ...item,
           disabled: local.mcp.disabledServerIds.includes(item.id),
-          shadowed: local.mcp.entries.some((entry) => entry.id === item.id),
+          shadowed: local.mcp.entries.some((candidate) => candidate.id === item.id),
         })),
       };
     },
     'catalog.shared-mcp-set-disabled': (input, context) =>
-      command(
+      runAuditedCommand(
         input,
         context,
         'catalog.shared-mcp-set-disabled',
@@ -938,18 +624,10 @@ export function createServerMcpOperationImplementations(
           await dependencies.closeServerMcpSessions?.(input.workspaceId, input.mcpId);
           return { revision: result.revision };
         },
-        () => ({
-          revision: loadResourceCatalog(root(), {
-            kind: 'workspace',
-            workspaceId: input.workspaceId,
-          }).revision,
-        }),
         () => input.mcpId,
         input.workspaceId
       ),
-  } satisfies FamilyImplementations<
-    typeof SERVER_MCP_OPERATION_DEFINITIONS & typeof CONNECTOR_OPERATION_DEFINITIONS
-  >;
+  };
 }
 
 function describeConnector({
@@ -976,18 +654,20 @@ function* operationView<T extends { key: { origin: 'connector' | 'app' } }>(
   visible: (entry: OperationView<T>) => boolean,
   includeCore = true
 ): Generator<OperationView<T>> {
-  if (includeCore)
+  if (includeCore) {
     for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
       if (
         !isJsonOperationId(id) ||
         Object.hasOwn(ACTION_OPERATION_DEFINITIONS, id) ||
         !operationMcpEligible(definition) ||
         !definition.credentials.some((credential) => credential === 'user-bearer')
-      )
+      ) {
         continue;
+      }
       const entry = { origin: 'core' as const, id, definition };
       if (visible(entry)) yield entry;
     }
+  }
   for (const descriptor of actions) {
     const entry = { origin: descriptor.key.origin, descriptor };
     if (visible(entry)) yield entry;
@@ -1018,40 +698,37 @@ export const actionDiscovery = {
   },
 };
 
-/** Public results contain only MCP-specific reference metadata. */
-function projectReference(value: VaultReferenceRecord) {
-  return {
-    referenceId: value.referenceId,
-    ownerScope: 'server' as const,
-    workspaceId: null,
-    secretKind: 'mcp-credential' as const,
-    backendKind: value.backendKind,
-    currentVersion: value.currentVersion,
-    status: value.status,
-  };
-}
-
 /** Never publish backend messages, which can contain material or credential-bearing endpoints. */
 function fail(error: unknown): never {
   if (error instanceof OperationError) throw error;
-  if (error instanceof CatalogConflictError)
-    throw new OperationError('conflict', 'Catalog revision conflict.', 409);
-  if (error instanceof CatalogNotFoundError)
-    throw new OperationError('not_found', 'Server MCP entry not found.', 404);
-  if (error instanceof CatalogForbiddenError)
-    throw new OperationError('forbidden', 'Server MCP operation denied.', 403);
-  if (error instanceof IdempotencyKeyConflictError)
-    throw new OperationError(error.code, error.message, error.status);
-  if (error instanceof VaultGrantNarrowingError)
-    throw new OperationError('invalid_request', error.message, error.status);
-  if (error instanceof z.ZodError || error instanceof McpBindingValidationError)
+  if (error instanceof CatalogConflictError) {
+    throw new OperationError('conflict', 'Catalog revision conflict.', 409, { cause: error });
+  }
+  if (error instanceof CatalogNotFoundError) {
+    throw new OperationError('not_found', 'Server MCP entry not found.', 404, { cause: error });
+  }
+  if (error instanceof CatalogForbiddenError) {
+    throw new OperationError('forbidden', 'Server MCP operation denied.', 403, { cause: error });
+  }
+  if (error instanceof IdempotencyKeyConflictError) {
+    throw new OperationError(error.code, error.message, error.status, { cause: error });
+  }
+  if (error instanceof VaultGrantNarrowingError) {
+    throw new OperationError('invalid_request', error.message, error.status, { cause: error });
+  }
+  if (error instanceof z.ZodError || error instanceof McpBindingValidationError) {
     throw new OperationError(
       'invalid_request',
       'Invalid Server MCP declaration, binding or grant constraints.',
-      400
+      400,
+      { cause: error }
     );
-  if (error instanceof CatalogIntegrityError)
-    throw new OperationError('recovery_required', 'Catalog authority requires inspection.', 409);
+  }
+  if (error instanceof CatalogIntegrityError) {
+    throw new OperationError('recovery_required', 'Catalog authority requires inspection.', 409, {
+      cause: error,
+    });
+  }
   throw new OperationError(
     'recovery_required',
     'Server MCP operation could not complete. Inspect current resources before another request.',

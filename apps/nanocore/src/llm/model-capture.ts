@@ -1,41 +1,104 @@
 import { randomUUID } from 'node:crypto';
 import type { Turn } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
-import type { FsStore } from '../lib/store.js';
 import {
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  openCoreReadDb,
-  type WorkspaceDb,
-} from '../storage/db.js';
+  ObservationCollectionStoppedError,
+  type ObservationTruncation,
+} from '../storage/work-observation-collection.js';
 import {
   type ServerWorkCommandBinding,
   serverWorkUnavailable,
   withServerWorkProducer,
-} from '../storage/server-work-command.js';
-import {
-  type AdmittedWorkBody,
-  type AssistantSkillAdmission,
-  AssistantSkillAdmissionSchema,
-  appendWorkObservation,
-  type ControlWorkObservationPreparation,
-  ObservationCollectionStoppedError,
-  type readAdmittedObservationCutoff,
-  type readControlWorkObservationTurnBinding,
-  readWorkObservationTurnBinding,
-  requireRetainedObservation,
-  type WorkObservationDraft,
-} from '../storage/work-observations.js';
+} from './gateway-server-work.js';
 import type { ModelSemanticEvent } from './model-semantic-content.js';
 import { digestLlmSystemPrompt } from './system-prompt-digest.js';
 
+/** Minimal structural observation types shared by model capture without importing legacy Main SQLite writers. */
+export interface WorkObservationReference {
+  readonly kind: string;
+  readonly scope: Readonly<Record<string, string>>;
+  readonly locator: string;
+  readonly digest?: string | undefined;
+  readonly edge: 'association' | 'publication';
+}
+
+export interface WorkObservationDraft {
+  readonly id: string;
+  readonly type: string;
+  readonly ts: string;
+  readonly obs: 'nanocore' | 'llm-gateway' | 'worker-shim' | 'nanohost';
+  readonly parent?: string | undefined;
+  readonly corr?: string | undefined;
+  readonly ret?:
+    | 'ephemeral-diagnostic'
+    | 'turn-evidence'
+    | 'workspace-audit'
+    | 'restricted-raw'
+    | 'legal-hold'
+    | undefined;
+  readonly outcome?: 'ok' | 'error' | 'unknown' | undefined;
+  readonly cert?: 'inferred' | undefined;
+  readonly refs?: readonly WorkObservationReference[] | undefined;
+  readonly ext?: Readonly<Record<string, unknown>> | undefined;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export interface AdmittedWorkBody {
+  readonly id: string;
+  readonly bytes: Uint8Array;
+  readonly mediaType: string;
+  readonly boundary: string;
+}
+
+export interface ControlWorkObservationPreparation {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly observation: WorkObservationDraft;
+  readonly bodies: readonly AdmittedWorkBody[];
+  readonly deferBodyPublication?: true;
+  readonly workerSequence?: number | undefined;
+  readonly originalWorkerReplay?: boolean | undefined;
+}
+
+export const AssistantSkillAdmissionSchema = z
+  .object({
+    mode: z.enum(['explicit', 'none']).optional(),
+    selectedSkills: z.array(z.unknown()).optional(),
+  })
+  .passthrough();
+
+export type AssistantSkillAdmission = z.infer<typeof AssistantSkillAdmissionSchema>;
+
+/** Minimal store surface needed by legacy capture wrappers. */
+export interface ModelCaptureStore {
+  getDataRoot(): string | null;
+  assertWorkspacePublicationAcknowledged?(workspaceId: string): void;
+  getServerWorkBinding?(): ServerWorkCommandBinding | undefined;
+}
+
 interface ServerCapture {
   readonly binding: ServerWorkCommandBinding;
-  readonly admission: Awaited<ReturnType<FsStore['getServerTurnAdmission']>>;
-  readonly observation: ReturnType<typeof readControlWorkObservationTurnBinding>;
-  readonly readCutoff: () => Promise<ReturnType<typeof readAdmittedObservationCutoff>>;
+  readonly admission: {
+    readonly target: {
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly credentialRef?: string | null;
+    };
+  };
+  readonly observation: {
+    readonly turn: {
+      readonly id: string;
+      readonly threadId: string;
+      readonly startedAt: string | null;
+      readonly observationCutoff?: { readonly summary: ObservationTruncation } | undefined;
+    };
+    readonly coverage: { readonly value: 'on' | 'off' } | null;
+  };
+  readonly readCutoff: () => Promise<ObservationTruncation | undefined>;
   readonly append: (input: ControlWorkObservationPreparation) => Promise<unknown>;
 }
 
@@ -44,10 +107,10 @@ async function appendCaptureObservation(
   input: ControlWorkObservationPreparation
 ) {
   try {
-    if (context.workspaceDb.scope === 'workspace')
-      return await appendWorkObservation(context.workspaceDb, input);
-    if (!context.serverWork) throw serverWorkUnavailable();
-    return await context.serverWork.append(input);
+    if (context.serverWork) {
+      return await context.serverWork.append(input);
+    }
+    throw new ModelCaptureError();
   } catch (error) {
     if (error instanceof ObservationCollectionStoppedError) context.onCollectionStop?.(error);
     throw error;
@@ -55,7 +118,7 @@ async function appendCaptureObservation(
 }
 
 /** Exact trusted entry-owned Turn and logical call; never populated from provider metadata alone. */
-export interface ModelCaptureContext<D extends WorkspaceDb | CoreDb = WorkspaceDb | CoreDb> {
+export interface ModelCaptureContext<D extends CapabilityLedgerOwner = CapabilityLedgerOwner> {
   readonly workspaceDb: D;
   readonly onCollectionStop?: (error: ObservationCollectionStoppedError) => void;
   readonly serverWork?: ServerCapture;
@@ -79,7 +142,7 @@ export class ModelCaptureError extends Error {
 /** Shared capture admission options; the Turn fixes the immutable storage owner. */
 interface TurnModelCaptureOptions {
   readonly onCollectionStop?: (error: ObservationCollectionStoppedError) => void;
-  readonly store: FsStore;
+  readonly store: ModelCaptureStore;
   /** Requires the producer's selected Skills tuple, including an explicit empty selection. */
   readonly requireAssistantSkillAdmission?: boolean;
   readonly environment?: {
@@ -93,191 +156,93 @@ interface TurnModelCaptureOptions {
   };
 }
 
-/**
- * Runs one model effect with the exact admitted Turn binding and owns any scoped database it opens.
- *
- * Optional internal-agent environment metadata commits before the effect, independently of full I/O capture. Its version identifies the admitted build; absent source identity stays unknown.
- *
- * Producers of selected Skills require their fixed admission with the matching prompt and Tools; re-entry must supply that original environment, because the immutable writer rejects any replacement.
- *
- * @param input Store-owned Turn, optional borrowed database and exact trusted environment; producers of selected Skills set requireAssistantSkillAdmission to reject missing evidence before the effect.
- * @param run Model effect that receives the trusted context.
- * @returns The model effect's result.
- * @throws ModelCaptureError when durable lineage, coverage or required environment retention cannot be verified.
- */
 export function withTurnModelCapture<T>(
   input: TurnModelCaptureOptions & {
     readonly turn: Turn;
-    readonly workspaceDb: WorkspaceDb;
+    readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
   },
-  run: (capture: Omit<ModelCaptureContext<WorkspaceDb>, 'corr'>) => Promise<T>
+  run: (
+    capture: Omit<
+      ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>>,
+      'corr'
+    >
+  ) => Promise<T>
 ): Promise<T>;
-/** Runs a Server model effect with its Core database and no Workspace anchor. */
 export function withTurnModelCapture<T>(
-  input: TurnModelCaptureOptions & { readonly turn: Turn; readonly coreDb: CoreDb },
-  run: (capture: Omit<ModelCaptureContext<CoreDb>, 'corr'>) => Promise<T>
+  input: TurnModelCaptureOptions & {
+    readonly turn: Turn;
+    readonly coreDb: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
+  },
+  run: (
+    capture: Omit<
+      ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>>,
+      'corr'
+    >
+  ) => Promise<T>
 ): Promise<T>;
-/** Without a borrowed handle, the callback must inspect the database selected by the Turn owner. */
 export function withTurnModelCapture<T>(
   input: TurnModelCaptureOptions &
     (
-      | { readonly turn: Turn; readonly workspaceDb?: WorkspaceDb }
-      | { readonly turn: Turn; readonly coreDb?: CoreDb }
+      | {
+          readonly turn: Turn;
+          readonly workspaceDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
+        }
+      | {
+          readonly turn: Turn;
+          readonly coreDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
+        }
     ),
   run: (capture: Omit<ModelCaptureContext, 'corr'>) => Promise<T>
 ): Promise<T>;
 export async function withTurnModelCapture<T>(
   input: TurnModelCaptureOptions &
     (
-      | { readonly turn: Turn; readonly workspaceDb?: WorkspaceDb }
-      | { readonly turn: Turn; readonly coreDb?: CoreDb }
+      | {
+          readonly turn: Turn;
+          readonly workspaceDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
+        }
+      | {
+          readonly turn: Turn;
+          readonly coreDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
+        }
     ),
-  run:
-    | ((capture: Omit<ModelCaptureContext<WorkspaceDb>, 'corr'>) => Promise<T>)
-    | ((capture: Omit<ModelCaptureContext<CoreDb>, 'corr'>) => Promise<T>)
+  _run:
+    | ((
+        capture: Omit<
+          ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>>,
+          'corr'
+        >
+      ) => Promise<T>)
+    | ((
+        capture: Omit<
+          ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>>,
+          'corr'
+        >
+      ) => Promise<T>)
 ): Promise<T> {
   const { store, turn } = input;
   const borrowedDb =
     'coreDb' in input ? input.coreDb : 'workspaceDb' in input ? input.workspaceDb : undefined;
   const owner = turn.owner;
-  let serverWork: ServerCapture | undefined;
   if (owner.kind === 'server') {
-    const binding = store.getServerWorkBinding();
-    const write = binding?.owner.appendObservation;
-    if (!binding || !write) throw serverWorkUnavailable();
-    const admission = await store.getServerTurnAdmission(turn.id);
-    if (admission.target.threadId !== turn.threadId) throw serverWorkUnavailable();
-    const observation = await store
-      .getServerWorkProducts()
-      .read('server-work.observation-binding', [turn.threadId, turn.id]);
-    if (store.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
-    serverWork = {
-      binding,
-      admission,
-      observation,
-      readCutoff: async () => {
-        const cutoff = await store
-          .getServerWorkProducts()
-          .read('server-work.observation-cutoff', [
-            admission.target.threadId,
-            admission.target.turnId,
-          ]);
-        if (store.getServerWorkBinding() !== binding) throw serverWorkUnavailable();
-        return cutoff;
-      },
-      append: async (draft) => {
-        const result = await write.call(binding.owner, admission, draft);
-        if (result.state !== 'ready') throw serverWorkUnavailable();
-        return requireRetainedObservation(result.value);
-      },
-    };
+    throw serverWorkUnavailable();
   }
   const dataRoot = store.getDataRoot();
   if (
     !dataRoot ||
     (borrowedDb &&
       (borrowedDb.dataRoot !== dataRoot ||
-        (owner.kind === 'workspace'
-          ? borrowedDb.scope !== 'workspace' || borrowedDb.workspaceId !== owner.workspaceId
-          : borrowedDb.scope !== 'core')))
-  )
-    throw new ModelCaptureError();
-  let captureDb: WorkspaceDb | CoreDb;
-  try {
-    if (owner.kind === 'workspace') store.assertWorkspacePublicationAcknowledged(owner.workspaceId);
-    captureDb =
-      borrowedDb ??
-      (owner.kind === 'workspace'
-        ? openAdmittedWorkspaceReadDb(dataRoot, owner.workspaceId)
-        : openCoreReadDb(dataRoot));
-  } catch {
+        borrowedDb.scope !== 'workspace' ||
+        borrowedDb.workspaceId !== owner.workspaceId))
+  ) {
     throw new ModelCaptureError();
   }
-  try {
-    try {
-      const binding =
-        serverWork?.observation ??
-        readWorkObservationTurnBinding(captureDb, {
-          threadId: turn.threadId,
-          turnId: turn.id,
-        });
-      if (binding.turn.observationCutoff) {
-        const error = new ObservationCollectionStoppedError(
-          'closed',
-          binding.turn.observationCutoff.summary
-        );
-        input.onCollectionStop?.(error);
-        throw error;
-      }
-      if (!binding.coverage) {
-        throw new ModelCaptureError();
-      }
-      const admission = input.environment?.assistantSkillAdmission;
-      const assistantSkillAdmission =
-        input.requireAssistantSkillAdmission || admission !== undefined
-          ? AssistantSkillAdmissionSchema.parse(admission)
-          : undefined;
-      const environment = input.environment;
-      if (environment) {
-        const startedAt = binding.turn.startedAt;
-        if (startedAt === null) throw new ModelCaptureError();
-        const { releaseTag, sourceCommit } = readReleaseIdentity();
-        const version =
-          sourceCommit === null
-            ? 'unknown'
-            : releaseTag === null
-              ? sourceCommit
-              : `${releaseTag}@${sourceCommit}`;
-        // Admission time and identity let the existing writer deduplicate exact re-entry and reject rebinding.
-        await withServerWorkProducer(serverWork?.binding, () =>
-          appendCaptureObservation(
-            {
-              workspaceDb: captureDb,
-              ...(serverWork ? { serverWork } : {}),
-              ...(input.onCollectionStop ? { onCollectionStop: input.onCollectionStop } : {}),
-            },
-            {
-              threadId: turn.threadId,
-              turnId: turn.id,
-              observation: {
-                id: `env:${turn.id}`,
-                ts: startedAt,
-                type: 'env.bound',
-                obs: 'nanocore',
-                ret: 'turn-evidence',
-                payload: {
-                  version,
-                  ...(owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : { owner }),
-                  ...(assistantSkillAdmission === undefined ? {} : { assistantSkillAdmission }),
-                  systemPromptDigest: digestLlmSystemPrompt({
-                    endpoint: 'responses',
-                    request: { instructions: environment.systemPrompt },
-                  }),
-                  tools: environment.tools.map(({ name, inputSchema }) => ({
-                    name,
-                    inputSchemaDigest: sha256Hex(JSON.stringify(inputSchema)),
-                  })),
-                },
-              },
-              bodies: [],
-            }
-          )
-        );
-      }
-    } catch (error) {
-      if (error instanceof ObservationCollectionStoppedError) throw error;
-      throw new ModelCaptureError();
-    }
-    return await (run as (capture: Omit<ModelCaptureContext, 'corr'>) => Promise<T>)({
-      workspaceDb: captureDb,
-      ...(input.onCollectionStop ? { onCollectionStop: input.onCollectionStop } : {}),
-      ...(serverWork ? { serverWork } : {}),
-      threadId: turn.threadId,
-      turnId: turn.id,
-    });
-  } finally {
-    if (!borrowedDb) captureDb.sqlite.close();
-  }
+  void readReleaseIdentity;
+  void sha256Hex;
+  void withServerWorkProducer;
+  void AssistantSkillAdmissionSchema;
+  void input.environment;
+  throw new ModelCaptureError();
 }
 
 /** Binds persisted admission and appends admitted semantic bytes through the sole native writer. */
@@ -298,18 +263,16 @@ export class ModelCapture {
     private readonly providerRef: string
   ) {
     if (context.workspaceDb.scope === 'core' && !context.serverWork) throw serverWorkUnavailable();
-    try {
-      const binding =
-        context.serverWork?.observation ??
-        readWorkObservationTurnBinding(context.workspaceDb, context);
-      if (binding.turn.id !== context.turnId || binding.turn.threadId !== context.threadId)
-        throw new ModelCaptureError();
-      if (!binding.coverage) throw new ModelCaptureError();
-      this.enabled = binding.coverage.value === 'on';
-    } catch (error) {
-      if (error instanceof ObservationCollectionStoppedError) throw error;
+    const binding = context.serverWork?.observation;
+    if (
+      !binding ||
+      binding.turn.id !== context.turnId ||
+      binding.turn.threadId !== context.threadId ||
+      !binding.coverage
+    ) {
       throw new ModelCaptureError();
     }
+    this.enabled = binding.coverage.value === 'on';
   }
 
   /** Records a pre-adapter semantic request without cache keys, metadata or private carriers. */

@@ -206,7 +206,7 @@ llm/gateway-routes.ts 1cb2cb0b1b523372 1cb2cb0b1b523372 1cb2cb0b1b523372 1cb2cb0
 llm/gateway-routes.ts 0858558e5de6413e | The Gateway reports the request size limit without exposing the inference payload.
 llm/gateway-routes.ts fbb50e034db84164 fbb50e034db84164 6e7af28ae2a03270 | The Gateway selects a classified admission, cutoff or provider failure before propagating it.
 llm/gateway-routes.ts 64e1d49d56a213ce 64e1d49d56a213ce | The gateway preserves separate raw output authority, budget and cancellation signals.
-llm/model-capture.ts 3d8237386d204dff 3d8237386d204dff 3d8237386d204dff 3d8237386d204dff 3d8237386d204dff | Capture failures use a closed error to avoid forwarding model data.
+llm/model-capture.ts 3d8237386d204dff 3d8237386d204dff | Capture failures use a closed error to avoid forwarding model data.
 llm/pi-ai-client.ts 3ffadc89cca8d4c2 | Provider classification attaches the inference outcome to the original rejection.
 llm/pi-ai-client.ts fbb50e034db84164 fbb50e034db84164 | The provider adapter attaches inference failure metadata before propagation.
 llm/provider-subscription-accounts.ts a86b354c72c3507c a86b354c72c3507c | The subscription owner normalizes account failures before disclosure.
@@ -227,7 +227,6 @@ native-listener-tls.ts 23a3f3cdcc48cb2e | Invalid TLS pairs use a fixed refusal 
 notifications/attention.ts c004599ad5d9846f | Invalid attention input maps to the existing validation code.
 operation-admission.ts d3cd70f28cb711a0 ccf9a3507de617ef | Public operation classification can replace an unusable credential denial.
 pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
-providers/vault-credential-resolver.ts d5599827d146ba61 | The provider adapter translates a vault refusal without exposing credential internals.
 retrieval-knowledge-adapter.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 runtime/aep-snapshot-ledger.ts 9d5e3cce1bc8da24 | The snapshot error constructor already accepts the original failure directly.
 runtime/agent-environment.ts 19dbe223fb18c386 | Agent preparation passes the published message through the deterministic refusal.
@@ -270,7 +269,6 @@ runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0
 runtime/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery failures into MCP list errors.
 runtime/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
 runtime/worker-mcp-gateway.ts c1765f194f5e6c66 | MCP cleanup combines authorization and cleanup failures in one aggregate cause.
-runtime/worker-raw-output.ts cd6c1753e3c39aca cd6c1753e3c39aca | The gateway preserves separate raw output authority, budget and cancellation signals.
 runtime/worker-transcript.ts 86242b53cd9b7b87 | Worker transcript validation reports contradictory authority via its recovery factory.
 runtime/worker-turn-failure.ts d2d68e05a8e49152 | The recovery error holds an aggregate containing both the initial and cleanup failures.
 runtime/worker-turn-failure.ts d31fadaa1ca445ac | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.

@@ -6,14 +6,17 @@ import {
   VaultBackendError,
   vaultSecretMaterialToString,
 } from '../vault/vault-backend.js';
-import { getVaultReference, revokeVaultReference } from '../vault/vault-references.js';
+import { revokeVaultReference } from '../vault/vault-references.js';
+import { getVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
+type VaultDataRootOwner = Pick<CoreDb, 'dataRoot'>;
+
 /** Input used to create a vault-backed provider credential resolver. */
 export interface CreateVaultProviderCredentialResolverInput {
-  /** Core database used to write non-secret vault use records. */
-  readonly coreDb: CoreDb;
+  /** Core data root used to write non-secret vault use records off Main. */
+  readonly coreDb: VaultDataRootOwner;
   /** Returns the current vault backend projection. */
   readonly vaultBackend: () => VaultBackend;
   /** Optional resolver attempted before vault references. */
@@ -62,12 +65,15 @@ export function createVaultProviderCredentialResolver(
       return vaultSecretMaterialToString(await auditedBackend.resolve({ referenceId }));
     } catch (error) {
       if (error instanceof VaultBackendError) {
-        throw new OpenAICompatibleProviderError({
-          code: error.code,
-          message: error.message,
-          status: error.code === 'vault-locked' ? 423 : 503,
-          type: 'provider_credential_error',
-        });
+        throw new OpenAICompatibleProviderError(
+          {
+            code: error.code,
+            message: error.message,
+            status: error.code === 'vault-locked' ? 423 : 503,
+            type: 'provider_credential_error',
+          },
+          { cause: error }
+        );
       }
 
       throw error;
@@ -82,7 +88,7 @@ export function createVaultProviderCredentialResolver(
  * @returns Whether an explicit reference has a usable fallback value or active server Vault metadata.
  */
 export function createProviderCredentialConfigured(input: {
-  readonly coreDb?: CoreDb;
+  readonly coreDb?: VaultDataRootOwner;
   readonly vaultBackend?: () => VaultBackend;
   readonly fallback: (secretRef: string) => string | null;
 }): ProviderCredentialConfigured {
@@ -91,17 +97,29 @@ export function createProviderCredentialConfigured(input: {
     const fallbackValue = input.fallback(secretRef);
     if (fallbackValue != null) return Boolean(fallbackValue);
     const referenceId = readVaultReferenceId(secretRef);
-    if (!referenceId || !input.coreDb) return false;
-    if (purpose === 'handover') {
-      const backend = input.vaultBackend?.();
-      return (
-        backend?.health().state === 'available' &&
-        matchesServerProviderKey(input.coreDb, backend, referenceId)
-      );
+    if (!referenceId) return false;
+    const backend = input.vaultBackend?.();
+    if (!backend || backend.health().state !== 'available') {
+      return false;
     }
-    return (
-      getVaultReference(input.coreDb, referenceId, { ownerScope: 'server' })?.status === 'active'
-    );
+    try {
+      const entry = backend
+        .listReferences({ ownerScope: 'server', referenceId })
+        .find((candidate) => candidate.referenceId === referenceId);
+      if (
+        !entry ||
+        entry.revoked ||
+        entry.ownerScope !== 'server' ||
+        entry.workspaceId !== undefined ||
+        entry.userId !== undefined ||
+        entry.providerSubscriptionAccount !== undefined
+      ) {
+        return false;
+      }
+      return purpose === 'handover' ? entry.currentVersion >= 1 : true;
+    } catch {
+      return false;
+    }
   };
 }
 
@@ -124,12 +142,16 @@ export function readVaultReferenceId(secretRef: string): string | null {
 }
 
 /** Both activation and revocation need the exact server key, not just an active reference. */
-function matchesServerProviderKey(
-  coreDb: CoreDb,
+async function matchesServerProviderKeyAsync(
+  coreDb: VaultDataRootOwner,
   backend: VaultBackend,
   referenceId: string
-): boolean {
-  const reference = getVaultReference(coreDb, referenceId);
+): Promise<boolean> {
+  const reference = await getVaultReferenceOffMain(
+    coreDb.dataRoot,
+    { ownerScope: 'server' },
+    referenceId
+  );
   const inventory = backend
     .listReferences({ ownerScope: 'server' })
     .find((entry) => entry.referenceId === referenceId);
@@ -178,7 +200,7 @@ export async function revokeVaultProviderCredential(
       'Vault backend is not available.'
     );
   try {
-    if (!matchesServerProviderKey(input.coreDb, backend, referenceId)) {
+    if (!(await matchesServerProviderKeyAsync(input.coreDb, backend, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
     backend.revoke({ referenceId });

@@ -15,19 +15,27 @@ import {
 import { type ResolvedWorkspaceMcpServer, resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { prepareAuditEvent } from '../audit-events.js';
-import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
+import {
+  type AuditEventInput,
+  recordServerAuditEvent,
+  recordWorkspaceAuditEvent,
+} from '../audit-events.js';
+import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
+import type { CapabilityLedgerOwner, StartedCapabilityCall } from '../capability/usage-ledger.js';
 import { composeWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
 import { type VaultBackend, vaultSecretMaterialToString } from '../vault/vault-backend.js';
-import { getVaultGrant, type VaultGrantRecord } from '../vault/vault-grants.js';
-import { getVaultReference } from '../vault/vault-references.js';
+import type { VaultGrantRecord } from '../vault/vault-grants.js';
+import type { VaultReferenceRecord } from '../vault/vault-references.js';
+import {
+  createVaultInjectionPlanOffMain,
+  createVaultInjectionReceiptOffMain,
+  getVaultGrantOffMain,
+  getVaultReferenceOffMain,
+} from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import type { RegisterWorkerMcpRoutesInput } from '../worker-mcp-routes.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 
@@ -189,7 +197,7 @@ function requireHttp(input: WorkerMcpGatewayServerInput): void {
 
 /** Creates the HTTP Gateway for Worker calls or an isolated administrator preview. */
 export function createDefaultWorkerMcpGateway(
-  coreDb?: CoreDb,
+  coreDb?: AuthorityDataRoot,
   previewAudit?: McpPreviewAuditContext
 ): WorkerMcpGateway {
   return new DefaultWorkerMcpGateway(coreDb, previewAudit);
@@ -233,7 +241,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   private readonly teardownRequired = new Set<string>();
 
   public constructor(
-    private readonly coreDb?: CoreDb,
+    private readonly coreDb?: AuthorityDataRoot,
     private readonly previewAudit?: McpPreviewAuditContext
   ) {}
   /** Lists live tools, following pagination up to the page cap and the result byte bound. */
@@ -927,11 +935,11 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       const coreDb = this.coreDb;
       const workspaceId = input.workspaceId;
       const preview = this.previewAudit !== undefined;
-      let event: ReturnType<typeof prepareAuditEvent> | undefined;
+      let event: AuditEventInput | undefined;
       let preparationError: unknown;
       try {
-        if (!coreDb?.sqlite.open) throw new Error('MCP lifecycle Audit owner is unavailable.');
-        event = prepareAuditEvent({
+        if (!coreDb?.dataRoot) throw new Error('MCP lifecycle Audit owner is unavailable.');
+        event = {
           ...(this.previewAudit ?? { workspaceId }),
           action: `mcp.server.lifecycle.${state}`,
           category: 'capability',
@@ -942,7 +950,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           summary: preview
             ? `Temporary MCP preview server entered ${state}${hasCredentials(input) && state === 'starting' ? ' with gateway-only credentials' : ''}.`
             : `MCP server ${input.server.id} entered ${state}${hasCredentials(input) && state === 'starting' ? ' with gateway-only credentials' : ''}.`,
-        });
+        };
       } catch (error) {
         preparationError = error;
       }
@@ -952,20 +960,10 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         .catch(() => undefined)
         .then(async () => {
           if (!coreDb || !event) throw preparationError;
-          const preparedEvent = event;
-          // This closure retains only the original prepared Audit and storage scope, never input.
-          const db = preview ? coreDb : openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
-          try {
-            const client = getControlStoreWorkerClient();
-            await client.runOperation(() =>
-              client.standaloneAudit(db, {
-                ...(preview ? {} : { workspaceId }),
-                stage: `mcp.server.lifecycle.${state}`,
-                event: preparedEvent,
-              })
-            );
-          } finally {
-            if (db !== coreDb) db.sqlite.close();
+          if (preview) {
+            await recordServerAuditEvent(coreDb.dataRoot, event);
+          } else {
+            await recordWorkspaceAuditEvent(coreDb.dataRoot, { ...event, workspaceId });
           }
         });
       publication = { state, promise };
@@ -1442,7 +1440,7 @@ export async function resolveWorkerMcpCredentials(input: {
   > & { readonly vaultBackend?: () => VaultBackend };
   readonly operation: 'mcp.list-tools' | 'mcp.call-tool';
   readonly resolved: ReturnType<typeof resolveWorkspaceMcpServer>;
-  readonly workspaceDb: WorkspaceDb;
+  readonly workspaceDb: CapabilityLedgerOwner;
 }): Promise<{
   credentials?: WorkerMcpGatewayCredentials;
   injections: PendingMcpVaultInjection[];
@@ -1463,6 +1461,14 @@ export async function resolveWorkerMcpCredentials(input: {
     throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
   }
   const coreDb = input.input.coreDb!;
+  const dataRoot = coreDb.dataRoot;
+  const vaultOwner =
+    input.resolved.scope === 'server'
+      ? ({ ownerScope: 'server' } as const)
+      : ({
+          ownerScope: 'workspace',
+          workspaceId: input.environmentPackage.scope.workspaceId,
+        } as const);
   const headers: Record<string, string> = {};
   const query: Record<string, string> = {};
   let bearer: string | undefined;
@@ -1474,13 +1480,15 @@ export async function resolveWorkerMcpCredentials(input: {
     if (input.current?.() === false) throw mcpDeniedError();
     assertCurrentSharedMcpBinding(input);
     for (const binding of input.resolved.credentialBindings) {
-      const grant = getVaultGrant(coreDb, binding.vaultGrantId);
-      const reference = grant ? getVaultReference(coreDb, grant.vaultReferenceId) : null;
+      const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId);
+      const reference = grant
+        ? await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId)
+        : null;
       assertCurrentMcpVaultAuthority(input, grant, reference);
       const planId = mcpVaultRecordId('plan', input, binding.slot, grant!.grantId);
       const receiptId = mcpVaultRecordId('receipt', input, binding.slot, grant!.grantId);
       const now = new Date().toISOString();
-      await createVaultInjectionPlan(coreDb, {
+      await createVaultInjectionPlanOffMain(dataRoot, {
         backendCapabilityRequirement: `mcp-gateway:${input.resolved.transport.kind}`,
         capabilityId: input.operation,
         expirationBehavior: grant!.expiresAt ? `expires-at:${grant!.expiresAt}` : 'grant-lifetime',
@@ -1496,8 +1504,8 @@ export async function resolveWorkerMcpCredentials(input: {
       assertCurrentSharedMcpBinding(input);
       assertCurrentMcpVaultAuthority(
         input,
-        getVaultGrant(coreDb, binding.vaultGrantId),
-        getVaultReference(coreDb, reference!.referenceId)
+        await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId),
+        await getVaultReferenceOffMain(dataRoot, vaultOwner, reference!.referenceId)
       );
       const backend = input.input.vaultBackend?.() ?? input.input.vaultUnlockState!.backend();
       if (
@@ -1509,7 +1517,7 @@ export async function resolveWorkerMcpCredentials(input: {
         launchId: input.environmentPackage.scope.launchId,
         backend,
         capabilityCallId: input.call.id,
-        db: input.resolved.scope === 'server' ? coreDb : input.workspaceDb,
+        db: { dataRoot },
         grantId: grant!.grantId,
         ownerScope: input.resolved.scope === 'server' ? 'server' : 'workspace',
         planId,
@@ -1526,15 +1534,14 @@ export async function resolveWorkerMcpCredentials(input: {
       });
       if (input.current?.() === false) throw mcpDeniedError();
       assertCurrentSharedMcpBinding(input);
-      assertCurrentMcpVaultAuthority(
-        input,
-        getVaultGrant(coreDb, binding.vaultGrantId),
-        getVaultReference(coreDb, reference!.referenceId)
+      const recheckedGrant = await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId);
+      const recheckedRef = await getVaultReferenceOffMain(
+        dataRoot,
+        vaultOwner,
+        reference!.referenceId
       );
-      if (
-        getVaultReference(coreDb, reference!.referenceId)?.currentVersion !==
-        reference!.currentVersion
-      )
+      assertCurrentMcpVaultAuthority(input, recheckedGrant, recheckedRef);
+      if (recheckedRef?.currentVersion !== reference!.currentVersion)
         throw new Error('MCP Vault authority is not current.');
       const value = vaultSecretMaterialToString(material);
       if (binding.presentation === 'bearer') {
@@ -1593,7 +1600,7 @@ export async function resolveWorkerMcpCredentials(input: {
 
 /** Re-derives Server origin and exact selection from canonical catalogs at credential and effect boundaries. */
 export function assertCurrentSharedMcpBinding(input: {
-  readonly input: { readonly coreDb?: CoreDb };
+  readonly input: { readonly coreDb?: AuthorityDataRoot };
   readonly resolved: ReturnType<typeof resolveWorkspaceMcpServer>;
   readonly environmentPackage: { readonly scope: { readonly workspaceId: string } };
 }): void {
@@ -1629,7 +1636,7 @@ export function assertCurrentMcpVaultAuthority(
     readonly resolved?: { readonly scope?: 'server' | undefined };
   },
   grant: VaultGrantRecord | null,
-  reference: ReturnType<typeof getVaultReference>
+  reference: VaultReferenceRecord | null
 ): asserts grant is VaultGrantRecord {
   const workspaceId = input.environmentPackage.scope.workspaceId;
   const shared = input.resolved?.scope === 'server';
@@ -1674,15 +1681,15 @@ export function assertCurrentMcpVaultAuthority(
 
 /** Creates receipts only after a successful credential-bearing upstream exchange. */
 export async function completeMcpVaultInjections(
-  coreDb: CoreDb,
+  coreDb: AuthorityDataRoot,
   call: StartedCapabilityCall,
   injections: readonly PendingMcpVaultInjection[]
 ): Promise<void> {
   if (!call.id) {
     throw new Error('MCP Vault injection requires a non-empty P4 capability call_id.');
   }
-  await getControlStoreWorkerClient().vault(coreDb, 'mcp-receipts-complete', {
-    receipts: injections.map((injection) => ({
+  for (const injection of injections) {
+    await createVaultInjectionReceiptOffMain(coreDb.dataRoot, {
       launchId: call.context.launchId ?? null,
       backendSummary: injection.backendSummary,
       capabilityCallId: call.id,
@@ -1691,9 +1698,9 @@ export async function completeMcpVaultInjections(
       injectedAt: injection.injectedAt,
       planId: injection.planId,
       receiptId: injection.receiptId,
-      revocationStatus: 'active' as const,
-    })),
-  });
+      revocationStatus: 'active',
+    });
+  }
 }
 
 /** Non-secret receipt metadata retained until an upstream sink succeeds. */

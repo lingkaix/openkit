@@ -13,7 +13,6 @@ import {
   REASONING_EFFORT_LEVELS,
   type ReasoningEffort,
   ReasoningEffortSchema,
-  readRetainedV1,
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context, Hono } from 'hono';
@@ -22,12 +21,14 @@ import { asApiError } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
+import { type AuthorityDataRoot, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
-  currentWorkerLineageWorkspaceAuthority,
-  currentWorkspaceAuthority,
-} from '../auth/operation-authorizer.js';
-import { isThreadIdVisible } from '../auth/thread-visibility.js';
+  readTurnObservationInfoOffMain,
+  writeCapabilityCallCacheOffMain,
+} from '../capability/gateway-storage.js';
 import {
+  type CapabilityLedgerOwner,
   finishCapabilityCall,
   type GatewayCallLedgerBinding,
   recordUsage,
@@ -40,10 +41,14 @@ import {
   admitModelRequest,
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
-import type { FsStore } from '../lib/store.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
+  selectorForSchedulerAdmission,
+} from '../policy/worker-lineage-authorizer.js';
 import type {
   RegistryGatewayProviderResolver,
   ResolvedLLMProviderConfig,
@@ -52,27 +57,25 @@ import type {
   ProviderCredentialConfigured,
   ProviderCredentialUseContext,
 } from '../providers/registry.js';
+import { mayUseThread } from '../runtime/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
 import {
   type WorkerControlGateway,
   WorkerControlGatewayError,
 } from '../runtime/worker-control-gateway.js';
 import {
+  checkWorkerRawOutputAdmissionOffMain,
   createWorkerRawOutputCoalescer,
-  readWorkerRawOutput,
-  requireWorkerRawOutputAvailable,
+  invalidateWorkerRawOutputOffMain,
+  observeWorkerRawOutputOffMain,
+  settleWorkerRawOutputOffMain,
   WorkerRawOutputAuthorityError,
   WorkerRawOutputBudgetExceededError,
   type WorkerRawOutputTurnWatermark,
 } from '../runtime/worker-raw-output.js';
 import { createWorkerRuntimeOriginRef } from '../runtime/worker-runtime-provenance.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
-import type { ServerWorkCommandBinding } from '../storage/server-work-command.js';
-import {
-  ObservationCollectionStoppedError,
-  readAdmittedObservationCutoff,
-  readWorkObservationTurnBinding,
-} from '../storage/work-observations.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ObservationCollectionStoppedError } from '../storage/work-observation-collection.js';
 import {
   executeGatewayPlan,
   type GatewayAttemptContext,
@@ -84,7 +87,11 @@ import {
   planLogicalModel,
   planLogicalModelAsync,
 } from './gateway-execution.js';
-import { openServerGatewayCall, withServerGatewayResponseProducer } from './gateway-server-work.js';
+import {
+  openServerGatewayCall,
+  type ServerWorkCommandBinding,
+  withServerGatewayResponseProducer,
+} from './gateway-server-work.js';
 import { GatewayUnsupportedFeatureError } from './pi-ai-client.js';
 import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
 
@@ -206,12 +213,12 @@ async function startPublicLlmGatewayCall(input: {
   authorityActor: ActorRef;
   /** Non-secret credential identity from the same authenticated request. */
   authentication: NonNullable<AuditEvent['authentication']>;
-  /** Optional Core database handle for durable workspace storage. */
-  coreDb?: CoreDb;
+  /** Optional Core data root for durable off-Main storage. */
+  coreDb?: AuthorityDataRoot;
   serverWork?: ServerWorkCommandBinding | undefined;
   retainProducer?: ((terminal: Promise<void>) => void) | undefined;
   logicalModelId: string;
-  assertAuthority: () => void;
+  assertAuthority: () => void | Promise<void>;
   /** Gateway endpoint family. */
   endpoint: 'chat_completions' | 'responses';
   /** OpenAI-compatible request metadata. */
@@ -246,35 +253,39 @@ async function startPublicLlmGatewayCall(input: {
         summary: `Public ${input.endpoint} LLM gateway call. Model capture unavailable: no Turn admission.`,
       },
     });
-    const producerCompletion = input.retainProducer ? Promise.withResolvers<void>() : undefined;
-    if (producerCompletion) input.retainProducer?.(producerCompletion.promise);
+    let resolveProducer: (() => void) | undefined;
+    if (input.retainProducer) {
+      const producerPromise = new Promise<void>((resolve) => {
+        resolveProducer = resolve;
+      });
+      input.retainProducer(producerPromise);
+    }
     return {
       call: serverWorkCall.call,
-      workspaceDb: input.coreDb,
+      workspaceDb: { scope: 'core', dataRoot: input.coreDb.dataRoot },
       serverWorkCall,
       finished: false,
-      ...(producerCompletion ? { onFinished: producerCompletion.resolve } : {}),
+      ...(resolveProducer ? { onFinished: resolveProducer } : {}),
     };
   }
-  const workspaceDb = openWorkspaceReadDb(input.coreDb.dataRoot, lineage.workspaceId);
+  const workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }> = {
+    scope: 'workspace',
+    dataRoot: input.coreDb.dataRoot,
+    workspaceId: lineage.workspaceId,
+  };
 
-  try {
-    const call = await startPublicLlmGatewayCallOnOwner(workspaceDb, { ...input, lineage });
+  const call = await startPublicLlmGatewayCallOnOwner(workspaceDb, { ...input, lineage });
 
-    return {
-      call,
-      finished: false,
-      workspaceDb,
-    };
-  } catch (error) {
-    workspaceDb.sqlite.close();
-    throw error;
-  }
+  return {
+    call,
+    finished: false,
+    workspaceDb,
+  };
 }
 
 /** Admits the complete public Gateway tuple through its existing database owner. */
 async function startPublicLlmGatewayCallOnOwner(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>,
   input: Pick<
     Parameters<typeof startPublicLlmGatewayCall>[0],
     'authorityActor' | 'authentication' | 'endpoint' | 'request'
@@ -339,13 +350,19 @@ function captureForCall(
 }
 
 /** Reads only the exact persisted admission; current Agent defaults never supply bound inference effort. */
-function recordedEffortForCall(call: DurableLlmGatewayCall | null): ReasoningEffort | undefined {
+async function recordedEffortForCall(
+  call: DurableLlmGatewayCall | null
+): Promise<ReasoningEffort | undefined> {
   const lineage = call?.call.context;
-  if (!call || !lineage?.threadId || !lineage.turnId) return undefined;
-  return readWorkObservationTurnBinding(call.workspaceDb, {
+  if (!call || call.workspaceDb.scope !== 'workspace' || !lineage?.threadId || !lineage.turnId) {
+    return undefined;
+  }
+  const info = await readTurnObservationInfoOffMain(call.workspaceDb.dataRoot, {
+    workspaceId: call.workspaceDb.workspaceId,
     threadId: lineage.threadId,
     turnId: lineage.turnId,
-  }).turn.reasoningEffort;
+  });
+  return info.reasoningEffort ?? undefined;
 }
 
 /** Replaces only the endpoint's effort control, preserving other admitted reasoning fields and omission. */
@@ -549,11 +566,7 @@ async function finishDurableLlmGatewayCall(
     });
     if (beforeDisclosure) await beforeDisclosure();
   } finally {
-    try {
-      if (durableCall.workspaceDb.scope === 'workspace') durableCall.workspaceDb.sqlite.close();
-    } finally {
-      durableCall.onFinished?.();
-    }
+    durableCall.onFinished?.();
   }
   // A dispatcher result is not native coverage. Refuse a non-stream success before its
   // response escapes; committed streams retain their existing terminal error boundary.
@@ -631,44 +644,79 @@ function readPublicLlmGatewayLineage(metadata: unknown): PublicLlmGatewayLineage
  * @param input Authenticated actor, request metadata, and current Core authority.
  * @returns True only when explicit Workspace attribution is present but no longer authorized.
  */
-function publicGatewayAuthorityDenied(input: {
+async function publicGatewayAuthorityDenied(input: {
   /** Fresh authenticated actor responsible for the pending provider effect. */
   actor: ActorRef;
   /** Actual authenticated credential, preserved for every live authority recheck. */
   requestActor: Actor;
-  /** Optional Core database containing current Workspace authority. */
-  coreDb?: CoreDb;
+  /** Optional Core data root containing current Workspace authority. */
+  coreDb?: AuthorityDataRoot;
+  /** Current loaded runtime configuration snapshot for resource Policy evaluation. */
+  runtimeConfig: () => RuntimeConfigSnapshot;
   /** OpenAI-compatible request metadata. */
   metadata: unknown;
-  /** Current authenticated store used to enforce the selected Thread audience. */
-  store?: FsStore;
-}): boolean {
+}): Promise<boolean> {
   const lineage = readPublicLlmGatewayLineage(input.metadata);
 
   if (!lineage) return false;
-  const authority = input.coreDb
-    ? currentWorkspaceAuthority(
-        input.coreDb,
+  if (!input.coreDb) return true;
+  const { coreDb } = input;
+  const selectorActor =
+    input.requestActor.kind === 'token'
+      ? {
+          kind: 'token' as const,
+          userId: input.requestActor.userId,
+          tokenId: input.requestActor.tokenId,
+        }
+      : input.requestActor.kind === 'session'
+        ? {
+            kind: 'session' as const,
+            userId: input.requestActor.userId,
+            sessionId: input.requestActor.sessionId,
+            ...(input.requestActor.adminTokenId
+              ? { adminTokenId: input.requestActor.adminTokenId }
+              : {}),
+          }
+        : undefined;
+  return withWorkerWorkspaceMembership(
+    coreDb,
+    {
+      mode: 'workspace',
+      workspaceId: lineage.workspaceId,
+      memberUserIds: [input.requestActor.userId],
+      ...(selectorActor ? { actor: selectorActor } : {}),
+    },
+    async () => {
+      const authority = currentWorkspaceAuthority(
+        coreDb,
         lineage.workspaceId,
         input.actor,
         'llm.gateway.use',
         true,
         input.requestActor
-      )
-    : null;
-  return Boolean(
-    !authority ||
-      (lineage.threadId &&
-        lineage.turnId &&
-        (!input.store ||
-          input.actor.kind !== 'user' ||
-          !isThreadIdVisible(
-            input.store,
+      );
+      if (!authority) return true;
+      if (lineage.threadId && lineage.turnId) {
+        if (input.actor.kind !== 'user') return true;
+        const audience = await getThreadAudience(
+          workspaceHistory(coreDb.dataRoot, lineage.workspaceId, CORE_CALLER),
+          lineage.threadId
+        );
+        if (
+          !audience ||
+          !mayUseThread(
+            { dataRoot: coreDb.dataRoot, runtimeConfig: { current: input.runtimeConfig } },
+            { kind: 'public', actor: input.requestActor },
             lineage.workspaceId,
-            lineage.threadId,
-            input.actor.id,
-            authority === 'administrator'
-          )))
+            audience,
+            'thread.read'
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
   );
 }
 
@@ -918,8 +966,8 @@ function workerInferencePayloadTooLarge(): WorkerInferenceRouteError {
 async function startWorkerInferenceCall(input: {
   /** Existing call identity registered for cancellation before native publication. */
   readonly callId: string;
-  /** Optional Core database used to locate workspace storage. */
-  readonly coreDb?: CoreDb;
+  /** Optional Core data root used to locate workspace storage off Main. */
+  readonly coreDb?: AuthorityDataRoot;
   /** Authenticated Agent Environment Package. */
   readonly environmentPackage: AgentEnvironmentPackage;
   /** Worker inference endpoint family. */
@@ -934,7 +982,12 @@ async function startWorkerInferenceCall(input: {
   readonly cacheDegraded: boolean;
   /** Pre-adapter Chat Completions or Responses request. */
   readonly request: unknown;
-}): Promise<DurableLlmGatewayCall & { workspaceDb: WorkspaceDb; call: StartedCapabilityCall }> {
+}): Promise<
+  DurableLlmGatewayCall & {
+    workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
+    call: StartedCapabilityCall;
+  }
+> {
   if (!input.coreDb) {
     throw new WorkerInferenceRouteError(
       'worker_inference_unavailable',
@@ -945,12 +998,13 @@ async function startWorkerInferenceCall(input: {
 
   const { environmentPackage } = input;
   const { scope } = environmentPackage;
-
-  let workspaceDb: WorkspaceDb | null = null;
+  const workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }> = {
+    scope: 'workspace',
+    dataRoot: input.coreDb.dataRoot,
+    workspaceId: scope.workspaceId,
+  };
 
   try {
-    workspaceDb = openWorkspaceReadDb(input.coreDb.dataRoot, scope.workspaceId);
-
     const call = await startCapabilityCall({
       workspaceDb,
       callId: input.callId,
@@ -991,7 +1045,6 @@ async function startWorkerInferenceCall(input: {
       workspaceDb,
     };
   } catch (cause) {
-    workspaceDb?.sqlite.close();
     throw new WorkerInferenceRouteError(
       'worker_inference_unavailable',
       'Worker inference durable attribution is unavailable.',
@@ -1942,6 +1995,7 @@ export function registerWorkerInferenceRoutes({
   coreDb,
   llmGatewayDispatcher,
   providerSubscriptionAccountManager,
+  readWorkerAdmission,
   resolveGatewayProvider,
   runtimeConfig,
   workerControlGateway,
@@ -1950,14 +2004,22 @@ export function registerWorkerInferenceRoutes({
 }: {
   /** Hono application receiving the internal routes. */
   readonly app: Hono<{ Variables: AuthVariables }>;
-  /** Optional Core database used for durable capability attribution. */
-  readonly coreDb?: CoreDb;
+  /** Optional Core data root used for durable capability attribution off Main. */
+  readonly coreDb?: AuthorityDataRoot;
   /** Shared provider dispatcher. */
   readonly llmGatewayDispatcher: LLMGatewayProviderDispatcher;
   /** Optional subscription-account supply used by private Gateway routes. */
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
   /** Live API-key presence without Vault material resolution. */
   readonly providerCredentialConfigured?: ProviderCredentialConfigured;
+  /** Off-Main scheduler admission reader supplied by Execution for Worker lineage authority checks. */
+  readonly readWorkerAdmission?: (scope: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+  }) => Promise<SchedulerAdmissionAuthorityRecord | null>;
   /** Resolves a private Provider route selected by the current Gateway config. */
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
   /** Returns the current hot-reloadable Gateway configuration snapshot. */
@@ -2076,20 +2138,37 @@ export function registerWorkerInferenceRoutes({
         if (
           current.snapshotId !== environmentPackage.snapshotId ||
           !coreDb ||
-          !currentWorkerLineageWorkspaceAuthority(
-            coreDb,
-            {
-              workspaceId: environmentPackage.scope.workspaceId,
-              threadId: environmentPackage.scope.threadId,
-              turnId: environmentPackage.scope.turnId,
-              launchId: environmentPackage.scope.launchId,
-              packageSnapshotId: environmentPackage.snapshotId,
-              triggerActor: environmentPackage.scope.triggerActor,
-            },
-            'llm.gateway.use',
-            true
-          )
+          !readWorkerAdmission
         ) {
+          throw new WorkerInferenceRouteError(
+            'worker_inference_unavailable',
+            'Worker inference durable attribution is unavailable.',
+            503
+          );
+        }
+        const admission = await readWorkerAdmission({
+          workspaceId: environmentPackage.scope.workspaceId,
+          threadId: environmentPackage.scope.threadId,
+          turnId: environmentPackage.scope.turnId,
+          launchId: environmentPackage.scope.launchId,
+          packageSnapshotId: environmentPackage.snapshotId,
+        });
+        signal.throwIfAborted();
+        const authorized = admission
+          ? await withWorkerWorkspaceMembership(
+              coreDb,
+              selectorForSchedulerAdmission(admission),
+              () =>
+                currentWorkerLineageWorkspaceAuthority(
+                  coreDb,
+                  admission,
+                  environmentPackage.scope.triggerActor,
+                  'llm.gateway.use',
+                  true
+                )
+            )
+          : null;
+        if (!authorized) {
           throw new WorkerInferenceRouteError(
             'worker_inference_unavailable',
             'Worker inference durable attribution is unavailable.',
@@ -2160,16 +2239,19 @@ export function registerWorkerInferenceRoutes({
             packageSnapshotId: environmentPackage.snapshotId,
           }).catch(() => undefined);
       };
-      const requireObservationAdmission = () => {
-        const cutoff = readAdmittedObservationCutoff(durableCall.workspaceDb, scope);
+      const requireObservationAdmission = async () => {
+        const { observationCutoff: cutoff } = await readTurnObservationInfoOffMain(
+          durableCall.workspaceDb.dataRoot,
+          scope
+        );
         if (!cutoff) return;
         const error = new ObservationCollectionStoppedError('closed', cutoff);
         durableCall.onCollectionStop?.(error);
         throw error;
       };
-      durableCall.assertAuthority = () => {
-        requireObservationAdmission();
-        assertAuthority();
+      durableCall.assertAuthority = async () => {
+        await requireObservationAdmission();
+        await assertAuthority();
       };
       const rawSignal = AbortSignal.any([c.req.raw.signal, rawController.signal]);
       durableCall.onFinished = () => {
@@ -2223,13 +2305,11 @@ export function registerWorkerInferenceRoutes({
         }
         if (!exhausted) {
           try {
-            await getControlStoreWorkerClient().workspaceCapability(durableCall.workspaceDb, {
-              kind: 'raw-invalidate',
-              workspaceId: scope.workspaceId,
-              threadId: scope.threadId,
-              turnId: scope.turnId,
-              callId: durableCall.call.id,
-            });
+            await invalidateWorkerRawOutputOffMain(
+              durableCall.workspaceDb.dataRoot,
+              scope,
+              durableCall.call.id
+            );
           } catch {
             /* The existing native stop and session fence retain unknown persistence. */
           }
@@ -2273,14 +2353,12 @@ export function registerWorkerInferenceRoutes({
         try {
           await rawGroup.crossing;
           await rawCoalescer?.cover();
-          await getControlStoreWorkerClient().workspaceCapability(durableCall.workspaceDb, {
-            kind: 'raw-settle',
-            workspaceId: scope.workspaceId,
-            threadId: scope.threadId,
-            turnId: scope.turnId,
-            callId: durableCall.call.id,
-            complete,
-          });
+          await settleWorkerRawOutputOffMain(
+            durableCall.workspaceDb.dataRoot,
+            scope,
+            durableCall.call.id,
+            complete
+          );
           persisted = true;
         } catch (error) {
           rawPersistenceFailure = error;
@@ -2369,24 +2447,26 @@ export function registerWorkerInferenceRoutes({
             503
           );
         try {
-          requireWorkerRawOutputAvailable(durableCall.workspaceDb, scope);
-          rawGroup.watermark ??= readWorkerRawOutput(durableCall.workspaceDb, scope);
+          const admissionCheck = await checkWorkerRawOutputAdmissionOffMain(
+            durableCall.workspaceDb.dataRoot,
+            scope,
+            durableCall.call.id
+          );
+          rawGroup.watermark ??= {
+            rawOutputBytes: admissionCheck.rawOutputBytes,
+            exhausted: admissionCheck.exhausted,
+          };
           rawCoalescer = createWorkerRawOutputCoalescer(
             { byteLength: 0, coverage: 'pending', positions: {} },
             rawGroup.watermark,
             async (positions) => {
               while (rawGroup.inFlight) await rawGroup.inFlight;
               if (rawGroup.failure) throw rawGroup.failure.error;
-              const sending = getControlStoreWorkerClient()
-                .workspaceCapability(durableCall.workspaceDb, {
-                  kind: 'raw-observe',
-                  workspaceId: scope.workspaceId,
-                  threadId: scope.threadId,
-                  turnId: scope.turnId,
-                  callId: durableCall.call.id,
-                  positions: [...positions],
-                })
-                .then(() => {});
+              const sending = observeWorkerRawOutputOffMain(durableCall.workspaceDb.dataRoot, {
+                ...scope,
+                callId: durableCall.call.id,
+                positions: [...positions],
+              }).then(() => {});
               rawGroup.inFlight = sending;
               try {
                 await sending;
@@ -2403,21 +2483,10 @@ export function registerWorkerInferenceRoutes({
             }
           );
           rawGroup.calls.get(durableCall.call.id)!.cover = (force) => rawCoalescer!.cover(force);
-          const previous = durableCall.workspaceDb.sqlite
-            .prepare(
-              "SELECT schema_version, call_id, status, error_code FROM capability_calls WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND service_ref = 'worker-inference-gateway' AND call_id <> ? AND (status IN ('running', 'unknown') OR error_code = 'worker_raw_output_unavailable')"
-            )
-            .all(scope.workspaceId, scope.threadId, scope.turnId, durableCall.call.id) as Array<{
-            schema_version: number;
-            call_id: string;
-            status: string;
-            error_code: string | null;
-          }>;
-          for (const call of previous) {
-            readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
-          }
           if (
-            previous.some((call) => call.status !== 'running' || !rawGroup.calls.has(call.call_id))
+            admissionCheck.previousCalls.some(
+              (call) => call.status !== 'running' || !rawGroup.calls.has(call.callId)
+            )
           )
             throw new WorkerRawOutputAuthorityError();
         } catch (error) {
@@ -2502,16 +2571,13 @@ export function registerWorkerInferenceRoutes({
                 endpoint,
                 effectiveEffort
               );
-              await getControlStoreWorkerClient().workspaceCapability(durableCall.workspaceDb, {
-                kind: 'attribution',
+              await writeCapabilityCallCacheOffMain(durableCall.workspaceDb.dataRoot, {
                 workspaceId: scope.workspaceId,
                 callId: durableCall.call.id,
-                workerCache: {
-                  runtimeCacheLineageRef: cache.runtimeCacheLineageRef,
-                  summary: cache.degraded
-                    ? `Worker ${endpoint} inference gateway call with request-scoped cache isolation.`
-                    : `Worker ${endpoint} inference gateway call.`,
-                },
+                runtimeCacheLineageRef: cache.runtimeCacheLineageRef,
+                summary: cache.degraded
+                  ? `Worker ${endpoint} inference gateway call with request-scoped cache isolation.`
+                  : `Worker ${endpoint} inference gateway call.`,
               });
               let responseTurnState: string | undefined;
               const requestTurnState = c.req.header('x-codex-turn-state');
@@ -2519,7 +2585,7 @@ export function registerWorkerInferenceRoutes({
               rawObservers.push(rawObserver);
               durableCall.assertAuthority = async () => {
                 await execution.assertAuthority?.();
-                requireObservationAdmission();
+                await requireObservationAdmission();
                 await assertAuthority(rawSignal);
               };
               const dispatchContext: LLMGatewayDispatchContext = {
@@ -3416,18 +3482,16 @@ export function registerLlmGatewayRoutes({
   providerCredentialConfigured,
   coreDb,
   serverWork,
-  requestStore,
   llmGatewayDispatcher,
   providerSubscriptionAccountManager,
   resolveGatewayProvider,
   runtimeConfig,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
-  readonly coreDb?: CoreDb;
+  readonly coreDb?: AuthorityDataRoot;
   readonly serverWork?: ServerWorkCommandBinding;
   /** Fresh shared resource restriction; this does not replace the Gateway's caller authority. */
   readonly exposureAvailable?: () => boolean;
-  readonly requestStore?: (context: Context<{ Variables: AuthVariables }>) => FsStore;
   readonly llmGatewayDispatcher: LLMGatewayProviderDispatcher;
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
   /** Live API-key presence without Vault material resolution. */
@@ -3456,26 +3520,24 @@ export function registerLlmGatewayRoutes({
   }
 
   /** Rechecks current public Workspace authority at each effect or disclosure boundary. */
-  function assertPublicAuthority(
+  async function assertPublicAuthority(
     context: Context<{ Variables: AuthVariables }>,
     actor: ActorRef,
     metadata: unknown
-  ): void {
+  ): Promise<void> {
     assertAgentWorkAvailable();
     if (
       !isGatewayEnabled() ||
-      publicGatewayAuthorityDenied({
+      (await publicGatewayAuthorityDenied({
         actor,
         requestActor: context.get('actor'),
         ...(coreDb ? { coreDb } : {}),
+        runtimeConfig,
         metadata,
-        ...(requestStore ? { store: requestStore(context) } : {}),
-      })
+      }))
     )
       throw new OpenAICompatibleProviderError({
-        code: 'workspace_access_denied',
-        message: 'Workspace access denied.',
-        status: 403,
+        ...WORKSPACE_ACCESS_DENIED,
         type: 'invalid_request_error',
       });
   }
@@ -3597,15 +3659,19 @@ export function registerLlmGatewayRoutes({
 
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
       if (
-        publicGatewayAuthorityDenied({
+        await publicGatewayAuthorityDenied({
           actor: authorityActor,
           requestActor: c.get('actor'),
           ...(coreDb ? { coreDb } : {}),
+          runtimeConfig,
           metadata: (input as { metadata?: unknown }).metadata,
-          ...(requestStore ? { store: requestStore(c) } : {}),
         })
       ) {
-        return asApiError('Workspace access denied.', 'workspace_access_denied', 403);
+        return asApiError(
+          WORKSPACE_ACCESS_DENIED.message,
+          WORKSPACE_ACCESS_DENIED.code,
+          WORKSPACE_ACCESS_DENIED.status
+        );
       }
 
       if (!isGatewayEnabled()) {
@@ -3619,14 +3685,14 @@ export function registerLlmGatewayRoutes({
             authentication: auditAuthenticationFromActor(c.get('actor')),
             serverWork,
             logicalModelId: input.model,
-            assertAuthority: () => {
+            assertAuthority: async () => {
               if (
-                publicGatewayAuthorityDenied({
+                await publicGatewayAuthorityDenied({
                   actor: authorityActor,
                   requestActor: c.get('actor'),
                   ...(coreDb ? { coreDb } : {}),
+                  runtimeConfig,
                   metadata,
-                  ...(requestStore ? { store: requestStore(c) } : {}),
                 })
               )
                 throw new OpenAICompatibleProviderError({
@@ -3700,8 +3766,8 @@ export function registerLlmGatewayRoutes({
             result: 'allow',
             route: '/v1/chat/completions',
           });
-          assertAuthority();
-          const recordedEffort = recordedEffortForCall(durableCall);
+          await assertAuthority();
+          const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
             reasoningEffort: {
@@ -3728,7 +3794,7 @@ export function registerLlmGatewayRoutes({
             }) => {
               const assertAttemptAuthority = async () => {
                 await execution.assertAuthority?.();
-                assertAuthority();
+                await assertAuthority();
               };
               if (durableCall) durableCall.assertAuthority = assertAttemptAuthority;
               const admitTransport = async () => {
@@ -3841,15 +3907,19 @@ export function registerLlmGatewayRoutes({
 
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
       if (
-        publicGatewayAuthorityDenied({
+        await publicGatewayAuthorityDenied({
           actor: authorityActor,
           requestActor: c.get('actor'),
           ...(coreDb ? { coreDb } : {}),
+          runtimeConfig,
           metadata: (input as { metadata?: unknown }).metadata,
-          ...(requestStore ? { store: requestStore(c) } : {}),
         })
       ) {
-        return asApiError('Workspace access denied.', 'workspace_access_denied', 403);
+        return asApiError(
+          WORKSPACE_ACCESS_DENIED.message,
+          WORKSPACE_ACCESS_DENIED.code,
+          WORKSPACE_ACCESS_DENIED.status
+        );
       }
 
       if (!isGatewayEnabled()) {
@@ -3863,14 +3933,14 @@ export function registerLlmGatewayRoutes({
             authentication: auditAuthenticationFromActor(c.get('actor')),
             serverWork,
             logicalModelId: input.model,
-            assertAuthority: () => {
+            assertAuthority: async () => {
               if (
-                publicGatewayAuthorityDenied({
+                await publicGatewayAuthorityDenied({
                   actor: authorityActor,
                   requestActor: c.get('actor'),
                   ...(coreDb ? { coreDb } : {}),
+                  runtimeConfig,
                   metadata,
-                  ...(requestStore ? { store: requestStore(c) } : {}),
                 })
               )
                 throw new OpenAICompatibleProviderError({
@@ -3941,8 +4011,8 @@ export function registerLlmGatewayRoutes({
             result: 'allow',
             route: '/v1/responses',
           });
-          assertAuthority();
-          const recordedEffort = recordedEffortForCall(durableCall);
+          await assertAuthority();
+          const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
             reasoningEffort: {
@@ -3969,7 +4039,7 @@ export function registerLlmGatewayRoutes({
             }) => {
               const assertAttemptAuthority = async () => {
                 await execution.assertAuthority?.();
-                assertAuthority();
+                await assertAuthority();
               };
               if (durableCall) durableCall.assertAuthority = assertAttemptAuthority;
               const admitTransport = async () => {

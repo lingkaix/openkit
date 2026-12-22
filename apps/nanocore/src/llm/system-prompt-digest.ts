@@ -1,18 +1,13 @@
 import { canonicalJsonText, SystemPromptDigestSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { persistLlmCapabilityCallSystemPromptDigestInDb } from '../capability/usage-ledger-native.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { serverWorkUnavailable } from '../storage/server-work-command.js';
+import {
+  type CapabilityLedgerOwner,
+  persistLlmCapabilityCallSystemPromptDigestOffMain,
+} from '../capability/gateway-storage.js';
 
 /** Gateway endpoint family that carries a pre-adapter system prompt. */
 export type LlmSystemPromptEndpoint = 'chat_completions' | 'responses';
 
-/**
- * Normalizes prompt string values to NFC before the shared canonical encoder selects member order.
- *
- * @param value Arbitrary JSON-like value from a pre-adapter request.
- * @returns NFC-normalised strings with the original array and object structure.
- */
 function normalizeSystemPromptStrings(value: unknown): unknown {
   if (typeof value === 'string') {
     return value.normalize('NFC');
@@ -29,12 +24,6 @@ function normalizeSystemPromptStrings(value: unknown): unknown {
   return value;
 }
 
-/**
- * Reads one Chat Completions system or developer message as Core sent it.
- *
- * @param message Candidate chat message.
- * @returns Canonical message fields, or null when the message is not a system prompt part.
- */
 function readChatSystemPromptMessage(message: unknown): Record<string, unknown> | null {
   if (!message || typeof message !== 'object') {
     return null;
@@ -53,18 +42,8 @@ function readChatSystemPromptMessage(message: unknown): Record<string, unknown> 
   return canonical;
 }
 
-/**
- * Canonicalizes the system prompt Core intended on one LLM gateway request.
- *
- * Absent prompts stay absent. An explicit default literal is hashed as that literal. The two must not be collapsed.
- *
- * @param input Gateway endpoint and the pre-adapter request body.
- * @returns Canonical UTF-8 JSON of the intended system prompt.
- */
 function canonicalizeLlmSystemPrompt(input: {
-  /** Gateway endpoint family. */
   readonly endpoint: LlmSystemPromptEndpoint;
-  /** Pre-adapter Chat Completions or Responses request. */
   readonly request: unknown;
 }): string {
   const request =
@@ -100,30 +79,23 @@ function canonicalizeLlmSystemPrompt(input: {
 
 /**
  * Digests the system prompt Core intended for one gateway-entry family llm CapabilityCall, before provider adaptation.
- *
- * @param input Gateway endpoint and the pre-adapter request body.
- * @returns `sha256:` digest of the canonical pre-adapter system prompt.
  */
 export function digestLlmSystemPrompt(input: {
-  /** Gateway endpoint family. */
   readonly endpoint: LlmSystemPromptEndpoint;
-  /** Pre-adapter Chat Completions or Responses request. */
   readonly request: unknown;
 }): string {
   return SystemPromptDigestSchema.parse(`sha256:${sha256Hex(canonicalizeLlmSystemPrompt(input))}`);
 }
 
-/** Publishes exact attribution through the retained Call database owner in either scope. */
-export function persistLlmCapabilityCallSystemPromptDigest(
-  input: Parameters<typeof persistLlmCapabilityCallSystemPromptDigestInDb>[0]
-): Promise<void> {
-  if (input.workspaceDb.scope !== 'workspace') return Promise.reject(serverWorkUnavailable());
-  return getControlStoreWorkerClient()
-    .workspaceCapability(input.workspaceDb, {
-      kind: 'attribution',
-      workspaceId: input.workspaceDb.workspaceId,
-      callId: input.callId,
-      systemPromptDigest: SystemPromptDigestSchema.parse(input.systemPromptDigest),
-    })
-    .then(() => {});
+/** Publishes exact system-prompt digest attribution off Main through the Call database owner. */
+export async function persistLlmCapabilityCallSystemPromptDigest(input: {
+  readonly workspaceDb: CapabilityLedgerOwner;
+  readonly callId: string;
+  readonly systemPromptDigest: string;
+}): Promise<void> {
+  await persistLlmCapabilityCallSystemPromptDigestOffMain(
+    input.workspaceDb,
+    input.callId,
+    SystemPromptDigestSchema.parse(input.systemPromptDigest)
+  );
 }

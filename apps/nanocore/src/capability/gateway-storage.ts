@@ -1,0 +1,3951 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import {
+  type ActorRef,
+  type AuditEvent,
+  allocateEntityId,
+  type CapabilityCall,
+  CapabilityCallExtensionsSchema,
+  CapabilityCallSchema,
+  CapabilityCallStatusSchema,
+  canonicalJsonText,
+  type GatewayRouteLineageEntry,
+  GatewayRouteLineageEntrySchema,
+  type ReasoningEffort,
+  RequestIdSchema,
+  readRetainedV1,
+  responsibleUserIdForActor,
+  type ServerUsageRecord,
+  ServerUsageRecordSchema,
+  SystemPromptDigestSchema,
+  type UsageRecord,
+  UsageRecordSchema,
+  workspaceIdForOwner,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { OperationError } from '../operation-error-core.js';
+import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { readThreadRow, readTurnRow } from '../runtime/history-records.js';
+import { WorkerCapabilityMcpToolSchema } from '../storage/control-store-input.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
+import {
+  ANSWERS_NO_RECORD,
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+  type StorageWriteTx,
+} from '../storage/core-write-operation-table.js';
+import type { CapabilityCallFamily } from '../storage/schema/index.js';
+import {
+  authorizeServerCaller,
+  authorizeWorkspaceCaller,
+  CORE_CALLER,
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
+import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
+import {
+  ObservationCutoffSchema,
+  type ObservationTruncation,
+} from '../storage/work-observation-collection.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+
+export { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
+
+const WORKER_RAW_OUTPUT_NAMESPACE = 'openkit.worker/rawOutput';
+const WORKER_RAW_OUTPUT_EXTENSION_BYTES = 1024 * 1024;
+const WORKER_RAW_OUTPUT_POSITION_BYTES = 262_144;
+
+/** Private canonical proof; absent legacy proof is unknown, never a zero measurement. */
+export const WorkerRawOutputStateSchema = z
+  .object({
+    byteLength: z.number().int().nonnegative().safe(),
+    coverage: z.enum(['pending', 'complete', 'unavailable']),
+    positions: z.record(z.string().regex(/^[a-f0-9]{64}$/), z.number().int().positive().safe()),
+  })
+  .strict()
+  .superRefine((state, context) => {
+    if (
+      Object.values(state.positions).reduce((sum, value) => sum + value, 0) !== state.byteLength ||
+      Buffer.byteLength(JSON.stringify(state.positions)) > WORKER_RAW_OUTPUT_POSITION_BYTES
+    )
+      context.addIssue({ code: 'custom', message: 'Raw output aggregate and positions disagree.' });
+  });
+
+/** Existing call attribution, without a dependency on disposable Turn checkpoints. */
+export interface WorkerRawOutputScope {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
+/** Existing source identity and byte positions for raw Worker model output accounting. */
+export interface WorkerRawOutputPosition {
+  readonly attemptId: string;
+  readonly partId: number;
+  readonly field: 'text' | 'tool-arguments' | 'reasoning';
+  readonly fromBytePosition: number;
+  readonly bytePosition: number;
+}
+
+/** Missing or contradictory authority cannot prove output coverage. */
+export class WorkerRawOutputAuthorityError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Worker raw output accounting requires recovery.', options);
+  }
+}
+
+/** Exhaustion is durable; canonical budget_exhausted still requires the native stop owner. */
+export class WorkerRawOutputBudgetExceededError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('The Worker raw model output budget is exhausted.', options);
+  }
+}
+
+/** First final admission waits while a source can still emit measured fields. */
+export class WorkerRawOutputPendingError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Worker inference is still settling.', options);
+  }
+}
+
+/** Applies the closed source-position predicate to observations and coalesced watermarks. */
+export function assertWorkerRawOutputPosition(position: WorkerRawOutputPosition): void {
+  if (
+    typeof position.attemptId !== 'string' ||
+    !position.attemptId ||
+    position.attemptId.length > 4096 ||
+    !Number.isSafeInteger(position.partId) ||
+    position.partId < 0 ||
+    !Number.isSafeInteger(position.fromBytePosition) ||
+    position.fromBytePosition < 0 ||
+    !Number.isSafeInteger(position.bytePosition) ||
+    position.bytePosition < position.fromBytePosition ||
+    !['text', 'tool-arguments', 'reasoning'].includes(position.field)
+  )
+    throw new WorkerRawOutputAuthorityError();
+}
+
+const TRACKING_SNAPSHOT_RETENTION = 8;
+
+const CODEX_RESET_ACTIONS = [
+  'provider_subscription.reset.manual',
+  'provider_subscription.reset.weekly',
+  'provider_subscription.reset.expiring',
+] as const;
+
+/** Storage-scope owner passed to Gateway off-Main capability/usage functions. */
+export type CapabilityLedgerOwner =
+  | { readonly scope: 'workspace'; readonly dataRoot: string; readonly workspaceId: string }
+  | { readonly scope: 'core'; readonly dataRoot: string };
+
+/** Raw SQLite row layout for `capability_calls`. */
+export interface CapabilityCallRow {
+  schema_version: number;
+  call_id: string;
+  workspace_id: string | null;
+  thread_id: string | null;
+  turn_id: string | null;
+  item_id: string | null;
+  agent_id: string | null;
+  launch_id: string | null;
+  package_snapshot_id: string | null;
+  schema_snapshot_id: string | null;
+  runtime_origin_ref: string | null;
+  runtime_cache_lineage_ref: string | null;
+  request_id: string | null;
+  source_ids_json: string;
+  capability_id: string;
+  family: string;
+  operation: string;
+  summary: string | null;
+  provider_ref: string | null;
+  service_ref: string | null;
+  redaction_class: string;
+  status: string;
+  error_code: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  system_prompt_digest: string | null;
+  extensions_json: string | null;
+}
+
+/** Storage/export-only validation preserves other canonical namespaces; live projections strip them. */
+export const CanonicalCapabilityCallExtensionsSchema = CapabilityCallExtensionsSchema.extend({
+  'openkit.worker/rawOutput': WorkerRawOutputStateSchema.optional(),
+}).catchall(z.unknown());
+
+/** Exportable capability call ledger record. */
+export interface CapabilityCallLedgerRecord extends CapabilityCall {
+  /** Proved no-contact refusal from a retained submission decision; absence means unknown here. */
+  upstreamContacted?: false;
+  /** Canonical optional content for storage and archives, never a live protocol projection. */
+  extensions?: z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined;
+  /** Capability family used by gateway dispatch and idempotency. */
+  family: CapabilityCallFamily;
+  /** Gateway operation used by idempotency. */
+  operation: string;
+  /** Redacted provider reference. */
+  providerRef: string | null;
+  /** Redacted service reference. */
+  serviceRef: string | null;
+  /** Redaction class applied by the producer. */
+  redactionClass: string;
+}
+
+/** Gateway call context accepted by the shared capability usage ledger. */
+export interface GatewayCallContext {
+  workspaceId: string;
+  authorityActor: ActorRef | null;
+  authentication?: AuditEvent['authentication'];
+  threadId?: string | null;
+  turnId?: string | null;
+  itemId?: string | null;
+  agentId?: string | null;
+  launchId?: string | null;
+  packageSnapshotId?: string | null;
+  schemaSnapshotId?: string | null;
+  runtimeOriginRef?: string | null;
+  runtimeCacheLineageRef?: string | null;
+  requestId?: string | null;
+  sourceIds?: readonly string[];
+  family: CapabilityCallFamily;
+  operation: string;
+  capabilityId: string;
+  summary?: string | null;
+  providerRef?: string | null;
+  serviceRef?: string | null;
+  redactionClass: string;
+}
+
+/** Server attribution has no Workspace identity; Core database supplies the unique owner. */
+export interface ServerGatewayCallContext extends Omit<GatewayCallContext, 'workspaceId'> {
+  readonly owner: { readonly kind: 'server' };
+  readonly workspaceId?: never;
+}
+
+/** Started capability call summary returned to producers. */
+export interface StartedCapabilityCall<
+  C extends GatewayCallContext | ServerGatewayCallContext = GatewayCallContext,
+> {
+  id: string;
+  inserted: boolean;
+  context: C;
+}
+
+/** Usage measurement input linked to one call. */
+export interface UsageMeasurementInput {
+  usageId?: string | undefined;
+  category: UsageRecord['category'];
+  unit: UsageRecord['unit'];
+  quantity: number;
+  modelId?: string | null | undefined;
+  providerModel?: string | null | undefined;
+  providerRef?: string | null | undefined;
+  source?: string | null | undefined;
+}
+
+/** Trusted command lineage for audit only, separate from capability-call idempotency. */
+export interface CapabilityAuditLineage {
+  readonly commandRequestId: string;
+}
+
+/** Bounded recorded facts only; private call/member/provider identities never leave this projection. */
+export interface RecordedTurnEnvironment {
+  usage: {
+    measurements: Array<{
+      category: UsageRecord['category'];
+      unit: UsageRecord['unit'];
+      source: string | null;
+      quantity: number;
+    }>;
+    coverage: 'partial';
+  } | null;
+  fallback: { callsWithFallback: number; coverage: 'complete' | 'partial' } | null;
+}
+
+/** Latest current-session LLM usage joined to a family=llm capability call. */
+export interface CurrentLaunchLlmUsage {
+  readonly capabilityCallId: string;
+  readonly modelId: string;
+  readonly recordedAt: string;
+  readonly turnId: string;
+}
+
+/** Frozen v1 retained Tool meaning; current catalog admission cannot reinterpret captured schemas. */
+export const StoredMcpToolV1Schema = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((value) => value === value.trim(), 'MCP tool names must not have outer whitespace.'),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+});
+
+/** Only the original schema owner facts cross native preparation; the full AEP stays on Main. */
+export interface McpToolSchemaEnvironment {
+  readonly snapshotId: AgentEnvironmentPackage['snapshotId'];
+  readonly scope: Pick<
+    AgentEnvironmentPackage['scope'],
+    'workspaceId' | 'threadId' | 'turnId' | 'launchId' | 'triggerActor'
+  >;
+  readonly agent: Pick<AgentEnvironmentPackage['agent'], 'agentId'>;
+  readonly supply: {
+    readonly mcpServers: readonly Pick<
+      AgentEnvironmentPackage['supply']['mcpServers'][number],
+      'id' | 'schemaPolicy' | 'pinnedSchemaSnapshotId'
+    >[];
+  };
+}
+
+/** Product-safe MCP tool schema snapshot retained for workspace export and import. */
+export interface ExportableMcpToolSchemaSnapshot {
+  readonly capturedAt: string;
+  readonly catalogEntryId: string;
+  readonly contentDigest: string;
+  readonly schemaSnapshotId: string;
+  readonly serverVersion: string | null;
+  readonly source: 'aep' | 'live';
+  readonly sourceRef: string | null;
+  readonly toolsJson?: string | undefined;
+  readonly tools: z.infer<typeof WorkerCapabilityMcpToolSchema>[];
+  readonly workspaceId: string;
+}
+
+/** Observed and approved MCP tool definition state for one catalog entry. */
+export interface McpToolDefinitionAdmission {
+  readonly schemaSnapshotId: string;
+  readonly contentDigest: string;
+  readonly tools: z.infer<typeof StoredMcpToolV1Schema>[];
+  readonly capturedAt: string;
+  readonly serverVersion: string | null;
+  readonly approvedSchemaDigest: string | null;
+  readonly approvedTools: z.infer<typeof StoredMcpToolV1Schema>[] | null;
+}
+
+/** Prior Codex reset audit row read from Core DB off Main. */
+export interface CodexResetAuditRow {
+  readonly sequence: number;
+  readonly requestId: string;
+  readonly resource: string;
+  readonly action: string;
+  readonly outcome: string;
+  readonly errorCode: string | null;
+}
+
+/** Result of off-Main subscription reset audit inspection. */
+export interface CodexResetAuditCheckResult {
+  readonly prior: CodexResetAuditRow | null;
+  readonly replaced: boolean;
+  readonly pendingRequestId: string | null;
+  readonly previousWindowExists: boolean;
+}
+
+const CapabilityFamilySchema = z.enum(['llm', 'mcp', 'network', 'tool', 'storage', 'system']);
+
+const TerminalStatusSchema = z.enum([
+  'succeeded',
+  'failed',
+  'denied',
+  'aborted',
+  'interrupted',
+  'timed-out',
+  'unknown',
+]);
+
+const UsageMeasurementInputSchema = z
+  .object({
+    usageId: z.string().min(1).optional(),
+    category: UsageRecordSchema.shape.category,
+    unit: UsageRecordSchema.shape.unit,
+    quantity: UsageRecordSchema.shape.quantity,
+    modelId: z.string().min(1).nullable().optional(),
+    providerModel: z.string().min(1).nullable().optional(),
+    providerRef: z.string().min(1).nullable().optional(),
+    source: z.string().min(1).nullable().optional(),
+  })
+  .strict();
+
+const AuditLineageSchema = z.object({ commandRequestId: z.string().min(1) }).strict();
+
+const CallContextInputSchema = z
+  .object({
+    workspaceId: z.string().min(1).optional(),
+    owner: z
+      .object({ kind: z.literal('server') })
+      .strict()
+      .optional(),
+    authorityActor: z.unknown().nullable().optional(),
+    authentication: z.unknown().optional(),
+    threadId: z.string().nullable().optional(),
+    turnId: z.string().nullable().optional(),
+    itemId: z.string().nullable().optional(),
+    agentId: z.string().nullable().optional(),
+    launchId: z.string().nullable().optional(),
+    packageSnapshotId: z.string().nullable().optional(),
+    schemaSnapshotId: z.string().nullable().optional(),
+    runtimeOriginRef: z.string().nullable().optional(),
+    runtimeCacheLineageRef: z.string().nullable().optional(),
+    requestId: z.string().nullable().optional(),
+    sourceIds: z.array(z.string()).optional(),
+    family: CapabilityFamilySchema,
+    operation: z.string().min(1),
+    capabilityId: z.string().min(1),
+    summary: z.string().nullable().optional(),
+    providerRef: z.string().nullable().optional(),
+    serviceRef: z.string().nullable().optional(),
+    redactionClass: z.string().min(1),
+  })
+  .strict();
+
+const ScopeTargetSchema = z
+  .object({
+    scope: z.enum(['core', 'workspace']),
+    workspaceId: z.string().min(1).optional(),
+  })
+  .strict();
+
+const CallStartInputSchema = ScopeTargetSchema.extend({
+  callId: z.string().min(1).optional(),
+  context: CallContextInputSchema,
+  auditLineage: AuditLineageSchema.optional(),
+  systemPromptDigest: z.string().min(1).optional(),
+  initializeRaw: z.boolean().optional(),
+  now: z.string().min(1).optional(),
+}).strict();
+
+const CallFinishInputSchema = ScopeTargetSchema.extend({
+  callId: z.string().min(1),
+  status: TerminalStatusSchema,
+  errorCode: z.string().nullable().optional(),
+  upstreamHttpStatus: z.number().int().optional(),
+  refusedResultBytes: z.number().int().nonnegative().optional(),
+  deliveredKnowledgeAnswer: z.string().optional(),
+  auditLineage: AuditLineageSchema.optional(),
+  clearItem: z.boolean().optional(),
+  usage: z
+    .object({
+      call: z
+        .object({
+          id: z.string().min(1),
+          inserted: z.boolean(),
+          context: CallContextInputSchema,
+        })
+        .strict(),
+      records: z.array(UsageMeasurementInputSchema),
+      auditLineage: AuditLineageSchema.optional(),
+      now: z.string().min(1).optional(),
+    })
+    .strict()
+    .optional(),
+  now: z.string().min(1).optional(),
+}).strict();
+
+const CallStampSchemaInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    callId: z.string().min(1),
+    schemaSnapshotId: z.string().min(1),
+  })
+  .strict();
+
+const CallStampSystemPromptInputSchema = ScopeTargetSchema.extend({
+  callId: z.string().min(1),
+  systemPromptDigest: z.string().min(1),
+}).strict();
+
+const CallWriteRouteLineageInputSchema = ScopeTargetSchema.extend({
+  callId: z.string().min(1),
+  logicalModelId: z.string().min(1),
+  entry: GatewayRouteLineageEntrySchema,
+  entryIndex: z.number().int().nonnegative().optional(),
+}).strict();
+
+const CallRecoverRunningInputSchema = ScopeTargetSchema.extend({
+  now: z.string().min(1).optional(),
+}).strict();
+
+const UsageRecordInputSchema = ScopeTargetSchema.extend({
+  call: z
+    .object({
+      id: z.string().min(1),
+      inserted: z.boolean(),
+      context: CallContextInputSchema,
+    })
+    .strict(),
+  records: z.array(UsageMeasurementInputSchema),
+  auditLineage: AuditLineageSchema.optional(),
+  now: z.string().min(1).optional(),
+}).strict();
+
+const CallListInputSchema = ScopeTargetSchema.extend({
+  caller: z.unknown(),
+  selection: z.enum(['all', 'unsettled']).optional(),
+  threadId: z.string().min(1).optional(),
+  turnId: z.string().min(1).optional(),
+  family: CapabilityFamilySchema.optional(),
+  filterVisibleThreads: z.boolean().optional(),
+}).strict();
+
+const UsageListInputSchema = ScopeTargetSchema.extend({
+  caller: z.unknown(),
+  filterVisibleThreads: z.boolean().optional(),
+}).strict();
+
+const TurnEnvironmentReadInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    turnId: z.string().min(1),
+  })
+  .strict();
+
+const LaunchUsageLatestInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    launchId: z.string().min(1),
+  })
+  .strict();
+
+const McpSchemaEnvironmentSchema = z
+  .object({
+    snapshotId: z.string().min(1),
+    scope: z
+      .object({
+        workspaceId: z.string().min(1),
+        threadId: z.string().min(1),
+        turnId: z.string().min(1),
+        launchId: z.string().min(1),
+        triggerActor: z.unknown(),
+      })
+      .strict(),
+    agent: z.object({ agentId: z.string().min(1) }).strict(),
+    supply: z
+      .object({
+        mcpServers: z.array(
+          z
+            .object({
+              id: z.string().min(1),
+              schemaPolicy: z.enum(['tracking', 'pinned']),
+              pinnedSchemaSnapshotId: z.string().nullable(),
+            })
+            .strict()
+        ),
+      })
+      .strict(),
+  })
+  .strict();
+
+const McpSchemaRecordInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    serverId: z.string().min(1),
+    schemaSnapshotId: z.string().min(1),
+    serverVersion: z.string().nullable().optional(),
+    source: z.literal('live'),
+    capabilityCallId: z.string().min(1).optional(),
+    tools: z.array(WorkerCapabilityMcpToolSchema),
+    environmentPackage: McpSchemaEnvironmentSchema,
+  })
+  .strict();
+
+const McpSchemaApproveInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    catalogEntryId: z.string().min(1),
+    schemaSnapshotId: z.string().min(1),
+    schemaDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+
+const McpSchemaImportInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    snapshots: z.array(
+      z
+        .object({
+          capturedAt: z.string().min(1),
+          catalogEntryId: z.string().min(1),
+          contentDigest: z.string().min(1),
+          schemaSnapshotId: z.string().min(1),
+          serverVersion: z.string().nullable(),
+          source: z.enum(['aep', 'live']),
+          sourceRef: z.string().nullable(),
+          toolsJson: z.string().optional(),
+          tools: z.array(WorkerCapabilityMcpToolSchema),
+          workspaceId: z.string().min(1),
+        })
+        .strict()
+    ),
+  })
+  .strict();
+
+const McpSchemaReadInputSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('retained'),
+      workspaceId: z.string().min(1),
+      catalogEntryId: z.string().min(1),
+      schemaSnapshotId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('current'),
+      workspaceId: z.string().min(1),
+      catalogEntryId: z.string().min(1),
+      pinnedSchemaSnapshotId: z.string().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('admission'),
+      workspaceId: z.string().min(1),
+      catalogEntryId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('turn'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      launchId: z.string().min(1),
+      packageSnapshotId: z.string().min(1),
+      catalogEntryId: z.string().min(1),
+      schemaPolicy: z.enum(['tracking', 'pinned']),
+      pinnedSchemaSnapshotId: z.string().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('exportable'),
+      workspaceId: z.string().min(1),
+    })
+    .strict(),
+]);
+
+const SubscriptionAuditCheckInputSchema = z
+  .object({
+    redeemRequestId: z.string().min(1),
+    resetResourcePrefix: z.string().min(1),
+    accountResource: z.string().min(1),
+    weeklyWindowSuffix: z.string().min(1).optional(),
+  })
+  .strict();
+
+const CallWriteCacheInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    callId: z.string().min(1),
+    runtimeCacheLineageRef: z
+      .string()
+      .regex(/^rcl_[a-f0-9]{24}$/)
+      .nullable(),
+    summary: z.string().min(1),
+  })
+  .strict();
+
+const WorkerRawOutputPositionSchema = z
+  .object({
+    attemptId: z.string().min(1).max(4096),
+    partId: z.number().int().nonnegative().safe(),
+    field: z.enum(['text', 'tool-arguments', 'reasoning']),
+    fromBytePosition: z.number().int().nonnegative().safe(),
+    bytePosition: z.number().int().nonnegative().safe(),
+  })
+  .strict();
+
+const WorkerRawOutputMutateInputSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      action: z.literal('initialize'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      callId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('observe'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      callId: z.string().min(1),
+      positions: z.array(WorkerRawOutputPositionSchema),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('invalidate'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      callId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('settle'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      callId: z.string().min(1),
+      complete: z.boolean(),
+    })
+    .strict(),
+]);
+
+const WorkerRawOutputReadInputSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('summary'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      requireAvailable: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('admission-check'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      excludeCallId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('final-status'),
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      completion: z.boolean(),
+    })
+    .strict(),
+]);
+
+const TurnObservationInfoReadInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    turnId: z.string().min(1),
+  })
+  .strict();
+
+function refuse(
+  code: ApprovedStorageRefusalCode,
+  check: string,
+  stage: 'validate' | 'authorize' | 'execute' = 'execute',
+  cause?: unknown
+): never {
+  throw new StorageOperationRefusalError(
+    code,
+    { owner: 'Gateway', check, stage },
+    cause === undefined ? undefined : { cause }
+  );
+}
+
+function scopeDbKey(input: {
+  readonly scope: 'core' | 'workspace';
+  readonly workspaceId?: string | undefined;
+}): string {
+  if (input.scope === 'workspace') {
+    if (!input.workspaceId) refuse('invalid_request', 'workspace-id', 'validate');
+    return `workspace:${input.workspaceId}`;
+  }
+  return 'core';
+}
+
+function assertScopeMatch(
+  ctx: StorageReadContext | StorageWriteContext,
+  input: { readonly scope: 'core' | 'workspace' }
+): void {
+  if (ctx.scope !== input.scope) {
+    refuse('invalid_request', 'scope-mismatch', 'validate');
+  }
+}
+
+/** Produces a stable deduplicated sorted source id list. */
+export function normalizeSourceIds(sourceIds: readonly string[] | null | undefined): string[] {
+  return [...new Set(sourceIds ?? [])].filter((sourceId) => sourceId.length > 0).sort();
+}
+
+/** Parses stored source ids JSON. */
+export function parseSourceIdsJson(value: string | null | undefined): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? normalizeSourceIds(
+          parsed.filter((sourceId): sourceId is string => typeof sourceId === 'string')
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Serializes source ids for SQLite storage. */
+export function sourceIdsJson(sourceIds: readonly string[] | null | undefined): string {
+  return JSON.stringify(normalizeSourceIds(sourceIds));
+}
+
+/** Returns a capability-ledger-safe UUID request id, or null. */
+export function normalizeCapabilityRequestId(requestId: string | null | undefined): string | null {
+  const parsed = RequestIdSchema.safeParse(requestId);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Builds contacted MCP tool call measurement batch. */
+export function mcpToolContactUsage(now: string): {
+  readonly records: UsageMeasurementInput[];
+  readonly now: string;
+} {
+  return {
+    records: [
+      {
+        category: 'tool',
+        unit: 'tool_calls',
+        quantity: 1,
+        source: 'mcp-gateway-request-dispatched',
+      },
+    ],
+    now,
+  };
+}
+
+/** Fails closed when a ledger value contains raw sensitive field names. */
+export function assertNoUnsafeLedgerValue(value: unknown): void {
+  const unsafeKey = findUnsafeLedgerKey(value);
+  if (unsafeKey) {
+    throw new Error('Capability usage ledger values must be redacted before recording.');
+  }
+}
+
+function findUnsafeLedgerKey(value: unknown): string | null {
+  if (!value || typeof value !== 'object') return null;
+  for (const [key, nested] of Object.entries(value)) {
+    if (/(prompt|argument|result|secret|token|credential|password|cache[_-]?key)/i.test(key)) {
+      return key;
+    }
+    const nestedKey = findUnsafeLedgerKey(nested);
+    if (nestedKey) return nestedKey;
+  }
+  return null;
+}
+
+/** Requires existing Workspace LLM/MCP attribution before admission writes or dispatches. */
+export function assertWorkspaceCapabilityActor(input: {
+  readonly scope?: 'core' | 'workspace' | undefined;
+  readonly workspaceDb?: { readonly scope: string } | undefined;
+  readonly family: string;
+  readonly authorityActor?: ActorRef | null | undefined;
+}): void {
+  const scope = input.scope ?? input.workspaceDb?.scope;
+  if (scope === 'workspace' && (input.family === 'llm' || input.family === 'mcp')) {
+    if (input.authorityActor == null) {
+      throw new TypeError('Workspace LLM/MCP admission requires an authority actor.');
+    }
+  }
+}
+
+/** Reads one capability call row by id inside an open storage transaction (P48). */
+export function findCapabilityCallByIdInTx(
+  tx: StorageReadTx,
+  callId: string
+): CapabilityCallRow | undefined {
+  const row = tx.get<CapabilityCallRow>('SELECT * FROM capability_calls WHERE call_id = ?', callId);
+  if (row) readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+  return row;
+}
+
+/** Reads paired attribution captured before effect contact. */
+export function readCapabilityAdmissionAttributionInTx(
+  tx: StorageReadTx,
+  callId: string
+): Pick<AuditEvent, 'actor' | 'authentication' | 'requestId'> {
+  const row = tx.get(
+    "SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.admit' ORDER BY created_at, audit_event_id LIMIT 1",
+    callId
+  );
+  const event = row ? readAuditEventRowV1(row) : undefined;
+  return {
+    requestId: event?.requestId ?? null,
+    actor: event?.actor ?? null,
+    ...(event?.authentication ? { authentication: event.authentication } : {}),
+  };
+}
+
+/** Converts one stored capability call row into an exportable record. */
+export function capabilityCallFromRow(row: unknown, server = false): CapabilityCallLedgerRecord {
+  const call = row as CapabilityCallRow;
+  if (server && call.workspace_id !== null) {
+    throw new Error('Server capability call database owner mismatch.');
+  }
+  readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
+  const extensions =
+    call.extensions_json === null
+      ? undefined
+      : CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(call.extensions_json));
+  const publicExtensions =
+    extensions === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(extensions).filter(([key]) =>
+            Object.hasOwn(CapabilityCallExtensionsSchema.shape, key)
+          )
+        );
+  const protocolCall = CapabilityCallSchema.parse({
+    id: call.call_id,
+    owner: server ? { kind: 'server' } : { kind: 'workspace', workspaceId: call.workspace_id },
+    threadId: call.thread_id,
+    turnId: call.turn_id,
+    itemId: call.item_id,
+    agentId: call.agent_id,
+    launchId: call.launch_id,
+    packageSnapshotId: call.package_snapshot_id,
+    schemaSnapshotId: call.schema_snapshot_id,
+    runtimeOriginRef: call.runtime_origin_ref,
+    runtimeCacheLineageRef: call.runtime_cache_lineage_ref,
+    requestId: call.request_id,
+    sourceIds: parseSourceIdsJson(call.source_ids_json),
+    capabilityId: call.capability_id,
+    status: call.status,
+    summary: call.summary,
+    errorCode: call.error_code,
+    startedAt: call.started_at,
+    completedAt: call.completed_at,
+    ...(call.system_prompt_digest === null
+      ? {}
+      : { systemPromptDigest: call.system_prompt_digest }),
+    ...(publicExtensions && Object.keys(publicExtensions).length > 0
+      ? { extensions: publicExtensions }
+      : {}),
+  });
+
+  return {
+    ...protocolCall,
+    ...(extensions === undefined ? {} : { extensions }),
+    family: call.family as CapabilityCallFamily,
+    operation: call.operation,
+    providerRef: call.provider_ref,
+    serviceRef: call.service_ref,
+    redactionClass: call.redaction_class,
+  };
+}
+
+/** Converts one stored usage row into a protocol usage record. */
+export function usageRecordFromRow(row: unknown): UsageRecord;
+export function usageRecordFromRow(row: unknown, server: boolean): UsageRecord | ServerUsageRecord;
+export function usageRecordFromRow(row: unknown, server = false): UsageRecord | ServerUsageRecord {
+  const usage = row as Record<string, unknown>;
+  readRetainedV1({ schemaVersion: usage.schema_version }, () => undefined);
+  return (server ? ServerUsageRecordSchema : UsageRecordSchema).parse({
+    id: usage.usage_id,
+    ...(server ? { owner: { kind: 'server' } } : { workspaceId: usage.workspace_id }),
+    threadId: usage.thread_id,
+    turnId: usage.turn_id,
+    itemId: usage.item_id,
+    capabilityCallId: usage.capability_call_id,
+    requestId: usage.request_id,
+    agentId: usage.agent_id,
+    launchId: usage.launch_id,
+    responsibleUserId: usage.responsible_user_id,
+    sourceIds: parseSourceIdsJson(String(usage.source_ids_json ?? '[]')),
+    category: usage.category,
+    unit: usage.unit,
+    quantity: usage.quantity,
+    modelId: usage.model_id,
+    providerModel: usage.provider_model ?? null,
+    providerRef: usage.provider_ref,
+    source: usage.source,
+    recordedAt: usage.recorded_at,
+  });
+}
+
+function capabilityAuditSeverity(
+  status: z.infer<typeof TerminalStatusSchema>
+): 'info' | 'warning' | 'error' {
+  if (status === 'succeeded') return 'info';
+  return status === 'failed' || status === 'timed-out' ? 'error' : 'warning';
+}
+
+function capabilityAuditOutcome(
+  status: z.infer<typeof TerminalStatusSchema>
+): 'succeeded' | 'denied' | 'unknown' | 'failed' | 'cancelled' {
+  if (status === 'succeeded' || status === 'denied' || status === 'unknown') return status;
+  if (status === 'failed' || status === 'timed-out') return 'failed';
+  return 'cancelled';
+}
+
+function capabilityAuditSummary(
+  status: z.infer<typeof TerminalStatusSchema>,
+  call: CapabilityCallRow,
+  errorCode: string | null,
+  diagnostics: {
+    readonly upstreamHttpStatus?: number | undefined;
+    readonly refusedResultBytes?: number | undefined;
+  }
+): string {
+  if (status === 'succeeded') {
+    return `Capability call succeeded: ${call.summary ?? call.capability_id}`;
+  }
+  return (
+    `Capability call ${status}: ${errorCode ?? call.capability_id}` +
+    (diagnostics.upstreamHttpStatus === undefined
+      ? ''
+      : ` Upstream HTTP status: ${diagnostics.upstreamHttpStatus}.`) +
+    (diagnostics.refusedResultBytes === undefined
+      ? ''
+      : ` Refused result size: ${diagnostics.refusedResultBytes} bytes.`)
+  );
+}
+
+/** Starts one durable capability call inside a storage write transaction. */
+export function startCapabilityCallInTx(
+  tx: StorageWriteTx,
+  scope: 'core' | 'workspace',
+  workspaceId: string | null,
+  input: {
+    readonly callId?: string | undefined;
+    readonly context: GatewayCallContext | ServerGatewayCallContext;
+    readonly auditLineage?: CapabilityAuditLineage | undefined;
+    readonly systemPromptDigest?: string | undefined;
+    readonly initializeRaw?: boolean | undefined;
+    readonly now?: string | undefined;
+  }
+): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
+  const { context } = input;
+  assertWorkspaceCapabilityActor({
+    scope,
+    family: context.family,
+    authorityActor: context.authorityActor,
+  });
+  const {
+    authorityActor: _authorityActor,
+    authentication: _authentication,
+    ...safeContext
+  } = context;
+  assertNoUnsafeLedgerValue(safeContext);
+
+  if (scope === 'workspace') {
+    if (!workspaceId || !('workspaceId' in context) || context.workspaceId !== workspaceId) {
+      refuse('invalid_request', 'workspace-owner-mismatch', 'validate');
+    }
+  } else if (workspaceId !== null || 'workspaceId' in context) {
+    refuse('invalid_request', 'server-owner-mismatch', 'validate');
+  }
+
+  const startedAt = input.now ?? new Date().toISOString();
+  const callId = input.callId ?? allocateEntityId('cap');
+  const decisionBudget =
+    scope === 'workspace' &&
+    context.family === 'llm' &&
+    context.operation === 'decision' &&
+    context.capabilityId === 'llm.decision';
+  const dayStart = `${startedAt.slice(0, 10)}T00:00:00.000Z`;
+  const dayEnd = new Date(Date.parse(dayStart) + 86_400_000).toISOString();
+
+  const protocolCall = CapabilityCallSchema.parse({
+    id: callId,
+    ...(scope === 'workspace'
+      ? { owner: { kind: 'workspace', workspaceId: workspaceId! } }
+      : { owner: { kind: 'server' } }),
+    threadId: context.threadId ?? null,
+    turnId: context.turnId ?? null,
+    itemId: context.itemId ?? null,
+    agentId: context.agentId ?? null,
+    launchId: context.launchId ?? null,
+    packageSnapshotId: context.packageSnapshotId ?? null,
+    schemaSnapshotId: context.schemaSnapshotId ?? null,
+    runtimeOriginRef: context.runtimeOriginRef ?? null,
+    runtimeCacheLineageRef: context.runtimeCacheLineageRef ?? null,
+    requestId: context.requestId ?? null,
+    sourceIds: normalizeSourceIds(context.sourceIds),
+    capabilityId: context.capabilityId,
+    status: 'running',
+    summary: context.summary ?? null,
+    errorCode: null,
+    startedAt,
+    completedAt: null,
+    ...(input.systemPromptDigest
+      ? { systemPromptDigest: SystemPromptDigestSchema.parse(input.systemPromptDigest) }
+      : {}),
+  });
+
+  const insertion = tx.run(
+    `INSERT OR IGNORE INTO capability_calls (
+       schema_version,
+       call_id,
+       workspace_id,
+       thread_id,
+       turn_id,
+       item_id,
+       agent_id,
+       launch_id,
+       request_id,
+       source_ids_json,
+       capability_id,
+       family,
+       operation,
+       status,
+       summary,
+       provider_ref,
+       service_ref,
+       redaction_class,
+       error_code,
+       started_at,
+       completed_at,
+       package_snapshot_id,
+       schema_snapshot_id,
+       runtime_origin_ref,
+       runtime_cache_lineage_ref,
+       system_prompt_digest
+     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE CASE WHEN ? THEN (
+       SELECT count(*) FROM capability_calls
+       WHERE workspace_id = ? AND family = 'llm' AND operation = 'decision'
+         AND capability_id = 'llm.decision' AND started_at >= ? AND started_at < ?
+     ) < 2000 ELSE 1 END`,
+    writeRetainedV1(protocolCall).schemaVersion,
+    protocolCall.id,
+    protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+    protocolCall.threadId,
+    protocolCall.turnId,
+    protocolCall.itemId,
+    protocolCall.agentId,
+    protocolCall.launchId,
+    protocolCall.requestId,
+    sourceIdsJson(protocolCall.sourceIds),
+    protocolCall.capabilityId,
+    context.family,
+    context.operation,
+    protocolCall.status,
+    protocolCall.summary,
+    context.providerRef ?? null,
+    context.serviceRef ?? null,
+    context.redactionClass,
+    protocolCall.errorCode,
+    protocolCall.startedAt,
+    protocolCall.completedAt,
+    protocolCall.packageSnapshotId,
+    protocolCall.schemaSnapshotId,
+    protocolCall.runtimeOriginRef,
+    protocolCall.runtimeCacheLineageRef,
+    protocolCall.systemPromptDigest ?? null,
+    decisionBudget ? 1 : 0,
+    protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+    dayStart,
+    dayEnd
+  );
+
+  if (insertion.changes === 1 && context.authorityActor) {
+    const auditEvent = prepareAuditEvent({
+      action: 'capability.admit',
+      actor: context.authorityActor,
+      ...(context.authentication ? { authentication: context.authentication } : {}),
+      agentId: protocolCall.agentId,
+      launchId: protocolCall.launchId,
+      capabilityCallId: protocolCall.id,
+      category: 'capability',
+      itemId: protocolCall.itemId,
+      now: new Date(startedAt),
+      occurredAt: new Date(startedAt),
+      outcome: 'unknown',
+      requestId:
+        protocolCall.requestId ??
+        (input.auditLineage ? RequestIdSchema.parse(input.auditLineage.commandRequestId) : null),
+      resource: `capability:${protocolCall.capabilityId}`,
+      summary: 'Capability call admitted; effect outcome is not yet known.',
+      threadId: protocolCall.threadId,
+      turnId: protocolCall.turnId,
+      workspaceId: scope === 'workspace' ? workspaceId : null,
+    });
+    appendAuditEvent(tx, auditEvent);
+  }
+
+  let stored: CapabilityCallRow | undefined;
+  if (context.requestId) {
+    const byReq = tx.get<CapabilityCallRow>(
+      `SELECT * FROM capability_calls
+       WHERE workspace_id IS ? AND request_id = ? AND family = ? AND operation = ?
+       ORDER BY started_at LIMIT 1`,
+      workspaceId,
+      context.requestId,
+      context.family,
+      context.operation
+    );
+    if (byReq) {
+      readRetainedV1({ schemaVersion: byReq.schema_version }, () => undefined);
+      stored = byReq;
+    }
+  }
+  if (!stored) {
+    const byId = findCapabilityCallByIdInTx(tx, callId);
+    if (
+      byId &&
+      byId.workspace_id === workspaceId &&
+      byId.request_id === (context.requestId ?? null) &&
+      byId.family === context.family &&
+      byId.operation === context.operation
+    ) {
+      stored = byId;
+    }
+  }
+  if (!stored) {
+    if (decisionBudget) {
+      refuse('security_review_budget_exhausted', 'decision-budget');
+    }
+    refuse('capability_call_not_found', 'call-not-stored');
+  }
+
+  if (
+    stored.capability_id !== protocolCall.capabilityId ||
+    stored.thread_id !== protocolCall.threadId ||
+    stored.turn_id !== protocolCall.turnId ||
+    stored.item_id !== protocolCall.itemId ||
+    stored.agent_id !== protocolCall.agentId ||
+    stored.launch_id !== protocolCall.launchId ||
+    stored.package_snapshot_id !== protocolCall.packageSnapshotId ||
+    stored.schema_snapshot_id !== protocolCall.schemaSnapshotId ||
+    stored.runtime_origin_ref !== protocolCall.runtimeOriginRef ||
+    stored.runtime_cache_lineage_ref !== protocolCall.runtimeCacheLineageRef ||
+    sourceIdsJson(parseSourceIdsJson(stored.source_ids_json)) !==
+      sourceIdsJson(protocolCall.sourceIds) ||
+    stored.provider_ref !== (context.providerRef ?? null) ||
+    stored.service_ref !== (context.serviceRef ?? null) ||
+    stored.redaction_class !== context.redactionClass
+  ) {
+    refuse('capability_call_conflict', 'attribution-conflict');
+  }
+
+  const admittedActor =
+    readCapabilityAdmissionAttributionInTx(tx, stored.call_id).actor ??
+    context.authorityActor ??
+    null;
+
+  const started: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> = {
+    id: stored.call_id,
+    inserted: insertion.changes === 1,
+    context: {
+      agentId: stored.agent_id,
+      launchId: stored.launch_id,
+      authorityActor: admittedActor,
+      capabilityId: stored.capability_id,
+      family: stored.family as CapabilityCallFamily,
+      itemId: stored.item_id,
+      operation: stored.operation,
+      packageSnapshotId: stored.package_snapshot_id,
+      schemaSnapshotId: stored.schema_snapshot_id,
+      providerRef: stored.provider_ref,
+      redactionClass: stored.redaction_class,
+      requestId: stored.request_id,
+      runtimeCacheLineageRef: stored.runtime_cache_lineage_ref,
+      runtimeOriginRef: stored.runtime_origin_ref,
+      serviceRef: stored.service_ref,
+      sourceIds: parseSourceIdsJson(stored.source_ids_json),
+      summary: stored.summary,
+      threadId: stored.thread_id,
+      turnId: stored.turn_id,
+      ...(scope === 'workspace'
+        ? { workspaceId: workspaceId! }
+        : { owner: { kind: 'server' as const } }),
+    },
+  };
+
+  if (input.initializeRaw) {
+    if (
+      scope !== 'workspace' ||
+      !workspaceId ||
+      !started.inserted ||
+      !started.context.threadId ||
+      !started.context.turnId ||
+      started.context.serviceRef !== 'worker-inference-gateway' ||
+      started.context.family !== 'llm'
+    ) {
+      refuse('worker_raw_output_authority', 'raw-output-init');
+    }
+    initializeWorkerRawOutputInTx(tx, workspaceId, started.id);
+  }
+
+  return started;
+}
+
+function projectUsageRecord(
+  call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>,
+  record: UsageMeasurementInput,
+  recordedAt: string
+): UsageRecord | ServerUsageRecord {
+  assertNoUnsafeLedgerValue(record);
+  const fields = {
+    id: record.usageId ?? allocateEntityId('use'),
+    responsibleUserId: call.context.authorityActor
+      ? responsibleUserIdForActor(call.context.authorityActor)
+      : null,
+    threadId: call.context.threadId ?? null,
+    turnId: call.context.turnId ?? null,
+    itemId: call.context.itemId ?? null,
+    capabilityCallId: call.id,
+    requestId: call.context.requestId ?? null,
+    agentId: call.context.agentId ?? null,
+    launchId: call.context.launchId ?? null,
+    sourceIds: normalizeSourceIds(call.context.sourceIds),
+    category: record.category,
+    unit: record.unit,
+    quantity: record.quantity,
+    modelId: record.modelId ?? null,
+    providerModel: record.providerModel ?? null,
+    providerRef: record.providerRef ?? call.context.providerRef ?? null,
+    source: record.source ?? null,
+    recordedAt,
+  };
+  return 'owner' in call.context
+    ? ServerUsageRecordSchema.parse({ ...fields, owner: call.context.owner })
+    : UsageRecordSchema.parse({ ...fields, workspaceId: call.context.workspaceId });
+}
+
+function findEquivalentUsageRecordInTx(
+  tx: StorageReadTx,
+  usage: UsageRecord | ServerUsageRecord
+): string | undefined {
+  const row = tx.get<{ usage_id: string; schema_version: number }>(
+    `SELECT usage_id, schema_version FROM usage_records
+     WHERE capability_call_id IS ?
+       AND category = ?
+       AND unit = ?
+       AND quantity = ?
+       AND model_id IS ?
+       AND provider_model IS ?
+       AND provider_ref IS ?
+       AND source IS ?
+       AND source_ids_json = ?
+     LIMIT 1`,
+    usage.capabilityCallId,
+    usage.category,
+    usage.unit,
+    usage.quantity,
+    usage.modelId,
+    usage.providerModel ?? null,
+    usage.providerRef,
+    usage.source,
+    sourceIdsJson(usage.sourceIds)
+  );
+  if (row) readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+  return row?.usage_id;
+}
+
+/** Records measured usage linked to one started capability call inside a write transaction. */
+export function recordUsageInTx(
+  tx: StorageWriteTx,
+  scope: 'core' | 'workspace',
+  workspaceId: string | null,
+  input: {
+    readonly call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>;
+    readonly records: readonly UsageMeasurementInput[];
+    readonly now?: string | undefined;
+  }
+): string[] {
+  if (
+    scope === 'workspace'
+      ? !('workspaceId' in input.call.context) || input.call.context.workspaceId !== workspaceId
+      : !('owner' in input.call.context) || input.call.context.owner.kind !== 'server'
+  ) {
+    refuse('invalid_request', 'usage-owner-mismatch', 'validate');
+  }
+  const recordedAt = input.now ?? new Date().toISOString();
+  const ids: string[] = [];
+  for (const record of input.records) {
+    let usage: UsageRecord | ServerUsageRecord;
+    try {
+      usage = projectUsageRecord(input.call, record, recordedAt);
+    } catch (cause) {
+      refuse('usage_record_failed', 'usage-validate', 'validate', cause);
+    }
+    const equivalent = findEquivalentUsageRecordInTx(tx, usage);
+    if (equivalent) {
+      ids.push(equivalent);
+      continue;
+    }
+    tx.run(
+      `INSERT INTO usage_records (
+         schema_version,
+         usage_id,
+         workspace_id,
+         thread_id,
+         turn_id,
+         item_id,
+         capability_call_id,
+         request_id,
+         agent_id,
+         launch_id,
+         responsible_user_id,
+         source_ids_json,
+         category,
+         unit,
+         quantity,
+         model_id,
+         provider_model,
+         provider_ref,
+         source,
+         recorded_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      writeRetainedV1(usage).schemaVersion,
+      usage.id,
+      usage.workspaceId ?? null,
+      usage.threadId,
+      usage.turnId,
+      usage.itemId,
+      usage.capabilityCallId,
+      usage.requestId,
+      usage.agentId,
+      usage.launchId,
+      usage.responsibleUserId,
+      sourceIdsJson(usage.sourceIds),
+      usage.category,
+      usage.unit,
+      usage.quantity,
+      usage.modelId,
+      usage.providerModel ?? null,
+      usage.providerRef,
+      usage.source,
+      usage.recordedAt
+    );
+    ids.push(usage.id);
+  }
+  return ids;
+}
+
+/** Clears item linkage on a running capability call inside a write transaction. */
+export function clearCapabilityCallItemInTx(tx: StorageWriteTx, callId: string): void {
+  const retainedCall = tx.get<{ schema_version: number }>(
+    "SELECT schema_version FROM capability_calls WHERE call_id = ? AND status = 'running'",
+    callId
+  );
+  if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  tx.run(
+    "UPDATE capability_calls SET item_id = NULL WHERE call_id = ? AND status = 'running'",
+    callId
+  );
+}
+
+/** Marks one capability call terminal and appends its linked `capability.finish` audit atomically. */
+export function finishCapabilityCallInTx(
+  tx: StorageWriteTx,
+  scope: 'core' | 'workspace',
+  input: {
+    readonly callId: string;
+    readonly status: z.infer<typeof TerminalStatusSchema>;
+    readonly errorCode?: string | null | undefined;
+    readonly upstreamHttpStatus?: number | undefined;
+    readonly refusedResultBytes?: number | undefined;
+    readonly deliveredKnowledgeAnswer?: string | undefined;
+    readonly auditLineage?: CapabilityAuditLineage | undefined;
+    readonly clearItem?: boolean | undefined;
+    readonly now?: string | undefined;
+  }
+): void {
+  const completedAt = input.now ?? new Date().toISOString();
+  const nowDate = new Date(completedAt);
+  if (input.clearItem) {
+    clearCapabilityCallItemInTx(tx, input.callId);
+  }
+  const call = findCapabilityCallByIdInTx(tx, input.callId);
+  if (!call || call.completed_at) {
+    return;
+  }
+  const extensions =
+    input.deliveredKnowledgeAnswer === undefined
+      ? call.extensions_json
+      : JSON.stringify(
+          CanonicalCapabilityCallExtensionsSchema.parse({
+            ...(call.extensions_json ? JSON.parse(call.extensions_json) : {}),
+            'openkit.knowledge/delivery': { answer: input.deliveredKnowledgeAnswer },
+          })
+        );
+  capabilityCallFromRow(
+    {
+      ...call,
+      completed_at: completedAt,
+      error_code: input.errorCode ?? null,
+      status: input.status,
+      extensions_json: extensions,
+    },
+    scope !== 'workspace'
+  );
+  const result = tx.run(
+    `UPDATE capability_calls
+     SET status = ?, error_code = ?, completed_at = ?, extensions_json = ?
+     WHERE call_id = ? AND completed_at IS NULL`,
+    input.status,
+    input.errorCode ?? null,
+    completedAt,
+    extensions,
+    input.callId
+  );
+  if (result.changes !== 1) {
+    refuse('capability_call_conflict', 'concurrent-finish');
+  }
+  const admittedAttribution = readCapabilityAdmissionAttributionInTx(tx, call.call_id);
+  const auditRequestId =
+    call.request_id ??
+    admittedAttribution.requestId ??
+    (input.auditLineage === undefined
+      ? null
+      : RequestIdSchema.parse(input.auditLineage.commandRequestId));
+  const auditEvent = prepareAuditEvent({
+    action: 'capability.finish',
+    ...admittedAttribution,
+    agentId: call.agent_id,
+    launchId: call.launch_id,
+    capabilityCallId: call.call_id,
+    category: 'capability',
+    errorCode: input.errorCode ?? null,
+    itemId: call.item_id,
+    now: nowDate,
+    occurredAt: nowDate,
+    outcome: capabilityAuditOutcome(input.status),
+    requestId: auditRequestId,
+    resource: `capability:${call.capability_id}`,
+    severity: capabilityAuditSeverity(input.status),
+    summary: capabilityAuditSummary(input.status, call, input.errorCode ?? null, input),
+    threadId: call.thread_id,
+    turnId: call.turn_id,
+    workspaceId: scope === 'workspace' ? call.workspace_id : null,
+  });
+  appendAuditEvent(tx, auditEvent);
+}
+
+/** Stamps the observed MCP schema snapshot id on a running capability call inside a write transaction. */
+export function stampCapabilityCallSchemaSnapshotInTx(
+  tx: StorageWriteTx,
+  callId: string,
+  schemaSnapshotId: string
+): void {
+  const call = findCapabilityCallByIdInTx(tx, callId);
+  const parsed = CapabilityCallSchema.shape.schemaSnapshotId.unwrap().parse(schemaSnapshotId);
+  if (call?.schema_snapshot_id === parsed) return;
+  const result = tx.run(
+    `UPDATE capability_calls
+     SET schema_snapshot_id = ?
+     WHERE call_id = ? AND status = 'running' AND schema_snapshot_id IS NULL`,
+    parsed,
+    callId
+  );
+  if (result.changes === 1) return;
+  const stored = findCapabilityCallByIdInTx(tx, callId);
+  if (stored?.schema_snapshot_id !== parsed) {
+    refuse('capability_call_conflict', 'schema-snapshot-conflict');
+  }
+}
+
+/** Stamps the pre-adapter LLM system-prompt digest on an existing eligible LLM call in a write tx. */
+export function persistLlmCapabilityCallSystemPromptDigestInTx(
+  tx: StorageWriteTx,
+  callId: string,
+  systemPromptDigest: string
+): void {
+  const parsed = SystemPromptDigestSchema.parse(systemPromptDigest);
+  const retainedCall = tx.get<{ schema_version: number }>(
+    `SELECT schema_version FROM capability_calls
+     WHERE call_id = ? AND family = 'llm'
+       AND capability_id IN ('llm.chat_completions', 'llm.responses')`,
+    callId
+  );
+  if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  const result = tx.run(
+    `UPDATE capability_calls
+     SET system_prompt_digest = ?
+     WHERE call_id = ?
+       AND family = 'llm'
+       AND capability_id IN ('llm.chat_completions', 'llm.responses')`,
+    parsed,
+    callId
+  );
+  if (result.changes !== 1) {
+    refuse('capability_call_not_found', 'system-prompt-digest-target');
+  }
+}
+
+/** Appends or settles one Gateway route lineage entry atomically on a running capability call. */
+export function writeGatewayRouteLineageInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly callId: string;
+    readonly logicalModelId: string;
+    readonly entry: GatewayRouteLineageEntry;
+    readonly entryIndex?: number | undefined;
+  }
+): number {
+  const row = findCapabilityCallByIdInTx(tx, input.callId);
+  if (!row || row.status !== 'running') {
+    refuse('capability_call_conflict', 'route-lineage-requires-running');
+  }
+  const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
+    row.extensions_json === null ? {} : JSON.parse(row.extensions_json)
+  );
+  const lineage = extensions['openkit.gateway/routeLineage'] ?? {
+    logicalModelId: input.logicalModelId,
+    entries: [],
+  };
+  if (lineage.logicalModelId !== input.logicalModelId) {
+    refuse('capability_call_conflict', 'route-lineage-model-mismatch');
+  }
+  const index = input.entryIndex ?? lineage.entries.length;
+  if (index > lineage.entries.length || index < 0) {
+    refuse('capability_call_conflict', 'route-lineage-index');
+  }
+  lineage.entries[index] = GatewayRouteLineageEntrySchema.parse(input.entry);
+  extensions['openkit.gateway/routeLineage'] = lineage;
+  tx.run(
+    'UPDATE capability_calls SET extensions_json = ? WHERE call_id = ?',
+    JSON.stringify(extensions),
+    input.callId
+  );
+  return index;
+}
+
+/** Updates worker cache lineage fields on an existing capability call inside a write transaction. */
+export function writeCapabilityCallCacheInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly callId: string;
+    readonly runtimeCacheLineageRef: string | null;
+    readonly summary: string;
+  }
+): void {
+  const retainedCall = tx.get<{ schema_version: number }>(
+    'SELECT schema_version FROM capability_calls WHERE call_id = ?',
+    input.callId
+  );
+  if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  tx.run(
+    'UPDATE capability_calls SET runtime_cache_lineage_ref = ?, summary = ? WHERE call_id = ?',
+    input.runtimeCacheLineageRef,
+    input.summary,
+    input.callId
+  );
+}
+
+interface RawOutputCallRow {
+  schema_version: number;
+  call_id: string;
+  status: string;
+  extensions_json: string | null;
+}
+
+interface RawOutputComponent {
+  row: RawOutputCallRow;
+  extensions: Record<string, unknown>;
+  state: z.infer<typeof WorkerRawOutputStateSchema>;
+}
+
+function readRawOutputComponentsInTx(
+  tx: StorageReadTx,
+  scope: WorkerRawOutputScope
+): RawOutputComponent[] {
+  const rows = tx.all<RawOutputCallRow>(
+    `SELECT schema_version, call_id, status,
+      CASE WHEN length(CAST(extensions_json AS BLOB)) <= ? THEN extensions_json ELSE NULL END AS extensions_json
+      FROM capability_calls WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+      AND service_ref = 'worker-inference-gateway' AND family = 'llm'`,
+    WORKER_RAW_OUTPUT_EXTENSION_BYTES,
+    scope.workspaceId,
+    scope.threadId,
+    scope.turnId
+  );
+  const result: RawOutputComponent[] = [];
+  let bytes = 0;
+  for (const row of rows) {
+    readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+    if (!row.extensions_json) refuse('worker_raw_output_authority', 'raw-output-missing');
+    bytes += Buffer.byteLength(row.extensions_json);
+    if (bytes > 8 * 1024 * 1024) refuse('worker_raw_output_authority', 'raw-output-bytes');
+    try {
+      const extensions = JSON.parse(row.extensions_json) as Record<string, unknown>;
+      if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) {
+        refuse('worker_raw_output_authority', 'raw-output-extensions');
+      }
+      const state = WorkerRawOutputStateSchema.parse(extensions[WORKER_RAW_OUTPUT_NAMESPACE]);
+      result.push({ row, extensions, state });
+    } catch (cause) {
+      if (cause instanceof StorageOperationRefusalError) throw cause;
+      refuse('worker_raw_output_authority', 'raw-output-parse', 'execute', cause);
+    }
+  }
+  return result;
+}
+
+function writeRawOutputComponentInTx(tx: StorageWriteTx, component: RawOutputComponent): void {
+  component.extensions[WORKER_RAW_OUTPUT_NAMESPACE] = WorkerRawOutputStateSchema.parse(
+    component.state
+  );
+  const encoded = JSON.stringify(component.extensions);
+  if (Buffer.byteLength(encoded) > WORKER_RAW_OUTPUT_EXTENSION_BYTES) {
+    refuse('worker_raw_output_authority', 'raw-output-size');
+  }
+  tx.run(
+    'UPDATE capability_calls SET extensions_json = ? WHERE call_id = ?',
+    encoded,
+    component.row.call_id
+  );
+}
+
+/** Initializes the empty raw-output proof namespace on one freshly started running Worker LLM call. */
+export function initializeWorkerRawOutputInTx(
+  tx: StorageWriteTx,
+  workspaceId: string,
+  callId: string
+): void {
+  const row = tx.get<RawOutputCallRow>(
+    `SELECT schema_version, call_id, status, extensions_json
+     FROM capability_calls
+     WHERE call_id = ? AND workspace_id = ? AND service_ref = 'worker-inference-gateway' AND family = 'llm'`,
+    callId,
+    workspaceId
+  );
+  if (row) readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+  if (!row || row.status !== 'running') {
+    refuse('worker_raw_output_authority', 'raw-output-init-target');
+  }
+  let extensions: Record<string, unknown>;
+  try {
+    extensions =
+      row.extensions_json === null
+        ? {}
+        : (JSON.parse(row.extensions_json) as Record<string, unknown>);
+  } catch (cause) {
+    refuse('worker_raw_output_authority', 'raw-output-init-json', 'execute', cause);
+  }
+  if (
+    !extensions ||
+    typeof extensions !== 'object' ||
+    Array.isArray(extensions) ||
+    WORKER_RAW_OUTPUT_NAMESPACE in extensions
+  ) {
+    refuse('worker_raw_output_authority', 'raw-output-init-conflict');
+  }
+  writeRawOutputComponentInTx(tx, {
+    row,
+    extensions,
+    state: { byteLength: 0, coverage: 'pending', positions: {} },
+  });
+}
+
+/** Reads the exact Turn raw-output aggregate inside an open storage transaction. */
+export function readWorkerRawOutputInTx(
+  tx: StorageReadTx,
+  scope: WorkerRawOutputScope
+): { readonly rawOutputBytes: number; readonly exhausted: boolean } {
+  const all = readRawOutputComponentsInTx(tx, scope);
+  if (
+    all.some(
+      (c) =>
+        c.state.coverage === 'unavailable' ||
+        c.row.status === 'unknown' ||
+        (c.state.coverage === 'pending' && c.row.status !== 'running')
+    )
+  ) {
+    refuse('worker_raw_output_authority', 'raw-output-unavailable');
+  }
+  const rawOutputBytes = all.reduce((sum, c) => sum + c.state.byteLength, 0);
+  if (!Number.isSafeInteger(rawOutputBytes)) {
+    refuse('worker_raw_output_authority', 'raw-output-overflow');
+  }
+  return { rawOutputBytes, exhausted: rawOutputBytes > MAX_WORKER_RAW_OUTPUT_BYTES };
+}
+
+/** Commits one or more source-attempt/part watermarks and returns the Turn-wide total. */
+export function observeWorkerRawOutputInTx(
+  tx: StorageWriteTx,
+  scope: WorkerRawOutputScope,
+  callId: string,
+  positions: readonly WorkerRawOutputPosition[]
+): { readonly rawOutputBytes: number; readonly exhausted: boolean; readonly chargedBytes: number } {
+  for (const position of positions) {
+    try {
+      assertWorkerRawOutputPosition(position);
+    } catch (cause) {
+      refuse('worker_raw_output_authority', 'raw-output-position', 'validate', cause);
+    }
+  }
+  const all = readRawOutputComponentsInTx(tx, scope);
+  const component = all.find((c) => c.row.call_id === callId);
+  if (
+    !component ||
+    all.some(
+      (c) =>
+        c.state.coverage === 'unavailable' ||
+        c.row.status === 'unknown' ||
+        (c.state.coverage === 'pending' && c.row.status !== 'running')
+    )
+  ) {
+    refuse('worker_raw_output_authority', 'raw-output-observe-authority');
+  }
+  let totalCharged = 0;
+  for (const position of positions) {
+    const key = sha256Hex(JSON.stringify([position.attemptId, position.partId, position.field]));
+    const previous = component.state.positions[key] ?? 0;
+    if (position.fromBytePosition > previous) {
+      refuse('worker_raw_output_authority', 'raw-output-gap');
+    }
+    const chargedBytes = Math.max(0, position.bytePosition - previous);
+    if (chargedBytes && component.state.coverage !== 'pending') {
+      refuse('worker_raw_output_authority', 'raw-output-settled');
+    }
+    if (chargedBytes) {
+      component.state.positions[key] = position.bytePosition;
+      component.state.byteLength += chargedBytes;
+      totalCharged += chargedBytes;
+    }
+  }
+  writeRawOutputComponentInTx(tx, component);
+  const rawOutputBytes = all.reduce((sum, c) => sum + c.state.byteLength, 0);
+  if (!Number.isSafeInteger(rawOutputBytes)) {
+    refuse('worker_raw_output_authority', 'raw-output-overflow');
+  }
+  return {
+    rawOutputBytes,
+    exhausted: rawOutputBytes > MAX_WORKER_RAW_OUTPUT_BYTES,
+    chargedBytes: totalCharged,
+  };
+}
+
+/** Marks the existing component unavailable without deleting its measured byte positions. */
+export function invalidateWorkerRawOutputInTx(
+  tx: StorageWriteTx,
+  scope: WorkerRawOutputScope,
+  callId: string
+): void {
+  const component = readRawOutputComponentsInTx(tx, scope).find((c) => c.row.call_id === callId);
+  if (!component) refuse('worker_raw_output_authority', 'raw-output-invalidate-missing');
+  component.state.coverage = 'unavailable';
+  writeRawOutputComponentInTx(tx, component);
+}
+
+/** Seals a pending raw-output proof once native sources settle. */
+export function settleWorkerRawOutputInTx(
+  tx: StorageWriteTx,
+  scope: WorkerRawOutputScope,
+  callId: string,
+  complete: boolean
+): void {
+  const component = readRawOutputComponentsInTx(tx, scope).find((c) => c.row.call_id === callId);
+  if (!component) refuse('worker_raw_output_authority', 'raw-output-settle-missing');
+  if (component.state.coverage === 'pending') {
+    component.state.coverage = complete ? 'complete' : 'unavailable';
+    writeRawOutputComponentInTx(tx, component);
+  }
+}
+
+/** Checks final raw-output coverage before Turn completion admission. */
+export function assertWorkerRawOutputFinalStatusInTx(
+  tx: StorageReadTx,
+  scope: WorkerRawOutputScope,
+  completion: boolean
+): void {
+  const all = readRawOutputComponentsInTx(tx, scope);
+  if (all.some((c) => c.row.status === 'running')) {
+    refuse('worker_raw_output_pending', 'raw-output-final-pending');
+  }
+  if (
+    completion &&
+    (all.some((c) => c.state.coverage !== 'complete' || c.row.status === 'unknown') ||
+      all.reduce((sum, c) => sum + c.state.byteLength, 0) > MAX_WORKER_RAW_OUTPUT_BYTES)
+  ) {
+    refuse('worker_raw_output_authority', 'raw-output-final-incomplete');
+  }
+}
+
+/** Terminates non-terminal capability calls left behind by a prior process inside a write tx. */
+export function recoverRunningCapabilityCallsInTx(
+  tx: StorageWriteTx,
+  scope: 'core' | 'workspace',
+  now?: string
+): number {
+  const calls = tx.all<CapabilityCallRow>(
+    "SELECT * FROM capability_calls WHERE status = 'running'"
+  );
+  const completedAt = now ?? new Date().toISOString();
+  for (const call of calls) {
+    finishCapabilityCallInTx(tx, scope, {
+      callId: call.call_id,
+      errorCode: 'capability_call_recovered_after_restart',
+      now: completedAt,
+      status: 'unknown',
+    });
+  }
+  return calls.length;
+}
+
+function compareOrdinal(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Selects complete definitions and stable Tool order; canonicalJsonText owns member order. */
+export function canonicalMcpToolSchemas(
+  tools: Array<{
+    inputSchema: Record<string, unknown>;
+    name: string;
+    description?: string | undefined;
+  }>
+): Array<{ inputSchema: Record<string, unknown>; name: string; description?: string | undefined }> {
+  return tools
+    .map((tool) => ({
+      inputSchema: tool.inputSchema,
+      name: tool.name,
+      ...(tool.description !== undefined ? { description: tool.description } : {}),
+    }))
+    .sort((left, right) => compareOrdinal(left.name, right.name));
+}
+
+function readStoredMcpToolsV1(row: {
+  readonly schemaVersion: unknown;
+  readonly tools_json: string;
+  readonly content_digest: string;
+}): z.infer<typeof StoredMcpToolV1Schema>[] {
+  return readRetainedV1(row, () => {
+    if (sha256Hex(row.tools_json) !== row.content_digest) {
+      throw new Error('MCP schema snapshot retained content digest mismatch.');
+    }
+    return z.array(StoredMcpToolV1Schema).parse(JSON.parse(row.tools_json));
+  });
+}
+
+function readRetainedMcpSchemaInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  catalogEntryId: string,
+  schemaSnapshotId: string
+): Pick<ExportableMcpToolSchemaSnapshot, 'schemaSnapshotId' | 'tools'> | null {
+  const row = tx.get<{
+    schemaVersion: unknown;
+    snapshot_id: string;
+    content_digest: string;
+    tools_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, snapshot_id, content_digest, tools_json
+     FROM mcp_tool_schema_snapshots
+     WHERE workspace_id = ? AND catalog_entry_id = ? AND snapshot_id = ?
+       AND source IN ('aep', 'live')`,
+    workspaceId,
+    catalogEntryId,
+    schemaSnapshotId
+  );
+  return row ? { schemaSnapshotId: row.snapshot_id, tools: readStoredMcpToolsV1(row) } : null;
+}
+
+interface McpSnapshotAdmissionRow {
+  schemaVersion: unknown;
+  snapshot_id: string;
+  content_digest: string;
+  tools_json: string;
+  captured_at: string;
+  server_version: string | null;
+  approved_schema_digest: string | null;
+  approvedSchemaVersion: unknown;
+  approved_tools_json: string | null;
+  approved_content_digest: string | null;
+}
+
+function readCurrentMcpSnapshotRowInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  catalogEntryId: string,
+  pinnedSchemaSnapshotId: string | null
+): McpSnapshotAdmissionRow | undefined {
+  return tx.get<McpSnapshotAdmissionRow>(
+    `SELECT current.schema_version AS schemaVersion, current.snapshot_id,
+       current.content_digest, current.tools_json, current.captured_at, current.server_version,
+       current.approved_schema_digest, approved.schema_version AS approvedSchemaVersion,
+       approved.tools_json AS approved_tools_json, approved.content_digest AS approved_content_digest
+     FROM mcp_tool_schema_snapshots AS current
+     LEFT JOIN mcp_tool_schema_snapshots AS approved
+       ON approved.workspace_id = current.workspace_id
+       AND approved.catalog_entry_id = current.catalog_entry_id
+       AND approved.source = 'live'
+       AND approved.content_digest = current.approved_schema_digest
+     WHERE current.workspace_id = ?
+       AND current.catalog_entry_id = ?
+       AND current.source = 'live'
+       AND (? IS NULL OR current.snapshot_id = ?)
+     ORDER BY current.captured_at DESC, current.snapshot_id DESC
+     LIMIT 1`,
+    workspaceId,
+    catalogEntryId,
+    pinnedSchemaSnapshotId,
+    pinnedSchemaSnapshotId
+  );
+}
+
+function readMcpToolDefinitionAdmissionInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  catalogEntryId: string
+): McpToolDefinitionAdmission | null {
+  const row = readCurrentMcpSnapshotRowInTx(tx, workspaceId, catalogEntryId, null);
+  if (!row) return null;
+  const approvedTools =
+    row.approved_tools_json !== null && row.approved_content_digest !== null
+      ? readStoredMcpToolsV1({
+          schemaVersion: row.approvedSchemaVersion,
+          tools_json: row.approved_tools_json,
+          content_digest: row.approved_content_digest,
+        })
+      : null;
+  return {
+    schemaSnapshotId: row.snapshot_id,
+    contentDigest: row.content_digest,
+    tools: readStoredMcpToolsV1(row),
+    capturedAt: row.captured_at,
+    serverVersion: row.server_version,
+    approvedSchemaDigest: row.approved_schema_digest,
+    approvedTools,
+  };
+}
+
+function writeMcpSnapshotAdmissionInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly workspaceId: string;
+    readonly catalogEntryId: string;
+    readonly schemaSnapshotId: string;
+    readonly capturedAt: string;
+    readonly serverVersion: string | null;
+    readonly approvedSchemaDigest: string | null;
+  }
+): void {
+  tx.run(
+    `UPDATE mcp_tool_schema_snapshots
+     SET captured_at = ?, server_version = ?, source = 'live', source_ref = NULL,
+       approved_schema_digest = ?
+     WHERE workspace_id = ? AND catalog_entry_id = ? AND snapshot_id = ?`,
+    input.capturedAt,
+    input.serverVersion,
+    input.approvedSchemaDigest,
+    input.workspaceId,
+    input.catalogEntryId,
+    input.schemaSnapshotId
+  );
+}
+
+/** Records one live MCP tool schema snapshot inside a Workspace write transaction. */
+export function recordMcpToolSchemaSnapshotInTx(
+  tx: StorageWriteTx,
+  input: z.infer<typeof McpSchemaRecordInputSchema>
+): string {
+  const server = input.environmentPackage.supply.mcpServers.find(
+    (candidate) => candidate.id === input.serverId
+  );
+  if (!server) {
+    refuse('mcp_schema_snapshot_not_found', 'mcp-server-unavailable');
+  }
+  const tools = canonicalMcpToolSchemas(input.tools);
+  const toolsJson = canonicalJsonText(tools);
+  const contentDigest = sha256Hex(toolsJson);
+
+  const previous = tx.get<{
+    schemaVersion: unknown;
+    captured_at: string;
+    snapshot_id: string;
+    content_digest: string;
+    server_version: string | null;
+    tools_json: string;
+    source_ref: string | null;
+    source: 'live' | 'aep';
+    approved_schema_digest: string | null;
+  }>(
+    `SELECT schema_version AS schemaVersion, captured_at, snapshot_id, content_digest,
+            server_version, tools_json, source_ref, source, approved_schema_digest
+     FROM mcp_tool_schema_snapshots
+     WHERE workspace_id = ? AND catalog_entry_id = ? AND source IN ('live', 'aep')
+     ORDER BY CASE WHEN source = 'live' THEN 0 ELSE 1 END, captured_at DESC, snapshot_id DESC
+     LIMIT 1`,
+    input.workspaceId,
+    server.id
+  );
+  const previousTools = previous ? readStoredMcpToolsV1(previous) : null;
+  const pinned =
+    server.schemaPolicy === 'pinned' && server.pinnedSchemaSnapshotId
+      ? readRetainedMcpSchemaInTx(tx, input.workspaceId, server.id, server.pinnedSchemaSnapshotId)
+      : null;
+  const snapshotId =
+    pinned && isDeepStrictEqual(canonicalMcpToolSchemas(pinned.tools), tools)
+      ? pinned.schemaSnapshotId
+      : input.schemaSnapshotId;
+
+  const proposalCollision = tx.get<{ snapshot_id: string }>(
+    'SELECT snapshot_id FROM mcp_tool_schema_snapshots WHERE snapshot_id = ?',
+    input.schemaSnapshotId
+  );
+  if (proposalCollision) {
+    const retained = readRetainedMcpSchemaInTx(
+      tx,
+      input.workspaceId,
+      server.id,
+      input.schemaSnapshotId
+    );
+    if (!retained || !isDeepStrictEqual(canonicalMcpToolSchemas(retained.tools), tools)) {
+      refuse('mcp_schema_snapshot_conflict', 'snapshot-identity-conflict');
+    }
+  }
+
+  if (
+    previous &&
+    previous.source === 'live' &&
+    (server.schemaPolicy !== 'pinned' || snapshotId === previous.snapshot_id) &&
+    previous.server_version === (input.serverVersion ?? null) &&
+    previous.source_ref === null &&
+    isDeepStrictEqual(canonicalMcpToolSchemas(previousTools!), tools)
+  ) {
+    if (input.capabilityCallId) {
+      stampCapabilityCallSchemaSnapshotInTx(tx, input.capabilityCallId, previous.snapshot_id);
+    }
+    return previous.snapshot_id;
+  }
+
+  const previousAt = previous ? Date.parse(previous.captured_at) : Number.NaN;
+  const capturedAt = new Date(
+    Number.isFinite(previousAt) ? Math.max(Date.now(), previousAt + 1) : Date.now()
+  );
+  const existing = tx.get<{
+    schemaVersion: unknown;
+    snapshot_id: string;
+    content_digest: string;
+    tools_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, snapshot_id, content_digest, tools_json
+     FROM mcp_tool_schema_snapshots
+     WHERE workspace_id = ? AND catalog_entry_id = ? AND source = ? AND content_digest = ?`,
+    input.workspaceId,
+    server.id,
+    input.source,
+    contentDigest
+  );
+  if (existing) readStoredMcpToolsV1(existing);
+
+  const inserted = tx.run(
+    `INSERT OR IGNORE INTO mcp_tool_schema_snapshots (
+       schema_version,
+       snapshot_id,
+       workspace_id,
+       catalog_entry_id,
+       source_ref,
+       server_version,
+       content_digest,
+       tools_json,
+       source,
+       captured_at,
+       approved_schema_digest
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    snapshotId,
+    input.workspaceId,
+    server.id,
+    null,
+    input.serverVersion ?? null,
+    contentDigest,
+    toolsJson,
+    input.source,
+    capturedAt.toISOString(),
+    previous ? previous.approved_schema_digest : contentDigest
+  );
+
+  const collision =
+    inserted.changes === 0
+      ? tx.get<{
+          schemaVersion: unknown;
+          catalog_entry_id: string;
+          content_digest: string;
+          snapshot_id: string;
+          source: 'aep' | 'live';
+          tools_json: string;
+          workspace_id: string;
+        }>(
+          `SELECT schema_version AS schemaVersion, snapshot_id, workspace_id, catalog_entry_id,
+                  content_digest, tools_json, source
+           FROM mcp_tool_schema_snapshots
+           WHERE snapshot_id = ?`,
+          snapshotId
+        )
+      : undefined;
+
+  let collisionToolsMatch = false;
+  if (collision) {
+    readRetainedV1(collision, () => undefined);
+    try {
+      collisionToolsMatch = isDeepStrictEqual(
+        canonicalMcpToolSchemas(readStoredMcpToolsV1(collision)),
+        canonicalMcpToolSchemas(input.tools)
+      );
+    } catch {
+      collisionToolsMatch = false;
+    }
+  }
+  if (
+    collision &&
+    (collision.workspace_id !== input.workspaceId ||
+      collision.catalog_entry_id !== server.id ||
+      !collisionToolsMatch)
+  ) {
+    refuse('mcp_schema_snapshot_conflict', 'snapshot-collision');
+  }
+
+  const schemaSnapshotId =
+    server.schemaPolicy === 'pinned' && snapshotId === server.pinnedSchemaSnapshotId
+      ? snapshotId
+      : (existing?.snapshot_id ?? collision?.snapshot_id ?? snapshotId);
+
+  if (existing || collision) {
+    writeMcpSnapshotAdmissionInTx(tx, {
+      workspaceId: input.workspaceId,
+      catalogEntryId: server.id,
+      schemaSnapshotId,
+      capturedAt: capturedAt.toISOString(),
+      serverVersion: input.serverVersion ?? null,
+      approvedSchemaDigest: previous ? previous.approved_schema_digest : null,
+    });
+  }
+
+  if (inserted.changes === 1 || collision?.source === 'aep') {
+    const auditEvent = prepareAuditEvent({
+      action: 'mcp.schema.capture',
+      actor: (input.environmentPackage.scope.triggerActor as ActorRef) ?? null,
+      agentId: input.environmentPackage.agent.agentId,
+      launchId: input.environmentPackage.scope.launchId,
+      capabilityCallId: input.capabilityCallId ?? null,
+      category: 'capability',
+      now: capturedAt,
+      occurredAt: capturedAt,
+      outcome: 'succeeded',
+      resource: `mcp-schema:${schemaSnapshotId}`,
+      summary: `Captured MCP tool schema for ${server.id}.`,
+      workspaceId: input.workspaceId,
+    });
+    appendAuditEvent(tx, auditEvent);
+  }
+
+  if (server.schemaPolicy === 'tracking') {
+    const retainedCalls = tx.all<{ schema_version: number }>(
+      'SELECT schema_version FROM capability_calls WHERE schema_snapshot_id IS NOT NULL'
+    );
+    for (const call of retainedCalls) {
+      readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
+    }
+    tx.run(
+      `DELETE FROM mcp_tool_schema_snapshots
+       WHERE snapshot_id IN (
+         SELECT snapshot_id
+         FROM mcp_tool_schema_snapshots
+         WHERE workspace_id = ?
+           AND catalog_entry_id = ?
+           AND source = 'live'
+           AND snapshot_id NOT IN (
+             SELECT schema_snapshot_id
+             FROM capability_calls
+             WHERE schema_snapshot_id IS NOT NULL
+           )
+         ORDER BY CASE WHEN content_digest = (
+           SELECT admitted.approved_schema_digest
+           FROM mcp_tool_schema_snapshots AS admitted
+           WHERE admitted.workspace_id = ? AND admitted.catalog_entry_id = ?
+             AND admitted.source = 'live'
+           ORDER BY admitted.captured_at DESC, admitted.snapshot_id DESC LIMIT 1
+         ) THEN 0 ELSE 1 END, captured_at DESC, snapshot_id DESC
+         LIMIT -1 OFFSET ?
+       )`,
+      input.workspaceId,
+      server.id,
+      input.workspaceId,
+      server.id,
+      TRACKING_SNAPSHOT_RETENTION
+    );
+  }
+
+  if (input.capabilityCallId) {
+    stampCapabilityCallSchemaSnapshotInTx(tx, input.capabilityCallId, schemaSnapshotId);
+  }
+  return schemaSnapshotId;
+}
+
+/** Approves the current observed MCP definition candidate inside a Workspace write transaction. */
+export function approveMcpDefinitionInTx(
+  tx: StorageWriteTx,
+  input: z.infer<typeof McpSchemaApproveInputSchema>
+): string {
+  const admission = readMcpToolDefinitionAdmissionInTx(tx, input.workspaceId, input.catalogEntryId);
+  if (
+    !admission ||
+    admission.schemaSnapshotId !== input.schemaSnapshotId ||
+    admission.contentDigest !== input.schemaDigest ||
+    admission.approvedSchemaDigest === admission.contentDigest
+  ) {
+    refuse('approval_preview_unavailable', 'mcp-definition-candidate');
+  }
+  writeMcpSnapshotAdmissionInTx(tx, {
+    workspaceId: input.workspaceId,
+    catalogEntryId: input.catalogEntryId,
+    schemaSnapshotId: admission.schemaSnapshotId,
+    capturedAt: admission.capturedAt,
+    serverVersion: admission.serverVersion,
+    approvedSchemaDigest: admission.contentDigest,
+  });
+  return admission.schemaSnapshotId;
+}
+
+function readRecordedTurnEnvironmentInTx(
+  tx: StorageReadTx,
+  input: z.infer<typeof TurnEnvironmentReadInputSchema>
+): RecordedTurnEnvironment {
+  const calls = tx.all<{ call_id: string; family: string; schema_version: number }>(
+    `SELECT call_id, family, schema_version
+     FROM capability_calls INDEXED BY capability_calls_turn_family_idx
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+     ORDER BY family, started_at, call_id LIMIT 17`,
+    input.workspaceId,
+    input.threadId,
+    input.turnId
+  );
+  const measurements = new Map<
+    string,
+    {
+      category: UsageRecord['category'];
+      unit: UsageRecord['unit'];
+      source: string | null;
+      quantity: number;
+    }
+  >();
+  let fallbackPartial = calls.length > 16;
+  let fallbackKnown = false;
+  let callsWithFallback = 0;
+  let extensionAllowance = 65_536;
+
+  for (const call of calls.slice(0, 16)) {
+    try {
+      readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
+    } catch {
+      fallbackPartial = true;
+      continue;
+    }
+    const rows = tx.all<Record<string, unknown>>(
+      `SELECT usage_id, schema_version, workspace_id, thread_id, turn_id, capability_call_id,
+              category, unit, quantity,
+              CASE WHEN length(CAST(source AS BLOB)) <= 96 THEN source ELSE NULL END AS source,
+              CASE WHEN source IS NOT NULL AND length(CAST(source AS BLOB)) > 96 THEN 1 ELSE 0 END AS oversized_source
+       FROM usage_records INDEXED BY usage_records_capability_call_idx
+       WHERE capability_call_id = ? ORDER BY rowid LIMIT 33`,
+      call.call_id
+    );
+    for (const row of rows.slice(0, 32)) {
+      if (
+        row.workspace_id !== input.workspaceId ||
+        row.thread_id !== input.threadId ||
+        row.turn_id !== input.turnId ||
+        row.capability_call_id !== call.call_id
+      ) {
+        continue;
+      }
+      try {
+        readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+        const category = UsageRecordSchema.shape.category.parse(row.category);
+        const unit = UsageRecordSchema.shape.unit.parse(row.unit);
+        const quantity = UsageRecordSchema.shape.quantity.parse(row.quantity);
+        if (row.oversized_source) continue;
+        const source = UsageRecordSchema.shape.source.parse(row.source);
+        const key =
+          source === null ? String(row.usage_id) : JSON.stringify([category, unit, source]);
+        const previous = measurements.get(key);
+        if (!previous && measurements.size >= 8) continue;
+        const total = (previous?.quantity ?? 0) + quantity;
+        if (!Number.isFinite(total)) continue;
+        measurements.set(key, { category, unit, source, quantity: total });
+      } catch {
+        // Unreadable measurements supply no value; coverage stays partial.
+      }
+    }
+    if (call.family !== 'llm') continue;
+    const extRow = tx.get<{ extensions: string | null }>(
+      `SELECT CASE WHEN length(CAST(extensions_json AS BLOB)) <= ? THEN extensions_json ELSE NULL END AS extensions
+       FROM capability_calls WHERE call_id = ?`,
+      extensionAllowance,
+      call.call_id
+    );
+    try {
+      if (extRow?.extensions) extensionAllowance -= Buffer.byteLength(extRow.extensions, 'utf8');
+      const route = extRow?.extensions
+        ? CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(extRow.extensions))[
+            'openkit.gateway/routeLineage'
+          ]
+        : undefined;
+      if (!route || route.entries.length > 64) {
+        fallbackPartial = true;
+        continue;
+      }
+      if (route.entries.some((entry) => entry.kind === 'unavailable')) fallbackPartial = true;
+      const reached = new Set(
+        route.entries
+          .filter((entry) => entry.kind === 'attempt')
+          .map((entry) => entry.routeMemberId)
+      );
+      if (!reached.size) {
+        fallbackPartial = true;
+        continue;
+      }
+      fallbackKnown = true;
+      if (reached.size > 1) callsWithFallback++;
+    } catch {
+      fallbackPartial = true;
+    }
+  }
+  return {
+    usage: measurements.size
+      ? { measurements: [...measurements.values()], coverage: 'partial' as const }
+      : null,
+    fallback: fallbackKnown
+      ? {
+          callsWithFallback,
+          coverage: fallbackPartial ? ('partial' as const) : ('complete' as const),
+        }
+      : null,
+  };
+}
+
+function threadVisibilityPredicate(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+): (threadId: string | null) => boolean {
+  const cache = new Map<string, boolean>();
+  return (threadId) => {
+    if (!threadId) return true;
+    let allowed = cache.get(threadId);
+    if (allowed === undefined) {
+      const row = readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId);
+      allowed = row !== null && mayReadThreadRecord(row.thread, caller);
+      cache.set(threadId, allowed);
+    }
+    return allowed;
+  };
+}
+
+/** Sealed Gateway storage operations registered in the storage worker (`storage-operations/gateway.ts`). */
+export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', {
+  capabilityCallStart: {
+    kind: 'write',
+    op: 'gateway.capability-call.start',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallStartInputSchema> =>
+      CallStartInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallStartInputSchema>) => scopeDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof CallStartInputSchema>) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>,
+    answer: {
+      requested: (ctx: StorageReadContext, payload: z.infer<typeof CallStartInputSchema>) => {
+        if (payload.context.requestId) {
+          const existing = ctx.tx.get<{ call_id: string }>(
+            `SELECT call_id FROM capability_calls
+             WHERE workspace_id IS ? AND request_id = ? AND family = ? AND operation = ?
+             ORDER BY started_at LIMIT 1`,
+            payload.workspaceId ?? null,
+            payload.context.requestId,
+            payload.context.family,
+            payload.context.operation
+          );
+          if (existing) return existing.call_id;
+        }
+        return payload.callId ?? null;
+      },
+      key: (result: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>) =>
+        result.id,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallStartInputSchema>) =>
+      startCapabilityCallInTx(ctx.tx, payload.scope, payload.workspaceId ?? null, {
+        ...(payload.callId !== undefined ? { callId: payload.callId } : {}),
+        context: payload.context as GatewayCallContext | ServerGatewayCallContext,
+        ...(payload.auditLineage !== undefined ? { auditLineage: payload.auditLineage } : {}),
+        ...(payload.systemPromptDigest !== undefined
+          ? { systemPromptDigest: payload.systemPromptDigest }
+          : {}),
+        ...(payload.initializeRaw !== undefined ? { initializeRaw: payload.initializeRaw } : {}),
+        ...(payload.now !== undefined ? { now: payload.now } : {}),
+      }),
+  },
+
+  capabilityCallFinish: {
+    kind: 'write',
+    op: 'gateway.capability-call.finish',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallFinishInputSchema> =>
+      CallFinishInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallFinishInputSchema>) => scopeDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as { readonly callId: string; readonly usageIds: readonly string[] },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) =>
+        payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallFinishInputSchema>) => {
+      const usageIds = payload.usage
+        ? recordUsageInTx(ctx.tx, payload.scope, payload.workspaceId ?? null, {
+            call: payload.usage.call as StartedCapabilityCall<
+              GatewayCallContext | ServerGatewayCallContext
+            >,
+            records: payload.usage.records,
+            ...(payload.usage.now !== undefined ? { now: payload.usage.now } : {}),
+          })
+        : [];
+      finishCapabilityCallInTx(ctx.tx, payload.scope, {
+        callId: payload.callId,
+        status: payload.status,
+        errorCode: payload.errorCode,
+        upstreamHttpStatus: payload.upstreamHttpStatus,
+        refusedResultBytes: payload.refusedResultBytes,
+        deliveredKnowledgeAnswer: payload.deliveredKnowledgeAnswer,
+        auditLineage: payload.auditLineage,
+        clearItem: payload.clearItem,
+        now: payload.now,
+      });
+      return { callId: payload.callId, usageIds };
+    },
+  },
+
+  capabilityCallStampSchema: {
+    kind: 'write',
+    op: 'gateway.capability-call.stamp-schema',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallStampSchemaInputSchema> =>
+      CallStampSchemaInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallStampSchemaInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly callId: string },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof CallStampSchemaInputSchema>) =>
+        payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallStampSchemaInputSchema>) => {
+      stampCapabilityCallSchemaSnapshotInTx(ctx.tx, payload.callId, payload.schemaSnapshotId);
+      return { callId: payload.callId };
+    },
+  },
+
+  capabilityCallStampSystemPrompt: {
+    kind: 'write',
+    op: 'gateway.capability-call.stamp-system-prompt',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallStampSystemPromptInputSchema> =>
+      CallStampSystemPromptInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallStampSystemPromptInputSchema>) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof CallStampSystemPromptInputSchema>
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value as { readonly callId: string },
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof CallStampSystemPromptInputSchema>
+      ) => payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof CallStampSystemPromptInputSchema>
+    ) => {
+      persistLlmCapabilityCallSystemPromptDigestInTx(
+        ctx.tx,
+        payload.callId,
+        payload.systemPromptDigest
+      );
+      return { callId: payload.callId };
+    },
+  },
+
+  capabilityCallWriteRouteLineage: {
+    kind: 'write',
+    op: 'gateway.capability-call.write-route-lineage',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallWriteRouteLineageInputSchema> =>
+      CallWriteRouteLineageInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallWriteRouteLineageInputSchema>) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof CallWriteRouteLineageInputSchema>
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as { readonly callId: string; readonly entryIndex: number },
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof CallWriteRouteLineageInputSchema>
+      ) => payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof CallWriteRouteLineageInputSchema>
+    ) => {
+      const entryIndex = writeGatewayRouteLineageInTx(ctx.tx, payload);
+      return { callId: payload.callId, entryIndex };
+    },
+  },
+
+  capabilityCallRecoverRunning: {
+    kind: 'write',
+    op: 'gateway.capability-call.recover-running',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallRecoverRunningInputSchema> =>
+      CallRecoverRunningInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallRecoverRunningInputSchema>) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof CallRecoverRunningInputSchema>
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value as { readonly recoveredCount: number },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof CallRecoverRunningInputSchema>
+    ) => ({
+      recoveredCount: recoverRunningCapabilityCallsInTx(ctx.tx, payload.scope, payload.now),
+    }),
+  },
+
+  usageRecord: {
+    kind: 'write',
+    op: 'gateway.usage.record',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof UsageRecordInputSchema> =>
+      UsageRecordInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof UsageRecordInputSchema>) => scopeDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof UsageRecordInputSchema>) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as { readonly callId: string; readonly usageIds: string[] },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof UsageRecordInputSchema>) =>
+        payload.call.id,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof UsageRecordInputSchema>) => {
+      const usageIds = recordUsageInTx(ctx.tx, payload.scope, payload.workspaceId ?? null, {
+        call: payload.call as StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>,
+        records: payload.records,
+        ...(payload.now !== undefined ? { now: payload.now } : {}),
+      });
+      return { callId: payload.call.id, usageIds };
+    },
+  },
+
+  capabilityCallList: {
+    kind: 'read',
+    op: 'gateway.capability-call.list',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown) => {
+      const parsed = CallListInputSchema.parse(payload);
+      return { ...parsed, caller: parseStorageCaller(parsed.caller) };
+    },
+    bindSubject: (payload: {
+      readonly scope: 'core' | 'workspace';
+      readonly workspaceId?: string | undefined;
+    }) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: {
+        readonly scope: 'core' | 'workspace';
+        readonly workspaceId?: string | undefined;
+        readonly caller: StorageCaller;
+      }
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return payload.scope === 'workspace'
+        ? authorizeWorkspaceCaller(ctx, payload.workspaceId!, payload.caller)
+        : authorizeServerCaller(payload.caller);
+    },
+    validateOutput: (value: unknown) => value as CapabilityCallLedgerRecord[],
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof CallListInputSchema> & { readonly caller: StorageCaller }
+    ): CapabilityCallLedgerRecord[] => {
+      if (payload.scope === 'core') {
+        const rows = ctx.tx.all<CapabilityCallRow>(
+          'SELECT * FROM capability_calls ORDER BY started_at, call_id'
+        );
+        return rows.map((row) => capabilityCallFromRow(row, true));
+      }
+      const workspaceId = payload.workspaceId!;
+      const mayRead = payload.filterVisibleThreads
+        ? threadVisibilityPredicate(ctx.tx, workspaceId, payload.caller)
+        : () => true;
+      if (payload.threadId && payload.turnId && payload.family) {
+        const rows = ctx.tx.all<CapabilityCallRow>(
+          `SELECT * FROM capability_calls INDEXED BY capability_calls_turn_family_idx
+           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND family = ?
+           ORDER BY started_at, call_id`,
+          workspaceId,
+          payload.threadId,
+          payload.turnId,
+          payload.family
+        );
+        return rows
+          .map((row) => capabilityCallFromRow(row))
+          .filter((call) => mayRead(call.threadId));
+      }
+      const noContact = new Set<string>();
+      if (payload.selection !== 'unsettled') {
+        const decisionRows = ctx.tx.all<{ context_summary_json: string | null }>(
+          `SELECT context_summary_json FROM permission_decisions
+           WHERE workspace_id = ? AND result = 'deny' AND reason_code = 'mcp_approval_submission_refused'`,
+          workspaceId
+        );
+        for (const row of decisionRows) {
+          if (!row.context_summary_json) continue;
+          try {
+            const parsed = JSON.parse(row.context_summary_json) as Record<string, unknown>;
+            if (parsed.upstreamContacted === false && typeof parsed.capabilityCallId === 'string') {
+              noContact.add(parsed.capabilityCallId);
+            }
+          } catch {
+            // Unreadable summary adds no no-contact annotation.
+          }
+        }
+      }
+      const unsettled = payload.selection === 'unsettled';
+      const rows = ctx.tx.all<CapabilityCallRow>(
+        `SELECT * FROM capability_calls
+         WHERE workspace_id = ? ${unsettled ? `AND (status IN ('running','unknown') OR status NOT IN (${CapabilityCallStatusSchema.options.map(() => '?').join(',')}))` : ''}
+         ORDER BY started_at, call_id`,
+        workspaceId,
+        ...(unsettled ? CapabilityCallStatusSchema.options : [])
+      );
+      return rows
+        .map((row) => {
+          const call = capabilityCallFromRow(row);
+          return noContact.has(call.id) ? { ...call, upstreamContacted: false as const } : call;
+        })
+        .filter((call) => mayRead(call.threadId));
+    },
+  },
+
+  usageList: {
+    kind: 'read',
+    op: 'gateway.usage.list',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown) => {
+      const parsed = UsageListInputSchema.parse(payload);
+      return { ...parsed, caller: parseStorageCaller(parsed.caller) };
+    },
+    bindSubject: (payload: {
+      readonly scope: 'core' | 'workspace';
+      readonly workspaceId?: string | undefined;
+    }) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: {
+        readonly scope: 'core' | 'workspace';
+        readonly workspaceId?: string | undefined;
+        readonly caller: StorageCaller;
+      }
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return payload.scope === 'workspace'
+        ? authorizeWorkspaceCaller(ctx, payload.workspaceId!, payload.caller)
+        : authorizeServerCaller(payload.caller);
+    },
+    validateOutput: (value: unknown) => value as (UsageRecord | ServerUsageRecord)[],
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof UsageListInputSchema> & { readonly caller: StorageCaller }
+    ): (UsageRecord | ServerUsageRecord)[] => {
+      if (payload.scope === 'core') {
+        const rows = ctx.tx.all('SELECT * FROM usage_records ORDER BY recorded_at, usage_id');
+        return rows.map((row) => usageRecordFromRow(row, true));
+      }
+      const workspaceId = payload.workspaceId!;
+      const mayRead = payload.filterVisibleThreads
+        ? threadVisibilityPredicate(ctx.tx, workspaceId, payload.caller)
+        : () => true;
+      const rows = ctx.tx.all(
+        'SELECT * FROM usage_records WHERE workspace_id = ? ORDER BY recorded_at, usage_id',
+        workspaceId
+      );
+      return rows.map((row) => usageRecordFromRow(row)).filter((usage) => mayRead(usage.threadId));
+    },
+  },
+
+  turnEnvironmentRead: {
+    kind: 'read',
+    op: 'gateway.turn-environment.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof TurnEnvironmentReadInputSchema> =>
+      TurnEnvironmentReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof TurnEnvironmentReadInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as RecordedTurnEnvironment,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof TurnEnvironmentReadInputSchema>) =>
+      readRecordedTurnEnvironmentInTx(ctx.tx, payload),
+  },
+
+  launchUsageLatest: {
+    kind: 'read',
+    op: 'gateway.launch-usage.latest',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof LaunchUsageLatestInputSchema> =>
+      LaunchUsageLatestInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof LaunchUsageLatestInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as CurrentLaunchLlmUsage | null,
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof LaunchUsageLatestInputSchema>
+    ): CurrentLaunchLlmUsage | null => {
+      const row = ctx.tx.get<{
+        readonly usage_schema_version: number;
+        readonly call_schema_version: number;
+        readonly capability_call_id: string;
+        readonly model_id: string;
+        readonly recorded_at: string;
+        readonly turn_id: string;
+      }>(
+        `SELECT
+           usage.schema_version AS usage_schema_version,
+           call.schema_version AS call_schema_version,
+           usage.capability_call_id AS capability_call_id,
+           usage.model_id AS model_id,
+           usage.recorded_at AS recorded_at,
+           usage.turn_id AS turn_id
+         FROM usage_records usage
+         INNER JOIN capability_calls call ON call.call_id = usage.capability_call_id
+         WHERE usage.workspace_id = ?
+           AND usage.thread_id = ?
+           AND usage.launch_id = ?
+           AND usage.category = 'llm'
+           AND usage.model_id IS NOT NULL
+           AND usage.model_id != ''
+           AND usage.turn_id IS NOT NULL
+           AND call.family = 'llm'
+           AND call.workspace_id = usage.workspace_id
+           AND call.thread_id = usage.thread_id
+           AND call.turn_id = usage.turn_id
+           AND call.launch_id = usage.launch_id
+         ORDER BY usage.recorded_at DESC, usage.usage_id DESC
+         LIMIT 1`,
+        payload.workspaceId,
+        payload.threadId,
+        payload.launchId
+      );
+      if (!row) return null;
+      readRetainedV1({ schemaVersion: row.usage_schema_version }, () => undefined);
+      readRetainedV1({ schemaVersion: row.call_schema_version }, () => undefined);
+      return {
+        capabilityCallId: row.capability_call_id,
+        modelId: row.model_id,
+        recordedAt: row.recorded_at,
+        turnId: row.turn_id,
+      };
+    },
+  },
+
+  mcpSchemaRecord: {
+    kind: 'write',
+    op: 'gateway.mcp-schema.record',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof McpSchemaRecordInputSchema> =>
+      McpSchemaRecordInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof McpSchemaRecordInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly schemaSnapshotId: string },
+    answer: {
+      requested: (ctx: StorageReadContext, payload: z.infer<typeof McpSchemaRecordInputSchema>) => {
+        const tools = canonicalMcpToolSchemas(payload.tools);
+        const contentDigest = sha256Hex(canonicalJsonText(tools));
+        const server = payload.environmentPackage.supply.mcpServers.find(
+          (entry) => entry.id === payload.serverId
+        );
+        if (server?.schemaPolicy === 'pinned' && server.pinnedSchemaSnapshotId) {
+          const pinned = readRetainedMcpSchemaInTx(
+            ctx.tx,
+            payload.workspaceId,
+            server.id,
+            server.pinnedSchemaSnapshotId
+          );
+          if (pinned && isDeepStrictEqual(canonicalMcpToolSchemas(pinned.tools), tools)) {
+            return pinned.schemaSnapshotId;
+          }
+        }
+        const existing = ctx.tx.get<{ snapshot_id: string }>(
+          `SELECT snapshot_id FROM mcp_tool_schema_snapshots
+           WHERE workspace_id = ? AND catalog_entry_id = ? AND source = ? AND content_digest = ?
+           ORDER BY captured_at DESC, snapshot_id DESC LIMIT 1`,
+          payload.workspaceId,
+          payload.serverId,
+          payload.source,
+          contentDigest
+        );
+        return existing?.snapshot_id ?? payload.schemaSnapshotId;
+      },
+      key: (result: { readonly schemaSnapshotId: string }) => result.schemaSnapshotId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof McpSchemaRecordInputSchema>) => ({
+      schemaSnapshotId: recordMcpToolSchemaSnapshotInTx(ctx.tx, payload),
+    }),
+  },
+
+  mcpSchemaApprove: {
+    kind: 'write',
+    op: 'gateway.mcp-schema.approve',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof McpSchemaApproveInputSchema> =>
+      McpSchemaApproveInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof McpSchemaApproveInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly schemaSnapshotId: string },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof McpSchemaApproveInputSchema>) =>
+        payload.schemaSnapshotId,
+      key: (result: { readonly schemaSnapshotId: string }) => result.schemaSnapshotId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof McpSchemaApproveInputSchema>) => ({
+      schemaSnapshotId: approveMcpDefinitionInTx(ctx.tx, payload),
+    }),
+  },
+
+  mcpSchemaImport: {
+    kind: 'write',
+    op: 'gateway.mcp-schema.import',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof McpSchemaImportInputSchema> =>
+      McpSchemaImportInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof McpSchemaImportInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly importedCount: number },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof McpSchemaImportInputSchema>) => {
+      for (const snapshot of payload.snapshots) {
+        if (snapshot.workspaceId !== payload.workspaceId) {
+          refuse('invalid_request', 'mcp-import-workspace-mismatch', 'validate');
+        }
+        const existing = ctx.tx.get<{
+          schemaVersion: unknown;
+          workspace_id: string;
+          catalog_entry_id: string;
+          content_digest: string;
+          tools_json: string;
+        }>(
+          `SELECT schema_version AS schemaVersion, workspace_id, catalog_entry_id, content_digest, tools_json
+           FROM mcp_tool_schema_snapshots WHERE snapshot_id = ?`,
+          snapshot.schemaSnapshotId
+        );
+        const tools = z.array(StoredMcpToolV1Schema).parse(snapshot.tools);
+        if (
+          existing &&
+          (existing.workspace_id !== snapshot.workspaceId ||
+            existing.catalog_entry_id !== snapshot.catalogEntryId ||
+            !isDeepStrictEqual(readStoredMcpToolsV1(existing), tools))
+        ) {
+          refuse('mcp_schema_snapshot_conflict', 'import-identity-conflict');
+        }
+        const toolsJson =
+          snapshot.toolsJson ??
+          (tools.some((tool) => tool.description !== undefined)
+            ? canonicalJsonText(canonicalMcpToolSchemas(tools))
+            : JSON.stringify(
+                snapshot.tools.map(({ inputSchema, name }) => ({ inputSchema, name }))
+              ));
+        if (
+          sha256Hex(toolsJson) !== snapshot.contentDigest ||
+          !isDeepStrictEqual(z.array(StoredMcpToolV1Schema).parse(JSON.parse(toolsJson)), tools)
+        ) {
+          refuse('mcp_schema_snapshot_conflict', 'import-digest-mismatch');
+        }
+        ctx.tx.run(
+          `INSERT OR IGNORE INTO mcp_tool_schema_snapshots (
+             schema_version, snapshot_id, workspace_id, catalog_entry_id, source_ref,
+             server_version, content_digest, tools_json, source, captured_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'aep', ?)`,
+          writeRetainedV1({}).schemaVersion,
+          snapshot.schemaSnapshotId,
+          snapshot.workspaceId,
+          snapshot.catalogEntryId,
+          snapshot.sourceRef,
+          snapshot.serverVersion,
+          snapshot.contentDigest,
+          toolsJson,
+          snapshot.capturedAt
+        );
+      }
+      return { importedCount: payload.snapshots.length };
+    },
+  },
+
+  mcpSchemaRead: {
+    kind: 'read',
+    op: 'gateway.mcp-schema.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof McpSchemaReadInputSchema> =>
+      McpSchemaReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof McpSchemaReadInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof McpSchemaReadInputSchema>) => {
+      switch (payload.kind) {
+        case 'retained':
+          return readRetainedMcpSchemaInTx(
+            ctx.tx,
+            payload.workspaceId,
+            payload.catalogEntryId,
+            payload.schemaSnapshotId
+          );
+        case 'current': {
+          const row = readCurrentMcpSnapshotRowInTx(
+            ctx.tx,
+            payload.workspaceId,
+            payload.catalogEntryId,
+            payload.pinnedSchemaSnapshotId
+          );
+          return row
+            ? { schemaSnapshotId: row.snapshot_id, tools: readStoredMcpToolsV1(row) }
+            : null;
+        }
+        case 'admission':
+          return readMcpToolDefinitionAdmissionInTx(
+            ctx.tx,
+            payload.workspaceId,
+            payload.catalogEntryId
+          );
+        case 'turn': {
+          const bound = ctx.tx.get<{ schemaVersion: unknown; schema_snapshot_id: string }>(
+            `SELECT schema_version AS schemaVersion, schema_snapshot_id FROM capability_calls
+             WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+               AND launch_id = ? AND package_snapshot_id = ?
+               AND family = 'mcp' AND provider_ref = ?
+               AND operation IN ('mcp.list-tools', 'mcp.call-tool')
+               AND schema_snapshot_id IS NOT NULL
+             ORDER BY started_at, call_id LIMIT 1`,
+            payload.workspaceId,
+            payload.threadId,
+            payload.turnId,
+            payload.launchId,
+            payload.packageSnapshotId,
+            payload.catalogEntryId
+          );
+          if (!bound) return null;
+          readRetainedV1(bound, () => bound);
+          const row = readCurrentMcpSnapshotRowInTx(
+            ctx.tx,
+            payload.workspaceId,
+            payload.catalogEntryId,
+            bound.schema_snapshot_id
+          );
+          if (
+            !row ||
+            (payload.schemaPolicy === 'pinned' &&
+              row.snapshot_id !== payload.pinnedSchemaSnapshotId)
+          ) {
+            refuse('mcp_schema_snapshot_conflict', 'mcp-schema-drift');
+          }
+          return { schemaSnapshotId: row.snapshot_id, tools: readStoredMcpToolsV1(row) };
+        }
+        case 'exportable': {
+          const rows = ctx.tx.all<{
+            schemaVersion: unknown;
+            captured_at: string;
+            catalog_entry_id: string;
+            content_digest: string;
+            snapshot_id: string;
+            server_version: string | null;
+            source: 'aep' | 'live';
+            source_ref: string | null;
+            tools_json: string;
+            workspace_id: string;
+          }>(
+            `SELECT schema_version AS schemaVersion, snapshot_id, workspace_id, catalog_entry_id,
+                    source_ref, server_version, content_digest, tools_json, source, captured_at
+             FROM mcp_tool_schema_snapshots
+             WHERE workspace_id = ?
+             ORDER BY captured_at ASC, snapshot_id ASC`,
+            payload.workspaceId
+          );
+          return rows.map(
+            (row): ExportableMcpToolSchemaSnapshot => ({
+              capturedAt: row.captured_at,
+              catalogEntryId: row.catalog_entry_id,
+              contentDigest: row.content_digest,
+              schemaSnapshotId: row.snapshot_id,
+              serverVersion: row.server_version,
+              source: row.source,
+              sourceRef: row.source_ref,
+              tools: readStoredMcpToolsV1(row),
+              toolsJson: row.tools_json,
+              workspaceId: row.workspace_id,
+            })
+          );
+        }
+      }
+    },
+  },
+
+  subscriptionAuditCheck: {
+    kind: 'read',
+    op: 'gateway.subscription-audit.check',
+    families: ['core'],
+    validateInput: (payload: unknown): z.infer<typeof SubscriptionAuditCheckInputSchema> =>
+      SubscriptionAuditCheckInputSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as CodexResetAuditCheckResult,
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof SubscriptionAuditCheckInputSchema>
+    ): CodexResetAuditCheckResult => {
+      const prior =
+        ctx.tx.get<CodexResetAuditRow>(
+          `SELECT rowid AS sequence, request_id AS requestId, resource, action, outcome, error_code AS errorCode
+           FROM audit_events
+           WHERE request_id = ? AND action IN (${CODEX_RESET_ACTIONS.map(() => '?').join(',')})
+           ORDER BY rowid DESC LIMIT 1`,
+          payload.redeemRequestId,
+          ...CODEX_RESET_ACTIONS
+        ) ?? null;
+      const replaced = prior
+        ? ctx.tx.get(
+            `SELECT 1 FROM audit_events WHERE rowid > ? AND resource = ?
+             AND action IN ('provider_subscription.credential.store', 'provider_subscription.credential.rotate',
+               'provider_subscription.credential.revoke', 'provider_subscription.account.delete', 'provider_subscription.account.create')
+             LIMIT 1`,
+            prior.sequence,
+            payload.accountResource
+          ) !== undefined
+        : false;
+      const pending = ctx.tx.get<{ requestId: string }>(
+        `SELECT a.request_id AS requestId FROM audit_events a
+         WHERE a.action IN (${CODEX_RESET_ACTIONS.map(() => '?').join(',')})
+           AND substr(a.resource, 1, ?) = ? AND a.outcome = 'unknown'
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_events b
+             WHERE b.request_id = a.request_id AND b.action = a.action AND b.rowid > a.rowid
+           )
+         LIMIT 1`,
+        ...CODEX_RESET_ACTIONS,
+        payload.resetResourcePrefix.length,
+        payload.resetResourcePrefix
+      );
+      const previousWindowExists = payload.weeklyWindowSuffix
+        ? ctx.tx.get(
+            `SELECT 1 FROM audit_events
+             WHERE action = 'provider_subscription.reset.weekly'
+               AND substr(resource, 1, ?) = ?
+               AND substr(resource, -?) = ?
+             LIMIT 1`,
+            payload.resetResourcePrefix.length,
+            payload.resetResourcePrefix,
+            payload.weeklyWindowSuffix.length,
+            payload.weeklyWindowSuffix
+          ) !== undefined
+        : false;
+      return {
+        prior,
+        replaced,
+        pendingRequestId: pending?.requestId ?? null,
+        previousWindowExists,
+      };
+    },
+  },
+
+  capabilityCallWriteCache: {
+    kind: 'write',
+    op: 'gateway.capability-call.write-cache',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof CallWriteCacheInputSchema> =>
+      CallWriteCacheInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof CallWriteCacheInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly callId: string },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof CallWriteCacheInputSchema>) =>
+        payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallWriteCacheInputSchema>) => {
+      writeCapabilityCallCacheInTx(ctx.tx, {
+        callId: payload.callId,
+        runtimeCacheLineageRef: payload.runtimeCacheLineageRef,
+        summary: payload.summary,
+      });
+      return { callId: payload.callId };
+    },
+  },
+
+  workerRawOutputMutate: {
+    kind: 'write',
+    op: 'gateway.worker-raw-output.mutate',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof WorkerRawOutputMutateInputSchema> =>
+      WorkerRawOutputMutateInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof WorkerRawOutputMutateInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly callId: string;
+        readonly rawOutputBytes?: number;
+        readonly exhausted?: boolean;
+        readonly chargedBytes?: number;
+      },
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof WorkerRawOutputMutateInputSchema>
+      ) => payload.callId,
+      key: (result: { readonly callId: string }) => result.callId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof WorkerRawOutputMutateInputSchema>
+    ) => {
+      const scope = {
+        workspaceId: payload.workspaceId,
+        threadId: payload.threadId,
+        turnId: payload.turnId,
+      };
+      switch (payload.action) {
+        case 'initialize':
+          initializeWorkerRawOutputInTx(ctx.tx, payload.workspaceId, payload.callId);
+          return { callId: payload.callId };
+        case 'observe': {
+          const observed = observeWorkerRawOutputInTx(
+            ctx.tx,
+            scope,
+            payload.callId,
+            payload.positions
+          );
+          return { callId: payload.callId, ...observed };
+        }
+        case 'invalidate':
+          invalidateWorkerRawOutputInTx(ctx.tx, scope, payload.callId);
+          return { callId: payload.callId };
+        case 'settle':
+          settleWorkerRawOutputInTx(ctx.tx, scope, payload.callId, payload.complete);
+          return { callId: payload.callId };
+      }
+    },
+  },
+
+  workerRawOutputRead: {
+    kind: 'read',
+    op: 'gateway.worker-raw-output.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof WorkerRawOutputReadInputSchema> =>
+      WorkerRawOutputReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof WorkerRawOutputReadInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof WorkerRawOutputReadInputSchema>) => {
+      const scope = {
+        workspaceId: payload.workspaceId,
+        threadId: payload.threadId,
+        turnId: payload.turnId,
+      };
+      switch (payload.kind) {
+        case 'summary': {
+          const summary = readWorkerRawOutputInTx(ctx.tx, scope);
+          if (payload.requireAvailable && summary.exhausted) {
+            refuse('worker_raw_output_budget_exceeded', 'raw-output-budget');
+          }
+          return summary;
+        }
+        case 'admission-check': {
+          const summary = readWorkerRawOutputInTx(ctx.tx, scope);
+          if (summary.exhausted) {
+            refuse('worker_raw_output_budget_exceeded', 'raw-output-budget');
+          }
+          const rows = ctx.tx.all<{
+            schema_version: number;
+            call_id: string;
+            status: string;
+            error_code: string | null;
+          }>(
+            `SELECT schema_version, call_id, status, error_code
+             FROM capability_calls
+             WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+               AND service_ref = 'worker-inference-gateway' AND call_id <> ?
+               AND (status IN ('running', 'unknown') OR error_code = 'worker_raw_output_unavailable')`,
+            scope.workspaceId,
+            scope.threadId,
+            scope.turnId,
+            payload.excludeCallId
+          );
+          for (const row of rows) {
+            readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+          }
+          return {
+            ...summary,
+            previousCalls: rows.map((row) => ({
+              callId: row.call_id,
+              status: row.status,
+              errorCode: row.error_code,
+            })),
+          };
+        }
+        case 'final-status':
+          assertWorkerRawOutputFinalStatusInTx(ctx.tx, scope, payload.completion);
+          return { ok: true as const };
+      }
+    },
+  },
+
+  turnObservationInfoRead: {
+    kind: 'read',
+    op: 'gateway.turn-observation-info.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof TurnObservationInfoReadInputSchema> =>
+      TurnObservationInfoReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof TurnObservationInfoReadInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly reasoningEffort: ReasoningEffort | null;
+        readonly observationCutoff: ObservationTruncation | null;
+      },
+    handler: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof TurnObservationInfoReadInputSchema>
+    ) => {
+      const owner = { kind: 'workspace' as const, workspaceId: payload.workspaceId };
+      const turn = readTurnRow(ctx.tx, owner, payload.turnId);
+      if (!turn || turn.turn.threadId !== payload.threadId) {
+        refuse('recovery_required', 'turn-observation-missing');
+      }
+      const rawCutoff = turn.record.observationCutoff;
+      const parsedCutoff =
+        rawCutoff === undefined ? null : ObservationCutoffSchema.parse(rawCutoff).summary;
+      return {
+        reasoningEffort: (turn.stored.reasoningEffort ?? null) as ReasoningEffort | null,
+        observationCutoff: parsedCutoff,
+      };
+    },
+  },
+});
+
+const gatewayOps = gatewayStorageOperations.ops;
+
+async function resolveOwnerTarget(
+  owner: CapabilityLedgerOwner,
+  access: 'read' | 'write'
+): Promise<StorageDbTarget<'core' | 'workspace'>> {
+  return owner.scope === 'workspace'
+    ? workspaceTarget(owner.dataRoot, owner.workspaceId, { access })
+    : coreTarget(owner.dataRoot);
+}
+
+/** Off-Main wrapper for starting one capability call. */
+export async function startCapabilityCallOffMain(
+  owner: CapabilityLedgerOwner,
+  input: {
+    readonly callId?: string | undefined;
+    readonly context: GatewayCallContext | ServerGatewayCallContext;
+    readonly auditLineage?: CapabilityAuditLineage | undefined;
+    readonly systemPromptDigest?: string | undefined;
+    readonly initializeRaw?: boolean | undefined;
+    readonly now?: string | undefined;
+  }
+): Promise<StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  try {
+    const { value } = await getCoreStorageClient(owner.dataRoot).write(
+      target,
+      gatewayOps.capabilityCallStart,
+      {
+        scope: owner.scope,
+        ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+        callId: input.callId ?? allocateEntityId('cap'),
+        context: input.context as z.infer<typeof CallContextInputSchema>,
+        ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
+        ...(input.systemPromptDigest !== undefined
+          ? { systemPromptDigest: input.systemPromptDigest }
+          : {}),
+        ...(input.initializeRaw !== undefined ? { initializeRaw: input.initializeRaw } : {}),
+        ...(input.now !== undefined ? { now: input.now } : {}),
+      }
+    );
+    return value;
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for finishing one capability call (optionally with atomic usage + clearItem). */
+export async function finishCapabilityCallOffMain(
+  owner: CapabilityLedgerOwner,
+  input: {
+    readonly callId: string;
+    readonly status: z.infer<typeof TerminalStatusSchema>;
+    readonly errorCode?: string | null | undefined;
+    readonly upstreamHttpStatus?: number | undefined;
+    readonly refusedResultBytes?: number | undefined;
+    readonly deliveredKnowledgeAnswer?: string | undefined;
+    readonly auditLineage?: CapabilityAuditLineage | undefined;
+    readonly clearItem?: boolean | undefined;
+    readonly usage?: {
+      readonly call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>;
+      readonly records: readonly UsageMeasurementInput[];
+      readonly auditLineage?: CapabilityAuditLineage | undefined;
+      readonly now?: string | undefined;
+    };
+    readonly now?: string | undefined;
+  }
+): Promise<{ readonly callId: string; readonly usageIds: readonly string[] }> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  const { value } = await getCoreStorageClient(owner.dataRoot).write(
+    target,
+    gatewayOps.capabilityCallFinish,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      callId: input.callId,
+      status: input.status,
+      ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
+      ...(input.upstreamHttpStatus !== undefined
+        ? { upstreamHttpStatus: input.upstreamHttpStatus }
+        : {}),
+      ...(input.refusedResultBytes !== undefined
+        ? { refusedResultBytes: input.refusedResultBytes }
+        : {}),
+      ...(input.deliveredKnowledgeAnswer !== undefined
+        ? { deliveredKnowledgeAnswer: input.deliveredKnowledgeAnswer }
+        : {}),
+      ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
+      ...(input.clearItem !== undefined ? { clearItem: input.clearItem } : {}),
+      ...(input.usage !== undefined
+        ? {
+            usage: {
+              ...input.usage,
+              call: {
+                ...input.usage.call,
+                context: input.usage.call.context as z.infer<typeof CallContextInputSchema>,
+              },
+              records: [...input.usage.records],
+            },
+          }
+        : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    }
+  );
+  return value;
+}
+
+/** Off-Main wrapper for recording usage measurements linked to a started call. */
+export async function recordUsageOffMain(
+  owner: CapabilityLedgerOwner,
+  input: {
+    readonly call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>;
+    readonly records: readonly UsageMeasurementInput[];
+    readonly auditLineage?: CapabilityAuditLineage | undefined;
+    readonly now?: string | undefined;
+  }
+): Promise<string[]> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  const { value } = await getCoreStorageClient(owner.dataRoot).write(
+    target,
+    gatewayOps.usageRecord,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      call: {
+        ...input.call,
+        context: input.call.context as z.infer<typeof CallContextInputSchema>,
+      },
+      records: [...input.records],
+      ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    }
+  );
+  return value.usageIds;
+}
+
+/** Off-Main wrapper for stamping an MCP schema snapshot id on a running Workspace call. */
+export async function stampCapabilityCallSchemaSnapshotOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  callId: string,
+  schemaSnapshotId: string
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  await getCoreStorageClient(dataRoot).write(target, gatewayOps.capabilityCallStampSchema, {
+    workspaceId,
+    callId,
+    schemaSnapshotId,
+  });
+}
+
+/** Off-Main wrapper for stamping an LLM system-prompt digest on an existing eligible call. */
+export async function persistLlmCapabilityCallSystemPromptDigestOffMain(
+  owner: CapabilityLedgerOwner,
+  callId: string,
+  systemPromptDigest: string
+): Promise<void> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  await getCoreStorageClient(owner.dataRoot).write(
+    target,
+    gatewayOps.capabilityCallStampSystemPrompt,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      callId,
+      systemPromptDigest,
+    }
+  );
+}
+
+/** Off-Main wrapper for appending or settling one Gateway route lineage entry. */
+export async function writeGatewayRouteLineageOffMain(
+  owner: CapabilityLedgerOwner,
+  input: {
+    readonly callId: string;
+    readonly logicalModelId: string;
+    readonly entry: GatewayRouteLineageEntry;
+    readonly entryIndex?: number | undefined;
+  }
+): Promise<number> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  const { value } = await getCoreStorageClient(owner.dataRoot).write(
+    target,
+    gatewayOps.capabilityCallWriteRouteLineage,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      callId: input.callId,
+      logicalModelId: input.logicalModelId,
+      entry: input.entry,
+      ...(input.entryIndex !== undefined ? { entryIndex: input.entryIndex } : {}),
+    }
+  );
+  return value.entryIndex;
+}
+
+/** Off-Main wrapper for recovering non-terminal capability calls after restart. */
+export async function recoverRunningCapabilityCallsOffMain(
+  owner: CapabilityLedgerOwner,
+  now?: Date
+): Promise<number> {
+  const target = await resolveOwnerTarget(owner, 'write');
+  const { value } = await getCoreStorageClient(owner.dataRoot).write(
+    target,
+    gatewayOps.capabilityCallRecoverRunning,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      ...(now ? { now: now.toISOString() } : {}),
+    }
+  );
+  return value.recoveredCount;
+}
+
+/** Off-Main wrapper for listing capability calls (with optional caller-aware Thread visibility). */
+export async function listCapabilityCallsOffMain(
+  owner: CapabilityLedgerOwner,
+  options: {
+    readonly caller?: StorageCaller | undefined;
+    readonly selection?: 'all' | 'unsettled' | undefined;
+    readonly threadId?: string | undefined;
+    readonly turnId?: string | undefined;
+    readonly family?: CapabilityCallFamily | undefined;
+    readonly filterVisibleThreads?: boolean | undefined;
+  } = {}
+): Promise<CapabilityCallLedgerRecord[]> {
+  const target = await resolveOwnerTarget(owner, 'read');
+  return getCoreStorageClient(owner.dataRoot).read(target, gatewayOps.capabilityCallList, {
+    scope: owner.scope,
+    ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+    caller: options.caller ?? CORE_CALLER,
+    ...(options.selection !== undefined ? { selection: options.selection } : {}),
+    ...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+    ...(options.family !== undefined
+      ? { family: options.family as z.infer<typeof CapabilityFamilySchema> }
+      : {}),
+    ...(options.filterVisibleThreads !== undefined
+      ? { filterVisibleThreads: options.filterVisibleThreads }
+      : {}),
+  });
+}
+
+/** Off-Main wrapper for listing usage records (with optional caller-aware Thread visibility). */
+export async function listUsageRecordsOffMain(
+  owner: CapabilityLedgerOwner,
+  options: {
+    readonly caller?: StorageCaller | undefined;
+    readonly filterVisibleThreads?: boolean | undefined;
+  } = {}
+): Promise<(UsageRecord | ServerUsageRecord)[]> {
+  const target = await resolveOwnerTarget(owner, 'read');
+  return getCoreStorageClient(owner.dataRoot).read(target, gatewayOps.usageList, {
+    scope: owner.scope,
+    ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+    caller: options.caller ?? CORE_CALLER,
+    ...(options.filterVisibleThreads !== undefined
+      ? { filterVisibleThreads: options.filterVisibleThreads }
+      : {}),
+  });
+}
+
+/** Off-Main wrapper for reading bounded Turn environment facts (usage + fallback). */
+export async function readRecordedTurnEnvironmentOffMain(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+): Promise<RecordedTurnEnvironment> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnEnvironmentRead, input);
+}
+
+/** Off-Main wrapper for reading latest current-launch LLM usage. */
+export async function readLatestCurrentLaunchLlmUsageOffMain(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly threadId: string; readonly launchId: string }
+): Promise<CurrentLaunchLlmUsage | null> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.launchUsageLatest, input);
+}
+
+/** Off-Main wrapper for recording an observed live MCP tool schema snapshot. */
+export async function recordMcpToolSchemaSnapshotOffMain(
+  dataRoot: string,
+  input: z.infer<typeof McpSchemaRecordInputSchema>
+): Promise<string> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    gatewayOps.mcpSchemaRecord,
+    input
+  );
+  return value.schemaSnapshotId;
+}
+
+/** Off-Main wrapper for approving the current observed MCP definition candidate. */
+export async function approveMcpDefinitionOffMain(
+  dataRoot: string,
+  input: z.infer<typeof McpSchemaApproveInputSchema>
+): Promise<string> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    gatewayOps.mcpSchemaApprove,
+    input
+  );
+  return value.schemaSnapshotId;
+}
+
+/** Off-Main wrapper for importing exported MCP tool schema snapshots. */
+export async function importMcpToolSchemaSnapshotsOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  snapshots: readonly ExportableMcpToolSchemaSnapshot[]
+): Promise<number> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const { value } = await getCoreStorageClient(dataRoot).write(target, gatewayOps.mcpSchemaImport, {
+    workspaceId,
+    snapshots: [...snapshots],
+  });
+  return value.importedCount;
+}
+
+/** Off-Main wrapper for reading MCP tool schema snapshots across all read modes. */
+export async function readMcpToolSchemaSnapshotOffMain(
+  dataRoot: string,
+  input: z.infer<typeof McpSchemaReadInputSchema>
+): Promise<unknown> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.mcpSchemaRead, input);
+}
+
+/** Off-Main wrapper for checking Codex reset idempotency/pending audit state on Core DB. */
+export async function checkCodexResetAuditOffMain(
+  dataRoot: string,
+  input: z.infer<typeof SubscriptionAuditCheckInputSchema>
+): Promise<CodexResetAuditCheckResult> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    gatewayOps.subscriptionAuditCheck,
+    input
+  );
+}
+
+function rethrowRawOutputError(error: unknown): never {
+  const refusalCode =
+    error instanceof OperationError
+      ? error.code
+      : error instanceof ControlStoreWorkerError
+        ? error.domain?.code
+        : error instanceof StorageOperationRefusalError
+          ? error.code
+          : undefined;
+  if (refusalCode === 'worker_raw_output_budget_exceeded') {
+    throw new WorkerRawOutputBudgetExceededError({ cause: error });
+  }
+  if (refusalCode === 'worker_raw_output_pending') {
+    throw new WorkerRawOutputPendingError({ cause: error });
+  }
+  if (refusalCode === 'worker_raw_output_authority') {
+    throw new WorkerRawOutputAuthorityError({ cause: error });
+  }
+  throw error;
+}
+
+/** Off-Main wrapper for updating worker cache lineage fields on an existing capability call. */
+export async function writeCapabilityCallCacheOffMain(
+  dataRoot: string,
+  input: z.infer<typeof CallWriteCacheInputSchema>
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  await getCoreStorageClient(dataRoot).write(target, gatewayOps.capabilityCallWriteCache, input);
+}
+
+/** Off-Main wrapper for initializing raw-output accounting on a started Worker inference call. */
+export async function initializeWorkerRawOutputOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  callId: string
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'write' });
+  try {
+    await getCoreStorageClient(dataRoot).write(target, gatewayOps.workerRawOutputMutate, {
+      action: 'initialize',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      callId,
+    });
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for observing one or more raw-output source positions in one write tx. */
+export async function observeWorkerRawOutputOffMain(
+  dataRoot: string,
+  input: WorkerRawOutputScope & {
+    readonly callId: string;
+    readonly positions: readonly WorkerRawOutputPosition[];
+  }
+): Promise<{
+  readonly rawOutputBytes: number;
+  readonly exhausted: boolean;
+  readonly chargedBytes: number;
+}> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  try {
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      target,
+      gatewayOps.workerRawOutputMutate,
+      {
+        action: 'observe',
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        callId: input.callId,
+        positions: [...input.positions],
+      }
+    );
+    const observed = value as {
+      readonly rawOutputBytes?: number;
+      readonly exhausted?: boolean;
+      readonly chargedBytes?: number;
+    };
+    return {
+      rawOutputBytes: observed.rawOutputBytes ?? 0,
+      exhausted: observed.exhausted ?? false,
+      chargedBytes: observed.chargedBytes ?? 0,
+    };
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for marking a Worker raw-output proof unavailable. */
+export async function invalidateWorkerRawOutputOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  callId: string
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'write' });
+  try {
+    await getCoreStorageClient(dataRoot).write(target, gatewayOps.workerRawOutputMutate, {
+      action: 'invalidate',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      callId,
+    });
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for settling a pending Worker raw-output proof. */
+export async function settleWorkerRawOutputOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  callId: string,
+  complete: boolean
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'write' });
+  try {
+    await getCoreStorageClient(dataRoot).write(target, gatewayOps.workerRawOutputMutate, {
+      action: 'settle',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      callId,
+      complete,
+    });
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for reading Turn raw-output aggregate (and optionally enforcing budget). */
+export async function readWorkerRawOutputOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  options: { readonly requireAvailable?: boolean | undefined } = {}
+): Promise<{ readonly rawOutputBytes: number; readonly exhausted: boolean }> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'read' });
+  try {
+    return (await getCoreStorageClient(dataRoot).read(target, gatewayOps.workerRawOutputRead, {
+      kind: 'summary',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      ...(options.requireAvailable ? { requireAvailable: true } : {}),
+    })) as { readonly rawOutputBytes: number; readonly exhausted: boolean };
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for checking raw-output budget + prior inference calls before Worker dispatch. */
+export async function checkWorkerRawOutputAdmissionOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  excludeCallId: string
+): Promise<{
+  readonly rawOutputBytes: number;
+  readonly exhausted: boolean;
+  readonly previousCalls: readonly {
+    readonly callId: string;
+    readonly status: string;
+    readonly errorCode: string | null;
+  }[];
+}> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'read' });
+  try {
+    return (await getCoreStorageClient(dataRoot).read(target, gatewayOps.workerRawOutputRead, {
+      kind: 'admission-check',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      excludeCallId,
+    })) as {
+      readonly rawOutputBytes: number;
+      readonly exhausted: boolean;
+      readonly previousCalls: readonly {
+        readonly callId: string;
+        readonly status: string;
+        readonly errorCode: string | null;
+      }[];
+    };
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for verifying final raw-output coverage before Turn completion. */
+export async function assertWorkerRawOutputFinalStatusOffMain(
+  dataRoot: string,
+  scope: WorkerRawOutputScope,
+  completion: boolean
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'read' });
+  try {
+    await getCoreStorageClient(dataRoot).read(target, gatewayOps.workerRawOutputRead, {
+      kind: 'final-status',
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      completion,
+    });
+  } catch (error) {
+    rethrowRawOutputError(error);
+  }
+}
+
+/** Off-Main wrapper for reading Turn reasoningEffort and observationCutoff without Main SQLite. */
+export async function readTurnObservationInfoOffMain(
+  dataRoot: string,
+  input: z.infer<typeof TurnObservationInfoReadInputSchema>
+): Promise<{
+  readonly reasoningEffort: ReasoningEffort | null;
+  readonly observationCutoff: ObservationTruncation | null;
+}> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnObservationInfoRead, input);
+}
+
+/** Exported helper for workspace-import tests and portability checks. */
+export function capabilityCallWorkspaceId(call: CapabilityCallLedgerRecord): string {
+  return workspaceIdForOwner(call.owner);
+}

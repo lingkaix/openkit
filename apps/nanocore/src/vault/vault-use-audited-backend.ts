@@ -25,15 +25,19 @@ import {
   getVaultReferenceOffMain,
 } from './vault-storage.js';
 
-/** Database handle that can store vault use audit records. */
-type VaultUseAuditDb = CoreDb | WorkspaceDb;
+/** Structural owner that locates Vault use storage without holding a SQLite handle on Main. */
+export type VaultUseAuditOwner =
+  | CoreDb
+  | WorkspaceDb
+  | { readonly dataRoot: string; readonly scope?: 'core' }
+  | { readonly dataRoot: string; readonly scope: 'workspace'; readonly workspaceId: string };
 
 /** Input used to create one audited vault backend wrapper. */
 export interface CreateVaultUseAuditedBackendInput {
   /** Backend that owns secret material operations. */
   readonly backend: VaultBackend;
-  /** Scope-owning database that stores non-secret use records. */
-  readonly db: VaultUseAuditDb;
+  /** Scope-owning data root that stores non-secret use records off Main. */
+  readonly db: VaultUseAuditOwner;
   /** Scope that owns the use record. */
   readonly ownerScope: VaultUseOwnerScope;
   /** Workspace id when ownerScope is workspace. */
@@ -400,6 +404,8 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
  * @param db Database handle.
  * @returns Whether the handle owns a workspace database.
  */
-function isWorkspaceDb(db: VaultUseAuditDb): db is WorkspaceDb {
-  return 'scope' in db && db.scope === 'workspace';
+function isWorkspaceDb(
+  db: VaultUseAuditOwner
+): db is { readonly dataRoot: string; readonly scope: 'workspace'; readonly workspaceId: string } {
+  return 'scope' in db && db.scope === 'workspace' && typeof db.workspaceId === 'string';
 }

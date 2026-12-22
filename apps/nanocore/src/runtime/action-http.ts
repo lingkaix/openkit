@@ -351,8 +351,11 @@ function rejectEchoes(raw: string, envelope: unknown, sink: GatewaySink, signatu
 /** Bound even a transport that ignores cancellation. A late result cannot be released. */
 async function exchange(signal: AbortSignal, send: () => Promise<Response>) {
   signal.throwIfAborted();
-  const { promise, reject } = Promise.withResolvers<never>();
-  const abort = () => reject(signal.reason);
+  let rejectAbort!: (reason?: unknown) => void;
+  const promise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const abort = () => rejectAbort(signal.reason);
   signal.addEventListener('abort', abort, { once: true });
   try {
     return await Promise.race([send(), promise]);

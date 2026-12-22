@@ -324,6 +324,52 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 501,
     message: 'Requested Vault feature is disabled.',
   },
+
+  // Gateway
+  capability_call_not_found: {
+    status: 404,
+    message: 'Capability call not found.',
+  },
+  capability_call_conflict: {
+    status: 409,
+    message: 'Capability call conflicts with the stored record.',
+  },
+  usage_record_failed: {
+    status: 500,
+    message: 'Usage measurement could not be recorded.',
+  },
+  security_review_budget_exhausted: {
+    status: 429,
+    message: 'Security Review daily invocation budget is exhausted.',
+  },
+  mcp_schema_snapshot_not_found: {
+    status: 404,
+    message: 'MCP tool schema snapshot not found.',
+  },
+  mcp_schema_snapshot_conflict: {
+    status: 409,
+    message: 'MCP tool schema snapshot conflicts with the stored record.',
+  },
+  approval_preview_unavailable: {
+    status: 409,
+    message: 'The current MCP definition candidate is unavailable.',
+  },
+  server_work_unavailable: {
+    status: 503,
+    message: 'Server work storage is unavailable.',
+  },
+  worker_raw_output_authority: {
+    status: 503,
+    message: 'Worker raw output accounting requires recovery.',
+  },
+  worker_raw_output_budget_exceeded: {
+    status: 409,
+    message: 'The Worker raw model output budget is exhausted.',
+  },
+  worker_raw_output_pending: {
+    status: 409,
+    message: 'Worker inference is still settling.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */

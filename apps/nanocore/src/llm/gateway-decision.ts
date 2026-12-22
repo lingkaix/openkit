@@ -14,7 +14,6 @@ import type {
 import { admitModelRequest } from '../context/model-request-admission.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import type { ProviderCredentialUseContext } from '../providers/registry.js';
-import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
 import type { ResolvedLogicalModel } from './logical-models.js';
 import type { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
@@ -242,9 +241,11 @@ export async function requestGatewayDecision(
     const member = selected[0];
     if (!input.logicalModel.autoFailover && input.logicalModel.routes.indexOf(member) > 0)
       return failure('unavailable');
-    // As in the existing internal Gateway, retain an owned reader until the real
-    // Provider and native recording settle, even if the participant stops waiting.
-    const db = openAdmittedWorkspaceReadDb(workspaceDb.dataRoot, workspaceDb.workspaceId);
+    const db = {
+      scope: 'workspace' as const,
+      dataRoot: workspaceDb.dataRoot,
+      workspaceId: workspaceDb.workspaceId,
+    };
     const task = (async (): Promise<GatewayDecisionResult> => {
       let usageKnown = false;
       try {
@@ -333,8 +334,6 @@ export async function requestGatewayDecision(
         };
       } catch (error) {
         return failure(gatewayDecisionFailureCode(error, signal));
-      } finally {
-        db.sqlite.close();
       }
     })();
     return await awaitGatewayDecisionStage(() => task, signal);

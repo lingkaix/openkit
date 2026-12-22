@@ -90,7 +90,13 @@ export async function dispatchWorkerMcpDiscovery(input: {
     ).json();
   } else {
     const id = `discovery:${typeof input.protocolRequestId}:${input.protocolRequestId}`;
-    const reply = Promise.withResolvers<unknown>();
+    let resolveReply!: (value: unknown) => void;
+    let rejectReply!: (reason?: unknown) => void;
+    const replyPromise = new Promise<unknown>((resolve, reject) => {
+      resolveReply = resolve;
+      rejectReply = reject;
+    });
+    const reply = { promise: replyPromise, resolve: resolveReply, reject: rejectReply };
     const transport = new StreamableHTTPClientTransport(endpoint, {
       requestInit: { headers },
       // The SDK owns protocol headers, name encoding and response framing; the destination stays in process.

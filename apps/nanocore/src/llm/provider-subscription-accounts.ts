@@ -28,13 +28,13 @@ import {
   type SubscriptionProviderId,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
+import type { AuditEvent } from '@openkit/protocol';
 import { allocateEntityId, isEntityId, isRecord } from '@openkit/protocol';
-import { createDirectoryExclusive } from '@openkit/storage';
-import type { RecordServerAuditEventInput } from '../audit-events.js';
+import { createDirectoryExclusive, ensureCanonicalDirectory } from '@openkit/storage';
+import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
+import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-import type { CoreDb } from '../storage/db.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
-import { ensureCanonicalDirectory } from '../storage/workspace-file-records.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
   type VaultBackend,
@@ -44,10 +44,10 @@ import {
 import {
   advanceActiveVaultReferenceVersion,
   createVaultReferenceWithInsertEvidence,
-  getVaultReference,
   revokeVaultReference,
   type VaultReferenceRecord,
 } from '../vault/vault-references.js';
+import { getVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 
 import {
@@ -262,8 +262,8 @@ export interface ProviderSubscriptionPairHandle {
 
 /** Constructor input for the provider-subscription account manager. */
 interface ProviderSubscriptionAccountManagerInput {
-  /** Open server Core database that identifies the owning data root. */
-  readonly coreDb: CoreDb;
+  /** Server data-root owner (CoreDb satisfies this structurally). */
+  readonly coreDb: AuthorityDataRoot;
   /** Dynamic Vault backend getter resolved independently for every backend operation. */
   readonly vaultBackend: () => VaultBackend;
   /** Awaits the application-owned closure of any already exposed runtime credential bindings. */
@@ -483,10 +483,11 @@ export class ProviderSubscriptionAccountError extends Error {
 }
 
 /** Current command attribution; background credential lifecycle keeps its own available facts. */
-export type ProviderSubscriptionAuditContext = Pick<
-  RecordServerAuditEventInput,
-  'actor' | 'authentication' | 'requestId'
->;
+export interface ProviderSubscriptionAuditContext {
+  readonly actor?: AuditEvent['actor'] | undefined;
+  readonly authentication?: AuditEvent['authentication'] | undefined;
+  readonly requestId?: string | null | undefined;
+}
 
 /** Direct provider-subscription account, Vault credential, and pi-ai runtime owner. */
 export class ProviderSubscriptionAccountManager {
@@ -498,7 +499,7 @@ export class ProviderSubscriptionAccountManager {
     return this.credentialAudit.run(audit, operation);
   }
 
-  private readonly coreDb: CoreDb;
+  private readonly coreDb: AuthorityDataRoot;
 
   private readonly vaultBackend: () => VaultBackend;
 
@@ -549,7 +550,7 @@ export class ProviderSubscriptionAccountManager {
       pair,
       () =>
         this.withPairFence(pair, async () => {
-          const inspection = this.inspectPair(pair);
+          const inspection = await this.inspectPair(pair);
           if (inspection.kind !== 'absent') {
             throw accountExistsError();
           }
@@ -594,7 +595,9 @@ export class ProviderSubscriptionAccountManager {
       exactPair,
       () =>
         this.withPairFence(exactPair, async () => {
-          const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(exactPair));
+          const inspection = this.requireExistingOrdinaryInspection(
+            await this.inspectPair(exactPair)
+          );
           const record = inspection.record;
           const updated: ProviderSubscriptionAccountRecord = {
             ...record,
@@ -627,7 +630,9 @@ export class ProviderSubscriptionAccountManager {
       exactPair,
       () =>
         this.withPairFence(exactPair, async () => {
-          const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(exactPair));
+          const inspection = this.requireExistingOrdinaryInspection(
+            await this.inspectPair(exactPair)
+          );
           const updated = {
             ...inspection.record,
             ...settings,
@@ -693,7 +698,8 @@ export class ProviderSubscriptionAccountManager {
     const useCredits = await this.withPairFence(
       exactPair,
       async () =>
-        this.requireExistingOrdinaryInspection(this.inspectPair(exactPair)).record.codexUseCredits
+        this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair)).record
+          .codexUseCredits
     );
     if (useCredits === true) return true;
     const { quota } = await this.getCodexQuota(exactPair, signal);
@@ -718,7 +724,7 @@ export class ProviderSubscriptionAccountManager {
     if (!UUID_V4_PATTERN.test(redeemRequestId)) throw codexRequestError();
     return this.withPairFence(exactPair, async () => {
       options.signal?.throwIfAborted();
-      const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(exactPair));
+      const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
       if (inspection.kind !== 'live') throw providerUnavailableError();
       if (
         options.expectedVersion !== undefined &&
@@ -729,31 +735,18 @@ export class ProviderSubscriptionAccountManager {
       const record = inspection.record;
       // Valid slot IDs contain underscores; use literal SQL prefix/suffix comparisons, not LIKE.
       const prefix = codexResetResourcePrefix(exactPair);
-      const prior = this.coreDb.sqlite
-        .prepare(`SELECT rowid AS sequence, request_id AS requestId, resource, action, outcome, error_code AS errorCode FROM audit_events
-        WHERE request_id = ? AND action IN (${CODEX_RESET_ACTIONS.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT 1`)
-        .get(redeemRequestId, ...CODEX_RESET_ACTIONS) as CodexResetAuditRow | undefined;
+      const accountResource = `provider-subscription:${exactPair.subscriptionProviderId}:${exactPair.accountSlotId}`;
+      const auditCheck = await checkCodexResetAuditOffMain(this.coreDb.dataRoot, {
+        redeemRequestId,
+        resetResourcePrefix: prefix,
+        accountResource,
+      });
+      const prior = (auditCheck.prior ?? undefined) as CodexResetAuditRow | undefined;
       if (prior && !prior.resource.startsWith(prefix)) throw codexRequestError();
       if (prior && prior.outcome !== 'unknown') return resetAuditResult(exactPair, prior);
-      if (prior) {
-        // A later account/credential lifecycle cannot borrow the previous effect's retry identity.
-        const replaced = this.coreDb.sqlite
-          .prepare(`SELECT 1 FROM audit_events WHERE rowid > ? AND resource = ?
-          AND action IN ('provider_subscription.credential.store', 'provider_subscription.credential.rotate',
-            'provider_subscription.credential.revoke', 'provider_subscription.account.delete', 'provider_subscription.account.create') LIMIT 1`)
-          .get(
-            prior.sequence,
-            `provider-subscription:${exactPair.subscriptionProviderId}:${exactPair.accountSlotId}`
-          );
-        if (replaced) throw resetConflictError();
-      }
-      const pending = this.coreDb.sqlite
-        .prepare(`SELECT a.request_id AS requestId FROM audit_events a
-        WHERE a.action IN (${CODEX_RESET_ACTIONS.map(() => '?').join(',')}) AND substr(a.resource, 1, ?) = ? AND a.outcome = 'unknown'
-          AND NOT EXISTS (SELECT 1 FROM audit_events b WHERE b.request_id = a.request_id AND b.action = a.action AND b.rowid > a.rowid)
-        LIMIT 1`)
-        .get(...CODEX_RESET_ACTIONS, prefix.length, prefix) as { requestId: string } | undefined;
-      if (pending && pending.requestId !== redeemRequestId) throw resetConflictError();
+      if (prior && auditCheck.replaced) throw resetConflictError();
+      if (auditCheck.pendingRequestId && auditCheck.pendingRequestId !== redeemRequestId)
+        throw resetConflictError();
       const credential = await this.resolveCredential(inspection.entry.referenceId);
       if (typeof credential.accountId !== 'string' || !credential.accountId)
         throw providerUnavailableError();
@@ -779,18 +772,14 @@ export class ProviderSubscriptionAccountManager {
           if (record.codexAutoUseWeeklyReset === false || !weekly)
             return { ...exactPair, redeemRequestId, outcome: 'no_credit' };
           const suffix = `:${encodeURIComponent(weekly.resetsAt)}`;
-          const previousWindow = this.coreDb.sqlite
-            .prepare(
-              `SELECT 1 FROM audit_events WHERE action = ? AND substr(resource, 1, ?) = ? AND substr(resource, -?) = ? LIMIT 1`
-            )
-            .get(
-              'provider_subscription.reset.weekly',
-              prefix.length,
-              prefix,
-              suffix.length,
-              suffix
-            );
-          if (previousWindow) return { ...exactPair, redeemRequestId, outcome: 'no_credit' };
+          const weeklyCheck = await checkCodexResetAuditOffMain(this.coreDb.dataRoot, {
+            redeemRequestId,
+            resetResourcePrefix: prefix,
+            accountResource,
+            weeklyWindowSuffix: suffix,
+          });
+          if (weeklyCheck.previousWindowExists)
+            return { ...exactPair, redeemRequestId, outcome: 'no_credit' };
         }
         const credits = [...(quota.resetCredits?.available ?? [])].sort(
           (a, b) =>
@@ -907,8 +896,12 @@ export class ProviderSubscriptionAccountManager {
     result?: CodexAccountResetResult
   ): Promise<void> {
     const timestamp = new Date(this.canonicalNow());
+    const storedAudit = this.credentialAudit.getStore();
     await recordVaultAuditEvent({
-      ...this.credentialAudit.getStore(),
+      ...(storedAudit?.actor !== undefined ? { actor: storedAudit.actor } : {}),
+      ...(storedAudit?.authentication !== undefined
+        ? { authentication: storedAudit.authentication }
+        : {}),
       coreDb: this.coreDb,
       requestId: redeemRequestId,
       resource,
@@ -947,7 +940,7 @@ export class ProviderSubscriptionAccountManager {
         let settledLogin: PairLoginState | null = null;
         for (;;) {
           const pendingLogin = await this.withPairFence(exactPair, async () => {
-            let inspection = this.inspectPair(exactPair, true);
+            let inspection = await this.inspectPair(exactPair, true);
             if (inspection.kind === 'absent') throw accountNotFoundError();
             const state = this.handles.get(pairKey(exactPair));
             if (state?.login) {
@@ -960,7 +953,7 @@ export class ProviderSubscriptionAccountManager {
             }
             if (inspection.kind !== 'unbound') {
               await this.removeCredential(exactPair, inspection, true);
-              inspection = this.inspectPair(exactPair);
+              inspection = await this.inspectPair(exactPair);
             }
             if (inspection.kind !== 'unbound') throw persistenceError();
             this.removeAccount(inspection.record);
@@ -1008,7 +1001,7 @@ export class ProviderSubscriptionAccountManager {
       const accounts: ProviderSubscriptionAccountSnapshot[] = [];
       for (const accountSlotId of [...slots].sort()) {
         const pair = { accountSlotId, subscriptionProviderId: providerId };
-        const inspection = this.classifyPair(
+        const inspection = await this.classifyPair(
           pair,
           recordsBySlot.get(accountSlotId) ?? null,
           inventory
@@ -1037,10 +1030,21 @@ export class ProviderSubscriptionAccountManager {
     try {
       if (this.currentBackend().health().state !== 'available')
         return 'subscription_vault_unavailable';
-      const inspection = this.inspectPair(exactPair);
-      if (inspection.kind === 'absent') return 'subscription_account_absent';
-      if (inspection.kind === 'unbound') return 'subscription_account_logged_out';
-      if (inspection.kind !== 'live') throw persistenceError();
+      const record = this.readAccount(exactPair);
+      const entries = this.listInventory().filter((entry) =>
+        samePair(entry.providerSubscriptionAccount, exactPair)
+      );
+      const live = entries.filter((entry) => !entry.revoked);
+      if (!record) {
+        if (live.length > 0) throw persistenceError();
+        return 'subscription_account_absent';
+      }
+      if (!record.vaultReferenceId) {
+        if (live.length > 0) throw persistenceError();
+        return 'subscription_account_logged_out';
+      }
+      const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
+      if (currentLive.length !== 1 || live.length !== 1) throw persistenceError();
       return null;
     } catch (error) {
       const normalized = normalizeAccountError(error);
@@ -1220,7 +1224,7 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionAccountLifecycleSnapshot> {
     const exactPair = this.requirePair(pair);
     const admitted = await this.withPairFence(exactPair, async () => {
-      this.requireExistingOrdinaryInspection(this.inspectPair(exactPair));
+      this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
       const state = this.pairHandleInsideFence(exactPair);
       const login = state.login;
       if (!login) {
@@ -1315,7 +1319,7 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionAccountLifecycleSnapshot> {
     const exactPair = this.requirePair(pair);
     const admitted = await this.withPairFence(exactPair, async () => {
-      const inspection = this.inspectPair(exactPair, true);
+      const inspection = await this.inspectPair(exactPair, true);
       if (inspection.kind === 'absent') {
         throw accountNotFoundError();
       }
@@ -1338,7 +1342,7 @@ export class ProviderSubscriptionAccountManager {
         if (admitted.state.login && admitted.state.login !== admitted.login) {
           throw persistenceError();
         }
-        const inspection = this.inspectPair(exactPair, true);
+        const inspection = await this.inspectPair(exactPair, true);
         if (inspection.kind === 'absent') throw accountNotFoundError();
         if (inspection.kind === 'live' || inspection.kind === 'unbound') return undefined;
 
@@ -1464,7 +1468,7 @@ export class ProviderSubscriptionAccountManager {
         state.removalPending += 1;
         return this.withPairFence(pair, async () => {
           this.requireActiveHandle(state);
-          const inspection = this.inspectPair(pair, true);
+          const inspection = await this.inspectPair(pair, true);
           if (
             inspection.kind === 'absent' ||
             inspection.kind === 'unpublished' ||
@@ -1496,7 +1500,7 @@ export class ProviderSubscriptionAccountManager {
           this.requireActiveHandle(state);
           const record = this.readAccount(pair);
           const inventory = this.listInventory();
-          const inspection = this.classifyPair(pair, record, inventory);
+          const inspection = await this.classifyPair(pair, record, inventory);
           if (inspection.kind !== 'live' && inspection.kind !== 'unbound') {
             throw persistenceError();
           }
@@ -1505,7 +1509,7 @@ export class ProviderSubscriptionAccountManager {
             const candidate = entry.providerSubscriptionAccount;
             if (candidate && !inspected.has(pairKey(candidate))) {
               inspected.add(pairKey(candidate));
-              const candidateInspection = this.classifyPair(
+              const candidateInspection = await this.classifyPair(
                 candidate,
                 this.readAccount(candidate),
                 inventory
@@ -1531,7 +1535,7 @@ export class ProviderSubscriptionAccountManager {
             throw persistenceError();
           }
 
-          const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(pair));
+          const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
           const current =
             inspection.kind === 'live'
               ? versionedCredential(
@@ -1647,7 +1651,7 @@ export class ProviderSubscriptionAccountManager {
         this.requireHandleProvider(state, pair, providerId);
         return this.withPairFence(pair, async () => {
           this.requireActiveHandle(state);
-          const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(pair));
+          const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
           return inspection.kind === 'live'
             ? versionedCredential(
                 await this.resolveCredential(inspection.entry.referenceId),
@@ -1706,9 +1710,9 @@ export class ProviderSubscriptionAccountManager {
       },
     });
     /** Reads material identity under the existing fence and drops superseded observations. */
-    const currentVersion = (): string | undefined => {
+    const currentVersion = async (): Promise<string | undefined> => {
       this.requireActiveHandle(state);
-      const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(pair));
+      const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
       const version =
         inspection.kind === 'live'
           ? `${inspection.entry.referenceId}:${inspection.entry.currentVersion}`
@@ -1740,8 +1744,8 @@ export class ProviderSubscriptionAccountManager {
                 [presentedInferenceAuth]?: SubscriptionInferenceAuth;
               }
             )[presentedInferenceAuth];
-            if (!proof || currentVersion() !== proof.version) return undefined;
-            const inspection = this.inspectPair(pair);
+            if (!proof || (await currentVersion()) !== proof.version) return undefined;
+            const inspection = await this.inspectPair(pair);
             if (inspection.kind !== 'live') return undefined;
             const credential = await this.resolveCredential(inspection.entry.referenceId);
             if (credential.access !== resolved.auth.apiKey) return undefined;
@@ -1789,7 +1793,7 @@ export class ProviderSubscriptionAccountManager {
           await this.withPairFence(pair, async () => {
             if (
               signal?.aborted ||
-              currentVersion() !== presented.version ||
+              (await currentVersion()) !== presented.version ||
               (rejected && Date.now() >= absoluteDeadline!)
             )
               return;
@@ -1821,7 +1825,7 @@ export class ProviderSubscriptionAccountManager {
       getObservation: async () => {
         try {
           return await this.withPairFence(pair, async () => {
-            currentVersion();
+            await currentVersion();
             if (!state.observation) return undefined;
             const { version: _version, ...observation } = state.observation;
             return structuredClone(observation);
@@ -1839,7 +1843,8 @@ export class ProviderSubscriptionAccountManager {
         if (signal?.aborted || (!accepted && availability !== 'available')) return;
         try {
           await this.withPairFence(pair, async () => {
-            if (signal?.aborted || currentVersion() !== version || !state.observation) return;
+            if (signal?.aborted || (await currentVersion()) !== version || !state.observation)
+              return;
             const accessRejected = accepted ? undefined : state.observation.accessRejected;
             const quotaExhausted =
               availability === 'available' ? undefined : state.observation.quotaExhausted;
@@ -1906,7 +1911,7 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     allowUnpublished = false
   ): Promise<ProviderSubscriptionAccountSnapshot> {
-    const classified = this.inspectPair(pair, allowUnpublished);
+    const classified = await this.inspectPair(pair, allowUnpublished);
     if (allowUnpublished && classified.kind === 'unpublished') {
       return this.accountSnapshot(classified);
     }
@@ -2014,11 +2019,11 @@ export class ProviderSubscriptionAccountManager {
    * @param allowRemovalState Whether the caller can inspect residue without using its material.
    * @returns Valid pair classification.
    */
-  private inspectPair(
+  private async inspectPair(
     pair: ProviderSubscriptionAccountPair,
     allowRemovalState = false
-  ): PairInspection {
-    const inspection = this.classifyPair(pair, this.readAccount(pair), this.listInventory());
+  ): Promise<PairInspection> {
+    const inspection = await this.classifyPair(pair, this.readAccount(pair), this.listInventory());
     if (
       !allowRemovalState &&
       inspection.kind !== 'absent' &&
@@ -2038,11 +2043,11 @@ export class ProviderSubscriptionAccountManager {
    * @param inventory Whole backend non-secret inventory.
    * @returns Valid pair classification.
    */
-  private classifyPair(
+  private async classifyPair(
     pair: ProviderSubscriptionAccountPair,
     record: ProviderSubscriptionAccountRecord | null,
     inventory: readonly VaultReferenceInventoryEntry[]
-  ): PairInspection {
+  ): Promise<PairInspection> {
     const entries = inventory.filter((entry) => samePair(entry.providerSubscriptionAccount, pair));
     const live = entries.filter((entry) => !entry.revoked);
     const revoked = entries.filter((entry) => entry.revoked);
@@ -2051,7 +2056,7 @@ export class ProviderSubscriptionAccountManager {
       if (live.length > 0) {
         throw persistenceError();
       }
-      this.assertCompletedHistory(revoked);
+      await this.assertCompletedHistory(revoked);
       return { kind: 'absent' };
     }
 
@@ -2062,14 +2067,14 @@ export class ProviderSubscriptionAccountManager {
     const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
     const currentRevoked = revoked.filter((entry) => entry.referenceId === record.vaultReferenceId);
     const history = revoked.filter((entry) => entry.referenceId !== record.vaultReferenceId);
-    this.assertCompletedHistory(history);
+    await this.assertCompletedHistory(history);
 
     if (currentLive.length === 1 && live.length === 1 && currentRevoked.length === 0) {
       const entry = currentLive[0];
       if (!entry) {
         throw persistenceError();
       }
-      const coreReference = this.requireExactCoreReference(entry.referenceId);
+      const coreReference = await this.requireExactCoreReference(entry.referenceId);
       if (
         coreReference.status !== 'active' ||
         coreReference.currentVersion < 1 ||
@@ -2085,7 +2090,7 @@ export class ProviderSubscriptionAccountManager {
       if (!entry) {
         throw persistenceError();
       }
-      const coreReference = this.requireExactCoreReference(entry.referenceId);
+      const coreReference = await this.requireExactCoreReference(entry.referenceId);
       if (
         !['active', 'revoked'].includes(coreReference.status) ||
         coreReference.currentVersion !== entry.currentVersion
@@ -2104,7 +2109,11 @@ export class ProviderSubscriptionAccountManager {
     const referenceId = record.vaultReferenceId;
     if (live.length === 0 && !inventory.some((entry) => entry.referenceId === referenceId)) {
       this.assertNoCompetingBinding(pair, referenceId);
-      const coreReference = getVaultReference(this.coreDb, referenceId);
+      const coreReference = await getVaultReferenceOffMain(
+        this.coreDb.dataRoot,
+        { ownerScope: 'server' },
+        referenceId
+      );
       if (
         coreReference &&
         (!isExactCoreReference(coreReference, referenceId) ||
@@ -2120,16 +2129,16 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /** Joins an unbound account to completed history and at most one unpublished first version. */
-  private classifyUnboundPair(
+  private async classifyUnboundPair(
     record: ProviderSubscriptionAccountRecord,
     entries: readonly VaultReferenceInventoryEntry[],
     inventory: readonly VaultReferenceInventoryEntry[]
-  ): Extract<PairInspection, { kind: 'unbound' | 'unpublished' }> {
+  ): Promise<Extract<PairInspection, { kind: 'unbound' | 'unpublished' }>> {
     let unpublished: Extract<PairInspection, { kind: 'unpublished' }> | undefined;
     const ids = new Set<string>();
     for (const entry of entries) {
       const { referenceId } = entry;
-      const coreReference = this.requireExactCoreReference(referenceId);
+      const coreReference = await this.requireExactCoreReference(referenceId);
       if (ids.has(referenceId) || coreReference.currentVersion !== entry.currentVersion) {
         throw persistenceError();
       }
@@ -2170,14 +2179,16 @@ export class ProviderSubscriptionAccountManager {
    *
    * @param entries Completed backend tombstone candidates.
    */
-  private assertCompletedHistory(entries: readonly VaultReferenceInventoryEntry[]): void {
+  private async assertCompletedHistory(
+    entries: readonly VaultReferenceInventoryEntry[]
+  ): Promise<void> {
     const ids = new Set<string>();
     for (const entry of entries) {
       if (ids.has(entry.referenceId)) {
         throw persistenceError();
       }
       ids.add(entry.referenceId);
-      const coreReference = this.requireExactCoreReference(entry.referenceId);
+      const coreReference = await this.requireExactCoreReference(entry.referenceId);
       if (
         coreReference.status !== 'revoked' ||
         coreReference.currentVersion !== entry.currentVersion
@@ -2193,8 +2204,12 @@ export class ProviderSubscriptionAccountManager {
    * @param referenceId Internal Vault reference id.
    * @returns Exact Core reference row.
    */
-  private requireExactCoreReference(referenceId: string): VaultReferenceRecord {
-    const reference = getVaultReference(this.coreDb, referenceId);
+  private async requireExactCoreReference(referenceId: string): Promise<VaultReferenceRecord> {
+    const reference = await getVaultReferenceOffMain(
+      this.coreDb.dataRoot,
+      { ownerScope: 'server' },
+      referenceId
+    );
     if (!reference || !isExactCoreReference(reference, referenceId)) {
       throw persistenceError();
     }
@@ -2641,8 +2656,13 @@ export class ProviderSubscriptionAccountManager {
     audit?: ProviderSubscriptionAuditContext
   ): Promise<void> {
     const timestamp = new Date(this.canonicalNow());
+    const auditContext = audit ?? this.credentialAudit.getStore();
     await recordVaultAuditEvent({
-      ...(audit ?? this.credentialAudit.getStore()),
+      ...(auditContext?.actor !== undefined ? { actor: auditContext.actor } : {}),
+      ...(auditContext?.authentication !== undefined
+        ? { authentication: auditContext.authentication }
+        : {}),
+      ...(auditContext?.requestId !== undefined ? { requestId: auditContext.requestId } : {}),
       action,
       category: 'system',
       coreDb: this.coreDb,
@@ -2911,11 +2931,6 @@ const CODEX_SETTING_KEYS = [
   'codexUseCredits',
 ] as const;
 const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const CODEX_RESET_ACTIONS = [
-  'provider_subscription.reset.manual',
-  'provider_subscription.reset.weekly',
-  'provider_subscription.reset.expiring',
-] as const;
 
 /** Only existing Audit columns carry reset identity; no parallel reset store exists. */
 interface CodexResetAuditRow {

@@ -237,8 +237,8 @@ interface PermissionDecisionRow {
 
 /** Input for recording one LLM gateway policy decision. */
 export interface RecordGatewayPolicyDecisionInput {
-  /** Server-scope database handle. */
-  coreDb: CoreDb;
+  /** Server-scope data root handle. */
+  coreDb: Pick<CoreDb, 'dataRoot'>;
   /** Actual native-assigned call, when Gateway admission opened one. */
   capabilityCallId?: string;
   /** Gateway action evaluated. */

@@ -2334,12 +2334,8 @@
         "apps/nanocore/src/runtime/worker-mcp-discovery.ts",
         "apps/nanocore/src/runtime/worker-mcp-gateway.ts",
         "apps/nanocore/src/runtime/worker-raw-output.ts",
-        "apps/nanocore/src/storage/control-store-capability.ts",
-        "apps/nanocore/src/storage/control-store-worker-repair.ts",
-        "apps/nanocore/src/storage/repair-kernel-codecs.ts",
         "apps/nanocore/src/storage/schema/capability-usage-ledger.ts",
         "apps/nanocore/src/storage/schema/mcp-tool-schema-snapshots.ts",
-        "apps/nanocore/src/storage/server-work-call.ts",
         "packages/models-dev-catalog/**",
         "apps/nanocore/src/storage-operations/gateway.ts"
       ],
@@ -2361,23 +2357,13 @@
         },
         {
           "id": "P48",
-          "path": "apps/nanocore/src/capability/usage-ledger-native.ts",
-          "exports": ["findCapabilityCallById"]
+          "path": "apps/nanocore/src/capability/gateway-storage.ts",
+          "exports": ["findCapabilityCallByIdInTx"]
         },
         {
           "id": "P135",
           "path": "apps/nanocore/src/runtime/worker-control-gateway.ts",
           "exports": ["WorkerBindingProof", "WorkerControlLineage", "projectWorkerBinding"]
-        },
-        {
-          "id": "P143",
-          "path": "apps/nanocore/src/storage/control-store-capability.ts",
-          "exports": ["applyControlUserPolicyCommand"]
-        },
-        {
-          "id": "P157",
-          "path": "apps/nanocore/src/storage/server-work-call.ts",
-          "exports": ["readServerCallUsageIds", "serverWorkLedgerQueries"]
         },
         {
           "id": "P199",

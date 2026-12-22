@@ -8,6 +8,7 @@ import {
   startCapabilityCall,
   writeGatewayRouteLineage,
 } from './capability/usage-ledger.js';
+import type { RuntimeConfigManager } from './config/runtime-config.js';
 import {
   decodeTranscriptionAudio,
   postAudioTranscription,
@@ -25,33 +26,34 @@ import {
   resolveTranscriptionRoute,
 } from './llm/logical-models.js';
 import type { PiAiFailureKind } from './llm/pi-ai-failure.js';
+import type { ProviderSubscriptionAccountManager } from './llm/provider-subscription-accounts.js';
 import { LOCAL_SPEECH_ATTEMPT_TIMEOUT_MS } from './local-ai/supervisor.js';
 import { probeLocalSupply } from './local-ai/supply.js';
-import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
+import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
+import type { ProviderCredentialConfigured } from './providers/registry.js';
+
+/** Dependencies for `composer.transcribe` off Main. */
+export interface ComposerOperationDependencies {
+  readonly dataRoot?: string | undefined;
+  readonly resolveGatewayProvider?: RegistryGatewayProviderResolver | undefined;
+  readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
+  readonly providerCredentialConfigured?: ProviderCredentialConfigured | undefined;
+  readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager | undefined;
+}
 
 /** Admits one transcription through the existing Gateway credential and usage owners. */
 export function createComposerOperationImplementations(
-  dependencies: Pick<
-    OperationInvocationDependencies,
-    | 'repositoryWorkspaceDb'
-    | 'resolveGatewayProvider'
-    | 'runtimeConfigManager'
-    | 'providerCredentialConfigured'
-    | 'providerSubscriptionAccountManager'
-  >
+  dependencies: ComposerOperationDependencies
 ): FamilyImplementations<typeof COMPOSER_OPERATION_DEFINITIONS> {
   return {
     'composer.transcribe': async (input, context) => {
       const audio = decodeTranscriptionAudio(input.audio);
       const actor = publicOperationActor(context);
       const snapshot = dependencies.runtimeConfigManager?.current();
-      if (
-        !snapshot ||
-        !dependencies.repositoryWorkspaceDb ||
-        !dependencies.resolveGatewayProvider
-      ) {
+      const dataRoot = dependencies.dataRoot;
+      if (!snapshot || !dataRoot || !dependencies.resolveGatewayProvider) {
         throw new OperationError('transcription_unavailable', 'Transcription is unavailable.', 503);
       }
       const resolveChain = () =>
@@ -63,7 +65,11 @@ export function createComposerOperationImplementations(
           false
         );
       const initial = requireTranscriptionChain(resolveChain());
-      const workspaceDb = dependencies.repositoryWorkspaceDb(input.workspaceId);
+      const workspaceDb = {
+        scope: 'workspace' as const,
+        dataRoot,
+        workspaceId: input.workspaceId,
+      };
       let callId: string | undefined;
       let settled = false;
       const callerSignal = context.signal ?? new AbortController().signal;
@@ -234,7 +240,6 @@ export function createComposerOperationImplementations(
         });
       } finally {
         audio.fill(0);
-        workspaceDb.sqlite.close();
       }
     },
   };
@@ -272,7 +277,7 @@ function requireTranscriptionChain(
 
 /** Rechecks the live Gateway switch while every attempt uses the admitted route and registry. */
 function assertTranscriptionAvailable(
-  dependencies: Pick<OperationInvocationDependencies, 'runtimeConfigManager'>
+  dependencies: Pick<ComposerOperationDependencies, 'runtimeConfigManager'>
 ): void {
   const gateway = dependencies.runtimeConfigManager?.current().gatewayConfig;
   if (!gateway)

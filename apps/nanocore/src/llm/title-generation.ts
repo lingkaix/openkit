@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import type { GatewayConfig } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
-import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
+import {
+  type CapabilityLedgerOwner,
+  finishCapabilityCall,
+  startCapabilityCall,
+} from '../capability/usage-ledger.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
 import { admitModelRequest } from '../context/model-request-admission.js';
-import type { FsStore } from '../lib/store.js';
 import { trackLocalTitleAbort } from '../local-ai/title-abort.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
+import { getThread, workspaceHistory } from '../runtime/work-history.js';
+import { updateThread } from '../runtime/work-history-writes.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { WorkspaceDb } from '../storage/db.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
 import { resolveLogicalModel } from './logical-models.js';
@@ -59,12 +64,12 @@ export type TitleCompletion = (
 
 /** Owners a fresh create uses to run one title call. */
 export interface TitleGenerationRuntime {
+  readonly dataRoot: string;
   runtimeConfig(): {
     openKitConfig?: Pick<OpenKitConfig, 'security'> | undefined;
     gatewayConfig: GatewayConfig;
     providerRegistry: Parameters<typeof resolveLogicalModel>[1];
   };
-  repositoryWorkspaceDb(workspaceId: string): WorkspaceDb;
   dispatcher: Pick<LLMGatewayProviderDispatcher, 'createChatCompletion'>;
   resolveGatewayProvider: RegistryGatewayProviderResolver;
   providerSubscriptionAccountManager?: NonNullable<
@@ -75,7 +80,7 @@ export interface TitleGenerationRuntime {
 
 /** Facts captured when the thread was created. */
 export interface FreshThreadTitle {
-  readonly store: FsStore;
+  readonly dataRoot?: string | undefined;
   readonly workspaceId: string;
   readonly threadId: string;
   readonly initialName: string;
@@ -151,7 +156,12 @@ export async function generateThreadTitle(input: FreshThreadTitle): Promise<void
   const deadline = AbortSignal.timeout(TITLE_DEADLINE_MS);
   const caller = new AbortController();
   const signal = AbortSignal.any([deadline, caller.signal]);
-  const workspaceDb = runtime.repositoryWorkspaceDb(input.workspaceId);
+  const dataRoot = input.dataRoot ?? runtime.dataRoot;
+  const workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }> = {
+    scope: 'workspace',
+    dataRoot,
+    workspaceId: input.workspaceId,
+  };
   let callId: string | undefined;
   let finished = false;
   let executionStarted = false;
@@ -261,14 +271,12 @@ export async function generateThreadTitle(input: FreshThreadTitle): Promise<void
     const content = response.choices[0]?.message.content ?? '';
     const title = sanitizeTitle(typeof content === 'string' ? content : '');
     if (title) {
+      const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
       try {
-        await input.store.updateThread(
-          input.workspaceId,
-          input.threadId,
-          { name: title },
-          undefined,
-          { status: 'active', name: input.initialName }
-        );
+        const current = await getThread(history, input.threadId);
+        if (current.status === 'active' && current.name === input.initialName) {
+          await updateThread(history, input.threadId, { name: title });
+        }
       } catch (error) {
         if (
           error instanceof ControlStoreWorkerError &&
@@ -276,17 +284,9 @@ export async function generateThreadTitle(input: FreshThreadTitle): Promise<void
           error.commit === 'not-committed'
         ) {
           try {
-            // Handoff publication can advance the revision after the fast model's first read.
-            // Only the exact captured automatic name remains eligible; the write repeats this guard.
-            const current = input.store.getThread(input.workspaceId, input.threadId);
+            const current = await getThread(history, input.threadId);
             if (current.status === 'active' && current.name === input.initialName) {
-              await input.store.updateThread(
-                input.workspaceId,
-                input.threadId,
-                { name: title },
-                undefined,
-                { status: 'active', name: input.initialName }
-              );
+              await updateThread(history, input.threadId, { name: title });
             }
           } catch {
             try {
@@ -303,8 +303,6 @@ export async function generateThreadTitle(input: FreshThreadTitle): Promise<void
     await finish('succeeded');
   } catch (error) {
     await finish(titleFinishStatus(error, signal)).catch(() => undefined);
-  } finally {
-    workspaceDb.sqlite.close();
   }
 }
 
