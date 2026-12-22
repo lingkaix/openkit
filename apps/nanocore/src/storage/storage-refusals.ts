@@ -36,6 +36,41 @@ export const APPROVED_STORAGE_REFUSALS = {
     message: 'Recovery is required before retrying this operation.',
   },
 
+  // History
+  thread_busy: {
+    status: 409,
+    message:
+      'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
+  },
+
+  // Workspace
+  workspace_frozen: { status: 409, message: 'Workspace is temporarily frozen.' },
+  workspace_lifecycle_conflict: {
+    status: 409,
+    message: 'Workspace state does not permit this operation.',
+  },
+  workspace_deletion_blocked: { status: 409, message: 'Workspace deletion is blocked.' },
+  workspace_owner_transfer_required: {
+    status: 409,
+    message: 'Workspace ownership must be transferred first.',
+  },
+  workspace_invitation_not_pending: {
+    status: 409,
+    message: 'Workspace invitation is no longer pending.',
+  },
+  workspace_invitee_unavailable: {
+    status: 409,
+    message: 'The invited user is unavailable.',
+  },
+
+  // Files
+  source_digest_mismatch: {
+    status: 400,
+    message: 'Source content does not match its declared digest.',
+  },
+  stale: { status: 409, message: 'The exact source is no longer current.' },
+  sensitive_content: { status: 409, message: 'Sensitive content cannot be used here.' },
+
   // Identity
   registration_forbidden: {
     status: 403,
