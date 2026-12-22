@@ -15,17 +15,19 @@ import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protoco
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
+  ControlCoreSharingActorSchema,
+  ControlWorkerFinalStatusInputSchema,
+  ControlWorkerFinalStatusPayloadSchema,
   type CoreIdleDeleteReceipt,
   CoreIdleDeleteReceiptSchema,
   type ExecutionStepRef,
-} from '../runtime/execution-step-journal.js';
-import type { NanoHostRetirementProof } from '../runtime/nanohost-create-journal.js';
-import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-codecs.js';
-import {
   KernelExecutionGrantSchema,
   KernelExecutionProofIntentSchema,
+  type NanoHostRetirementProof,
+  SchedulerExecutionAttemptSchema,
   SelectedKernelInputSchema,
-} from './control-kernel-proof-codecs.js';
+  WorkerImageSettlementSchema,
+} from '../runtime/execution-step-journal.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   type ControlNanoHostDesiredObjectsInput,
@@ -37,13 +39,7 @@ import {
   type StoredNanoHostDesiredObject,
 } from './core-write-ports.js';
 import type { CoreDb } from './db.js';
-import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
 import type { HostDesiredSyncObligationHooks } from './nanohost-desired-objects-native.js';
-import {
-  ControlWorkerFinalStatusInputSchema,
-  ControlWorkerFinalStatusPayloadSchema,
-} from './worker-control-final-status-codecs.js';
-import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';
 
 const text = z.string().min(1);
 const stepRef = z

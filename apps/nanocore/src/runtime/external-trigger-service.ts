@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -9,7 +8,6 @@ import {
   findSchedulerAdmissionForTurn,
   type SchedulerExecutionLineage,
 } from '../scheduler-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { matchesOccurrence } from '../storage/recurring-records.js';
 import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 
@@ -58,9 +56,7 @@ export interface ExternalTriggerServiceInput
 /** Admits one isolated Worker case from a live scheduled poll, without an event retry or repair lifecycle. */
 export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInput) {
   const coreDb = input.schedules.coreDb;
-  const client = getControlStoreWorkerClient();
-  const owner = { dataRoot: realpathSync(coreDb.dataRoot), workspaceId: input.source.workspaceId };
-  const release = enterWorkspaceMutationGate(client, coreDb.dataRoot, input.source.workspaceId);
+  const release = enterWorkspaceMutationGate(null, coreDb.dataRoot, input.source.workspaceId);
   if (!release) throw deniedPoll();
   try {
     const eventKey = z.string().min(1).max(1024).safeParse(input.eventKey);
@@ -129,7 +125,6 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
     }
     if (record.source.kind !== 'event') throw externalTriggerRecoveryRequired();
     if (duplicate && !record.outcome) {
-      await client.waitForPublication({ ...owner, turnId: record.turnId });
       record = await input.schedules.occurrence(source.workspaceId, key);
       if (!record || record.source.kind !== 'event') throw externalTriggerRecoveryRequired();
     }
@@ -139,10 +134,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       event.source.kind === 'event' &&
       event.source.sourceTurnId === source.turnId
     ) {
-      record = await client.runOperation(
-        () => publishOccurrence({ ...input, pollSource: source }, event),
-        { ...owner, turnId: event.turnId }
-      );
+      record = await publishOccurrence({ ...input, pollSource: source }, event);
     }
     if (record.outcome?.kind === 'refused') throw deniedPoll();
     if (duplicate) {

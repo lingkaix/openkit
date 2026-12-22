@@ -13,13 +13,11 @@ import {
 import {
   bindSchedulerExecutionAttemptSession,
   finalizeSchedulerExecutionAttemptInput,
+  NANO_HOST_HEARTBEAT_BUDGET_MS,
+  nanoHostStartupDeadline,
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempt-records.js';
-import {
-  NANO_HOST_HEARTBEAT_BUDGET_MS,
-  nanoHostStartupDeadline,
-} from './nanohost-attempt-clocks.js';
 
 import type { WorkerControlLineage } from './worker-control-gateway.js';
 

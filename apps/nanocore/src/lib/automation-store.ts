@@ -6,23 +6,32 @@ import {
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
-import type {
-  ControlAutomationScanner,
-  ControlAutomationScannerResult,
-} from '../storage/automation-scanner-codecs.js';
+import { OperationError } from '../operation-error.js';
 import {
+  type ActiveWorkspaceSelection,
   type AutomationDefinitionMutation,
+  type AutomationHistoryEntry,
   AutomationMutationError,
   AutomationRecordNotFoundError,
-} from '../storage/control-store-admission-codecs.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+  automationStorageOps,
+} from '../storage/automation-storage-ops.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
-import type { RecurringOccurrence } from '../storage/recurring-records.js';
-import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
+import type { RecurringOccurrence, Schedule } from '../storage/recurring-records.js';
+import {
+  enterWorkspaceMutationGate,
+  isWorkspaceMutationGateClosed,
+} from '../storage/server-owner-bindings.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 
-export { AutomationMutationError, AutomationRecordNotFoundError };
+export {
+  type AutomationDefinitionMutation,
+  type AutomationHistoryEntry,
+  AutomationMutationError,
+  AutomationRecordNotFoundError,
+};
 
 /** A fenced schedule read cannot run until capture releases the Workspace. */
 export class AutomationScheduleUnavailableError extends Error {
@@ -38,6 +47,18 @@ type Auth = {
   readonly revalidate?: () => Promise<void>;
 };
 
+function mapAutomationError(error: unknown): Error {
+  if (error instanceof OperationError) {
+    if (error.code === 'automation_conflict') return new AutomationMutationError(error.message);
+    if (error.code === 'automation_not_found')
+      return new AutomationRecordNotFoundError(error.message);
+    if (error.code === 'automation_unavailable' || error.code === 'workspace_frozen') {
+      return new AutomationScheduleUnavailableError();
+    }
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /** The registry selects the owner. Only the selected Workspace reads or writes a schedule. */
 export class AutomationStore {
   // A hint selects a database only. Every hit re-reads membership-independent lineage there.
@@ -47,81 +68,60 @@ export class AutomationStore {
     { generation: number; after: { at: number; id: string } }
   >();
   private readonly wakes = new Map<string, { generation: number; at: number | null }>();
+
   constructor(
     public readonly coreDb: CoreDb,
     private readonly now: () => string = () => new Date().toISOString()
   ) {}
 
-  private active() {
-    return this.coreDb.db.query.workspaceRegistry
-      .findMany({
-        columns: { workspaceId: true, activeDbGeneration: true },
-        where: (w, { and, eq }) => and(eq(w.status, 'active'), eq(w.lifecycleState, 'active')),
-      })
-      .sync()
-      .map(({ workspaceId, activeDbGeneration: generation }) => ({ workspaceId, generation }));
+  private async active(): Promise<ActiveWorkspaceSelection[]> {
+    const dataRoot = this.coreDb.dataRoot;
+    return getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      automationStorageOps.activeWorkspaces,
+      { scope: 'core' }
+    );
   }
-  private async request<K extends ControlAutomationScannerResult['kind']>(
+
+  private async withWorkspaceGate<T>(
     workspaceId: string,
-    command: ControlAutomationScanner,
-    kind: K,
+    mode: 'read' | 'write',
+    run: (target: Awaited<ReturnType<typeof workspaceTarget>>) => Promise<T>,
     revalidate?: () => Promise<void>
-  ): Promise<Extract<ControlAutomationScannerResult, { kind: K }>> {
+  ): Promise<T> {
     const { dataRoot } = this.coreDb;
-    const client = getControlStoreWorkerClient();
-    const release = enterWorkspaceMutationGate(client, dataRoot, workspaceId);
+    const release = enterWorkspaceMutationGate(null, dataRoot, workspaceId);
     if (!release) {
-      // Final lease check. The fence stays closed, so this read never opens the Workspace.
-      // Lineage and mutations keep their existing refusal.
-      if (command.action === 'list' || command.action === 'history')
-        throw new AutomationScheduleUnavailableError();
+      if (mode === 'read') throw new AutomationScheduleUnavailableError();
       throw new AutomationMutationError('Workspace mutations are fenced.');
     }
     try {
-      const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
-      const database = `workspace:${scope.path}`;
-      await client.open({
-        database,
-        path: scope.path,
-        dataRoot,
-        create: false,
-        initialize: 'workspace',
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      });
+      const target = await workspaceTarget(dataRoot, workspaceId, { access: mode });
       await revalidate?.();
-      const result = await client.automationScanner(
-        database,
-        command.action === 'definition' ? { ...command, timestamp: this.now() } : command
-      );
-      if (result.kind === 'conflict') throw new AutomationMutationError(result.message);
-      if (result.kind === 'missing') throw new AutomationRecordNotFoundError(result.message);
-      if (result.kind !== kind) throw new Error('Unexpected Workspace schedule result.');
-      if (result.kind === 'schedule' && result.record)
-        this.homes.set(result.record.id, workspaceId);
-      if (result.kind === 'list')
-        for (const item of result.items) this.homes.set(item.id, workspaceId);
-      if (result.kind === 'scan')
-        for (const r of result.occurrences) this.homes.set(r.scheduleId, workspaceId);
-      return result as Extract<ControlAutomationScannerResult, { kind: K }>;
+      return await run(target);
+    } catch (error) {
+      throw mapAutomationError(error);
     } finally {
-      if (['definition', 'event', 'scan', 'outcome'].includes(command.action))
-        this.wakes.delete(workspaceId);
+      if (mode === 'write') this.wakes.delete(workspaceId);
       release();
     }
   }
 
-  async getAutomationLineage(id: string) {
+  async getAutomationLineage(
+    id: string
+  ): Promise<{ readonly workspaceId: string; readonly ownerUserId: string } | null> {
     const hint = this.homes.get(id);
     let skipped = false;
     const lookup = async (workspaceId: string) => {
       try {
-        const { ownerUserId } = await this.request(
-          workspaceId,
-          { action: 'lineage', id },
-          'lineage'
+        const result = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
+          getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.lineage, {
+            workspaceId,
+            caller: CORE_CALLER,
+            id,
+          })
         );
-        return ownerUserId ? { workspaceId, ownerUserId } : null;
+        return result.ownerUserId ? { workspaceId, ownerUserId: result.ownerUserId } : null;
       } catch {
         skipped = true;
         return null;
@@ -132,8 +132,8 @@ export class AutomationStore {
       if (found) return found;
       this.homes.delete(id);
     }
-    let lineage = null;
-    for (const { workspaceId } of this.active()) {
+    let lineage: { readonly workspaceId: string; readonly ownerUserId: string } | null = null;
+    for (const { workspaceId } of await this.active()) {
       if (workspaceId === hint) continue;
       const found = await lookup(workspaceId);
       if (!found) continue;
@@ -144,60 +144,90 @@ export class AutomationStore {
     else if (skipped) throw new ControlStoreWorkerError('busy', 'not-committed');
     return lineage;
   }
-  private async owner(id: string) {
+
+  private async owner(id: string): Promise<string> {
     const lineage = await this.getAutomationLineage(id);
     if (!lineage) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
     return lineage.workspaceId;
   }
+
   /** Refuses a held capture before any Workspace metadata read. Does not take the lease. */
   refuseFencedScheduleRead(workspaceIds: readonly string[]): void {
-    const client = getControlStoreWorkerClient();
     if (
       workspaceIds.some((workspaceId) =>
-        client.isWorkspaceMutationClosed(this.coreDb.dataRoot, workspaceId)
+        isWorkspaceMutationGateClosed(null, this.coreDb.dataRoot, workspaceId)
       )
-    )
+    ) {
       throw new AutomationScheduleUnavailableError();
+    }
   }
-  async listAuthorizedAutomations(workspaceIds: readonly string[]) {
+
+  async listAuthorizedAutomations(workspaceIds: readonly string[]): Promise<Schedule[]> {
     const ids = new Set(workspaceIds);
-    const result = [];
-    for (const { workspaceId } of this.active())
-      if (ids.has(workspaceId))
-        result.push(...(await this.request(workspaceId, { action: 'list' }, 'list')).items);
+    const result: Schedule[] = [];
+    for (const { workspaceId } of await this.active()) {
+      if (!ids.has(workspaceId)) continue;
+      const items = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
+        getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.list, {
+          workspaceId,
+          caller: CORE_CALLER,
+        })
+      );
+      for (const item of items) this.homes.set(item.id, workspaceId);
+      result.push(...items);
+    }
     return result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
-  async getAutomation(id: string, workspaceId?: string) {
-    const { record } = await this.request(
-      workspaceId ?? (await this.owner(id)),
-      { action: 'get', id },
-      'schedule'
+
+  async getAutomation(id: string, workspaceId?: string): Promise<Schedule> {
+    const wsId = workspaceId ?? (await this.owner(id));
+    const record = await this.withWorkspaceGate(wsId, 'read', (target) =>
+      getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.get, {
+        workspaceId: wsId,
+        caller: CORE_CALLER,
+        id,
+      })
     );
     if (!record) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
+    this.homes.set(record.id, wsId);
     return record;
   }
+
   private async publish(
     userId: string,
     workspaceId: string,
     mutation: AutomationDefinitionMutation,
     auth?: Auth
-  ) {
-    return (
-      await this.request(
-        workspaceId,
-        {
-          action: 'definition',
-          timestamp: this.now(),
-          userId,
-          mutation,
-          ...(auth ? { actor: auth.actor, authentication: auth.authentication } : {}),
-        },
-        'schedule',
-        auth?.revalidate
-      )
-    ).record;
+  ): Promise<Schedule | null> {
+    const record = await this.withWorkspaceGate(
+      workspaceId,
+      'write',
+      async (target) => {
+        const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
+          target,
+          automationStorageOps.define,
+          {
+            workspaceId,
+            caller: CORE_CALLER,
+            timestamp: this.now(),
+            userId,
+            mutation,
+            ...(auth ? { actor: auth.actor, authentication: auth.authentication } : {}),
+          }
+        );
+        return value;
+      },
+      auth?.revalidate
+    );
+    if (record) this.homes.set(record.id, workspaceId);
+    return record;
   }
-  async createAutomation(userId: string, value: CreateAutomationRequest, auth?: Auth) {
+
+  async createAutomation(
+    userId: string,
+    value: CreateAutomationRequest,
+    auth?: Auth
+  ): Promise<Schedule> {
     const input = CreateAutomationRequestSchema.strict().parse(value);
     return (await this.publish(
       userId,
@@ -206,7 +236,13 @@ export class AutomationStore {
       auth
     ))!;
   }
-  async updateAutomation(userId: string, id: string, value: UpdateAutomationRequest, auth?: Auth) {
+
+  async updateAutomation(
+    userId: string,
+    id: string,
+    value: UpdateAutomationRequest,
+    auth?: Auth
+  ): Promise<Schedule> {
     return (await this.publish(
       userId,
       await this.owner(id),
@@ -214,22 +250,38 @@ export class AutomationStore {
       auth
     ))!;
   }
-  async deleteAutomation(userId: string, id: string, auth?: Auth) {
+
+  async deleteAutomation(userId: string, id: string, auth?: Auth): Promise<void> {
     await this.publish(userId, await this.owner(id), { action: 'delete', id }, auth);
   }
-  async listHistory(id: string, limit = 50, before?: string, workspaceId?: string) {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 128)
+
+  async listHistory(
+    id: string,
+    limit = 50,
+    before?: string,
+    workspaceId?: string
+  ): Promise<{ readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 128) {
       throw new AutomationMutationError('History limit must be between 1 and 128.');
-    const { items, nextBefore } = await this.request(
-      workspaceId ?? (await this.owner(id)),
-      { action: 'history', id, limit, before },
-      'history'
+    }
+    const wsId = workspaceId ?? (await this.owner(id));
+    return this.withWorkspaceGate(wsId, 'read', (target) =>
+      getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.history, {
+        workspaceId: wsId,
+        caller: CORE_CALLER,
+        id,
+        limit,
+        ...(before !== undefined ? { before } : {}),
+      })
     );
-    return { items, nextBefore };
   }
-  async collectScanCandidates(timestamp: string, onError?: (error: unknown) => void) {
+
+  async collectScanCandidates(
+    timestamp: string,
+    onError?: (error: unknown) => void
+  ): Promise<RecurringOccurrence[]> {
     const candidates: RecurringOccurrence[] = [];
-    const active = this.active();
+    const active = await this.active();
     const ids = new Set(active.map((w) => w.workspaceId));
     for (const [id, home] of this.homes) if (!ids.has(home)) this.homes.delete(id);
     for (const id of this.cursors.keys()) if (!ids.has(id)) this.cursors.delete(id);
@@ -241,20 +293,36 @@ export class AutomationStore {
         if (wake?.generation !== generation) {
           const current = { generation, at: 0 as number | null };
           this.wakes.set(workspaceId, current);
-          current.at = (await this.request(workspaceId, { action: 'wake' }, 'wake')).at;
+          const wakeRes = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
+            getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.wake, {
+              workspaceId,
+              caller: CORE_CALLER,
+            })
+          );
+          current.at = wakeRes.at;
           wake = current;
         }
         if (wake.at === null || wake.at > Date.parse(timestamp)) continue;
         const cursor = this.cursors.get(workspaceId);
-        const { occurrences, next } = await this.request(
+        const { occurrences, next } = await this.withWorkspaceGate(
           workspaceId,
-          {
-            action: 'scan',
-            timestamp,
-            ...(cursor?.generation === generation ? { after: cursor.after } : {}),
-          },
-          'scan'
+          'write',
+          async (target) => {
+            const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
+              target,
+              automationStorageOps.scan,
+              {
+                workspaceId,
+                caller: CORE_CALLER,
+                generation: target.generation,
+                timestamp,
+                ...(cursor?.generation === generation ? { after: cursor.after } : {}),
+              }
+            );
+            return value;
+          }
         );
+        for (const r of occurrences) this.homes.set(r.scheduleId, workspaceId);
         if (next) this.cursors.set(workspaceId, { generation, after: next });
         else this.cursors.delete(workspaceId);
         candidates.push(...occurrences);
@@ -266,37 +334,63 @@ export class AutomationStore {
     }
     return candidates;
   }
+
   async occurrence(
     workspaceId: string,
     key: { queueEntryId: string } | { scheduleId: string; eventKey: string }
-  ) {
-    return (
-      await this.request(
+  ): Promise<RecurringOccurrence | null> {
+    return this.withWorkspaceGate(workspaceId, 'read', (target) =>
+      getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.findOccurrence, {
         workspaceId,
-        'queueEntryId' in key ? { action: 'find', ...key } : { action: 'duplicate', ...key },
-        'occurrence'
-      )
-    ).record;
+        caller: CORE_CALLER,
+        key,
+      })
+    );
   }
+
   async event(
     workspaceId: string,
-    input: Omit<Extract<ControlAutomationScanner, { action: 'event' }>, 'timestamp' | 'action'>
-  ) {
-    return (
-      await this.request(
-        workspaceId,
-        { ...input, action: 'event', timestamp: this.now() },
-        'occurrence'
-      )
-    ).record!;
+    input: {
+      readonly scheduleId: string;
+      readonly eventKey: string;
+      readonly sourceTurnId: string;
+      readonly queueEntryId: string;
+      readonly threadId: string;
+      readonly prompt: string;
+    }
+  ): Promise<RecurringOccurrence> {
+    return this.withWorkspaceGate(workspaceId, 'write', async (target) => {
+      const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
+        target,
+        automationStorageOps.event,
+        {
+          workspaceId,
+          caller: CORE_CALLER,
+          generation: target.generation,
+          ...input,
+          timestamp: this.now(),
+        }
+      );
+      return value;
+    });
   }
-  async settle(r: RecurringOccurrence, outcome: NonNullable<RecurringOccurrence['outcome']>) {
-    return (
-      await this.request(
-        r.workspaceId,
-        { action: 'outcome', queueEntryId: r.queueEntryId, outcome },
-        'occurrence'
-      )
-    ).record!;
+
+  async settle(
+    r: RecurringOccurrence,
+    outcome: NonNullable<RecurringOccurrence['outcome']>
+  ): Promise<RecurringOccurrence> {
+    return this.withWorkspaceGate(r.workspaceId, 'write', async (target) => {
+      const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
+        target,
+        automationStorageOps.outcome,
+        {
+          workspaceId: r.workspaceId,
+          caller: CORE_CALLER,
+          queueEntryId: r.queueEntryId,
+          outcome,
+        }
+      );
+      return value;
+    });
   }
 }

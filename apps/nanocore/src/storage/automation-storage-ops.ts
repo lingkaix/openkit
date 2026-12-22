@@ -1,0 +1,1277 @@
+import {
+  type AuditEvent,
+  allocateEntityId,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  type CreateAutomationRequest,
+  CreateAutomationRequestSchema,
+  type UpdateAutomationRequest,
+  UpdateAutomationRequestSchema,
+} from '@openkit/protocol/retained';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  nextRecurringNominal,
+  recurringNominalMatches,
+  recurringPrefixThrough,
+} from '../lib/recurring-cadence.js';
+import {
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from './core-write-operation-table.js';
+import {
+  type ExpiredOccurrenceRange,
+  ExpiredOccurrenceRangeSchema,
+  occurrenceIdentity,
+  RECURRING_DEADLINE_MS,
+  type RecurringOccurrence,
+  readRecurringOccurrence,
+  readRecurringSchedule,
+  type Schedule,
+} from './recurring-records.js';
+import {
+  authorizeWorkspaceCaller,
+  CORE_CALLER,
+  parseStorageCaller,
+  type StorageCaller,
+} from './storage-caller.js';
+
+/** Raised when an Automation definition edit conflicts with current state or revision. */
+export class AutomationMutationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AutomationMutationError';
+  }
+}
+
+/** Raised when a requested Automation schedule does not exist in its admitted Workspace. */
+export class AutomationRecordNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AutomationRecordNotFoundError';
+  }
+}
+
+/** Definition mutation variants persisted in `recurring_schedules`. */
+export type AutomationDefinitionMutation =
+  | { readonly action: 'create'; readonly id: string; readonly input: CreateAutomationRequest }
+  | { readonly action: 'update'; readonly id: string; readonly input: UpdateAutomationRequest }
+  | { readonly action: 'delete'; readonly id: string };
+
+/** One history entry projected for `automation.history`. */
+export type AutomationHistoryEntry =
+  | {
+      readonly kind: 'occurrence';
+      readonly record: RecurringOccurrence;
+      readonly turnPublished: boolean;
+    }
+  | {
+      readonly kind: 'expired-range';
+      readonly record: ExpiredOccurrenceRange;
+    };
+
+/** Active Workspace registry row read off-Main for schedule scanning and authorized listing. */
+export interface ActiveWorkspaceSelection {
+  readonly workspaceId: string;
+  readonly generation: number | null;
+}
+
+/** Unexpired command receipt metadata returned by `execution.idempotency-receipt.get`. */
+export interface StoredCommandReceiptRow {
+  readonly key: string;
+  readonly command: string;
+  readonly requestId: string;
+  readonly scopeJson: string;
+  readonly inputHash: string;
+  readonly responseKind: string;
+  readonly responseId: string;
+  readonly responseJson: string | null;
+  readonly createdAt: string;
+  readonly expiresAt: string | null;
+}
+
+interface WorkspaceScopedPayload {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+}
+
+interface LineagePayload extends WorkspaceScopedPayload {
+  readonly id: string;
+}
+
+interface GetSchedulePayload extends WorkspaceScopedPayload {
+  readonly id: string;
+}
+
+interface HistoryPayload extends WorkspaceScopedPayload {
+  readonly id: string;
+  readonly limit: number;
+  readonly before?: string | undefined;
+}
+
+interface FindOccurrencePayload extends WorkspaceScopedPayload {
+  readonly key:
+    | { readonly queueEntryId: string }
+    | { readonly scheduleId: string; readonly eventKey: string };
+}
+
+interface DefineSchedulePayload extends WorkspaceScopedPayload {
+  readonly timestamp: string;
+  readonly userId: string;
+  readonly mutation: AutomationDefinitionMutation;
+  readonly actor?: Actor | undefined;
+  readonly authentication?: AuditEvent['authentication'] | undefined;
+}
+
+interface ScanPayload extends WorkspaceScopedPayload {
+  readonly generation: number;
+  readonly timestamp: string;
+  readonly after?: { readonly at: number; readonly id: string } | undefined;
+}
+
+interface RecordEventPayload extends WorkspaceScopedPayload {
+  readonly generation: number;
+  readonly scheduleId: string;
+  readonly eventKey: string;
+  readonly sourceTurnId: string;
+  readonly queueEntryId: string;
+  readonly threadId: string;
+  readonly prompt: string;
+  readonly timestamp: string;
+}
+
+interface SettleOutcomePayload extends WorkspaceScopedPayload {
+  readonly queueEntryId: string;
+  readonly outcome: NonNullable<RecurringOccurrence['outcome']>;
+}
+
+interface ReadIdempotencyReceiptPayload {
+  readonly dbKey: string;
+  readonly requestKey: string;
+  readonly nowIso: string;
+}
+
+function assertObject(value: unknown, check: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Execution',
+      check,
+      stage: 'validate',
+    });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertNonEmptyString(value: unknown, check: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Execution',
+      check,
+      stage: 'validate',
+    });
+  }
+  return value;
+}
+
+function parseWorkspaceScope(
+  payload: unknown,
+  check: string
+): WorkspaceScopedPayload & {
+  readonly raw: Record<string, unknown>;
+} {
+  const raw = assertObject(payload, check);
+  return {
+    workspaceId: assertNonEmptyString(raw.workspaceId, `${check}.workspaceId`),
+    caller: parseStorageCaller(raw.caller),
+    raw,
+  };
+}
+
+function readScheduleRow(tx: StorageReadTx, workspaceId: string, id: string): Schedule | null {
+  const row = tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
+    `SELECT schema_version AS schemaVersion, record_json
+     FROM recurring_schedules
+     WHERE id = ? AND workspace_id = ?`,
+    id,
+    workspaceId
+  );
+  if (!row) return null;
+  return readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+}
+
+function writeScheduleRow(tx: StorageWriteTx, schedule: Schedule, isInsert: boolean): void {
+  const envelope = writeRetainedV1(schedule);
+  const recordJson = JSON.stringify(schedule);
+  const nextScheduledMs =
+    schedule.nextScheduledAt === null ? null : Date.parse(schedule.nextScheduledAt);
+  if (isInsert) {
+    tx.run(
+      `INSERT INTO recurring_schedules (
+         id, workspace_id, responsible_user_id, status, revision,
+         next_scheduled_at, record_json, schema_version
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      schedule.id,
+      schedule.workspaceId,
+      schedule.responsibleUserId,
+      schedule.status,
+      schedule.revision,
+      nextScheduledMs,
+      recordJson,
+      envelope.schemaVersion
+    );
+    return;
+  }
+  tx.run(
+    `UPDATE recurring_schedules
+     SET status = ?, revision = ?, next_scheduled_at = ?, record_json = ?, schema_version = ?
+     WHERE id = ? AND workspace_id = ?`,
+    schedule.status,
+    schedule.revision,
+    nextScheduledMs,
+    recordJson,
+    envelope.schemaVersion,
+    schedule.id,
+    schedule.workspaceId
+  );
+}
+
+function readOccurrenceByKey(
+  tx: StorageReadTx,
+  workspaceId: string,
+  key: FindOccurrencePayload['key']
+): RecurringOccurrence | null {
+  const row =
+    'queueEntryId' in key
+      ? tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
+          `SELECT schema_version AS schemaVersion, record_json
+           FROM recurring_occurrences
+           WHERE queue_entry_id = ?`,
+          key.queueEntryId
+        )
+      : tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
+          `SELECT schema_version AS schemaVersion, record_json
+           FROM recurring_occurrences
+           WHERE schedule_id = ? AND occurrence_key = ?`,
+          key.scheduleId,
+          JSON.stringify(['event', key.eventKey])
+        );
+  if (!row) return null;
+  const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+  if (
+    record.workspaceId !== workspaceId ||
+    ('eventKey' in key &&
+      (record.source.kind !== 'event' ||
+        record.source.eventKey !== key.eventKey ||
+        record.scheduleId !== key.scheduleId))
+  ) {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: 'occurrence-scope',
+      stage: 'execute',
+    });
+  }
+  return record;
+}
+
+function buildSnapshotFromSchedule(
+  schedule: Schedule,
+  overrides?: { readonly threadId?: string | undefined; readonly prompt?: string | undefined }
+): RecurringOccurrence['snapshot'] {
+  return {
+    threadId: overrides?.threadId ?? schedule.threadId,
+    actor: schedule.actor,
+    prompt: overrides?.prompt ?? schedule.prompt,
+    ...(schedule.agentId !== undefined ? { agentId: schedule.agentId } : {}),
+    ...(schedule.profileId !== undefined ? { profileId: schedule.profileId } : {}),
+    ...(schedule.modelId !== undefined ? { modelId: schedule.modelId } : {}),
+    ...(schedule.monthlyUtc !== undefined ? { monthlyUtc: schedule.monthlyUtc } : {}),
+  };
+}
+
+function defineScheduleInTx(tx: StorageWriteTx, payload: DefineSchedulePayload): Schedule | null {
+  const { workspaceId, timestamp, userId, mutation, actor, authentication } = payload;
+  const auditActor = actor
+    ? ({ kind: 'user', id: actor.userId } as const)
+    : ({ kind: 'user', id: userId } as const);
+
+  if (mutation.action === 'create') {
+    const input = CreateAutomationRequestSchema.strict().parse(mutation.input);
+    if (input.workspaceId !== workspaceId) {
+      throw new StorageOperationRefusalError('automation_conflict', {
+        owner: 'Execution',
+        check: 'create-workspace-match',
+        stage: 'execute',
+      });
+    }
+    const schedule: Schedule = {
+      id: mutation.id,
+      workspaceId,
+      name: input.name,
+      threadId: input.threadId,
+      ...(input.intervalSeconds !== undefined ? { intervalSeconds: input.intervalSeconds } : {}),
+      ...(input.monthlyUtc !== undefined ? { monthlyUtc: input.monthlyUtc } : {}),
+      prompt: input.prompt,
+      ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+      ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
+      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      responsibleUserId: userId,
+      actor: { kind: 'automation', id: mutation.id, responsibleUserId: userId },
+      status: 'paused',
+      revision: 1,
+      authorization: null,
+      nextScheduledAt: null,
+      greatestAccountedScheduledAt: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      deletedAt: null,
+    };
+    writeScheduleRow(tx, schedule, true);
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        workspaceId,
+        threadId: schedule.threadId,
+        actor: auditActor,
+        ...(authentication ? { authentication } : {}),
+        category: 'system',
+        action: 'automation.create',
+        resource: `automation:${schedule.id}`,
+        resourceRevision: schedule.revision,
+        outcome: 'succeeded',
+        severity: 'info',
+        summary: `Automation ${schedule.id} created in paused state.`,
+      })
+    );
+    return schedule;
+  }
+
+  const existing = readScheduleRow(tx, workspaceId, mutation.id);
+  if (!existing || existing.status === 'deleted') {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'schedule-present',
+      stage: 'execute',
+    });
+  }
+
+  if (mutation.action === 'delete') {
+    const deleted: Schedule = {
+      ...existing,
+      status: 'deleted',
+      revision: existing.revision + 1,
+      authorization: null,
+      nextScheduledAt: null,
+      updatedAt: timestamp,
+      deletedAt: timestamp,
+    };
+    writeScheduleRow(tx, deleted, false);
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        workspaceId,
+        threadId: deleted.threadId,
+        actor: auditActor,
+        ...(authentication ? { authentication } : {}),
+        category: 'system',
+        action: 'automation.delete',
+        resource: `automation:${deleted.id}`,
+        resourceRevision: deleted.revision,
+        outcome: 'succeeded',
+        severity: 'info',
+        summary: `Automation ${deleted.id} deleted.`,
+      })
+    );
+    return deleted;
+  }
+
+  const input = UpdateAutomationRequestSchema.strict().parse(mutation.input);
+  if (input.expectedRevision !== existing.revision) {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: 'expected-revision',
+      stage: 'execute',
+    });
+  }
+
+  const nextRevision = existing.revision + 1;
+  const nextStatus = input.status ?? existing.status;
+  const timingEdited = input.intervalSeconds !== undefined || input.monthlyUtc !== undefined;
+  const nextInterval = timingEdited ? input.intervalSeconds : existing.intervalSeconds;
+  const nextMonthly = timingEdited ? input.monthlyUtc : existing.monthlyUtc;
+
+  const nextAgentId = input.agentId === null ? undefined : (input.agentId ?? existing.agentId);
+  const nextProfileId =
+    input.profileId === null ? undefined : (input.profileId ?? existing.profileId);
+  const nextModelId = input.modelId === null ? undefined : (input.modelId ?? existing.modelId);
+
+  let nextScheduledAt: string | null = existing.nextScheduledAt;
+  let authorization = existing.authorization;
+
+  if (nextStatus === 'paused') {
+    nextScheduledAt = null;
+    authorization = null;
+  } else {
+    authorization = { userId, revision: nextRevision };
+    if (input.scheduledAt !== undefined) {
+      const scheduledMs = Date.parse(input.scheduledAt);
+      if (
+        !Number.isFinite(scheduledMs) ||
+        !recurringNominalMatches(
+          {
+            ...(nextInterval !== undefined ? { intervalSeconds: nextInterval } : {}),
+            ...(nextMonthly !== undefined ? { monthlyUtc: nextMonthly } : {}),
+          },
+          scheduledMs
+        ) ||
+        (existing.greatestAccountedScheduledAt !== null &&
+          scheduledMs <= Date.parse(existing.greatestAccountedScheduledAt))
+      ) {
+        throw new StorageOperationRefusalError('automation_conflict', {
+          owner: 'Execution',
+          check: 'scheduled-at',
+          stage: 'execute',
+        });
+      }
+      nextScheduledAt = new Date(scheduledMs).toISOString();
+    } else if (existing.status !== 'active' || timingEdited || nextScheduledAt === null) {
+      throw new StorageOperationRefusalError('automation_conflict', {
+        owner: 'Execution',
+        check: 'resume-requires-scheduled-at',
+        stage: 'execute',
+      });
+    }
+  }
+
+  const updated: Schedule = {
+    id: existing.id,
+    workspaceId: existing.workspaceId,
+    name: input.name ?? existing.name,
+    threadId: input.threadId ?? existing.threadId,
+    ...(nextInterval !== undefined ? { intervalSeconds: nextInterval } : {}),
+    ...(nextMonthly !== undefined ? { monthlyUtc: nextMonthly } : {}),
+    prompt: input.prompt ?? existing.prompt,
+    ...(nextAgentId !== undefined ? { agentId: nextAgentId } : {}),
+    ...(nextProfileId !== undefined ? { profileId: nextProfileId } : {}),
+    ...(nextModelId !== undefined ? { modelId: nextModelId } : {}),
+    responsibleUserId: existing.responsibleUserId,
+    actor: existing.actor,
+    status: nextStatus,
+    revision: nextRevision,
+    authorization,
+    nextScheduledAt,
+    greatestAccountedScheduledAt: existing.greatestAccountedScheduledAt,
+    createdAt: existing.createdAt,
+    updatedAt: timestamp,
+    deletedAt: null,
+  };
+  writeScheduleRow(tx, updated, false);
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId,
+      threadId: updated.threadId,
+      actor: auditActor,
+      ...(authentication ? { authentication } : {}),
+      category: 'system',
+      action: 'automation.update',
+      resource: `automation:${updated.id}`,
+      resourceRevision: updated.revision,
+      outcome: 'succeeded',
+      severity: 'info',
+      summary: `Automation ${updated.id} updated to revision ${updated.revision} (${updated.status}).`,
+    })
+  );
+  return updated;
+}
+
+const SCAN_PAGE_LIMIT = 64;
+
+function scanWorkspaceSchedulesInTx(
+  tx: StorageWriteTx,
+  payload: ScanPayload
+): {
+  readonly occurrences: RecurringOccurrence[];
+  readonly next: { readonly at: number; readonly id: string } | null;
+} {
+  const { workspaceId, generation, timestamp, after } = payload;
+  const nowMs = Date.parse(timestamp);
+  if (!Number.isFinite(nowMs)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Execution',
+      check: 'scan-timestamp',
+      stage: 'execute',
+    });
+  }
+  const dueRows = tx.all<{ readonly schemaVersion: number; readonly record_json: string }>(
+    `SELECT schema_version AS schemaVersion, record_json
+     FROM recurring_schedules
+     WHERE workspace_id = ? AND status = 'active'
+       AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?
+     ORDER BY next_scheduled_at, id`,
+    workspaceId,
+    nowMs
+  );
+
+  const expiredCutoffMs = nowMs - RECURRING_DEADLINE_MS;
+  for (const row of dueRows) {
+    let schedule = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+    if (!schedule.nextScheduledAt || !schedule.authorization) continue;
+    let cursorMs: number | null = Date.parse(schedule.nextScheduledAt);
+    let greatestMs =
+      schedule.greatestAccountedScheduledAt !== null
+        ? Date.parse(schedule.greatestAccountedScheduledAt)
+        : null;
+    const cadence = {
+      ...(schedule.intervalSeconds !== undefined
+        ? { intervalSeconds: schedule.intervalSeconds }
+        : {}),
+      ...(schedule.monthlyUtc !== undefined ? { monthlyUtc: schedule.monthlyUtc } : {}),
+    };
+
+    // Collapse expired nominal prefix into one bounded range row.
+    if (cursorMs <= expiredCutoffMs) {
+      const prefix = recurringPrefixThrough(cadence, cursorMs, expiredCutoffMs);
+      if (prefix) {
+        const firstIso = new Date(cursorMs).toISOString();
+        const lastIso = new Date(prefix.last).toISOString();
+        const rangeId = allocateEntityId('range');
+        const range: ExpiredOccurrenceRange = ExpiredOccurrenceRangeSchema.parse({
+          id: rangeId,
+          scheduleId: schedule.id,
+          workspaceId,
+          definitionRevision: schedule.revision,
+          ...cadence,
+          firstScheduledAt: firstIso,
+          lastScheduledAt: lastIso,
+          count: prefix.count,
+          snapshot: buildSnapshotFromSchedule(schedule),
+          reason: 'deadline_elapsed',
+          createdAt: timestamp,
+          terminalAt: timestamp,
+        });
+        const rangeKey = JSON.stringify(['range', firstIso]);
+        const env = writeRetainedV1(range);
+        tx.run(
+          `INSERT OR IGNORE INTO recurring_occurrences (
+             id, schedule_id, occurrence_key, kind, scheduled_at, record_json, schema_version
+           ) VALUES (?, ?, ?, 'range', ?, ?, ?)`,
+          range.id,
+          schedule.id,
+          rangeKey,
+          cursorMs,
+          JSON.stringify(range),
+          env.schemaVersion
+        );
+        greatestMs = greatestMs === null ? prefix.last : Math.max(greatestMs, prefix.last);
+        cursorMs = prefix.next;
+      }
+    }
+
+    // Materialize live due slot occurrences within the admission deadline window.
+    let emitted = 0;
+    while (cursorMs !== null && cursorMs <= nowMs && emitted < SCAN_PAGE_LIMIT) {
+      const scheduledIso = new Date(cursorMs).toISOString();
+      const snapshot = buildSnapshotFromSchedule(schedule);
+      const source = { kind: 'slot' as const };
+      const identity = occurrenceIdentity(
+        schedule.id,
+        scheduledIso,
+        source,
+        generation,
+        workspaceId,
+        snapshot.threadId,
+        snapshot.actor
+      );
+      const occurrence: RecurringOccurrence = {
+        id: identity.id,
+        scheduleId: schedule.id,
+        workspaceId,
+        definitionRevision: schedule.revision,
+        generation,
+        initiatedBy: schedule.authorization.userId,
+        scheduledAt: scheduledIso,
+        snapshot,
+        source,
+        requestId: identity.requestId,
+        turnId: identity.turnId,
+        queueEntryId: identity.queueEntryId,
+        inputDigest: sha256Hex(snapshot.prompt),
+        createdAt: timestamp,
+        outcome: null,
+      };
+      const occKey = JSON.stringify(['slot', scheduledIso]);
+      const env = writeRetainedV1(occurrence);
+      tx.run(
+        `INSERT OR IGNORE INTO recurring_occurrences (
+           id, schedule_id, occurrence_key, kind, scheduled_at, record_json, schema_version
+         ) VALUES (?, ?, ?, 'slot', ?, ?, ?)`,
+        occurrence.id,
+        schedule.id,
+        occKey,
+        cursorMs,
+        JSON.stringify(occurrence),
+        env.schemaVersion
+      );
+      greatestMs = greatestMs === null ? cursorMs : Math.max(greatestMs, cursorMs);
+      cursorMs = nextRecurringNominal(cadence, cursorMs);
+      emitted += 1;
+    }
+
+    schedule = {
+      ...schedule,
+      nextScheduledAt: cursorMs === null ? null : new Date(cursorMs).toISOString(),
+      greatestAccountedScheduledAt:
+        greatestMs === null
+          ? schedule.greatestAccountedScheduledAt
+          : new Date(greatestMs).toISOString(),
+      ...(cursorMs === null ? { status: 'paused' as const, authorization: null } : {}),
+    };
+    writeScheduleRow(tx, schedule, false);
+  }
+
+  const rows = after
+    ? tx.all<{
+        readonly schemaVersion: number;
+        readonly record_json: string;
+        readonly scheduled_at: number;
+        readonly id: string;
+      }>(
+        `SELECT schema_version AS schemaVersion, record_json, scheduled_at, id
+         FROM recurring_occurrences
+         WHERE outcome IS NULL AND kind <> 'range'
+           AND (scheduled_at > ? OR (scheduled_at = ? AND id > ?))
+         ORDER BY scheduled_at, id
+         LIMIT ?`,
+        after.at,
+        after.at,
+        after.id,
+        SCAN_PAGE_LIMIT + 1
+      )
+    : tx.all<{
+        readonly schemaVersion: number;
+        readonly record_json: string;
+        readonly scheduled_at: number;
+        readonly id: string;
+      }>(
+        `SELECT schema_version AS schemaVersion, record_json, scheduled_at, id
+         FROM recurring_occurrences
+         WHERE outcome IS NULL AND kind <> 'range'
+         ORDER BY scheduled_at, id
+         LIMIT ?`,
+        SCAN_PAGE_LIMIT + 1
+      );
+
+  const hasMore = rows.length > SCAN_PAGE_LIMIT;
+  const page = hasMore ? rows.slice(0, SCAN_PAGE_LIMIT) : rows;
+  const occurrences = page.map((r) =>
+    readRetainedV1(r, () => readRecurringOccurrence(r.record_json))
+  );
+  const last = page[page.length - 1];
+  return {
+    occurrences,
+    next: hasMore && last ? { at: last.scheduled_at, id: last.id } : null,
+  };
+}
+
+function recordEventOccurrenceInTx(
+  tx: StorageWriteTx,
+  payload: RecordEventPayload
+): RecurringOccurrence {
+  const existing = readOccurrenceByKey(tx, payload.workspaceId, {
+    scheduleId: payload.scheduleId,
+    eventKey: payload.eventKey,
+  });
+  if (existing) return existing;
+
+  const schedule = readScheduleRow(tx, payload.workspaceId, payload.scheduleId);
+  if (!schedule || schedule.status !== 'active' || !schedule.authorization) {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'event-schedule',
+      stage: 'execute',
+    });
+  }
+  const source = {
+    kind: 'event' as const,
+    eventKey: payload.eventKey,
+    sourceTurnId: payload.sourceTurnId,
+  };
+  const snapshot = buildSnapshotFromSchedule(schedule, {
+    threadId: payload.threadId,
+    prompt: payload.prompt,
+  });
+  const identity = occurrenceIdentity(
+    schedule.id,
+    payload.timestamp,
+    source,
+    payload.generation,
+    payload.workspaceId,
+    snapshot.threadId,
+    snapshot.actor
+  );
+  const occurrence: RecurringOccurrence = {
+    id: identity.id,
+    scheduleId: schedule.id,
+    workspaceId: payload.workspaceId,
+    definitionRevision: schedule.revision,
+    generation: payload.generation,
+    initiatedBy: schedule.authorization.userId,
+    scheduledAt: payload.timestamp,
+    snapshot,
+    source,
+    requestId: identity.requestId,
+    turnId: identity.turnId,
+    queueEntryId: identity.queueEntryId,
+    inputDigest: sha256Hex(snapshot.prompt),
+    createdAt: payload.timestamp,
+    outcome: null,
+  };
+  const env = writeRetainedV1(occurrence);
+  tx.run(
+    `INSERT INTO recurring_occurrences (
+       id, schedule_id, occurrence_key, kind, scheduled_at, record_json, schema_version
+     ) VALUES (?, ?, ?, 'event', ?, ?, ?)`,
+    occurrence.id,
+    schedule.id,
+    JSON.stringify(['event', payload.eventKey]),
+    Date.parse(payload.timestamp),
+    JSON.stringify(occurrence),
+    env.schemaVersion
+  );
+  return occurrence;
+}
+
+function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): RecurringOccurrence {
+  const existing = readOccurrenceByKey(tx, payload.workspaceId, {
+    queueEntryId: payload.queueEntryId,
+  });
+  if (!existing) {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'outcome-occurrence',
+      stage: 'execute',
+    });
+  }
+  if (existing.outcome !== null) {
+    return existing;
+  }
+  const settled: RecurringOccurrence = {
+    ...existing,
+    outcome: payload.outcome,
+  };
+  const env = writeRetainedV1(settled);
+  tx.run(
+    `UPDATE recurring_occurrences
+     SET record_json = ?, schema_version = ?
+     WHERE id = ?`,
+    JSON.stringify(settled),
+    env.schemaVersion,
+    settled.id
+  );
+  return settled;
+}
+
+/** Sealed Execution operations for recurring automations and idempotency receipt reads. */
+export const automationStorageOperations = defineOwnerStorageOperations('Execution', {
+  activeWorkspaces: {
+    kind: 'read',
+    op: 'execution.automation.active-workspaces',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly scope: 'core' } => {
+      assertObject(payload, 'execution.automation.active-workspaces');
+      return { scope: 'core' };
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): ActiveWorkspaceSelection[] =>
+      value as ActiveWorkspaceSelection[],
+    handler: (ctx): ActiveWorkspaceSelection[] =>
+      ctx.tx.all<ActiveWorkspaceSelection>(
+        `SELECT workspace_id AS workspaceId, active_db_generation AS generation
+         FROM workspace_registry
+         WHERE status = 'active' AND lifecycle_state = 'active'
+         ORDER BY workspace_id`
+      ),
+  },
+
+  lineage: {
+    kind: 'read',
+    op: 'execution.automation.lineage',
+    families: ['workspace'],
+    validateInput: (payload: unknown): LineagePayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.lineage'
+      );
+      return {
+        workspaceId,
+        caller,
+        id: assertNonEmptyString(raw.id, 'id'),
+      };
+    },
+    bindSubject: (p: LineagePayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: LineagePayload) => authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): { readonly ownerUserId: string | null } =>
+      value as { readonly ownerUserId: string | null },
+    handler: (ctx, p: LineagePayload): { readonly ownerUserId: string | null } => {
+      const row = ctx.tx.get<{ readonly ownerUserId: string }>(
+        `SELECT responsible_user_id AS ownerUserId
+         FROM recurring_schedules
+         WHERE id = ? AND workspace_id = ?`,
+        p.id,
+        p.workspaceId
+      );
+      return { ownerUserId: row?.ownerUserId ?? null };
+    },
+  },
+
+  list: {
+    kind: 'read',
+    op: 'execution.automation.list',
+    families: ['workspace'],
+    validateInput: (payload: unknown): WorkspaceScopedPayload => {
+      const { workspaceId, caller } = parseWorkspaceScope(payload, 'execution.automation.list');
+      return { workspaceId, caller };
+    },
+    bindSubject: (p: WorkspaceScopedPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: WorkspaceScopedPayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): Schedule[] => value as Schedule[],
+    handler: (ctx, p: WorkspaceScopedPayload): Schedule[] => {
+      const rows = ctx.tx.all<{ readonly schemaVersion: number; readonly record_json: string }>(
+        `SELECT schema_version AS schemaVersion, record_json
+         FROM recurring_schedules
+         WHERE workspace_id = ? AND status != 'deleted'
+         ORDER BY id`,
+        p.workspaceId
+      );
+      return rows.map((row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json)));
+    },
+  },
+
+  get: {
+    kind: 'read',
+    op: 'execution.automation.get',
+    families: ['workspace'],
+    validateInput: (payload: unknown): GetSchedulePayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(payload, 'execution.automation.get');
+      return {
+        workspaceId,
+        caller,
+        id: assertNonEmptyString(raw.id, 'id'),
+      };
+    },
+    bindSubject: (p: GetSchedulePayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: GetSchedulePayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
+    handler: (ctx, p: GetSchedulePayload): Schedule | null =>
+      readScheduleRow(ctx.tx, p.workspaceId, p.id),
+  },
+
+  wake: {
+    kind: 'read',
+    op: 'execution.automation.wake',
+    families: ['workspace'],
+    validateInput: (payload: unknown): WorkspaceScopedPayload => {
+      const { workspaceId, caller } = parseWorkspaceScope(payload, 'execution.automation.wake');
+      return { workspaceId, caller };
+    },
+    bindSubject: (p: WorkspaceScopedPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: WorkspaceScopedPayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): { readonly at: number | null } =>
+      value as { readonly at: number | null },
+    handler: (ctx, p: WorkspaceScopedPayload): { readonly at: number | null } => {
+      const nextDue =
+        ctx.tx.get<{ readonly at: number | null }>(
+          `SELECT MIN(next_scheduled_at) AS at
+         FROM recurring_schedules
+         WHERE workspace_id = ? AND status = 'active' AND next_scheduled_at IS NOT NULL`,
+          p.workspaceId
+        )?.at ?? null;
+      const unsettled =
+        ctx.tx.get<{ readonly at: number | null }>(
+          `SELECT MIN(scheduled_at) AS at
+         FROM recurring_occurrences
+         WHERE outcome IS NULL AND kind <> 'range'`
+        )?.at ?? null;
+      if (nextDue === null) return { at: unsettled };
+      if (unsettled === null) return { at: nextDue };
+      return { at: Math.min(nextDue, unsettled) };
+    },
+  },
+
+  history: {
+    kind: 'read',
+    op: 'execution.automation.history',
+    families: ['workspace'],
+    validateInput: (payload: unknown): HistoryPayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.history'
+      );
+      const limit = raw.limit;
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 128) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'history-limit',
+          stage: 'validate',
+        });
+      }
+      return {
+        workspaceId,
+        caller,
+        id: assertNonEmptyString(raw.id, 'id'),
+        limit,
+        ...(typeof raw.before === 'string' && raw.before.length > 0 ? { before: raw.before } : {}),
+      };
+    },
+    bindSubject: (p: HistoryPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: HistoryPayload) => authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (
+      value: unknown
+    ): { readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null } =>
+      value as { readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null },
+    handler: (
+      ctx,
+      p: HistoryPayload
+    ): { readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null } => {
+      const schedule = readScheduleRow(ctx.tx, p.workspaceId, p.id);
+      if (!schedule) {
+        throw new StorageOperationRefusalError('automation_not_found', {
+          owner: 'Execution',
+          check: 'history-schedule',
+          stage: 'execute',
+        });
+      }
+      let beforeAt: number | null = null;
+      let beforeId: string | null = null;
+      if (p.before) {
+        const sep = p.before.indexOf(':');
+        if (sep > 0) {
+          const parsedAt = Number(p.before.slice(0, sep));
+          if (Number.isSafeInteger(parsedAt)) {
+            beforeAt = parsedAt;
+            beforeId = p.before.slice(sep + 1);
+          }
+        }
+      }
+      const rows =
+        beforeAt !== null && beforeId !== null
+          ? ctx.tx.all<{
+              readonly id: string;
+              readonly kind: string;
+              readonly scheduled_at: number;
+              readonly schemaVersion: number;
+              readonly record_json: string;
+            }>(
+              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
+               FROM recurring_occurrences
+               WHERE schedule_id = ?
+                 AND (scheduled_at < ? OR (scheduled_at = ? AND id < ?))
+               ORDER BY scheduled_at DESC, id DESC
+               LIMIT ?`,
+              p.id,
+              beforeAt,
+              beforeAt,
+              beforeId,
+              p.limit + 1
+            )
+          : ctx.tx.all<{
+              readonly id: string;
+              readonly kind: string;
+              readonly scheduled_at: number;
+              readonly schemaVersion: number;
+              readonly record_json: string;
+            }>(
+              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
+               FROM recurring_occurrences
+               WHERE schedule_id = ?
+               ORDER BY scheduled_at DESC, id DESC
+               LIMIT ?`,
+              p.id,
+              p.limit + 1
+            );
+
+      const hasMore = rows.length > p.limit;
+      const page = hasMore ? rows.slice(0, p.limit) : rows;
+      const items: AutomationHistoryEntry[] = page.map((row) => {
+        if (row.kind === 'range') {
+          const record = readRetainedV1(row, () =>
+            ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
+          );
+          return { kind: 'expired-range', record };
+        }
+        const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+        const turnPublished =
+          ctx.tx.get(
+            `SELECT 1 FROM control_turns WHERE id = ? AND thread_id = ?`,
+            record.turnId,
+            record.snapshot.threadId
+          ) !== undefined;
+        return { kind: 'occurrence', record, turnPublished };
+      });
+      const tail = page[page.length - 1];
+      return {
+        items,
+        nextBefore: hasMore && tail ? `${tail.scheduled_at}:${tail.id}` : null,
+      };
+    },
+  },
+
+  findOccurrence: {
+    kind: 'read',
+    op: 'execution.automation.find-occurrence',
+    families: ['workspace'],
+    validateInput: (payload: unknown): FindOccurrencePayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.find-occurrence'
+      );
+      const keyObj = assertObject(raw.key, 'key');
+      const key =
+        typeof keyObj.queueEntryId === 'string' && keyObj.queueEntryId.length > 0
+          ? { queueEntryId: keyObj.queueEntryId }
+          : {
+              scheduleId: assertNonEmptyString(keyObj.scheduleId, 'key.scheduleId'),
+              eventKey: assertNonEmptyString(keyObj.eventKey, 'key.eventKey'),
+            };
+      return { workspaceId, caller, key };
+    },
+    bindSubject: (p: FindOccurrencePayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: FindOccurrencePayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): RecurringOccurrence | null =>
+      value as RecurringOccurrence | null,
+    handler: (ctx, p: FindOccurrencePayload): RecurringOccurrence | null =>
+      readOccurrenceByKey(ctx.tx, p.workspaceId, p.key),
+  },
+
+  define: {
+    kind: 'write',
+    op: 'execution.automation.define',
+    families: ['workspace'],
+    validateInput: (payload: unknown): DefineSchedulePayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.define'
+      );
+      const mutObj = assertObject(raw.mutation, 'mutation');
+      const action = mutObj.action;
+      let mutation: AutomationDefinitionMutation;
+      if (action === 'create') {
+        mutation = {
+          action: 'create',
+          id: assertNonEmptyString(mutObj.id, 'mutation.id'),
+          input: CreateAutomationRequestSchema.strict().parse(mutObj.input),
+        };
+      } else if (action === 'update') {
+        mutation = {
+          action: 'update',
+          id: assertNonEmptyString(mutObj.id, 'mutation.id'),
+          input: UpdateAutomationRequestSchema.strict().parse(mutObj.input),
+        };
+      } else if (action === 'delete') {
+        mutation = {
+          action: 'delete',
+          id: assertNonEmptyString(mutObj.id, 'mutation.id'),
+        };
+      } else {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'mutation-action',
+          stage: 'validate',
+        });
+      }
+      return {
+        workspaceId,
+        caller,
+        timestamp: assertNonEmptyString(raw.timestamp, 'timestamp'),
+        userId: assertNonEmptyString(raw.userId, 'userId'),
+        mutation,
+        ...(raw.actor ? { actor: raw.actor as Actor } : {}),
+        ...(raw.authentication
+          ? { authentication: raw.authentication as AuditEvent['authentication'] }
+          : {}),
+      };
+    },
+    bindSubject: (p: DefineSchedulePayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: DefineSchedulePayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
+    receipt: { mode: 'none' },
+    handler: (ctx, p: DefineSchedulePayload): Schedule | null => defineScheduleInTx(ctx.tx, p),
+  },
+
+  scan: {
+    kind: 'write',
+    op: 'execution.automation.scan',
+    families: ['workspace'],
+    validateInput: (payload: unknown): ScanPayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.scan'
+      );
+      const generation = raw.generation;
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'scan-generation',
+          stage: 'validate',
+        });
+      }
+      let after: ScanPayload['after'];
+      if (raw.after !== undefined) {
+        const afterObj = assertObject(raw.after, 'after');
+        if (typeof afterObj.at !== 'number' || !Number.isSafeInteger(afterObj.at)) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'after.at',
+            stage: 'validate',
+          });
+        }
+        after = { at: afterObj.at, id: assertNonEmptyString(afterObj.id, 'after.id') };
+      }
+      return {
+        workspaceId,
+        caller,
+        generation,
+        timestamp: assertNonEmptyString(raw.timestamp, 'timestamp'),
+        after,
+      };
+    },
+    bindSubject: (p: ScanPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: ScanPayload) => authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (
+      value: unknown
+    ): {
+      readonly occurrences: RecurringOccurrence[];
+      readonly next: { readonly at: number; readonly id: string } | null;
+    } =>
+      value as {
+        readonly occurrences: RecurringOccurrence[];
+        readonly next: { readonly at: number; readonly id: string } | null;
+      },
+    receipt: { mode: 'none' },
+    handler: (ctx, p: ScanPayload) => scanWorkspaceSchedulesInTx(ctx.tx, p),
+  },
+
+  event: {
+    kind: 'write',
+    op: 'execution.automation.event',
+    families: ['workspace'],
+    validateInput: (payload: unknown): RecordEventPayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.event'
+      );
+      const generation = raw.generation;
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'event-generation',
+          stage: 'validate',
+        });
+      }
+      return {
+        workspaceId,
+        caller,
+        generation,
+        scheduleId: assertNonEmptyString(raw.scheduleId, 'scheduleId'),
+        eventKey: assertNonEmptyString(raw.eventKey, 'eventKey'),
+        sourceTurnId: assertNonEmptyString(raw.sourceTurnId, 'sourceTurnId'),
+        queueEntryId: assertNonEmptyString(raw.queueEntryId, 'queueEntryId'),
+        threadId: assertNonEmptyString(raw.threadId, 'threadId'),
+        prompt: assertNonEmptyString(raw.prompt, 'prompt'),
+        timestamp: assertNonEmptyString(raw.timestamp, 'timestamp'),
+      };
+    },
+    bindSubject: (p: RecordEventPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: RecordEventPayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
+    receipt: { mode: 'none' },
+    handler: (ctx, p: RecordEventPayload): RecurringOccurrence =>
+      recordEventOccurrenceInTx(ctx.tx, p),
+  },
+
+  outcome: {
+    kind: 'write',
+    op: 'execution.automation.outcome',
+    families: ['workspace'],
+    validateInput: (payload: unknown): SettleOutcomePayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.outcome'
+      );
+      const outObj = assertObject(raw.outcome, 'outcome');
+      if (outObj.kind !== 'accepted' && outObj.kind !== 'refused') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'outcome.kind',
+          stage: 'validate',
+        });
+      }
+      return {
+        workspaceId,
+        caller,
+        queueEntryId: assertNonEmptyString(raw.queueEntryId, 'queueEntryId'),
+        outcome: raw.outcome as NonNullable<RecurringOccurrence['outcome']>,
+      };
+    },
+    bindSubject: (p: SettleOutcomePayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: SettleOutcomePayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
+    receipt: { mode: 'none' },
+    handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence => settleOutcomeInTx(ctx.tx, p),
+  },
+
+  idempotencyReceiptGet: {
+    kind: 'read',
+    op: 'execution.idempotency-receipt.get',
+    families: ['user', 'core', 'workspace'],
+    validateInput: (payload: unknown): ReadIdempotencyReceiptPayload => {
+      const obj = assertObject(payload, 'execution.idempotency-receipt.get');
+      return {
+        dbKey: assertNonEmptyString(obj.dbKey, 'dbKey'),
+        requestKey: assertNonEmptyString(obj.requestKey, 'requestKey'),
+        nowIso: assertNonEmptyString(obj.nowIso, 'nowIso'),
+      };
+    },
+    bindSubject: (p: ReadIdempotencyReceiptPayload) => p.dbKey,
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): StoredCommandReceiptRow | null =>
+      value as StoredCommandReceiptRow | null,
+    handler: (ctx, p: ReadIdempotencyReceiptPayload): StoredCommandReceiptRow | null => {
+      const row = ctx.tx.get<StoredCommandReceiptRow>(
+        `SELECT request_key AS key, command_name AS command, request_id AS requestId,
+                scope_json AS scopeJson, input_hash AS inputHash,
+                response_kind AS responseKind, response_id AS responseId,
+                response_json AS responseJson, created_at AS createdAt, expires_at AS expiresAt
+         FROM idempotency_requests
+         WHERE request_key = ?`,
+        p.requestKey
+      );
+      if (!row) return null;
+      if (row.expiresAt !== null && row.expiresAt <= p.nowIso) return null;
+      return row;
+    },
+  },
+});
+
+/** Sealed operation tokens for Automation & idempotency receipt storage. */
+export const automationStorageOps = automationStorageOperations.ops;

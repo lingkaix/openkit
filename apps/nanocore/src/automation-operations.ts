@@ -2,20 +2,22 @@ import type {
   AUTOMATION_OPERATION_DEFINITIONS,
   AutomationHistoryResponse,
 } from '@openkit/app-api-schemas';
-import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js';
+import { verifyCurrentDeploymentAdminOffMain } from './auth/nanohost-transport-native.js';
 import { isThreadIdVisible } from './auth/thread-visibility.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   AutomationScheduleUnavailableError,
 } from './lib/automation-store.js';
-import { StoreRecordNotFoundError } from './lib/store.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type OperationImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 import { scheduledHistoryPublicationIssue } from './runtime/recurring-schedule-service.js';
+import { getThread, workspaceHistory } from './runtime/work-history.js';
 import { findSchedulerAdmissionForStart } from './scheduler-records.js';
 import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
+import { workspaceTarget } from './storage/workspace-target.js';
 /** Joins fixed-interval operations to the durable Workspace schedule owner. */
 export function createAutomationOperationImplementations(
   dependencies: Pick<OperationInvocationDependencies, 'automationStore' | 'coreDb' | 'store'>
@@ -29,7 +31,7 @@ export function createAutomationOperationImplementations(
       // before metadata reads; the store repeats the lease check before OPEN.
       try {
         store.refuseFencedScheduleRead(workspaceIds);
-        requireWorkspaceRecords(workspaceIds);
+        await requireWorkspaceRecords(workspaceIds);
         return {
           items: await store.listAuthorizedAutomations(workspaceIds),
         };
@@ -122,15 +124,15 @@ export function createAutomationOperationImplementations(
     },
     'automation.create': async (input, context) => {
       const actor = publicOperationActor(context);
-      requireWorkspaceRecords([input.workspaceId]);
-      requireThread(input.workspaceId, input.threadId, actor.userId, context);
+      await requireWorkspaceRecords([input.workspaceId]);
+      await requireThread(input.workspaceId, input.threadId, actor.userId, context);
       return await store.createAutomation(actor.userId, input, {
         actor,
         authentication: context.authentication,
         revalidate: async () => {
           await context.recheckAdmission?.();
-          requireWorkspaceRecords([input.workspaceId]);
-          requireThread(input.workspaceId, input.threadId, actor.userId, context);
+          await requireWorkspaceRecords([input.workspaceId]);
+          await requireThread(input.workspaceId, input.threadId, actor.userId, context);
         },
       });
     },
@@ -139,7 +141,7 @@ export function createAutomationOperationImplementations(
       try {
         await requireAdmittedSchedule(input.automationId, context);
         if (input.threadId)
-          requireThread(
+          await requireThread(
             context.resolvedLineage!.workspaceId,
             input.threadId,
             actor.userId,
@@ -153,7 +155,7 @@ export function createAutomationOperationImplementations(
             await context.recheckAdmission?.();
             await requireAdmittedSchedule(automationId, context);
             if (input.threadId)
-              requireThread(
+              await requireThread(
                 context.resolvedLineage!.workspaceId,
                 input.threadId,
                 actor.userId,
@@ -202,25 +204,31 @@ export function createAutomationOperationImplementations(
     },
   } satisfies Pick<OperationImplementations, keyof typeof AUTOMATION_OPERATION_DEFINITIONS>;
   /** A schedule targets an existing Thread in its admitted Workspace. */
-  function requireThread(
+  async function requireThread(
     workspaceId: string,
     threadId: string,
     userId: string,
     context: Parameters<OperationImplementations['automation.delete']>[1]
-  ): void {
+  ): Promise<void> {
     try {
+      const isAdmin =
+        context.kind === 'public' && dependencies.coreDb !== undefined
+          ? (await verifyCurrentDeploymentAdminOffMain(dependencies.coreDb.dataRoot, context.actor))
+              .isDeploymentAdministrator
+          : false;
+      if (dependencies.coreDb) {
+        await getThread(
+          workspaceHistory(dependencies.coreDb.dataRoot, workspaceId, {
+            kind: 'user',
+            userId,
+            isDeploymentAdministrator: isAdmin,
+          }),
+          threadId
+        );
+        return;
+      }
       dependencies.store!.getThread(workspaceId, threadId);
-      if (
-        !isThreadIdVisible(
-          dependencies.store!,
-          workspaceId,
-          threadId,
-          userId,
-          context.kind === 'public' &&
-            dependencies.coreDb !== undefined &&
-            isCurrentDeploymentAdministrator(dependencies.coreDb, context.actor)
-        )
-      )
+      if (!isThreadIdVisible(dependencies.store!, workspaceId, threadId, userId, isAdmin))
         throw new OperationError(
           'automation_target_not_found',
           'Schedule target Thread not found.',
@@ -237,8 +245,14 @@ export function createAutomationOperationImplementations(
     }
   }
   /** Collection and creation retain the former uncaught Workspace-record failure. */
-  function requireWorkspaceRecords(workspaceIds: readonly string[]): void {
+  async function requireWorkspaceRecords(workspaceIds: readonly string[]): Promise<void> {
     try {
+      if (dependencies.coreDb) {
+        for (const workspaceId of workspaceIds) {
+          await workspaceTarget(dependencies.coreDb.dataRoot, workspaceId, { access: 'read' });
+        }
+        return;
+      }
       for (const workspaceId of workspaceIds) dependencies.store!.getWorkspace(workspaceId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError)) throw error;
@@ -259,7 +273,11 @@ export function createAutomationOperationImplementations(
       lineage.ownerUserId !== admitted.ownerUserId
     )
       throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
-    dependencies.store!.getWorkspace(lineage.workspaceId);
+    if (dependencies.coreDb) {
+      await workspaceTarget(dependencies.coreDb.dataRoot, lineage.workspaceId, { access: 'read' });
+    } else {
+      dependencies.store!.getWorkspace(lineage.workspaceId);
+    }
   }
 }
 

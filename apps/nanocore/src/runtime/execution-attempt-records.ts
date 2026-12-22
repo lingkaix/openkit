@@ -24,13 +24,8 @@ import {
   transitionClaimedSchedulerAdmission,
 } from '../scheduler-records.js';
 import { revokeRunBoundAccessTokensInDb } from '../storage/access-token-revocation-records.js';
-import type { ExecutionGrant } from '../storage/control-kernel-port.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  SchedulerExecutionAttemptSchema as AttemptSchema,
-  ExecutionAttemptRefusal,
-} from '../storage/execution-attempt-codecs.js';
 import type {
   ExecutionBackendCorrelation,
   ExecutionBackendObservation,
@@ -46,14 +41,39 @@ import {
   readKernelSchedulerGrantInDb,
 } from './execution-journal.js';
 import {
+  SchedulerExecutionAttemptSchema as AttemptSchema,
+  type ExecutionGrant,
   type ExecutionJournalIntent,
   type ExecutionStepRef,
+  type SandboxTurnAdmission,
+  SandboxTurnAdmissionSchema,
   type SchedulerPreparationClaim,
   SchedulerPreparationClaimSchema,
   type SchedulerRetirementSelection,
   SchedulerRetirementSelectionSchema,
 } from './execution-step-journal.js';
-import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
+
+export { type SandboxTurnAdmission, SandboxTurnAdmissionSchema };
+
+/** Raised when a scheduler execution attempt transition violates its owning invariant. */
+export class ExecutionAttemptRefusal extends Error {
+  constructor(
+    message: string,
+    readonly code?: string
+  ) {
+    super(message);
+    this.name = 'ExecutionAttemptRefusal';
+  }
+}
+
+const NANO_HOST_STARTUP_BUDGET_MS = 1_500_000;
+/** Default NanoHost worker heartbeat window before liveness expires. */
+export const NANO_HOST_HEARTBEAT_BUDGET_MS = 30_000;
+
+/** Preparation and submission share the first attempt clock across writer queue waits. */
+export function nanoHostStartupDeadline(attempt: { readonly createdAt: string }): string {
+  return new Date(Date.parse(attempt.createdAt) + NANO_HOST_STARTUP_BUDGET_MS).toISOString();
+}
 
 /** The production execution authority budget, fixed once at native submission. */
 export const EXECUTION_ATTEMPT_BUDGET_MS = 7_200_000;

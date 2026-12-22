@@ -1,17 +1,580 @@
 import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
+  type AuditEvent,
+  ExecutionAttemptIdSchema,
+  LaunchIdSchema,
   NanoHostPhysicalEpochSchema,
   SandboxPhysicalStopResultSchema,
+  ThreadIdSchema,
+  TurnIdSchema,
   type WorkOwner,
+  WorkOwnerSchema,
+  WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  WorkerCanonicalTerminalEventDataSchema,
+  WorkerLineageSchema,
+  WorkerSequenceSchema,
+} from '@openkit/worker-protocol';
 import { z } from 'zod';
-import type { RepairCallOutcome } from '../storage/control-kernel-port.js';
-import type {
-  KernelExecutionEvidence,
-  KernelExecutionGrant,
-  KernelInputStep,
-} from '../storage/control-kernel-proof-codecs.js';
+import type { DurableOriginalCommitRecord } from '../storage/lifecycle-commit-p03.js';
+import type { StorageIntent, StorageReceipt, StorageResult } from '../storage/storage-owner.js';
+import type { ExecutionBackendCorrelation } from './execution-backend.js';
+import type { NanoHostCreatorSession } from './nanohost-effect-identity.js';
+import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
+import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+
+const boundedReference = z.string().min(1).max(512);
+const inputDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const evidenceDigest = z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/);
+const kernelExecutionRef = z.strictObject({
+  owner: WorkOwnerSchema,
+  executionId: boundedReference,
+});
+const kernelExecutionStepRef = z.strictObject({
+  execution: kernelExecutionRef,
+  stepId: boundedReference,
+});
+const grantCoordinates = z.strictObject({
+  attemptId: ExecutionAttemptIdSchema,
+  backendId: boundedReference,
+  bindingRef: boundedReference.nullable(),
+  inputRef: boundedReference.nullable(),
+  operationId: boundedReference,
+  execution: kernelExecutionRef,
+  turnId: TurnIdSchema,
+  generation: boundedReference,
+});
+
+/** Original preparation and submitted grants have distinct closed clock facts. */
+export const KernelExecutionGrantSchema = z.union([
+  grantCoordinates.extend({
+    deadline: z.null(),
+    preparationStep: kernelExecutionStepRef,
+  }),
+  grantCoordinates.extend({ deadline: z.iso.datetime() }),
+]);
+
+export const KernelGrantStepSchema = z.strictObject({
+  version: z.literal(1),
+  grant: KernelExecutionGrantSchema,
+  requestDigest: evidenceDigest,
+  submission: z.boolean(),
+});
+
+export type KernelExecutionGrant = z.infer<typeof KernelGrantStepSchema>;
+
+/** A local reference to exact original content, never the bytes themselves. */
+export const SelectedKernelInputSchema = z.strictObject({
+  input: z.strictObject({
+    owner: WorkOwnerSchema,
+    inputId: boundedReference,
+    digest: inputDigest,
+  }),
+  order: z.number().int().nonnegative(),
+  originalInvocationId: boundedReference,
+  grant: KernelExecutionGrantSchema,
+});
+
+const inputObservationCoordinates = {
+  obligation: kernelExecutionStepRef,
+  selected: SelectedKernelInputSchema,
+  boundary: boundedReference,
+};
+const boundedEvidence = {
+  ref: boundedReference,
+  digest: evidenceDigest,
+};
+const inputEvidence = z.union([
+  z.strictObject({ ...boundedEvidence, backendId: boundedReference }),
+  z.strictObject({ ...boundedEvidence, owner: WorkOwnerSchema }),
+]);
+
+/** Exact linked findings, including honest unknown and non-submission. */
+export const KernelInputProofSchema = z.union([
+  z.strictObject({
+    ...inputObservationCoordinates,
+    kind: z.literal('intake'),
+    finding: z.enum(['accepted', 'consumed']),
+    evidence: inputEvidence,
+  }),
+  z.strictObject({
+    ...inputObservationCoordinates,
+    kind: z.literal('intake'),
+    finding: z.literal('unknown'),
+    evidence: inputEvidence.nullable(),
+  }),
+  z.strictObject({
+    ...inputObservationCoordinates,
+    kind: z.literal('non-submission'),
+    reason: z.enum(['refused-before-contact', 'removed-before-processing']),
+    evidence: inputEvidence,
+  }),
+]);
+
+export const KernelExecutionProofIntentSchema = z.strictObject({
+  deploymentId: boundedReference,
+  sourceOwner: boundedReference,
+  verb: z.literal('apply-execution-proof'),
+  occurrenceKey: boundedReference,
+  requestId: z.uuid(),
+  target: KernelExecutionGrantSchema,
+  expectedGeneration: boundedReference.nullable(),
+  inputDigest: evidenceDigest,
+});
+
+/** Immutable invocation obligation or linked outcome. */
+export const KernelInputStepSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    version: z.literal(1),
+    kind: z.literal('input-obligation'),
+    selected: SelectedKernelInputSchema,
+  }),
+  z.strictObject({
+    version: z.literal(1),
+    kind: z.literal('input-proof'),
+    intent: KernelExecutionProofIntentSchema,
+    proof: KernelInputProofSchema,
+  }),
+]);
+
+export type KernelInputStep = z.infer<typeof KernelInputStepSchema>;
+
+export const KernelFenceProofSchema = z.strictObject({
+  kind: z.literal('fence'),
+  fence: z.strictObject({ ...boundedEvidence, backendId: boundedReference }),
+  coveredScopeRefs: z.array(boundedReference).min(1).max(256),
+});
+
+export const KernelSubmissionProofSchema = z.union([
+  z.strictObject({
+    kind: z.literal('submission'),
+    disposition: z.enum(['accepted', 'not_accepted']),
+    evidence: z.strictObject({ ...boundedEvidence, backendId: boundedReference }),
+  }),
+  z.strictObject({
+    kind: z.literal('submission'),
+    disposition: z.literal('unknown'),
+    evidence: z.strictObject({ ...boundedEvidence, backendId: boundedReference }).nullable(),
+  }),
+]);
+
+export const KernelHandoffSchema = z.strictObject({
+  ...boundedEvidence,
+  owner: WorkOwnerSchema,
+  kind: z.enum(['terminal-publication', 'output', 'evidence', 'outside-workspace-collection']),
+});
+
+/** Submission, fence and handoff facts remain independent on the original execution. */
+export const KernelExecutionEvidenceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    version: z.literal(1),
+    kind: z.literal('submission'),
+    intent: KernelExecutionProofIntentSchema,
+    proof: KernelSubmissionProofSchema,
+  }),
+  z.strictObject({
+    version: z.literal(1),
+    kind: z.literal('fence'),
+    intent: KernelExecutionProofIntentSchema,
+    proof: KernelFenceProofSchema,
+  }),
+  z.strictObject({
+    version: z.literal(1),
+    kind: z.literal('handoff'),
+    intent: KernelExecutionProofIntentSchema,
+    handoff: KernelHandoffSchema,
+  }),
+]);
+
+export type KernelExecutionEvidence = z.infer<typeof KernelExecutionEvidenceSchema>;
+
+const admissionIdentity = z.string().min(1);
+/** Canonical Sandbox Turn admission reservation schema shared with turn-launch-records. */
+export const SandboxTurnAdmissionSchema = z.strictObject({
+  workspaceId: admissionIdentity,
+  dbGeneration: z.number().int().positive(),
+  threadId: admissionIdentity,
+  turnId: admissionIdentity,
+  attemptId: admissionIdentity,
+  incarnationId: admissionIdentity,
+  harnessInstanceId: admissionIdentity,
+  bindingId: admissionIdentity,
+  harnessKind: admissionIdentity,
+  requestedSession: admissionIdentity.nullable(),
+  sourceReportRunId: admissionIdentity.nullable(),
+  expectedThreadRevision: z.number().int().positive(),
+  expectedTurnRevision: z.number().int().positive(),
+  operationId: z.string().regex(/^[0-9a-f]{64}$/),
+  sequence: z.number().int().nonnegative(),
+  claimDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  deadlineAt: z.string().datetime(),
+  kind: z.enum(['join', 'bind']),
+});
+
+export type SandboxTurnAdmission = z.infer<typeof SandboxTurnAdmissionSchema>;
+
+/** SQLite-verifiable slice of the frozen Thread continuity basis passed by value to T1. */
+export const FrozenThreadContinuityBasisSchema = z.strictObject({
+  harnessKind: z.string().min(1).nullable(),
+  currentRun: z.string().min(1).nullable(),
+  reportingRunId: z.string().min(1).nullable(),
+  sourceLaunchId: z.string().min(1).nullable(),
+  packageSnapshotId: z.string().min(1).nullable(),
+  sessionRef: z.string().min(1).nullable(),
+  nativeHandleDigest: z.string().min(1).nullable(),
+  retainedStorage: z
+    .strictObject({
+      storageRef: z.string().min(1),
+      workSlotRef: z.string().min(1),
+      attachmentGeneration: z.number().int().positive(),
+    })
+    .nullable(),
+});
+
+export type FrozenThreadContinuityBasis = z.infer<typeof FrozenThreadContinuityBasisSchema>;
+
+/** Validated Sandbox Create receipt outcome schema. */
+export const CreateReceiptOutcomeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('created'),
+    outcomeDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+  z.strictObject({
+    kind: z.literal('effect_failed'),
+    outcomeDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    storageEvidence: z.strictObject({
+      kind: z.enum(['not_touched', 'prior_available', 'detached_available', 'unusable']),
+    }),
+  }),
+]);
+
+/** Retained scheduler execution attempt record schema. */
+export const SchedulerExecutionAttemptSchema = z.object({
+  attemptId: ExecutionAttemptIdSchema,
+  queueEntryId: z.string().min(1),
+  backendId: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  launchId: LaunchIdSchema.nullable(),
+  preparationInputJson: z.string(),
+  inputRef: z.string().min(1).nullable(),
+  bindingRef: z.string().min(1).nullable(),
+  phase: z.enum(['open', 'closing', 'closed']),
+  disposition: z.enum(['not_accepted', 'accepted', 'unknown']),
+  operationId: z.string().min(1).nullable(),
+  deadline: z.string().datetime().nullable(),
+  terminalCause: z.string().nullable(),
+  outcomeRef: z.string().nullable(),
+  fenceRef: z.string().nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+
+/** Exact authenticated Core final-status coordinates. */
+export const ControlWorkerFinalStatusInputSchema = z
+  .object({
+    lineage: WorkerLineageSchema,
+    sandboxBindingRef: z.string().min(1),
+    tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
+    byteLength: z.number().int().nonnegative().safe(),
+  })
+  .strict();
+
+/** Original terminal record and clocks. */
+export const ControlWorkerFinalStatusPayloadSchema = z
+  .object({
+    terminalData: WorkerCanonicalTerminalEventDataSchema,
+    sequence: WorkerSequenceSchema,
+    acceptedAt: z.string(),
+    eventAcceptedAt: z.string(),
+    requireContinuous: z.literal(true).optional(),
+  })
+  .strict();
+
+/** Existing final and event stream facts returned after durable commit. */
+export const ControlWorkerFinalStatusResultSchema = z
+  .object({
+    finalStatusDuplicate: z.boolean(),
+    eventDuplicate: z.boolean(),
+    nextFinalStatusSequence: WorkerSequenceSchema,
+    nextEventSequence: WorkerSequenceSchema,
+  })
+  .strict();
+
+export type ControlWorkerFinalStatusInput = z.infer<typeof ControlWorkerFinalStatusInputSchema>;
+export type ControlWorkerFinalStatusPayload = z.infer<typeof ControlWorkerFinalStatusPayloadSchema>;
+export type ControlWorkerFinalStatusCommand = Omit<ControlWorkerFinalStatusInput, 'byteLength'> & {
+  readonly payload: ControlWorkerFinalStatusPayload;
+};
+export type ControlWorkerFinalStatusResult = z.infer<typeof ControlWorkerFinalStatusResultSchema>;
+
+export const ControlWorkerFinalStatusRefusalSchema = z
+  .object({
+    operation: z.literal('worker-control-final-status'),
+    code: z.enum([
+      'worker_control_unauthorized',
+      'worker_control_lineage_mismatch',
+      'worker_control_reconnect_required',
+      'worker_control_lease_not_live',
+      'worker_control_sequence_conflict',
+      'worker_control_sequence_stale',
+      'worker_control_final_evidence_unavailable',
+    ]),
+    message: z.string(),
+    status: z.union([z.literal(401), z.literal(403), z.literal(409), z.literal(503)]),
+  })
+  .strict();
+
+export class WorkerFinalStatusRefusal extends Error {
+  constructor(
+    readonly code: z.infer<typeof ControlWorkerFinalStatusRefusalSchema>['code'],
+    message: string,
+    readonly status: 401 | 403 | 409 | 503
+  ) {
+    super(message);
+  }
+}
+
+export function readWorkerFinalEvidenceOrNull<Args extends unknown[], Value>(
+  read: (...args: Args) => Value,
+  ...args: Args
+): Value | null {
+  try {
+    return read(...args);
+  } catch (error) {
+    if (
+      error instanceof WorkerFinalStatusRefusal &&
+      error.code === 'worker_control_final_evidence_unavailable'
+    )
+      return null;
+    throw error;
+  }
+}
+
+export function refuseWorkerFinalEvidence(): never {
+  throw new WorkerFinalStatusRefusal(
+    'worker_control_final_evidence_unavailable',
+    'Core Worker final owner cannot verify the original final evidence.',
+    503
+  );
+}
+
+/** Strict prepared-image settlement identity validated at admission and settlement (RG-A8). */
+export const WorkerImageSettlementIdentitySchema = z
+  .object({
+    authoredArtifactId: z.string().min(1),
+    authoredArtifactVersion: z.literal(1),
+    authoredContentDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    inputDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+export type WorkerImageSettlementIdentity = z.infer<typeof WorkerImageSettlementIdentitySchema>;
+
+/** Immutable durable prepared-image settlement record schema (RG-A8). */
+export const WorkerImageSettlementSchema = WorkerImageSettlementIdentitySchema.extend({
+  requestId: z.string().regex(/^[0-9a-f]{64}$/),
+  operation: z.enum(['image.acquire', 'image.build']),
+  outcome: z.discriminatedUnion('kind', [
+    z
+      .object({
+        kind: z.literal('success'),
+        imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('failure'),
+        failureCode: z.literal('effect_failed'),
+      })
+      .strict(),
+  ]),
+}).strict();
+
+export type WorkerImageSettlement = z.infer<typeof WorkerImageSettlementSchema>;
+
+/** Emitted when prepared-image settlement cannot yet be durably confirmed (retried on later sync). */
+export class WorkerImageSettlementDeferred extends Error {
+  constructor(message = 'Worker image settlement is deferred pending durable confirmation.') {
+    super(message);
+    this.name = 'WorkerImageSettlementDeferred';
+  }
+}
+
+/** Emitted when a settled prepared-image outcome contradicts an already committed settlement. */
+export class WorkerImageSettlementConflict extends Error {
+  constructor(message = 'Worker image settlement contradicts the committed settlement.') {
+    super(message);
+    this.name = 'WorkerImageSettlementConflict';
+  }
+}
+
+/** Observations from one admitted NanoHost owner. */
+export interface NanoHostCoreReads {
+  readTarget(targetId: string): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+  readBackendSession(
+    key: { readonly attemptId: string } | { readonly packageSnapshotId: string }
+  ): StorageResult<'nanohost', WorkerBackendSessionRecord | null>;
+  readCreator(
+    session: WorkerBackendSessionRecord
+  ): StorageResult<'nanohost', NanoHostCreatorSession | null>;
+  readOriginalCommit(
+    originalKey: string
+  ): StorageResult<'nanohost', DurableOriginalCommitRecord | null>;
+  readResident(bindingRef: string): StorageResult<
+    'nanohost',
+    {
+      readonly binding: string;
+      readonly origin: string;
+      readonly target: string;
+      readonly drain: string;
+      readonly refusalDrained: boolean;
+    } | null
+  >;
+  listDrainingResidents(
+    after: string | null,
+    limit: number
+  ): StorageResult<
+    'nanohost',
+    { readonly bindings: readonly string[]; readonly next: string | null }
+  >;
+}
+
+export interface WorkInputRef {
+  readonly owner: WorkOwner;
+  readonly inputId: string;
+  readonly digest: string;
+}
+
+export type ExecutionGrant = ExecutionBackendCorrelation & {
+  readonly execution: ExecutionJournalRef;
+  readonly turnId: string;
+  readonly generation: string;
+} & (
+    | { readonly deadline: null; readonly preparationStep: ExecutionStepRef }
+    | { readonly deadline: string }
+  );
+
+export type SubmittedNanoHostGrant = Extract<ExecutionGrant, { readonly deadline: string }>;
+
+export interface SelectedExecutionInput {
+  readonly input: WorkInputRef;
+  readonly order: number;
+  readonly originalInvocationId: string;
+  readonly grant: ExecutionGrant;
+}
+
+interface ExecutionEvidenceRef {
+  readonly ref: string;
+  readonly digest: string;
+}
+
+export interface BackendEvidenceRef extends ExecutionEvidenceRef {
+  readonly backendId: string;
+}
+
+export interface WorkEvidenceRef extends ExecutionEvidenceRef {
+  readonly owner: WorkOwner;
+}
+
+export type ExecutionInputProof<Evidence extends ExecutionEvidenceRef = BackendEvidenceRef> = {
+  readonly obligation: ExecutionStepRef;
+  readonly selected: SelectedExecutionInput;
+  readonly boundary: string;
+} & (
+  | {
+      readonly kind: 'intake';
+      readonly finding: 'accepted' | 'consumed';
+      readonly evidence: Evidence;
+    }
+  | { readonly kind: 'intake'; readonly finding: 'unknown'; readonly evidence: Evidence | null }
+  | {
+      readonly kind: 'non-submission';
+      readonly reason: 'refused-before-contact' | 'removed-before-processing';
+      readonly evidence: Evidence;
+    }
+);
+
+export type ExecutionOperationProof =
+  | ({ readonly kind: 'submission' } & (
+      | { readonly disposition: 'accepted' | 'not_accepted'; readonly evidence: BackendEvidenceRef }
+      | { readonly disposition: 'unknown'; readonly evidence: BackendEvidenceRef | null }
+    ))
+  | {
+      readonly kind: 'fence';
+      readonly fence: BackendEvidenceRef;
+      readonly coveredScopeRefs: readonly string[];
+    };
+
+export interface ExecutionHandoff extends WorkEvidenceRef {
+  readonly kind: 'terminal-publication' | 'output' | 'evidence' | 'outside-workspace-collection';
+}
+
+export type ExecutionProofIntent = StorageIntent<string, 'apply-execution-proof', ExecutionGrant>;
+
+export type ExecutionProofReceipt = StorageReceipt<
+  ExecutionProofIntent,
+  { readonly step: ExecutionStepRef }
+>;
+
+export type RepairCallIntent = StorageIntent<
+  'control-kernel',
+  'repair.model-call',
+  {
+    readonly entryStep: ExecutionStepRef;
+    readonly attemptId: string;
+    readonly invocationId: string;
+    readonly callId: string;
+    readonly routeRef: string;
+    readonly allocationRef: string;
+  }
+>;
+
+export type RepairCallReservation = Extract<
+  StorageReceipt<RepairCallIntent, { readonly step: ExecutionStepRef }>,
+  { readonly disposition: 'applied' }
+>;
+
+export interface RepairCallOutcome {
+  readonly disposition: 'succeeded' | 'failed' | 'unknown';
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+}
+
+export type RepairCallInspection =
+  | { readonly state: 'reserved'; readonly reservation: RepairCallReservation }
+  | { readonly state: 'terminal'; readonly auditEventId: AuditEvent['id'] }
+  | { readonly state: 'refused'; readonly reason: 'policy' | 'vault' | 'budget' }
+  | { readonly state: 'absent' | 'unknown' | 'conflict' };
+
+/** Observer facts shared by retained retirement inspection receipts. */
+export interface NanoHostRetirementProof {
+  readonly observer: {
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+  };
+}
+
+/** Sharing actor identity schema for Core journal codecs. */
+export const ControlCoreSharingActorSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('local'), userId: z.string().min(1) }),
+  z.strictObject({
+    kind: z.literal('session'),
+    userId: z.string().min(1),
+    adminTokenId: z.string().min(1).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('token'),
+    userId: z.string().min(1),
+    tokenId: z.string().min(1),
+    tokenScope: z.string().min(1),
+  }),
+]);
 
 /** Authenticated idle Delete outcome retained on the existing linked consumption. */
 export const CoreIdleDeleteReceiptSchema = z.strictObject({

@@ -229,7 +229,6 @@
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/control-store.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
-        "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
         "apps/nanocore/src/storage/core-write-readback-worker.ts",
         "apps/nanocore/src/storage/core-write-command.ts",
         "apps/nanocore/src/storage/core-write-decision-word.ts",
@@ -742,11 +741,6 @@
           "id": "P145",
           "path": "apps/nanocore/src/storage/control-store-read-metadata.ts",
           "exports": ["listWorkspaceExecutionIdsByWorkId", "readSandboxResidentByBindingRefs"]
-        },
-        {
-          "id": "P147",
-          "path": "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
-          "exports": ["OwnerReadQueries"]
         },
         {
           "id": "P148",
@@ -1775,14 +1769,12 @@
         "apps/nanocore/src/storage/control-store-recovery.ts",
         "apps/nanocore/src/storage/core-journal-codecs.ts",
         "apps/nanocore/src/storage/core-journal-native.ts",
-        "apps/nanocore/src/storage/core-journal-obligations.ts",
         "apps/nanocore/src/storage/core-write-reads.ts",
         "apps/nanocore/src/storage/execution-attempt-codecs.ts",
         "apps/nanocore/src/storage/execution-attempt-native.ts",
         "apps/nanocore/src/storage/harness-lifecycle-codecs.ts",
         "apps/nanocore/src/storage/harness-lifecycle-native.ts",
         "apps/nanocore/src/storage/host-desired-obligations.ts",
-        "apps/nanocore/src/storage/nanohost-core-reads.ts",
         "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
         "apps/nanocore/src/storage/nanohost-recovery-native.ts",
         "apps/nanocore/src/storage/nanohost-retirement-native.ts",
@@ -1945,28 +1937,9 @@
           ]
         },
         {
-          "id": "P88",
-          "path": "apps/nanocore/src/storage/nanohost-core-reads.ts",
-          "exports": [
-            "VerifiedReadOpening",
-            "executeBoundedSnapshotRead",
-            "isAdmittedWorkerStorageContributorAuthorized",
-            "matchesNativeImageSettlementReceipt",
-            "matchesNativeSandboxStopReceipt",
-            "readCurrentHostReadyFactsFromNative",
-            "readWorkerStorageAudience",
-            "runInVerifiedShortSnapshot"
-          ]
-        },
-        {
           "id": "P97",
           "path": "apps/nanocore/src/runtime/native-resume-selection.ts",
           "exports": ["selectThreadSessionPlan", "ThreadNativeResumeSource"]
-        },
-        {
-          "id": "P102",
-          "path": "apps/nanocore/src/storage/core-journal-obligations.ts",
-          "exports": ["createCoreJournalDesiredBridge", "PARTICIPANT_OWNER"]
         },
         {
           "id": "P103",

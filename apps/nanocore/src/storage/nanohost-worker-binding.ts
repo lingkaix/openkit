@@ -1,9 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
+import { canonicalJsonText } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import type { NanoHostAttemptTokenBindingResolution } from '../runtime/nanohost-attempt-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  type NanoHostRuntimeTargetRecord,
+} from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSessionByPackage,
+  readNanoHostWorkerLease,
   readNanoHostWorkerRouteBinding,
 } from '../runtime/worker-backend-session-records.js';
 import {
@@ -16,12 +22,92 @@ import type {
   WorkerControlLineage,
 } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from './db.js';
-import { hasAcknowledgedNanoHostClosedPlacement } from './nanohost-epoch-invalidation-native.js';
-import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
 import {
+  type NanoHostRecoveryLease,
   type NanoHostWorkerCoordinates,
   readRetainedNanoHostSubmission,
 } from './nanohost-submitted-lease.js';
+
+const WorkerRecoveryStateSchema = z.object({
+  sessionCompatibilityKey: z.string().nullable().default(null),
+  heartbeatTimeoutMs: z.number().int().positive(),
+  heartbeatDeadline: z.string(),
+  startupDeadline: z.string(),
+  lastAcceptedHeartbeatAt: z.string().nullable(),
+  lastWorkerSequence: z.number().int().nonnegative().nullable(),
+  recoveryState: z.string().nullable(),
+  recoveryDeadline: z.string().nullable(),
+  workerProcessKeyHash: z.string().nullable().default(null),
+});
+
+function hasAcknowledgedNanoHostClosedPlacement(
+  sqlite: Database.Database,
+  target: NanoHostRuntimeTargetRecord | null,
+  placement: {
+    readonly deploymentId: string;
+    readonly runtimeTargetId: string;
+    readonly physicalEpoch: string;
+    readonly generation: string;
+  }
+): boolean {
+  if (
+    !target ||
+    target.targetId !== placement.runtimeTargetId ||
+    target.deploymentId !== placement.deploymentId ||
+    String(target.connectionGeneration) !== placement.generation ||
+    target.ready ||
+    target.freshEmpty ||
+    !target.predecessorFenced ||
+    target.physicalEpoch !== null
+  )
+    return false;
+  const history = sqlite
+    .prepare(
+      `SELECT closed_up_to_generation AS closedUpToGeneration
+       FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?`
+    )
+    .get(placement.deploymentId, placement.runtimeTargetId, placement.physicalEpoch) as
+    | { readonly closedUpToGeneration: number }
+    | undefined;
+  return !!history && history.closedUpToGeneration >= Number(placement.generation);
+}
+
+function readNanoHostRecoveryLease(sqlite: Database.Database, lease: NanoHostRecoveryLease) {
+  const { grant, attempt } = lease;
+  if (
+    grant.attemptId !== attempt.attemptId ||
+    grant.turnId !== attempt.turnId ||
+    grant.operationId !== attempt.operationId ||
+    grant.inputRef !== attempt.inputRef ||
+    grant.bindingRef !== attempt.bindingRef ||
+    grant.deadline !== attempt.deadline ||
+    grant.backendId !== attempt.backendId
+  )
+    throw new Error('NanoHost recovery grant does not cover the original attempt.');
+  const native = readNanoHostWorkerLease({ sqlite }, grant, attempt);
+  if (!native) throw new Error('NanoHost recovery lease is missing.');
+  const json = sqlite
+    .prepare('SELECT worker_recovery_json FROM worker_backend_sessions WHERE attempt_id = ?')
+    .pluck()
+    .get(attempt.attemptId);
+  if (typeof json !== 'string')
+    throw new Error('NanoHost recovery has no original liveness proof.');
+  const parsedRaw = JSON.parse(json) as Record<string, unknown>;
+  if (canonicalJsonText(parsedRaw) !== json) throw new Error('NanoHost recovery proof is invalid.');
+  const proof = WorkerRecoveryStateSchema.parse(parsedRaw);
+  return {
+    session: native.session,
+    proof,
+    attempt: {
+      ...attempt,
+      ...proof,
+      workerControlTokenHash: native.binding.control,
+      workerInferenceTokenHash: native.binding.inference,
+      workerCapabilityTokenHash: native.binding.capability,
+    },
+  };
+}
 
 type Binding = Omit<WorkerBindingProof, 'token'>;
 

@@ -7,13 +7,12 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { AutomationStore } from '../lib/automation-store.js';
-import { StoreRecordNotFoundError } from '../lib/store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type CoreSchedulerQueueEntry,
   findSchedulerAdmissionForStart,
 } from '../scheduler-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
 import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
@@ -75,11 +74,7 @@ export function startRecurringScheduleService(
     const candidates = await input.schedules.collectScanCandidates(now(), input.onError);
     for (const occurrence of candidates) {
       if (stopped || input.agentWorkPaused?.()) return;
-      const release = enterWorkspaceMutationGate(
-        getControlStoreWorkerClient(),
-        db.dataRoot,
-        occurrence.workspaceId
-      );
+      const release = enterWorkspaceMutationGate(null, db.dataRoot, occurrence.workspaceId);
       if (!release) continue;
       try {
         await withMembership(
@@ -183,7 +178,8 @@ export async function validatePollSource(
     !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
     recurringCanonicalTurnPublicationIssue(entry, turn) ||
     turn?.status !== 'running' ||
-    session?.id !== source.launchId ||
+    !session ||
+    session.id !== source.launchId ||
     session.environmentPackageSnapshotId !== source.packageSnapshotId ||
     session.agentId !== turn.agentId ||
     !canPublishScheduledEvent(coreDb, input.store, source)

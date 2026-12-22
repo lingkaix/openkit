@@ -128,6 +128,24 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 503,
     message: 'Host lifecycle runner binding is pending.',
   },
+
+  // Execution
+  automation_not_found: {
+    status: 404,
+    message: 'Automation not found.',
+  },
+  automation_conflict: {
+    status: 409,
+    message: 'Automation mutation conflict.',
+  },
+  automation_unavailable: {
+    status: 503,
+    message: 'Workspace schedules are temporarily unavailable.',
+  },
+  core_journal_operation_pending: {
+    status: 503,
+    message: 'Core journal operation requires migration to the shared storage path.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */

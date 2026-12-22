@@ -1,26 +1,88 @@
-import { commandInputHash } from '../storage/control-store-input.js';
-
-export { commandInputHash } from '../storage/control-store-input.js';
-
-import { IdempotencyKeyConflictError } from '../operation-error.js';
-
-export { IdempotencyKeyConflictError } from '../operation-error.js';
-
-import type {
-  CommandRequestName,
-  CommandRequestRecord,
-  CommandRequestResponseKind,
-  CommandRequestScope,
-  ConversationCommandReceiptMetadata,
-  FsStore,
-} from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
+import { canonicalJsonText } from '@openkit/protocol';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import type { AppDb } from '../storage/app-db.js';
-import { commandRequestOwner } from '../storage/command-request-codecs.js';
-import { commandRequestExpiresAt, commandRequestKey } from '../storage/command-request-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  automationStorageOps,
+  type StoredCommandReceiptRow,
+} from '../storage/automation-storage-ops.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { DEFAULT_IDEMPOTENCY_TTL_MS } from '../storage/core-write-operation-table.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { UserScope } from '../storage/user-memory-records.js';
+import { userTarget } from '../storage/workspace-target.js';
+
+export { IdempotencyKeyConflictError } from '../operation-error.js';
+export { commandInputHash } from '../storage/control-store-input.js';
+
+export type CommandRequestName = string;
+export type CommandRequestResponseKind = string;
+
+export interface CommandRequestScope {
+  readonly actorId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly userId?: string | undefined;
+  readonly appId?: string | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface ConversationCommandReceiptMetadata {
+  readonly receivingWorkspaceId: string;
+  readonly receivingThreadId: string;
+  readonly resultKind: string;
+  readonly status: number;
+  readonly downstream?: { readonly kind: string; readonly turnId: string } | undefined;
+}
+
+export interface CommandRequestRecord {
+  readonly key: string;
+  readonly command: CommandRequestName;
+  readonly requestId: string;
+  readonly scope: CommandRequestScope;
+  readonly inputHash: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly response: {
+    readonly kind: CommandRequestResponseKind;
+    readonly id: string;
+    readonly conversationMetadata?: ConversationCommandReceiptMetadata | undefined;
+  };
+}
+
+/** Minimal store seam accepted by legacy idempotent-command callers during migration. */
+export interface IdempotentCommandStoreLike {
+  getDataRoot(): string | null;
+  listCommandRequests(workspaceId: string): readonly CommandRequestRecord[];
+  getCommandRequest(
+    command: CommandRequestName,
+    requestId: string,
+    scope: CommandRequestScope,
+    db?: CoreDb | WorkspaceDb | AppDb
+  ): CommandRequestRecord | null;
+  recordCommandRequest(record: CommandRequestRecord): void;
+}
+
+function commandRequestKey(
+  command: CommandRequestName,
+  requestId: string,
+  scope: CommandRequestScope
+): string {
+  return commandInputHash({ command, requestId, scope });
+}
+
+function commandRequestExpiresAt(createdAt: string): string {
+  return new Date(Date.parse(createdAt) + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+}
+
+function commandRequestOwner(
+  scope: CommandRequestScope
+): { readonly scope: 'user'; readonly userId: string } | undefined {
+  if (typeof scope.userId === 'string' && scope.userId.length > 0) {
+    return { scope: 'user', userId: scope.userId };
+  }
+  return undefined;
+}
 
 /** Original command facts passed to the existing producer before its single native tuple; the product owner supplies the final response pointer. */
 export type IdempotentCommandReceipt = Readonly<
@@ -58,13 +120,9 @@ export interface ConversationWorkerReceiptLineage {
  * Finds the unique conversation receipt that owns one selected Worker Turn.
  *
  * The originating Thread is intentionally read from the receipt scope because a new Task Worker may receive the Turn in a different Thread.
- *
- * @param store Product store containing bounded command receipts.
- * @param lineage Exact responsible actor, receiving lineage, request, input, and Turn tuple.
- * @returns The unique matching receipt, or null when authority is absent or contradictory.
  */
 export function findExactConversationWorkerOwnerReceipt(
-  store: FsStore,
+  store: IdempotentCommandStoreLike,
   lineage: ConversationWorkerReceiptLineage
 ): CommandRequestRecord | null {
   const matches = store.listCommandRequests(lineage.workspaceId).filter((receipt) => {
@@ -91,9 +149,9 @@ export function findExactConversationWorkerOwnerReceipt(
 /** One native producer and its original scoped replay contract. */
 interface IdempotentCommandOptions<T> {
   /** Store that owns the idempotency ledger. */
-  readonly store: FsStore;
+  readonly store: IdempotentCommandStoreLike;
   /** Process-local in-flight command maps keyed by actor-scoped store. */
-  readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+  readonly inflightCommands: WeakMap<object, Map<string, InflightIdempotentCommand>>;
   /** Stable command name. */
   readonly command: CommandRequestName;
   /** Caller-supplied idempotency id. */
@@ -120,6 +178,7 @@ interface IdempotentCommandOptions<T> {
   /** Optional original App receipt reader; expired App identities still refuse reuse. */
   readonly appDb?: AppDb;
 }
+
 /** Executes or replays one command, retaining actor-scoped in-flight collapse and native receipt authority. */
 export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<T>): Promise<T> {
   if (options.conversationResponseMetadata && options.command !== 'conversation.submit')
@@ -145,21 +204,51 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
     throw new Error('User command requires its original receipt owner.');
   const readUser =
     owner?.scope === 'user' && dataRoot !== null
-      ? async () => {
-          const result = await getControlStoreWorkerClient().readUserSnapshot(
-            dataRoot,
-            owner.userId,
-            'user.command-receipt',
-            [key, new Date().toISOString()]
-          );
+      ? async (): Promise<CommandRequestRecord | null> => {
+          const target = userTarget(dataRoot, owner.userId);
+          let row: StoredCommandReceiptRow | null = null;
+          try {
+            row = await getCoreStorageClient(dataRoot).read(
+              target,
+              automationStorageOps.idempotencyReceiptGet,
+              {
+                dbKey: target.dbKey,
+                requestKey: key,
+                nowIso: new Date().toISOString(),
+              }
+            );
+          } catch (cause) {
+            throw new OperationError(
+              'operation_storage_unavailable',
+              'User command receipt is unavailable.',
+              503,
+              { cause }
+            );
+          }
           await options.recheckAdmission?.();
-          if (result.state === 'ready') return result.value;
-          if (result.reason === 'missing') return null;
-          throw new OperationError(
-            'operation_storage_unavailable',
-            'User command receipt is unavailable.',
-            503
-          );
+          if (!row) return null;
+          const scope = JSON.parse(row.scopeJson) as CommandRequestScope;
+          const parsedMeta = row.responseJson
+            ? (JSON.parse(row.responseJson) as {
+                readonly conversationMetadata?: ConversationCommandReceiptMetadata;
+              })
+            : undefined;
+          return {
+            key: row.key,
+            command: row.command,
+            requestId: row.requestId,
+            scope,
+            inputHash: row.inputHash,
+            createdAt: row.createdAt,
+            expiresAt: row.expiresAt ?? commandRequestExpiresAt(row.createdAt),
+            response: {
+              kind: row.responseKind,
+              id: row.responseId,
+              ...(parsedMeta?.conversationMetadata
+                ? { conversationMetadata: parsedMeta.conversationMetadata }
+                : {}),
+            },
+          };
         }
       : undefined;
   const readLocal = () =>
@@ -189,14 +278,13 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
     key,
     command: options.command,
     requestId: options.requestId,
-    scope: { ...options.scope },
+    scope: JSON.parse(canonicalJsonText(options.scope)) as CommandRequestScope,
     inputHash,
     responseKind: options.responseKind,
     createdAt,
     expiresAt: commandRequestExpiresAt(createdAt),
   };
   const promise = (async () => {
-    // Register the in-flight key before the first User snapshot can settle.
     if (readUser) {
       const original = await readUser();
       if (original) {
@@ -206,7 +294,6 @@ export async function runIdempotentCommand<T>(options: IdempotentCommandOptions<
     }
     const result = await options.execute(receipt);
     if (options.store.getDataRoot() !== null || commandDb !== undefined) {
-      // Never backfill a tuple after its native owner returned: this is observation, not publication.
       const committed = readUser ? await readUser() : readLocal();
       if (!committed)
         throw new Error('Native command returned without its original committed receipt.');

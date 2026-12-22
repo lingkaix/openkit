@@ -16,32 +16,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
-import {
-  auditEventFromRow,
-  prepareAuditEvent,
-  prepareAuditEventStatement,
-} from '../audit-events.js';
-import type {
-  ExecutionGrant,
-  ExecutionProofIntent,
-  ExecutionProofReceipt,
-  NanoHostCoreReads,
-  RepairCallInspection,
-  RepairCallIntent,
-  RepairCallOutcome,
-  RepairCallReservation,
-  SelectedExecutionInput,
-} from '../storage/control-kernel-port.js';
-import {
-  type KernelExecutionEvidence,
-  KernelExecutionEvidenceSchema,
-  KernelExecutionProofIntentSchema,
-  KernelGrantStepSchema,
-  KernelInputProofSchema,
-  KernelInputStepSchema,
-  SelectedKernelInputSchema,
-} from '../storage/control-kernel-proof-codecs.js';
-import { assertControlProductWriter } from '../storage/control-product-writer.js';
+import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
 import {
   commandInputHash,
   type WorkerCollectionOperation,
@@ -49,8 +24,7 @@ import {
 } from '../storage/control-store-input.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import type { NanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
-import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
+import type { NanoHostRecoveryLease } from '../storage/nanohost-submitted-lease.js';
 import {
   type StorageDecision,
   type StorageReceiptLookup,
@@ -58,11 +32,13 @@ import {
   storageRequestId,
 } from '../storage/storage-owner.js';
 import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
-import { FrozenThreadContinuityBasisSchema } from '../storage/work-turn-admission-read.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
 import {
   CoreIdleDeleteReceiptSchema,
+  CreateReceiptOutcomeSchema,
   type EndedExecutionStep,
+  type ExecutionGrant,
+  type ExecutionHandoff,
   type ExecutionInvocation,
   type ExecutionJournalAnyValue,
   type ExecutionJournalExecution,
@@ -70,15 +46,31 @@ import {
   type ExecutionJournalRef,
   type ExecutionJournalSettlement,
   type ExecutionJournalSpan,
+  type ExecutionProofIntent,
+  type ExecutionProofReceipt,
   type ExecutionStepControl,
   type ExecutionStepJournalReader,
   type ExecutionStepRef,
+  FrozenThreadContinuityBasisSchema,
+  type KernelExecutionEvidence,
+  KernelExecutionEvidenceSchema,
+  KernelExecutionProofIntentSchema,
+  KernelGrantStepSchema,
+  KernelInputProofSchema,
+  KernelInputStepSchema,
+  type NanoHostCoreReads,
+  type RepairCallInspection,
+  type RepairCallIntent,
+  type RepairCallOutcome,
+  type RepairCallReservation,
+  SandboxTurnAdmissionSchema,
   type SchedulerPreparationClaim,
   SchedulerPreparationClaimSchema,
   type SchedulerRetirementSelection,
   SchedulerRetirementSelectionSchema,
+  type SelectedExecutionInput,
+  SelectedKernelInputSchema,
 } from './execution-step-journal.js';
-import { CreateReceiptOutcomeSchema } from './nanohost-create-receipt.js';
 import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
@@ -1517,7 +1509,11 @@ export function writeCoreIdleDeleteConsumption(
   intent: ExecutionJournalIntent,
   processWitness: string
 ): ExecutionInvocation {
-  assertControlProductWriter(db.sqlite);
+  if (!db.sqlite.inTransaction) {
+    throw new Error(
+      'Execution journal idle Delete consumption requires an active write transaction.'
+    );
+  }
   if (
     intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     intent.control.kind !== 'consume-receipt' ||
@@ -2338,7 +2334,7 @@ export function releaseKernelExecutionScopesInDb(
       readonly auditId: string;
       readonly auditDigest: string;
       readonly missing: readonly {
-        readonly kind: import('../storage/control-kernel-port.js').ExecutionHandoff['kind'];
+        readonly kind: ExecutionHandoff['kind'];
         readonly scopeRef: string;
       }[];
     };
@@ -3369,8 +3365,15 @@ export function commitRepairTerminalAuditInDb(
     severity: parsed.data.disposition === 'succeeded' ? 'info' : 'warning',
     summary: 'Kernel repair model Call settled.',
   });
-  const statement = prepareAuditEventStatement(audit);
-  db.sqlite.prepare(statement.sql).run(...statement.parameters);
+  appendAuditEvent(
+    {
+      run: (sqlText, ...params) => {
+        const res = db.sqlite.prepare(sqlText).run(...params);
+        return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
+      },
+    },
+    audit
+  );
   const stepId = repairTerminalStepId(intent.requestId);
   commitKernelDecisionStep(
     db,

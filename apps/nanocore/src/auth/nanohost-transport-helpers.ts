@@ -1,3 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import type { Http2Session } from 'node:http2';
+import type {
+  AllocateNanoHostRuntimeTargetConnectionGenerationInput,
+  NanoHostRuntimeTargetRecord,
+  RecordNanoHostRuntimeTargetConnectionCloseInput,
+} from '../runtime/nanohost-runtime-target.js';
 import { readNanoHostFencingTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   CoreWriteClassifiedOutcome,
@@ -13,6 +20,7 @@ import type {
   TargetPublicationBarrierController,
 } from '../storage/nanohost-transport-owner.js';
 import { getNanoHostTransportTokenOffMain } from './nanohost-transport-native.js';
+import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
 const FENCING_READ_TIMEOUT_MS = 10_000;
@@ -202,5 +210,189 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
         return toTenureBinding(record);
       },
     },
+  };
+}
+
+/** Storage adapter slice required after a transport token and physical connection are verified. */
+export interface AdmittedTransportAllocationStorage {
+  readCurrent(
+    tokenId: string,
+    now?: Date
+  ): NanoHostTransportTokenRecord | null | Promise<NanoHostTransportTokenRecord | null>;
+  allocate(
+    input: AllocateNanoHostRuntimeTargetConnectionGenerationInput,
+    connection: Http2Session
+  ): Promise<{
+    readonly target: NanoHostRuntimeTargetRecord;
+    readonly allocationId?: string;
+    closeDisconnected?(
+      authoritativeGeneration: number | null,
+      closeIdentity?: ExactCloseIdentity
+    ): Promise<void>;
+    finishAllocationPublication?(): void;
+  }>;
+  close(
+    input: RecordNanoHostRuntimeTargetConnectionCloseInput,
+    closeIdentity?: ExactCloseIdentity
+  ): Promise<unknown>;
+}
+
+/** Completes generation allocation, re-check, and session admission in one single-owner Hosts helper. */
+export async function completeAdmittedTransportAllocation(
+  storage: AdmittedTransportAllocationStorage,
+  authority: NanoHostTransportSessionAuthority,
+  verified: NanoHostTransportTokenRecord,
+  physicalConnection: object,
+  connection: Http2Session,
+  request: { readonly targetId?: string | undefined; readonly now?: Date | undefined }
+): Promise<
+  | {
+      readonly ok: true;
+      readonly tokenId: string;
+      readonly identityId: string;
+      readonly deploymentId: string;
+      readonly connectionGeneration: number;
+      readonly role: 'authoritative' | 'candidate';
+      readonly mayCarryWork: boolean;
+    }
+  | { readonly ok: false; readonly reason: 'rejected' }
+> {
+  const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
+  const observedAt = (request.now ?? new Date()).toISOString();
+  const { target, allocationId, closeDisconnected, finishAllocationPublication } =
+    await storage.allocate(
+      {
+        deploymentId: verified.deploymentId,
+        identityId: verified.ownerNanoHostIdentityId,
+        observedAt,
+        targetId,
+      },
+      connection
+    );
+  const allocation =
+    allocationId !== undefined
+      ? { targetId, generation: null, id: allocationId }
+      : { targetId, generation: target.connectionGeneration, id: randomUUID() };
+  const authoritativeGeneration = () =>
+    authority.authoritativeGeneration(verified.ownerNanoHostIdentityId);
+  const closeAllocated = () => {
+    const observedAuthorityGeneration = authoritativeGeneration();
+    const closeIdentity: ExactCloseIdentity = {
+      originalOccurrenceKey: formatCloseOccurrenceKey({ form: 'close-allocated', ...allocation }),
+      closedGeneration: target.connectionGeneration,
+      observedAuthorityGeneration,
+      entry: 'session-close',
+    };
+    return storage.close(
+      {
+        authoritativeGeneration: observedAuthorityGeneration,
+        closedGeneration: target.connectionGeneration,
+        observedAt,
+        targetId,
+      },
+      closeIdentity
+    );
+  };
+  const connectionClosed = () => connection.destroyed || connection.closed;
+  const closePhysicalAllocation = () => {
+    const observedAuthorityGeneration = authoritativeGeneration();
+    const closeIdentity: ExactCloseIdentity = {
+      originalOccurrenceKey: formatCloseOccurrenceKey({
+        form: 'close-disconnected',
+        ...allocation,
+      }),
+      closedGeneration: target.connectionGeneration,
+      observedAuthorityGeneration,
+      entry: 'close-disconnected',
+    };
+    return closeDisconnected
+      ? closeDisconnected(observedAuthorityGeneration, closeIdentity)
+      : storage.close(
+          {
+            authoritativeGeneration: observedAuthorityGeneration,
+            closedGeneration: target.connectionGeneration,
+            observedAt,
+            targetId,
+          },
+          closeIdentity
+        );
+  };
+  if (connectionClosed()) {
+    await closePhysicalAllocation();
+    return { ok: false, reason: 'rejected' };
+  }
+  let admittedToken: NanoHostTransportTokenRecord | null;
+  try {
+    const current = storage.readCurrent(verified.tokenId, request.now);
+    admittedToken = current instanceof Promise ? await current : current;
+  } catch (error) {
+    if (connectionClosed()) {
+      await closePhysicalAllocation();
+      return { ok: false, reason: 'rejected' };
+    }
+    await closeAllocated();
+    throw error;
+  }
+  if (connectionClosed()) {
+    await closePhysicalAllocation();
+    return { ok: false, reason: 'rejected' };
+  }
+  if (
+    !admittedToken ||
+    admittedToken.ownerNanoHostIdentityId !== verified.ownerNanoHostIdentityId ||
+    admittedToken.deploymentId !== verified.deploymentId
+  ) {
+    await closeAllocated();
+    return { ok: false, reason: 'rejected' };
+  }
+  const session = authority.admit({
+    connectionGeneration: target.connectionGeneration,
+    identityId: verified.ownerNanoHostIdentityId,
+    targetId,
+    physicalConnection,
+    onClose: async (closed) => {
+      if (closed.closedGeneration === null) {
+        return;
+      }
+      const closeIdentity: ExactCloseIdentity = {
+        originalOccurrenceKey:
+          closed.originalOccurrenceKey ??
+          formatCloseOccurrenceKey({
+            form: 'session-close',
+            targetId,
+            generation: closed.closedGeneration,
+            id: randomUUID(),
+          }),
+        closedGeneration: closed.closedGeneration,
+        observedAuthorityGeneration: closed.authoritativeGeneration,
+        entry: 'session-close',
+      };
+      await storage.close(
+        {
+          authoritativeGeneration: closed.authoritativeGeneration,
+          closedGeneration: closed.closedGeneration,
+          observedAt: new Date().toISOString(),
+          targetId,
+        },
+        closeIdentity
+      );
+    },
+  });
+
+  if (session.role !== 'authoritative' && session.role !== 'candidate') {
+    await closeAllocated();
+    return { ok: false, reason: 'rejected' };
+  }
+
+  finishAllocationPublication?.();
+
+  return {
+    ok: true,
+    tokenId: verified.tokenId,
+    identityId: verified.ownerNanoHostIdentityId,
+    deploymentId: verified.deploymentId,
+    connectionGeneration: session.connectionGeneration,
+    role: session.role,
+    mayCarryWork: authority.mayCarryWork(physicalConnection),
   };
 }

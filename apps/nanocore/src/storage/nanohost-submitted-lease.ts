@@ -1,10 +1,35 @@
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { readKernelSchedulerGrantInDb } from '../runtime/execution-journal.js';
+import type {
+  ControlWorkerFinalStatusCommand,
+  SubmittedNanoHostGrant,
+} from '../runtime/execution-step-journal.js';
+import type { NanoHostExecutionAttemptRecord } from '../runtime/nanohost-attempt-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { commandInputHash } from './control-store-input.js';
 import type { CoreDb } from './db.js';
-import type { NanoHostRecoveryLease, SubmittedNanoHostGrant } from './nanohost-recovery-native.js';
-import type { ControlWorkerFinalStatusCommand } from './worker-control-final-status-codecs.js';
+
+export type { SubmittedNanoHostGrant };
+
+/** Retained Core grant + non-secret attempt coordinates bound to a NanoHost worker submission. */
+export interface NanoHostRecoveryLease {
+  readonly grant: SubmittedNanoHostGrant;
+  readonly attempt: Omit<
+    NanoHostExecutionAttemptRecord,
+    | 'sessionCompatibilityKey'
+    | 'heartbeatTimeoutMs'
+    | 'heartbeatDeadline'
+    | 'startupDeadline'
+    | 'lastAcceptedHeartbeatAt'
+    | 'lastWorkerSequence'
+    | 'recoveryState'
+    | 'recoveryDeadline'
+    | 'workerProcessKeyHash'
+    | 'workerControlTokenHash'
+    | 'workerInferenceTokenHash'
+    | 'workerCapabilityTokenHash'
+  >;
+}
 
 /** Original Core correlation to carry from the deciding connection into the Native savepoint. */
 export interface NanoHostWorkerCoordinates {

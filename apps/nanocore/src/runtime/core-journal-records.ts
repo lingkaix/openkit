@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
-import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
   type ControlCoreIdleHarnessConsumptionInput,
@@ -404,7 +403,9 @@ export function settleCoreIdleDeleteReceipt(
   processWitness: string,
   receipt: CoreIdleDeleteReceipt
 ): void {
-  assertControlProductWriter(db.sqlite);
+  if (!db.sqlite.inTransaction) {
+    throw new CoreJournalRefusal('Core journal write requires an active write transaction.');
+  }
   settleIdleJournal(db, intent, state, resultFingerprint, processWitness, undefined, receipt);
 }
 

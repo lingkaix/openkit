@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
+  AccessTokenIdSchema,
   type ActorRef,
   ActorRefSchema,
+  AuthenticationSessionIdSchema,
   AutomationIdSchema,
   type ReasoningEffort,
   ReasoningEffortSchema,
@@ -11,14 +13,30 @@ import {
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { WorkInputRef } from './storage/control-kernel-port.js';
+import type { WorkInputRef } from './runtime/execution-step-journal.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
-import { runSingleFileTransaction } from './storage/lifecycle-commit-p03.js';
 import type {
   SchedulerAdmissionDenialReason,
   SchedulerAdmissionStatus,
 } from './storage/schema/index.js';
+
+/** Preserves the original definite scheduler admission refusal reason. */
+export class SchedulerAdmissionTransitionError extends Error {
+  constructor(
+    message: string,
+    readonly reason: SchedulerAdmissionDenialReason = 'invalid-request'
+  ) {
+    super(message);
+    this.name = 'SchedulerAdmissionTransitionError';
+  }
+}
+
+/** Non-secret credential identity bound to one scheduler admission entry. */
+export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('token'), id: AccessTokenIdSchema }).strict(),
+  z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
+]);
 
 // The SQL row owns one marker for these fixed payloads. Wire changes cannot change retained v1.
 const StoredSchedulerActorV1Schema = z.union([
@@ -61,11 +79,6 @@ const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', 
     })
     .strip(),
 ]);
-
-export { SchedulerAdmissionTransitionError } from './storage/control-store-admission-codecs.js';
-
-import { SchedulerCredentialRefSchema } from './storage/command-request-codecs.js';
-import { SchedulerAdmissionTransitionError } from './storage/control-store-admission-codecs.js';
 
 /** Compares the addressed admission state inside the attempt owner's existing Core transaction. */
 export function transitionClaimedSchedulerAdmission(
@@ -441,20 +454,14 @@ export function retryDeniedSchedulerAdmissionEntry(
   coreDb: CoreDb,
   input: RetryDeniedSchedulerAdmissionEntryInput
 ): CoreSchedulerQueueEntry {
-  return runSingleFileTransaction(
-    coreDb.sqlite,
-    () => ({
-      kind: 'proceed',
-      evidence: requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input),
-    }),
-    (entry) => {
+  return coreDb.sqlite
+    .transaction(() => {
+      const entry = requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
       if (entry.status !== 'denied') {
         throw new SchedulerAdmissionTransitionError(
           `Scheduler admission entry ${input.queueEntryId} is not denied.`
         );
       }
-    },
-    (_sqlite, entry) => {
       const queued = coreDb.sqlite
         .prepare(
           "SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'"
@@ -478,8 +485,8 @@ export function retryDeniedSchedulerAdmissionEntry(
       }
 
       return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-    }
-  );
+    })
+    .immediate();
 }
 
 /**

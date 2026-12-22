@@ -45,55 +45,20 @@ import {
 } from '../storage/nanohost-transport-owner.js';
 import type { CoreDb } from '../storage/vault-homes.js';
 
-/** Strict prepared-image settlement identity validated at admission and settlement (RG-A8). */
-export const WorkerImageSettlementIdentitySchema = z
-  .object({
-    authoredArtifactId: z.string().min(1),
-    authoredArtifactVersion: z.literal(1),
-    authoredContentDigest: z.string().regex(/^[0-9a-f]{64}$/),
-    inputDigest: z.string().regex(/^[0-9a-f]{64}$/),
-  })
-  .strict();
+import {
+  type WorkerImageSettlement,
+  WorkerImageSettlementDeferred,
+  WorkerImageSettlementIdentitySchema,
+} from './execution-step-journal.js';
 
-export type WorkerImageSettlementIdentity = z.infer<typeof WorkerImageSettlementIdentitySchema>;
-
-/** Immutable durable prepared-image settlement record schema (RG-A8). */
-export const WorkerImageSettlementSchema = WorkerImageSettlementIdentitySchema.extend({
-  requestId: z.string().regex(/^[0-9a-f]{64}$/),
-  operation: z.enum(['image.acquire', 'image.build']),
-  outcome: z.discriminatedUnion('kind', [
-    z
-      .object({
-        kind: z.literal('success'),
-        imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-      })
-      .strict(),
-    z
-      .object({
-        kind: z.literal('failure'),
-        failureCode: z.literal('effect_failed'),
-      })
-      .strict(),
-  ]),
-}).strict();
-
-export type WorkerImageSettlement = z.infer<typeof WorkerImageSettlementSchema>;
-
-/** Emitted when prepared-image settlement cannot yet be durably confirmed (retried on later sync). */
-export class WorkerImageSettlementDeferred extends Error {
-  constructor(message = 'Worker image settlement is deferred pending durable confirmation.') {
-    super(message);
-    this.name = 'WorkerImageSettlementDeferred';
-  }
-}
-
-/** Emitted when a settled prepared-image outcome contradicts an already committed settlement. */
-export class WorkerImageSettlementConflict extends Error {
-  constructor(message = 'Worker image settlement contradicts the committed settlement.') {
-    super(message);
-    this.name = 'WorkerImageSettlementConflict';
-  }
-}
+export {
+  type WorkerImageSettlement,
+  WorkerImageSettlementConflict,
+  WorkerImageSettlementDeferred,
+  type WorkerImageSettlementIdentity,
+  WorkerImageSettlementIdentitySchema,
+  WorkerImageSettlementSchema,
+} from './execution-step-journal.js';
 
 // A replacement connection can arrive while its predecessor still delivers a committed handoff.
 // Serialize the complete Sync round for each Core target across connections and exchange instances.

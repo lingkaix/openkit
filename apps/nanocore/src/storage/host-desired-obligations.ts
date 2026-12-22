@@ -34,7 +34,7 @@ import {
   NANOHOST_SANDBOX_OBJECT_OPERATIONS,
   workerEnvironmentEffectRequestId,
 } from '../runtime/nanohost-effect-identity.js';
-import { WorkerImageSettlementIdentitySchema } from '../runtime/worker-image-settlements-records.js';
+import { WorkerImageSettlementIdentitySchema } from '../runtime/nanohost-object-exchange.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   type ControlCoreImageResult,

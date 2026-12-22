@@ -2,14 +2,28 @@ import { isDeepStrictEqual } from 'node:util';
 import { WorkerObservationDataSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
-import type { ControlProductOwner } from './control-store-product-records.js';
-import {
-  type ObservationTruncation,
-  ObservationTruncationSchema,
-} from './work-observation-codecs.js';
 import type { WorkObservationDraft, WorkObservationRecord } from './work-observations.js';
 
-export { type ObservationTruncation, ObservationTruncationSchema };
+/** Product owner scope for observation companion bundle references. */
+export type ControlProductOwner =
+  | { readonly kind: 'server' }
+  | { readonly kind: 'workspace'; readonly workspaceId: string };
+
+/** Retained observation truncation boundary summary. */
+export const ObservationTruncationSchema = z
+  .strictObject({
+    reason: z.enum(['unresolved-call-bytes', 'row-count', 'metadata-bytes', 'body-bytes']),
+    omittedCount: z.int().positive(),
+    firstOmittedSequence: z.int().positive(),
+    lastOmittedSequence: z.int().positive(),
+    tail: z.literal('unknown'),
+  })
+  .refine(
+    (value) => value.lastOmittedSequence - value.firstOmittedSequence + 1 === value.omittedCount,
+    { message: 'Observation omission count does not match its intake range' }
+  );
+
+export type ObservationTruncation = z.infer<typeof ObservationTruncationSchema>;
 
 export const WORK_OBSERVATION_TRUNCATION_FEATURE = 'openkit.work-observations.truncation.v1';
 export const NATIVE_OBSERVATION_BYTES = 65_536;

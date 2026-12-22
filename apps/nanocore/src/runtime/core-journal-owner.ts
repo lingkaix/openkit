@@ -1,42 +1,33 @@
-import {
-  type CoreWriteCallOptions,
-  getControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
+import { OperationError } from '../operation-error.js';
 import type {
   ControlCoreImageResult,
   ControlCoreJournalInput,
 } from '../storage/core-journal-codecs.js';
-import {
-  type CoreWritePerCallContext,
-  freezeCallOptions,
-  freezeEntry,
-} from '../storage/core-write-ports.js';
+import type { CoreWritePerCallContext } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-/** Joins the original Core producer through the existing FIFO until its covering FULL acknowledgement. */
+
+/** Legacy Core journal write options accepted for caller compatibility during migration. */
+export interface CoreJournalCallOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly deadline?: unknown;
+  readonly originalKey?: unknown;
+  readonly expectedTenure?: unknown;
+}
+
+/**
+ * Legacy Core journal bridge — fails closed until callers use registered Execution storage
+ * operations directly on the shared off-Main storage path.
+ */
 export async function publishCoreJournal(
-  db: CoreDb,
-  input: ControlCoreJournalInput | ControlCoreImageResult,
-  options?: CoreWriteCallOptions,
-  context?: CoreWritePerCallContext
+  _db: CoreDb,
+  _input: ControlCoreJournalInput | ControlCoreImageResult,
+  _options?: CoreJournalCallOptions,
+  _context?: CoreWritePerCallContext
 ): Promise<string | null> {
-  // A-P1: Synchronously copy and freeze both input and caller options BEFORE any await.
-  const snapshot = freezeEntry(input);
-  const frozenOptions = freezeCallOptions(options);
-  const frozenContext = context ? freezeEntry(context) : undefined;
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  return client.runOperation(async () => {
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: db.dataRoot,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    return (await client.coreJournal(database, snapshot, frozenOptions, frozenContext)).result;
-  });
+  throw new OperationError(
+    'core_journal_operation_pending',
+    'Core journal operation requires migration to the shared storage path.',
+    503
+  );
 }
