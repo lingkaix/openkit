@@ -352,32 +352,42 @@ function archiveDrain(ctx: StorageReadContext, input: DrainInput) {
   };
 }
 
-function liveHostingCount(tx: StorageReadTx, dataRoot: string, workspaceId: string) {
+function liveHostingCount(
+  tx: StorageReadTx,
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+) {
   const status = nanoHostStoreStatusInCoreTx(tx, dataRoot);
   if (status === 'never-created') return 0;
   if (status === 'unavailable')
     throw refusal('recovery_required', 'workspace-archive-host-unavailable', 'execute');
   try {
     return withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (host) =>
-      countUnfinishedHostingInTx(host, workspaceId)
+      countUnfinishedHostingInTx(host, workspaceId, generation)
     );
   } catch {
     throw refusal('recovery_required', 'workspace-archive-host-read', 'execute');
   }
 }
 
-function countUnfinishedHostingInTx(tx: StorageReadTx, workspaceId: string): number {
-  // A disposed member or ended session is not proof that the entire incarnation stopped.
-  // Keep the exclusion until the physical owner can attest the frozen set and its cleanup.
+function countUnfinishedHostingInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  generation: number
+): number {
+  // J2 disposes a member. Only S12/S13 stop its incarnation; neither proof implies the other.
+  // A backend session is a continuation reference and is not a live claim.
   const row = tx.get<{ count: number }>(
     `SELECT
-      (SELECT count(*) FROM sandbox_participants WHERE workspace_id=?) +
-      (SELECT count(*) FROM worker_backend_sessions WHERE workspace_id=?) +
-      (SELECT count(*) FROM worker_storage_bindings WHERE workspace_id=?
-        AND (state NOT IN ('idle','purged') OR writer_hold<>0 OR current_sandbox_binding_ref IS NOT NULL OR current_work_slot_ref IS NOT NULL))
-      AS count`,
+    (SELECT count(*) FROM sandbox_participants p
+     LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+     WHERE p.workspace_id=? AND p.db_generation=?
+       AND (p.state IS NOT 'disposed' OR s.lifecycle_state IS NOT 'stopped')) +
+    (SELECT count(*) FROM worker_storage_bindings
+     WHERE workspace_id=? AND state='purge-pending') AS count`,
     workspaceId,
-    workspaceId,
+    generation,
     workspaceId
   );
   if (!row) throw refusal('recovery_required', 'workspace-hosting-census', 'read');
@@ -4069,6 +4079,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     families: ['nanohost'],
     validateInput: (payload: unknown) => ({
       workspaceId: requireWorkspaceId(payload),
+      generation: z
+        .number()
+        .int()
+        .positive()
+        .parse((payload as { generation?: unknown } | null)?.generation),
       caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
     }),
     bindSubject: () => 'nanohost',
@@ -4080,9 +4095,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       z.strictObject({ unfinishedHosting: z.number().int().nonnegative() }).parse(value),
     handler: (
       ctx,
-      input: { readonly workspaceId: string }
+      input: { readonly workspaceId: string; generation: number }
     ): { readonly unfinishedHosting: number } => ({
-      unfinishedHosting: countUnfinishedHostingInTx(ctx.tx, input.workspaceId),
+      unfinishedHosting: countUnfinishedHostingInTx(ctx.tx, input.workspaceId, input.generation),
     }),
   },
 
@@ -4634,7 +4649,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         } catch {
           throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
         }
-        const liveHosting = liveHostingCount(ctx.tx, dataRoot, commit.workspaceId);
+        const liveHosting = liveHostingCount(
+          ctx.tx,
+          dataRoot,
+          commit.workspaceId,
+          row.active_db_generation
+        );
         evidence = {
           ...commit.evidence,
           unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
@@ -4682,7 +4702,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   kind: 'blocked',
                   ...examined,
                   humanCancellation: true,
-                  physicalBlockers: liveHostingCount(ctx.tx, dataRoot, workspaceId),
+                  physicalBlockers: liveHostingCount(
+                    ctx.tx,
+                    dataRoot,
+                    workspaceId,
+                    row.active_db_generation
+                  ),
                 }
               : { kind: 'readable', ...examined };
         }

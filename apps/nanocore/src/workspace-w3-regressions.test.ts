@@ -19,10 +19,12 @@ import type { AdmittedOperationContext } from './operation-contract.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
+import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import { openCoreDb } from './storage/db.js';
 import { ensureLayout, serverStoragePath, workspaceGenerationPath } from './storage/fs-layout.js';
+import { runLifecycleTransition } from './storage/lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -784,6 +786,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const hostSeed = new Database(hostDbPath);
     try {
+      hostSeed.exec(`INSERT INTO nanohost_runtime_targets(target_id,identity_id,deployment_id,connection_generation,predecessor_fenced,ready,fresh_empty,physical_epoch,receipt_store_id,observed_at,slot_count,lifecycle_state)
+        VALUES('target1','identity1','deployment1',1,1,0,0,'epoch1','store1','2026-12-22T01:00:00.000Z',2,'Fenced');
+      INSERT INTO sandbox_runtime_records(sandbox_runtime_id,runtime_target_id,origin_physical_epoch,sandbox_binding_ref,sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,cleanup_state,created_at,updated_at,membership_revision,whole_retirement_pinned)
+        VALUES('inc_1','target1','epoch1','binding1','integration1','compat1','image1','test',2,2,1,'lost','unknown','draining','unknown','2026-12-22T01:00:00.000Z','2026-12-22T01:00:00.000Z',1,1)`);
       hostSeed
         .prepare(
           `INSERT INTO sandbox_participants (
@@ -862,14 +868,77 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       'archiving'
     );
 
-    // Restore NanoHost DB, dispose the participant, and verify archive now succeeds cleanly.
+    // J2 alone does not prove the Lost incarnation reached Stopped.
     await shutdownAllCoreStorageClients();
     renameSync(offlinePath, hostDbPath);
     const hostClear = new Database(hostDbPath);
     try {
-      hostClear
-        .prepare(`UPDATE sandbox_participants SET state = 'disposed' WHERE participant_id = ?`)
-        .run('part_1');
+      const store = controlStoreFor(hostClear);
+      const member = { sandboxIncarnation: 'inc_1', participantId: 'part_1' };
+      const subjectKey = {
+        workspaceId: hostedWs.id,
+        dbGeneration: 1,
+        sandboxId: 'sbx_1',
+        ...member,
+      };
+      store.write(
+        (tx) => {
+          runLifecycleTransition(tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J1',
+            subjectKey,
+            expectedVersion: 1,
+            originalKey: 'close:part_1',
+            committedAt: new Date().toISOString(),
+            evidence: { kind: 'participant-close', ...member, closeRef: 'retire:part_1' },
+            decide: () => ({ authorized: true, patch: { harnessSequence: 2 } }),
+          });
+          runLifecycleTransition(tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J2',
+            subjectKey,
+            expectedVersion: 2,
+            originalKey: 'disposed:part_1',
+            committedAt: new Date().toISOString(),
+            evidence: {
+              kind: 'participant-dispose',
+              ...member,
+              workspaceCleanupVerified: true,
+              proof: { kind: 'whole-cover', hostFenced: true },
+            },
+            decide: () => ({
+              authorized: true,
+              patch: { harnessSequence: 3, turnOccupied: false },
+            }),
+          });
+        },
+        { scope: 'nanohost', ownerModule: 'Execution', allowedObjects: ['SandboxParticipant'] }
+      );
+      await expect(
+        archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+      ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+      store.write(
+        (tx) =>
+          runLifecycleTransition(tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S13',
+            subjectKey: { sandboxRuntimeId: 'inc_1' },
+            expectedVersion: 1,
+            originalKey: 'stopped:inc_1',
+            committedAt: new Date().toISOString(),
+            evidence: {
+              kind: 'sandbox-lost-stopped',
+              sandboxRuntimeId: 'inc_1',
+              workspaceCleanupVerified: true,
+              proof: { kind: 'host-fenced' },
+            },
+            decide: () => ({ authorized: true, patch: { updatedAt: new Date().toISOString() } }),
+          }),
+        { scope: 'nanohost', ownerModule: 'Execution', allowedObjects: ['Sandbox'] }
+      );
     } finally {
       hostClear.close();
     }

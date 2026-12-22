@@ -93,7 +93,7 @@ async function measureWorkspaceDrainEvidenceOffMain(
     const hosting = await client.read(
       hostDb,
       workspaceStorageOperations.ops.drainHostingCensusRead,
-      { workspaceId, caller: CORE_CALLER }
+      { workspaceId, generation, caller: CORE_CALLER }
     );
     unfinishedHosting = hosting.unfinishedHosting;
   }
