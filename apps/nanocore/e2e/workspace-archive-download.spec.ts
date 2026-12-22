@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   seedDemoWorkspaceAuthority,
@@ -120,23 +122,23 @@ function administratorArchiveCall(
 async function seedArchiveAdministrator(dataRoot: string): Promise<string> {
   await seedDemoWorkspaceDataRoot(dataRoot);
   await seedDemoWorkspaceAuthority(dataRoot);
-  const { openCoreDb } = await import('../dist/storage/db.js');
-  const { createOpenKitAccessTokenRecord } = await import('../dist/auth/access-token-store.js');
-  const { shutdownControlStoreWorkerClient } = await import(
-    '../dist/storage/control-store-worker-client.js'
+  const { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } = await import(
+    '../dist/auth/access-token.js'
   );
-  const coreDb = openCoreDb(dataRoot);
+  const { applyAdminRecoveryOffMain } = await import('../dist/auth/identity-storage.js');
+  const { shutdownAllCoreStorageClients } = await import('../dist/storage/core-write-entry.js');
   try {
-    return (
-      await createOpenKitAccessTokenRecord(coreDb, {
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      })
-    ).secret;
+    const secret = createOpenKitAccessTokenSecret();
+    await applyAdminRecoveryOffMain(dataRoot, {
+      requestId: randomUUID(),
+      tokenId: allocateEntityId('tok'),
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      tokenHash: hashOpenKitAccessTokenSecret(secret),
+      issuedAt: new Date().toISOString(),
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    return secret;
   } finally {
-    coreDb.sqlite.close();
-    await shutdownControlStoreWorkerClient();
+    await shutdownAllCoreStorageClients();
   }
 }

@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { RetainedRecordVersionError } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
+import { readBootstrapSettingInTx } from './bootstrap-ensure-native.js';
 import {
   consumeServerBootstrapToken,
   writeServerBootstrapTokenEmission,
@@ -115,6 +117,16 @@ describe('server bootstrap token', () => {
       coreDb.sqlite
         .prepare('UPDATE server_settings SET schema_version = 2, value = ? WHERE key = ?')
         .run('{', 'auth.bootstrap_token');
+
+      // Prove exact refusal order at the retained-record reader: unsupported schema version
+      // refuses with RetainedRecordVersionError BEFORE malformed JSON decoding runs.
+      const readTx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          coreDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          coreDb.sqlite.prepare(sql).all(...params) as T[],
+      };
+      expect(() => readBootstrapSettingInTx(readTx)).toThrow(RetainedRecordVersionError);
 
       await expect(ensureServerBootstrapTokenForStartup(coreDb)).rejects.toThrow();
       expect(

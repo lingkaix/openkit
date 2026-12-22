@@ -7,9 +7,9 @@ import {
 import { VaultBackendError, type VaultReferenceInventoryEntry } from '../vault/vault-backend.js';
 import { observeEncryptedFileVaultReferencesReadOnly } from '../vault/vault-encrypted-file-backend.js';
 import {
+  classifyProviderSubscriptionAccountPair,
   type ProviderSubscriptionAccountPair,
   readProviderSubscriptionAccountRecordFromDisk,
-  sameSubscriptionAccountPair,
 } from './provider-subscription-account-record.js';
 
 /** Subscription provider and account-slot pair observed off Main. */
@@ -114,29 +114,11 @@ export function observeGatewaySupplyInWorker(
         }
         try {
           const record = readProviderSubscriptionAccountRecordFromDisk(input.dataRoot, exactPair);
-          const entries = fullInventory.filter((entry) =>
-            sameSubscriptionAccountPair(entry.providerSubscriptionAccount, exactPair)
+          subscriptionUnavailableReasons[key] = classifyProviderSubscriptionAccountPair(
+            record,
+            fullInventory,
+            exactPair
           );
-          const live = entries.filter((entry) => !entry.revoked);
-          if (!record) {
-            subscriptionUnavailableReasons[key] =
-              live.length > 0
-                ? 'subscription_account_integrity_unavailable'
-                : 'subscription_account_absent';
-            continue;
-          }
-          if (!record.vaultReferenceId) {
-            subscriptionUnavailableReasons[key] =
-              live.length > 0
-                ? 'subscription_account_integrity_unavailable'
-                : 'subscription_account_logged_out';
-            continue;
-          }
-          const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
-          subscriptionUnavailableReasons[key] =
-            currentLive.length === 1 && live.length === 1
-              ? null
-              : 'subscription_account_integrity_unavailable';
         } catch (error) {
           subscriptionUnavailableReasons[key] = subscriptionReasonForError(error);
         }

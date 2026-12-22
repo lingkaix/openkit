@@ -7,7 +7,6 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readFileSync,
   rmdirSync,
   unlinkSync,
 } from 'node:fs';
@@ -58,7 +57,9 @@ import {
 } from './codex-quota.js';
 import type { PiAiFailure } from './pi-ai-failure.js';
 import {
+  classifyProviderSubscriptionAccountPair,
   parseProviderSubscriptionAccountRecord,
+  readProviderSubscriptionAccountRecordFromDisk,
   sameSubscriptionAccountPair,
 } from './provider-subscription-account-record.js';
 import { proveXaiBearerCurrent } from './xai-quota.js';
@@ -116,9 +117,6 @@ export interface SubscriptionInferenceObservation {
   /** Proven current refresh-grant rejection requiring a new login. */
   readonly reloginRequired?: { readonly observedAt: string };
 }
-
-/** Maximum accepted durable account record size in bytes. */
-const MAX_ACCOUNT_RECORD_BYTES = 16_384;
 
 /** Maximum accepted operator and provider label size in UTF-8 bytes. */
 const MAX_LABEL_BYTES = 256;
@@ -1032,21 +1030,7 @@ export class ProviderSubscriptionAccountManager {
       if (this.currentBackend().health().state !== 'available')
         return 'subscription_vault_unavailable';
       const record = this.readAccount(exactPair);
-      const entries = this.listInventory().filter((entry) =>
-        samePair(entry.providerSubscriptionAccount, exactPair)
-      );
-      const live = entries.filter((entry) => !entry.revoked);
-      if (!record) {
-        if (live.length > 0) throw persistenceError();
-        return 'subscription_account_absent';
-      }
-      if (!record.vaultReferenceId) {
-        if (live.length > 0) throw persistenceError();
-        return 'subscription_account_logged_out';
-      }
-      const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
-      if (currentLive.length !== 1 || live.length !== 1) throw persistenceError();
-      return null;
+      return classifyProviderSubscriptionAccountPair(record, this.listInventory(), exactPair);
     } catch (error) {
       const normalized = normalizeAccountError(error);
       if (
@@ -2344,50 +2328,15 @@ export class ProviderSubscriptionAccountManager {
   private readAccount(
     pair: ProviderSubscriptionAccountPair
   ): ProviderSubscriptionAccountRecord | null {
-    const directory = this.accountDirectory(pair);
-    this.assertSafeAncestors(directory);
-    const stat = lstatOrNull(directory);
-    if (!stat) {
-      return null;
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw persistenceError();
-    }
-    return this.requireAccountRecord(pair);
-  }
-
-  /**
-   * Reads and strictly parses one present account directory.
-   *
-   * @param pair Provider-slot identity encoded by the path.
-   * @returns Strict version-1 account record.
-   */
-  private requireAccountRecord(
-    pair: ProviderSubscriptionAccountPair
-  ): ProviderSubscriptionAccountRecord {
-    const directory = this.accountDirectory(pair);
-    const names = readdirSync(directory).sort();
-    if (names.length !== 1 || names[0] !== 'account.json') {
-      throw persistenceError();
-    }
-
-    const path = join(directory, 'account.json');
-    const stat = lstatOrNull(path);
-    if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > MAX_ACCOUNT_RECORD_BYTES) {
-      throw persistenceError();
-    }
-    const bytes = readFileSync(path);
-    if (bytes.byteLength > MAX_ACCOUNT_RECORD_BYTES) {
-      throw persistenceError();
-    }
-
-    let value: unknown;
     try {
-      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-    } catch {
-      throw persistenceError();
+      return readProviderSubscriptionAccountRecordFromDisk(this.coreDb.dataRoot, pair);
+    } catch (cause) {
+      throw new ProviderSubscriptionAccountError(
+        'provider_subscription_persistence_failed',
+        'Provider subscription persistence failed.',
+        { cause }
+      );
     }
-    return parseAccountRecord(value, pair);
   }
 
   /**

@@ -132,6 +132,39 @@ export function sameSubscriptionAccountPair(
   );
 }
 
+/**
+ * Classifies Gateway availability for one exact subscription pair from its observed account
+ * record and non-secret Vault inventory. Returns `null` when exactly one live credential matches.
+ */
+export function classifyProviderSubscriptionAccountPair(
+  record: ProviderSubscriptionAccountRecord | null,
+  inventory: readonly VaultReferenceInventoryEntry[],
+  pair: ProviderSubscriptionAccountPair
+):
+  | null
+  | 'subscription_account_absent'
+  | 'subscription_account_logged_out'
+  | 'subscription_account_integrity_unavailable' {
+  const entries = inventory.filter((entry) =>
+    sameSubscriptionAccountPair(entry.providerSubscriptionAccount, pair)
+  );
+  const live = entries.filter((entry) => !entry.revoked);
+  if (!record) {
+    return live.length > 0
+      ? 'subscription_account_integrity_unavailable'
+      : 'subscription_account_absent';
+  }
+  if (!record.vaultReferenceId) {
+    return live.length > 0
+      ? 'subscription_account_integrity_unavailable'
+      : 'subscription_account_logged_out';
+  }
+  const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
+  return currentLive.length === 1 && live.length === 1
+    ? null
+    : 'subscription_account_integrity_unavailable';
+}
+
 /** Reads one strict durable account record from disk or returns null for clean absence. */
 export function readProviderSubscriptionAccountRecordFromDisk(
   dataRoot: string,
