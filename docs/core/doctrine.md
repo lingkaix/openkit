@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Doctrine Model
 
-This document owns the cross-aspect doctrine that every OpenKit design, implementation, deployment and product projection must keep: who has authority, where the Core source of truth lives, how execution stays accountable, and which boundaries no local implementation choice may weaken.
+This document owns the cross-aspect doctrine that every OpenKit design, implementation, deployment and product projection must keep: who has authority, where the Core source of truth lives, how execution stays accountable, the guarantee tiers that govern what requires enforcement versus a human exit, and which boundaries no local implementation choice may weaken.
 
 This document does not own product positioning or audiences ([product vision](../product-vision.md)), the objects and lifecycles of a single aspect (each aspect document owns its own), package or service architecture, exact contracts, storage schemas, API shapes, user interface design, or rollout plans.
 
@@ -39,6 +39,22 @@ This document does not own product positioning or audiences ([product vision](..
 
 `Explicit trust boundary` means a named boundary where identity, authority, data sensitivity, execution freedom or external effects change, and which therefore requires validation and enforcement.
 
+`Guarantee tier` means the classification (`tier 1`, `tier 2`, or `tier 3`) assigned to every Core anchor and future promise of the same kind, fixing whether the promise is always enforced, enforced only at a real process or network boundary, or kept as documented edge-case knowledge with a visible unknown outcome and a human exit.
+
+## Guarantee Tiers
+
+OpenKit targets one Core server serving an individual or a small team of three to five people. Every Core anchor carries an explicit guarantee tier so that assurance stays proportional to reachable loss without deleting known edge cases from the design.
+
+- **Tier 1 (always):** authorization and authority, secrets, durability of accepted user content, and no invented outcome (the system never reports a result that did not happen). Tier 1 promises are enforced unconditionally across all code paths and deployment modes.
+- **Tier 2 (only at a real process or network boundary):** contracts that cross a real process or network boundary: Core to NanoHost, Core to a Worker (Sandbox, Harness, or Worker Shim), Core to an external platform, provider, client, or Channel, or a storage file on disk across a restart. An in-process boundary, such as a worker thread inside the Core process or two databases inside one Core process, is not a Tier 2 boundary.
+- **Tier 3 (rare cases):** known edge cases and failure modes that are rare in the supported deployment. The case stays written down in Core (what it is, when it can happen, and what the user sees) so the team does not rediscover and re-argue it. The system reports the condition visibly ("unknown, a person decides") and offers the human exit that already exists (inspection, governed abandonment, a new authorized request, or administrator recovery). There is no automatic proof, settlement, read-back, retry, or recovery machinery for a Tier 3 case. Where an anchor tagged `tier 3` describes automatic proof, settlement, read-back, retry, or recovery steps, the `tier 3` designation governs and no automatic machinery is required or permitted.
+
+Rules for applying and reviewing tiers:
+
+- Every existing Core anchor carries its tier in its trace tag, and every future promise or guarantee of the same kind MUST receive a tier by these same rules when it is written.
+- Tier 1 and Tier 2 guarantees are realized through shared foundation mechanisms (one durable write path and one table-driven lifecycle transition path) rather than per-record-kind hand-written writers or recovery ceremonies.
+- **Review rule:** a review finding about a case that is already `tier 3` is not a finding, unless it shows with evidence that the case is not rare in the supported deployment (one Core server for an individual or a team of three to five). In that case, the finding asks to move the case to another tier rather than requesting automatic machinery under Tier 3.
+
 ## Boundaries And Non-Goals
 
 - Doctrine states what every aspect shares. Specialized concepts stay with their aspect documents even when they realize a doctrine principle.
@@ -50,22 +66,22 @@ This document does not own product positioning or audiences ([product vision](..
 
 ## Invariants
 
-- Humans MUST keep final authority over governing intent, policy and required consequential review decisions. (`A-DOC-1`; enforced by: review)
-- Delegated execution MUST stay bounded by explicit scope, authority and stop conditions. (`A-DOC-2`; enforced by: review)
-- Governed work MUST keep enough lineage and evidence to attribute its inputs, actor, execution, outputs and outcome. (`A-DOC-3`; enforced by: review)
-- Runtime-native and external-system state MUST NOT become part of the Core source of truth until an owning Core boundary validates and imports it. (`A-DOC-4`; enforced by: review)
-- A product projection MUST NOT create a second source of workflow, policy, identity, review or storage truth. (`A-DOC-5`; enforced by: review)
-- Each mechanism MUST have one semantic owner, and every surface of that mechanism MUST be derived from it. Distinct authentication, storage, effect, lifecycle and offline host authorities MUST stay separate. (`A-DOC-6`; enforced by: review)
-- Each Core capability MUST be one semantic operation that an authorized agent can discover and invoke as easily as a tool call. Its human surfaces and its agent tool surfaces MUST be projections of that one operation, not separate semantic paths; they differ only in the acting identity and its permissions. (`A-DOC-7`; enforced by: review)
-- Where an owner reserves a decision to a human, an agent that acts under its own identity MAY request, observe and explain that decision within its authorization, but the agent projection MUST NOT let it make the decision. An agent that presents a human's own credential acts as that human for authorization, because OpenKit cannot tell the two apart mechanically; the agent-facing instructions direct such an agent to get the human's decision before it answers for the human. (`A-DOC-8`; enforced by: review)
-- Every agent, whether a user's external agent, a Core internal agent or a Worker, MUST have its own principal and grants under [Policy](policy.md). Its authority MUST stay traceable to a human-approved domain through a finite, acyclic responsibility chain that ends at one current responsible human. That chain gives the agent no inherited human rights and no human-only decision authority. An agent that acts for a User keeps the distinct principal, actor and restricted on-behalf-of authority that Policy defines. (`A-DOC-9`; enforced by: review)
-- Consequential state transitions and external effects MUST be observable and explainable through product-safe records. (`A-DOC-10`; enforced by: review)
-- Learning and self-improvement outputs MUST keep their source provenance and a reviewable supersession or reversal path. (`A-DOC-11`; enforced by: review)
-- Every system responsibility, bounded fallback and accepted compromise MUST have one accepted owner, an explicit scope and a defined failure behavior. A component MUST NOT expand into parallel product, workflow, orchestration or authority ownership. (`A-DOC-12`; enforced by: review)
-- Assurance depth MUST follow the documented risk and deployment profile. Security, authorization, credential, containment, data-loss and irreversible-effect boundaries MUST stay strict; ordinary availability and recovery MAY end in a safe, explicit, inspectable interruption. (`A-DOC-13`; enforced by: review)
-- Future scale or availability goals MUST NOT create current entities, states, abstractions, compatibility paths, runners, harnesses or verification obligations before an accepted current design authorizes them. (`A-DOC-14`; enforced by: review)
-- Secret values MUST NOT enter stable product records. (`A-DOC-15`; enforced by: review)
-- Private runtime handles and unrestricted native payloads MUST stay private unless an owning Core boundary validates a bounded, product-safe projection. (`A-DOC-16`; enforced by: review)
-- Missing authority, lineage that cannot be verified, ambiguous ownership and unsupported required meaning MUST fail closed. (`A-DOC-17`; enforced by: review)
-- Heavy execution SHOULD stay in specialized agents and runtimes while Core coordinates, governs and records the work. (`A-DOC-18`; enforced by: review)
-- A default work path SHOULD NOT require a user to write or maintain Workspace, Agent, Policy or execution-environment configuration. Core agents do routine configuration inside current authority; an agent that does this work MUST act inside current authority and MUST NOT widen its own authority, and a need for wider authority or a new external effect goes to a human. (`A-DOC-19`; enforced by: review)
+- Humans MUST keep final authority over governing intent, policy and required consequential review decisions. (`A-DOC-1`; tier 1; enforced by: review)
+- Delegated execution MUST stay bounded by explicit scope, authority and stop conditions. (`A-DOC-2`; tier 1; enforced by: review)
+- Governed work MUST keep enough lineage and evidence to attribute its inputs, actor, execution, outputs and outcome. (`A-DOC-3`; tier 1; enforced by: review)
+- Runtime-native and external-system state MUST NOT become part of the Core source of truth until an owning Core boundary validates and imports it. (`A-DOC-4`; tier 1; enforced by: review)
+- A product projection MUST NOT create a second source of workflow, policy, identity, review or storage truth. (`A-DOC-5`; tier 1; enforced by: review)
+- Each mechanism MUST have one semantic owner, and every surface of that mechanism MUST be derived from it. Distinct authentication, storage, effect, lifecycle and offline host authorities MUST stay separate. (`A-DOC-6`; tier 1; enforced by: review)
+- Each Core capability MUST be one semantic operation that an authorized agent can discover and invoke as easily as a tool call. Its human surfaces and its agent tool surfaces MUST be projections of that one operation, not separate semantic paths; they differ only in the acting identity and its permissions. (`A-DOC-7`; tier 2; enforced by: review)
+- Where an owner reserves a decision to a human, an agent that acts under its own identity MAY request, observe and explain that decision within its authorization, but the agent projection MUST NOT let it make the decision. An agent that presents a human's own credential acts as that human for authorization, because OpenKit cannot tell the two apart mechanically; the agent-facing instructions direct such an agent to get the human's decision before it answers for the human. (`A-DOC-8`; tier 1; enforced by: review)
+- Every agent, whether a user's external agent, a Core internal agent or a Worker, MUST have its own principal and grants under [Policy](policy.md). Its authority MUST stay traceable to a human-approved domain through a finite, acyclic responsibility chain that ends at one current responsible human. That chain gives the agent no inherited human rights and no human-only decision authority. An agent that acts for a User keeps the distinct principal, actor and restricted on-behalf-of authority that Policy defines. (`A-DOC-9`; tier 1; enforced by: review)
+- Consequential state transitions and external effects MUST be observable and explainable through product-safe records. (`A-DOC-10`; tier 1; enforced by: review)
+- Learning and self-improvement outputs MUST keep their source provenance and a reviewable supersession or reversal path. (`A-DOC-11`; tier 2; enforced by: review)
+- Every system responsibility, bounded fallback and accepted compromise MUST have one accepted owner, an explicit scope and a defined failure behavior. A component MUST NOT expand into parallel product, workflow, orchestration or authority ownership. (`A-DOC-12`; tier 2; enforced by: review)
+- Assurance depth MUST follow the documented risk and deployment profile. Security, authorization, credential, containment, data-loss and irreversible-effect boundaries MUST stay strict; ordinary availability and recovery MAY end in a safe, explicit, inspectable interruption. (`A-DOC-13`; tier 1; enforced by: review)
+- Future scale or availability goals MUST NOT create current entities, states, abstractions, compatibility paths, runners, harnesses or verification obligations before an accepted current design authorizes them. (`A-DOC-14`; tier 2; enforced by: review)
+- Secret values MUST NOT enter stable product records. (`A-DOC-15`; tier 1; enforced by: review)
+- Private runtime handles and unrestricted native payloads MUST stay private unless an owning Core boundary validates a bounded, product-safe projection. (`A-DOC-16`; tier 1; enforced by: review)
+- Missing authority, lineage that cannot be verified, ambiguous ownership and unsupported required meaning MUST fail closed. (`A-DOC-17`; tier 1; enforced by: review)
+- Heavy execution SHOULD stay in specialized agents and runtimes while Core coordinates, governs and records the work. (`A-DOC-18`; tier 2; enforced by: review)
+- A default work path SHOULD NOT require a user to write or maintain Workspace, Agent, Policy or execution-environment configuration. Core agents do routine configuration inside current authority; an agent that does this work MUST act inside current authority and MUST NOT widen its own authority, and a need for wider authority or a new external effect goes to a human. (`A-DOC-19`; tier 1; enforced by: review)

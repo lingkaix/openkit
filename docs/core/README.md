@@ -51,7 +51,7 @@ A Core statement carries its meaning by itself. It relies only on the seed: the 
 
 ### Anchors
 
-An anchor is a checkable promise in a Core document: a reviewer or a test can decide whether an implementation keeps it. Definitions, principles, boundaries and relationships are not anchors. Write each anchor as one list item that starts with the plain statement and ends with its trace tag, in the form `` (`A-IDN-3`; enforced by: review) ``. The anchor ID is `A-`, the aspect code from the required aspect set below, and a number; the number of a removed anchor is never used again. The enforcer names what decides the promise: a contract test or a check script by path and case name, a structured contract member ID, or `review` when only a reviewer decides it. An anchor whose enforcer is `review` is an open test gap.
+An anchor is a checkable promise in a Core document: a reviewer or a test can decide whether an implementation keeps it. Definitions, principles, boundaries and relationships are not anchors. Write each anchor as one list item that starts with the plain statement and ends with its trace tag, in the form `` (`A-IDN-3`; tier 1; enforced by: review) ``. The anchor ID is `A-`, the aspect code from the required aspect set below, and a number; the number of a removed anchor is never used again. The tier is `tier 1`, `tier 2`, or `tier 3` as defined by [Guarantee Tiers](doctrine.md#guarantee-tiers). The enforcer names what decides the promise: a contract test or a check script by path and case name, a structured contract member ID, or `review` when only a reviewer decides it. A Tier 1 or Tier 2 anchor whose enforcer is `review` is an open test gap; a Tier 3 anchor stays documented without automatic machinery and needs no automated proof test beyond visible unknown reporting and the existing human exit.
 
 ## Document Layers
 
@@ -160,7 +160,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 
 | Term family | Canonical owner |
 | --- | --- |
-| Human final authority, execution accountability, Core source of truth, governed projection, source-traceable learning, explicit trust boundary | `doctrine.md` |
+| Human final authority, execution accountability, Core source of truth, governed projection, source-traceable learning, explicit trust boundary, Guarantee tier | `doctrine.md` |
 | CoreServer, Workspace, Thread, Turn, Item, Artifact, ApprovalRequest, Channel, TriggerSource | `core-concepts.md` |
 | App, Core, Agent layer boundary, Agent Adapter, workspace service, Internal Core Role, Core Assistant, Workflow Coordinator, Coordinator, Task Evaluator | `architecture.md` |
 | Fault Source, Durable Execution, Acknowledgement Point, Collection Before Loss, Safe Point, In-Doubt Window, End-To-End Owner, owning-scope failure and Workspace quarantine, correctness properties under failure, guarantee limits | `fault-tolerance.md` |
