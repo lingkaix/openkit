@@ -26,7 +26,8 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import { SELECT_GATE_COLUMNS, selectGateRow, writeGateAuditInTx } from './gate-records.js';
-import { type HistoryWriter, putItem } from './history-items.js';
+import type { HistoryWriter } from './history-events.js';
+import { putItem } from './history-items.js';
 import { endTurn, endTurnEffects } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 
@@ -1045,7 +1046,7 @@ function promptOfQuestions(questions: readonly unknown[] | undefined): string {
 
 /** A Gate step writes short bodies only, so it needs no directory for large ones. */
 function gateWriter(tx: StorageWriteTx, workspaceId: string, now: string): HistoryWriter {
-  return { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null, now };
+  return { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null, now, requestId: null };
 }
 
 /** Item fields that a Gate step decides; the shared writer owns the rest. */

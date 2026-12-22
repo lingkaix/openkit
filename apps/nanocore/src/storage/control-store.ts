@@ -116,6 +116,8 @@ interface InternalTxState {
   aborted: boolean;
   mutationCount: number;
   binding?: StorageTxBinding | undefined;
+  /** Turns whose event stream grew in this transaction. */
+  readonly grownTurnStreams: Set<string>;
   readonly readOnlyView: StorageReadTx;
 }
 
@@ -505,6 +507,7 @@ function createWriteTx(
     expired: false,
     aborted: false,
     mutationCount: 0,
+    grownTurnStreams: new Set(),
     binding,
     readOnlyView: undefined as unknown as StorageReadTx,
   };
@@ -552,6 +555,7 @@ function createReadTx(sqlite: Database.Database): {
     expired: false,
     aborted: false,
     mutationCount: 0,
+    grownTurnStreams: new Set(),
     readOnlyView: undefined as unknown as StorageReadTx,
   };
   const readOnlyView = createReadOnlyView(state);
@@ -589,6 +593,16 @@ export function assertStorageTxAlive(tx: StorageWriteTx): void {
 /** Reads the registry-attached owner/scope/object binding for an active write transaction. */
 export function getStorageTxBinding(tx: StorageWriteTx): StorageTxBinding | undefined {
   return readInternalTxState(tx)?.binding;
+}
+
+/** Notes that a Turn's event stream grew, so that the committed write can wake its live readers. */
+export function noteGrownTurnStream(tx: StorageWriteTx, turnId: string): void {
+  readInternalTxState(tx)?.grownTurnStreams.add(turnId);
+}
+
+/** Turns whose event stream grew in this transaction. */
+export function grownTurnStreams(tx: StorageWriteTx): readonly string[] {
+  return [...(readInternalTxState(tx)?.grownTurnStreams ?? [])];
 }
 
 /** Attaches registry-owned metadata to an active write transaction (once per write). */

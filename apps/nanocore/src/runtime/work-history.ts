@@ -5,7 +5,7 @@ import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-writ
 import { readImmutableContentBytesAsync } from '../storage/immutable-content-read.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { historyReadOperations, type TurnRead } from './history-operations.js';
+import { historyReadOperations, type ThreadAudience, type TurnRead } from './history-operations.js';
 import {
   decodeEventBody,
   decodeItemBody,
@@ -67,6 +67,15 @@ export async function getThread(scope: HistoryScope, threadId: string): Promise<
   const thread = await client.read(target, operations.threadGet, { ...request, threadId }, options);
   if (!thread) throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`);
   return thread;
+}
+
+/** Reads the facts that decide who may use one Thread, or null when it does not exist. */
+export async function getThreadAudience(
+  scope: HistoryScope,
+  threadId: string
+): Promise<ThreadAudience | null> {
+  const { client, target, request, options } = await reader(scope);
+  return client.read(target, operations.threadAudience, { ...request, threadId }, options);
 }
 
 /** Lists the Threads that the caller may see. */
@@ -206,7 +215,12 @@ export async function getItem(scope: HistoryScope, itemId: string): Promise<Item
 export async function getTurnEvents(
   scope: HistoryScope,
   turnId: string,
-  options: { readonly after?: number | undefined; readonly last?: number | undefined } = {}
+  options: {
+    readonly after?: number | undefined;
+    readonly last?: number | undefined;
+    /** Leave the Items out of the closing event's Turn. */
+    readonly withoutTurnItems?: boolean | undefined;
+  } = {}
 ): Promise<RetainedTurnEvent[]> {
   const read = await reader(scope);
   const events: RetainedTurnEvent[] = [];
@@ -228,7 +242,7 @@ export async function getTurnEvents(
         'value' in entry
           ? entry.value
           : decodeEventBody(scope.owner, await readEntryFile(scope, entry.file), entry.file);
-      events.push(await joinTurnItems(scope, event));
+      events.push(options.withoutTurnItems ? event : await joinTurnItems(scope, event));
     }
     after = page.next;
     last = null;
@@ -254,7 +268,7 @@ async function readEntryFile(scope: HistoryScope, file: FileBackedEntry): Promis
 }
 
 /** Fills the Turn of a closing event with its Items, which are stored only as their own records. */
-export async function joinTurnItems(
+async function joinTurnItems(
   scope: HistoryScope,
   event: RetainedTurnEvent
 ): Promise<RetainedTurnEvent> {
@@ -262,4 +276,43 @@ export async function joinTurnItems(
   if (data.type !== 'turn-completed' || data.turn.items.length > 0) return event;
   const items = await listTurnItems(scope, data.turn.id);
   return { ...event, data: { ...data, turn: { ...data.turn, items } } } as RetainedTurnEvent;
+}
+
+/** Tells a live reader when a Turn's stream may hold more than it has read. */
+export interface TurnEventWatch {
+  /** Resolves when events were added since the last call, or when the watch ends. */
+  readonly added: () => Promise<void>;
+  readonly end: () => void;
+}
+
+/**
+ * Watches one Turn's stream. It gives no events and checks no authority: read them with
+ * `getTurnEvents` after the last sequence that you have, so that order and access come from there.
+ *
+ * Start the watch before the first read, and nothing is missed.
+ */
+export function watchTurnEvents(dataRoot: string, turnId: string): TurnEventWatch {
+  let added = false;
+  let ended = false;
+  let wake: (() => void) | undefined;
+  const stop = getCoreStorageClient(dataRoot).onTurnStreamGrowth(turnId, () => {
+    added = true;
+    wake?.();
+  });
+  return {
+    added: async () => {
+      if (!added && !ended) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        wake = undefined;
+      }
+      added = false;
+    },
+    end: () => {
+      ended = true;
+      stop();
+      wake?.();
+    },
+  };
 }

@@ -1,65 +1,21 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type Item, ItemSchema, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
+import { type Item, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { receivedItemInfluences } from '../security/context-influence.js';
-import {
-  CONTENT_BODY_LIMITS,
-  type ContentBody,
-  ContentBodySchema,
-  type ContentOwner,
-  readInlineContentBody,
-  storeContentBody,
-} from '../storage/content-body.js';
-import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
-import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
-import {
-  appendControlProductEvent,
-  runLifecycleTransition,
-  runObjectFactWrite,
-} from '../storage/lifecycle-commit-p03.js';
-import { projectTurnEventRequestId } from '../storage/retained-work-events-v1.js';
+import { type ContentBody, storeContentBody } from '../storage/content-body.js';
+import type { StorageReadTx } from '../storage/control-store.js';
+import { runLifecycleTransition, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import {
-  decodeEventBody,
-  decodeItemBody,
-  historyIntegrityError,
-  type RetainedTurnEvent,
-  readTurnEventHead,
-  readTurnRow,
-} from './history-records.js';
-
-/** One owner's History inside one storage transaction. */
-export interface HistoryReader {
-  readonly tx: StorageReadTx;
-  readonly owner: ContentOwner;
-  /** Directory of the owner's immutable work bytes, or null when every body fits in its row. */
-  readonly contentRoot: string | null;
-}
-
-/** The same History, open for changes. */
-export interface HistoryWriter extends HistoryReader {
-  readonly tx: StorageWriteTx;
-  readonly now: string;
-}
-
-/** Refuses a History write that contradicts the current records. */
-export function refuseHistoryConflict(check: string): never {
-  throw new StorageOperationRefusalError('conflict', { owner: 'History', check, stage: 'apply' });
-}
-
-/** Reads back the exact bytes that will be stored. What cannot be read again is never stored. */
-function requireReadable<T>(check: string, decode: () => T): T {
-  try {
-    return decode();
-  } catch (cause) {
-    throw new StorageOperationRefusalError(
-      'invalid_request',
-      { owner: 'History', check, stage: 'validate' },
-      { cause }
-    );
-  }
-}
+  decodeStoredItem,
+  type HistoryReader,
+  type HistoryWriter,
+  publishItemRevision,
+  refuseHistoryConflict,
+  requireReadable,
+  type StoredItemColumns,
+} from './history-events.js';
+import { decodeItemBody, readTurnRow } from './history-records.js';
 
 interface CurrentItemColumns {
   readonly turn_id: string;
@@ -177,15 +133,36 @@ function readCurrentItem(tx: StorageReadTx, itemId: string): CurrentItemColumns 
   );
 }
 
+/** Stores one revision and publishes it. The only place that writes an Item. */
 function writeItemRevision(writer: HistoryWriter, item: Item): void {
   const { tx, owner, now } = writer;
   const body = itemBodyText(item);
   requireReadable('item', () => decodeItemBody(owner, body, { ...item, sequence: 0 }));
-  const content = storeContentBody(writer.contentRoot, owner, body);
   const identity = itemIdentity(item);
-  const readMetadata = itemReadMetadata(item);
-  const data = { turnId: item.turnId, content: { ...content }, identity, readMetadata };
   const target = retainedItemState[item.status];
+  const current = readCurrentItem(tx, item.id);
+  if (!current && target === 'Incomplete') {
+    // An Item starts open or complete. One that is first heard of as failed was open before that.
+    writeItemRevision(writer, { ...item, status: 'in_progress', completedAt: null } as Item);
+    writeItemRevision(writer, item);
+    return;
+  }
+  if (current) {
+    const createdAt = (JSON.parse(current.read_metadata_json ?? '{}') as { createdAt?: string })
+      .createdAt;
+    if (
+      !isDeepStrictEqual(JSON.parse(current.identity_json), identity) ||
+      createdAt !== item.createdAt
+    ) {
+      refuseHistoryConflict('item-attribution');
+    }
+    const { status } = JSON.parse(current.content_json) as { status: Item['status'] };
+    if (retainedItemState[status] !== 'Open') refuseHistoryConflict('item-sealed');
+  }
+
+  // The bytes are the only effect outside the transaction, so everything that can refuse comes first.
+  const content = { ...storeContentBody(writer.contentRoot, owner, body) };
+  const data = { turnId: item.turnId, content, identity, readMetadata: itemReadMetadata(item) };
   const common = {
     object: 'Item',
     ownerModule: 'History',
@@ -193,40 +170,18 @@ function writeItemRevision(writer: HistoryWriter, item: Item): void {
     recordOriginalCommit: false,
     committedAt: now,
   } as const;
-
-  const current = readCurrentItem(tx, item.id);
   if (!current) {
-    if (target === 'Incomplete') {
-      // An Item starts open or complete. One that is first heard of as failed was open before that.
-      writeItemRevision(writer, { ...item, status: 'in_progress', completedAt: null } as Item);
-      writeItemRevision(writer, item);
-      return;
-    }
     runObjectFactWrite(tx, {
       ...common,
       kind: 'create',
-      initialState: target,
+      initialState: target as 'Open' | 'Complete',
       originalKey: `item-create:${item.id}`,
       decide: () => ({
         authorized: true,
         data: { ...data, ...(target === 'Complete' ? { completeStatus: sealed(item) } : {}) },
       }),
     });
-    return;
-  }
-
-  const before = JSON.parse(current.content_json) as Partial<ContentBody> & { status?: string };
-  if (before.reference?.contentDigest === content.reference.contentDigest) return;
-  const createdAt = (JSON.parse(current.read_metadata_json ?? '{}') as { createdAt?: string })
-    .createdAt;
-  if (
-    !isDeepStrictEqual(JSON.parse(current.identity_json), identity) ||
-    createdAt !== item.createdAt
-  ) {
-    refuseHistoryConflict('item-attribution');
-  }
-  const from = retainedItemState[before.status as Item['status']];
-  if (from === target && from !== 'Complete') {
+  } else if (target === 'Open') {
     runObjectFactWrite(tx, {
       ...common,
       kind: 'fact',
@@ -234,24 +189,24 @@ function writeItemRevision(writer: HistoryWriter, item: Item): void {
       originalKey: `item-revise:${item.id}:${current.revision}`,
       decide: () => ({ authorized: true, patch: { ...data, status: item.status } }),
     });
-    return;
+  } else {
+    runLifecycleTransition(tx, {
+      ...common,
+      edgeId: target === 'Complete' ? 'I1' : 'I2',
+      expectedVersion: current.revision,
+      originalKey: `item-seal:${item.id}`,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          ...data,
+          ...(target === 'Complete'
+            ? { completeStatus: sealed(item) }
+            : { incompleteStatus: 'failed' as const }),
+        },
+      }),
+    });
   }
-  if (from !== 'Open') refuseHistoryConflict('item-sealed');
-  runLifecycleTransition(tx, {
-    ...common,
-    edgeId: target === 'Complete' ? 'I1' : 'I2',
-    expectedVersion: current.revision,
-    originalKey: `item-seal:${item.id}`,
-    decide: () => ({
-      authorized: true,
-      patch: {
-        ...data,
-        ...(target === 'Complete'
-          ? { completeStatus: sealed(item) }
-          : { incompleteStatus: 'failed' as const }),
-      },
-    }),
-  });
+  publishItemRevision(writer, item.id);
 }
 
 function sealed(item: Item): 'completed' | 'declined' {
@@ -299,42 +254,16 @@ const EFFECT_ITEM_TYPES: ReadonlySet<Item['type']> = new Set([
 
 /** Reads a Turn's Items that are still open, with their content. */
 export function readOpenItems(reader: HistoryReader, turnId: string): Item[] {
-  const rows = reader.tx.all<{ id: string; thread_id: string; content_json: string }>(
-    `SELECT e.id, t.thread_id, e.content_json
-     FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
-     WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id = ?
-       AND json_extract(e.read_metadata_json, '$.status') = 'in_progress'
-     ORDER BY e.item_order`,
-    turnId
-  );
-  return rows.map((row) => {
-    const { status: _status, ...descriptor } = JSON.parse(row.content_json) as Record<
-      string,
-      unknown
-    >;
-    const content = ContentBodySchema.safeParse(descriptor);
-    if (!content.success) throw historyIntegrityError('open-item-body');
-    const inline = readInlineContentBody(reader.owner, content.data);
-    if (inline === undefined && reader.contentRoot === null) {
-      throw historyIntegrityError('open-item-root');
-    }
-    const body =
-      inline ??
-      new TextDecoder('utf-8', { fatal: true }).decode(
-        readImmutableContentBytes(
-          { root: reader.contentRoot as string, knowledgeBaseId: null, mount: 'backend-evidence' },
-          reader.owner,
-          content.data,
-          CONTENT_BODY_LIMITS.fileBytes
-        )
-      );
-    return decodeItemBody(reader.owner, body, {
-      id: row.id,
-      turnId,
-      threadId: row.thread_id,
-      sequence: 0,
-    });
-  });
+  return reader.tx
+    .all<StoredItemColumns>(
+      `SELECT e.id, e.turn_id, t.thread_id, e.content_json
+       FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+       WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id = ?
+         AND json_extract(e.read_metadata_json, '$.status') = 'in_progress'
+       ORDER BY e.item_order`,
+      turnId
+    )
+    .map((row) => decodeStoredItem(reader, row));
 }
 
 /** Whether an open Item may already have acted outside Core. */
@@ -352,75 +281,4 @@ export function sealInterruptedItem(writer: HistoryWriter, item: Item): void {
       ? { error: 'The Turn ended before a result was recorded. The outcome is unknown.' }
       : {}),
   } as Item);
-}
-
-/** One Turn event before it has its place in the stream. */
-export interface TurnEventDraft {
-  readonly turnId: string;
-  readonly threadId: string;
-  readonly requestId: string | null;
-  readonly timestamp?: string | undefined;
-  readonly data: { readonly type: string } & Readonly<Record<string, unknown>>;
-}
-
-/**
- * Refuses an event about an Item that the Turn does not hold. An event that shows an Item shows one
- * of its stored revisions, so record the Item first, in the same write.
- */
-function requireStoredItem(tx: StorageReadTx, draft: TurnEventDraft): void {
-  const { item: shown, itemId } = draft.data;
-  if (shown === undefined && itemId === undefined) return;
-  const item =
-    shown === undefined ? undefined : requireReadable('event', () => ItemSchema.parse(shown));
-  if (item && itemId !== undefined && itemId !== item.id) refuseHistoryConflict('event-item');
-  const stored = tx.get(
-    `SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? AND turn_id = ?
-       AND (? IS NULL OR json_extract(content_json, '$.reference.contentDigest') = ?) LIMIT 1`,
-    item?.id ?? itemId,
-    draft.turnId,
-    ...(item ? [itemDigest(item), itemDigest(item)] : [null, null])
-  );
-  if (!stored) refuseHistoryConflict('event-item');
-}
-
-/** Appends one event to its Turn's stream and returns it as stored. */
-export function appendTurnEvent(writer: HistoryWriter, draft: TurnEventDraft): RetainedTurnEvent {
-  const { tx, owner } = writer;
-  requireStoredItem(tx, draft);
-  const sequence = readTurnEventHead(tx, draft.turnId) + 1;
-  const timestamp = draft.timestamp ?? writer.now;
-  const id = `${draft.turnId}:${sequence}`;
-  const body = JSON.stringify(
-    writeRetainedV1({
-      protocolVersion: PROTOCOL_VERSION,
-      event: draft.data.type.replaceAll('-', '.'),
-      sequence,
-      requestId:
-        owner.kind === 'workspace'
-          ? projectTurnEventRequestId(draft.requestId, owner.workspaceId, draft.threadId)
-          : draft.requestId,
-      timestamp,
-      ...(owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : { owner }),
-      threadId: draft.threadId,
-      turnId: draft.turnId,
-      data: draft.data,
-    })
-  );
-  const position = { id, turnId: draft.turnId, threadId: draft.threadId, sequence };
-  const event = requireReadable('event', () => decodeEventBody(owner, body, position));
-  appendControlProductEvent(tx, {
-    turnId: draft.turnId,
-    eventId: id,
-    sequence,
-    content: { ...storeContentBody(writer.contentRoot, owner, body) },
-    identity: {
-      id,
-      ...(owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
-      threadId: draft.threadId,
-      turnId: draft.turnId,
-      type: draft.data.type,
-    },
-    readMetadata: { timestamp },
-  });
-  return event;
 }

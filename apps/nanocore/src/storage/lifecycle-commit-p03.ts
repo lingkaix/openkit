@@ -26,6 +26,7 @@ import {
   isActiveStorageWriteTx,
   isProtectedTableOnTx,
   markStorageTxAborted,
+  noteGrownTurnStream,
   type RejectAsync,
   type StorageReadTx,
   type StorageWriteTx,
@@ -1440,6 +1441,7 @@ export function appendControlProductEvent(
     if (!created || created.kind !== 'event' || created.turn_id !== turnId) {
       throw new ControlStoreWorkerError('integrity', 'not-committed');
     }
+    noteGrownTurnStream(tx, turnId);
     assertStorageTxAlive(tx);
     return created;
   } catch (error) {

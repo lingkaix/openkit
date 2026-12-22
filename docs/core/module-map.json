@@ -1105,6 +1105,7 @@
         "apps/nanocore/src/runtime/goal-owner.ts",
         "apps/nanocore/src/runtime/goal-retained-v1.ts",
         "apps/nanocore/src/runtime/goal-task-policy-context.ts",
+        "apps/nanocore/src/runtime/history-events.ts",
         "apps/nanocore/src/runtime/history-items.ts",
         "apps/nanocore/src/runtime/history-operations.ts",
         "apps/nanocore/src/runtime/history-records.ts",
@@ -1405,7 +1406,8 @@
             "listTurnItems",
             "listThreadItems",
             "getItem",
-            "getTurnEvents"
+            "getTurnEvents",
+            "watchTurnEvents"
           ]
         },
         {
@@ -1434,9 +1436,7 @@
             "TurnStep",
             "recordTurn",
             "cancelTurn",
-            "endTurn",
-            "TurnListener",
-            "addTurnListener"
+            "endTurn"
           ]
         },
         {

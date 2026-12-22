@@ -135,6 +135,7 @@ export class CoreStorageClient {
   private closed = false;
   private readonly holds = new Map<string, Promise<void>>();
   private readonly selectionEpochs = new Map<string, number>();
+  private readonly turnStreamReaders = new Map<string, Set<() => void>>();
 
   constructor(
     public readonly dataRoot: string,
@@ -391,6 +392,30 @@ export class CoreStorageClient {
     }
   }
 
+  /**
+   * Calls `wake` after each committed write that added events to one Turn's stream, whichever
+   * module wrote it. It carries no content and no authority: the reader reads what is stored.
+   *
+   * @returns Function that ends the subscription.
+   */
+  onTurnStreamGrowth(turnId: string, wake: () => void): () => void {
+    const readers = this.turnStreamReaders.get(turnId) ?? new Set();
+    readers.add(wake);
+    this.turnStreamReaders.set(turnId, readers);
+    return () => {
+      readers.delete(wake);
+      if (readers.size === 0 && this.turnStreamReaders.get(turnId) === readers) {
+        this.turnStreamReaders.delete(turnId);
+      }
+    };
+  }
+
+  private wakeTurnStreamReaders(turnIds: Iterable<string>): void {
+    for (const turnId of turnIds) {
+      for (const wake of [...(this.turnStreamReaders.get(turnId) ?? [])]) wake();
+    }
+  }
+
   private bumpSelectionEpoch(dbKey: string): void {
     this.selectionEpochs.set(dbKey, (this.selectionEpochs.get(dbKey) ?? 0) + 1);
   }
@@ -500,6 +525,8 @@ export class CoreStorageClient {
     const slot: WorkerSlot = { worker, pending };
 
     worker.on('message', (reply: StorageWorkerReply) => {
+      // The write is committed even when its caller stopped waiting for the answer.
+      if (reply.ok && reply.grownTurnStreams) this.wakeTurnStreamReaders(reply.grownTurnStreams);
       const entry = pending.get(reply.id);
       if (!entry) return;
       pending.delete(reply.id);
@@ -622,6 +649,8 @@ export class CoreStorageClient {
         new ControlStoreWorkerError('unavailable', entry.mutating ? 'unknown' : 'not-committed')
       );
     }
+    // A lost worker may have committed a write that it could not report.
+    this.wakeTurnStreamReaders([...this.turnStreamReaders.keys()]);
   }
 }
 

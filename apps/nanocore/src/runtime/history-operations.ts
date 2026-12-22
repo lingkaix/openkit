@@ -17,6 +17,7 @@ import {
 } from '../storage/storage-caller.js';
 import {
   type HistoryEntry,
+  historyIntegrityError,
   type ItemPage,
   listThreadRows,
   listTurnEvents,
@@ -117,6 +118,29 @@ export interface TurnRead {
   readonly page: ItemPage;
 }
 
+/** The stored facts that decide who may use one Thread. */
+export interface ThreadAudience {
+  readonly thread: Thread;
+  /** Parent Threads, nearest first. */
+  readonly ancestorThreadIds: readonly string[];
+  /** Kind of the Workspace that holds the Thread, for example `personal`. */
+  readonly workspaceKind: string;
+}
+
+/** Follows the parents of one Thread. A missing parent or a cycle is a damaged record. */
+function readAncestorIds(tx: StorageReadTx, owner: ContentOwner, thread: Thread): string[] {
+  const seen = new Set([thread.id]);
+  const ancestors: string[] = [];
+  for (let parent = thread.parentThreadId; parent; ) {
+    const row = seen.has(parent) ? null : readThreadRow(tx, owner, parent);
+    if (!row) throw historyIntegrityError('thread-parent');
+    seen.add(parent);
+    ancestors.push(parent);
+    parent = row.thread.parentThreadId;
+  }
+  return ancestors;
+}
+
 /** One page of Threads or Turns. */
 export interface MetadataPage<T, TNext> {
   readonly rows: readonly T[];
@@ -137,6 +161,33 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       ctx: StorageReadContext,
       input: HistoryRequest & { readonly threadId: string }
     ): Thread | null => readVisibleThread(ctx.tx, input, input.threadId),
+  },
+  threadAudience: {
+    ...shared,
+    families: ['workspace'] as const,
+    op: 'history.thread.audience',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      threadId: requireText(payload, 'threadId'),
+    }),
+    validateOutput: (value: unknown) => value as ThreadAudience | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly threadId: string }
+    ): ThreadAudience | null => {
+      const row = readThreadRow(ctx.tx, input.owner, input.threadId);
+      if (!row || input.owner.kind !== 'workspace') return null;
+      const kind = ctx.tx.get<{ readonly kind: unknown }>(
+        `SELECT json_extract(record_json, '$.kind') AS kind FROM control_workspaces WHERE id = ?`,
+        input.owner.workspaceId
+      )?.kind;
+      if (typeof kind !== 'string') throw historyIntegrityError('workspace-kind');
+      return {
+        thread: row.thread,
+        ancestorThreadIds: readAncestorIds(ctx.tx, input.owner, row.thread),
+        workspaceKind: kind,
+      };
+    },
   },
   threadList: {
     ...shared,

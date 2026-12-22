@@ -194,7 +194,7 @@ function footprint() {
   return {
     gates: storedGates(),
     turn: turnRow(),
-    items: count('control_product_entries'),
+    entries: count('control_product_entries'),
     commits: count('lifecycle_original_commits'),
     receipts: count('idempotency_requests'),
     audits: count('audit_events'),
@@ -249,7 +249,8 @@ it.each([
   expect(footprint()).toMatchObject({
     gates: { [other.requestId]: 'pending', [owning.requestId]: 'resolved' },
     turn: { status: 'Queued' },
-    items: before.items + 1,
+    // The decision Item, with its creation and its completion in the Turn's stream.
+    entries: before.entries + 3,
     receipts: before.receipts + 1,
   });
 });
@@ -270,7 +271,10 @@ it('answers with the decided request when the handler returns another one', asyn
     replayed: false,
     value: { requestId: owning.requestId, state: 'resolved', resolution: 'granted' },
   });
-  expect(await respondWith(input, (original) => original)).toEqual({ ...first, replayed: true });
+  expect(await respondWith(input, (original) => original)).toEqual({
+    replayed: true,
+    value: first.value,
+  });
 });
 
 it('closes the stream of a Turn that expiry or withdrawal ends', async () => {

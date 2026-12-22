@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { contextInfluenceWasCleared } from '../security/context-influence.js';
@@ -15,18 +16,20 @@ import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
 import { endPendingGatesOfTurn, pendingGateEffects } from './gate-records.js';
 import {
-  appendTurnEvent,
   type HistoryReader,
   type HistoryWriter,
+  publishTurnEnd,
+  publishTurnStart,
+  refuseHistoryConflict,
+} from './history-events.js';
+import {
   isOpenEffect,
   putItems,
   readOpenItems,
-  refuseHistoryConflict,
   sealInterruptedItem,
   unrecordedItems,
 } from './history-items.js';
 import {
-  type RetainedTurnEvent,
   readActiveTurnRow,
   readThreadRow,
   readTurnRow,
@@ -34,12 +37,6 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
-
-/** One event of a Turn, as its producer knows it. */
-export interface TurnEventInput {
-  readonly data: { readonly type: string } & Readonly<Record<string, unknown>>;
-  readonly requestId?: string | null | undefined;
-}
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */
 export type TurnFacts = Partial<
@@ -61,13 +58,11 @@ export type ThreadFacts = Partial<Omit<Thread, 'id' | 'owner' | 'createdAt' | 'e
 export interface TurnEnding {
   readonly outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted';
   readonly error?: Turn['error'] | undefined;
+  /** The limit that stopped the work of a completed Turn. */
+  readonly limit?: 'length' | 'budget_exhausted' | undefined;
   readonly completedAt?: string | undefined;
   /** Final Items, each one sealed, recorded before the Turn ends. */
   readonly items?: readonly Item[] | undefined;
-  /** Events that precede the end in the stream. */
-  readonly events?: readonly TurnEventInput[] | undefined;
-  readonly requestId?: string | null | undefined;
-  readonly stopReason?: string | undefined;
 }
 
 export function isEndedTurn(state: TurnState): boolean {
@@ -146,11 +141,18 @@ export function startTurn(writer: HistoryWriter, turnId: string): void {
   if (row.state === 'Running') return;
   if (row.state !== 'Queued') refuseHistoryConflict('turn-not-queued');
   moveTurn(writer, row, 'T1', { startedAt: row.turn.startedAt ?? writer.now });
+  publishTurnStart(writer, turnId);
+}
+
+/** Whether a Turn does not have all of these facts yet. */
+export function changesTurnFacts(row: TurnRow, facts: TurnFacts): boolean {
+  return Object.entries(facts).some(([key, value]) => !isDeepStrictEqual(row.record[key], value));
 }
 
 /** Changes facts of a live Turn. */
 export function updateTurnFacts(writer: HistoryWriter, turnId: string, facts: TurnFacts): void {
   const row = requireTurn(writer, turnId);
+  if (!changesTurnFacts(row, facts)) return;
   if (contextInfluenceWasCleared(row.turn, { ...row.turn, ...facts })) {
     refuseHistoryConflict('influence-cleared');
   }
@@ -179,13 +181,12 @@ export function cancelTurn(
   input: {
     readonly outcome: 'cancelled' | 'interrupted';
     readonly abortDeadlineAt: string;
-    readonly requestId?: string | null | undefined;
   }
-): RetainedTurnEvent[] {
+): void {
   const row = requireTurn(writer, turnId);
   // The Turn had its own outcome before the stop arrived, so nothing was stopped.
   if (isEndedTurn(row.state)) refuseHistoryConflict('turn-ended');
-  if (row.state === 'Cancelling') return [];
+  if (row.state === 'Cancelling') return;
   if (row.state === 'Running') {
     const effect = readOpenItems(writer, turnId).find(isOpenEffect);
     if (effect) {
@@ -193,10 +194,10 @@ export function cancelTurn(
         cancel_reason: input.outcome,
         abort_deadline_at: input.abortDeadlineAt,
       });
-      return [];
+      return;
     }
   }
-  return endTurn(writer, turnId, { outcome: input.outcome, requestId: input.requestId });
+  endTurn(writer, turnId, { outcome: input.outcome });
 }
 
 /** Lifecycle subjects that recording Items changes: each one that is not stored exactly as given. */
@@ -299,7 +300,7 @@ function isRepeatedEnding(tx: StorageReadTx, turnId: string, ending: TurnEnding)
 }
 
 /**
- * Ends a Turn with its final Items and closing event. Returns the events that it appended.
+ * Ends a Turn with its final Items and publishes the end.
  *
  * Every ending of a Turn goes through here, so each one leaves the same complete history. `facts`
  * are stored fields that only the caller's kind of ending has.
@@ -309,13 +310,14 @@ export function endTurn(
   turnId: string,
   ending: TurnEnding,
   facts: Readonly<Record<string, unknown>> = {}
-): RetainedTurnEvent[] {
+): void {
+  if (ending.limit && ending.outcome !== 'completed') refuseHistoryConflict('ending-limit');
   const before = requireTurn(writer, turnId);
   if (isEndedTurn(before.state)) {
     // The first ending stands. Its exact repeat publishes nothing again; anything else is refused,
     // because the ended Turn can no longer record it.
     if (!isRepeatedEnding(writer.tx, turnId, ending)) refuseHistoryConflict('turn-ended');
-    return [];
+    return;
   }
   putItems(writer, turnId, ending.items ?? []);
   // A stop that was requested first decides the outcome, whatever the executor reports afterwards.
@@ -353,49 +355,12 @@ export function endTurn(
       durationMs: row.turn.startedAt
         ? Math.max(0, Date.parse(completedAt) - Date.parse(row.turn.startedAt))
         : null,
-      terminalReason: outcome,
+      terminalReason: outcome === 'completed' ? (ending.limit ?? outcome) : outcome,
       ...facts,
     },
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
-
-  const { threadId } = row.turn;
-  const events = appendTurnEvents(writer, turnId, threadId, ending.events ?? []);
-  events.push(
-    appendTurnEvent(writer, {
-      turnId,
-      threadId,
-      requestId: ending.requestId ?? null,
-      timestamp: completedAt,
-      data: {
-        type: 'turn-completed',
-        stopReason:
-          (edgeId === 'T13' ? undefined : ending.stopReason) ??
-          (outcome === 'completed' ? 'completed' : outcome === 'failed' ? 'error' : 'aborted'),
-        // The Items have their own records; a reader joins them.
-        turn: { ...requireTurn(writer, turnId).turn, items: [] },
-      },
-    })
-  );
-  return events;
-}
-
-/** Appends events in order to one Turn's stream. */
-export function appendTurnEvents(
-  writer: HistoryWriter,
-  turnId: string,
-  threadId: string,
-  events: readonly TurnEventInput[]
-): RetainedTurnEvent[] {
-  return events.map((event) => {
-    if (event.data.type === 'turn-completed') refuseHistoryConflict('turn-completed-event');
-    return appendTurnEvent(writer, {
-      turnId,
-      threadId,
-      requestId: event.requestId ?? null,
-      data: event.data,
-    });
-  });
+  publishTurnEnd(writer, turnId);
 }
 
 type TurnEndEdge = 'T2' | 'T3' | 'T6' | 'T7' | 'T9' | 'T10' | 'T11' | 'T13';

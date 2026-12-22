@@ -19,6 +19,7 @@ import {
   controlStoreDriverFailure,
   controlStoreFor,
   executeRunnerStatement,
+  grownTurnStreams,
   markStorageTxAborted,
   type RejectAsync,
   type StorageReadTx,
@@ -1093,7 +1094,12 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   idempotency?: StorageWriteIdempotency,
   options?: ControlStoreWriteOptions,
   prepared?: PreparedStorageWriteRequest
-): { readonly replayed: boolean; readonly value: TResult } {
+): {
+  readonly replayed: boolean;
+  readonly value: TResult;
+  /** Turns whose event stream grew. A caller wakes their live readers after the commit. */
+  readonly grownTurnStreams?: readonly string[];
+} {
   const ready =
     prepared ??
     prepareRegisteredStorageRequest(registry, 'write', op, scope, dbKey, payload, idempotency);
@@ -1222,7 +1228,11 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           { written: undefined, receipt },
           writeGrant
         );
-        return { replayed: false, value: value as TResult };
+        return {
+          replayed: false,
+          value: value as TResult,
+          grownTurnStreams: grownTurnStreams(tx),
+        };
       }
 
       // Non-receipt write: enforce current authority BEFORE handler runs (A2).
@@ -1241,7 +1251,11 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         { written, receipt: null },
         writeGrant
       );
-      return { replayed: false, value: value as TResult };
+      return {
+        replayed: false,
+        value: value as TResult,
+        grownTurnStreams: grownTurnStreams(tx),
+      };
     },
     {
       ...options,

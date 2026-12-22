@@ -4,16 +4,15 @@ import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createGate } from './gate.js';
-import type { RetainedTurnEvent } from './history-records.js';
 import {
   getThread,
   getTurn,
   getTurnEvents,
   serverHistory,
+  watchTurnEvents,
   workspaceHistory,
 } from './work-history.js';
 import {
-  addTurnListener,
   cancelTurn,
   createThread,
   createTurn,
@@ -108,36 +107,159 @@ const toolCall = (threadId: string, turnId: string) =>
     durationMs: null,
   });
 
-const created = (value: Item) => ({ data: { type: 'item-created', item: value } });
+/** The stored stream as [event, what it is about]. */
+async function stream(turnId: string) {
+  return (await getTurnEvents(as(CORE_CALLER), turnId)).map(({ event, data }) => {
+    if ('item' in data) return [event, data.item.id, data.item.status];
+    if (data.type === 'item-delta') {
+      const { type: _type, itemId, itemType, deltaKind, ...change } = data;
+      return [event, itemId, itemType, deltaKind, change];
+    }
+    return [event];
+  });
+}
 
-it('runs a Turn from its admission to its end and publishes each durable event once', async () => {
+it('runs a Turn from its admission to its end and tells its stream what it stored', async () => {
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);
   expect((await getThread(as(MEMBER), threadId)).preview).toBe('Do it');
 
-  const live: RetainedTurnEvent[] = [];
-  const stop = addTurnListener(as(CORE_CALLER), turnId, (event) => live.push(event));
+  const watch = watchTurnEvents(fixture.dataRoot, turnId);
   const draft = text(threadId, turnId, 'dra', 'in_progress');
-  await recordTurn(as(CORE_CALLER), turnId, { items: [draft], events: [created(draft)] });
+  await recordTurn(as(CORE_CALLER), turnId, { items: [draft], requestId: null });
+  await watch.added();
   // Larger than one row may hold, so its body and the event that carries it become files.
   const answer = { ...draft, text: 'x'.repeat(70_000), status: 'completed', completedAt: TIME };
-  await endTurn(as(CORE_CALLER), turnId, {
-    outcome: 'completed',
-    items: [answer as Item],
-    events: [{ data: { type: 'item-completed', itemId: answer.id, item: answer } }],
-  });
-  stop();
+  await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', items: [answer as Item] });
+  await watch.added();
+  watch.end();
 
   const turn = await getTurn(as(MEMBER), turnId);
   expect(turn).toMatchObject({ status: 'completed', items: [answer] });
   const stored = await getTurnEvents(as(MEMBER), turnId);
   expect(stored.map((event) => [event.sequence, event.event])).toEqual([
-    [1, 'item.created'],
-    [2, 'item.completed'],
-    [3, 'turn.completed'],
+    [1, 'turn.started'],
+    [2, 'item.created'],
+    [3, 'item.completed'],
+    [4, 'turn.completed'],
   ]);
-  expect(stored[2]?.data).toMatchObject({ stopReason: 'completed', turn: { items: [answer] } });
-  expect(live).toEqual(stored);
+  expect(stored[0]?.data).toEqual({ type: 'turn-started', turnId, status: 'running' });
+  expect(stored[1]?.data).toMatchObject({ item: draft });
+  expect(stored[2]?.data).toMatchObject({ itemId: answer.id, item: answer });
+  expect(stored[3]?.data).toMatchObject({ stopReason: 'completed', turn: { items: [answer] } });
+});
+
+it('shows each Item once created, then its changes, then once completed', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const answer = text(threadId, turnId, 'He', 'in_progress');
+  const call = toolCall(threadId, turnId);
+  const step = (...items: unknown[]) =>
+    recordTurn(as(CORE_CALLER), turnId, { items: items as Item[] });
+  await step(answer, call);
+  await step({ ...answer, text: 'Hello' }, { ...answer, text: 'Hello, you' });
+  // Not an addition at the end, so the stream shows the new text itself.
+  await step({ ...call, arguments: { page: 1 } }, { ...answer, text: 'Goodbye' });
+  await step({ ...answer, text: 'Goodbye' });
+  await step({ ...answer, text: 'Goodbye.', status: 'completed', completedAt: TIME });
+  const instant = text(threadId, turnId, 'instant');
+  const failed = {
+    ...toolCall(threadId, turnId),
+    status: 'failed',
+    error: 'no',
+    completedAt: TIME,
+  };
+  await step(instant, failed);
+  await cancelTurnWithEffect(turnId, call);
+
+  expect(await stream(turnId)).toEqual([
+    ['turn.started'],
+    ['item.created', answer.id, 'in_progress'],
+    ['item.created', call.id, 'in_progress'],
+    ['item.delta', answer.id, 'assistant-message', 'text-delta', { delta: 'llo' }],
+    ['item.delta', answer.id, 'assistant-message', 'text-delta', { delta: ', you' }],
+    [
+      'item.delta',
+      call.id,
+      'tool-call',
+      'snapshot-updated',
+      { snapshot: { arguments: { page: 1 } } },
+    ],
+    [
+      'item.delta',
+      answer.id,
+      'assistant-message',
+      'snapshot-updated',
+      { snapshot: { text: 'Goodbye' } },
+    ],
+    ['item.completed', answer.id, 'completed'],
+    ['item.created', instant.id, 'completed'],
+    ['item.completed', instant.id, 'completed'],
+    ['item.created', failed.id, 'in_progress'],
+    ['item.completed', failed.id, 'failed'],
+    ['item.completed', call.id, 'failed'],
+    ['turn.completed'],
+  ]);
+});
+
+/** Stops a Turn whose effect never reports back. */
+async function cancelTurnWithEffect(turnId: string, call: Item): Promise<void> {
+  const stopping = await cancelTurn(as(MEMBER), turnId, { outcome: 'cancelled' });
+  expect(stopping.status).toBe('running');
+  await endTurn(as(CORE_CALLER), turnId, { outcome: 'cancelled' });
+  const turn = await getTurn(as(MEMBER), turnId);
+  expect(turn.items.find((stored) => stored.id === call.id)?.status).toBe('failed');
+}
+
+it('refuses an event from a caller, with everything else in the same write', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const good = text(threadId, turnId, 'good');
+  const before = await getTurnEvents(as(CORE_CALLER), turnId);
+  const turn = await getTurn(as(CORE_CALLER), turnId);
+  for (const data of [
+    { type: 'item-created', item: good },
+    { type: 'turn-updated', turn: { ...turn, items: [good] } },
+    { type: 'item-delta', itemId: good.id, itemType: 'reasoning', deltaKind: 'text-delta' },
+    { type: 'some-later-event' },
+  ]) {
+    const injected = { items: [good], events: [{ data }] };
+    await expect(recordTurn(as(CORE_CALLER), turnId, injected)).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    await expect(
+      endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', ...injected } as never)
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  }
+  await expect(
+    endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', stopReason: 'error' } as never)
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+  await expect(
+    recordTurn(as(CORE_CALLER), turnId, { facts: { terminalReason: 'done' } as never })
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+  expect(await getTurn(as(CORE_CALLER), turnId)).toEqual(turn);
+  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toEqual(before);
+});
+
+it('says why a Turn stopped only as its stored end tells it', async () => {
+  const reasonOf = async (ending: Parameters<typeof endTurn>[2]) => {
+    const turnId = await runningTurn(await newThread());
+    await endTurn(as(CORE_CALLER), turnId, ending);
+    return (await getTurnEvents(as(CORE_CALLER), turnId)).at(-1)?.data;
+  };
+  const error = { code: 'worker_lost', message: 'The worker was lost.' };
+  expect(await reasonOf({ outcome: 'failed', error })).toMatchObject({ stopReason: 'error' });
+  expect(await reasonOf({ outcome: 'interrupted' })).toMatchObject({
+    stopReason: 'aborted',
+    turn: { status: 'interrupted' },
+  });
+  expect(await reasonOf({ outcome: 'completed', limit: 'budget_exhausted' })).toMatchObject({
+    stopReason: 'budget_exhausted',
+    turn: { status: 'completed' },
+  });
+  await expect(reasonOf({ outcome: 'failed', limit: 'length' })).rejects.toMatchObject({
+    code: 'conflict',
+  });
 });
 
 it('admits one unfinished Turn per Thread and returns the first Turn for a repeat', async () => {
@@ -199,7 +321,7 @@ it('waits for a running effect before a stopped Turn ends, and keeps the first c
   const call = toolCall(threadId, turnId);
   await recordTurn(as(CORE_CALLER), turnId, { items: [call] });
   const stopping = await cancelTurn(as(MEMBER), turnId, { outcome: 'interrupted' });
-  expect(stopping).toMatchObject({ turn: { status: 'running' }, events: [] });
+  expect(stopping.status).toBe('running');
   await cancelTurn(as(MEMBER), turnId, { outcome: 'cancelled' });
 
   const done = { ...call, status: 'completed', result: 'published', completedAt: TIME } as Item;
@@ -225,9 +347,10 @@ it('keeps what an ended Turn and a sealed Item say', async () => {
       recordTurn(as(CORE_CALLER), turnId, { items: [changed as Item] })
     ).rejects.toMatchObject({ code: 'conflict' });
   }
-  await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed' });
-  const repeated = await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed' });
-  expect(repeated.events).toEqual([]);
+  const ended = await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed' });
+  const events = await getTurnEvents(as(CORE_CALLER), turnId);
+  expect(await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed' })).toEqual(ended);
+  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toEqual(events);
   await expect(endTurn(as(CORE_CALLER), turnId, { outcome: 'failed' })).rejects.toMatchObject({
     code: 'conflict',
   });
@@ -241,18 +364,14 @@ it('repeats an ending only when it asks for exactly what is stored', async () =>
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);
   const answer = text(threadId, turnId, 'original');
-  const ending = {
-    outcome: 'completed' as const,
-    items: [answer],
-    events: [{ data: { type: 'item-completed', itemId: answer.id, item: answer } }],
-  };
-  await endTurn(as(CORE_CALLER), turnId, ending);
+  const ending = { outcome: 'completed' as const, items: [answer] };
+  const first = await endTurn(as(CORE_CALLER), turnId, ending);
   const stored = await getTurnEvents(as(MEMBER), turnId);
-  expect((await endTurn(as(CORE_CALLER), turnId, ending)).events).toEqual([]);
+  expect(await endTurn(as(CORE_CALLER), turnId, ending)).toEqual(first);
   for (const changed of [
     { ...ending, items: [{ ...answer, text: 'changed' } as Item] },
     { ...ending, items: [answer, text(threadId, turnId, 'one more')] },
-    { ...ending, events: [] },
+    { ...ending, limit: 'length' as const },
   ]) {
     await expect(endTurn(as(CORE_CALLER), turnId, changed)).rejects.toMatchObject({
       code: 'conflict',
@@ -266,15 +385,11 @@ it('appends nothing to an ended Turn and does not report it as stopped', async (
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);
   const draft = text(threadId, turnId, 'dra', 'in_progress');
-  await recordTurn(as(CORE_CALLER), turnId, { items: [draft], events: [created(draft)] });
+  await recordTurn(as(CORE_CALLER), turnId, { items: [draft] });
   const answer = { ...draft, text: 'draft', status: 'completed', completedAt: TIME } as Item;
   await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', items: [answer] });
   const stored = await getTurnEvents(as(MEMBER), turnId);
-  for (const step of [
-    { events: [created(draft)] },
-    { items: [draft] },
-    { facts: { configVersion: 2 } },
-  ]) {
+  for (const step of [{ items: [draft] }, { facts: { configVersion: 2 } }]) {
     await expect(recordTurn(as(CORE_CALLER), turnId, step)).rejects.toMatchObject({
       code: 'conflict',
     });
@@ -294,20 +409,25 @@ it('commits a step completely or not at all', async () => {
   const good = text(threadId, turnId, 'good');
   const foreign = text(threadId, allocateEntityId('tu'), 'other Turn');
   await expect(
-    recordTurn(as(CORE_CALLER), turnId, { items: [good, foreign], events: [created(good)] })
+    recordTurn(as(CORE_CALLER), turnId, { items: [good, foreign] })
   ).rejects.toMatchObject({ code: 'conflict' });
+  // The good Item is stored and published first; the sealed one refuses the end and takes it back.
+  await recordTurn(as(CORE_CALLER), turnId, { items: [good] });
+  const before = await stream(turnId);
   await expect(
-    recordTurn(as(CORE_CALLER), turnId, { items: [good], events: [{ data: { type: 'unknown' } }] })
-  ).rejects.toMatchObject({ code: 'invalid_request' });
-  expect((await getTurn(as(MEMBER), turnId)).items).toEqual([]);
-  expect(await getTurnEvents(as(MEMBER), turnId)).toEqual([]);
+    endTurn(as(CORE_CALLER), turnId, {
+      outcome: 'completed',
+      items: [text(threadId, turnId, 'new'), { ...good, text: 'changed' } as Item],
+    })
+  ).rejects.toMatchObject({ code: 'conflict' });
+  expect(await getTurn(as(MEMBER), turnId)).toMatchObject({ status: 'running', items: [good] });
+  expect(await stream(turnId)).toEqual(before);
 });
 
 it('takes several revisions of an Item only when each one follows the stored one', async () => {
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);
-  const write = (items: Item[], published: Item) =>
-    recordTurn(as(CORE_CALLER), turnId, { items, events: [created(published)] });
+  const write = (items: Item[]) => recordTurn(as(CORE_CALLER), turnId, { items });
   const stored = async () => ({
     items: (await getTurn(as(CORE_CALLER), turnId)).items,
     events: (await getTurnEvents(as(CORE_CALLER), turnId)).length,
@@ -315,45 +435,21 @@ it('takes several revisions of an Item only when each one follows the stored one
 
   const draft = text(threadId, turnId, 'dra', 'in_progress');
   const done = { ...draft, text: 'draft', status: 'completed', completedAt: TIME } as Item;
-  await write([draft], draft);
+  await write([draft]);
   const beforeSeal = await stored();
-  await expect(write([done, draft], done)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(write([done, draft])).rejects.toMatchObject({ code: 'conflict' });
   expect(await stored()).toEqual(beforeSeal);
 
-  await write([draft, done], done);
+  await write([draft, done]);
   const sealed = await stored();
   expect(sealed.items).toEqual([expect.objectContaining({ text: 'draft', status: 'completed' })]);
   const changed = { ...done, text: 'changed' } as Item;
-  await expect(write([changed, done], changed)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(write([changed, done])).rejects.toMatchObject({ code: 'conflict' });
   expect(await stored()).toEqual(sealed);
 
   // The same revisions again are a repeat, so they add nothing.
   await recordTurn(as(CORE_CALLER), turnId, { items: [draft, done] });
   expect(await stored()).toEqual(sealed);
-});
-
-it('publishes an event about an Item only for a revision that the Turn holds', async () => {
-  const threadId = await newThread();
-  const turnId = await runningTurn(threadId);
-  const done = text(threadId, turnId, 'stored');
-  await recordTurn(as(CORE_CALLER), turnId, { items: [done] });
-  const before = await getTurnEvents(as(CORE_CALLER), turnId);
-
-  const missing = text(threadId, turnId, 'never stored');
-  const changed = { ...done, text: 'changed' } as Item;
-  for (const value of [missing, changed]) {
-    await expect(
-      recordTurn(as(CORE_CALLER), turnId, { events: [created(value)] })
-    ).rejects.toMatchObject({ code: 'conflict' });
-    await expect(
-      endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', events: [created(value)] })
-    ).rejects.toMatchObject({ code: 'conflict' });
-  }
-  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toEqual(before);
-  expect((await getTurn(as(CORE_CALLER), turnId)).status).toBe('running');
-
-  await recordTurn(as(CORE_CALLER), turnId, { events: [created(done)] });
-  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toHaveLength(before.length + 1);
 });
 
 it('ends the pending requests of a Turn that is stopped while it waits', async () => {
@@ -384,6 +480,13 @@ it('ends the pending requests of a Turn that is stopped while it waits', async (
   ).rejects.toMatchObject({ code: 'conflict' });
   await cancelTurn(as(MEMBER), turnId, { outcome: 'cancelled' });
   expect((await getTurn(as(MEMBER), turnId)).status).toBe('cancelled');
+  // The request is in the stream too, though Gate and not the caller wrote it.
+  expect((await stream(turnId)).map(([event]) => event)).toEqual([
+    'turn.started',
+    'item.created',
+    'item.completed',
+    'turn.completed',
+  ]);
   expect(
     fixture.workspace
       .prepare(`SELECT state, ending, disposition FROM pending_requests WHERE request_id = ?`)
@@ -409,5 +512,10 @@ it('keeps server-owned History in the Core database under the same rules', async
   const answer = { ...text(thread.id, turn.id, 'done'), owner: { kind: 'server' } } as Item;
   await endTurn(scope, turn.id, { outcome: 'completed', items: [answer] });
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'completed', items: [answer] });
-  expect((await getTurnEvents(scope, turn.id))[0]?.event).toBe('turn.completed');
+  expect((await getTurnEvents(scope, turn.id)).map(({ event }) => event)).toEqual([
+    'turn.started',
+    'item.created',
+    'item.completed',
+    'turn.completed',
+  ]);
 });

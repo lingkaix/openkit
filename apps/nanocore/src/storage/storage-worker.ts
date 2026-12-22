@@ -85,6 +85,8 @@ export type StorageWorkerReply =
       readonly ok: true;
       readonly value: unknown;
       readonly replayed?: boolean | undefined;
+      /** Turns whose event stream grew in the committed write. */
+      readonly grownTurnStreams?: readonly string[] | undefined;
     }
   | {
       readonly id: number;
@@ -728,7 +730,7 @@ export function wireStorageWorker(
             'write'
           );
           stage = 'execute';
-          let result: { readonly replayed: boolean; readonly value: unknown };
+          let result: ReturnType<typeof executeRegisteredStorageWrite>;
           try {
             result = executeRegisteredStorageWrite(
               registry,
@@ -753,6 +755,7 @@ export function wireStorageWorker(
             ok: true,
             value: result.value,
             replayed: result.replayed,
+            grownTurnStreams: result.grownTurnStreams,
           });
           return;
         }
