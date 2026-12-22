@@ -4,6 +4,7 @@ import {
 } from '../auth/nanohost-operations.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
 import { nanoHostTransportAdminFacts } from '../auth/nanohost-transport-codecs.js';
+import { fenceNanoHostTransportAuthority } from '../auth/nanohost-transport-lifecycle.js';
 import {
   mutateNanoHostTransportOffMain,
   recordNanoHostTransportAuditOffMain,
@@ -41,6 +42,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const publicationBarrier = createTargetPublicationBarrier();
   const nanoHostConfig = runtimeConfig.current().openKitConfig.nanohost;
+  sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
     readSnapshot: async () => ({
@@ -91,6 +93,26 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       kernel: {},
     },
   };
+
+  const nanoHostRestartRequired = runtimeConfig.bindNanoHostTransportFence(async () => {
+    const identityId = nanoHostConfig?.identityId;
+    if (!identityId) return;
+    await fenceNanoHostTransportAuthority(
+      nativeStorage.value,
+      sessionAuthority,
+      identityId,
+      new Date().toISOString()
+    );
+  });
+  const admitNanoHostSession = sessionAuthority.admit.bind(sessionAuthority);
+  sessionAuthority.admit = (input) =>
+    nanoHostRestartRequired()
+      ? {
+          connectionGeneration: input.connectionGeneration,
+          identityId: input.identityId,
+          role: 'rejected',
+        }
+      : admitNanoHostSession(input);
 
   const readNanoHostTargetAsync = async (
     targetId: string,
@@ -156,5 +178,8 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
         sessionAuthority,
       }),
+    stop: async () => {
+      await sessionAuthority.closeAllPhysicalConnections();
+    },
   };
 }

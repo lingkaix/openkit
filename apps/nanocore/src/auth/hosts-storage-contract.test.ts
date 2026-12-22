@@ -574,13 +574,29 @@ describe('Hosts shared off-Main storage contract', () => {
             },
           },
         }),
+        bindNanoHostTransportFence: () => () => false,
       },
     } as unknown as CoreServices;
 
     const modules = createModules(services);
     expect(modules.some((m) => m.owner === 'Hosts')).toBe(true);
+    const executionModule = modules.find((m) => m.owner === 'Execution');
+    expect(executionModule).toBeDefined();
+    expect(Object.keys(executionModule?.operations ?? {}).sort()).toEqual([
+      'automation.create',
+      'automation.delete',
+      'automation.history',
+      'automation.list',
+      'automation.update',
+      'scheduler.cancel',
+      'scheduler.list',
+      'scheduler.retry',
+    ]);
+    expect(typeof executionModule?.readers?.automation).toBe('function');
 
     const hostsModule = createHostsModule(services);
+    expect(typeof hostsModule.stop).toBe('function');
+    await hostsModule.stop?.();
     expect(Object.keys(hostsModule.operations ?? {}).sort()).toEqual([
       'nanohost.decommission',
       'nanohost.enroll',

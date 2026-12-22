@@ -7,24 +7,33 @@ import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   AutomationScheduleUnavailableError,
+  type AutomationStore,
   scheduledHistoryPublicationIssue,
   type UserStorageCaller,
 } from './lib/automation-store.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
-import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { OperationImplementations } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getThread, workspaceHistory } from './runtime/work-history.js';
+import type { CoreDb } from './storage/db.js';
 import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 import { findSchedulerAdmissionForStartOffMain } from './storage/scheduler-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
+
+/** Off-Main dependencies for Automation JSON operations. */
+export interface AutomationOperationDependencies {
+  readonly automationStore?: AutomationStore | undefined;
+  readonly coreDb?: Pick<CoreDb, 'dataRoot'> | undefined;
+  readonly dataRoot?: string | undefined;
+}
+
 /** Joins fixed-interval operations to the durable Workspace schedule owner. */
 export function createAutomationOperationImplementations(
-  dependencies: Pick<OperationInvocationDependencies, 'automationStore' | 'coreDb' | 'store'>
+  dependencies: AutomationOperationDependencies
 ) {
   const store = dependencies.automationStore!;
-  const dataRoot = dependencies.coreDb?.dataRoot ?? store.coreDb.dataRoot;
+  const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot ?? store.coreDb.dataRoot;
   const resolveCaller = async (
     context: Parameters<OperationImplementations['automation.list']>[1]
   ): Promise<StorageCaller> => {
