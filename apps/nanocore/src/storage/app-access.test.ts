@@ -62,6 +62,36 @@ const registry = createStorageOperationRegistry([
         return 'changed';
       },
     },
+    once: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.app.once',
+      validateInput: (payload: unknown) => payload as Probe & { readonly requestId: string },
+      answer: {
+        requested: (_ctx, { requestId }) => requestId,
+        key: (value) => (value as { id: string }).id,
+        project: (tx, { requestId }) => ({
+          id: requestId,
+          count: tx.get<{ n: number }>('SELECT count(*) AS n FROM notes')?.n,
+        }),
+      },
+      receipt: {
+        mode: 'required',
+        commandName: 'probe.app.once',
+        keyFromInput: ({ workspaceId, requestId }) => ({
+          requestId,
+          scope: { workspaceId },
+          semanticInput: {},
+          responseKind: 'note',
+          responseId: requestId,
+        }),
+        authorizeReplay: probe.authorize,
+        checkPriorEffectOnMiss: () => {},
+      },
+      handler: (ctx) => {
+        ctx.tx.run('INSERT INTO notes VALUES (NULL)');
+      },
+    },
     undeclared: {
       ...probe,
       kind: 'write',
@@ -93,7 +123,7 @@ afterEach(async () => {
 });
 
 async function run(
-  op: 'read' | 'write' | 'change' | 'undeclared',
+  op: 'read' | 'write' | 'change' | 'once' | 'undeclared',
   userId = MEMBER,
   extra: object = {}
 ): Promise<unknown> {
@@ -153,4 +183,18 @@ it('changes the tables of an app completely or not at all, and only for a write 
   expect(tables()).toEqual([]);
   expect(await run('change', MEMBER, { fail: false })).toBe('changed');
   expect(tables()).toEqual(['notes']);
+});
+
+it('writes a record of an app once per request, and again only after its receipt expired', async () => {
+  await run('change', MEMBER, { fail: false });
+  const request = { requestId: 'request-1' };
+  expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 1 });
+  expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 1 });
+  const app = new Database(lightAppTarget(fixture.dataRoot, fixture.workspaceId, APP).dbPath);
+  app.exec(
+    `UPDATE idempotency_requests
+     SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'`
+  );
+  app.close();
+  expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 2 });
 });

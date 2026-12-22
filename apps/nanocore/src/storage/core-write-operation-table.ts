@@ -1207,7 +1207,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
             `UPDATE OR ABORT idempotency_requests
              SET command_name = ?, request_id = ?, scope_json = ?, input_hash = ?,
                  response_kind = ?, response_id = ?, response_json = NULL,
-                 created_at = ?, expires_at = ?, schema_version = 1
+                 created_at = ?, expires_at = ?
              WHERE request_key = ?`,
             [
               derived.commandName,
@@ -1223,13 +1223,14 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           ).changes;
         } else {
           // Store ONLY closed receipt metadata (`response_json = NULL`); never raw snapshots or secrets.
+          // The receipt table of an app has no format column; where one exists, its default is this format.
           writtenChanges = executeRunnerStatement(
             tx,
             [{ table: 'idempotency_requests', action: 'INSERT' }],
             `INSERT OR ABORT INTO idempotency_requests (
                request_key, command_name, request_id, scope_json, input_hash,
-               response_kind, response_id, response_json, created_at, expires_at, schema_version
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
+               response_kind, response_id, response_json, created_at, expires_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
             [
               derived.requestKey,
               derived.commandName,

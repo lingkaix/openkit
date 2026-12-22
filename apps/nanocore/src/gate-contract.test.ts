@@ -2289,7 +2289,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
     try {
       expireReceiptDb
         .prepare(
-          `UPDATE idempotency_requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = ?`
+          `UPDATE idempotency_requests SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = ?`
         )
         .run(reqId);
     } finally {
