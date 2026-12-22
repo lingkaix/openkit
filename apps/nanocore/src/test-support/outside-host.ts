@@ -1,0 +1,807 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { type ClientHttp2Session, connect } from 'node:http2';
+import { createServer } from 'node:net';
+import { dirname, join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import {
+  type HostDesiredObject,
+  HostDesiredSetSchema,
+  type HostObjectStatus,
+  NANOHOST_OBJECT_BYTE_PATHS,
+} from '@openkit/worker-protocol';
+import { type Core, copyRoot, ok, type Person, seedTeam, startCore } from './core-process.js';
+import { type ModelProvider, useModelProvider } from './model-provider-stub.js';
+import { placeVaultKey } from './stored-credentials.js';
+
+/** The shipped agent whose Workers the stand-in Host runs. */
+export const WORKER_AGENT = 'agent_codex_host';
+const AGENT_FILE = 'agents/codex.agent.jsonc';
+const TRANSPORT_REVISION = '5';
+const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
+/** The identity of the build that Core names when it starts as an identified build. */
+const RELEASE = { sourceCommit: '0'.repeat(40), releaseTag: null };
+/** What the Worker software in the image can do. */
+const LIVE_REPORT = {
+  contract: 'openkit-worker-v2',
+  adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+};
+
+const hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
+const sha256 = (bytes: string | Buffer) => `sha256:${hex(bytes)}`;
+
+type Json = Readonly<Record<string, unknown>>;
+
+/** One reply of Core to the Host or to the Worker. */
+export interface HostReply {
+  readonly status: number;
+  readonly text: string;
+}
+
+/** How a Worker says that its Turn ended. */
+export const COMPLETED = { status: 'completed', stopReason: 'completed' };
+export const CANCELLED = { status: 'cancelled', stopReason: 'aborted' };
+
+/** One Turn inside a Sandbox, as the Worker sees it. */
+export class WorkerTurn {
+  readonly lineage: Json;
+  /** The complete input that the agent reads. */
+  readonly input: string;
+  readonly #post: (path: string, body: unknown, headers: Json) => Promise<HostReply>;
+  readonly #credentials: Readonly<Record<'control' | 'capability' | 'inference', string>>;
+  readonly #events: Json[] = [];
+  readonly #items: Json[] = [];
+  #sequence = 0;
+
+  constructor(
+    // biome-ignore lint/suspicious/noExplicitAny: The wire of Core is the owner of the command.
+    start: any,
+    packaged: Buffer,
+    post: (path: string, body: unknown, headers: Json) => Promise<HostReply>
+  ) {
+    const { snapshotId, scope, extensions } = JSON.parse(packaged.toString('utf8'));
+    this.lineage = {
+      launchId: scope.launchId,
+      packageSnapshotId: snapshotId,
+      requestId: scope.requestId,
+      threadId: scope.threadId,
+      turnId: scope.turnId,
+      workspaceId: scope.workspaceId,
+    };
+    this.input = extensions.openkit.turnInput;
+    this.#credentials = {
+      control: start.workerControlToken,
+      capability: start.capabilityToken,
+      inference: start.inferenceToken,
+    };
+    this.#post = post;
+  }
+
+  /** Reports that the Turn runs. */
+  async start(): Promise<void> {
+    accepted(
+      await this.#send('heartbeat', 'heartbeat', {
+        message: null,
+        processKeyHash: createHash('sha256').update('stand-in-worker').digest('base64url'),
+        status: 'starting',
+      })
+    );
+  }
+
+  /** Leaves one answer of the agent in the transcript, which Core reads after the end. */
+  say(text: string): void {
+    const item = { type: 'assistant-message', status: 'completed', text };
+    this.#items.push({ ...this.#record(this.#items.length + 1), kind: 'item', item });
+  }
+
+  /**
+   * Reports the end of the Turn and leaves the same end in the transcript.
+   *
+   * @param lineage The Turn that the report names; a case can name the Turn of another Worker.
+   */
+  finish(end: Json = COMPLETED, lineage = this.lineage): Promise<HostReply> {
+    const data = { evidenceManifestDigests: {}, ...end };
+    const type = end.status === 'completed' ? 'turn.completed' : 'turn.failed';
+    if (lineage === this.lineage) this.#event(this.#sequence, { type, data });
+    return this.#send('final-status', 'final_status', data, lineage);
+  }
+
+  /** Calls one tool of OpenKit, as the agent inside the Sandbox does. */
+  tool(server: string, name: string, input: Json) {
+    const params = { name, arguments: input };
+    return this.#post(
+      `/capabilities/mcp/${server}`,
+      { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params },
+      {
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${this.#credentials.capability}`,
+      }
+    );
+  }
+
+  /** Asks the model one question through Core, as the agent inside the Sandbox does. */
+  infer(question: string): Promise<HostReply> {
+    return this.#post(
+      '/inference/v1/chat/completions',
+      { model: 'smart', stream: true, messages: [{ role: 'user', content: question }] },
+      { authorization: `Bearer ${this.#credentials.inference}` }
+    );
+  }
+
+  /** The bytes of one file that the Worker leaves in its Sandbox. */
+  transcript(path: string): Buffer {
+    const lines = path.endsWith('events.jsonl')
+      ? this.#events
+      : path.endsWith('items.jsonl')
+        ? this.#items
+        : [];
+    return Buffer.from(lines.map((line) => `${JSON.stringify(line)}\n`).join(''));
+  }
+
+  #record(sequence: number) {
+    return { lineage: this.lineage, schemaVersion: 1, sequence };
+  }
+
+  #event(sequence: number, event: Json): Json {
+    const record = { ...this.#record(sequence), kind: 'event', event };
+    this.#events.push(record);
+    return record;
+  }
+
+  #send(path: string, operation: string, body: Json, lineage = this.lineage): Promise<HostReply> {
+    const sequence = lineage === this.lineage ? this.#sequence++ : this.#sequence;
+    return this.#control(path, { body, lineage, operation, schemaVersion: 2, sequence });
+  }
+
+  #control(path: string, body: Json): Promise<HostReply> {
+    const authorization = `Bearer ${this.#credentials.control}`;
+    return this.#post(`/worker-control/${path}`, body, { authorization });
+  }
+}
+
+/** Requires that Core accepted one report of the Worker. */
+export function accepted({ status, text }: HostReply): void {
+  if (status !== 200) throw new Error(`Core refused the Worker: ${status} ${text}`);
+}
+
+/** One command of Core to the Harness of a Sandbox. */
+export interface HarnessCommand {
+  readonly operation: string;
+  // biome-ignore lint/suspicious/noExplicitAny: Each case reads the fields of its own command.
+  readonly body: any;
+}
+
+/** What the Harness reports about one command. */
+export interface HarnessAnswer {
+  readonly disposition: 'succeeded' | 'refused' | 'unknown';
+  readonly body: Json;
+}
+
+/** What the Worker does after Core started its Turn. The ordinary Worker completes at once. */
+export type WorkerScript = (turn: WorkerTurn) => Promise<void>;
+
+/** Works, answers and ends. */
+export const completeTurn: WorkerScript = async (turn) => {
+  await turn.start();
+  turn.say('The work is done.');
+  accepted(await turn.finish());
+};
+
+interface HostPlace {
+  readonly port: number;
+  /** The directory that holds the credential of the Host. */
+  readonly slots: string;
+}
+
+/**
+ * Names one Host in the authored configuration of a stopped Core, as an operator does.
+ *
+ * @param slots Where the credential is; a copied Data Root keeps the place of its original.
+ */
+async function configureHost(
+  dataRoot: string,
+  slots = join(dirname(dataRoot), 'host-credentials')
+): Promise<HostPlace> {
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const { port } = reservation.address() as { port: number };
+  await new Promise((resolve) => reservation.close(resolve));
+  await mkdir(slots, { recursive: true });
+  const slot = (name: string) => ({
+    secretPath: join(slots, `${name}.token`),
+    companionPath: join(slots, `${name}.meta`),
+  });
+  const { deploymentId } = JSON.parse(
+    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+  );
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const authored = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(
+    path,
+    JSON.stringify({
+      ...authored,
+      nanohost: {
+        bind: { host: '127.0.0.1', port },
+        credentialRef: 'nanohost-transport:stand-in',
+        credentialSlots: { A: slot('A'), B: slot('B') },
+        deploymentId,
+        identityId: 'stand-in-host',
+        rendezvousUrl: `http://127.0.0.1:${port}`,
+      },
+    })
+  );
+  return { port, slots };
+}
+
+/** Enrolls the configured Host; Core writes its credential to the place that the configuration names. */
+async function enrollHost(core: Core, administrator: Person): Promise<void> {
+  const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+  ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
+}
+
+/**
+ * The outside Host and the Workers in its Sandboxes, over the public Host wire of a running Core.
+ *
+ * It does what Core asks for: it reports images, opens and removes Sandboxes, carries files and answers the Harness. It never reads Core to decide what to report. The case decides what a Worker does, and when the Host goes away.
+ */
+export class OutsideHost {
+  /** What each new Turn does. */
+  worker: WorkerScript = completeTurn;
+  /** The Turns that Core started on this Host, in their order. */
+  readonly turns: WorkerTurn[] = [];
+  /** The bytes of one file that the Sandbox still has; the default is the transcript of the Worker. */
+  exported: (path: string, turn: WorkerTurn) => Buffer | null = (path, turn) =>
+    turn.transcript(path);
+  /** What the Host reports about the files of the Worker; `undefined` keeps the ordinary report, an unchanged empty directory. */
+  collected: (mode: 'baseline' | 'capture') => Json | undefined = () => undefined;
+  /** The commands that Core gave to the Harness, in their order. */
+  readonly commands: HarnessCommand[] = [];
+  /** An answer in place of the ordinary one; `undefined` keeps the ordinary one. */
+  answer: (command: HarnessCommand) => HarnessAnswer | undefined | Promise<HarnessAnswer> = () =>
+    undefined;
+  /** What the Host finds when it looks at the Worker image. */
+  image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
+  /** What the Worker software in the image says it can do. */
+  report: Json = LIVE_REPORT;
+  /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
+  stops = true;
+  /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
+  failure: unknown;
+
+  readonly #place: HostPlace;
+  readonly #epoch: string;
+  readonly #receiptStoreId: string;
+  readonly #inventory = new Map<string, HostObjectStatus>();
+  readonly #sandboxes = new Map<string, Sandbox>();
+  readonly #answered = new Set<string>();
+  #client: ClientHttp2Session | undefined;
+  #generation = 0;
+  #readiness = 0;
+  #sequence = 0;
+  #applied = 0;
+  #loop: Promise<void> | undefined;
+  #stopped = false;
+
+  /** @param like The Host whose state this one continues, when the case copied the Data Root that knows it. */
+  constructor(place: HostPlace, like?: OutsideHost) {
+    this.#place = place;
+    this.#epoch = like ? like.#epoch : allocateEntityId('hepoch');
+    this.#receiptStoreId = like ? like.#receiptStoreId : hex(randomUUID());
+    if (!like) return;
+    this.#readiness = like.#readiness;
+    for (const [id, status] of like.#inventory) this.#inventory.set(id, status);
+    for (const [id, sandbox] of like.#sandboxes)
+      this.#sandboxes.set(id, {
+        ...sandbox,
+        files: new Map(sandbox.files),
+      });
+  }
+
+  /** Connects to Core, reports ready and works until the case disconnects it. */
+  async connect(): Promise<void> {
+    const client = connect(`http://127.0.0.1:${this.#place.port}`);
+    client.on('error', () => {});
+    await once(client, 'connect');
+    this.#client = client;
+    const secret = (await readFile(join(this.#place.slots, 'A.token'), 'utf8')).trim();
+    const admitted = await this.#post(
+      '/api/nanohost/transport/session/admit',
+      {},
+      {
+        authorization: `Bearer ${secret}`,
+        'x-openkit-nanohost-transport-revision': TRANSPORT_REVISION,
+      }
+    );
+    if (admitted.status !== 200) {
+      client.destroy();
+      throw new Error(`Core did not admit the Host: ${admitted.status} ${admitted.text}`);
+    }
+    this.#generation = JSON.parse(admitted.text).connectionGeneration;
+    this.#readiness += 1;
+    const live = [...this.#sandboxes.values()].map(({ sandboxId }) => sandboxId);
+    const ready = await this.#post('/api/nanohost/transport/session/readiness', {
+      physicalEpoch: this.#epoch,
+      receiptStoreId: this.#receiptStoreId,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: live.length === 0,
+      hostSequence: this.#readiness,
+      liveSandboxes: live,
+      liveMounts: [],
+    });
+    if (ready.status !== 204) {
+      client.destroy();
+      throw new Error(`Core did not accept the Host: ${ready.status} ${ready.text}`);
+    }
+    this.#stopped = false;
+    this.failure = undefined;
+    this.#loop = this.#work().catch((error) => {
+      if (!this.#stopped) this.failure = error;
+    });
+  }
+
+  /** Ends the connection, as a network fault or the end of the Host does. */
+  async disconnect(): Promise<void> {
+    this.#stopped = true;
+    this.#client?.destroy();
+    await this.#loop;
+  }
+
+  async #work(): Promise<void> {
+    while (!this.#stopped) {
+      for (const object of await this.#exchange()) {
+        const key = `${object.id}\u0000${object.want}\u0000${this.#sandboxes.has(object.id)}`;
+        if (this.#answered.has(key) || (object.want === 'absent' && !this.stops)) continue;
+        this.#answered.add(key);
+        await this.#answer(object);
+      }
+      for (const sandbox of this.#sandboxes.values()) await this.#harness(sandbox);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  async #request(path: string, body: string | Buffer, headers: Readonly<Record<string, string>>) {
+    const stream = this.#client!.request({
+      ':method': 'POST',
+      ':path': path,
+      'content-type': 'application/json',
+      ...headers,
+    });
+    const response = new Promise<number>((resolve, reject) => {
+      stream.once('response', (head) => resolve(Number(head[':status'])));
+      stream.once('error', reject);
+      stream.once('close', () => reject(new Error(`Core closed ${path} without a reply.`)));
+    });
+    stream.end(body);
+    const status = await response;
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    return { status, bytes: Buffer.concat(chunks) };
+  }
+
+  async #post(
+    path: string,
+    body: unknown,
+    headers: Readonly<Record<string, string>> = {}
+  ): Promise<HostReply> {
+    const { status, bytes } = await this.#request(path, JSON.stringify(body), headers);
+    return { status, text: bytes.toString('utf8') };
+  }
+
+  /** Sends the complete inventory of the Host and returns what Core wants from it. */
+  async #exchange(...updates: HostObjectStatus[]): Promise<readonly HostDesiredObject[]> {
+    for (const update of updates) this.#inventory.set(update.id, update);
+    this.#sequence += 1;
+    const { status, text } = await this.#post('/api/nanohost/transport/objects/exchange', {
+      schemaVersion: 1,
+      session: {
+        physicalEpoch: this.#epoch,
+        connectionGeneration: this.#generation,
+        receiptStoreId: this.#receiptStoreId,
+      },
+      seq: this.#sequence,
+      appliedRevision: this.#applied,
+      health: { status: 'healthy', ownerReviewLagMs: 0 },
+      objects: [...this.#inventory.values()],
+    });
+    if (status !== 200) throw new Error(`Core refused the inventory: ${status} ${text}`);
+    const wanted = HostDesiredSetSchema.parse(JSON.parse(text));
+    this.#applied = wanted.revision;
+    const named = new Set(
+      wanted.objects.filter(({ want }) => want !== 'forget').map(({ id }) => id)
+    );
+    for (const id of [...this.#inventory.keys()]) if (!named.has(id)) this.#inventory.delete(id);
+    for (const { id, kind, want } of wanted.objects)
+      if (want === 'run' && !this.#inventory.has(id))
+        this.#inventory.set(id, { id, kind, phase: 'queued', waitsFor: [] } as HostObjectStatus);
+    return wanted.objects;
+  }
+
+  async #answer(object: HostDesiredObject): Promise<void> {
+    if (object.want === 'forget') return;
+    const done = (result: Json) =>
+      this.#exchange({
+        id: object.id,
+        kind: object.kind,
+        phase: 'succeeded',
+        attempt: 1,
+        result: { requestId: object.id, ...result },
+      } as HostObjectStatus);
+    if (object.kind === 'image') {
+      await done(object.spec.operation === 'inspect' ? this.image : { digest: IMAGE_DIGEST });
+    } else if (object.kind === 'sandbox') {
+      if (object.want === 'absent') await this.#remove(object.id, object.spec);
+      else await this.#open(object.id, object.spec);
+    } else if (object.kind === 'transfer') await done(await this.#transfer(object.id, object.spec));
+    else throw new Error(`The stand-in Host has no answer for ${object.kind}.`);
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #open(id: string, spec: any): Promise<void> {
+    const known = this.#sandboxes.get(id);
+    if (known) {
+      known.bindings = {
+        'x-openkit-integration-binding': spec.sandboxIntegrationBindingRef,
+        'x-openkit-sandbox-binding': spec.sandboxBindingRef,
+      };
+      await this.#exchange({
+        id,
+        kind: 'sandbox',
+        phase: 'running',
+        attempt: 1,
+        facts: { ...known.facts, bridgeOpen: true },
+      } as HostObjectStatus);
+      return;
+    }
+    const targets = spec.storage.targets
+      .map((target: Json) => ({ ...target, initialized: true }))
+      .sort((left: { target: string }, right: { target: string }) =>
+        left.target < right.target ? -1 : 1
+      );
+    const facts = {
+      requestId: spec.createRequestId,
+      state: 'created',
+      outcomeDigest: `sha256:${sha256CanonicalJson({
+        sandboxId: spec.sandboxId,
+        state: 'created',
+        storage: { ...spec.storage, targets },
+      })}`,
+    };
+    this.#sandboxes.set(id, {
+      sandboxId: spec.sandboxId,
+      facts,
+      files: new Map(),
+    });
+    await this.#exchange({
+      id,
+      kind: 'sandbox',
+      phase: 'attempting',
+      attempt: 1,
+      step: 'bridge.open',
+      startedAtMs: 0,
+      deadlineMs: 0,
+      facts,
+    } as HostObjectStatus);
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #remove(id: string, spec: any): Promise<void> {
+    this.#sandboxes.delete(id);
+    const base = { id, kind: 'sandbox' };
+    await this.#exchange({
+      ...base,
+      phase: 'releasing',
+      attempt: 1,
+      step: 'bridge.close',
+      startedAtMs: 0,
+      deadlineMs: 0,
+    } as HostObjectStatus);
+    await this.#exchange({
+      ...base,
+      phase: 'absent',
+      proof: {
+        kind: 'exact_stop',
+        incarnationId: spec.incarnationId,
+        sandboxId: spec.sandboxId,
+        originPhysicalEpoch: this.#epoch,
+        observingPhysicalEpoch: this.#epoch,
+        writerObservation: {},
+      },
+    } as HostObjectStatus);
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #transfer(id: string, spec: any): Promise<Json> {
+    const sandbox = [...this.#sandboxes.values()].find(
+      ({ sandboxId }) => sandboxId === spec.sandboxId
+    );
+    if (spec.operation === 'import') {
+      const { status, bytes } = await this.#request(
+        NANOHOST_OBJECT_BYTE_PATHS.importSource,
+        JSON.stringify({ objectId: id }),
+        {}
+      );
+      if (status !== 200) throw new Error(`Core refused the file ${spec.relativePath}: ${status}`);
+      sandbox?.files.set(`${spec.slot}/${spec.relativePath}`, bytes);
+      return {
+        byteLength: bytes.byteLength,
+        reference: `sandbox://${spec.sandboxId}/${spec.slot}/${spec.relativePath}`,
+      };
+    }
+    if (spec.operation === 'collect')
+      return (
+        this.collected(spec.mode) ??
+        (spec.mode === 'baseline'
+          ? { outcome: 'baseline', head: EMPTY_HEAD }
+          : { outcome: 'no_new_head', unstable: false })
+      );
+    const bytes = sandbox?.turn ? this.exported(spec.relativePath, sandbox.turn) : null;
+    if (!bytes) return { state: 'absent' };
+    const digest = sha256(bytes);
+    const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.exportUpload, bytes, {
+      'content-length': String(bytes.byteLength),
+      'content-type': 'application/octet-stream',
+      'x-openkit-byte-length': String(bytes.byteLength),
+      'x-openkit-object-id': id,
+      'x-openkit-relative-path': spec.relativePath,
+      'x-openkit-request-id': id,
+      'x-openkit-sha256': digest,
+      'x-openkit-slot': spec.slot,
+    });
+    if (status !== 204) throw new Error(`Core refused ${spec.relativePath}: ${status}`);
+    return { byteLength: bytes.byteLength, sha256: digest, state: 'exported' };
+  }
+
+  async #harness(sandbox: Sandbox): Promise<void> {
+    const { bindings } = sandbox;
+    if (!bindings) return;
+    const poll = await this.#post(
+      '/worker-control/harness/poll',
+      { report: this.report, schemaVersion: 2 },
+      bindings
+    );
+    if (poll.status === 204) return;
+    // Core does not work with this Worker software, so the Harness stops asking; the Sandbox stays.
+    if (poll.status === 409 && this.report !== LIVE_REPORT) {
+      sandbox.bindings = undefined;
+      return;
+    }
+    if (poll.status !== 200)
+      throw new Error(`Core refused the Harness: ${poll.status} ${poll.text}`);
+    const command = JSON.parse(poll.text);
+    this.commands.push(command);
+    const native = { nativeHandleDigest: null, nativeHandleState: 'pending' };
+    const answers: Record<string, Json> = {
+      'session.open': { ...native, maxActiveTurns: command.body.maxActiveTurns, state: 'open' },
+      'session.inspect': { ...native, childState: 'absent', cleanupState: 'clean', state: 'open' },
+      'session.close': { childState: 'absent', privateState: 'absent', state: 'closed' },
+      'turn.start': { ...native, state: 'started' },
+      'turn.steer': {
+        state: 'accepted',
+        turnId: command.body.turnId,
+        inputItemId: command.body.inputItemId,
+        inputDigest: command.body.inputDigest,
+      },
+      'turn.interrupt': { childState: 'absent', state: 'interrupted' },
+    };
+    const ordinary = answers[command.operation];
+    if (!ordinary) throw new Error(`The stand-in Harness has no answer for ${command.operation}.`);
+    const answer = (await this.answer(command)) ?? { body: ordinary, disposition: 'succeeded' };
+    const turn =
+      command.operation === 'turn.start' && answer.disposition === 'succeeded'
+        ? this.#newTurn(sandbox, command.body)
+        : undefined;
+    const settled = await this.#post(
+      '/worker-control/harness/result',
+      {
+        ...answer,
+        harnessInstanceId: command.harnessInstanceId,
+        operationId: command.operationId,
+        schemaVersion: 2,
+        sequence: command.sequence,
+      },
+      bindings
+    );
+    if (settled.status !== 204)
+      throw new Error(`Core refused ${command.operation}: ${settled.status} ${settled.text}`);
+    if (turn) {
+      this.turns.push(turn);
+      void this.worker(turn).catch((error) => {
+        if (!this.#stopped) this.failure = error;
+      });
+    }
+  }
+
+  #newTurn(sandbox: Sandbox, start: Json): WorkerTurn {
+    const packaged = [...sandbox.files].filter(([name]) => name.startsWith('package-config/'));
+    const bytes = packaged.find(([name]) => name.includes(String(start.launchId)))?.[1];
+    if (!bytes) throw new Error('Core started a Turn before its package arrived.');
+    sandbox.turn = new WorkerTurn(start, bytes, (path, body, headers) =>
+      this.#post(path, body, headers as Record<string, string>)
+    );
+    return sandbox.turn;
+  }
+}
+
+interface Sandbox {
+  readonly sandboxId: string;
+  readonly facts: Json;
+  readonly files: Map<string, Buffer>;
+  bindings?: Readonly<Record<string, string>> | undefined;
+  turn?: WorkerTurn;
+}
+
+/** The Git identities of an empty tree and an empty file list. */
+const EMPTY_HEAD = {
+  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+};
+
+/** What the Host finds in the Worker image. */
+const INSPECTED = {
+  releaseIdentity: RELEASE,
+  environmentDefaults: { defaultsDigest: sha256('{}'), values: {} },
+  platform: { architecture: 'amd64', os: 'linux' },
+  storageLayout: {
+    family: 'openkit-worker',
+    uid: 1000,
+    gid: 1000,
+    version: '1',
+    workingDirectory: '/workspace',
+    targets: [{ target: '/openkit/threads' }, { target: '/sandbox' }, { target: '/workspace' }],
+  },
+};
+
+/** Repeats a reading until it gives a value. */
+export async function eventually<T>(
+  what: string,
+  read: () => Promise<T | undefined>,
+  host?: OutsideHost
+): Promise<T> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const value = await read();
+    if (value !== undefined) return value;
+    if (host?.failure) throw host.failure;
+    if (Date.now() > deadline) throw new Error(`Waited 60 s for ${what}.`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** An administrator has the Worker image of the shipped agent prepared, and reads what became of it. */
+export async function prepareImage(core: Core, host: OutsideHost, { session }: Person) {
+  const { receivingThreadId: administrationThreadId } = ok(
+    await core.call(
+      'administration.conversation-submit',
+      { input: 'Prepare the Workers.' },
+      session
+    )
+  );
+  const content = await readFile(join(core.dataRoot, 'config', AGENT_FILE), 'utf8');
+  const agent = JSON.parse(content);
+  const { workspaceId, turnId } = ok(
+    await core.call(
+      'worker-environment.prepare',
+      {
+        administrationThreadId,
+        configuration: { expectedRevision: sha256(content), fileId: AGENT_FILE },
+        declaration: agent.runtime.image,
+        replaceNow: null,
+        target: { agentId: agent.id, kind: 'agent' },
+      },
+      session
+    )
+  );
+  const turn = { workspaceId, threadId: administrationThreadId, turnId };
+  return eventually(
+    'the prepared Worker image',
+    async () => {
+      const { preparation } = ok(await core.call('turn.read', turn, session));
+      return preparation?.state && preparation.state !== 'pending' ? preparation : undefined;
+    },
+    host
+  );
+}
+
+/** Uses one prepared image for the Workers of the shipped agent, as the administrator confirms it. */
+// biome-ignore lint/suspicious/noExplicitAny: The prepared result is passed back unread.
+export function activateImage(core: Core, { session }: Person, prepared: any) {
+  const input = {
+    affectedStorage: prepared.affectedStorage,
+    configuration: prepared.configuration,
+    confirmation: prepared.activationConfirmation,
+    replaceNow: prepared.replaceNow,
+    resolvedCandidate: prepared.resolvedCandidate,
+    target: prepared.target,
+  };
+  return core.call('worker-environment.activate', input, session);
+}
+
+/** Seeds a team whose Host has the Worker environment ready, and stops Core and the Host. */
+export async function seedWorkers(provider: ModelProvider) {
+  const team = await seedTeam();
+  const { administrator, dataRoot } = team;
+  await useModelProvider(dataRoot, provider);
+  await placeVaultKey(dataRoot);
+  const place = await configureHost(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await enrollHost(core, administrator);
+  const host = new OutsideHost(place);
+  await host.connect();
+  const preparation = await prepareImage(core, host, administrator);
+  if (preparation.state !== 'resolved')
+    throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
+  ok(await activateImage(core, administrator, preparation.result));
+  await host.disconnect();
+  await core.stop();
+  return { team, place, host };
+}
+
+export type WorkerSeed = Awaited<ReturnType<typeof seedWorkers>>;
+
+/** Starts one more copy of a seeded deployment, so that a case can lose its Core or its Host. */
+export async function openWorkers(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
+  const dataRoot = await copyRoot(seed.team.dataRoot);
+  const place = await configureHost(dataRoot, seed.place.slots);
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const host = new OutsideHost(place, seed.host);
+  await host.connect();
+  return { core, host };
+}
+
+/** One Turn of a Task, in a Thread that the whole Workspace sees. */
+export interface WorkerTask {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
+/** A person starts one Task, in a new Thread or in the one that the case names. */
+export async function startTask(
+  core: Core,
+  workspaceId: string,
+  person: Person,
+  threadId?: string
+): Promise<WorkerTask> {
+  const thread =
+    threadId ??
+    ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Work', visibility: 'workspace' },
+        person.session
+      )
+    ).id;
+  const input = { workspaceId, threadId: thread, input: 'Do the work.' };
+  const { turn } = ok(await core.call('task.start', input, person.session));
+  return { workspaceId, threadId: thread, turnId: turn.id };
+}
+
+/** Reads one Task Turn as a person sees it. */
+export async function readTask(core: Core, task: WorkerTask, person: Person) {
+  const { workspaceId, threadId, turnId } = task;
+  return ok(await core.call('turn.read', { workspaceId, threadId, turnId }, person.session));
+}
+
+/** Waits until a person sees that one Task Turn is over. */
+export function endOfTask(core: Core, host: OutsideHost, task: WorkerTask, person: Person) {
+  return eventually(
+    'the end of the Turn',
+    async () => {
+      const turn = await readTask(core, task, person);
+      return turn.completedAt ? turn : undefined;
+    },
+    host
+  );
+}
+
+/** Waits until Core started one Turn on the Host. */
+export function workerTurn(host: OutsideHost, { turnId }: WorkerTask): Promise<WorkerTurn> {
+  return eventually(
+    'the start of the Worker',
+    async () => host.turns.find(({ lineage }) => lineage.turnId === turnId),
+    host
+  );
+}

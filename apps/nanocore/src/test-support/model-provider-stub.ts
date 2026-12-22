@@ -10,7 +10,7 @@ export type ModelReply =
   | {
       readonly toolCalls: readonly { readonly name: string; readonly arguments: unknown }[];
     }
-  /** Sends the text and then keeps the answer open, so that the inference never ends by itself. */
+  /** Sends the text and then keeps the answer open until the case settles it. */
   | { readonly text: string; readonly hold: true }
   /** Sends the text and then loses the connection before the answer is complete. */
   | { readonly text: string; readonly drop: true }
@@ -34,15 +34,21 @@ export async function startModelProvider(
   answer: (request: ModelRequest) => ModelReply = () => ({ text: 'Understood.' })
 ) {
   const requests: ModelRequest[] = [];
-  const held = new Set<ServerResponse>();
+  const held = new Map<ServerResponse, () => void>();
   const provider = {
     baseUrl: '',
     requests,
     answer,
     /** The number of answers that Core still waits for. */
     waiting: () => held.size,
+    /** Completes every held answer, or loses its connection. */
+    settle: (how: 'complete' | 'lose') => {
+      for (const [response, complete] of [...held])
+        if (how === 'complete') complete();
+        else response.destroy();
+    },
     close: async () => {
-      for (const response of held) response.destroy();
+      provider.settle('lose');
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -96,7 +102,10 @@ export async function startModelProvider(
       } else {
         send({ role: 'assistant', content: reply.text }, null);
         if ('hold' in reply) {
-          held.add(response);
+          held.set(response, () => {
+            send({}, 'stop', usage);
+            response.end('data: [DONE]\n\n');
+          });
           response.once('close', () => held.delete(response));
           return;
         }

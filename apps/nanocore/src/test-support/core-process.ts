@@ -338,6 +338,19 @@ export async function joinWorkspace(
   );
 }
 
+/** The owner of a Workspace removes one member from it. */
+export async function removeMember(
+  core: Core,
+  workspaceId: string,
+  owner: Person,
+  member: Person
+): Promise<void> {
+  const { items } = ok(await core.call('workspace.member-list', { workspaceId }, owner.session));
+  const { revision } = items.find((item: { userId: string }) => item.userId === member.userId);
+  const input = { workspaceId, targetUserId: member.userId, expectedRevision: revision };
+  ok(await core.call('workspace.member-remove', input, owner.session));
+}
+
 /** Starts a server deployment on an empty Data Root, and reads the setup Token that Core wrote for its operator. */
 export async function startEmptyDeployment(signup: boolean) {
   const dataRoot = join(await fixtureRoot(), 'data');
