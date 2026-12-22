@@ -60,56 +60,40 @@ type DataRootImplementations = {
 /** Seals publisher admission, drains accepted work and returns the release for this Data Root. */
 export type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
 
-/** Lists all currently known off-Main database keys (Workspace, Light App, User, NanoHost) under `dataRoot`. */
-function listExtraDatabaseKeys(dataRoot: string): string[] {
-  const keys: string[] = ['nanohost'];
-  const workspacesRoot = join(dataRoot, 'workspaces');
-  if (existsSync(workspacesRoot)) {
-    for (const wsEntry of readdirSync(workspacesRoot, { withFileTypes: true })) {
-      if (!wsEntry.isDirectory()) continue;
-      const wsId = wsEntry.name;
-      keys.push(`workspace:${wsId}`);
-      const lightAppsRoot = join(workspacesRoot, wsId, 'light-apps');
-      if (existsSync(lightAppsRoot)) {
-        for (const appEntry of readdirSync(lightAppsRoot, { withFileTypes: true })) {
-          if (appEntry.isDirectory()) {
-            keys.push(`app:${wsId}:${appEntry.name}`);
-          }
-        }
-      }
-    }
-  }
-  const usersRoot = join(dataRoot, 'users');
-  if (existsSync(usersRoot)) {
-    for (const userEntry of readdirSync(usersRoot, { withFileTypes: true })) {
-      if (userEntry.isDirectory()) {
-        keys.push(`user:${userEntry.name}`);
-      }
-    }
-  }
-  return keys.sort();
+/** The scope directories below `root`. Names with a leading dot are reserved for private stages. */
+function scopeIds(root: string): string[] {
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => entry.name)
+    .sort();
 }
 
 /**
- * Holds and checkpoints `'core'` first (freezing new Workspace/User registration), then nests
- * read-preserving checkpoint holds across every Workspace, Light App, User, and NanoHost handle
- * in deterministic key order while `fn` runs.
+ * Closes every database under `dataRoot` clean and keeps all callers waiting while `fn` runs. Core
+ * comes first, so that no Workspace or person can be added. Each freeze reads its selection from Core,
+ * so Core closes once more at the end.
  */
 async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>): Promise<T> {
   const client = getCoreStorageClient(dataRoot);
-  const holdOptions = { closeAndCheckpoint: true, preserveSelection: true } as const;
-  return client.withDatabaseHold(
-    'core',
-    async () => {
-      const extraKeys = listExtraDatabaseKeys(dataRoot);
-      const nest = (index: number): Promise<T> => {
-        if (index >= extraKeys.length) return fn();
-        return client.withDatabaseHold(extraKeys[index]!, () => nest(index + 1), holdOptions);
-      };
-      return nest(0);
-    },
-    holdOptions
-  );
+  return client.withDatabaseHold('core', () => {
+    const holds = [
+      (next: () => Promise<T>) => client.withDatabaseHold('nanohost', next),
+      ...scopeIds(join(dataRoot, 'users')).map(
+        (id) => (next: () => Promise<T>) => client.withDatabaseHold(`user:${id}`, next)
+      ),
+      ...scopeIds(join(dataRoot, 'workspaces')).map(
+        (id) => (next: () => Promise<T>) => client.withWorkspaceFreeze(id, next)
+      ),
+    ];
+    return holds.reduceRight<() => Promise<T>>(
+      (next, hold) => () => hold(next),
+      async () => {
+        await client.closeDb('core');
+        return fn();
+      }
+    )();
+  });
 }
 
 /**

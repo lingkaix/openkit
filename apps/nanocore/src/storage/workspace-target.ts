@@ -92,16 +92,21 @@ export function nanohostTarget(dataRoot: string): StorageDbTarget<'nanohost'> {
   };
 }
 
-/** One Light App's database target. */
+/**
+ * One Light App's database target. It carries the generation of its Workspace, so that a request made
+ * before a restore cannot reach the app of the same name that the restore brought back.
+ */
 export function lightAppTarget(
   dataRoot: string,
-  workspaceId: string,
+  workspace: StorageDbTarget<'workspace'>,
   appId: string
 ): StorageDbTarget<'app'> {
+  const workspaceId = workspace.dbKey.slice('workspace:'.length);
   return {
     dbKey: `app:${workspaceId}:${appId}`,
     dbPath: lightAppDbPath(dataRoot, workspaceId, appId),
     scope: 'app',
+    generation: workspace.generation,
   };
 }
 
@@ -141,7 +146,7 @@ export async function workspaceTarget(
   if (!admitted || selection.generation === null) {
     throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
   }
-  return selectedTarget(dataRoot, workspaceId, selection.generation);
+  return workspaceGenerationTarget(dataRoot, workspaceId, selection.generation);
 }
 
 /**
@@ -159,10 +164,13 @@ export async function activeWorkspaceTargets(
   );
   return active
     .filter(({ workspaceId }) => isScopeAdmitted(dataRoot, 'workspace', workspaceId))
-    .map(({ workspaceId, generation }) => selectedTarget(dataRoot, workspaceId, generation));
+    .map(({ workspaceId, generation }) =>
+      workspaceGenerationTarget(dataRoot, workspaceId, generation)
+    );
 }
 
-function selectedTarget(
+/** Target of one exact generation. The worker refuses it unless Core has selected that generation. */
+export function workspaceGenerationTarget(
   dataRoot: string,
   workspaceId: string,
   generation: number

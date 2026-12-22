@@ -198,47 +198,6 @@ async function walkRegularFiles(root: string): Promise<string[]> {
   return results.sort(compareCodeUnits);
 }
 
-export async function listLightAppIdsInWorkspace(workspaceRoot: string): Promise<string[]> {
-  const lightAppsRoot = join(workspaceRoot, 'light-apps');
-  if (!existsSync(lightAppsRoot)) return [];
-  const entries = await readdir(lightAppsRoot, { withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort(compareCodeUnits);
-}
-
-export async function withWorkspaceAndAppHolds<T>(
-  dataRoot: string,
-  workspaceId: string,
-  appIds: readonly string[],
-  workspaceHoldOptions: {
-    readonly closeAndCheckpoint: true;
-    readonly preserveSelection?: true;
-    readonly nextGeneration?: number;
-    readonly selectNextGeneration?: () => number | null | undefined;
-  },
-  fn: () => Promise<T>
-): Promise<T> {
-  const client = getCoreStorageClient(dataRoot);
-  const appHoldOptions = { closeAndCheckpoint: true, preserveSelection: true } as const;
-  return client.withDatabaseHold(
-    `workspace:${workspaceId}`,
-    async () => {
-      const nest = (index: number): Promise<T> => {
-        if (index >= appIds.length) return fn();
-        return client.withDatabaseHold(
-          `app:${workspaceId}:${appIds[index]!}`,
-          () => nest(index + 1),
-          appHoldOptions
-        );
-      };
-      return nest(0);
-    },
-    workspaceHoldOptions
-  );
-}
-
 function buildSnapshotReport(input: {
   readonly command: WorkspaceSnapshotReport['command'];
   readonly disposition: WorkspaceSnapshotReport['disposition'];
@@ -428,65 +387,54 @@ export async function captureWorkspaceBackupOffMain(
       const core = coreTarget(dataRoot);
 
       try {
-        const appIds = await listLightAppIdsInWorkspace(workspaceRoot);
-        await withWorkspaceAndAppHolds(
-          dataRoot,
-          input.workspaceId,
-          appIds,
-          { closeAndCheckpoint: true, preserveSelection: true },
-          async () => {
-            const destDbPath = join(stageDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
-            await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-              caller: CORE_CALLER,
-              task: {
-                kind: 'snapshot',
-                sourcePath: sourceDbPath,
-                destinationPath: destDbPath,
-                scrubVault: true,
-              },
-            });
+        await client.withWorkspaceFreeze(input.workspaceId, async () => {
+          const destDbPath = join(stageDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+          await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
+            caller: CORE_CALLER,
+            task: {
+              kind: 'snapshot',
+              sourcePath: sourceDbPath,
+              destinationPath: destDbPath,
+              scrubVault: true,
+            },
+          });
 
-            for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-              const srcSubdir = join(workspaceRoot, subdir);
-              if (!existsSync(srcSubdir)) continue;
-              const relFiles = await walkRegularFiles(srcSubdir);
-              const knownLightAppDbFiles =
-                subdir === 'light-apps'
-                  ? new Set(
-                      relFiles.filter(
-                        (relFile) =>
-                          relFile.endsWith(`/${LIGHT_APP_DB_BASENAME}`) &&
-                          !relFile.includes('/snapshots/')
-                      )
+          for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+            const srcSubdir = join(workspaceRoot, subdir);
+            if (!existsSync(srcSubdir)) continue;
+            const relFiles = await walkRegularFiles(srcSubdir);
+            const knownLightAppDbFiles =
+              subdir === 'light-apps'
+                ? new Set(
+                    relFiles.filter(
+                      (relFile) =>
+                        relFile.endsWith(`/${LIGHT_APP_DB_BASENAME}`) &&
+                        !relFile.includes('/snapshots/')
                     )
-                  : new Set<string>();
-              for (const relFile of relFiles) {
-                if (isProvenSqliteSidecarPath(relFile, knownLightAppDbFiles)) continue;
-                const fullRel = `${subdir}/${relFile}`;
-                const srcFile = join(srcSubdir, relFile);
-                const dstFile = join(stageDir, fullRel);
-                await mkdir(dirname(dstFile), { recursive: true });
-                if (knownLightAppDbFiles.has(relFile)) {
-                  await client.write(
-                    core,
-                    workspaceStorageOperations.ops.backupSnapshotWorkerStage,
-                    {
-                      caller: CORE_CALLER,
-                      task: {
-                        kind: 'snapshot',
-                        sourcePath: srcFile,
-                        destinationPath: dstFile,
-                        scrubVault: false,
-                      },
-                    }
-                  );
-                } else {
-                  await copyFile(srcFile, dstFile);
-                }
+                  )
+                : new Set<string>();
+            for (const relFile of relFiles) {
+              if (isProvenSqliteSidecarPath(relFile, knownLightAppDbFiles)) continue;
+              const fullRel = `${subdir}/${relFile}`;
+              const srcFile = join(srcSubdir, relFile);
+              const dstFile = join(stageDir, fullRel);
+              await mkdir(dirname(dstFile), { recursive: true });
+              if (knownLightAppDbFiles.has(relFile)) {
+                await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
+                  caller: CORE_CALLER,
+                  task: {
+                    kind: 'snapshot',
+                    sourcePath: srcFile,
+                    destinationPath: dstFile,
+                    scrubVault: false,
+                  },
+                });
+              } else {
+                await copyFile(srcFile, dstFile);
               }
             }
           }
-        );
+        });
 
         const stagedFiles = await walkRegularFiles(stageDir);
         const inventory: Array<z.infer<typeof InventoryEntrySchema>> = [];
@@ -806,64 +754,46 @@ export async function restoreWorkspaceBackupOffMain(
         syncCanonicalTree(stageRoot);
 
         // Hold existing Workspace + Light App DB handles before swapping files & publishing W1.
-        // Announce `nextGeneration` ONLY via `selectNextGeneration` AFTER W1 commits so a failed
-        // restore never poisons the worker's selected generation floor (review-n1-694f1fa66 A1).
-        const existingAppIds = await listLightAppIdsInWorkspace(workspaceRoot);
-        const restoredAppIds = await listLightAppIdsInWorkspace(verified.bundleDir);
-        const allAppIds = [...new Set([...existingAppIds, ...restoredAppIds])].sort(
-          compareCodeUnits
-        );
-
-        const activated = await withWorkspaceAndAppHolds(
-          dataRoot,
-          input.workspaceId,
-          allAppIds,
-          { closeAndCheckpoint: true, selectNextGeneration: () => nextGeneration },
-          async () => {
-            await rm(predecessorRoot, { recursive: true, force: true });
-            await mkdir(predecessorRoot, { recursive: true });
-            try {
-              for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-                const livePath = join(workspaceRoot, subdir);
-                if (existsSync(livePath)) {
-                  await rename(livePath, join(predecessorRoot, subdir));
-                }
+        const activated = await client.withWorkspaceFreeze(input.workspaceId, async () => {
+          await rm(predecessorRoot, { recursive: true, force: true });
+          await mkdir(predecessorRoot, { recursive: true });
+          try {
+            for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+              const livePath = join(workspaceRoot, subdir);
+              if (existsSync(livePath)) {
+                await rename(livePath, join(predecessorRoot, subdir));
               }
-              for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-                const stagedPath = join(stageRoot, subdir);
-                if (existsSync(stagedPath)) {
-                  await rename(stagedPath, join(workspaceRoot, subdir));
-                }
-              }
-              syncCanonicalDirectory(workspaceRoot);
-
-              return await client.write(
-                core,
-                workspaceStorageOperations.ops.restoreActivateCommit,
-                {
-                  caller: restoreCaller,
-                  activate: {
-                    dataRoot,
-                    workspaceId: input.workspaceId,
-                    backupId: input.backupId,
-                    generation: nextGeneration,
-                    expectedRegistryRevision: restoringRecord.registryRevision,
-                    requestId: input.requestId,
-                    interruptedTurnIds: [...(stagedDb.value.interruptedTurnIds ?? [])],
-                  },
-                }
-              );
-            } catch (swapOrCommitError) {
-              // Roll back all predecessor subdirectories inside the hold before any handle reopens.
-              await rollbackWorkspaceRestoreFilesIfPresent(
-                workspaceRoot,
-                previousGeneration,
-                nextGeneration
-              );
-              throw swapOrCommitError;
             }
+            for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+              const stagedPath = join(stageRoot, subdir);
+              if (existsSync(stagedPath)) {
+                await rename(stagedPath, join(workspaceRoot, subdir));
+              }
+            }
+            syncCanonicalDirectory(workspaceRoot);
+
+            return await client.write(core, workspaceStorageOperations.ops.restoreActivateCommit, {
+              caller: restoreCaller,
+              activate: {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                backupId: input.backupId,
+                generation: nextGeneration,
+                expectedRegistryRevision: restoringRecord.registryRevision,
+                requestId: input.requestId,
+                interruptedTurnIds: [...(stagedDb.value.interruptedTurnIds ?? [])],
+              },
+            });
+          } catch (swapOrCommitError) {
+            // Roll back all predecessor subdirectories inside the hold before any handle reopens.
+            await rollbackWorkspaceRestoreFilesIfPresent(
+              workspaceRoot,
+              previousGeneration,
+              nextGeneration
+            );
+            throw swapOrCommitError;
           }
-        );
+        });
 
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
         await cleanupWorkspaceRestoreStagingIfPresent(workspaceRoot);

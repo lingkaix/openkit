@@ -11,10 +11,11 @@ import {
   defineOwnerStorageOperations,
   type StorageReadContext,
 } from './core-write-operation-table.js';
+import { lightAppDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { authorizeWorkspaceCaller, type StorageCaller } from './storage-caller.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
-import { lightAppTarget } from './workspace-target.js';
+import { lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
 
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';
 const APP = '0190a000-0000-7000-8000-000000000001';
@@ -41,6 +42,15 @@ const registry = createStorageOperationRegistry([
       receipt: { mode: 'none' },
       answer: ANSWERS_NO_RECORD,
       handler: () => 'written',
+    },
+    finish: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.app.finish',
+      whileArchiving: true,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: () => 'finished',
     },
     change: {
       ...probe,
@@ -108,7 +118,7 @@ let channel: MessageChannel;
 
 beforeEach(() => {
   fixture = createStorageFixture([MEMBER]);
-  const { dbPath } = lightAppTarget(fixture.dataRoot, fixture.workspaceId, APP);
+  const dbPath = lightAppDbPath(fixture.dataRoot, fixture.workspaceId, APP);
   mkdirSync(dirname(dbPath), { recursive: true });
   const app = new Database(dbPath);
   applyNativeScopeMigrations(app, 'app');
@@ -123,7 +133,7 @@ afterEach(async () => {
 });
 
 async function run(
-  op: 'read' | 'write' | 'change' | 'once' | 'undeclared',
+  op: 'read' | 'write' | 'finish' | 'change' | 'once' | 'undeclared',
   userId = MEMBER,
   extra: object = {}
 ): Promise<unknown> {
@@ -133,7 +143,11 @@ async function run(
     channel.port1.postMessage({
       id: 1,
       kind: op === 'read' ? 'read' : 'write',
-      ...lightAppTarget(fixture.dataRoot, workspaceId, APP),
+      ...lightAppTarget(
+        fixture.dataRoot,
+        workspaceGenerationTarget(fixture.dataRoot, workspaceId, 1),
+        APP
+      ),
       op: `probe.app.${op}`,
       payload: {
         ...extra,
@@ -158,11 +172,15 @@ it('admits only current members of the Workspace to its app', async () => {
   expect(await run('write')).toBe('workspace_access_denied');
 });
 
-it('gives the app of an archived Workspace for reading only, and that of a deleted one not at all', async () => {
+it('gives the app of an archived Workspace for reading only, that of an archiving one also to end its work, and that of a deleted one not at all', async () => {
   const change = (state: string) =>
     fixture.core.prepare('UPDATE workspace_registry SET lifecycle_state = ?').run(state);
   expect(await run('write')).toBe('written');
+  change('archiving');
+  expect(await run('write')).toBe('precondition');
+  expect(await run('finish')).toBe('finished');
   change('archived');
+  expect(await run('finish')).toBe('precondition');
   expect(await run('read')).toBe('read');
   expect(await run('write')).toBe('precondition');
   change('deleted');
@@ -171,7 +189,7 @@ it('gives the app of an archived Workspace for reading only, and that of a delet
 
 it('changes the tables of an app completely or not at all, and only for a write that declares it', async () => {
   const tables = () => {
-    const app = new Database(lightAppTarget(fixture.dataRoot, fixture.workspaceId, APP).dbPath);
+    const app = new Database(lightAppDbPath(fixture.dataRoot, fixture.workspaceId, APP));
     try {
       return app.prepare(`SELECT name FROM sqlite_master WHERE name LIKE 'notes%'`).pluck().all();
     } finally {
@@ -190,7 +208,7 @@ it('writes a record of an app once per request, and again only after its receipt
   const request = { requestId: 'request-1' };
   expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 1 });
   expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 1 });
-  const app = new Database(lightAppTarget(fixture.dataRoot, fixture.workspaceId, APP).dbPath);
+  const app = new Database(lightAppDbPath(fixture.dataRoot, fixture.workspaceId, APP));
   app.exec(
     `UPDATE idempotency_requests
      SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'`

@@ -41,6 +41,7 @@ const CONTROL_WORKER_FAILURE_CODES = [
   'invalid-request',
   'not-open',
   'busy',
+  'frozen',
   'precondition',
   'constraint',
   'sql-failed',

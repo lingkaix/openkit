@@ -1235,36 +1235,32 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       boundC.value.workspaceId,
       1
     );
-    await client.withDatabaseHold(
-      `workspace:${boundC.value.workspaceId}`,
-      async () => {
-        const wsMut = new Database(boundCGenPath);
-        try {
-          wsMut.prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?').run(
-            JSON.stringify(
-              writeRetainedV1({
-                id: boundC.value.workspaceId,
-                kind: 'general',
-                createdAt: nowIso,
-                updatedAt: nowIso,
-              })
-            ),
-            boundC.value.workspaceId
-          );
-        } finally {
-          wsMut.close();
-        }
-        const coreClear = openCoreDb(dataRoot);
-        try {
-          coreClear.sqlite
-            .prepare('UPDATE users SET personal_workspace_id = NULL WHERE id = ?')
-            .run(userC);
-        } finally {
-          coreClear.sqlite.close();
-        }
-      },
-      { closeAndCheckpoint: true, preserveSelection: true }
-    );
+    await client.withWorkspaceFreeze(boundC.value.workspaceId, async () => {
+      const wsMut = new Database(boundCGenPath);
+      try {
+        wsMut.prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?').run(
+          JSON.stringify(
+            writeRetainedV1({
+              id: boundC.value.workspaceId,
+              kind: 'general',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })
+          ),
+          boundC.value.workspaceId
+        );
+      } finally {
+        wsMut.close();
+      }
+      const coreClear = openCoreDb(dataRoot);
+      try {
+        coreClear.sqlite
+          .prepare('UPDATE users SET personal_workspace_id = NULL WHERE id = ?')
+          .run(userC);
+      } finally {
+        coreClear.sqlite.close();
+      }
+    });
     await expect(
       client.write(core, workspaceStorageOperations.ops.personalWorkspaceReserve, {
         caller: CORE_CALLER,

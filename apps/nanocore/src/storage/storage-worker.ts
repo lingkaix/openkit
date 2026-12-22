@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
@@ -17,6 +17,7 @@ import {
   type StorageScope,
   type StorageWriteIdempotency,
   serializeStorageError,
+  workspaceIdOf,
 } from './core-write-operation-table.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -41,10 +42,10 @@ import {
 /**
  * The single generic off-Main storage wire envelope (CLEAN-BASE-1222 one shape).
  *
- * Only 4 structural kinds exist (`open`, `close`, `write`, `read`) — zero per-domain message kinds
- * and zero domain imports in Database. Every serving `open`, `write`, and `read` binds the
- * owner-derived canonical file under `dataRoot` and (for versioned `workspace` stores) its active
- * monotonic generation (CR-STORAGE-INV-1222 #1).
+ * Only 6 structural kinds exist (`open`, `close`, `freeze`, `thaw`, `write`, `read`) — zero
+ * per-domain message kinds and zero domain imports in Database. Every serving `open`, `write`, and `read` binds the
+ * owner-derived canonical file under `dataRoot` and (for a Workspace and its Light Apps) the active
+ * generation of that Workspace (CR-STORAGE-INV-1222 #1).
  */
 export type StorageWorkerRequest =
   | {
@@ -60,9 +61,12 @@ export type StorageWorkerRequest =
       readonly kind: 'close';
       readonly dbKey: string;
       readonly checkpoint?: boolean | undefined;
-      /** Optional authoritative next generation announced atomically in worker queue order on cutover. */
-      readonly nextGeneration?: number | null | undefined;
     }
+  /**
+   * Closes the databases of a Workspace and of all its Light Apps clean, and opens none of them again
+   * before `thaw`. The answer to `thaw` proves that every earlier call has ended.
+   */
+  | { readonly id: number; readonly kind: 'freeze' | 'thaw'; readonly workspaceId: string }
   | {
       readonly id: number;
       readonly kind: 'write';
@@ -116,12 +120,6 @@ interface OpenDbEntry {
   readonly scope: StorageScope;
   readonly subjectId: string;
   readonly generation: number | undefined;
-  readonly fileIdentity: string;
-  readonly sqlite: Database.Database;
-}
-
-interface CoreSelectionReader {
-  readonly canonicalPath: string;
   readonly fileIdentity: string;
   readonly sqlite: Database.Database;
 }
@@ -233,9 +231,15 @@ function resolveOwnedTargetPath(
     }
     case 'app': {
       const match = /^app:([A-Za-z0-9_-]{1,128}):([A-Za-z0-9_-]{1,128})$/.exec(dbKey);
-      if (!match || generation !== undefined) {
+      if (
+        !match ||
+        generation === undefined ||
+        !Number.isSafeInteger(generation) ||
+        generation < 1
+      ) {
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       }
+      normalizedGeneration = generation;
       subjectId = `${match[1]}:${match[2]}`;
       expectedPath = resolve(lightAppDbPath(dataRoot, match[1]!, match[2]!));
       break;
@@ -335,28 +339,8 @@ export function wireStorageWorker(
 ): void {
   const configuredRoot = options.dataRoot ? resolve(options.dataRoot) : null;
   const openDbs = new Map<string, OpenDbEntry>();
-  /**
-   * Persistent per-`dbKey` generation tracking that survives handle close:
-   * - `explicitSelectionByKey`: exact generation announced atomically via `close(..., { nextGeneration })`.
-   * - `highestGenerationByKey`: monotonic floor preventing reopening a retired lower generation even
-   *   when no `core.sqlite` exists on disk.
-   */
-  const explicitSelectionByKey = new Map<string, number | null>();
-  const highestGenerationByKey = new Map<string, number>();
-  let coreReader: CoreSelectionReader | undefined;
-
-  const closeCoreSelectionReader = (): void => {
-    if (!coreReader) return;
-    const reader = coreReader;
-    coreReader = undefined;
-    if (reader.sqlite.open) {
-      try {
-        reader.sqlite.close();
-      } catch {
-        // Ignore already-closed reader.
-      }
-    }
-  };
+  /** Workspaces whose databases stay closed until `thaw`. */
+  const frozen = new Set<string>();
 
   const getCanonicalRoot = (): string => {
     if (!configuredRoot) {
@@ -371,66 +355,13 @@ export function wireStorageWorker(
     }
   };
 
-  /**
-   * Queries authoritative active Workspace selection off-Main from `<dataRoot>/server/db/core.sqlite`
-   * when `core.sqlite` and its `workspace_registry` table exist.
-   */
-  const readAuthoritativeWorkspaceSelection = (
+  /** Reads the selection of a Workspace from Core. Undefined means that this root has no Core database. */
+  const readWorkspaceSelection = (
     workspaceId: string
   ): { readonly state: string; readonly generation: number | null } | undefined => {
-    if (!configuredRoot) return undefined;
-    const coreOpen = openDbs.get('core');
-    if (coreOpen?.sqlite.open) {
-      const hasTable =
-        coreOpen.sqlite
-          .prepare(
-            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_registry'`
-          )
-          .get() !== undefined;
-      if (!hasTable) return undefined;
-      const row = coreOpen.sqlite
-        .prepare(
-          `SELECT lifecycle_state AS state, active_db_generation AS generation
-           FROM workspace_registry
-           WHERE workspace_id = ?`
-        )
-        .get(workspaceId) as { state: string; generation: number | null } | undefined;
-      return row ?? { state: 'missing', generation: null };
-    }
-
-    const corePath = resolve(coreDbPath(configuredRoot));
-    if (!existsSync(corePath)) {
-      closeCoreSelectionReader();
-      return undefined;
-    }
-    const { canonicalPath, fileIdentity } = canonicalizeExistingPath(corePath);
-    if (
-      !coreReader ||
-      !coreReader.sqlite.open ||
-      coreReader.canonicalPath !== canonicalPath ||
-      coreReader.fileIdentity !== fileIdentity
-    ) {
-      closeCoreSelectionReader();
-      const sqlite = new Database(canonicalPath, {
-        fileMustExist: true,
-        readonly: true,
-        timeout: 5,
-      });
-      try {
-        sqlite.pragma('query_only = ON');
-      } catch (error) {
-        sqlite.close();
-        throw error;
-      }
-      coreReader = { canonicalPath, fileIdentity, sqlite };
-    }
-
-    const hasTable =
-      coreReader.sqlite
-        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_registry'`)
-        .get() !== undefined;
-    if (!hasTable) return undefined;
-    const row = coreReader.sqlite
+    if (!configuredRoot || !existsSync(coreDbPath(configuredRoot))) return undefined;
+    const core = ensureOpen('core', coreDbPath(configuredRoot), 'core', undefined, 'read').sqlite;
+    const row = core
       .prepare(
         `SELECT lifecycle_state AS state, active_db_generation AS generation
          FROM workspace_registry
@@ -440,23 +371,8 @@ export function wireStorageWorker(
     return row ?? { state: 'missing', generation: null };
   };
 
-  const closeEntry = (dbKey: string, checkpoint = true, nextGeneration?: number | null): void => {
-    if (nextGeneration !== undefined) {
-      if (
-        nextGeneration !== null &&
-        (!Number.isSafeInteger(nextGeneration) || nextGeneration < 1)
-      ) {
-        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      }
-      explicitSelectionByKey.set(dbKey, nextGeneration);
-      if (nextGeneration !== null) {
-        const prev = highestGenerationByKey.get(dbKey) ?? 0;
-        if (nextGeneration > prev) highestGenerationByKey.set(dbKey, nextGeneration);
-      }
-    }
-
+  const closeEntry = (dbKey: string, checkpoint = true): void => {
     if (dbKey === '*') {
-      closeCoreSelectionReader();
       let firstError: unknown;
       for (const key of [...openDbs.keys()]) {
         try {
@@ -467,10 +383,6 @@ export function wireStorageWorker(
       }
       if (firstError !== undefined) throw firstError;
       return;
-    }
-
-    if (dbKey === 'core') {
-      closeCoreSelectionReader();
     }
 
     const existing = openDbs.get(dbKey);
@@ -488,63 +400,86 @@ export function wireStorageWorker(
     }
   };
 
-  /** An archiving or archived Workspace stays readable on its selected generation; only an active one accepts writes. */
+  /**
+   * An archiving or archived Workspace stays readable. Only an active one accepts writes, except that
+   * an archiving one accepts the writes that end its open work (`whileArchiving`).
+   */
   const admittedStates = {
     read: new Set(['active', 'archiving', 'archived']),
     write: new Set(['active']),
-  } as const satisfies Record<'read' | 'write', ReadonlySet<string>>;
+    drain: new Set(['active', 'archiving']),
+  } as const satisfies Record<string, ReadonlySet<string>>;
+  type Access = keyof typeof admittedStates;
+
+  const accessOf = (
+    entry: PreparedStorageWriteRequest['entry'] | PreparedStorageReadRequest['entry']
+  ): Access => (entry.kind === 'write' && entry.whileArchiving ? 'drain' : entry.kind);
 
   /**
-   * Enforces authoritative selection for BOTH cold and cached handles before use
-   * (CR-STORAGE-INV-1222 #1, A1). Missing Core DB, missing `workspace_registry`, deleted/inactive
-   * Workspace, or mismatched generation all fail closed — never silently retargeting or treating
-   * absence of selection as permission.
+   * Decides from Core, for each use, whether a target names the selected database of its Workspace.
+   * A missing Core database, Workspace or selection refuses, and so does another generation.
    */
-  const assertWorkspaceSelectionCurrent = (
+  const assertWorkspaceSelected = (
     dbKey: string,
     workspaceId: string,
-    requestedGeneration: number,
-    access: 'read' | 'write'
+    generation: number,
+    access: Access
   ): void => {
-    const authoritative = readAuthoritativeWorkspaceSelection(workspaceId);
+    const selection = readWorkspaceSelection(workspaceId);
     if (
-      authoritative === undefined ||
-      !admittedStates[access].has(authoritative.state) ||
-      authoritative.generation === null ||
-      authoritative.generation !== requestedGeneration
-    ) {
-      const cached = openDbs.get(dbKey);
-      if (cached && cached.generation !== authoritative?.generation) {
-        try {
-          closeEntry(dbKey, false);
-        } catch {
-          openDbs.delete(dbKey);
+      selection &&
+      admittedStates[access].has(selection.state) &&
+      selection.generation === generation
+    )
+      return;
+    const cached = openDbs.get(dbKey);
+    if (cached && cached.generation !== selection?.generation) {
+      try {
+        closeEntry(dbKey, false);
+      } catch {
+        openDbs.delete(dbKey);
+      }
+    }
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  };
+
+  /** Closes every database of one Workspace clean, also one that an earlier process left with a WAL. */
+  const freezeWorkspace = (workspaceId: string): void => {
+    if (!SAFE_SCOPE_ID.test(workspaceId)) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    try {
+      const selection = readWorkspaceSelection(workspaceId);
+      const generation = selection?.generation ?? null;
+      if (generation !== null && admittedStates.read.has(selection!.state)) {
+        const root = join(configuredRoot!, 'workspaces', workspaceId);
+        const openWithSidecar = (key: string, path: string, scope: 'workspace' | 'app') => {
+          if (['-wal', '-shm', '-journal'].some((suffix) => existsSync(`${path}${suffix}`)))
+            ensureOpen(key, path, scope, generation, 'read');
+        };
+        openWithSidecar(
+          `workspace:${workspaceId}`,
+          workspaceGenerationPath(root, workspaceId, generation),
+          'workspace'
+        );
+        const apps = join(root, 'light-apps');
+        for (const appId of existsSync(apps) ? readdirSync(apps) : []) {
+          openWithSidecar(
+            `app:${workspaceId}:${appId}`,
+            lightAppDbPath(configuredRoot!, workspaceId, appId),
+            'app'
+          );
         }
       }
-      if (authoritative !== undefined) {
-        explicitSelectionByKey.set(dbKey, authoritative.generation);
-        if (authoritative.generation !== null) {
-          const prev = highestGenerationByKey.get(dbKey) ?? 0;
-          if (authoritative.generation > prev) {
-            highestGenerationByKey.set(dbKey, authoritative.generation);
-          }
-        }
-      }
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
+      closeWorkspaceDatabases(workspaceId, true);
+    } finally {
+      frozen.add(workspaceId);
     }
-    if (explicitSelectionByKey.has(dbKey)) {
-      const explicit = explicitSelectionByKey.get(dbKey);
-      if (explicit !== null && explicit !== undefined && explicit > authoritative.generation) {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-    }
-    const floor = highestGenerationByKey.get(dbKey);
-    if (floor !== undefined && requestedGeneration < floor) {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    }
-    explicitSelectionByKey.set(dbKey, authoritative.generation);
-    if (floor === undefined || authoritative.generation > floor) {
-      highestGenerationByKey.set(dbKey, authoritative.generation);
+  };
+
+  const closeWorkspaceDatabases = (workspaceId: string, checkpoint: boolean): void => {
+    for (const key of [...openDbs.keys()]) {
+      if (workspaceIdOf(key) === workspaceId) closeEntry(key, checkpoint);
     }
   };
 
@@ -574,7 +509,7 @@ export function wireStorageWorker(
     dbPath: string,
     scope: StorageScope,
     generation: number | undefined,
-    access: 'read' | 'write'
+    access: Access
   ): OpenDbEntry => {
     const canonicalRoot = getCanonicalRoot();
     const { subjectId, expectedPath, normalizedGeneration } = resolveOwnedTargetPath(
@@ -585,8 +520,10 @@ export function wireStorageWorker(
       generation
     );
 
-    if (scope === 'workspace') {
-      assertWorkspaceSelectionCurrent(dbKey, subjectId, normalizedGeneration!, access);
+    const workspaceId = workspaceIdOf(dbKey);
+    if (workspaceId !== null) {
+      if (frozen.has(workspaceId)) throw new ControlStoreWorkerError('frozen', 'not-committed');
+      assertWorkspaceSelected(dbKey, workspaceId, normalizedGeneration!, access);
     }
 
     const existing = openDbs.get(dbKey);
@@ -651,10 +588,6 @@ export function wireStorageWorker(
     // Non-mutating read-only disk admission BEFORE any writable open or WAL configuration.
     admitExistingFileReadOnly(existingPhysical.canonicalPath, scope, subjectId);
 
-    if (scope === 'core') {
-      closeCoreSelectionReader();
-    }
-
     const sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
     try {
       // Re-verify physical file identity after writable open to close symlink/rename TOCTOU.
@@ -686,12 +619,6 @@ export function wireStorageWorker(
         sqlite,
       };
       openDbs.set(dbKey, entry);
-      if (scope === 'workspace') {
-        const prev = highestGenerationByKey.get(dbKey) ?? 0;
-        if (normalizedGeneration! > prev) {
-          highestGenerationByKey.set(dbKey, normalizedGeneration!);
-        }
-      }
       return entry;
     } catch (error) {
       if (sqlite.open) sqlite.close();
@@ -700,11 +627,8 @@ export function wireStorageWorker(
   };
 
   /** Opens the active database of one Workspace, or returns null when it has none. */
-  const openActiveWorkspace = (
-    workspaceId: string,
-    access: 'read' | 'write'
-  ): OpenDbEntry | null => {
-    const generation = readAuthoritativeWorkspaceSelection(workspaceId)?.generation;
+  const openActiveWorkspace = (workspaceId: string, access: Access): OpenDbEntry | null => {
+    const generation = readWorkspaceSelection(workspaceId)?.generation;
     if (generation === undefined || generation === null) return null;
     const root = join(configuredRoot!, 'workspaces', workspaceId);
     const path = workspaceGenerationPath(root, workspaceId, generation);
@@ -722,7 +646,11 @@ export function wireStorageWorker(
    * that declares `readsOwnerOf` sees the database of the Workspace or person that its input names.
    */
   const withOtherView = <T>(
-    target: { readonly scope: StorageScope; readonly dbKey: string },
+    target: {
+      readonly scope: StorageScope;
+      readonly dbKey: string;
+      readonly generation?: number | undefined;
+    },
     { entry, payload }: PreparedStorageWriteRequest | PreparedStorageReadRequest,
     run: (view: OtherView) => T
   ): T => {
@@ -733,8 +661,10 @@ export function wireStorageWorker(
     let field: keyof OtherView;
     if (target.scope === 'app') {
       field = 'workspaceTx';
-      other = openActiveWorkspace(target.dbKey.split(':')[1] ?? '', entry.kind);
+      other = openActiveWorkspace(target.dbKey.split(':')[1] ?? '', accessOf(entry));
       if (!other) throw new ControlStoreWorkerError('not-open', 'not-committed');
+      if (other.generation !== target.generation)
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
     } else if (owner) {
       field = 'ownerTx';
       other =
@@ -829,7 +759,18 @@ export function wireStorageWorker(
         }
         case 'close': {
           stage = 'close';
-          closeEntry(message.dbKey, message.checkpoint !== false, message.nextGeneration);
+          closeEntry(message.dbKey, message.checkpoint !== false);
+          postReadReply({ id, ok: true, value: undefined });
+          return;
+        }
+        case 'freeze': {
+          stage = 'close';
+          freezeWorkspace(message.workspaceId);
+          postReadReply({ id, ok: true, value: undefined });
+          return;
+        }
+        case 'thaw': {
+          frozen.delete(message.workspaceId);
           postReadReply({ id, ok: true, value: undefined });
           return;
         }
@@ -876,7 +817,7 @@ export function wireStorageWorker(
                 message.dbPath,
                 message.scope,
                 message.generation,
-                'write'
+                accessOf(prepared.entry)
               );
               try {
                 return execute(entry.sqlite);
@@ -967,7 +908,6 @@ export function wireStorageWorker(
   });
 
   port.on('close', () => {
-    closeCoreSelectionReader();
     for (const key of [...openDbs.keys()]) {
       try {
         closeEntry(key, false);

@@ -87,7 +87,7 @@ async function existingTarget(access: Access, appId: string, mode: 'read' | 'wri
     ))
   )
     throw new OperationError('not_found', 'Light App not found.', 404);
-  return lightAppTarget(dataRoot, workspaceId, appId);
+  return lightAppTarget(dataRoot, workspace, appId);
 }
 
 /** Only an identified, damaged app has an unavailable catalog entry. Losing a read is not an empty catalog. */
@@ -154,10 +154,10 @@ export function createKernelOperations(dataRoot: string) {
     context: AdmittedOperationContext,
     operation: 'kernel.apps.create' | 'kernel.apps.instantiate'
   ) => {
-    await target(scope(input.workspaceId, context), 'write');
+    const workspace = await target(scope(input.workspaceId, context), 'write');
     return lightAppTarget(
       dataRoot,
-      input.workspaceId,
+      workspace,
       allocateAppId(input.workspaceId, input.requestId, operation)
     );
   };

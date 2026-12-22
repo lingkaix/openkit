@@ -161,10 +161,10 @@ export function createPresentationOperations(
         throw new OperationError('validation_failed', 'Invalid action values.', 400);
       const { appId, collectionId, schemaRevision } = p.source;
       const { workspaceId, requestId, action, presentationId } = input;
-      await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+      const workspace = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
       await context.recheckAdmission?.();
       const { value: record } = await getCoreStorageClient(dataRoot).write(
-        lightAppTarget(dataRoot, workspaceId, appId),
+        lightAppTarget(dataRoot, workspace, appId),
         actionWrites.ops.update,
         {
           caller: context.caller,

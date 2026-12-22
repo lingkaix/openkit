@@ -58,6 +58,7 @@ export type ControlWorkerFailureCode =
   | 'invalid-request'
   | 'not-open'
   | 'busy'
+  | 'frozen'
   | 'precondition'
   | 'constraint'
   | 'sql-failed'

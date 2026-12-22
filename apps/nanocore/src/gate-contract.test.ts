@@ -958,50 +958,46 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
 
     // Hold generation 7, copy intact file to generation 8, start gen-7 calls while held,
     // switch authoritative selection in core.sqlite to generation 8, then release the hold.
-    await client.withDatabaseHold(
-      fixture.target.dbKey,
-      async () => {
-        copyFileSync(fixture.dbPath, dbPathGen8);
+    await client.withWorkspaceFreeze(WORKSPACE_ID, async () => {
+      copyFileSync(fixture.dbPath, dbPathGen8);
 
-        heldWrite = respondGate(fixture.dataRoot, fixture.target, {
-          approvalRequestId: approvalId,
-          workspaceId: WORKSPACE_ID,
-          threadId: THREAD_ID,
-          turnId: fixture.turnId,
-          decision: 'granted',
-          actorId: OWNER_USER_ID,
-          actorAuthority: {
-            isDeploymentAdministrator: false,
-            policyPermits: true,
-            policyVersionId: 'pol_v1',
-          },
-          requestId: '66666666-6666-4666-8666-666666666601',
-          expectedUpdatedAt: created.updatedAt,
-          expectedGeneration: 7,
-          expectedTurnRevision: 2,
-        }).catch((error: unknown) => error);
+      heldWrite = respondGate(fixture.dataRoot, fixture.target, {
+        approvalRequestId: approvalId,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        turnId: fixture.turnId,
+        decision: 'granted',
+        actorId: OWNER_USER_ID,
+        actorAuthority: {
+          isDeploymentAdministrator: false,
+          policyPermits: true,
+          policyVersionId: 'pol_v1',
+        },
+        requestId: '66666666-6666-4666-8666-666666666601',
+        expectedUpdatedAt: created.updatedAt,
+        expectedGeneration: 7,
+        expectedTurnRevision: 2,
+      }).catch((error: unknown) => error);
 
-        heldRead = getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER).catch(
-          (error: unknown) => error
-        );
+      heldRead = getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER).catch(
+        (error: unknown) => error
+      );
 
-        await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 25));
 
-        const coreDb = new Database(coreDbPath(fixture.dataRoot));
-        try {
-          coreDb
-            .prepare(
-              `UPDATE workspace_registry
+      const coreDb = new Database(coreDbPath(fixture.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            `UPDATE workspace_registry
                SET active_db_generation = 8, revision = revision + 1
                WHERE workspace_id = ?`
-            )
-            .run(WORKSPACE_ID);
-        } finally {
-          coreDb.close();
-        }
-      },
-      { closeAndCheckpoint: true }
-    );
+          )
+          .run(WORKSPACE_ID);
+      } finally {
+        coreDb.close();
+      }
+    });
 
     // 1. Both held gen-7 write and read MUST be refused before dispatch (never retargeted).
     expect(await heldWrite).toMatchObject({

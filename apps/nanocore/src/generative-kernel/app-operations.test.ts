@@ -8,7 +8,8 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { lightAppRoot } from '../storage/app-db.js';
-import { lightAppTarget } from '../storage/workspace-target.js';
+import { lightAppDbPath } from '../storage/fs-layout.js';
+import { lightAppTarget, workspaceGenerationTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { appSender, createKernelOperations } from './commands.js';
 import { MAX_RESTORE_BYTES, snapshotRoot } from './snapshots.js';
@@ -303,7 +304,7 @@ it('A-GEN-20/21: an uncommitted definition is not history, and missing committed
     requestId: randomUUID(),
     schema: { ...schema, title: 'Aborted' },
   };
-  const db = new Database(lightAppTarget(fixture.dataRoot, key.workspaceId, key.appId).dbPath, {
+  const db = new Database(lightAppDbPath(fixture.dataRoot, key.workspaceId, key.appId), {
     fileMustExist: true,
   });
   try {
@@ -456,7 +457,7 @@ it('A-GEN-21: refuses an oversized current app before publishing an undo copy an
 it('A-PRT-106: concurrent creation publishes one app, one app receipt and one Audit; no Workspace creation receipt', async () => {
   const [a, b] = await Promise.all([log(), log()]);
   expect(a).toEqual(b);
-  const path = lightAppTarget(fixture.dataRoot, a.workspaceId, a.appId).dbPath;
+  const path = lightAppDbPath(fixture.dataRoot, a.workspaceId, a.appId);
   const live = new Database(path, { fileMustExist: true });
   try {
     const count = 'SELECT count(*) FROM idempotency_requests WHERE request_id=?';
@@ -484,7 +485,11 @@ it.each(['before', 'after'])(
   async (when) => {
     const { dataRoot, workspaceId } = fixture;
     const appId = allocateAppId(workspaceId, proposal.requestId);
-    const target = lightAppTarget(dataRoot, workspaceId, appId);
+    const target = lightAppTarget(
+      dataRoot,
+      workspaceGenerationTarget(dataRoot, workspaceId, 1),
+      appId
+    );
     const root = dirname(target.dbPath);
     const stage = join(dirname(dirname(root)), `.app-create-${appId}`);
     // Stop the real registered write at the rename boundary, without a production fault hook.

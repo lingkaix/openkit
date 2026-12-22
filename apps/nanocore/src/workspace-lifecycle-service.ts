@@ -20,8 +20,6 @@ import {
 } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
-  listLightAppIdsInWorkspace,
-  withWorkspaceAndAppHolds,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
 
@@ -182,29 +180,25 @@ export async function archiveWorkspaceOffMain(
           currentRecord,
           currentRecord.activeDbGeneration
         );
-        await client.withDatabaseHold(
-          `workspace:${input.workspaceId}`,
-          async () => {
-            const w5 = await client.write(
-              core,
-              workspaceStorageOperations.ops.lifecycleArchiveCommit,
-              {
-                caller: input.caller,
-                commit: {
-                  dataRoot,
-                  workspaceId: input.workspaceId,
-                  edgeId: 'W5',
-                  expectedRegistryRevision: currentRecord.registryRevision,
-                  ...(input.requestId ? { requestId: input.requestId } : {}),
-                  originalKey: `workspace-w5:${input.workspaceId}:rev${currentRecord.registryRevision}`,
-                  evidence: drained,
-                },
-              }
-            );
-            currentRecord = w5.value;
-          },
-          { closeAndCheckpoint: true, preserveSelection: true }
-        );
+        await client.withWorkspaceFreeze(input.workspaceId, async () => {
+          const w5 = await client.write(
+            core,
+            workspaceStorageOperations.ops.lifecycleArchiveCommit,
+            {
+              caller: input.caller,
+              commit: {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                edgeId: 'W5',
+                expectedRegistryRevision: currentRecord.registryRevision,
+                ...(input.requestId ? { requestId: input.requestId } : {}),
+                originalKey: `workspace-w5:${input.workspaceId}:rev${currentRecord.registryRevision}`,
+                evidence: drained,
+              },
+            }
+          );
+          currentRecord = w5.value;
+        });
       }
 
       if (currentRecord.lifecycleState !== 'archived') {
@@ -438,53 +432,46 @@ export async function deleteWorkspaceOffMain(
       const deleteCaller = input.caller;
       const closedGeneration = reg.record.activeDbGeneration ?? 1;
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-      const appIds = await listLightAppIdsInWorkspace(workspaceRoot);
-      await withWorkspaceAndAppHolds(
-        dataRoot,
-        input.workspaceId,
-        appIds,
-        { closeAndCheckpoint: true },
-        async () => {
-          if (!isAlreadyDeleted && recoveryBackupManifestDigest !== null) {
-            await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
-              caller: deleteCaller,
-              stage: {
-                dataRoot,
-                workspaceId: input.workspaceId,
-                expectedRegistryRevision: input.expectedRegistryRevision,
-                requestId: input.requestId,
-                closureId,
-                recoveryBackupId,
-                recoveryBackupManifestDigest,
-              },
-            });
-          }
-          await client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+      await client.withWorkspaceFreeze(input.workspaceId, async () => {
+        if (!isAlreadyDeleted && recoveryBackupManifestDigest !== null) {
+          await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
             caller: deleteCaller,
-            del: {
+            stage: {
               dataRoot,
               workspaceId: input.workspaceId,
               expectedRegistryRevision: input.expectedRegistryRevision,
               requestId: input.requestId,
-              recoveryBackupId,
               closureId,
-              evidence: {
-                kind: 'closed',
-                workspaceId: input.workspaceId,
-                registryRevision: input.expectedRegistryRevision,
-                generation: closedGeneration,
-              },
+              recoveryBackupId,
+              recoveryBackupManifestDigest,
             },
           });
-          refuseScope(dataRoot, {
-            scope: 'workspace',
-            id: input.workspaceId,
-            check: 'retired',
-          });
-          invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-          await rm(workspaceRoot, { recursive: true, force: true });
         }
-      );
+        await client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+          caller: deleteCaller,
+          del: {
+            dataRoot,
+            workspaceId: input.workspaceId,
+            expectedRegistryRevision: input.expectedRegistryRevision,
+            requestId: input.requestId,
+            recoveryBackupId,
+            closureId,
+            evidence: {
+              kind: 'closed',
+              workspaceId: input.workspaceId,
+              registryRevision: input.expectedRegistryRevision,
+              generation: closedGeneration,
+            },
+          },
+        });
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: input.workspaceId,
+          check: 'retired',
+        });
+        invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+        await rm(workspaceRoot, { recursive: true, force: true });
+      });
 
       return {
         workspaceId: input.workspaceId,
@@ -520,22 +507,18 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
           record,
           record.activeDbGeneration
         );
-        await client.withDatabaseHold(
-          `workspace:${record.workspaceId}`,
-          async () => {
-            await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-              caller: CORE_CALLER,
-              commit: {
-                workspaceId: record.workspaceId,
-                edgeId: 'W5',
-                expectedRegistryRevision: record.registryRevision,
-                originalKey: `workspace-w5-recover:${record.workspaceId}:rev${record.registryRevision}`,
-                evidence: drained,
-              },
-            });
-          },
-          { closeAndCheckpoint: true, preserveSelection: true }
-        );
+        await client.withWorkspaceFreeze(record.workspaceId, async () => {
+          await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+            caller: CORE_CALLER,
+            commit: {
+              workspaceId: record.workspaceId,
+              edgeId: 'W5',
+              expectedRegistryRevision: record.registryRevision,
+              originalKey: `workspace-w5-recover:${record.workspaceId}:rev${record.registryRevision}`,
+              evidence: drained,
+            },
+          });
+        });
         invalidateWorkspaceMembershipSnapshot(dataRoot, record.workspaceId);
       } catch {
         // Leave for operator inspection if transition fails.

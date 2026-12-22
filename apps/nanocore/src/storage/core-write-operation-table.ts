@@ -264,6 +264,12 @@ const COUPLED_OBJECTS: Readonly<Partial<Record<CoreOwnerModuleId, readonly CoreO
   Workspace: ['Gate', 'Turn', 'Item', 'Agent'],
 };
 
+/** The Workspace that a database belongs to: its own database and those of its Light Apps. */
+export function workspaceIdOf(dbKey: string): string | null {
+  const [kind, id] = dbKey.split(':');
+  return (kind === 'workspace' || kind === 'app') && id ? id : null;
+}
+
 /** Declared write operation spec bound to its deciding owner, authority decision, families, validators, receipt, and lifecycle objects. */
 export interface StorageWriteSpec<
   TOp extends string = string,
@@ -280,6 +286,8 @@ export interface StorageWriteSpec<
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   /** Allows a receipt-backed app write to initialize its own absent database. */
   readonly createsApp?: true | undefined;
+  /** Admits the write while its Workspace is archiving, to end work that is still open there. */
+  readonly whileArchiving?: true | undefined;
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
   /**
@@ -349,6 +357,7 @@ export type AnyStorageOperationSpec =
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+      readonly whileArchiving?: true | undefined;
       readonly changesTables?: true | undefined;
       readonly createsApp?: true | undefined;
       readonly readsCore?: true | undefined;
@@ -470,6 +479,7 @@ interface RegisteredWriteEntry {
   readonly readsCore?: true | undefined;
   readonly readsOwnerOf?: ((payload: unknown) => StorageRecordOwner | null) | undefined;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  readonly whileArchiving?: true | undefined;
   readonly changesTables?: true | undefined;
   readonly createsApp?: true | undefined;
   readonly effects?:
@@ -636,6 +646,8 @@ export function defineOwnerStorageOperations<
       }
       if (spec.changesTables && (spec.families.length !== 1 || spec.families[0] !== 'app'))
         throw new Error(`Storage write "${spec.op}" may change tables of an app database only.`);
+      if (spec.whileArchiving && spec.families.includes('core'))
+        throw new Error(`Only a Workspace has an archiving state, not Core ("${spec.op}").`);
       if (spec.lifecycleObjects) {
         for (const object of spec.lifecycleObjects) {
           const contract = getCoreObjectContract(object);
@@ -680,6 +692,7 @@ export function defineOwnerStorageOperations<
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
+        ...(spec.whileArchiving ? { whileArchiving: true as const } : {}),
         ...(spec.changesTables ? { changesTables: true as const } : {}),
         ...(spec.createsApp ? { createsApp: true as const } : {}),
         ...(spec.effects ? { effects: spec.effects as RegisteredWriteEntry['effects'] } : {}),

@@ -17,6 +17,7 @@ import {
   type StorageWriteIdempotency,
   type StorageWriteOperationToken,
   type SyncValue,
+  workspaceIdOf,
 } from './core-write-operation-table.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -49,20 +50,21 @@ export const DEFAULT_STORAGE_CALL_TIMEOUT_MS = 30_000;
 
 /**
  * Target SQLite database identity passed to `CoreStorageClient.openDb` / `write` / `read`.
- * Versioned `workspace` targets carry a positive monotonic `generation`; unversioned scopes carry
- * no generation counter (CR-STORAGE-INV-1222 #1).
+ * A Workspace and its Light Apps carry the `generation` of the Workspace; other scopes have none (CR-STORAGE-INV-1222 #1).
  */
-export type StorageDbTarget<TScope extends StorageScope = StorageScope> = TScope extends 'workspace'
+export type StorageDbTarget<TScope extends StorageScope = StorageScope> = TScope extends
+  | 'workspace'
+  | 'app'
   ? {
       readonly dbKey: string;
       readonly dbPath: string;
-      readonly scope: 'workspace';
+      readonly scope: Extract<TScope, 'workspace' | 'app'>;
       readonly generation: number;
     }
   : {
       readonly dbKey: string;
       readonly dbPath: string;
-      readonly scope: Exclude<TScope, 'workspace'>;
+      readonly scope: Exclude<TScope, 'workspace' | 'app'>;
       readonly generation?: undefined;
     };
 
@@ -79,19 +81,33 @@ export interface CoreStorageReadOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** Options for `CoreStorageClient.withDatabaseHold`. */
-export interface DatabaseHoldOptions {
-  readonly closeAndCheckpoint?: boolean | undefined;
-  /**
-   * When `closeAndCheckpoint` is true, waiting pre-hold admissions are invalidated by default so
-   * stale targets cannot resume after a generation switch. Pass `preserveSelection: true` ONLY for
-   * a read-only checkpoint hold guaranteed not to alter active generation selection.
-   */
-  readonly preserveSelection?: boolean | undefined;
-  /** Authoritative next generation announced on the worker queue before releasing the hold. */
-  readonly nextGeneration?: number | null | undefined;
-  /** Optional callback returning the newly selected generation after `fn` finishes. */
-  readonly selectNextGeneration?: (() => number | null | undefined) | undefined;
+/** Options for `CoreStorageClient.withWorkspaceFreeze`. */
+export interface WorkspaceFreezeOptions {
+  /** The freeze that the caller already runs in. The work then joins it and closes nothing again. */
+  readonly within?: WorkspaceFreeze | undefined;
+  /** Bounds the wait for the work inside the Workspace. */
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Proof that the holder excludes all other use of one Workspace. It ends with its callback. */
+export class WorkspaceFreeze {
+  #held = true;
+
+  constructor(
+    private readonly client: CoreStorageClient,
+    readonly workspaceId: string
+  ) {}
+
+  /** Refuses the proof of another Workspace, of another root, or of a freeze that has ended. */
+  assertCovers(client: CoreStorageClient, workspaceId: string): void {
+    if (!this.#held || this.client !== client || this.workspaceId !== workspaceId)
+      throw new Error('This freeze does not cover the Workspace.');
+  }
+
+  end(): void {
+    this.#held = false;
+  }
 }
 
 /** Options for `CoreStorageClient.shutdown`. */
@@ -126,7 +142,7 @@ function assertValidTarget(target: StorageDbTarget): void {
   if (!target.dbKey || !target.dbPath) {
     throw new ControlStoreWorkerError('invalid-request', 'not-committed');
   }
-  if (target.scope === 'workspace') {
+  if (target.scope === 'workspace' || target.scope === 'app') {
     if (!Number.isSafeInteger(target.generation) || target.generation < 1) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
@@ -155,8 +171,8 @@ function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
  * Guarantees (CR-STORAGE-INV-1222 #1–#6):
  * - 100% of SQLite writes and reads execute off the NanoCore Main loop (p99 <= 20 ms, p99.9 <= 50 ms)
  *   through ONE generic typed wire envelope (`open`, `close`, `write`, `read`).
- * - Worker is bound to canonical `dataRoot`; selection-changing holds invalidate pre-hold waiting
- *   admissions rather than retargeting stale work (`A-STO-15/18`, `S-A1`).
+ * - Worker is bound to canonical `dataRoot`; it compares each Workspace target with the selection in
+ *   Core, so work that waited for a change of generation is refused and never retargeted (`A-STO-15/18`).
  * - All waits are bounded by a monotonic deadline; any unanswered posted write whose worker dies,
  *   errors, stops, or times out rejects as typed `commit: 'unknown'`, never `not-committed`.
  * - Normal close drains in worker FIFO order and verifies clean WAL-free at-rest state.
@@ -166,7 +182,10 @@ export class CoreStorageClient {
   private nextId = 1;
   private closed = false;
   private readonly holds = new Map<string, Promise<void>>();
-  private readonly selectionEpochs = new Map<string, number>();
+  /** Workspaces that the worker keeps closed; a new worker learns them before any other call. */
+  private readonly frozen = new Set<string>();
+  /** File work inside each Workspace, and the freezes that wait for it to end or hold. */
+  private readonly inside = new Map<string, { entries: number; freezes: number }>();
   private readonly turnStreamReaders = new Map<string, Set<() => void>>();
 
   constructor(
@@ -182,45 +201,18 @@ export class CoreStorageClient {
       readonly timeoutMs?: number | undefined;
     } = {}
   ): Promise<void> {
-    assertValidTarget(target);
-    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
-    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
-    this.assertPreSendAvailable(options.signal, deadline);
-    await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
-    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
-    assertTargetNotHeld(this.dataRoot, target);
-    this.assertPreSendAvailable(options.signal, deadline);
-    await this.send(
-      {
-        id: this.allocateId(),
-        kind: 'open',
-        dbKey: target.dbKey,
-        dbPath: target.dbPath,
-        scope: target.scope,
-        ...(target.generation !== undefined ? { generation: target.generation } : {}),
-      },
-      { mutating: false, deadline, signal: options.signal }
-    );
+    await this.dispatch(target, { kind: 'open' }, options);
   }
 
-  /**
-   * Closes one SQLite database handle (or `'*'` for all open handles) in worker queue order.
-   * Defaults to verified clean close (`checkpoint: true` -> WAL/SHM absent at rest).
-   */
+  /** Closes one SQLite database handle (or `'*'` for all) in worker queue order, by default clean. */
   async closeDb(
     dbKey: string,
     options: {
       readonly checkpoint?: boolean | undefined;
-      readonly nextGeneration?: number | null | undefined;
       readonly timeoutMs?: number | undefined;
     } = {}
   ): Promise<void> {
-    if (!this.activeWorker) {
-      if (options.nextGeneration !== undefined) {
-        this.bumpSelectionEpoch(dbKey);
-      }
-      return;
-    }
+    if (!this.activeWorker) return;
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
     await this.send(
       {
@@ -228,7 +220,6 @@ export class CoreStorageClient {
         kind: 'close',
         dbKey,
         checkpoint: options.checkpoint !== false,
-        ...(options.nextGeneration !== undefined ? { nextGeneration: options.nextGeneration } : {}),
       },
       { mutating: false, deadline, allowWhileClosed: this.closed }
     );
@@ -250,33 +241,18 @@ export class CoreStorageClient {
     payload: TPayload,
     options: CoreStorageWriteOptions = {}
   ): Promise<{ readonly replayed: boolean; readonly value: SyncValue<TResult> }> {
-    assertValidTarget(target);
     if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
-    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
-    this.assertPreSendAvailable(options.signal, deadline);
-    await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
-    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
-    assertTargetNotHeld(this.dataRoot, target);
-    this.assertPreSendAvailable(options.signal, deadline);
-
-    const reply = await this.send(
+    const reply = await this.dispatch(
+      target,
       {
-        id: this.allocateId(),
         kind: 'write',
-        dbKey: target.dbKey,
-        dbPath: target.dbPath,
-        scope: target.scope,
-        ...(target.generation !== undefined ? { generation: target.generation } : {}),
         op: operation.op,
         payload,
         ...(options.idempotency ? { idempotency: options.idempotency } : {}),
-        deadlineAtMs: deadline.deadlineMs,
-        originBudgetMs: deadline.originBudgetMs,
       },
-      { mutating: true, deadline, signal: options.signal }
+      options
     );
     return {
       replayed: reply.replayed === true,
@@ -300,82 +276,107 @@ export class CoreStorageClient {
     payload: TPayload,
     options: CoreStorageReadOptions = {}
   ): Promise<SyncValue<TResult>> {
-    assertValidTarget(target);
     if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
-    const startEpoch = this.selectionEpochs.get(target.dbKey) ?? 0;
-    this.assertPreSendAvailable(options.signal, deadline);
-    await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
-    this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
-    assertTargetNotHeld(this.dataRoot, target);
-    this.assertPreSendAvailable(options.signal, deadline);
-
-    const reply = await this.send(
-      {
-        id: this.allocateId(),
-        kind: 'read',
-        dbKey: target.dbKey,
-        dbPath: target.dbPath,
-        scope: target.scope,
-        ...(target.generation !== undefined ? { generation: target.generation } : {}),
-        op: operation.op,
-        payload,
-        deadlineAtMs: deadline.deadlineMs,
-        originBudgetMs: deadline.originBudgetMs,
-      },
-      { mutating: false, deadline, signal: options.signal }
-    );
+    const reply = await this.dispatch(target, { kind: 'read', op: operation.op, payload }, options);
     return reply.value as SyncValue<TResult>;
   }
 
   /**
-   * Acquires an exclusive Main-side hold on `dbKey` blocking all opens, writes, and reads while
-   * draining, checkpointing, and closing the worker handle before running `fn`.
-   *
-   * Any `closeAndCheckpoint` hold invalidates pre-hold waiting admissions by default so stale
-   * targets are refused instead of silently retargeted or reopening retired generations.
+   * Closes the Core, User or NanoHost database clean and keeps every caller of it waiting while `fn`
+   * runs. A Workspace needs `withWorkspaceFreeze`, which covers its Light Apps as well.
    */
-  async withDatabaseHold<T>(
-    dbKey: string,
-    fn: () => Promise<T>,
-    options: DatabaseHoldOptions = {}
-  ): Promise<T> {
-    const previous = this.holds.get(dbKey) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((res) => {
-      release = res;
-    });
-    const chained = previous.then(() => current);
-    this.holds.set(dbKey, chained);
-    await previous;
-    const invalidatesSelection =
-      options.nextGeneration !== undefined ||
-      options.selectNextGeneration !== undefined ||
-      (options.closeAndCheckpoint === true && options.preserveSelection !== true);
+  async withDatabaseHold<T>(dbKey: string, fn: () => Promise<T>): Promise<T> {
+    if (workspaceIdOf(dbKey) !== null) throw new Error('A Workspace is held by a freeze.');
+    const deadline = this.resolveSubmissionDeadline(undefined);
+    while (this.isHeld(dbKey)) await this.waitForHold(dbKey, deadline, undefined);
+    const release = this.hold(dbKey);
     try {
-      if (options.closeAndCheckpoint) {
-        await this.closeDb(dbKey, {
-          checkpoint: true,
-          ...(options.nextGeneration !== undefined
-            ? { nextGeneration: options.nextGeneration }
-            : {}),
-        });
-      }
-      const result = await fn();
-      const postGeneration = options.selectNextGeneration?.();
-      if (postGeneration !== undefined) {
-        await this.closeDb(dbKey, { checkpoint: true, nextGeneration: postGeneration });
-      }
-      if (invalidatesSelection) {
-        this.bumpSelectionEpoch(dbKey);
-      }
-      return result;
+      await this.closeDb(dbKey);
+      return await fn();
     } finally {
       release();
-      if (this.holds.get(dbKey) === chained) {
-        this.holds.delete(dbKey);
+    }
+  }
+
+  /**
+   * Excludes all use of one Workspace while `fn` runs: its database, the databases of its Light Apps,
+   * and its files. It first closes the entrance, then waits for the work inside, then closes every
+   * database clean, also one that nobody opened since the start. Storage calls wait for the end of the
+   * freeze; the worker then compares their target with the selection in Core.
+   *
+   * It ends only after the worker answered behind the last call, also when `fn` failed. No write whose
+   * answer got lost can still be running then.
+   */
+  async withWorkspaceFreeze<T>(
+    workspaceId: string,
+    fn: (freeze: WorkspaceFreeze) => Promise<T>,
+    options: WorkspaceFreezeOptions = {}
+  ): Promise<T> {
+    if (options.within) {
+      options.within.assertCovers(this, workspaceId);
+      return fn(options.within);
+    }
+    const key = `workspace:${workspaceId}`;
+    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
+    const inside = this.insideOf(workspaceId);
+    inside.freezes += 1;
+    try {
+      while (inside.entries > 0 || this.isHeld(key)) {
+        if (this.isHeld(key)) await this.waitForHold(key, deadline, options.signal);
+        else await this.waitForEntries(inside, deadline, options.signal);
+      }
+      const release = this.hold(key);
+      const freeze = new WorkspaceFreeze(this, workspaceId);
+      try {
+        this.frozen.add(workspaceId);
+        await this.send(
+          { id: this.allocateId(), kind: 'freeze', workspaceId },
+          { mutating: false, deadline, signal: options.signal }
+        );
+        return await fn(freeze);
+      } finally {
+        freeze.end();
+        await this.thaw(workspaceId);
+        release();
+      }
+    } finally {
+      inside.freezes -= 1;
+      this.dropInside(workspaceId, inside);
+    }
+  }
+
+  /**
+   * Admits one writer of files in a Workspace and returns the function that ends its work. It refuses
+   * while a freeze waits or holds. A writer inside may still use the databases; the freeze waits for it.
+   */
+  enterWorkspace(workspaceId: string): () => void {
+    const inside = this.insideOf(workspaceId);
+    if (inside.freezes > 0)
+      throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
+    inside.entries += 1;
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      inside.entries -= 1;
+      this.dropInside(workspaceId, inside);
+    };
+  }
+
+  /** Orders the end of a freeze behind every earlier call. A lost worker has ended them all. */
+  private async thaw(workspaceId: string): Promise<void> {
+    this.frozen.delete(workspaceId);
+    while (this.activeWorker && !this.closed) {
+      try {
+        await this.send(
+          { id: this.allocateId(), kind: 'thaw', workspaceId },
+          { mutating: false, deadline: this.resolveSubmissionDeadline(undefined) }
+        );
+        return;
+      } catch {
+        // The worker still runs an earlier call, or it is gone and the loop ends.
       }
     }
   }
@@ -451,13 +452,100 @@ export class CoreStorageClient {
     }
   }
 
-  private bumpSelectionEpoch(dbKey: string): void {
-    this.selectionEpochs.set(dbKey, (this.selectionEpochs.get(dbKey) ?? 0) + 1);
+  /**
+   * Sends one call for a database as soon as nothing holds it. A Core operation can also read the
+   * database of a frozen Workspace; the worker then refuses before it starts, and the call waits too.
+   */
+  private async dispatch(
+    target: StorageDbTarget,
+    call:
+      | { readonly kind: 'open' }
+      | { readonly kind: 'read'; readonly op: string; readonly payload: unknown }
+      | {
+          readonly kind: 'write';
+          readonly op: string;
+          readonly payload: unknown;
+          readonly idempotency?: StorageWriteIdempotency | undefined;
+        },
+    options: CoreStorageReadOptions
+  ): Promise<Extract<StorageWorkerReply, { ok: true }>> {
+    assertValidTarget(target);
+    const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
+    for (;;) {
+      this.assertPreSendAvailable(options.signal, deadline);
+      while (this.isHeld(target.dbKey))
+        await this.waitForHold(target.dbKey, deadline, options.signal);
+      assertTargetNotHeld(this.dataRoot, target);
+      this.assertPreSendAvailable(options.signal, deadline);
+      try {
+        return await this.send(
+          {
+            id: this.allocateId(),
+            dbKey: target.dbKey,
+            dbPath: target.dbPath,
+            scope: target.scope,
+            ...(target.generation !== undefined ? { generation: target.generation } : {}),
+            ...call,
+            ...(call.kind === 'open'
+              ? {}
+              : { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }),
+          },
+          { mutating: call.kind === 'write', deadline, signal: options.signal }
+        );
+      } catch (error) {
+        if (!(error instanceof ControlStoreWorkerError) || error.code !== 'frozen') throw error;
+        if (this.holds.size > 0)
+          await this.waitFor(Promise.race(this.holds.values()), deadline, options.signal);
+      }
+    }
   }
 
-  private assertSelectionEpochUnchanged(dbKey: string, startEpoch: number): void {
-    if ((this.selectionEpochs.get(dbKey) ?? 0) !== startEpoch) {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
+  /** The Light Apps of a Workspace share its hold. */
+  private holdKey(dbKey: string): string {
+    const workspaceId = workspaceIdOf(dbKey);
+    return workspaceId === null ? dbKey : `workspace:${workspaceId}`;
+  }
+
+  private isHeld(dbKey: string): boolean {
+    return this.holds.has(this.holdKey(dbKey));
+  }
+
+  /** The caller checks `isHeld` in the same turn of the event loop, so no other caller comes between. */
+  private hold(dbKey: string): () => void {
+    let settle!: () => void;
+    this.holds.set(
+      dbKey,
+      new Promise<void>((resolveHold) => {
+        settle = resolveHold;
+      })
+    );
+    return () => {
+      this.holds.delete(dbKey);
+      settle();
+    };
+  }
+
+  private insideOf(workspaceId: string): { entries: number; freezes: number } {
+    let inside = this.inside.get(workspaceId);
+    if (!inside) {
+      inside = { entries: 0, freezes: 0 };
+      this.inside.set(workspaceId, inside);
+    }
+    return inside;
+  }
+
+  private dropInside(workspaceId: string, inside: { entries: number; freezes: number }): void {
+    if (inside.entries === 0 && inside.freezes === 0) this.inside.delete(workspaceId);
+  }
+
+  private async waitForEntries(
+    inside: { readonly entries: number },
+    deadline: AbsoluteMonotonicDeadline,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    while (inside.entries > 0) {
+      this.assertPreSendAvailable(signal, deadline);
+      await new Promise<void>((resolveWait) => scheduleMonotonicTimer(resolveWait, 5));
     }
   }
 
@@ -505,47 +593,39 @@ export class CoreStorageClient {
     }
   }
 
-  private async waitForHoldBounded(
+  private async waitForHold(
     dbKey: string,
     deadline: AbsoluteMonotonicDeadline,
     signal: AbortSignal | undefined
   ): Promise<void> {
-    while (this.holds.has(dbKey)) {
-      const hold = this.holds.get(dbKey)!;
-      await new Promise<void>((resolveWait, rejectWait) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const onAbort = () => {
-          finish(new ControlStoreWorkerError('unavailable', 'not-committed'));
-        };
-        const finish = (error?: Error) => {
-          if (settled) return;
-          settled = true;
-          cancelMonotonicTimer(timer);
-          signal?.removeEventListener('abort', onAbort);
-          if (error) rejectWait(error);
-          else resolveWait();
-        };
-        if (signal?.aborted) {
-          finish(new ControlStoreWorkerError('unavailable', 'not-committed'));
-          return;
-        }
-        signal?.addEventListener('abort', onAbort, { once: true });
-        const armHoldTimeout = () => {
-          const remaining = remainingTimeMs(deadline);
-          if (remaining <= 0) {
-            finish(new ControlStoreWorkerError('busy', 'not-committed'));
-            return;
-          }
-          timer = scheduleMonotonicTimer(armHoldTimeout, Math.max(1, Math.ceil(remaining)));
-        };
-        armHoldTimeout();
-        hold.then(
-          () => finish(),
-          () => finish()
-        );
-      });
-    }
+    const hold = this.holds.get(this.holdKey(dbKey));
+    if (hold) await this.waitFor(hold, deadline, signal);
+  }
+
+  private waitFor(
+    event: Promise<void>,
+    deadline: AbsoluteMonotonicDeadline,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    return new Promise<void>((resolveWait, rejectWait) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (error?: Error) => {
+        cancelMonotonicTimer(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (error) rejectWait(error);
+        else resolveWait();
+      };
+      const onAbort = () => finish(new ControlStoreWorkerError('unavailable', 'not-committed'));
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const armTimeout = () => {
+        const remaining = remainingTimeMs(deadline);
+        if (remaining <= 0) return finish(new ControlStoreWorkerError('busy', 'not-committed'));
+        timer = scheduleMonotonicTimer(armTimeout, Math.max(1, Math.ceil(remaining)));
+      };
+      armTimeout();
+      void event.then(() => finish());
+    });
   }
 
   private ensureWorker(): WorkerSlot {
@@ -584,6 +664,13 @@ export class CoreStorageClient {
       this.settleWorkerPending(pending);
     });
 
+    for (const workspaceId of this.frozen) {
+      worker.postMessage({
+        id: this.allocateId(),
+        kind: 'freeze',
+        workspaceId,
+      } satisfies StorageWorkerRequest);
+    }
     this.activeWorker = slot;
     return slot;
   }
