@@ -100,7 +100,7 @@ export function proposePlanEffects(
 ): LifecycleEffect[] {
   const { pendingRequestId, turnId, itemId } = idsOf(input);
   return [
-    ...endGoalRequestsEffects(tx, row),
+    ...endGoalRequestsEffects(tx, row, PLAN_APPROVAL),
     ...(input.coordinatorTurnId
       ? []
       : [{ object: 'Turn' as const, subjectKey: { id: turnId }, endsIn: ['Completed'] as const }]),
@@ -110,7 +110,7 @@ export function proposePlanEffects(
 
 /**
  * Stores the version and its request, and returns what changes on the Goal. A newer proposal ends the
- * older open requests at once; the active version stays active.
+ * older open Plan request at once; the active version stays active.
  */
 export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Proposal) {
   const { tx, now, generation } = ctx;
@@ -144,7 +144,12 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
     },
   });
 
-  endGoalRequests(tx, row, { reason: 'plan-superseded', actorId: actor.userId, now });
+  endGoalRequests(
+    tx,
+    row,
+    { reason: 'plan-superseded', actorId: actor.userId, now },
+    PLAN_APPROVAL
+  );
   const writer = { tx, now, owner, contentRoot: null, requestId };
   if (!coordinatorTurnId)
     createTurn(writer, thread, {

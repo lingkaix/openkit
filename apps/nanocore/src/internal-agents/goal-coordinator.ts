@@ -1,5 +1,4 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
-import type { GoalRecord } from '@openkit/protocol/retained';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -64,7 +63,7 @@ export function createGoalCoordinator(
 ) {
   const { admission, dataRoot, invoke, runtimeConfig, shutdown } = services;
   /** The Turn that runs in the Thread of each Goal. */
-  const running = new Map<string, string>();
+  const running = new Map<string, GoalTurn>();
 
   /**
    * On whose authority the Coordinator works by the facts of this moment. Throws when the responsible
@@ -202,14 +201,27 @@ export function createGoalCoordinator(
       workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
       turnId
     );
-    running.set(threadId, turnId);
+    const coordinating = { workspaceId, threadId, goalId, turnId };
+    running.set(threadId, coordinating);
     turns.start(turn, workspaceHistory(dataRoot, workspaceId, person), {
       name: NAME,
       answer: (run) =>
-        answer({ workspaceId, threadId, goalId, turnId }, actor, run).finally(() => {
-          if (running.get(threadId) === turnId) running.delete(threadId);
+        answer(coordinating, actor, run).finally(() => {
+          if (running.get(threadId) === coordinating) running.delete(threadId);
         }),
     });
+  }
+
+  /** Stops the model call of a Turn that works for a Goal no more: nobody needs its answer. */
+  async function stopWhenEnded(turn: GoalTurn): Promise<void> {
+    try {
+      await requireRunning(turn, CORE_CALLER);
+    } catch (error) {
+      if (error instanceof OperationError && error.code === 'goal_closed')
+        await turns.interrupt(turn.turnId);
+      else if (!shutdown.aborted)
+        console.warn('A Coordinator could not be compared with its Goal.', error);
+    }
   }
 
   /** Starts the Coordinator of each due Goal of a Workspace, or of the Goal of one Thread. */
@@ -240,12 +252,11 @@ export function createGoalCoordinator(
   };
   return {
     readers,
-    wake,
-    /** Tells about a change that a command made. A Goal that ended needs no answer any more. */
-    goalChanged: ({ workspaceId, threadId, disposition, stopping }: GoalRecord): void => {
-      const turnId = running.get(threadId);
-      if (!disposition && !stopping) void wake(workspaceId, threadId);
-      else if (turnId) void turns.interrupt(turnId);
+    /** Tells that a Goal may have changed. Without a running Turn it reads the change in a new one. */
+    changed: async (workspaceId: string, threadId: string): Promise<void> => {
+      const turn = running.get(threadId);
+      if (turn) await stopWhenEnded(turn);
+      await wake(workspaceId, threadId);
     },
     /** Continues every Goal that changed, or whose Turn a stop of the server cut off. */
     start: async (): Promise<void> => {

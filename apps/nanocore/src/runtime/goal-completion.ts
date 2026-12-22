@@ -15,6 +15,7 @@ import {
   endGoalRequestsEffects,
   matchesGoal,
   openPlanRequest,
+  readPlanVersion,
 } from './goal-decisions.js';
 import { goalEvidenceDigest } from './goal-evidence.js';
 import { StoredGoalCompletionCandidateV1Schema } from './goal-retained-v1.js';
@@ -45,6 +46,24 @@ const idsOf = (requestId: string) => ({
   itemId: deriveEntityId('it', ['goal_completion', requestId]),
 });
 
+/**
+ * A result without any evidence must say so: it names each piece that the Plan asks for as work that
+ * is still open. Which record shows which piece is for the person to judge.
+ */
+function requireDisclosure(
+  tx: StorageReadTx,
+  goalId: string,
+  { planVersionId, evidence, unresolvedWork }: Proposal['candidate']
+): void {
+  const plan = readPlanVersion(tx, goalId, planVersionId);
+  if (!plan) throw new StorageOperationRefusalError('recovery_required');
+  if (
+    evidence.length === 0 &&
+    plan.commitment.completionEvidence.some((piece) => !unresolvedWork.includes(piece))
+  )
+    throw new StorageOperationRefusalError('goal_evidence_missing');
+}
+
 /** Lifecycle subjects of a candidate, without the Goal. */
 export function proposeCompletionEffects(
   tx: StorageReadTx,
@@ -53,7 +72,7 @@ export function proposeCompletionEffects(
 ): LifecycleEffect[] {
   const { pendingRequestId, itemId } = idsOf(requestId);
   return [
-    ...endGoalRequestsEffects(tx, row),
+    ...endGoalRequestsEffects(tx, row, COMPLETION_ACCEPTANCE),
     ...gateCreationEffects({ requestId: pendingRequestId, requestItemId: itemId, blocking: false }),
   ];
 }
@@ -70,6 +89,7 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
   if (openPlanRequest(tx, row)) throw new StorageOperationRefusalError('goal_request_open');
   if (!matchesGoal(row, input.candidate))
     throw new StorageOperationRefusalError('revision_conflict');
+  requireDisclosure(tx, goalId, input.candidate);
   const candidate = StoredGoalCompletionCandidateV1Schema.parse({
     ...input.candidate,
     evidence: input.candidate.evidence.map((evidence) => {
@@ -80,7 +100,12 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
     }),
   });
   const { pendingRequestId, itemId } = idsOf(input.requestId);
-  endGoalRequests(tx, row, { reason: 'completion-superseded', actorId: actor.userId, now });
+  endGoalRequests(
+    tx,
+    row,
+    { reason: 'completion-superseded', actorId: actor.userId, now },
+    COMPLETION_ACCEPTANCE
+  );
   createGateInTx(ctx, {
     requestId: pendingRequestId,
     workspaceId,

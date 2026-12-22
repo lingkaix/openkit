@@ -96,7 +96,7 @@ function bindsDomain(gate: StoredGateRow, intent: PlanApproval): boolean {
 }
 
 /** Reads one immutable Plan version of a Goal. */
-function readPlanVersion(tx: StorageReadTx, goalId: string, planVersionId: string) {
+export function readPlanVersion(tx: StorageReadTx, goalId: string, planVersionId: string) {
   const row = tx.get<{ schemaVersion: number; payload: string }>(
     `SELECT schema_version AS schemaVersion, payload_json AS payload
      FROM goal_plan_versions WHERE plan_version_id = ? AND goal_id = ?`,
@@ -207,9 +207,11 @@ export function goalDecisionEffects(
     subjectKey: { workspaceId, goalId },
     expectedVersion: changeRevision,
   };
+  const others = openRequests(tx, row).filter(({ request_id }) => request_id !== gate.request_id);
   if (approved && intent.operation === COMPLETION_ACCEPTANCE)
     return [
       { ...subject, endsIn: ['Stopping', 'Completed'] },
+      ...others.map(endedGate),
       ...stopAgentEffects(
         { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null },
         coordinatorAgent(row, generation)
@@ -218,7 +220,7 @@ export function goalDecisionEffects(
   return [
     {
       ...subject,
-      endsIn: [approved || activePlanVersionId ? 'Active' : 'Blocked'],
+      endsIn: [others.length === 0 && (approved || activePlanVersionId) ? 'Active' : 'Blocked'],
     },
   ];
 }
@@ -251,6 +253,7 @@ export function applyGoalDecision(
   if (approved && intent.operation === COMPLETION_ACCEPTANCE) {
     if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');
     const { workspaceId } = goal;
+    endGoalRequests(tx, row, { reason: 'goal-completed', actorId: gate.deciding_actor_id, now });
     stopGoal(
       {
         tx,
@@ -260,7 +263,8 @@ export function applyGoalDecision(
         contentRoot: null,
         generation,
       },
-      row,
+      // An open request blocks the Goal, so its end can change the state that the stop starts from.
+      requireGoal(tx, gate, intent),
       coordinatorAgent(row, generation),
       {
         originalKey,
@@ -291,8 +295,9 @@ export function applyGoalDecision(
     decide: () => ({ authorized: true, patch }),
   };
   // The state follows from the open requests and the active Plan. Without an active Plan the Goal was
-  // blocked, so this decision starts it; otherwise the end of the request already released it.
-  if (approved && goalState(row) === 'Blocked')
+  // blocked, so this decision starts it; otherwise the end of the last request releases it. A result
+  // that waits for a decision keeps it blocked, also when it no longer answers the active Plan.
+  if (approved && goalState(row) === 'Blocked' && row.pending === 0)
     runLifecycleTransition(tx, {
       ...write,
       edgeId: 'G1_',
@@ -308,43 +313,62 @@ function expiryOf(gate: StoredGateRow): string {
     .parse(JSON.parse(gate.authorization_context_json ?? '{}')).expiresAt;
 }
 
-/** The same requests that `readGoal` counts, whatever they ask for. */
-function openRequests(tx: StorageReadTx, { goal }: GoalRow): StoredGateRow[] {
+type GoalRequest = GoalIntent['operation'];
+
+/** The open requests that `readGoal` counts, or those of one kind. */
+function openRequests(
+  tx: StorageReadTx,
+  { goal }: GoalRow,
+  kind: GoalRequest | null = null
+): StoredGateRow[] {
   return tx.all<StoredGateRow>(
     `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
      WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'approval'
        AND server_id IS NULL AND json_extract(governed_intent_json, '$.goalId') = ?
+       AND (? IS NULL OR json_extract(governed_intent_json, '$.operation') = ?)
      ORDER BY created_at, request_id`,
     goal.workspaceId,
     goal.threadId,
-    goal.goalId
+    goal.goalId,
+    kind,
+    kind
   );
 }
 
 /** Tells whether a person still has to decide about a Plan of this Goal. */
 export const openPlanRequest = (tx: StorageReadTx, row: GoalRow): boolean =>
-  openRequests(tx, row).some((gate) => goalIntentOf(gate)?.operation === PLAN_APPROVAL);
+  openRequests(tx, row, PLAN_APPROVAL).length > 0;
 
-/** Lifecycle subjects of a write that ends every open request of a Goal. */
-export function endGoalRequestsEffects(tx: StorageReadTx, row: GoalRow): LifecycleEffect[] {
-  return openRequests(tx, row).map((gate) => ({
-    object: 'Gate',
-    subjectKey: { requestId: gate.request_id },
-    endsIn: ['Denied'],
-  }));
+const endedGate = (gate: StoredGateRow): LifecycleEffect => ({
+  object: 'Gate',
+  subjectKey: { requestId: gate.request_id },
+  endsIn: ['Denied'],
+});
+
+/** Lifecycle subjects of `endGoalRequests`. */
+export function endGoalRequestsEffects(
+  tx: StorageReadTx,
+  row: GoalRow,
+  kind?: GoalRequest
+): LifecycleEffect[] {
+  return openRequests(tx, row, kind).map(endedGate);
 }
 
-/** Ends every open request of a Goal, because the Goal ended or because a newer request replaces it. */
+/**
+ * Ends the open requests of a Goal: all of them when the Goal ends, and those of one kind when a
+ * newer request of that kind replaces them. A newer Plan takes no decision about a result away.
+ */
 export function endGoalRequests(
   tx: StorageWriteTx,
   row: GoalRow,
   ending: {
-    reason: 'goal-cancelled' | 'plan-superseded' | 'completion-superseded';
+    reason: 'goal-cancelled' | 'goal-completed' | 'plan-superseded' | 'completion-superseded';
     actorId: string;
     now: string;
-  }
+  },
+  kind?: GoalRequest
 ): void {
   const { reason, actorId, now } = ending;
-  for (const gate of openRequests(tx, row))
+  for (const gate of openRequests(tx, row, kind))
     endPendingGate(tx, gate, { reason, endingActor: { kind: 'user', id: actorId }, now });
 }

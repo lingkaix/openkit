@@ -115,6 +115,10 @@ const ENDINGS = {
     event: 'goal-cancelled',
     summary: 'Pending request ended because its Goal was cancelled.',
   },
+  'goal-completed': {
+    event: 'goal-completed',
+    summary: 'Pending request ended because the result of its Goal was accepted.',
+  },
   'plan-superseded': {
     event: 'plan-superseded',
     summary: 'Pending request ended because a newer Plan was proposed.',

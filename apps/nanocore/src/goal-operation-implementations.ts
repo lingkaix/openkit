@@ -52,7 +52,7 @@ export function createGoalOperationImplementations(
       { signal: context.signal }
     );
     const { goal } = result.value;
-    if (goal) coordinator.goalChanged(goal);
+    if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
     return result.value;
   }
   async function view(
@@ -112,9 +112,7 @@ export function createGoalOperationImplementations(
         ...(context.recheckEntry ? { recheckEntry: context.recheckEntry } : {}),
       }
     );
-    const answer = await view(context, { workspaceId, threadId, goalId });
-    if (answer.goal) coordinator.goalChanged(answer.goal);
-    return answer;
+    return view(context, { workspaceId, threadId, goalId });
   }
   return {
     'goal.create': (input, context) => command(context, { ...input, operation: 'goal.create' }),

@@ -26,6 +26,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Some evidence is missing, changed, not visible to everybody who can read the Goal, or of a kind that Core cannot check here. Name it as unresolved work.',
   },
+  goal_evidence_missing: {
+    status: 409,
+    message:
+      'The active Plan asks for evidence. Name the evidence, or repeat each piece that the Plan asks for, word for word, as unresolved work.',
+  },
   coordinator_required: {
     status: 403,
     message: 'The Coordinator hands in the result of a Goal; a person decides about its request.',

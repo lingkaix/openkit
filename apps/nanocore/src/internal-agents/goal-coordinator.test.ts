@@ -282,3 +282,104 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
   ).toMatchObject({ status: 409, body: { code: 'goal_closed' } });
   expect(provider.requests).toHaveLength(asked);
 });
+
+/** A Goal with an approved Plan, whose Coordinator has handed in one result without evidence. */
+async function arrangeResult() {
+  const refusals: unknown[] = [];
+  const arranged = await arrange((request) => {
+    const { goal } = recordOf(request);
+    const last = lastToolResult(request);
+    if (goal.activePlanVersionId === null)
+      return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
+    if (last?.code) refusals.push(last.code);
+    if (last && !last.code) return { text: 'Handed in.' };
+    const candidate = {
+      intent: goal.intent,
+      intentRevision: goal.intentRevision,
+      planVersionId: goal.activePlanVersionId,
+      evidence: [],
+      unresolvedWork: last ? ['The published guide'] : [],
+      summary: 'The guide is written.',
+    };
+    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
+  });
+  const { call, goalOf, provider } = arranged;
+  const { address, read, items } = await goalOf();
+  const openRequest = async (operation: string) =>
+    (await read()).requests.find(
+      (request: { state: string; operation: string }) =>
+        request.state === 'pending' && request.operation === operation
+    );
+  const decide = (operation: string, pendingRequestId: string, decision = 'granted') =>
+    call(operation, { ...address, pendingRequestId, decision });
+  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Proposed.');
+  const plan = await openRequest('goal.plan.approve');
+  ok(await decide('goal.plan.approve', plan.requestId));
+  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in.');
+  provider.answer = () => ({ text: 'Late answer', hold: true });
+  /** A person proposes a newer Plan. */
+  const proposePlan = async () => {
+    const { goal } = await read();
+    const { arguments: proposal } = planFor({ goal }, 'Day walks only');
+    ok(await call('goal.plan.propose', { ...address, ...proposal }));
+    return openRequest('goal.plan.approve');
+  };
+  const result = await openRequest('goal.completion.accept');
+  return { ...arranged, address, read, items, openRequest, decide, proposePlan, result, refusals };
+}
+
+it('A-FLT-58: a result without evidence names what the Plan asks for as open work', async () => {
+  const { result, refusals } = await arrangeResult();
+  expect(refusals).toEqual(['goal_evidence_missing']);
+  expect(result.exactIntent.candidate).toMatchObject({
+    evidence: [],
+    unresolvedWork: ['The published guide'],
+  });
+});
+
+it('A-PRT-61: a newer Plan leaves the decision about a result open, and an accepted result ends it', async () => {
+  const { read, decide, proposePlan, result, openRequest } = await arrangeResult();
+  const plan = await proposePlan();
+  expect((await openRequest('goal.completion.accept')).requestId).toBe(result.requestId);
+  const { goal, requests } = ok(await decide('goal.completion.accept', result.requestId));
+  expect(goal.disposition).toMatchObject({ kind: 'accepted' });
+  expect(requests).toContainEqual(
+    expect.objectContaining({ requestId: plan.requestId, reason: 'goal-completed' })
+  );
+  expect((await decide('goal.plan.approve', plan.requestId)).status).toBe(409);
+  expect((await read()).goal.activePlanVersionId).toBe(goal.activePlanVersionId);
+});
+
+it('A-PRT-61: a result for an older Plan cannot be accepted once a newer Plan is active', async () => {
+  const { read, decide, proposePlan, result } = await arrangeResult();
+  const plan = await proposePlan();
+  const { goal } = ok(await decide('goal.plan.approve', plan.requestId));
+  expect(goal.activePlanVersionId).toBe(plan.exactIntent.planVersionId);
+  expect(await decide('goal.completion.accept', result.requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'goal_request_stale' },
+  });
+  ok(await decide('goal.completion.accept', result.requestId, 'denied'));
+  expect((await read()).goal.disposition).toBeNull();
+});
+
+it('A-FLT-58: the plain response to a request also stops the running Coordinator', async () => {
+  const { provider, call, address, read, items, result } = await arrangeResult();
+  ok(await call('goal.card.create', { ...address, description: 'Draw maps', priority: 1 }));
+  await expect.poll(provider.waiting, patient).toBe(1);
+  const raised = (await items()).findLast(
+    ({ type }: { type: string }) => type === 'approval-request'
+  );
+  ok(
+    await call('approval.respond', {
+      threadId: address.threadId,
+      turnId: raised.turnId,
+      approvalRequestId: result.requestId,
+      decision: 'granted',
+    })
+  );
+  expect((await read()).goal.disposition).toMatchObject({ kind: 'accepted' });
+  // Core gives up the call of the model by itself.
+  await expect.poll(provider.waiting, patient).toBe(0);
+  expect(JSON.stringify(await items())).not.toContain('Late answer');
+});
