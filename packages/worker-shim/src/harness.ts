@@ -61,7 +61,12 @@ import {
   raceNativeOpenWait,
   throwIfNativeOpenInterrupted,
 } from './native-open-control.js';
-import { readWorkerReleaseIdentity, type WorkerBuildIdentity } from './release-identity.js';
+
+type WorkerBuildIdentity = {
+  readonly sourceCommit: string;
+  readonly releaseTag: string | null;
+};
+
 import {
   describeWorkerStartupFailure,
   initializeSessionWorkspace,
@@ -1717,7 +1722,7 @@ export async function runWorkerHarness(
 ): Promise<void> {
   const releaseIdentity = Object.hasOwn(options, 'releaseIdentity')
     ? options.releaseIdentity
-    : await readWorkerReleaseIdentity();
+    : null;
   const integration = await openSandboxIntegration(
     options.signal ? { signal: options.signal } : undefined
   );

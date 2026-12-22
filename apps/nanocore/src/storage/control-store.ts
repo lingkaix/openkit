@@ -1,64 +1,6 @@
 import { realpathSync, statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import {
-  type CoreWriteCommitStageKind,
-  type DecisionCellRef,
-  readDecisionWord,
-  type StageCommitOutcome,
-  sealDecisionFinal,
-  tryWorkerDecide,
-} from './core-write-decision-word.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type { CoreWriteControlStoreDecisionPort } from './core-write-ports.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  clampRemainingMs,
-  hasRemainingTime,
-} from './core-write-time.js';
-
-/** Cutpoints invoked synchronously inside `ControlStore.commitWithDecisionWord` for deterministic witnesses (X3, C0 R1/R2). */
-export type ControlStoreDecisionCutpoint =
-  | 'after-lock-before-handler'
-  | 'before-deciding-cas'
-  | 'after-deciding-before-commit';
-
-/** Definite non-commit or failure classification returned alongside `StageCommitOutcome` from `commitWithDecisionWord`. */
-export type ControlStoreDecisionReason =
-  | 'committed'
-  | 'no-write-verified'
-  | 'revoked'
-  | 'expired'
-  | 'authority-revoked'
-  | 'checkpoint-pressure'
-  | 'busy-before-start'
-  | 'no-space'
-  | 'error';
-
-/** Input accepted by `ControlStore.commitWithDecisionWord`, extending `CoreWriteControlStoreDecisionPort` with optional worker hooks. */
-export interface ControlStoreDecisionCommitInput<Result> {
-  readonly cell: DecisionCellRef;
-  readonly deadline: AbsoluteMonotonicDeadline;
-  readonly stage: CoreWriteCommitStageKind;
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly apply: (sqlite: Database.Database) => Result;
-  readonly recheckStillRevocableAuthority?: (() => boolean) | undefined;
-  readonly localLockCapMs?: number | undefined;
-  readonly isVerifiedNoWrite?: ((value: Result) => boolean) | undefined;
-  readonly onCutpoint?: ((cutpoint: ControlStoreDecisionCutpoint) => void) | undefined;
-}
-
-/** Result returned by `ControlStore.commitWithDecisionWord`, preserving exact stage truth and failure cause. */
-export interface ControlStoreDecisionCommitResult<Result> {
-  readonly stageOutcome: StageCommitOutcome;
-  readonly value?: Result | undefined;
-  readonly reason: ControlStoreDecisionReason;
-  readonly provedNotStarted: boolean;
-  readonly error?: unknown;
-}
-
 import {
   CONTROL_STORE_BUDGET,
   type ControlCheckpoint,
@@ -69,6 +11,11 @@ import {
   configureOwnedSqlite,
   controlStoreDriverFailure,
 } from './control-store-config.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  clampRemainingMs,
+  hasRemainingTime,
+} from './core-write-time.js';
 
 export {
   CONTROL_STORE_BUDGET,
@@ -80,6 +27,12 @@ export {
   configureOwnedSqlite,
   controlStoreDriverFailure,
 };
+
+/** Options bounding one synchronous single-file write transaction inside `ControlStore.write`. */
+export interface ControlStoreWriteOptions {
+  readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+  readonly localLockCapMs?: number | undefined;
+}
 
 /** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
 function isNoSpace(error: unknown): boolean {
@@ -94,22 +47,18 @@ const fileWriters = new Map<string, ControlStore>();
 const memoryWriters = new WeakMap<Database.Database, ControlStore>();
 
 /**
- * Returns the single process-local writer for an existing physical database.
+ * Returns the single process-local writer for an existing physical SQLite database.
  *
- * Duplicate handles resolve to the original writer's connection, not parallel
- * writers. Callers must use the callback connection for all transaction statements.
- * Scope opening, integrity, authority and handle lifetime remain with db.ts.
- *
- * @param sqlite Existing admitted writable connection.
- * @param budget Scope's qualified resource limits.
- * @returns Synchronous owning writer; this does not switch existing raw callers.
+ * Duplicate handles resolve to the original writer's connection, not parallel writers.
+ * Callers must use the callback connection for all transaction statements.
  */
 export function controlStoreFor(
   sqlite: Database.Database,
   budget: ControlStoreBudget = CONTROL_STORE_BUDGET
 ): ControlStore {
-  if (!sqlite.open || sqlite.readonly)
+  if (!sqlite.open || sqlite.readonly) {
     throw new Error('Control writer requires writable authority.');
+  }
   const key = sqlite.name === ':memory:' || sqlite.name === '' ? null : realpathSync(sqlite.name);
   const previous = key === null ? memoryWriters.get(sqlite) : fileWriters.get(key);
   if (previous?.isOpen) return previous;
@@ -122,17 +71,18 @@ export function controlStoreFor(
 }
 
 /**
- * Synchronous transaction primitive with scope-local WAL backpressure.
+ * Synchronous single-file SQLite transaction primitive with WAL backpressure.
  *
- * Callbacks contain bounded local SQL only. The database worker commits one request per transaction. File synchronization, external effects, notifications and waits belong outside SQL. A write returns only after COMMIT; uncertain acknowledgement uses the original receipt.
+ * Derived from `apps/nanocore/src/storage/control-store.ts` at `ref/pre-clean-20261222`,
+ * without SharedArrayBuffer in-process lost-reply machinery. Runs exclusively on the off-Main
+ * storage worker thread so the NanoCore main loop stays within its p99 <= 20 ms budget.
  */
-class ControlStore implements CoreWriteControlStoreDecisionPort {
+export class ControlStore {
   private active = false;
   private completeCheckpointAt: number | null = null;
   private successfulCommitMs = 0;
   private uncheckpointedSince: number | null = null;
 
-  /** Creates the owner through controlStoreFor, not from a second caller handle. */
   constructor(
     private readonly sqlite: Database.Database,
     private readonly budget: ControlStoreBudget
@@ -145,7 +95,6 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
       throw new Error('Control database budgets are invalid.');
     }
     if (this.pressure().walBytes > 0) {
-      // Unknown pre-open WAL age cannot receive a fresh admission allowance.
       this.uncheckpointedSince = performance.now() - budget.maxWalAgeMs;
       this.checkpoint();
     }
@@ -166,7 +115,7 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
       : performance.now() - this.completeCheckpointAt;
   }
 
-  /** Reads pressure without holding a SQL read transaction or using wall-clock time. */
+  /** Reads WAL pressure without holding a SQL read transaction or using wall-clock time. */
   pressure(): ControlStorePressure {
     const walBytes =
       this.sqlite.name === ':memory:' || this.sqlite.name === ''
@@ -180,53 +129,17 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
   }
 
   /**
-   * Synchronous worker transaction decision point (W4, D1-W4, A6, A7).
+   * Executes one bounded synchronous `BEGIN IMMEDIATE` ... `COMMIT` transaction on this SQLite file.
    *
-   * Skips REVOKED cells before work, refuses expired deadlines with zero SQLite lock wait,
-   * clamps `busy_timeout` to remaining monotonic budget, runs `tryWorkerDecide(cell)` immediately
-   * before `COMMIT`, rechecks clock and still-revocable authority after winning `DECIDING`, and
-   * returns the exact `StageCommitOutcome`. After `DECIDING`, errors never report `'aborted'`.
+   * Returns only after durable `COMMIT` (WAL + `synchronous=FULL`). Any thrown error rolls back
+   * before rethrowing. Capacity failures throw `ControlStoreNoSpaceError`; WAL backpressure throws
+   * `ControlStoreBusyError`.
    */
-  commitWithDecisionWord<Result>(
-    input: ControlStoreDecisionCommitInput<Result>
-  ): ControlStoreDecisionCommitResult<Result>;
-  commitWithDecisionWord<Result>(
-    input: Omit<ControlStoreDecisionCommitInput<Result>, 'apply'>,
-    apply: (sqlite: Database.Database) => Result
-  ): ControlStoreDecisionCommitResult<Result>;
-  commitWithDecisionWord<Result>(
-    input:
-      | ControlStoreDecisionCommitInput<Result>
-      | Omit<ControlStoreDecisionCommitInput<Result>, 'apply'>,
-    applyArg?: (sqlite: Database.Database) => Result
-  ): ControlStoreDecisionCommitResult<Result> {
+  write<T>(apply: (sqlite: Database.Database) => T, options: ControlStoreWriteOptions = {}): T {
     this.assertIdle();
-    const { cell, deadline, stage, originalKey, recheckStillRevocableAuthority } = input;
-    const apply = applyArg ?? (input as ControlStoreDecisionCommitInput<Result>).apply;
-    const finalizePreDecidingNotCommitted = (): void => {
-      if (!sealDecisionFinal(cell, 'OPEN', 'NOT_COMMITTED')) {
-        sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-      }
-    };
-
-    const preWord = readDecisionWord(cell);
-    if (preWord.generation !== cell.generation || preWord.state === 'REVOKED') {
-      if (preWord.generation === cell.generation && preWord.state === 'REVOKED') {
-        sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-      }
-      return {
-        stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-        reason: 'revoked',
-        provedNotStarted: true,
-      };
-    }
-    if (!hasRemainingTime(deadline)) {
-      finalizePreDecidingNotCommitted();
-      return {
-        stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-        reason: 'expired',
-        provedNotStarted: true,
-      };
+    const { deadline, localLockCapMs = 5_000 } = options;
+    if (deadline && !hasRemainingTime(deadline)) {
+      throw new ControlStoreBusyError();
     }
 
     let pressure = this.pressure();
@@ -240,267 +153,47 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
       pressure.walBytes >= this.budget.maxWalBytes ||
       pressure.walAgeMs >= this.budget.maxWalAgeMs
     ) {
-      finalizePreDecidingNotCommitted();
-      return {
-        stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-        reason: 'checkpoint-pressure',
-        provedNotStarted: true,
-        error: new ControlStoreBusyError(),
-      };
+      throw new ControlStoreBusyError();
     }
 
-    const postPressureWord = readDecisionWord(cell);
-    if (postPressureWord.generation !== cell.generation || postPressureWord.state === 'REVOKED') {
-      if (postPressureWord.generation === cell.generation && postPressureWord.state === 'REVOKED') {
-        sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-      }
-      return {
-        stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-        reason: 'revoked',
-        provedNotStarted: true,
-      };
-    }
-    if (!hasRemainingTime(deadline)) {
-      finalizePreDecidingNotCommitted();
-      return {
-        stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-        reason: 'expired',
-        provedNotStarted: true,
-      };
-    }
-
-    const lockCapMs = input.localLockCapMs ?? 5_000;
-    const clampedLockMs = clampRemainingMs(deadline, lockCapMs);
-    const busyTimeoutMs = Math.floor(clampedLockMs);
+    const busyTimeoutMs = deadline
+      ? Math.max(0, Math.floor(clampRemainingMs(deadline, localLockCapMs)))
+      : Math.max(0, Math.floor(localLockCapMs));
     const previousBusyTimeout = this.sqlite.pragma('busy_timeout', { simple: true }) as number;
 
     this.active = true;
-    let handlerStarted = false;
-    let decided = false;
-    let committing = false;
     try {
       this.sqlite.pragma(`busy_timeout = ${busyTimeoutMs}`);
-      try {
-        this.sqlite.exec('BEGIN IMMEDIATE');
-      } catch (lockError) {
-        const afterLockFailWord = readDecisionWord(cell);
-        if (
-          afterLockFailWord.generation === cell.generation &&
-          afterLockFailWord.state === 'REVOKED'
-        ) {
-          sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-          return {
-            stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-            reason: 'revoked',
-            provedNotStarted: true,
-          };
-        }
-        finalizePreDecidingNotCommitted();
-        const driverCode = controlStoreDriverFailure(lockError);
-        if (!hasRemainingTime(deadline)) {
-          return {
-            stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-            reason: 'expired',
-            provedNotStarted: true,
-            error: lockError,
-          };
-        }
-        if (typeof driverCode === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(driverCode)) {
-          return {
-            stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-            reason: 'busy-before-start',
-            provedNotStarted: true,
-            error: lockError,
-          };
-        }
-        if (isNoSpace(lockError)) {
-          return {
-            stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-            reason: 'no-space',
-            provedNotStarted: true,
-            error: new ControlStoreNoSpaceError(lockError),
-          };
-        }
-        return {
-          stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-          reason: 'error',
-          provedNotStarted: true,
-          error: lockError,
-        };
-      }
-
-      input.onCutpoint?.('after-lock-before-handler');
-
-      const afterLockWord = readDecisionWord(cell);
-      if (afterLockWord.generation !== cell.generation || afterLockWord.state === 'REVOKED') {
-        this.sqlite.exec('ROLLBACK');
-        if (afterLockWord.generation === cell.generation && afterLockWord.state === 'REVOKED') {
-          sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-        }
-        return {
-          stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-          reason: 'revoked',
-          provedNotStarted: true,
-        };
-      }
-      if (!hasRemainingTime(deadline)) {
-        this.sqlite.exec('ROLLBACK');
-        finalizePreDecidingNotCommitted();
-        return {
-          stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-          reason: 'expired',
-          provedNotStarted: true,
-        };
-      }
-
-      const changesBefore = input.isVerifiedNoWrite
-        ? (drizzle(this.sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
-          0)
-        : 0;
-      handlerStarted = true;
+      this.sqlite.exec('BEGIN IMMEDIATE');
       const result = apply(this.sqlite);
       this.assertSynchronous(result);
-
-      if (input.isVerifiedNoWrite?.(result)) {
-        const changesAfter =
-          drizzle(this.sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
-          0;
-        if (changesAfter === changesBefore) {
-          this.sqlite.exec('ROLLBACK');
-          finalizePreDecidingNotCommitted();
-          return {
-            stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-            value: result,
-            reason: 'no-write-verified',
-            provedNotStarted: false,
-          };
-        }
-      }
-
-      input.onCutpoint?.('before-deciding-cas');
-
-      const decision = tryWorkerDecide(cell);
-      if (!decision.won) {
-        this.sqlite.exec('ROLLBACK');
-        if (
-          decision.observed.generation === cell.generation &&
-          decision.observed.state === 'REVOKED'
-        ) {
-          sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-        }
-        return {
-          stageOutcome: { stage, disposition: 'proved-not-committed', originalKey },
-          reason: 'revoked',
-          provedNotStarted: false,
-        };
-      }
-      decided = true;
-
-      // Recheck monotonic clock and still-revocable authority AFTER winning DECIDING and BEFORE COMMIT (D1-W4).
-      if (!hasRemainingTime(deadline)) {
-        this.sqlite.exec('ROLLBACK');
-        const rolledBack = !this.sqlite.inTransaction;
-        sealDecisionFinal(cell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
-        return {
-          stageOutcome: {
-            stage,
-            disposition: rolledBack ? 'proved-not-committed' : 'unknown',
-            originalKey,
-          },
-          reason: 'expired',
-          provedNotStarted: false,
-        };
-      }
-      if (recheckStillRevocableAuthority && !recheckStillRevocableAuthority()) {
-        this.sqlite.exec('ROLLBACK');
-        const rolledBack = !this.sqlite.inTransaction;
-        sealDecisionFinal(cell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
-        return {
-          stageOutcome: {
-            stage,
-            disposition: rolledBack ? 'proved-not-committed' : 'unknown',
-            originalKey,
-          },
-          reason: 'authority-revoked',
-          provedNotStarted: false,
-        };
-      }
-
-      input.onCutpoint?.('after-deciding-before-commit');
-
-      // D1-W4 final clock check right before COMMIT (also covers deadline expiry while paused at after-deciding-before-commit).
-      if (!hasRemainingTime(deadline)) {
-        this.sqlite.exec('ROLLBACK');
-        const rolledBack = !this.sqlite.inTransaction;
-        sealDecisionFinal(cell, 'DECIDING', rolledBack ? 'NOT_COMMITTED' : 'UNKNOWN');
-        return {
-          stageOutcome: {
-            stage,
-            disposition: rolledBack ? 'proved-not-committed' : 'unknown',
-            originalKey,
-          },
-          reason: 'expired',
-          provedNotStarted: false,
-        };
-      }
-
-      // COMMIT can apply even when acknowledgement fails; retain conservative age first.
       this.uncheckpointedSince ??= performance.now();
-      committing = true;
       const enteredCommit = performance.now();
       this.sqlite.exec('COMMIT');
       this.successfulCommitMs = performance.now() - enteredCommit;
-      sealDecisionFinal(cell, 'DECIDING', 'COMMITTED');
-      return {
-        stageOutcome: { stage, disposition: 'committed', originalKey },
-        value: result,
-        reason: 'committed',
-        provedNotStarted: false,
-      };
+      return result;
     } catch (error) {
-      let rolledBack = !committing && !this.sqlite.inTransaction;
       if (this.sqlite.inTransaction) {
         try {
           this.sqlite.exec('ROLLBACK');
-          rolledBack = !this.sqlite.inTransaction;
         } catch {
-          rolledBack = false;
+          // Preserve original failure if rollback also throws.
         }
       }
-      if (decided) {
-        const finalDisposition =
-          rolledBack && isNoSpace(error) ? 'proved-not-committed' : 'unknown';
-        sealDecisionFinal(
-          cell,
-          'DECIDING',
-          finalDisposition === 'unknown' ? 'UNKNOWN' : 'NOT_COMMITTED'
-        );
-        return {
-          stageOutcome: { stage, disposition: finalDisposition, originalKey },
-          reason: isNoSpace(error) && rolledBack ? 'no-space' : 'error',
-          provedNotStarted: false,
-          error: isNoSpace(error) && rolledBack ? new ControlStoreNoSpaceError(error) : error,
-        };
+      if (isNoSpace(error)) {
+        throw new ControlStoreNoSpaceError(error);
       }
-      if (rolledBack) {
-        finalizePreDecidingNotCommitted();
+      const driverCode = controlStoreDriverFailure(error);
+      if (typeof driverCode === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(driverCode)) {
+        throw new ControlStoreBusyError();
       }
-      return {
-        stageOutcome: {
-          stage,
-          disposition: rolledBack ? 'proved-not-committed' : 'unknown',
-          originalKey,
-        },
-        reason: isNoSpace(error) && rolledBack ? 'no-space' : 'error',
-        provedNotStarted: !handlerStarted && rolledBack,
-        error: isNoSpace(error) && rolledBack ? new ControlStoreNoSpaceError(error) : error,
-      };
+      throw error;
     } finally {
       if (this.sqlite.open) {
         try {
           this.sqlite.pragma(`busy_timeout = ${previousBusyTimeout}`);
         } catch {
-          // Restore best-effort if handle was poisoned/closed during commit failure.
+          // Ignore if handle closed during error handling.
         }
       }
       this.active = false;
@@ -508,13 +201,7 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
   }
 
   /**
-   * Reads one bounded page without retaining a transaction across caller waits.
-   *
-   * The caller must bound SQL work and result size; JavaScript cannot preempt a
-   * synchronous query. Over-budget pages fail rather than return a usable cursor.
-   *
-   * @param select Bounded synchronous query; writes are disabled for this callback.
-   * @returns Materialized page after its read transaction has ended.
+   * Executes one bounded synchronous read transaction with `query_only = ON`.
    */
   read<T>(select: (sqlite: Database.Database) => T): T {
     this.assertIdle();
@@ -538,14 +225,7 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
     }
   }
 
-  /**
-   * Makes bounded checkpoint progress; a pinned reader never causes a busy wait.
-   *
-   * Truncation follows complete PASSIVE progress, with zero busy timeout for the
-   * possible reader race. A failed/blocked truncation retains pressure and bytes.
-   *
-   * @returns Actual progress and remaining pressure for admission/diagnosis.
-   */
+  /** Makes bounded checkpoint progress without busy-waiting on pinned readers. */
   checkpoint(): ControlCheckpoint {
     this.assertIdle();
     const progress = (
@@ -567,11 +247,7 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
     return { ...progress, ...this.pressure() };
   }
 
-  /**
-   * Reclaims at most 64 freelist pages and attempts the deletion checkpoint.
-   *
-   * @returns True only when no freelist pages or WAL bytes remain; blocked work is retryable.
-   */
+  /** Reclaims at most 64 freelist pages and attempts a deletion checkpoint. */
   reclaim(): boolean {
     this.assertIdle();
     if (this.checkpoint().walBytes !== 0) return false;
@@ -581,19 +257,15 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
     return pressure.walBytes === 0 && this.sqlite.pragma('freelist_count', { simple: true }) === 0;
   }
 
-  /** Rejects nesting so one transition cannot acknowledge an enclosing uncommitted write. */
   private assertIdle(): void {
     if (this.active || this.sqlite.inTransaction) {
       throw new Error('Control database operation cannot nest an existing transaction.');
     }
   }
 
-  /** Refuses accidental async callbacks before committing their synchronous prefix. */
   private assertSynchronous(value: unknown): void {
     if (value !== null && typeof value === 'object' && 'then' in value) {
       throw new Error('Control database callbacks must be synchronous.');
     }
   }
 }
-
-export type { DatabasePort } from './control-store-worker-client.js';

@@ -28,11 +28,11 @@ import {
   ensureLayoutDirectory,
   readLayoutDirectory,
   syncCanonicalDirectory,
+  writeCanonicalFileAtomic,
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
-import { writeFileAtomic } from './canonical-write-capacity.js';
 import {
   ServerOwnerAdmissionError,
   SPLIT_STORAGE_JOURNALS,
@@ -616,7 +616,15 @@ function writeBootLayoutMarker(markerPath: string): void {
     layoutVersion: DATA_ROOT_LAYOUT_VERSION,
     deploymentId: createDataRootDeploymentId(),
   };
-  writeFileAtomic(markerPath, `${JSON.stringify(marker, null, 2)}\n`, {});
+  const text = `${JSON.stringify(marker, null, 2)}\n`;
+  writeCanonicalFileAtomic(
+    markerPath,
+    text,
+    Buffer.byteLength(text),
+    undefined,
+    undefined,
+    'replace'
+  );
 }
 
 /**

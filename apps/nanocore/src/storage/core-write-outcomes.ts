@@ -1,5 +1,19 @@
-import type { CommandFinalAck, StageCommitOutcome } from './core-write-decision-word.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+
+/** Stage outcome shape preserved for route outcome classification. */
+export interface StageCommitOutcome {
+  readonly stage: string;
+  readonly disposition: 'committed' | 'proved-not-committed' | 'unknown';
+  readonly originalKey: CoreWriteOriginalKey;
+}
+
+/** Minimal acknowledgement evidence shape used by classified failure mappers. */
+export interface CommandFinalAck {
+  readonly decisionState: 'COMMITTED' | 'NOT_COMMITTED' | 'UNKNOWN';
+  readonly productWritten: boolean | 'unknown';
+  readonly auditWritten: boolean | 'unknown';
+  readonly stages: readonly StageCommitOutcome[];
+}
 
 /** Closed three-way outcome classification owned by the Database classifier (W9, D1-W9, F258). */
 export type CoreWriteOutcomeClass = 'temporary' | 'refused' | 'unknown';

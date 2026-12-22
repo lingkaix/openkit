@@ -1,4 +1,16 @@
-import type { CommitOutcome, CoreOwnerModuleId, OriginalKeyReadback } from '@openkit/protocol';
+import {
+  type CommitOutcome,
+  type CoreObjectContract,
+  type CoreObjectName,
+  type CoreOwnerModuleId,
+  type LifecycleEdgeId,
+  type LifecycleVersionEvidence,
+  type OriginalKeyReadback,
+  type VerifiedLifecycleGate,
+  verifyLifecycleGate,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -381,4 +393,162 @@ export function runSingleFileTransaction<TEvidence, TResult>(
     return run();
   }
   return sqlite.transaction(run)[mode]();
+}
+
+/**
+ * Facts supplied by an object owner to execute one lifecycle edge through the single
+ * table-driven runner over `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`).
+ */
+export interface LifecycleTransitionSpec<TRow, TOutput> {
+  readonly object: CoreObjectName;
+  readonly ownerModule: CoreOwnerModuleId;
+  readonly edgeId: LifecycleEdgeId;
+  readonly originalKey: string;
+  readonly requestId?: string | null | undefined;
+  readonly nextState: string;
+  readonly load: (sqlite: Database.Database) => {
+    readonly row: TRow;
+    readonly currentState: string;
+    readonly versionEvidence: LifecycleVersionEvidence;
+  };
+  readonly authorize: (sqlite: Database.Database, row: TRow) => boolean;
+  readonly apply: (sqlite: Database.Database, row: TRow, gate: VerifiedLifecycleGate) => TOutput;
+  readonly intent?: ((row: TRow, output: TOutput) => Readonly<Record<string, unknown>>) | undefined;
+  readonly audit?: ((sqlite: Database.Database, row: TRow, output: TOutput) => void) | undefined;
+  readonly committedAt?: string | undefined;
+  readonly recordOriginalCommit?: boolean | undefined;
+}
+
+/** Facts supplied by an object owner for initial object creation or non-edge fact writes. */
+export interface ObjectFactWriteSpec<TOutput> {
+  readonly object: CoreObjectName;
+  readonly ownerModule: CoreOwnerModuleId;
+  readonly originalKey: string;
+  readonly requestId?: string | null | undefined;
+  readonly committedState: string;
+  readonly load: (sqlite: Database.Database) => {
+    readonly versionEvidence: LifecycleVersionEvidence;
+    readonly liveAuthority: boolean;
+  };
+  readonly apply: (sqlite: Database.Database, contract: CoreObjectContract) => TOutput;
+  readonly intent?: ((output: TOutput) => Readonly<Record<string, unknown>>) | undefined;
+  readonly audit?: ((sqlite: Database.Database, output: TOutput) => void) | undefined;
+  readonly committedAt?: string | undefined;
+  readonly recordOriginalCommit?: boolean | undefined;
+}
+
+function hasLifecycleOriginalCommitsTable(sqlite: Database.Database): boolean {
+  return (
+    sqlite
+      .prepare(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
+      )
+      .get() !== undefined
+  );
+}
+
+function writeLifecycleOriginalCommitInTx(
+  sqlite: Database.Database,
+  input: DurableOriginalCommitInput
+): void {
+  if (!hasLifecycleOriginalCommitsTable(sqlite)) return;
+  const intentJson = JSON.stringify(input.intent);
+  const receiptDigest = input.receiptDigest ?? sha256CanonicalJson(input.intent);
+  sqlite
+    .prepare(
+      `INSERT INTO lifecycle_original_commits (
+         original_key, owner_module, object_name, edge_id, request_id,
+         committed_state, intent_json, receipt_digest, committed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      input.originalKey,
+      input.ownerModule,
+      input.objectName,
+      input.edgeId ?? null,
+      input.requestId ?? null,
+      input.committedState,
+      intentJson,
+      receiptDigest,
+      input.committedAt
+    );
+}
+
+/**
+ * Single table-driven lifecycle transition runner (CLEAN-BASE-1222 one shape).
+ *
+ * Every lifecycle edge across the 19 Core objects executes through this runner inside the active
+ * single-file SQLite transaction: load current row/state/version -> check live authority ->
+ * verify against `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`) -> apply domain
+ * update -> record durable original commit and optional audit in the same transaction.
+ */
+export function runLifecycleTransition<TRow, TOutput>(
+  sqlite: Database.Database,
+  spec: LifecycleTransitionSpec<TRow, TOutput>
+): { readonly gate: VerifiedLifecycleGate; readonly output: TOutput } {
+  const loaded = spec.load(sqlite);
+  const liveAuthority = spec.authorize(sqlite, loaded.row);
+  const gate = verifyLifecycleGate({
+    ownerModule: spec.ownerModule,
+    object: spec.object,
+    edgeId: spec.edgeId,
+    originalKey: spec.originalKey,
+    currentState: loaded.currentState,
+    nextState: spec.nextState,
+    versionEvidence: loaded.versionEvidence,
+    liveAuthority,
+  });
+  const output = spec.apply(sqlite, loaded.row, gate);
+  if (spec.recordOriginalCommit !== false) {
+    const intent = spec.intent
+      ? spec.intent(loaded.row, output)
+      : { object: spec.object, edgeId: spec.edgeId, nextState: spec.nextState };
+    writeLifecycleOriginalCommitInTx(sqlite, {
+      originalKey: spec.originalKey,
+      ownerModule: spec.ownerModule,
+      objectName: spec.object,
+      edgeId: spec.edgeId,
+      requestId: spec.requestId ?? null,
+      committedState: spec.nextState,
+      intent,
+      committedAt: spec.committedAt ?? new Date().toISOString(),
+    });
+  }
+  spec.audit?.(sqlite, loaded.row, output);
+  return { gate, output };
+}
+
+/**
+ * Single object-fact creation/mutation runner backed by `verifyObjectFactGate`.
+ */
+export function runObjectFactWrite<TOutput>(
+  sqlite: Database.Database,
+  spec: ObjectFactWriteSpec<TOutput>
+): { readonly contract: CoreObjectContract; readonly output: TOutput } {
+  const loaded = spec.load(sqlite);
+  const contract = verifyObjectFactGate({
+    ownerModule: spec.ownerModule,
+    object: spec.object,
+    originalKey: spec.originalKey,
+    versionEvidence: loaded.versionEvidence,
+    liveAuthority: loaded.liveAuthority,
+  });
+  const output = spec.apply(sqlite, contract);
+  if (spec.recordOriginalCommit !== false) {
+    const intent = spec.intent
+      ? spec.intent(output)
+      : { object: spec.object, state: spec.committedState };
+    writeLifecycleOriginalCommitInTx(sqlite, {
+      originalKey: spec.originalKey,
+      ownerModule: spec.ownerModule,
+      objectName: spec.object,
+      edgeId: null,
+      requestId: spec.requestId ?? null,
+      committedState: spec.committedState,
+      intent,
+      committedAt: spec.committedAt ?? new Date().toISOString(),
+    });
+  }
+  spec.audit?.(sqlite, output);
+  return { contract, output };
 }

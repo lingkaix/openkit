@@ -123,30 +123,15 @@ async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImp
  * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
  */
 export async function buildControlStoreWorker(
-  outfile = join(storageOutput, 'control-store-worker.bundle.mjs')
+  outfile = join(storageOutput, 'storage-worker.bundle.mjs')
 ) {
   return buildNativeWorkerBundle({
-    entryPoint: 'src/storage/control-store-worker.ts',
+    entryPoint: 'src/storage/storage-worker.ts',
     outfile,
     allowPdfDynamicImport: true,
   });
 }
 
-/**
- * Builds the shipped off-Main bounded WAL snapshot read worker bundle.
- *
- * @param {string} [outfile] Destination in a dist/storage-shaped directory.
- * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
- */
-export async function buildCoreWriteReadWorker(
-  outfile = join(storageOutput, 'core-write-c2a-read-worker.bundle.mjs')
-) {
-  return buildNativeWorkerBundle({
-    entryPoint: 'src/storage/core-write-c2a-read-worker-entry.ts',
-    outfile,
-  });
-}
-
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  await Promise.all([buildControlStoreWorker(), buildCoreWriteReadWorker()]);
+  await buildControlStoreWorker();
 }
