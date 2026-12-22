@@ -20,29 +20,34 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import type { CoreWriteClassifiedOutcome, HostTenureBinding } from '../storage/core-write-ports.js';
+import type { CoreWriteClassifiedOutcome } from '../storage/core-write-outcomes.js';
 import {
   type AbsoluteMonotonicDeadline,
-  attachClassifiedWriteInputDigest,
+  deadlineFromTimeoutMs,
+  remainingTimeMs,
+} from '../storage/core-write-time.js';
+import {
   type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,
   ControlNanoHostDesiredObjectsResultSchema,
-  deadlineFromTimeoutMs,
   doesRetainedExactStopCoverSandboxRequest,
-  freezeEntry,
-  freezePlainEntryValue,
   type HostExternalDesiredWant,
   NanoHostDesiredObjectsRefusal,
-  readClassifiedWriteInputDigest,
-  remainingTimeMs,
   type StoredHostDesiredSyncCoordinates,
   type StoredNanoHostDesiredObject,
-} from '../storage/core-write-ports.js';
+} from '../storage/nanohost-desired-objects-codecs.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   type RetirementInspectionIntent,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  attachClassifiedWriteInputDigest,
+  freezeEntry,
+  freezePlainEntryValue,
+  type HostTenureBinding,
+  readClassifiedWriteInputDigest,
+} from '../storage/nanohost-transport-utils.js';
 import type { CoreDb } from '../storage/vault-homes.js';
 
 import {
@@ -1476,7 +1481,7 @@ export function createNanoHostObjectExchange(
             : new Error('NanoHost object wait aborted.')
         );
       };
-      sharedUnsubscribe = deps.readNativeStorage()?.v2?.subscribeCoreCommits(reloadFromCore);
+      sharedUnsubscribe = deps.readNativeStorage()?.v2?.subscribeCoreCommits?.(reloadFromCore);
       if (waitSignal) {
         abortCleanup = addAbortListener(waitSignal, onAbort);
         if (waitSignal.aborted) {

@@ -1,6 +1,7 @@
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
 import { createHistoryModule } from './history.js';
+import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
 
 /**
@@ -13,6 +14,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   return [
     createIdentityModule(services),
     createHistoryModule(services),
+    createHostsModule(services),
     createEntryModule(services),
   ];
 }

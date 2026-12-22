@@ -1,17 +1,16 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
 import { randomUUID } from 'node:crypto';
-import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
-import {
-  deadlineFromTimeoutMs,
-  formatCloseOccurrenceKey,
-  freezeEntry,
-} from '../storage/core-write-ports.js';
-
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  type ExactCloseIdentity,
+  formatCloseOccurrenceKey,
+  freezeEntry,
+} from '../storage/nanohost-transport-utils.js';
 import type { Actor } from './identity.js';
 import { readFencingTarget, readFencingToken } from './nanohost-transport-helpers.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';

@@ -14,7 +14,7 @@ import {
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { currentSchedulerAdmissionWorkspaceAuthority } from '../policy/worker-lineage-authorizer.js';
 import {
   type CoreSchedulerQueueEntry,
   listQueuedSchedulerAdmissionEntries,

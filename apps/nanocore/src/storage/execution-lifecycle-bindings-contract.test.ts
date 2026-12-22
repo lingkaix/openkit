@@ -6,10 +6,14 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
+import { readFrozenSchedulerInputOffMain } from '../runtime/scheduler-dispatch-frozen-input.js';
+import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -19,6 +23,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
+import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import {
   getWorkerBackendSessionByPackageOffMain,
   listWorkerBackendSessionsOffMain,
@@ -33,6 +38,11 @@ import {
   readWorkerStorageBindingOffMain,
   wipeDeletedWorkspaceVolumesOffMain,
 } from './worker-storage-binding-storage-ops.js';
+import {
+  findWorkspaceWorkInputRefOffMain,
+  readWorkspaceWorkInputOffMain,
+  stageWorkspaceWorkInputOffMain,
+} from './workspace-work-inputs-storage-ops.js';
 
 const roots: string[] = [];
 
@@ -741,5 +751,149 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       observedAt: '2026-12-22T01:06:00.000Z',
     });
     expect(cleaned.state).toBe('cleaned');
+  });
+
+  it('stages, replays idempotently, conflicts fail-closed, and reads frozen workspace_work_inputs off-Main', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    try {
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const scope = { workspaceId: fixture.workspaceId, threadId, turnId };
+
+      const stagedRef = await stageSchedulerStartInput(
+        fixture.dataRoot,
+        scope,
+        'req_work_input_1',
+        'Run the verification suite.'
+      );
+      // Identical replay succeeds idempotently.
+      const replayedRef = await stageSchedulerStartInput(
+        fixture.dataRoot,
+        scope,
+        'req_work_input_1',
+        'Run the verification suite.'
+      );
+      expect(replayedRef).toEqual(stagedRef);
+
+      // Changed text on the same inputId fails closed with work_input_conflict (409).
+      await expect(
+        stageSchedulerStartInput(fixture.dataRoot, scope, 'req_work_input_1', 'Different text.')
+      ).rejects.toMatchObject({ code: 'work_input_conflict', status: 409 });
+
+      const loaded = await readWorkspaceWorkInputOffMain(fixture.dataRoot, scope, stagedRef);
+      expect(loaded?.text).toBe('Run the verification suite.');
+      expect(loaded?.originalInvocationId).toBe('req_work_input_1');
+
+      const found = await findWorkspaceWorkInputRefOffMain(fixture.dataRoot, scope, {
+        inputId: stagedRef.inputId,
+        originalInvocationId: 'req_work_input_1',
+      });
+      expect(found).toEqual(stagedRef);
+
+      // Frozen manifest + member read off-Main returns ordered verified members.
+      const memberRef = await stageWorkspaceWorkInputOffMain(fixture.dataRoot, {
+        ...scope,
+        originalInvocationId: turnId,
+        input: {
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          inputId: 'inp_member_1',
+          digest: stagedRef.digest,
+        },
+        text: 'Run the verification suite.',
+      });
+      const manifestJson = JSON.stringify([
+        { inputId: memberRef.inputId, digest: memberRef.digest },
+      ]);
+      const { sha256Hex } = await import('@openkit/protocol/digest');
+      const manifestRef = await stageWorkspaceWorkInputOffMain(fixture.dataRoot, {
+        ...scope,
+        originalInvocationId: turnId,
+        input: {
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          inputId: turnId,
+          digest: sha256Hex(manifestJson),
+        },
+        text: manifestJson,
+      });
+      const frozen = await readFrozenSchedulerInputOffMain(fixture.dataRoot, scope, manifestRef);
+      expect(frozen).toEqual([{ input: memberRef, text: 'Run the verification suite.' }]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('admits, denies, retries, and cancels scheduler queue entries off-Main through admitCoreScheduler', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    try {
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const queueEntryId = 'sqe_sched_1';
+      const inputRef = await stageSchedulerStartInput(
+        fixture.dataRoot,
+        { workspaceId: fixture.workspaceId, threadId, turnId },
+        'req_sched_1',
+        'Run scheduler contract check.'
+      );
+      const createDraft = {
+        mode: 'create' as const,
+        entry: {
+          backendId: 'openshell',
+          modelId: null,
+          profileRef: null,
+          queueEntryId,
+          requestId: 'req_sched_1',
+          requestedAgentId: 'agent_sched_1',
+          threadId,
+          turnId,
+          inputRef,
+          triggerActor: { kind: 'user' as const, id: userId },
+          serverAdminTokenId: null,
+          workspaceCwd: null,
+          workspaceId: fixture.workspaceId,
+          workspaceRoots: [],
+        },
+      };
+
+      const admitted = await admitCoreScheduler({ dataRoot: fixture.dataRoot }, createDraft);
+      expect(admitted.entry.status).toBe('queued');
+      expect(admitted.entry.queueEntryId).toBe(queueEntryId);
+
+      // Exact replay returns the same entry without creating a duplicate.
+      const replayed = await admitCoreScheduler({ dataRoot: fixture.dataRoot }, createDraft);
+      expect(replayed.entry.queueEntryId).toBe(queueEntryId);
+
+      // Deny -> retry -> cancel transitions commit cleanly off-Main via admitCoreScheduler.
+      const denied = await admitCoreScheduler(
+        { dataRoot: fixture.dataRoot },
+        {
+          mode: 'deny',
+          queueEntryId,
+          denialReason: 'authority-denied',
+        }
+      );
+      expect(denied.entry.status).toBe('denied');
+
+      const retried = await admitCoreScheduler(
+        { dataRoot: fixture.dataRoot },
+        { mode: 'retry', workspaceId: fixture.workspaceId, queueEntryId }
+      );
+      expect(retried.entry.status).toBe('queued');
+
+      const cancelled = await admitCoreScheduler(
+        { dataRoot: fixture.dataRoot },
+        { mode: 'cancel', workspaceId: fixture.workspaceId, queueEntryId }
+      );
+      expect(cancelled.entry.status).toBe('cancelled');
+
+      const remaining = await listWorkspaceSchedulerAdmissionsOffMain(fixture.dataRoot, {
+        workspaceId: fixture.workspaceId,
+        statuses: ['queued', 'denied'],
+      });
+      expect(remaining).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
   });
 });

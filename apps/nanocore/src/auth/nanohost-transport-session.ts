@@ -10,7 +10,10 @@
 import { randomUUID } from 'node:crypto';
 import { Http2ServerRequest } from 'node:http2';
 
-import type { HostTenureBinding, TargetPublicationBarrier } from '../storage/core-write-ports.js';
+import type {
+  HostTenureBinding,
+  TargetPublicationBarrier,
+} from '../storage/nanohost-transport-utils.js';
 import { createNanoHostSessionAuthorityExtensions } from './nanohost-transport-helpers.js';
 
 /** Role of one connection generation for a NanoHost identity. */

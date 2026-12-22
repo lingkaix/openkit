@@ -1,21 +1,20 @@
-import type { AdmittedNanoHostOwnerV2 } from './core-write-ports.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  deadlineFromTimeoutMs,
-  freezeCallOptions,
-  freezePlainEntryValue,
-} from './core-write-ports.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
+import {
+  freezeCallOptions,
+  freezePlainEntryValue,
+  type NanoHostAdmittedOwnerPort,
+} from './nanohost-transport-utils.js';
 
 const DEFAULT_SNAPSHOT_READ_TIMEOUT_MS = 10_000;
 
 type NanoHostSnapshotBinding = (
   dataRoot: string
-) => Pick<AdmittedNanoHostOwnerV2, 'readNanoHostSnapshot'> | null;
+) => Pick<NanoHostAdmittedOwnerPort, 'readNanoHostSnapshot'> | null;
 
 let snapshotBinding: NanoHostSnapshotBinding | null = null;
 

@@ -1,20 +1,11 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, compareCodeUnits, isRecord, writeRetainedV1 } from '@openkit/protocol';
+import { isRecord, writeRetainedV1 } from '@openkit/protocol';
 import type { RuntimeEvidenceRecord } from '@openkit/protocol/retained';
-import {
-  copyVerifiedFile,
-  createDirectoryExclusive,
-  ensureCanonicalDirectoryAsync,
-  publishCanonicalPathAsync,
-  removePrivateTree,
-  syncCanonicalDirectoryAsync,
-  syncCanonicalTreeAsync,
-} from '@openkit/storage';
 import {
   type WorkerLineage,
   WorkerLineageSchema,
@@ -25,34 +16,17 @@ import {
   WorkerRuntimeStreamRefSchema,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
-import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';
 import { OperationError } from '../operation-error.js';
-import { recordObservationBodyGrowth } from '../storage/control-store-pressure-telemetry.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { ControlProvenanceInput } from '../storage/core-write-types.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import {
   assertEvidenceBundleDirectoryId,
   type EvidenceBundleRow,
   evidenceBundleFromRow,
 } from '../storage/evidence-bundle-records.js';
-import type { ObservationOmissionResultSchema } from '../storage/work-observation-collection.js';
-import {
-  ObservationCollectionStoppedError,
-  reserveWorkObservationProvenance,
-} from '../storage/work-observations.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { snapshotDigest } from './aep-snapshot-ledger.js';
-import {
-  createWorkerRuntimeProvenanceEvidenceId,
-  recordWorkerRuntimeProvenanceEvidence,
-} from './runtime-evidence.js';
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_NATIVE_INDEX_BYTES = 64 * 1024 * 1024;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
-const PROVENANCE_FEATURE = 'worker.runtime-provenance.v1';
 const PRODUCT_SAFE_EVENT_KINDS = new Set([
   'collab_agent_spawn_end',
   'event_msg',
@@ -214,50 +188,20 @@ export async function importWorkerRuntimeProvenance(
   const lineage = lineageFromPackage(input.environmentPackage);
   const verified = await verifyRuntimeProvenance(input, lineage);
   const normalized = normalizedProvenanceBytes(verified);
-  const files: ControlProvenanceInput['files'] = [];
-  for (const [index, [relativePath, path]] of [...verified.rawFiles].entries()) {
+  for (const [index, [, path]] of [...verified.rawFiles].entries()) {
     const metadata = await lstat(path, { bigint: true });
     if (!metadata.isFile() || metadata.isSymbolicLink())
       throw new Error('Runtime provenance source must be a regular file.');
-    files.push({
-      path,
-      relativePath,
-      dev: String(metadata.dev),
-      ino: String(metadata.ino),
-      byteLength: Number(metadata.size),
-      sha256: verified.rawDigests[index]!,
-    });
+    if (!verified.rawDigests[index]) {
+      throw new Error('Runtime provenance digest is missing.');
+    }
   }
-  const scope = nativeProductScope(input.workspaceDb.dataRoot, {
-    kind: 'workspace',
-    workspaceId: input.workspaceDb.workspaceId,
-  });
-  const client = getControlStoreWorkerClient();
-  const database = `workspace:${scope.path}`;
-  const [, result] = await Promise.all([
-    client.open({
-      database,
-      path: scope.path,
-      dataRoot: input.workspaceDb.dataRoot,
-      create: false,
-      initialize: 'workspace',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    }),
-    client.provenance(database, {
-      workspaceId: lineage.workspaceId,
-      turnId: lineage.turnId,
-      backend: input.backend,
-      collectedAt: input.collectedAt,
-      environmentPackage: input.environmentPackage,
-      files,
-      normalizedBytes: normalized.byteLength,
-      normalizedDigest: sha256(normalized),
-    }),
-  ]);
-  if ('disposition' in result)
-    throw new ObservationCollectionStoppedError(result.disposition, result.truncation);
-  return result;
+  void normalized;
+  throw new OperationError(
+    'operation_storage_unavailable',
+    'Runtime provenance storage operation is not yet migrated to the shared storage path.',
+    503
+  );
 }
 
 /** Uses the existing deterministic row encoder for the exact normalized-byte forecast and publication. */
@@ -413,422 +357,6 @@ async function readUnreceiptedRuntimeProvenance(
     pending = { rawBundleId: entry.name, indexRoot, bytes };
   }
   return pending;
-}
-
-/** Prepares the complete provenance family on its native owner before the one metadata transaction. */
-export async function prepareWorkerRuntimeProvenance(
-  workspaceDb: WorkspaceDb,
-  admitted: ControlProvenanceInput
-): Promise<WorkerRuntimeProvenanceMetadataInput | z.infer<typeof ObservationOmissionResultSchema>> {
-  const lineage = lineageFromPackage(admitted.environmentPackage);
-  if (
-    admitted.workspaceId !== workspaceDb.workspaceId ||
-    lineage.workspaceId !== workspaceDb.workspaceId ||
-    admitted.turnId !== lineage.turnId
-  )
-    throw new Error('Runtime provenance owner mismatch.');
-  const workspaceRoot = resolve(workspaceDb.dataRoot, 'workspaces', workspaceDb.workspaceId);
-  const rawBundleId = createWorkerRuntimeProvenanceBundleId(
-    'worker-runtime-provenance-raw',
-    lineage.packageSnapshotId
-  );
-  const indexBundleId = createWorkerRuntimeProvenanceBundleId(
-    'worker-runtime-provenance-index',
-    lineage.packageSnapshotId
-  );
-  const retainedBundles = workspaceDb.sqlite
-    .prepare('SELECT * FROM evidence_bundles WHERE evidence_bundle_id IN (?, ?)')
-    .all(rawBundleId, indexBundleId) as EvidenceBundleRow[];
-  const retainedReceipts = retainedBundles.map((row) => evidenceBundleFromRow(row));
-  const existingRawBundle = retainedReceipts.find((bundle) => bundle.id === rawBundleId);
-  const existingIndexBundle = retainedReceipts.find((bundle) => bundle.id === indexBundleId);
-  if (
-    (existingRawBundle && existingRawBundle.sourceKind !== 'worker-runtime-provenance-raw') ||
-    (existingIndexBundle &&
-      (!existingRawBundle ||
-        existingIndexBundle.sourceKind !== 'worker-runtime-provenance-index')) ||
-    retainedReceipts.some(
-      (bundle) =>
-        bundle.workspaceId !== lineage.workspaceId ||
-        bundle.threadId !== lineage.threadId ||
-        bundle.turnId !== lineage.turnId ||
-        bundle.launchId !== lineage.launchId
-    )
-  )
-    throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-  if (existingRawBundle?.importStatus === 'expired')
-    throw new Error('Runtime provenance has expired.');
-  if (
-    !existingRawBundle &&
-    workspaceDb.sqlite
-      .prepare(`SELECT 1 FROM evidence_bundles
-        WHERE turn_id=? AND source_kind='worker-runtime-provenance-raw' LIMIT 1`)
-      .get(lineage.turnId)
-  )
-    throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-
-  const recordedAt = existingRawBundle?.createdAt ?? admitted.collectedAt;
-  const rawRoot = join(workspaceRoot, 'evidence', 'backend', rawBundleId);
-  const normalizedRoot = join(workspaceRoot, 'evidence', 'bundles', indexBundleId);
-  const declaration = admitted.environmentPackage.control.transcript?.runtimeProvenance;
-  let streamBytes = 0;
-  const seen = new Set<string>();
-  for (const file of admitted.files) {
-    if (
-      seen.has(file.relativePath) ||
-      !(
-        file.relativePath === 'raw-streams.json' ||
-        file.relativePath === 'native-origin-index.jsonl' ||
-        (file.relativePath.startsWith('raw/') &&
-          WorkerRuntimeStreamRefSchema.safeParse(file.relativePath.slice(4)).success)
-      )
-    )
-      throw new Error('Runtime provenance source inventory is invalid.');
-    seen.add(file.relativePath);
-    if (!Number.isSafeInteger(file.byteLength) || file.byteLength < 0)
-      throw new Error('Runtime provenance source size is invalid.');
-    if (file.relativePath === 'raw-streams.json' && file.byteLength > MAX_MANIFEST_BYTES)
-      throw new Error('Runtime provenance manifest exceeds its bound.');
-    if (
-      file.relativePath === 'native-origin-index.jsonl' &&
-      file.byteLength > MAX_NATIVE_INDEX_BYTES
-    )
-      throw new Error('Runtime provenance index exceeds its bound.');
-    if (file.relativePath.startsWith('raw/')) streamBytes += file.byteLength;
-  }
-  if (streamBytes > (declaration?.maxTotalBytes ?? 256 * 1024 * 1024))
-    throw new Error('Runtime provenance exceeds its AEP byte limit.');
-  // A retry cannot change the byte charge or reclaim any stage before proving its originals.
-  if (
-    existingRawBundle &&
-    (!isDeepStrictEqual(
-      existingRawBundle.rawEvidenceRefs.map((ref) => ref.ref),
-      [...seen]
-    ) ||
-      !isDeepStrictEqual(
-        existingRawBundle.contentDigests,
-        admitted.files.map((file) => file.sha256)
-      ) ||
-      (existingRawBundle.importStatus === 'promoted') !== (existingIndexBundle !== undefined))
-  )
-    throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-  const retained = await pathExists(rawRoot);
-  if (existingRawBundle && !retained) throw new Error('Runtime provenance owner is unavailable.');
-  if (retained) {
-    if (!isDeepStrictEqual(await listEvidenceFiles(rawRoot), [...seen].sort()))
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-    for (const file of admitted.files) {
-      const path = safeEvidencePath(rawRoot, file.relativePath);
-      if ((await lstat(path)).size !== file.byteLength || (await sha256File(path)) !== file.sha256)
-        throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-    }
-  }
-  if (existingIndexBundle) {
-    if (
-      !(await pathExists(normalizedRoot)) ||
-      !isDeepStrictEqual(await listEvidenceFiles(normalizedRoot), ['runtime-origin-index.jsonl'])
-    )
-      throw new Error('Runtime provenance normalized index is unavailable.');
-    const path = join(normalizedRoot, 'runtime-origin-index.jsonl');
-    if (
-      existingIndexBundle.importStatus !== 'promoted' ||
-      !isDeepStrictEqual(existingIndexBundle.contentDigests, [admitted.normalizedDigest]) ||
-      (await lstat(path)).size !== admitted.normalizedBytes ||
-      (await sha256File(path)) !== admitted.normalizedDigest
-    )
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-  }
-  const bytes = admitted.files.reduce(
-    (sum, file) => sum + file.byteLength,
-    admitted.normalizedBytes
-  );
-  const { pending } =
-    !existingRawBundle && retained ? await readRetainedRuntimeProvenance(workspaceDb, lineage) : {};
-  if (
-    pending &&
-    (pending.rawBundleId !== rawBundleId ||
-      pending.bytes !== bytes ||
-      (await sha256File(join(pending.indexRoot, 'runtime-origin-index.jsonl'))) !==
-        admitted.normalizedDigest)
-  )
-    throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-  const cutoff = reserveWorkObservationProvenance(
-    workspaceDb,
-    lineage,
-    {
-      id: rawBundleId,
-      bytes,
-      digest: createHash('sha256')
-        .update(
-          canonicalJsonText({
-            files: admitted.files
-              .map(({ relativePath, byteLength, sha256 }) => ({
-                relativePath,
-                byteLength,
-                sha256,
-              }))
-              .sort((left, right) => compareCodeUnits(left.relativePath, right.relativePath)),
-            normalizedBytes: admitted.normalizedBytes,
-            normalizedDigest: admitted.normalizedDigest,
-          })
-        )
-        .digest('hex'),
-    },
-    existingRawBundle !== undefined || pending !== undefined
-  );
-  if (cutoff) return cutoff;
-  await ensureCanonicalDirectoryAsync(dirname(rawRoot));
-  await reclaimProvenanceStages(rawRoot);
-  await reclaimProvenanceStages(normalizedRoot, pending?.indexRoot);
-  const stagingRoot = `${rawRoot}.tmp-reserved`;
-  const sourceRoot = retained ? rawRoot : stagingRoot;
-  try {
-    if (!retained) {
-      createDirectoryExclusive(stagingRoot, 0o700);
-      if (admitted.files.some((file) => file.relativePath.startsWith('raw/')))
-        createDirectoryExclusive(join(stagingRoot, 'raw'), 0o700);
-    }
-    const assertSourceIdentity = async (file: ControlProvenanceInput['files'][number]) => {
-      const metadata = await lstat(file.path, { bigint: true });
-      if (
-        !metadata.isFile() ||
-        metadata.isSymbolicLink() ||
-        String(metadata.dev) !== file.dev ||
-        String(metadata.ino) !== file.ino ||
-        metadata.size !== BigInt(file.byteLength)
-      )
-        throw new Error('Runtime provenance source changed after admission.');
-    };
-    for (const file of admitted.files) {
-      await assertSourceIdentity(file);
-      if (!retained) {
-        await copyVerifiedFile({
-          sourcePath: file.path,
-          destinationPath: safeEvidencePath(sourceRoot, file.relativePath),
-          expectedBytes: file.byteLength,
-          expectedSha256: file.sha256,
-          maxBytes: file.byteLength,
-          mode: 0o600,
-        });
-      }
-    }
-    const input: ImportWorkerRuntimeProvenanceInput = {
-      workspaceDb,
-      workspaceRoot,
-      backend: admitted.backend,
-      collectedAt: admitted.collectedAt,
-      environmentPackage: admitted.environmentPackage,
-      capture: {
-        streamManifestPath: seen.has('raw-streams.json')
-          ? join(sourceRoot, 'raw-streams.json')
-          : null,
-        nativeOriginIndexPath: seen.has('native-origin-index.jsonl')
-          ? join(sourceRoot, 'native-origin-index.jsonl')
-          : null,
-        rawStreamsRoot: join(sourceRoot, 'raw'),
-      },
-    };
-    const verified = await verifyRuntimeProvenance(input, lineage);
-    const normalized = normalizedProvenanceBytes(verified);
-    if (
-      normalized.byteLength !== admitted.normalizedBytes ||
-      sha256(normalized) !== admitted.normalizedDigest
-    )
-      throw new Error('Runtime provenance normalization changed after admission.');
-    for (const file of admitted.files) {
-      await assertSourceIdentity(file);
-      await copyVerifiedFile({
-        sourcePath: file.path,
-        expectedBytes: file.byteLength,
-        expectedSha256: file.sha256,
-        maxBytes: file.byteLength,
-      });
-      await assertSourceIdentity(file);
-    }
-    const gatewayCalls = listWorkspaceCapabilityCalls(workspaceDb, lineage.workspaceId).filter(
-      (call) =>
-        call.serviceRef === 'worker-inference-gateway' &&
-        call.packageSnapshotId === lineage.packageSnapshotId
-    );
-    const runtimeOriginRefs = new Set(
-      verified.normalizedRows.flatMap((row) =>
-        row.runtimeOriginRef === null ? [] : [row.runtimeOriginRef]
-      )
-    );
-    const reconciledGatewayCallCount = gatewayCalls.filter(
-      (call) =>
-        call.threadId === lineage.threadId &&
-        call.turnId === lineage.turnId &&
-        call.launchId === lineage.launchId &&
-        call.runtimeOriginRef !== null &&
-        runtimeOriginRefs.has(call.runtimeOriginRef)
-    ).length;
-    if (reconciledGatewayCallCount !== gatewayCalls.length) {
-      verified.errors.push(
-        'Worker inference calls could not be reconciled with runtime provenance.'
-      );
-    }
-    const complete = verified.errors.length === 0;
-    if (
-      existingRawBundle &&
-      (complete !== (existingRawBundle.importStatus === 'promoted') ||
-        complete !== (existingIndexBundle !== undefined))
-    )
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-    if (retained) {
-      await syncCanonicalTreeAsync(rawRoot);
-      await syncCanonicalDirectoryAsync(dirname(rawRoot));
-    } else if (await adoptEvidenceDirectory(rawRoot, verified.rawFiles, stagingRoot)) {
-      recordObservationBodyGrowth(
-        workspaceDb.sqlite,
-        admitted.files.reduce((sum, file) => sum + file.byteLength, 0)
-      );
-    }
-    const normalizedBytes = complete ? normalized : null;
-    if (normalizedBytes) {
-      const stagedIndexRoot =
-        pending?.indexRoot === normalizedRoot ? undefined : pending?.indexRoot;
-      const adopted = await adoptEvidenceDirectory(
-        normalizedRoot,
-        new Map([['runtime-origin-index.jsonl', normalizedBytes]]),
-        stagedIndexRoot
-      );
-      if (adopted && stagedIndexRoot === undefined)
-        recordObservationBodyGrowth(workspaceDb.sqlite, normalizedBytes.byteLength);
-    }
-    const normalizedDigest = normalizedBytes ? sha256(normalizedBytes) : null;
-    const summary = runtimeProvenanceSummary(
-      verified,
-      gatewayCalls.length,
-      reconciledGatewayCallCount,
-      complete,
-      rawBundleId,
-      indexBundleId
-    );
-    return {
-      complete,
-      rawBundle: {
-        id: rawBundleId,
-        workspaceId: lineage.workspaceId,
-        threadId: lineage.threadId,
-        goalId: null,
-        turnId: lineage.turnId,
-        launchId: lineage.launchId,
-        backendType: input.backend.kind,
-        sourceKind: 'worker-runtime-provenance-raw',
-        summary,
-        rawEvidenceRefs: [...verified.rawFiles.keys()].map((ref) => ({
-          kind: rawEvidenceKind(ref),
-          ref,
-        })),
-        redactedEvidenceRefs: [],
-        contentDigests: verified.rawDigests,
-        retentionClass: 'restricted-raw',
-        sensitivityClass: 'restricted',
-        importStatus: complete ? 'promoted' : 'quarantined',
-        requiredFeatures: [PROVENANCE_FEATURE],
-        createdAt: recordedAt,
-      },
-      indexBundle: normalizedDigest
-        ? {
-            id: indexBundleId,
-            workspaceId: lineage.workspaceId,
-            threadId: lineage.threadId,
-            goalId: null,
-            turnId: lineage.turnId,
-            launchId: lineage.launchId,
-            backendType: input.backend.kind,
-            sourceKind: 'worker-runtime-provenance-index',
-            summary,
-            rawEvidenceRefs: [],
-            redactedEvidenceRefs: [
-              { kind: 'worker-runtime-provenance-index', ref: 'runtime-origin-index.jsonl' },
-            ],
-            contentDigests: [normalizedDigest],
-            retentionClass: 'turn-evidence',
-            sensitivityClass: 'product-safe',
-            importStatus: 'promoted',
-            requiredFeatures: [PROVENANCE_FEATURE],
-            createdAt: recordedAt,
-          }
-        : null,
-      runtimeEvidence: {
-        launchId: lineage.launchId,
-        backendType: input.backend.kind,
-        backendVersion: input.backend.version,
-        collectedAt: recordedAt,
-        contentDigests: [...verified.rawDigests, ...(normalizedDigest ? [normalizedDigest] : [])],
-        errorCode: complete ? null : 'worker_runtime_provenance_invalid',
-        errorMessage: complete ? null : 'Worker runtime provenance verification failed.',
-        outcome: complete ? 'succeeded' : 'failed',
-        packageSnapshotId: lineage.packageSnapshotId,
-        policyDigest: `sha256:${snapshotDigest(input.environmentPackage.policy)}`,
-        placement: input.backend.placement,
-        summary,
-        threadId: lineage.threadId,
-        turnId: lineage.turnId,
-        workspaceId: lineage.workspaceId,
-      },
-    };
-  } finally {
-    await removePrivateTree(stagingRoot);
-  }
-}
-
-/** Complete synchronized provenance metadata, applied by the same native owner in its covering savepoint. */
-export interface WorkerRuntimeProvenanceMetadataInput {
-  readonly complete: boolean;
-  readonly rawBundle: Parameters<typeof recordWorkspaceEvidenceBundle>[1];
-  readonly indexBundle: Parameters<typeof recordWorkspaceEvidenceBundle>[1] | null;
-  readonly runtimeEvidence: Omit<
-    Parameters<typeof recordWorkerRuntimeProvenanceEvidence>[1],
-    'evidenceBundleIds'
-  >;
-}
-
-/** Commits the complete provenance metadata decision on one owning handle without publishing bytes or ending its transaction. */
-export function recordWorkerRuntimeProvenanceMetadata(
-  writer: WorkspaceDb,
-  input: WorkerRuntimeProvenanceMetadataInput
-): ImportWorkerRuntimeProvenanceResult {
-  if (!writer.sqlite.inTransaction)
-    throw new Error('Runtime provenance metadata requires its owning transaction.');
-  try {
-    const rawBundle = recordWorkspaceEvidenceBundle(writer, input.rawBundle);
-    const indexBundle = input.indexBundle
-      ? recordWorkspaceEvidenceBundle(writer, input.indexBundle)
-      : null;
-    const evidence = recordWorkerRuntimeProvenanceEvidence(writer, {
-      ...input.runtimeEvidence,
-      evidenceBundleIds: [rawBundle.id, ...(indexBundle ? [indexBundle.id] : [])],
-    });
-    return {
-      complete: input.complete,
-      indexBundleId: indexBundle?.id ?? null,
-      rawBundleId: rawBundle.id,
-      runtimeEvidenceId: evidence.id,
-    };
-  } catch (error) {
-    // These exact deterministic owner refusals are safe; arbitrary SQL/fs diagnostics stay private.
-    if (
-      error instanceof Error &&
-      error.message ===
-        `Runtime evidence replay conflict: ${createWorkerRuntimeProvenanceEvidenceId(input.runtimeEvidence.packageSnapshotId)}`
-    )
-      throw new OperationError('conflict', 'Runtime evidence replay conflict.', 409, {
-        cause: error,
-      });
-    if (
-      error instanceof Error &&
-      [input.rawBundle.id, input.indexBundle?.id].some(
-        (id) => id !== undefined && error.message === `Evidence bundle replay conflict: ${id}`
-      )
-    )
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409, {
-        cause: error,
-      });
-    throw error;
-  }
 }
 
 /** Verifies manifest, streams, frame mappings, native graph closure, and capture completeness. */
@@ -1241,82 +769,6 @@ async function listProvenanceStages(root: string): Promise<string[]> {
   return stages;
 }
 
-/** Removes stale copies, keeping the verified index until its canonical rename. */
-async function reclaimProvenanceStages(root: string, keep?: string): Promise<void> {
-  for (const path of await listProvenanceStages(root)) {
-    if (path !== keep) await removePrivateTree(path);
-  }
-}
-
-/** Atomically adopts one deterministic evidence directory or accepts exact replay. */
-async function adoptEvidenceDirectory(
-  targetRoot: string,
-  files: Map<string, string | Buffer>,
-  preparedRoot?: string
-): Promise<boolean> {
-  const temporaryRoot = preparedRoot ?? `${targetRoot}.tmp-reserved`;
-  if (!preparedRoot) await removePrivateTree(temporaryRoot);
-  if (await pathExists(targetRoot)) {
-    if (!(await evidenceDirectoryMatches(targetRoot, files))) {
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
-    }
-    // A prior rename can be visible even when its directory synchronization failed.
-    await syncCanonicalTreeAsync(targetRoot);
-    await syncCanonicalDirectoryAsync(dirname(targetRoot));
-    return false;
-  }
-  await ensureCanonicalDirectoryAsync(dirname(targetRoot));
-  try {
-    for (const [relativePath, source] of preparedRoot ? [] : files) {
-      const target = safeEvidencePath(temporaryRoot, relativePath);
-      await mkdir(dirname(target), { recursive: true });
-      if (typeof source === 'string') {
-        const metadata = await lstat(source);
-        if (!metadata.isFile() || metadata.isSymbolicLink()) {
-          throw new Error('Runtime provenance source must be a regular file.');
-        }
-        await copyFile(source, target);
-      } else {
-        await writeFile(target, source);
-      }
-    }
-    await publishCanonicalPathAsync(temporaryRoot, targetRoot);
-    return true;
-  } catch (error) {
-    await removePrivateTree(temporaryRoot);
-    const code = (error as NodeJS.ErrnoException).code;
-    if (
-      (code === 'EEXIST' || code === 'ENOTEMPTY') &&
-      (await pathExists(targetRoot)) &&
-      (await evidenceDirectoryMatches(targetRoot, files))
-    ) {
-      await syncCanonicalTreeAsync(targetRoot);
-      await syncCanonicalDirectoryAsync(dirname(targetRoot));
-      return false;
-    }
-    throw error;
-  }
-}
-
-/** Compares an existing deterministic evidence directory with one replay candidate. */
-async function evidenceDirectoryMatches(
-  targetRoot: string,
-  files: Map<string, string | Buffer>
-): Promise<boolean> {
-  const inventory = await listEvidenceFiles(targetRoot);
-  if (!isDeepStrictEqual(inventory, [...files.keys()].sort())) {
-    return false;
-  }
-  for (const [relativePath, source] of files) {
-    const targetDigest = await sha256File(safeEvidencePath(targetRoot, relativePath));
-    const sourceDigest = typeof source === 'string' ? await sha256File(source) : sha256(source);
-    if (targetDigest !== sourceDigest) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** Recursively lists regular evidence files and rejects symbolic links. */
 async function listEvidenceFiles(root: string, prefix = ''): Promise<string[]> {
   if (!prefix && !(await lstat(root)).isDirectory())
@@ -1400,38 +852,6 @@ export function createWorkerRuntimeOriginRef(
 /** Returns one opaque product-safe runtime reference. */
 function opaqueRef(prefix: 'rto' | 'rtt', value: string): string {
   return `${prefix}_${createHash('sha256').update(value).digest('hex').slice(0, 24)}`;
-}
-
-/** Returns the restricted evidence ref kind for one bundle-relative file. */
-function rawEvidenceKind(relativePath: string): string {
-  if (relativePath === 'raw-streams.json') {
-    return 'worker-runtime-provenance-manifest';
-  }
-  if (relativePath === 'native-origin-index.jsonl') {
-    return 'worker-runtime-provenance-native-index';
-  }
-  return 'worker-runtime-provenance-stream';
-}
-
-/** Builds one product-safe transcript collection summary. */
-function runtimeProvenanceSummary(
-  verified: VerifiedRuntimeProvenance,
-  gatewayCallCount: number,
-  reconciledGatewayCallCount: number,
-  complete: boolean,
-  rawBundleId: string,
-  indexBundleId: string
-): string {
-  const origins = new Map<string, string | null>();
-  for (const entry of verified.entries) {
-    if (entry.nativeThreadId) {
-      origins.set(entry.nativeThreadId, entry.parentNativeThreadId ?? null);
-    }
-  }
-  const attributed = verified.entries.filter((entry) => entry.nativeThreadId).length;
-  const roots = [...origins.values()].filter((parent) => parent === null).length;
-  const children = origins.size - roots;
-  return `Worker runtime provenance ${complete ? 'complete' : 'failed'}: ${verified.manifest?.streams.length ?? 0} streams, ${verified.entries.length} frames, ${attributed} attributed, ${verified.entries.length - attributed} unattributed, ${roots} ${roots === 1 ? 'root' : 'roots'}, ${children} children, ${reconciledGatewayCallCount}/${gatewayCallCount} gateway calls reconciled, gateway ${reconciledGatewayCallCount === gatewayCallCount ? 'complete' : 'incomplete'}, bundles ${rawBundleId} and ${indexBundleId}.`;
 }
 
 /** Reads one bounded regular file. */

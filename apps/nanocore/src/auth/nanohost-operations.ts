@@ -15,17 +15,14 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  type NanoHostRuntimeTargetRecord,
-  readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type NanoHostRuntimeTargetReadResult,
   readConfiguredNanoHostRuntimeTargetStatusAsync,
 } from '../runtime/nanohost-runtime-target-status.js';
-import type { StorageResult } from '../storage/core-write-ports.js';
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import { DeploymentAdminRequiredError } from './access-token-store.js';
 import type { Actor } from './identity.js';
 import {
@@ -187,7 +184,7 @@ export async function revokeAdmittedNanoHostInboundCredential(
  * @param actorUserId User id that requested the operation when authenticated.
  */
 async function recordNanoHostTransportLifecycleAuditEvent(
-  writer: CoreDb | PreparedNanoHostTransportWriter,
+  writer: Pick<CoreDb, 'dataRoot'> | PreparedNanoHostTransportWriter,
   action:
     | 'nanohost.transport.enroll'
     | 'nanohost.transport.issue'
@@ -217,7 +214,7 @@ export function createNanoHostOperationImplementations({
   nanoHostEnrollment,
   administratorTransport,
 }: {
-  readonly coreDb: CoreDb | undefined;
+  readonly coreDb: Pick<CoreDb, 'dataRoot'> | undefined;
   readonly mode: CoreMode;
   readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'> &
     Partial<OpenKitNanoHostConfig>;

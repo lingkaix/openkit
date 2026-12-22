@@ -12,7 +12,7 @@ import {
   type UserConfig,
   type WorkspaceConfig,
 } from '@openkit/config-schema';
-import type { ActorRef, TurnSchema } from '@openkit/protocol';
+import type { ActorRef, Turn, TurnSchema } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
@@ -35,9 +35,7 @@ import {
   readSupportedAgentSetupFeatures,
   resolveAgentSetup,
 } from '../agents/setup-resolver.js';
-import type { FsStore } from '../lib/store.js';
 import type { ProviderCredentialResolver, ProviderRegistry } from '../providers/registry.js';
-import type { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import {
   isSuppliedWorkspaceRepositoryRoot,
@@ -46,6 +44,39 @@ import {
 import type { IdempotentCommandReceipt } from './idempotent-command.js';
 import type { TurnExecutor, TurnStartRuntimeContext } from './types.js';
 import { assertSupportedWorkspaceSourceInputs } from './workspace-source-admission.js';
+
+/** Minimal structural Turn history owner accepted by `startTurn`. */
+export interface OrchestratorTurnStore {
+  getDataRoot?: () => string | null;
+  getWorkspace?: (workspaceId: string) => unknown;
+  listThreadTurns(workspaceId: string, threadId: string): readonly Turn[];
+  getTurnLineage(turn: Turn): { readonly launchId?: string | null } | null | undefined;
+  createTurn(
+    workspaceId: string,
+    threadId: string,
+    input: string,
+    triggerActor: ActorRef,
+    configVersion: number | null,
+    options?: Record<string, unknown>
+  ): Promise<Turn>;
+  updateTurn(turnId: string, patch: Record<string, unknown>): Promise<unknown>;
+  getTurnById(turnId: string): Turn;
+}
+
+/** Minimal structural writer for resolved AgentSetup ledger records. */
+export interface AgentSetupLedgerWriter {
+  recordResolvedAgentSetup(
+    workspaceDb: WorkspaceDb,
+    input: {
+      readonly recordId: string;
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly requestId: string | null;
+      readonly setup: ResolvedAgentSetup;
+      readonly createdAt: string;
+    }
+  ): Promise<{ readonly id: string }>;
+}
 
 /**
  * Input for starting a turn through the minimal orchestrator.
@@ -104,8 +135,8 @@ export interface StartTurnInput
   sessionCompatibilityKey?: string;
   /** Single Thread session plan carried by value from preparation to materialization. */
   sessionPlan?: import('./native-resume-selection.js').ExecutableThreadSessionPlan;
-  /** File-backed store for workspace and turn records. */
-  store: FsStore;
+  /** History store for workspace and turn records. */
+  store: OrchestratorTurnStore;
   /** Thread id that owns the turn. */
   threadId: string;
   /** Exact actor whose action triggered this turn. */
@@ -123,7 +154,7 @@ export interface StartTurnInput
     /** Supplies a fresh admitted reader that this setup stage closes before launch. */
     openWorkspaceDb: () => WorkspaceDb;
     /** Existing physical publisher supplied at the already-owned scheduler composition boundary. */
-    writer: Pick<ReturnType<typeof getControlStoreWorkerClient>, 'recordResolvedAgentSetup'>;
+    writer: AgentSetupLedgerWriter;
   };
   /** Available agent manifests. */
   agentManifests: AgentManifest[];
@@ -309,7 +340,7 @@ function assertWorkspaceSourceRefsReady(
  * @throws Error when agent selection fails.
  */
 export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
-  input.store.getWorkspace(input.workspaceId);
+  input.store.getWorkspace?.(input.workspaceId);
   const defaultAgentId = input.defaultAgentId ?? null;
   const selectedAgentId = input.agentId;
   const override = selectedAgentId ? { agentId: selectedAgentId } : {};

@@ -21,28 +21,28 @@ import type {
   RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
-import type {
-  AdmittedNanoHostOwnerV2,
-  CoreWriteClassifiedOutcome,
-  HostTenureBinding,
-  StorageResult,
-} from './core-write-ports.js';
+import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
+  nowMonotonicMs,
+  remainingTimeMs,
+} from './core-write-time.js';
+import {
   type ExactCloseIdentity,
   freezeCallOptions,
   freezeEntry,
   freezePlainEntryValue,
   getDefaultRevokeConnectionCommands,
-  nowMonotonicMs,
-  remainingTimeMs,
+  type HostTenureBinding,
+  type NanoHostAdmittedOwnerPort,
   type TargetPublicationBarrier,
   type TargetPublicationDiagnostic,
   type TargetPublicationStage,
   type TargetPublicationToken,
   type TargetPublicationWaitResult,
-} from './core-write-ports.js';
+} from './nanohost-transport-utils.js';
+import type { StorageResult } from './storage-owner.js';
 
 /** Opaque marker for legacy runtime-target epoch transition callers pending Entry port. */
 export type NanoHostRuntimeTargetEpochKernel = Readonly<Record<string, unknown>>;
@@ -610,7 +610,7 @@ export interface AdmittedNanoHostTransportStorage {
   /** Canonical dataRoot backing the shared off-Main CoreStorageClient. */
   readonly dataRoot?: string | undefined;
   /** Next-generation C0 R3/C1 owner binding injected with C3's shared `TargetPublicationBarrier` (A1, W6, W7). */
-  readonly v2?: AdmittedNanoHostOwnerV2 | undefined;
+  readonly v2?: NanoHostAdmittedOwnerPort | undefined;
   /** Shared per-target publication barrier owned by C3 (`createTargetPublicationBarrier`) (W7, D1-W7). */
   readonly publicationBarrier?: TargetPublicationBarrierController | undefined;
   readonly owner: {

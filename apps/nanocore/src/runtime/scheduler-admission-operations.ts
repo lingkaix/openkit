@@ -1,367 +1,393 @@
-import { join } from 'node:path';
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
+import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
-import { prepareWorkspaceAuditEvent } from '../audit-events.js';
-import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
-import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import type { FsStore } from '../lib/store.js';
-import { StoreRecordNotFoundError } from '../lib/store.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
+import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import type { Actor } from '../auth/identity.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type {
   OperationImplementations,
   OperationInvocationContext,
 } from '../operation-contract.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
-  listQueuedSchedulerAdmissionEntries,
-  listSchedulerAdmissionEntriesForWorkspace,
-  requireSchedulerAdmissionEntry,
+  type CoreSchedulerQueueEntry,
   SchedulerAdmissionTransitionError,
+  type SchedulerCredentialRefSchema,
+  type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
-import {
-  type CoreSchedulerDraft,
-  type CoreSchedulerInput,
-  CoreSchedulerInputSchema,
-  type CoreSchedulerResult,
-} from '../storage/control-store-admission-codecs.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
-import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
-/** Original complete Core scheduler business admission; preparation still follows native open. */
+import {
+  cancelSchedulerAdmissionOffMain,
+  denySchedulerAdmissionOffMain,
+  enqueueSchedulerAdmissionOffMain,
+  findSchedulerAdmissionForStartOffMain,
+  listQueuedSchedulerAdmissionsOffMain,
+  listWorkspaceSchedulerAdmissionsOffMain,
+  retryDeniedSchedulerAdmissionOffMain,
+} from '../storage/scheduler-storage-ops.js';
+import type { SchedulerAdmissionDenialReason } from '../storage/schema/index.js';
+
+type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
+
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
+import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
+import { getThreadAudience, workspaceHistory } from './work-history.js';
+import { endTurn } from './work-history-writes.js';
+
+/** External trigger attribution carried on a scheduled admission. */
+export interface CoreSchedulerExternalSource {
+  readonly kind: string;
+  readonly sourceId?: string | undefined;
+  readonly eventKey?: string | undefined;
+}
+
+/** Closed Core scheduler command accepted by `admitCoreScheduler`. */
+export type CoreSchedulerDraft =
+  | {
+      readonly mode: 'create';
+      readonly entry: {
+        readonly backendId: string;
+        readonly modelId: string | null;
+        readonly reasoningEffort?: ReasoningEffort | undefined;
+        readonly profileRef: string | null;
+        readonly queueEntryId: string;
+        readonly requestId: string | null;
+        readonly requestedAgentId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly inputRef: WorkInputRef;
+        readonly workerStorageChoice?: SchedulerWorkerStorageChoice | undefined;
+        readonly triggerActor: ActorRef;
+        readonly serverAdminTokenId: string | null;
+        readonly credentialRef?: SchedulerCredentialRef | null | undefined;
+        readonly workspaceCwd: string | null;
+        readonly workspaceId: string;
+        readonly workspaceRoots: readonly { readonly id: string; readonly path: string }[];
+        readonly timestamp?: string | undefined;
+      };
+      readonly external?: CoreSchedulerExternalSource | undefined;
+    }
+  | {
+      readonly mode: 'retry';
+      readonly queueEntryId: string;
+      readonly workspaceId: string;
+      readonly actor?: Actor | undefined;
+    }
+  | {
+      readonly mode: 'cancel';
+      readonly queueEntryId: string;
+      readonly workspaceId: string;
+      readonly actor?: Actor | undefined;
+    }
+  | {
+      readonly mode: 'deny';
+      readonly queueEntryId: string;
+      readonly denialReason: SchedulerAdmissionDenialReason;
+    };
+
+export type CoreSchedulerInput = CoreSchedulerDraft;
+
+export type CoreSchedulerResult = {
+  readonly kind: 'queue';
+  readonly entry: CoreSchedulerQueueEntry;
+};
+
+/** Executes one durable Core scheduler admission mutation off-Main through the shared storage worker. */
 export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
-  db: CoreDb,
+  db: Pick<CoreDb, 'dataRoot'>,
   input: I,
   prepare?: (input: I) => I | CoreSchedulerInput | Promise<I | CoreSchedulerInput>,
-  publicationGuard?: Parameters<ReturnType<typeof getControlStoreWorkerClient>['products']>[2]
+  _publicationGuard?: unknown
 ): Promise<CoreSchedulerResult> {
   const snapshot = structuredClone(input);
-  const serverRoot = join(db.dataRoot, 'server');
-  const scopePath = join(serverRoot, 'db', 'core.sqlite');
-  const database = `core:${scopePath}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scopePath,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: { kind: 'server' },
-    contentMount: {
-      root: join(serverRoot, 'evidence', 'backend'),
-      mount: 'backend-evidence',
-      knowledgeBaseId: null,
-    },
-  });
   const prepared = prepare ? await prepare(snapshot) : snapshot;
-  const ready = CoreSchedulerInputSchema.parse(
-    prepared.mode === 'create'
-      ? {
-          ...prepared,
-          entry: {
-            ...prepared.entry,
-            timestamp: prepared.entry.timestamp ?? new Date().toISOString(),
-          },
-        }
-      : prepared
-  );
   try {
-    return await client.transition(
-      database,
-      { kind: 'scheduler-work', input: ready },
-      ...(publicationGuard ? ([publicationGuard] as const) : [])
-    );
+    if (prepared.mode === 'create') {
+      const { timestamp, reasoningEffort, workerStorageChoice, credentialRef, ...entry } =
+        prepared.entry;
+      const created = await enqueueSchedulerAdmissionOffMain(db.dataRoot, {
+        ...entry,
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(workerStorageChoice !== undefined ? { workerStorageChoice } : {}),
+        ...(credentialRef !== undefined ? { credentialRef } : {}),
+        ...(timestamp ? { now: () => timestamp } : {}),
+      });
+      return { kind: 'queue', entry: created };
+    }
+    if (prepared.mode === 'retry') {
+      const retried = await retryDeniedSchedulerAdmissionOffMain(db.dataRoot, {
+        queueEntryId: prepared.queueEntryId,
+        workspaceId: prepared.workspaceId,
+      });
+      return { kind: 'queue', entry: retried };
+    }
+    if (prepared.mode === 'cancel') {
+      const cancelled = await cancelSchedulerAdmissionOffMain(db.dataRoot, {
+        queueEntryId: prepared.queueEntryId,
+        workspaceId: prepared.workspaceId,
+      });
+      return { kind: 'queue', entry: cancelled };
+    }
+    const denied = await denySchedulerAdmissionOffMain(db.dataRoot, {
+      queueEntryId: prepared.queueEntryId,
+      denialReason: prepared.denialReason,
+    });
+    return { kind: 'queue', entry: denied };
   } catch (error) {
-    if (input.mode === 'create' && error instanceof OperationError)
+    if (input.mode === 'create' && error instanceof OperationError) {
       throw new TurnStartValidationError(error.code, error.message, error.status);
+    }
     throw error;
   }
 }
 
-/** Joins scheduler views and mutations without changing queue or audit ownership. */
-export function createSchedulerAdmissionOperationImplementations(
-  dependencies: Pick<OperationInvocationDependencies, 'coreDb' | 'store' | 'repositoryWorkspaceDb'>
-) {
-  const { repositoryWorkspaceDb } = dependencies;
-  // Native invocation admits Core storage before entering this family.
-  const coreDb = dependencies.coreDb!;
-  /** Current administrator audience comes only from the credential owner. */
-  function administratorEligible(context: OperationInvocationContext): boolean {
-    return context.kind === 'public' && isCurrentDeploymentAdministrator(coreDb, context.actor);
+/** Off-Main dependencies for Scheduler JSON operations (`scheduler.list`, `scheduler.retry`, `scheduler.cancel`). */
+export interface SchedulerAdmissionOperationDependencies {
+  readonly dataRoot?: string | undefined;
+  readonly coreDb?: Pick<CoreDb, 'dataRoot'> | undefined;
+  readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'> | undefined;
+}
+
+function asThreadAccessEntry(context: OperationInvocationContext): ThreadAccessEntry {
+  if (context.kind === 'bootstrap') {
+    throw new OperationError('not_found', 'Thread not found.', 404);
   }
+  return context;
+}
+
+/** Joins scheduler views and mutations strictly off-Main through shared storage, History, and Audit owners. */
+export function createSchedulerAdmissionOperationImplementations(
+  dependencies: SchedulerAdmissionOperationDependencies
+) {
+  const resolveDataRoot = (): string => {
+    const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
+    if (!dataRoot) {
+      throw new OperationError(
+        'operation_storage_unavailable',
+        'Core scheduler storage is unavailable.',
+        503
+      );
+    }
+    return dataRoot;
+  };
+
+  const resolveThreadOwner = (dataRoot: string) => {
+    if (!dependencies.runtimeConfig) {
+      throw new OperationError(
+        'operation_storage_unavailable',
+        'Scheduler thread policy configuration is unavailable.',
+        503
+      );
+    }
+    return { dataRoot, runtimeConfig: dependencies.runtimeConfig };
+  };
+
+  const requireVisibleEntry = async (
+    dataRoot: string,
+    workspaceId: string,
+    queueEntryId: string,
+    context: OperationInvocationContext
+  ): Promise<CoreSchedulerQueueEntry> => {
+    const entry = await findSchedulerAdmissionForStartOffMain(dataRoot, {
+      queueEntryId,
+      turnId: queueEntryId,
+    });
+    if (!entry || entry.queueEntryId !== queueEntryId || entry.workspaceId !== workspaceId) {
+      throw new OperationError('not_found', 'Thread not found.', 404);
+    }
+    await requireThreadAccess(
+      resolveThreadOwner(dataRoot),
+      asThreadAccessEntry(context),
+      workspaceId,
+      entry.threadId,
+      'thread.read'
+    );
+    return entry;
+  };
+
   return {
-    'scheduler.list': (input, context) => {
-      const actor = context.actorRef;
+    'scheduler.list': async (input, context) => {
       try {
+        const dataRoot = resolveDataRoot();
+        const owner = resolveThreadOwner(dataRoot);
+        const entryContext = asThreadAccessEntry(context);
         const workspaceId = input.workspaceId;
-        const store = dependencies.store!;
 
-        store.getWorkspace(workspaceId);
-
+        const [queuedEntries, workspaceEntries] = await Promise.all([
+          listQueuedSchedulerAdmissionsOffMain(dataRoot),
+          listWorkspaceSchedulerAdmissionsOffMain(dataRoot, {
+            workspaceId,
+            statuses: ['queued', 'denied'],
+          }),
+        ]);
         const queuedPositions = new Map(
-          listQueuedSchedulerAdmissionEntries(coreDb).map((entry, index) => [
-            entry.queueEntryId,
-            index + 1,
-          ])
+          queuedEntries.map((entry, index) => [entry.queueEntryId, index + 1])
         );
-        const viewerUserId = actor.id;
-        const items = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-          workspaceId,
-          statuses: ['queued', 'denied'],
-        })
-          .filter((entry) =>
-            isThreadIdVisible(
-              store,
-              workspaceId,
-              entry.threadId,
-              viewerUserId,
-              administratorEligible(context)
-            )
-          )
-          .map((entry) => ({
-            queueEntryId: entry.queueEntryId,
-            requestId: entry.requestId,
-            workspaceId: entry.workspaceId,
-            threadId: entry.threadId,
-            turnId: entry.turnId,
-            requestedAgentId: entry.requestedAgentId,
-            profileRef: entry.profileRef,
-            modelId: entry.modelId,
 
-            enqueuedAt: entry.enqueuedAt,
+        const visibilityByThread = new Map<string, boolean>();
+        const visibleEntries: CoreSchedulerQueueEntry[] = [];
+        for (const entry of workspaceEntries) {
+          let visible = visibilityByThread.get(entry.threadId);
+          if (visible === undefined) {
+            const audience = await getThreadAudience(
+              workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+              entry.threadId
+            );
+            visible =
+              audience !== null &&
+              mayUseThread(owner, entryContext, workspaceId, audience, 'thread.read');
+            visibilityByThread.set(entry.threadId, visible);
+          }
+          if (visible) visibleEntries.push(entry);
+        }
 
-            status: entry.status,
-            denialReason: entry.denialReason,
-            queuePosition:
-              entry.status === 'queued' ? (queuedPositions.get(entry.queueEntryId) ?? null) : null,
-          }));
+        const items = visibleEntries.map((entry) => ({
+          queueEntryId: entry.queueEntryId,
+          requestId: entry.requestId,
+          workspaceId: entry.workspaceId,
+          threadId: entry.threadId,
+          turnId: entry.turnId,
+          requestedAgentId: entry.requestedAgentId,
+          profileRef: entry.profileRef,
+          modelId: entry.modelId,
+          enqueuedAt: entry.enqueuedAt,
+          status: entry.status,
+          denialReason: entry.denialReason,
+          queuePosition:
+            entry.status === 'queued' ? (queuedPositions.get(entry.queueEntryId) ?? null) : null,
+        }));
 
         return ListSchedulerAdmissionsResponseSchema.parse({ items });
       } catch (error) {
+        if (error instanceof OperationError) throw error;
         if (
           error instanceof SchedulerAdmissionTransitionError ||
           error instanceof StoreRecordNotFoundError ||
           error instanceof SyntaxError ||
           error instanceof z.ZodError
-        )
+        ) {
           throw new OperationError(
             'scheduler_admissions_failed',
             publishedErrorMessage(error),
             400,
             { cause: error }
           );
+        }
         throw error;
       }
     },
+
     'scheduler.retry': async (input, context) => {
-      const actor = context.actorRef;
       try {
-        const workspaceId = input.workspaceId;
-        const queueEntryId = input.queueEntryId;
-        const store = dependencies.store!;
-
-        store.getWorkspace(workspaceId);
-
-        requireVisibleSchedulerAdmissionEntry(
-          coreDb,
-          store,
-          workspaceId,
-          queueEntryId,
-          actor.id,
-          administratorEligible(context)
-        );
-
+        const dataRoot = resolveDataRoot();
+        const { workspaceId, queueEntryId } = input;
+        await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
         const published = await admitCoreScheduler(
-          coreDb,
-          { mode: 'retry', queueEntryId, workspaceId, actor: context.actor },
-          (request) => {
-            store.getWorkspace(workspaceId);
-            requireVisibleSchedulerAdmissionEntry(
-              coreDb,
-              store,
-              workspaceId,
-              queueEntryId,
-              actor.id,
-              administratorEligible(context)
-            );
+          { dataRoot },
+          { mode: 'retry', queueEntryId, workspaceId },
+          async (request) => {
+            await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
             return request;
           }
         );
-        if (published.kind !== 'queue')
-          throw new Error('Scheduler publication returned another family.');
         const retried = published.entry;
-        const workspaceDb = repositoryWorkspaceDb!(workspaceId);
-        try {
-          const event = prepareWorkspaceAuditEvent({
-            workspaceDb,
-            workspaceId,
-            threadId: retried.threadId,
-            turnId: retried.turnId,
-            requestId: retried.requestId,
-            action: 'scheduler.admission.retry',
-            resource: `scheduler-admission:${retried.queueEntryId}`,
-            outcome: 'succeeded',
-            summary: 'Scheduler admission retried.',
-          });
-          await getControlStoreWorkerClient().standaloneAudit(workspaceDb, {
-            workspaceId,
-            stage: 'scheduler.admission.retry',
-            event,
-          });
-        } finally {
-          workspaceDb.sqlite.close();
-        }
-
+        await recordWorkspaceAuditEvent(dataRoot, {
+          workspaceId,
+          threadId: retried.threadId,
+          turnId: retried.turnId,
+          requestId: retried.requestId,
+          action: 'scheduler.admission.retry',
+          resource: `scheduler-admission:${retried.queueEntryId}`,
+          outcome: 'succeeded',
+          summary: 'Scheduler admission retried.',
+        });
         return { retried: true };
       } catch (error) {
-        if (error instanceof OperationError) {
-          throw error;
-        }
+        if (error instanceof OperationError) throw error;
         if (
           error instanceof SchedulerAdmissionTransitionError ||
           error instanceof StoreRecordNotFoundError ||
           error instanceof SyntaxError ||
           error instanceof z.ZodError
-        )
+        ) {
           throw new OperationError(
             'scheduler_admission_retry_failed',
             publishedErrorMessage(error),
             400,
             { cause: error }
           );
+        }
         throw error;
       }
     },
+
     'scheduler.cancel': async (input, context) => {
-      const actor = context.actorRef;
-
       try {
-        const workspaceId = input.workspaceId;
-        const queueEntryId = input.queueEntryId;
-        const store = dependencies.store!;
-
-        store.getWorkspace(workspaceId);
-
-        requireVisibleSchedulerAdmissionEntry(
-          coreDb,
-          store,
-          workspaceId,
-          queueEntryId,
-          actor.id,
-          administratorEligible(context)
-        );
-
-        const entry = requireSchedulerAdmissionEntry(coreDb, queueEntryId);
+        const dataRoot = resolveDataRoot();
+        const { workspaceId, queueEntryId } = input;
+        const entry = await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
         const publicationIssue =
           entry.triggerActor.kind === 'automation' &&
-          recurringTurnPublicationIssue(coreDb, store, entry);
+          (await scheduledHistoryPublicationIssue(dataRoot, entry));
         const published = await admitCoreScheduler(
-          coreDb,
-          { mode: 'cancel', queueEntryId, workspaceId, actor: context.actor },
-          (request) => {
-            store.getWorkspace(workspaceId);
-            requireVisibleSchedulerAdmissionEntry(
-              coreDb,
-              store,
-              workspaceId,
-              queueEntryId,
-              actor.id,
-              administratorEligible(context)
-            );
+          { dataRoot },
+          { mode: 'cancel', queueEntryId, workspaceId },
+          async (request) => {
+            await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
             return request;
           }
         );
-        if (published.kind !== 'queue')
-          throw new Error('Scheduler publication returned another family.');
         const cancelled = published.entry;
-        if (!publicationIssue)
-          await terminalizeGovernedWorkerTurn({
-            store,
-            turnId: cancelled.turnId,
-            launchId: null,
-            requestId: cancelled.requestId,
-            completedAt: new Date().toISOString(),
-            outcome: 'cancelled',
-            errorCode: 'turn_cancelled',
-            message: 'Queued Turn was cancelled before preparation.',
-          });
-        const workspaceDb = repositoryWorkspaceDb!(workspaceId);
-        try {
-          const event = prepareWorkspaceAuditEvent({
-            workspaceDb,
-            workspaceId,
-            threadId: cancelled.threadId,
-            turnId: publicationIssue ? null : cancelled.turnId,
-            requestId: cancelled.requestId,
-            action: 'scheduler.admission.cancel',
-            resource: `scheduler-admission:${cancelled.queueEntryId}`,
-            outcome: 'cancelled',
-            summary: 'Scheduler admission cancelled.',
-          });
-          await getControlStoreWorkerClient().standaloneAudit(workspaceDb, {
-            workspaceId,
-            stage: 'scheduler.admission.cancel',
-            event,
-          });
-        } finally {
-          workspaceDb.sqlite.close();
+        if (!publicationIssue) {
+          try {
+            await endTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), cancelled.turnId, {
+              outcome: 'cancelled',
+              error: {
+                code: 'turn_cancelled',
+                message: 'Queued Turn was cancelled before preparation.',
+              },
+              completedAt: new Date().toISOString(),
+              items: [],
+              requestId: cancelled.requestId,
+            });
+          } catch (error) {
+            // If no product Turn was created yet (pre-anchor cancel), cancelling the queue entry suffices.
+            if (!(error instanceof StoreRecordNotFoundError)) throw error;
+          }
         }
-
+        await recordWorkspaceAuditEvent(dataRoot, {
+          workspaceId,
+          threadId: cancelled.threadId,
+          turnId: publicationIssue ? null : cancelled.turnId,
+          requestId: cancelled.requestId,
+          action: 'scheduler.admission.cancel',
+          resource: `scheduler-admission:${cancelled.queueEntryId}`,
+          outcome: 'cancelled',
+          summary: 'Scheduler admission cancelled.',
+        });
         return { cancelled: true };
       } catch (error) {
-        if (error instanceof OperationError) {
-          throw error;
-        }
+        if (error instanceof OperationError) throw error;
         if (
           error instanceof SchedulerAdmissionTransitionError ||
           error instanceof StoreRecordNotFoundError ||
           error instanceof SyntaxError ||
           error instanceof z.ZodError
-        )
+        ) {
           throw new OperationError(
             'scheduler_admission_cancel_failed',
             publishedErrorMessage(error),
             400,
             { cause: error }
           );
+        }
         throw error;
       }
     },
   } satisfies Pick<OperationImplementations, keyof typeof SCHEDULER_OPERATION_DEFINITIONS>;
-}
-
-/**
- * Loads one same-Workspace admission and refuses missing, mismatched, or inaccessible ids
- * with a nondisclosing 404 before mutation.
- *
- * @param coreDb Open server-scope Core database handle.
- * @param store Request-scoped workspace store.
- * @param workspaceId Workspace that already authorized the request.
- * @param queueEntryId Queue entry id from the route.
- * @param userId Authenticated viewer.
- * @returns Admission entry visible to the viewer in this Workspace.
- * @throws OperationError when the entry is missing, mismatched, or not visible.
- */
-function requireVisibleSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  store: FsStore,
-  workspaceId: string,
-  queueEntryId: string,
-  userId: string | undefined,
-  administratorEligible: boolean
-): ReturnType<typeof requireSchedulerAdmissionEntry> {
-  const lineage = coreDb.sqlite
-    .prepare(
-      'SELECT workspace_id, thread_id FROM scheduler_admission_entries WHERE queue_entry_id = ? AND workspace_id = ?'
-    )
-    .get(queueEntryId, workspaceId) as { workspace_id: string; thread_id: string } | undefined;
-  if (
-    !lineage ||
-    !isThreadIdVisible(store, workspaceId, lineage.thread_id, userId, administratorEligible)
-  ) {
-    throw new OperationError('not_found', 'Thread not found.', 404);
-  }
-  return requireSchedulerAdmissionEntry(coreDb, queueEntryId, { workspaceId });
 }

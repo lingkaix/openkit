@@ -2,12 +2,15 @@ import type { Http2ServerResponse } from 'node:http2';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import { describe, expect, it, vi } from 'vitest';
 import type { CoreWriteClassifiedOutcome } from '../storage/core-write-outcomes.js';
-import type { AdmittedNanoHostOwnerV2, CoreWriteClientPort } from '../storage/core-write-ports.js';
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
   NanoHostClassifiedWriteError,
 } from '../storage/nanohost-transport-owner.js';
+import type {
+  NanoHostAdmittedOwnerPort,
+  NanoHostClientPort,
+} from '../storage/nanohost-transport-utils.js';
 import {
   validateDesiredObjectAdmission,
   validateImageSettlementRequestId,
@@ -82,7 +85,7 @@ describe('Core Write C3 W9 route outcome projection and S4/S5 validators', () =>
       reason: 'worker-alive' as const,
     }));
     const barrier = createTargetPublicationBarrier({ owner: 'test-route' });
-    const v2: AdmittedNanoHostOwnerV2 = {
+    const v2: NanoHostAdmittedOwnerPort = {
       coreOpening: {
         kind: 'server',
         ownerId: 'server',
@@ -97,8 +100,9 @@ describe('Core Write C3 W9 route outcome projection and S4/S5 validators', () =>
       },
       client: {
         reconciler: { readbackByOriginalKey },
-      } as unknown as CoreWriteClientPort,
+      } as unknown as NanoHostClientPort,
       publicationBarrier: barrier,
+      readCoreSnapshot: vi.fn(),
       readNanoHostSnapshot: vi.fn(),
       submitTargetClose: vi.fn(),
     };

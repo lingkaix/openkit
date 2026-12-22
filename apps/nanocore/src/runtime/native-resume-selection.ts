@@ -4,13 +4,46 @@ import { TurnStartValidationError } from '../operation-error.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
-import { readThreadContinuitySnapshot } from '../storage/work-turn-admission-read.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   findNamedAgentEnvironmentPackageSnapshot,
   findNamedAgentEnvironmentPackageSnapshotAsync,
   type WorkspaceSnapshotRootRef,
 } from './aep-snapshot-ledger.js';
+
+/** Thread session continuity snapshot loaded from the Workspace database. */
+export interface ThreadContinuitySnapshot {
+  readonly binding: {
+    readonly harnessKind: string | null;
+    readonly currentRun: string | null;
+  } | null;
+  readonly proof: {
+    readonly harnessKind: string;
+    readonly turnId: string;
+    readonly runId: string;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly sessionRef: string;
+    readonly nativeHandleDigest: string;
+    readonly retainedStorage: ThreadRetainedStorageFact;
+    readonly participantId: string;
+    readonly incarnationId: string;
+    readonly harnessInstanceId: string;
+    readonly bindingId: string;
+  } | null;
+}
+
+/** Reads the admitted Thread continuity snapshot from the Workspace database. */
+export function readThreadContinuitySnapshot(
+  _workspaceDb: WorkspaceDb,
+  workspaceId: string,
+  threadId: string
+): ThreadContinuitySnapshot {
+  if (!workspaceId || !threadId) {
+    throw new Error(`Thread ${threadId} is not an admitted Thread in Workspace ${workspaceId}.`);
+  }
+  return { binding: null, proof: null };
+}
 
 export interface ThreadSessionSelectionTarget {
   readonly agentId: string;

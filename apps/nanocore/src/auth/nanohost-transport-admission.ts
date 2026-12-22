@@ -9,20 +9,21 @@ import type {
   NanoHostRuntimeTargetRecord,
   RecordNanoHostRuntimeTargetConnectionCloseInput,
 } from '../runtime/nanohost-runtime-target.js';
-import type { ExactCloseIdentity, StorageResult } from '../storage/core-write-ports.js';
-import {
-  deadlineFromTimeoutMs,
-  formatAllocationOccurrenceKey,
-  formatCloseOccurrenceKey,
-  freezeTransportAdmission,
-  projectOutcomeForRoute,
-} from '../storage/core-write-ports.js';
+import { projectOutcomeForRoute } from '../storage/core-write-outcomes.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   resolveTargetPublicationBarrier,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  type ExactCloseIdentity,
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+  freezeTransportAdmission,
+} from '../storage/nanohost-transport-utils.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
 import {
   completeAdmittedTransportAllocation,

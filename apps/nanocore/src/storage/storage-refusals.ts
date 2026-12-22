@@ -211,6 +211,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Worker storage is fenced.',
   },
+  work_input_conflict: {
+    status: 409,
+    message: 'Staged work input conflicts with an existing record.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */

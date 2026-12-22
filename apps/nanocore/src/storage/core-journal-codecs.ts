@@ -29,17 +29,19 @@ import {
   WorkerImageSettlementSchema,
 } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from './control-store-input.js';
+import type { CoreDb } from './db.js';
+import type { DesiredStepTransition } from './desired-object-decide.js';
 import {
   type ControlNanoHostDesiredObjectsInput,
   ControlNanoHostDesiredObjectsInputSchema,
   type ControlNanoHostDesiredObjectsResult,
-  type DesiredStepTransition,
-  type HostTenureBinding,
-  type NanoHostCoreReads,
   type StoredNanoHostDesiredObject,
-} from './core-write-ports.js';
-import type { CoreDb } from './db.js';
+} from './nanohost-desired-objects-codecs.js';
 import type { HostDesiredSyncObligationHooks } from './nanohost-desired-objects-native.js';
+import type { HostTenureBinding } from './nanohost-transport-utils.js';
+
+/** Transitional structural placeholder for NanoHost core read projections. */
+type NanoHostCoreReads = Readonly<Record<string, unknown>>;
 
 const text = z.string().min(1);
 const stepRef = z

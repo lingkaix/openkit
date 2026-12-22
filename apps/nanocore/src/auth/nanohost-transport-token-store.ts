@@ -1,10 +1,10 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportInput,
@@ -117,7 +117,7 @@ export interface NanoHostTransportTokenRecord {
 /** Verified durable NanoHost transport Token record. */
 export type VerifiedNanoHostTransportTokenRecord = NanoHostTransportTokenRecord;
 
-type NanoHostTransportMutationStorage = CoreDb | AdmittedNanoHostTransportStorage;
+type NanoHostTransportMutationStorage = Pick<CoreDb, 'dataRoot'> | AdmittedNanoHostTransportStorage;
 type NanoHostTransportWriterSource =
   | NanoHostTransportMutationStorage
   | PreparedNanoHostTransportWriter;
@@ -459,7 +459,7 @@ export async function submitNanoHostTransportRotationAbort(
 
 /** Commits only the two existing successful Audit forms as their original separately awaited stage. */
 export async function recordNanoHostTransportAudit(
-  writer: CoreDb | PreparedNanoHostTransportWriter,
+  writer: Pick<CoreDb, 'dataRoot'> | PreparedNanoHostTransportWriter,
   input: Extract<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>
 ): Promise<void> {
   if ('dataRoot' in writer) {

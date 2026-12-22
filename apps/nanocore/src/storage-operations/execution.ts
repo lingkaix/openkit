@@ -3,6 +3,7 @@ import type { SealedStorageOperationBundle } from '../storage/core-write-operati
 import { schedulerStorageOperations } from '../storage/scheduler-storage-ops.js';
 import { workerBackendSessionStorageOperations } from '../storage/worker-backend-session-storage-ops.js';
 import { workerStorageBindingStorageOperations } from '../storage/worker-storage-binding-storage-ops.js';
+import { workspaceWorkInputsStorageOperations } from '../storage/workspace-work-inputs-storage-ops.js';
 
 /** Storage operation bundles that Execution registers in the storage worker. */
 export const executionStorageBundles: readonly SealedStorageOperationBundle[] = [
@@ -10,4 +11,5 @@ export const executionStorageBundles: readonly SealedStorageOperationBundle[] = 
   schedulerStorageOperations,
   workerBackendSessionStorageOperations,
   workerStorageBindingStorageOperations,
+  workspaceWorkInputsStorageOperations,
 ];

@@ -7,6 +7,9 @@ import { canonicalWorkerLiveReport, WORKER_CONTRACT_V2 } from '@openkit/worker-p
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createHostsModule } from '../composition/hosts.js';
+import { createModules } from '../composition/modules.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostFencingTargetOffMain,
@@ -532,5 +535,75 @@ describe('Hosts shared off-Main storage contract', () => {
         { previousCanonicalReport: canonical }
       )
     ).toThrowError(WorkerReleaseIncompatibleError);
+  });
+
+  it('wires all 6 Hosts operations and transport admission route through composition/hosts.ts without Main SQLite', async () => {
+    const { dataRoot } = createHostsFixture();
+    const epoch = allocateEntityId('hepoch');
+    const deploymentId = allocateEntityId('dep');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_comp',
+      identityId: 'nh_comp',
+      deploymentId,
+      observedAt: '2026-12-22T02:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_comp',
+      identityId: 'nh_comp',
+      deploymentId,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: 'd'.repeat(64),
+      observedAt: '2026-12-22T02:00:05.000Z',
+    });
+
+    const services = {
+      dataRoot,
+      mode: 'server',
+      runtimeConfig: {
+        current: () => ({
+          openKitConfig: {
+            nanohost: {
+              identityId: 'nh_comp',
+              deploymentId,
+            },
+          },
+        }),
+      },
+    } as unknown as CoreServices;
+
+    const modules = createModules(services);
+    expect(modules.some((m) => m.owner === 'Hosts')).toBe(true);
+
+    const hostsModule = createHostsModule(services);
+    expect(Object.keys(hostsModule.operations ?? {}).sort()).toEqual([
+      'nanohost.decommission',
+      'nanohost.enroll',
+      'nanohost.runtime-target',
+      'nanohost.token-issue',
+      'nanohost.token-rotate',
+      'nanohost.token-rotation-abort',
+    ]);
+    expect(typeof hostsModule.selfAuthenticatedRoutes).toBe('function');
+
+    const statusHandler = hostsModule.operations?.['nanohost.runtime-target'];
+    expect(statusHandler).toBeDefined();
+    const status = await statusHandler!({}, {
+      kind: 'public',
+      actor: { kind: 'local', userId: allocateEntityId('usr') },
+      actorRef: { kind: 'user', id: allocateEntityId('usr') },
+    } as never);
+    expect(status).toMatchObject({
+      identityId: 'nh_comp',
+      deploymentId,
+      connectionGeneration: 1,
+      ready: true,
+      physicalEpoch: epoch,
+    });
   });
 });

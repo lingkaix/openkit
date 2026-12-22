@@ -1,8 +1,8 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { type Turn, workspaceIdForOwner } from '@openkit/protocol';
 import type { CoreDb } from '../storage/db.js';
-import type { NanoHostUnenqueuedTurnStart } from '../storage/nanohost-recovery-codecs.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
 import {
   acceptSchedulerExecutionObservation,
   type recordSchedulerExecutionOperation,
@@ -10,9 +10,55 @@ import {
 } from './execution-attempts.js';
 import { inspectKernelInputDisposition, readKernelInputObligation } from './execution-journal.js';
 import { TurnStartValidationError } from './orchestrator.js';
-import { projectWorkerInputFinding, type WorkerOutcomeStore } from './pending-request-flow.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import { supportsWorkerInputReadBack } from './worker-outcome-input.js';
+
+/** Proof from the original owner that a Turn submission stopped before entering the Harness queue. */
+export interface NanoHostUnenqueuedTurnStart {
+  readonly operationId: string;
+  readonly reason?: string | undefined;
+}
+
+/** Structural pending-request delivery command owner used by Worker outcome delivery. */
+export interface WorkerOutcomeStore {
+  applyPendingRequestCommand(
+    workspaceId: string,
+    command:
+      | {
+          readonly action: 'delivery-release' | 'delivery-unknown';
+          readonly workspaceId: string;
+          readonly turnId: string;
+          readonly now: string;
+        }
+      | {
+          readonly action: 'delivery-consumed' | 'delivery-non-submission';
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly input: WorkInputRef;
+          readonly now: string;
+        }
+  ): Promise<{ readonly requestIds: readonly string[] }>;
+}
+
+async function projectWorkerInputFinding(
+  store: WorkerOutcomeStore,
+  coreDb: CoreDb,
+  submission: WorkerSubmissionAttempt,
+  now: string,
+  readFinding: typeof readWorkerInputFinding
+): Promise<void> {
+  const finding = readFinding(coreDb, submission.attemptId);
+  if (!finding) return;
+  await store.applyPendingRequestCommand(finding.workspaceId, {
+    action: finding.disposition === 'consumed' ? 'delivery-consumed' : 'delivery-non-submission',
+    workspaceId: finding.workspaceId,
+    threadId: finding.threadId,
+    turnId: finding.turnId,
+    input: finding.input,
+    now,
+  });
+}
 
 export type WorkerSubmissionAttempt = Awaited<ReturnType<typeof recordSchedulerExecutionOperation>>;
 

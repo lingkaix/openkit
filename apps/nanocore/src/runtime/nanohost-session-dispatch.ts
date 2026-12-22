@@ -39,15 +39,12 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import type { HostTenureBinding, StorageResult } from '../storage/core-write-ports.js';
 import {
   type CoreWriteRouteKind,
-  deadlineFromTimeoutMs,
-  parseCoreImageIntentAdmissionResult,
   projectOutcomeForRoute,
   type RouteResponseWritability,
-  readClassifiedWriteInputDigest,
-} from '../storage/core-write-ports.js';
+} from '../storage/core-write-outcomes.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservationAsync } from '../storage/nanohost-observation-reader.js';
 import {
@@ -58,6 +55,12 @@ import {
   RetirementInspectionReceiptSchema,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  type HostTenureBinding,
+  parseCoreImageIntentAdmissionResult,
+  readClassifiedWriteInputDigest,
+} from '../storage/nanohost-transport-utils.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
   decodeExecutionJournalInvocation,

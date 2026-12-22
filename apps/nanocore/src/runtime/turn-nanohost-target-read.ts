@@ -3,17 +3,17 @@ import { isDeepStrictEqual } from 'node:util';
 import type { WorkerCredentialFileBinding } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
-import type { StorageResult } from '../storage/core-write-ports.js';
+import type { CoreWriteReadQueryMap, NanoHostSnapshotQuery } from '../storage/core-write-reads.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
-} from '../storage/core-write-ports.js';
-import type { CoreWriteReadQueryMap, NanoHostSnapshotQuery } from '../storage/core-write-reads.js';
+} from '../storage/core-write-time.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
   type AdmittedNanoHostTransportStorage,
   resolveTargetPublicationBarrier,
 } from '../storage/nanohost-transport-owner.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import type { InspectNanoHostHarnessContinuityInput } from './nanohost-harness-records.js';
 import type {
@@ -105,10 +105,14 @@ export class TurnNanoHostReads {
       referenceId: binding.material.referenceId,
       version: binding.material.version,
     };
-    const { attempt, expiresAt, expiries } = await this.snapshot(
+    const { attempt, expiresAt, expiries } = (await this.snapshot(
       'nanohost.core-workspace-file-authority',
       [consumer.scope.workspaceId, session.attemptId, consumer, file, checkAll]
-    );
+    )) as {
+      readonly attempt: { readonly attemptId: string };
+      readonly expiresAt: string | null;
+      readonly expiries: readonly (string | null)[];
+    };
     const assertCurrent = (expiry: string | null) => {
       if (
         !isCurrent() ||
@@ -153,11 +157,11 @@ export class TurnNanoHostReads {
   async readCollectionAuthority(session: TurnHarnessSubject) {
     const handle = this.handleIdentity(session);
     const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
-    const result = await this.snapshot('nanohost.core-workspace-comparison', [
+    const result = (await this.snapshot('nanohost.core-workspace-comparison', [
       handle.workspaceId,
       handle,
       consumer,
-    ]);
+    ])) as { readonly evidence: readonly { readonly expiresAt: string | null }[] };
     if (
       !isDeepStrictEqual(handle, this.handleIdentity(session)) ||
       !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
@@ -195,7 +199,7 @@ export class TurnNanoHostReads {
     delivery?: { inputItemId: string; inputDigest: string }
   ) {
     const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
-    const result = await this.snapshot('nanohost.core-workspace-steer', [
+    const result = (await this.snapshot('nanohost.core-workspace-steer', [
       target.workspaceId,
       {
         workspaceId: target.workspaceId,
@@ -209,7 +213,7 @@ export class TurnNanoHostReads {
       inspectSlot,
       consumer,
       delivery ?? null,
-    ]);
+    ])) as { readonly credentials: readonly { readonly expiresAt: string | null }[] };
     if (
       !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
       result.credentials.some(

@@ -1,11 +1,4 @@
 import { OperationError } from '../operation-error.js';
-import type { TargetPublicationBarrier } from './core-write-ports.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  deadlineFromTimeoutMs,
-  freezeEntry,
-  freezePlainEntryValue,
-} from './core-write-ports.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
@@ -13,9 +6,15 @@ import type {
   NanoHostSnapshotQuery,
   NanoHostSnapshotRead,
 } from './core-write-reads.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
 import type { CoreDb } from './db.js';
 import { readNanoHostObservationAsync } from './nanohost-observation-reader.js';
 import type { AdmittedNanoHostTransportStorage } from './nanohost-transport-owner.js';
+import {
+  freezeEntry,
+  freezePlainEntryValue,
+  type TargetPublicationBarrier,
+} from './nanohost-transport-utils.js';
 
 const DEFAULT_OBSERVATION_TIMEOUT_MS = 10_000;
 

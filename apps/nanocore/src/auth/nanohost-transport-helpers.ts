@@ -9,16 +9,19 @@ import { readNanoHostFencingTargetOffMain } from '../runtime/nanohost-runtime-ta
 import type {
   CoreWriteClassifiedOutcome,
   RouteOutcomeProjection as CoreWriteRouteProjection,
-  ExactCloseIdentity,
-  HostTenureBinding,
-  TargetPublicationBarrier,
-  TargetPublicationToken,
-} from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
+} from '../storage/core-write-outcomes.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type {
   AdmittedNanoHostTransportStorage,
   TargetPublicationBarrierController,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  type ExactCloseIdentity,
+  formatCloseOccurrenceKey,
+  type HostTenureBinding,
+  type TargetPublicationBarrier,
+  type TargetPublicationToken,
+} from '../storage/nanohost-transport-utils.js';
 import { getNanoHostTransportTokenOffMain } from './nanohost-transport-native.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';

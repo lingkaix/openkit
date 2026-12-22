@@ -9,7 +9,6 @@ import {
   readRetainedV1,
   type StopReason,
   StopReasonSchema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -21,7 +20,6 @@ import {
   type WorkerObservationData,
   WorkerObservationDataSchema,
 } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
 
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -43,11 +41,7 @@ import {
   type AcceptedWorkerFinalStatus,
   hasPendingWorkerCancellationFinal,
 } from './worker-control-final-receipt.js';
-import type {
-  WorkerControlAcceptedRecordRecorder,
-  WorkerControlAcceptedRecordRecorderInput,
-  WorkerControlLineage,
-} from './worker-control-gateway.js';
+import type { WorkerControlLineage } from './worker-control-gateway.js';
 import { WorkerControlGatewayError, workerControlEventReceipt } from './worker-control-gateway.js';
 
 export {
@@ -57,7 +51,28 @@ export {
 } from './worker-control-final-receipt.js';
 export { turnStatusForCanonicalWorkerStopReason } from './worker-stage.js';
 
-type WorkerControlReceiptDb = { readonly sqlite: Database.Database };
+interface ObservationEvidenceSnapshot {
+  readonly existing?: { readonly schemaVersion: unknown; readonly recordJson: string } | undefined;
+  readonly fingerprintMatches?: boolean | undefined;
+  readonly digest: string | null;
+}
+
+interface CoreCompletionSnapshot {
+  readonly attempt?: {
+    readonly attemptId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly inputRef: string | null;
+    readonly phase: string;
+    readonly terminalCause: string | null;
+  };
+  readonly requestId: string | null;
+  readonly accepted: AcceptedWorkerFinalStatus | null;
+  readonly native: Parameters<typeof hasPendingWorkerCancellationFinal>[0];
+  readonly deadline: string;
+}
 
 /** Default interval for observing one scheduler-owned durable final status. */
 const WORKER_FINAL_STATUS_POLL_INTERVAL_MS = 100;
@@ -112,48 +127,6 @@ export function canonicalStopReasonForAcceptedWorkerFinalStatus(
       : terminalCause === 'raw-output-unavailable'
         ? 'error'
         : stopReason;
-}
-
-/**
- * Creates a server-scope SQLite recorder for accepted worker-control records.
- *
- * @param coreDb Server-scope Core database.
- * @returns Durable accepted-record recorder.
- */
-export function createWorkerControlAcceptedRecordRecorder(
-  coreDb: CoreDb
-): WorkerControlAcceptedRecordRecorder {
-  return {
-    prepareObservation(record) {
-      return prepareWorkerControlObservation(coreDb, record);
-    },
-    record(input) {
-      writeWorkerControlAcceptedRecord(coreDb, input);
-    },
-  };
-}
-
-/**
- * Stores one product-safe accepted worker-control record.
- *
- * @param coreDb Server-scope Core database.
- * @param input Accepted worker-control record.
- */
-export function recordWorkerControlAcceptedRecord(
-  coreDb: CoreDb,
-  input: WorkerControlAcceptedRecordRecorderInput
-): void | Promise<void> {
-  if (input.operation === 'event_append') {
-    const event = WorkerCanonicalEventRecordSchema.parse(input.record);
-    if (
-      event.event.type === 'observation.recorded' ||
-      event.event.type === 'observation.content.chunk'
-    )
-      return prepareWorkerControlObservation(coreDb, event).then(() => {
-        writeWorkerControlAcceptedRecord(coreDb, input);
-      });
-  }
-  writeWorkerControlAcceptedRecord(coreDb, input);
 }
 
 /** Returns the original native observation identity shared by live capture and source recovery. */
@@ -275,76 +248,8 @@ export async function recoverWorkerObservationSource(
   for (const record of chunks) {
     const { replay, digest } = await checkReceipt(record);
     input.assertPublicationAuthority();
-    await recordWorkerObservation(coreDb, record, replay, digest);
+    await recordWorkerObservation(coreDb, record, replay, digest ?? undefined);
   }
-}
-
-/** Writes the original receipt on its owner after native observation publication finishes. */
-export function writeWorkerControlAcceptedRecord(
-  owner: WorkerControlReceiptDb,
-  input: WorkerControlAcceptedRecordRecorderInput
-): void {
-  const event =
-    input.operation === 'event_append'
-      ? WorkerCanonicalEventRecordSchema.parse(input.record)
-      : null;
-  const receipt = event ? workerControlEventReceipt(event) : input.record;
-  const existing = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson FROM worker_control_records
-    WHERE launch_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`)
-    .get(
-      input.lineage.launchId,
-      input.lineage.packageSnapshotId,
-      input.operation,
-      input.recordKey
-    ) as { schemaVersion: unknown; recordJson: string } | undefined;
-  if (
-    existing &&
-    !readRetainedV1(existing, () => {
-      const retained: unknown = JSON.parse(existing.recordJson);
-      // Ordinary event receipts use their descriptive reader; the exact known core still matches.
-      const known =
-        event && event.event.type !== 'observation.content.chunk'
-          ? WorkerCanonicalEventRecordReaderSchema.parse(retained)
-          : retained;
-      return isDeepStrictEqual(known, receipt);
-    })
-  )
-    throw new Error('recovery_required: worker receipt identity conflict');
-  owner.sqlite
-    .prepare(
-      `
-      INSERT OR IGNORE INTO worker_control_records (
-        workspace_id,
-        thread_id,
-        turn_id,
-        launch_id,
-        package_snapshot_id,
-        request_id,
-        operation,
-        record_key,
-        sequence,
-        record_json,
-        accepted_at,
-        schema_version
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-    )
-    .run(
-      input.lineage.workspaceId,
-      input.lineage.threadId,
-      input.lineage.turnId,
-      input.lineage.launchId,
-      input.lineage.packageSnapshotId,
-      input.lineage.requestId ?? null,
-      input.operation,
-      input.recordKey,
-      input.sequence ?? null,
-      JSON.stringify(receipt),
-      input.acceptedAt,
-      writeRetainedV1({}).schemaVersion
-    );
 }
 
 async function readObservationEvidence(
@@ -352,7 +257,7 @@ async function readObservationEvidence(
   event: WorkerCanonicalEventRecord,
   fingerprint: string,
   read?: NanoHostSnapshotRead
-) {
+): Promise<ObservationEvidenceSnapshot> {
   if (!read) {
     throw new OperationError(
       'operation_storage_unavailable',
@@ -362,7 +267,7 @@ async function readObservationEvidence(
   }
   const params = [event.lineage, event.sequence, fingerprint] as const;
   const result = await read('nanohost.observation-evidence', params);
-  if (result.state === 'ready') return result.value;
+  if (result.state === 'ready') return result.value as ObservationEvidenceSnapshot;
   throw new WorkerControlGatewayError(
     'worker_observation_storage_unavailable',
     'NanoHost Worker control storage is unavailable.',
@@ -402,7 +307,7 @@ export async function prepareWorkerControlObservation(
     coreDb,
     event,
     existing !== undefined || fingerprintMatches === true,
-    digest
+    digest ?? undefined
   ).catch((error: unknown) => {
     if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'observation') {
       const { code, message, status } = error.domain;
@@ -659,57 +564,6 @@ async function recordWorkerObservation(
 }
 
 /**
- * Reads canonical events durably accepted for one complete worker package lineage.
- *
- * @param owner Admitted receipt database.
- * @param lineage Exact package lineage selector.
- * @returns Canonical accepted events ordered by worker sequence.
- * @throws Error when durable event JSON is invalid or contradicts the selected lineage.
- */
-export function listWorkerControlAcceptedEvents(
-  owner: WorkerControlReceiptDb,
-  lineage: WorkerControlLineage
-): WorkerCanonicalEventRecord[] {
-  const rows = owner.sqlite
-    .prepare(
-      `
-      SELECT schema_version AS schemaVersion, record_json AS recordJson
-      FROM worker_control_records
-      WHERE workspace_id = ?
-        AND thread_id = ?
-        AND turn_id = ?
-        AND launch_id = ?
-        AND package_snapshot_id = ?
-        AND request_id IS ?
-        AND operation = 'event_append'
-      ORDER BY sequence ASC
-      `
-    )
-    .all(
-      lineage.workspaceId,
-      lineage.threadId,
-      lineage.turnId,
-      lineage.launchId,
-      lineage.packageSnapshotId,
-      lineage.requestId ?? null
-    ) as Array<{ readonly schemaVersion: unknown; readonly recordJson: string }>;
-
-  return rows.flatMap((row) => {
-    const value = readRetainedV1(row, () => JSON.parse(row.recordJson)) as {
-      event?: { type?: string };
-    };
-    if (value.event?.type === 'observation.content.chunk') return [];
-    const record = WorkerCanonicalEventRecordSchema.parse(value);
-
-    if (!sameWorkerControlLineage(record.lineage, lineage)) {
-      throw new Error('Durable worker event record contradicts its indexed package lineage.');
-    }
-
-    return [record];
-  });
-}
-
-/**
  * Waits until one exact worker final status is durable or its lease can no longer complete.
  *
  * Accepted evidence remains authoritative after expiry. Cancellation revokes effects but leaves
@@ -733,35 +587,37 @@ export async function waitForWorkerControlFinalStatus(
     // Observe the original grant, Native attempt and final under one paired read.
     const result = await readNanoHost('nanohost.core-completion', [attemptId, lineage]);
     if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
-    const attempt = result.value?.attempt;
+    const value = result.value as CoreCompletionSnapshot | null;
+    const attempt = value?.attempt;
     if (
-      !result.value ||
+      !value ||
       !attempt ||
       attempt.attemptId !== attemptId ||
+      attempt.launchId === null ||
+      attempt.inputRef === null ||
       !sameWorkerControlLineage(lineage, {
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
         turnId: attempt.turnId,
         launchId: attempt.launchId,
         packageSnapshotId: attempt.inputRef,
-        requestId: result.value.requestId,
+        requestId: value.requestId,
       })
     )
       throw new Error('Worker completion lease does not match the exact durable lineage.');
 
-    if (result.value.accepted) return result.value.accepted;
+    if (value.accepted) return value.accepted;
     const now = new Date().toISOString();
     if (
       attempt.phase !== 'open' &&
       attempt.terminalCause !== 'worker-final-status' &&
-      !hasPendingWorkerCancellationFinal(result.value.native, now)
+      !hasPendingWorkerCancellationFinal(value.native, now)
     ) {
       const cause =
         attempt.terminalCause === 'native-liveness-expired' ? ' (native-liveness-expired)' : '';
       throw new Error(`Worker lease became ${attempt.phase} before durable final status${cause}.`);
     }
-    if (result.value.deadline <= now)
-      throw new Error('Worker lease expired before durable final status.');
+    if (value.deadline <= now) throw new Error('Worker lease expired before durable final status.');
     await delay(WORKER_FINAL_STATUS_POLL_INTERVAL_MS);
   }
 }
