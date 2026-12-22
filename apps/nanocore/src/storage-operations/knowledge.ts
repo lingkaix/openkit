@@ -7,6 +7,7 @@ import {
   KnowledgeSourceIdSchema,
   RequestIdSchema,
   readRetainedV1,
+  UserIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -30,6 +31,7 @@ import {
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
@@ -1376,7 +1378,327 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
   },
 });
 
+const ProposalIdPattern = /^kp_[a-f0-9]{64}$/;
+
+const UserMemoryEvidenceReadPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  receiptCheck: ReceiptCheckSchema.optional(),
+  priorAdmissionRequestId: RequestIdSchema.optional(),
+  proposalDecisionCheck: z
+    .strictObject({
+      requestId: RequestIdSchema,
+      proposalId: z.string().regex(ProposalIdPattern),
+    })
+    .optional(),
+});
+
+const UserMemoryStageAuditPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  audits: z.array(KernelAuditEventSchema).min(1).max(8),
+});
+
+const UserMemoryCommitPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  requestId: RequestIdSchema,
+  actor: ActorRefSchema,
+  responseId: z.string().min(1),
+  proposalId: z.string().regex(ProposalIdPattern).optional(),
+  semanticInput: z.record(z.string(), z.unknown()),
+  audits: z.array(KernelAuditEventSchema).min(1).max(8),
+});
+
+interface UserMemoryEvidenceReadInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly receiptCheck?: z.infer<typeof ReceiptCheckSchema> | undefined;
+  readonly priorAdmissionRequestId?: string | undefined;
+  readonly proposalDecisionCheck?:
+    | { readonly requestId: string; readonly proposalId: string }
+    | undefined;
+}
+
+/** Off-Main User Memory evidence & idempotency read snapshot from `user.sqlite`. */
+export interface UserMemoryEvidenceReadOutput {
+  readonly initialized: boolean;
+  readonly captures: readonly (string | null)[];
+  readonly receipt: KnowledgeReceiptCheckResult;
+  readonly priorSourceAdmission: string | null;
+  readonly priorProposalDecisions: number;
+}
+
+interface UserMemoryStageAuditInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly audits: readonly KernelAuditEvent[];
+}
+
+interface UserMemoryCommitInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: z.infer<typeof ActorRefSchema>;
+  readonly responseId: string;
+  readonly proposalId?: string | undefined;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+  readonly audits: readonly KernelAuditEvent[];
+}
+
+interface UserMemoryCommitOutput {
+  readonly responseId: string;
+}
+
+function authorizeUserMemoryCaller(
+  _ctx: StorageReadContext,
+  input: { readonly userId: string; readonly caller: StorageCaller }
+) {
+  if (input.caller.kind === 'user' && input.caller.userId === input.userId) {
+    return { allowed: true as const, grant: input.caller };
+  }
+  return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+}
+
+function validateAuditsForUser(audits: readonly KernelAuditEvent[]): void {
+  for (const event of audits) {
+    if (event.workspaceId !== null) {
+      invalidRequest('user-audit-workspace-must-be-null', 'validate');
+    }
+  }
+}
+
+function checkPriorUserAuditOnReceiptMiss(
+  tx: StorageReadTx,
+  requestId: string,
+  action: string
+): void {
+  const prior = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok FROM audit_events
+     WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND outcome = 'succeeded'
+     LIMIT 1`,
+    requestId,
+    action
+  );
+  if (prior) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-prior-effect-without-receipt',
+      stage: 'replay',
+    });
+  }
+}
+
+function defineUserMemoryCommitOp(op: string, commandName: string, responseKind: string) {
+  return {
+    kind: 'write' as const,
+    op,
+    families: ['user'] as const,
+    validateInput: (payload: unknown): UserMemoryCommitInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryCommitPayloadSchema.safeParse({
+        userId: record?.userId,
+        requestId: record?.requestId,
+        actor: record?.actor,
+        responseId: record?.responseId,
+        proposalId: record?.proposalId,
+        semanticInput: record?.semanticInput,
+        audits: record?.audits,
+      });
+      if (!parsed.success) invalidRequest(`${commandName}-user-payload`);
+      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
+        invalidRequest(`${commandName}-user-actor-self`);
+      }
+      assertActorIsCaller(parsed.data.actor, caller);
+      validateAuditsForUser(parsed.data.audits);
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryCommitInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryCommitInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryCommitOutput,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: UserMemoryCommitInput) => input.responseId,
+      key: (result: UserMemoryCommitOutput) => result.responseId,
+      project: (
+        _tx: StorageReadTx,
+        _input: UserMemoryCommitInput,
+        source: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): UserMemoryCommitOutput => {
+        if (!source.receipt) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-missing-receipt',
+            stage: 'project',
+          });
+        }
+        return { responseId: source.receipt.responseId };
+      },
+    },
+    receipt: {
+      mode: 'required' as const,
+      commandName,
+      keyFromInput: (input: UserMemoryCommitInput) => ({
+        requestId: input.requestId,
+        scope: input.proposalId
+          ? { userId: input.userId, proposalId: input.proposalId, actorId: input.actor.id }
+          : { userId: input.userId, actorId: input.actor.id },
+        semanticInput: input.semanticInput,
+        responseKind,
+        responseId: input.responseId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, input: UserMemoryCommitInput) =>
+        authorizeUserMemoryCaller(ctx, input),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: UserMemoryCommitInput) => {
+        checkPriorUserAuditOnReceiptMiss(tx, input.requestId, commandName);
+      },
+    },
+    handler: (ctx: StorageWriteContext, input: UserMemoryCommitInput): { readonly ok: true } => {
+      for (const audit of input.audits) {
+        appendAuditEvent(ctx.tx, audit);
+      }
+      return { ok: true };
+    },
+  };
+}
+
+/** Registered off-Main User Memory storage operations (`user.sqlite`, strict self-only authority). */
+export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowledge', {
+  evidenceRead: {
+    kind: 'read',
+    op: 'knowledge.memory.evidence-read',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryEvidenceReadInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryEvidenceReadPayloadSchema.safeParse({
+        userId: record?.userId,
+        receiptCheck: record?.receiptCheck,
+        priorAdmissionRequestId: record?.priorAdmissionRequestId,
+        proposalDecisionCheck: record?.proposalDecisionCheck,
+      });
+      if (!parsed.success) invalidRequest('user-evidence-read-payload');
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryEvidenceReadInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryEvidenceReadInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryEvidenceReadOutput,
+    handler: (
+      ctx: StorageReadContext,
+      input: UserMemoryEvidenceReadInput
+    ): UserMemoryEvidenceReadOutput => {
+      const initRow = ctx.tx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok FROM audit_events
+         WHERE workspace_id IS NULL AND action = 'knowledge.notebook.initialize'
+         LIMIT 1`
+      );
+      const captureRows = ctx.tx.all<{ readonly resource: string | null }>(
+        `SELECT resource FROM audit_events
+         WHERE workspace_id IS NULL AND action = 'knowledge.source.register'`
+      );
+      const receipt: KnowledgeReceiptCheckResult = input.receiptCheck
+        ? checkReceiptInTx(ctx.tx, input.receiptCheck)
+        : { status: 'none' };
+      const priorSourceRow = input.priorAdmissionRequestId
+        ? ctx.tx.get<{ readonly notebook_admission_json: string | null }>(
+            `SELECT notebook_admission_json FROM audit_events
+             WHERE workspace_id IS NULL AND request_id = ?
+               AND action = 'knowledge.notebook.admit'
+               AND resource LIKE 'knowledge-source:%'
+             LIMIT 1`,
+            input.priorAdmissionRequestId
+          )
+        : undefined;
+      const proposalDecisionRow = input.proposalDecisionCheck
+        ? ctx.tx.get<{ readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM audit_events
+             WHERE workspace_id IS NULL AND request_id = ?
+               AND action = 'knowledge.proposal.decide'
+               AND resource = ?`,
+            input.proposalDecisionCheck.requestId,
+            `knowledge-proposal:${input.proposalDecisionCheck.proposalId}`
+          )
+        : undefined;
+      return {
+        initialized: initRow !== undefined,
+        captures: captureRows.map((row) => row.resource),
+        receipt,
+        priorSourceAdmission: priorSourceRow?.notebook_admission_json ?? null,
+        priorProposalDecisions: proposalDecisionRow?.count ?? 0,
+      };
+    },
+  },
+
+  stageAudit: {
+    kind: 'write',
+    op: 'knowledge.memory.stage-audit',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryStageAuditInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryStageAuditPayloadSchema.safeParse({
+        userId: record?.userId,
+        audits: record?.audits,
+      });
+      if (!parsed.success) invalidRequest('user-stage-audit-payload');
+      validateAuditsForUser(parsed.data.audits);
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryStageAuditInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryStageAuditInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      input: UserMemoryStageAuditInput
+    ): { readonly ok: true } => {
+      for (const audit of input.audits) {
+        appendAuditEvent(ctx.tx, audit);
+      }
+      return { ok: true };
+    },
+  },
+
+  createCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.create-commit',
+    'knowledge.notebook.create',
+    'knowledge_notebook_revision'
+  ),
+
+  updateCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.update-commit',
+    'knowledge.notebook.update',
+    'knowledge_notebook_revision'
+  ),
+
+  restoreCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.restore-commit',
+    'knowledge.notebook.restore',
+    'knowledge_notebook_revision'
+  ),
+
+  deleteCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.delete-commit',
+    'knowledge.notebook.delete',
+    'knowledge_notebook_revision'
+  ),
+
+  sourceRegisterCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.source-register-commit',
+    'knowledge.source.register',
+    'knowledge_source'
+  ),
+
+  proposalDecideCommit: defineUserMemoryCommitOp(
+    'knowledge.memory.proposal-decide-commit',
+    'knowledge.proposal.decide',
+    'knowledge_proposal_review'
+  ),
+});
+
 /** Storage operation bundles that Knowledge registers in the storage worker. */
 export const knowledgeStorageBundles: readonly SealedStorageOperationBundle[] = [
   knowledgeStorageOperations,
+  userMemoryStorageOperations,
 ];

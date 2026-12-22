@@ -263,6 +263,7 @@ export interface FilesSyncReviewDecisionContext {
 
 export type FilesSyncListQuery =
   | { readonly kind: 'reviews' }
+  | { readonly kind: 'attention-reviews' }
   | { readonly kind: 'review'; readonly reviewId: string }
   | { readonly kind: 'review-decision-context'; readonly reviewId: string }
   | { readonly kind: 'input-snapshots' }
@@ -905,6 +906,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       input: { readonly workspaceId: string; readonly query: FilesSyncListQuery }
     ):
       | WorkspaceSyncReviewItem[]
+      | {
+          readonly reviews: readonly WorkspaceSyncReviewItem[];
+          readonly conflictingArtifactIds: readonly string[];
+        }
       | WorkspaceSyncReviewItem
       | FilesSyncReviewDecisionContext
       | WorkspaceInputSnapshot[]
@@ -924,6 +929,16 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         switch (input.query.kind) {
           case 'reviews':
             return listWorkspaceSyncReviews(db, input.workspaceId);
+          case 'attention-reviews': {
+            const reviews = listWorkspaceSyncReviews(db, input.workspaceId);
+            const conflictingArtifactIds = ctx.tx
+              .all<{ readonly artifact_id: string }>(
+                'SELECT DISTINCT artifact_id FROM artifact_reviews WHERE workspace_id = ?',
+                input.workspaceId
+              )
+              .map((row) => row.artifact_id);
+            return { reviews, conflictingArtifactIds };
+          }
           case 'review':
             return getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
           case 'review-decision-context': {
