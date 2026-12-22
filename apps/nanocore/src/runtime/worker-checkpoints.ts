@@ -5,6 +5,7 @@ import {
   type StopReason,
 } from '@openkit/protocol';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -360,13 +361,20 @@ export async function upsertWorkerCheckpoint(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   input: UpsertWorkerCheckpointInput
 ): Promise<WorkerCheckpointRecord> {
-  const target = await workspaceTarget(db.dataRoot, input.workspaceId, { access: 'write' });
+  if (db.workspaceId !== input.workspaceId) {
+    throw new OperationError(
+      'invalid_request',
+      'Checkpoint workspace does not match selected Workspace scope.',
+      400
+    );
+  }
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
   const { value } = await getCoreStorageClient(db.dataRoot).write(
     target,
     workerCheckpointStorageOps.upsert,
     {
       caller: CORE_CALLER,
-      workspaceId: input.workspaceId,
+      workspaceId: db.workspaceId,
       threadId: input.threadId,
       turnId: input.turnId,
       goalId: input.goalId ?? null,
@@ -390,14 +398,21 @@ export async function updateWorkerCheckpoint(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   input: UpdateWorkerCheckpointInput
 ): Promise<WorkerCheckpointRecord> {
-  const target = await workspaceTarget(db.dataRoot, input.workspaceId, { access: 'write' });
+  if (db.workspaceId !== input.workspaceId) {
+    throw new OperationError(
+      'invalid_request',
+      'Checkpoint workspace does not match selected Workspace scope.',
+      400
+    );
+  }
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
   const { value } = await getCoreStorageClient(db.dataRoot).write(
     target,
     workerCheckpointStorageOps.update,
     {
       caller: CORE_CALLER,
       authorityActor: input.authorityActor,
-      workspaceId: input.workspaceId,
+      workspaceId: db.workspaceId,
       threadId: input.threadId,
       turnId: input.turnId,
       ...(input.stage !== undefined ? { stage: input.stage } : {}),

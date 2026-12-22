@@ -1865,32 +1865,191 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     }
   });
 
-  it('persists, updates, audits terminal transitions, enforces terminal immutability, clears, and reads worker checkpoints off-Main', async () => {
+  it('persists, updates, audits terminal transitions, enforces identity/terminal/stage/lineage/actor invariants (A1-A3, B1), clears, and reads worker checkpoints off-Main', async () => {
     const memberId = allocateEntityId('usr');
-    const fixture = createStorageFixture([memberId]);
+    const otherMemberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([memberId, otherMemberId]);
     roots.push(fixture.dataRoot);
     try {
+      const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
       const threadId = allocateEntityId('th');
+      const otherThreadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
+      const turn2Id = allocateEntityId('tu');
       const launchId = allocateEntityId('launch');
       const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
 
-      const created = await upsertWorkerCheckpoint(scope, {
+      for (const tid of [threadId, otherThreadId]) {
+        await createThread(historyScope, {
+          id: tid,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          name: `Checkpoint thread ${tid}`,
+          preview: 'Checkpoint thread',
+          visibility: 'workspace',
+          entryPath: 'conversation',
+          createdAt: '2026-12-22T02:00:00.000Z',
+          updatedAt: '2026-12-22T02:00:00.000Z',
+          status: 'active',
+        } as never);
+      }
+      await createTurn(historyScope, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId,
+          triggerActor: { kind: 'user', id: memberId },
+          error: null,
+          agentId: 'agent-default',
+          agentProfileId: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Turn 1',
+        start: true,
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+      await createTurn(historyScope, {
+        turn: {
+          id: turn2Id,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId: otherThreadId,
+          triggerActor: { kind: 'user', id: memberId },
+          error: null,
+          agentId: 'agent-default',
+          agentProfileId: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Turn 2',
+        start: true,
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+
+      // A3: Selected Workspace mismatch in upsertWorkerCheckpoint/updateWorkerCheckpoint refuses invalid_request 400!
+      const otherWorkspaceId = allocateEntityId('ws');
+      await expect(
+        upsertWorkerCheckpoint(scope, {
+          workspaceId: otherWorkspaceId,
+          threadId,
+          turnId,
+          requestId: 'req_wrong_ws',
+          requestInputHash: 'h'.repeat(64),
+          stage: 'preparing',
+          iteration: 0,
+        })
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+      await expect(
+        updateWorkerCheckpoint(scope, {
+          authorityActor: { kind: 'user', id: memberId },
+          workspaceId: otherWorkspaceId,
+          threadId,
+          turnId,
+          stage: 'running_worker',
+        })
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+
+      // A3: Wrong Thread for stored Turn (or nonexistent Turn) refuses worker_checkpoint_conflict 409!
+      await expect(
+        upsertWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: otherThreadId,
+          turnId,
+          requestId: 'req_wrong_thread',
+          requestInputHash: 'h'.repeat(64),
+          stage: 'preparing',
+          iteration: 0,
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      await expect(
+        upsertWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId: allocateEntityId('tu'),
+          requestId: 'req_missing_turn',
+          requestInputHash: 'h'.repeat(64),
+          stage: 'preparing',
+          iteration: 0,
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      const originalUpsert = {
         workspaceId: fixture.workspaceId,
         threadId,
         turnId,
         requestId: 'req_ckpt_1',
         requestInputHash: 'h'.repeat(64),
-        stage: 'preparing',
+        stage: 'preparing' as const,
         iteration: 0,
         now: () => '2026-12-22T02:00:00.000Z',
-      });
+      };
+      const created = await upsertWorkerCheckpoint(scope, originalUpsert);
       expect(created.stage).toBe('preparing');
       expect(created.replayInstruction).toBe(false);
 
+      // A1: Upsert with conflicting requestId or requestInputHash refuses 409 and leaves original intact!
+      await expect(
+        upsertWorkerCheckpoint(scope, {
+          ...originalUpsert,
+          requestId: 'req_other',
+          requestInputHash: 'x'.repeat(64),
+          stage: 'running_worker',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
       expect(
         await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
       ).toEqual(created);
+
+      // A2: Contradictory stage + stopReason (stage: 'completed' with stopReason: 'error', or non-terminal with stopReason) refuses 409 with zero Audit!
+      await expect(
+        updateWorkerCheckpoint(scope, {
+          authorityActor: { kind: 'user', id: memberId },
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          stage: 'completed',
+          stopReason: 'error',
+          now: () => '2026-12-22T02:00:30.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      await expect(
+        updateWorkerCheckpoint(scope, {
+          authorityActor: { kind: 'user', id: memberId },
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          stage: 'running_worker',
+          stopReason: 'completed',
+          now: () => '2026-12-22T02:00:31.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      expect(
+        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toEqual(created);
+
+      // B1: Live update with a different person's actor refuses 409 and writes zero Audit!
+      await expect(
+        updateWorkerCheckpoint(scope, {
+          authorityActor: { kind: 'user', id: otherMemberId },
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          stage: 'completed',
+          iteration: 1,
+          stopReason: 'completed',
+          workerSessionId: launchId,
+          now: () => '2026-12-22T02:00:40.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      expect(
+        (await listWorkspaceAuditEvents(fixture.dataRoot, fixture.workspaceId, CORE_CALLER)).filter(
+          (e) => e.action === 'worker.checkpoint.terminal'
+        )
+      ).toHaveLength(0);
+
       expect(
         await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
       ).toEqual(created);
@@ -1929,6 +2088,15 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(completed.stopReason).toBe('completed');
       expect(completed.workerSessionId).toBe(launchId);
 
+      // A1: Repeating the original preparing upsert after terminal MUST refuse 409 and preserve completed!
+      await expect(upsertWorkerCheckpoint(scope, originalUpsert)).rejects.toMatchObject({
+        code: 'worker_checkpoint_conflict',
+        status: 409,
+      });
+      expect(
+        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toEqual(completed);
+
       // Identical terminal update is idempotent; contradictory update is refused with 409.
       const replayed = await updateWorkerCheckpoint(scope, {
         authorityActor: { kind: 'user', id: memberId },
@@ -1965,8 +2133,26 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(terminalAudits[0]).toMatchObject({
         turnId,
         threadId,
+        actor: { kind: 'user', id: memberId },
         outcome: 'succeeded',
       });
+
+      // Turn 2 under otherThreadId can still be checkpointed and found cleanly under its own Thread.
+      const created2 = await upsertWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: otherThreadId,
+        turnId: turn2Id,
+        requestId: 'req_ckpt_2',
+        requestInputHash: 'j'.repeat(64),
+        stage: 'preparing',
+        iteration: 0,
+        now: () => '2026-12-22T02:04:00.000Z',
+      });
+      expect(await execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, turn2Id)).toEqual({
+        workspaceId: fixture.workspaceId,
+        threadId: otherThreadId,
+      });
+      expect(created2.threadId).toBe(otherThreadId);
 
       expect(
         await clearWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
