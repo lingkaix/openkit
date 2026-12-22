@@ -10,8 +10,8 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
-import { userDbPath } from './fs-layout.js';
-import { applyScopedMigrations } from './migrate.js';
+import { serverStoragePath, userDbPath } from './fs-layout.js';
+import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
 
 /**
  * Tells a User database that was never created from one that was lost.
@@ -21,6 +21,7 @@ import { applyScopedMigrations } from './migrate.js';
  * nothing creates a new one in its place. Only boot preparation and the storage worker call this.
  */
 const recordKey = (userId: string) => `storage.user-database:${userId}`;
+const nanoHostRecordKey = 'storage.server-owner:nanohost';
 
 /** `lost` also covers an empty file: this module never leaves one behind. */
 export function userDatabaseState(
@@ -77,6 +78,55 @@ export function createUserDatabase(
 function isRecorded(core: Database.Database, userId: string): boolean {
   return Boolean(
     core.prepare('SELECT 1 FROM server_settings WHERE key = ?').get(recordKey(userId))
+  );
+}
+
+/** Tells a NanoHost extension database that was never created from one that was lost. */
+export function nanoHostDatabaseState(
+  core: Database.Database,
+  dataRoot: string
+): 'present' | 'lost' | 'never-created' {
+  const path = serverStoragePath(dataRoot, 'nanohost');
+  if (existsSync(path)) return statSync(path).size > 0 ? 'present' : 'lost';
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    if (existsSync(`${path}${suffix}`)) return 'lost';
+  }
+  return isNanoHostRecorded(core) ? 'lost' : 'never-created';
+}
+
+/** Records that the NanoHost extension database exists, so its later absence is a loss. */
+export function recordNanoHostDatabase(core: Database.Database): void {
+  if (isNanoHostRecorded(core)) return;
+  core
+    .prepare(
+      `INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, '{}', ?, 1)`
+    )
+    .run(nanoHostRecordKey, new Date().toISOString());
+}
+
+/** Creates the NanoHost extension database atomically when it has never existed, and records it. */
+export function createNanoHostDatabase(core: Database.Database, dataRoot: string): void {
+  const path = serverStoragePath(dataRoot, 'nanohost');
+  const unfinished = `${path}.creating`;
+  mkdirSync(dirname(path), { recursive: true });
+  for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`])
+    rmSync(file, { force: true });
+  const sqlite = new Database(unfinished);
+  try {
+    applyServerOwnerJournal(sqlite, 'nanohost', () => new Database(':memory:'));
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    sqlite.close();
+  }
+  sync(unfinished);
+  renameSync(unfinished, path);
+  sync(dirname(path));
+  recordNanoHostDatabase(core);
+}
+
+function isNanoHostRecorded(core: Database.Database): boolean {
+  return Boolean(
+    core.prepare('SELECT 1 FROM server_settings WHERE key = ?').get(nanoHostRecordKey)
   );
 }
 

@@ -1,0 +1,122 @@
+// openkit-test-platform: posix
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { dirname, join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { serverStoragePath } from '../storage/fs-layout.js';
+import {
+  disposeCores,
+  ok,
+  openSession,
+  setUpAdministrator,
+  startCore,
+  startEmptyDeployment,
+} from '../test-support/core-process.js';
+
+afterAll(disposeCores);
+
+async function freePort(): Promise<number> {
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const { port } = reservation.address() as { port: number };
+  await new Promise((resolve) => reservation.close(resolve));
+  return port;
+}
+
+describe('Core prepares the NanoHost extension database at boot', () => {
+  it('opens the NanoHost database for enrollment, preserves it across restart, and never recreates a lost one', async () => {
+    const { core: initial, setupToken } = await startEmptyDeployment(false);
+    ok(await setUpAdministrator(initial, setupToken));
+    const dataRoot = initial.dataRoot;
+    expect(await initial.stop()).toBe(0);
+
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    expect(existsSync(nhPath)).toBe(true);
+
+    const port = await freePort();
+    const slots = join(dirname(dataRoot), 'host-credentials');
+    await mkdir(slots, { recursive: true });
+    const { deploymentId } = JSON.parse(
+      await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+    ) as { deploymentId: string };
+    const configPath = join(dataRoot, 'config', 'server.jsonc');
+    const authored = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...authored,
+        nanohost: {
+          bind: { host: '127.0.0.1', port },
+          credentialRef: 'nanohost-transport:boot-test',
+          credentialSlots: {
+            A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
+            B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
+          },
+          deploymentId,
+          identityId: 'stand-in-host',
+          rendezvousUrl: `http://127.0.0.1:${port}`,
+        },
+      })
+    );
+
+    const running = await startCore({ dataRoot, mode: 'server' });
+    const admin = await openSession(running, 'administrator');
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+
+    const enrolled = await running.call(
+      'nanohost.enroll',
+      { targetSlot: 'A', expiresAt },
+      admin.session
+    );
+    expect(enrolled.status).toBe(201);
+    expect(enrolled.body.identityId).toBe('stand-in-host');
+    expect(enrolled.body.record.status).toBe('active');
+
+    const runtimeTarget = await running.call('nanohost.runtime-target', {}, admin.session);
+    expect(runtimeTarget.status).toBe(404);
+    expect(runtimeTarget.body.code).toBe('nanohost_runtime_target_not_found');
+    expect(await running.stop()).toBe(0);
+
+    // Restart preserves the enrolled NanoHost identity.
+    const restarted = await startCore({ dataRoot, mode: 'server' });
+    const adminAfterRestart = await openSession(restarted, 'administrator');
+    const duplicate = await restarted.call(
+      'nanohost.enroll',
+      { targetSlot: 'B', expiresAt },
+      adminAfterRestart.session
+    );
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.code).toBe('nanohost_already_enrolled');
+    const runtimeTargetAfterRestart = await restarted.call(
+      'nanohost.runtime-target',
+      {},
+      adminAfterRestart.session
+    );
+    expect(runtimeTargetAfterRestart.status).toBe(404);
+    expect(runtimeTargetAfterRestart.body.code).toBe('nanohost_runtime_target_not_found');
+    expect(await restarted.stop()).toBe(0);
+
+    // Removing a previously created NanoHost database is a loss: restart never silently recreates it.
+    await rm(nhPath, { force: true });
+    await rm(`${nhPath}-wal`, { force: true });
+    await rm(`${nhPath}-shm`, { force: true });
+    const afterLoss = await startCore({ dataRoot, mode: 'server' });
+    expect(existsSync(nhPath)).toBe(false);
+    const adminAfterLoss = await openSession(afterLoss, 'administrator');
+    const refused = await afterLoss.call(
+      'nanohost.enroll',
+      { targetSlot: 'B', expiresAt },
+      adminAfterLoss.session
+    );
+    expect(refused.status).toBe(503);
+    const targetAfterLoss = await afterLoss.call(
+      'nanohost.runtime-target',
+      {},
+      adminAfterLoss.session
+    );
+    expect(targetAfterLoss.status).toBe(503);
+    expect(targetAfterLoss.body.code).toBe('nanohost_transport_storage_unavailable');
+    expect(await afterLoss.stop()).toBe(0);
+  });
+});
