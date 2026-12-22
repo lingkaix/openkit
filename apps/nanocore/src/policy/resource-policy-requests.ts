@@ -1,14 +1,7 @@
 import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
-import { verifyObjectFactGate, workspaceIdForOwner } from '@openkit/protocol';
-import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
-import { isThreadIdVisible } from '../auth/thread-visibility.js';
-
-export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
-
 import {
   parseWorkspacePolicyDocument,
-  WORKSPACE_RESOURCE_POLICY_FEATURE,
-  WorkspaceConfigSchema,
+  type WorkspaceConfigSchema,
   workspacePolicyRecipient,
 } from '@openkit/config-schema';
 import {
@@ -16,12 +9,15 @@ import {
   AuthenticationSessionIdSchema,
   LaunchIdSchema,
   responsibleUserIdForActor,
+  type Thread,
   ThreadIdSchema,
+  type Turn,
   TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
+  workspaceIdForOwner,
 } from '@openkit/protocol';
-import { applyEdits, modify, parse } from 'jsonc-parser';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -30,24 +26,17 @@ import {
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { isThreadIdVisible, type ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import type { FsStore } from '../lib/store.js';
-import { commandInputHash } from '../runtime/idempotent-command.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { createGate, type PendingRequestRecord, preflightPendingRequest } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import {
-  raiseRecordedPendingRequest,
-  requireUsableRecord,
-} from '../runtime/pending-request-flow.js';
-import {
-  type PendingRequestRecord,
-  preflightPendingRequest,
-  type RaisePendingRequestInput,
-} from '../runtime/pending-requests.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
-import { EMPTY_POLICY_DOCUMENT } from './statements.js';
+
+export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
 
 /** Captured non-secret credential or Worker lineage, rechecked by its existing current authority owners. */
 const ResourcePolicyRequestOriginSchema = z.discriminatedUnion('kind', [
@@ -92,13 +81,142 @@ export const ResourcePolicyRequestIntentSchema = z
   })
   .strict();
 
-/** Reuses the current configuration and Pending Request owners, without a grant store or runner. */
+/** Minimal read store port for resource Policy request validation and creation. */
+export interface ResourcePolicyStorePort extends ThreadVisibilityReadPort {
+  getTurnById(turnId: string): Turn;
+  getTurnLineage(turn: Turn): { readonly launchId?: string | null | undefined } | null | undefined;
+  listThreadTurns(workspaceId: string, threadId: string): readonly Pick<Turn, 'status'>[];
+}
+
+/** Reuses the current configuration and Gate owners, without a separate grant store or runner. */
 export interface ResourcePolicyRequestDependencies {
   readonly coreDb: CoreDb;
-  readonly store: FsStore;
+  readonly store: ResourcePolicyStorePort;
   readonly workspaceDb: Pick<WorkspaceDb, 'sqlite'>;
   readonly manager: RuntimeConfigManager;
   readonly files: RuntimeConfigFileService;
+}
+
+/** Input for raising one resource-policy approval Gate. */
+export interface RaiseResourcePolicyGateInput {
+  readonly requestId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly raisingTurnId: string;
+  readonly requestItemId: string;
+  readonly requesterKind: PendingRequestRecord['requesterKind'];
+  readonly responsibleUserId: string;
+  readonly agentId?: string | null | undefined;
+  readonly launchId?: string | null | undefined;
+  readonly now: string;
+}
+
+interface RawPendingRequestRow {
+  readonly request_id: string;
+  readonly workspace_id: string;
+  readonly thread_id: string;
+  readonly raising_turn_id: string;
+  readonly request_item_id: string;
+  readonly kind: 'approval' | 'user-input';
+  readonly requester_kind: PendingRequestRecord['requesterKind'];
+  readonly agent_id: string | null;
+  readonly launch_id: string | null;
+  readonly responsible_user_id: string;
+  readonly state: PendingRequestRecord['state'];
+  readonly resolution: PendingRequestRecord['resolution'];
+  readonly deciding_actor_kind: PendingRequestRecord['decidingActorKind'];
+  readonly deciding_actor_id: string | null;
+  readonly deciding_actor_context_json: string | null;
+  readonly decided_at: string | null;
+  readonly answer_map_json: string | null;
+  readonly ending: PendingRequestRecord['ending'];
+  readonly invalidating_event: string | null;
+  readonly ending_actor_kind: PendingRequestRecord['endingActorKind'];
+  readonly ending_actor_id: string | null;
+  readonly ended_at: string | null;
+  readonly server_id: string | null;
+  readonly catalog_revision: string | null;
+  readonly schema_snapshot_id: string | null;
+  readonly tool_name: string | null;
+  readonly canonical_arguments_json: string | null;
+  readonly arguments_digest: string | null;
+  readonly package_digest: string | null;
+  readonly policy_decision_id: string | null;
+  readonly approval_kind: PendingRequestRecord['approvalKind'];
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly questions_json: string | null;
+  readonly governed_intent_json: string | null;
+  readonly expires_at: string | null;
+  readonly claim: PendingRequestRecord['claim'];
+  readonly execution_call_id: string | null;
+  readonly disposition: PendingRequestRecord['disposition'];
+  readonly disposition_reason: string | null;
+  readonly delivery: PendingRequestRecord['delivery'];
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+/** Projects one `pending_requests` row into the canonical `PendingRequestRecord` shape. */
+export function readPendingRequestRowFromSqlite(
+  sqlite: WorkspaceDb['sqlite'],
+  requestId: string
+): PendingRequestRecord | null {
+  const row = sqlite
+    .prepare('SELECT * FROM pending_requests WHERE request_id = ?')
+    .get(requestId) as RawPendingRequestRow | undefined;
+  if (!row) return null;
+  return {
+    requestId: row.request_id,
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+    raisingTurnId: row.raising_turn_id,
+    requestItemId: row.request_item_id,
+    kind: row.kind,
+    requesterKind: row.requester_kind,
+    agentId: row.agent_id,
+    launchId: row.launch_id,
+    responsibleUserId: row.responsible_user_id,
+    state: row.state,
+    resolution: row.resolution,
+    decidingActorKind: row.deciding_actor_kind,
+    decidingActorId: row.deciding_actor_id,
+    decidingActorContext: row.deciding_actor_context_json
+      ? (JSON.parse(row.deciding_actor_context_json) as Readonly<Record<string, unknown>>)
+      : null,
+    decidedAt: row.decided_at,
+    answerMap: row.answer_map_json
+      ? (JSON.parse(row.answer_map_json) as Readonly<Record<string, unknown>>)
+      : null,
+    ending: row.ending,
+    invalidatingEvent: row.invalidating_event,
+    endingActorKind: row.ending_actor_kind,
+    endingActorId: row.ending_actor_id,
+    endedAt: row.ended_at,
+    serverId: row.server_id,
+    catalogRevision: row.catalog_revision,
+    schemaSnapshotId: row.schema_snapshot_id,
+    toolName: row.tool_name,
+    canonicalArgumentsJson: row.canonical_arguments_json,
+    argumentsDigest: row.arguments_digest,
+    packageDigest: row.package_digest,
+    policyDecisionId: row.policy_decision_id,
+    approvalKind: row.approval_kind,
+    title: row.title,
+    description: row.description,
+    questions: row.questions_json ? (JSON.parse(row.questions_json) as readonly unknown[]) : null,
+    governedIntent: row.governed_intent_json
+      ? (JSON.parse(row.governed_intent_json) as Readonly<Record<string, unknown>>)
+      : null,
+    expiresAt: row.expires_at,
+    claim: row.claim,
+    executionCallId: row.execution_call_id,
+    disposition: row.disposition,
+    dispositionReason: row.disposition_reason,
+    delivery: row.delivery,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 /** Selects only this governed intent; other requests retain their existing command owners. */
@@ -112,43 +230,64 @@ export function isResourcePolicyRequest(record: PendingRequestRecord): boolean {
 
 /** Captures caller-selected terms without resolving the requested resource or disclosing its metadata. */
 export async function raiseResourcePolicyRequest(
-  dependencies: Pick<ResourcePolicyRequestDependencies, 'store' | 'workspaceDb'>,
-  input: Omit<RaisePendingRequestInput, 'kind' | 'approval' | 'governedIntent' | 'call'>,
+  dependencies: Pick<ResourcePolicyRequestDependencies, 'coreDb' | 'store' | 'workspaceDb'>,
+  input: RaiseResourcePolicyGateInput,
   change: z.input<typeof ResourcePolicyChangeSchema>,
   origin: z.input<typeof ResourcePolicyRequestOriginSchema>
 ): Promise<PendingRequestRecord> {
-  const raisedInput: RaisePendingRequestInput = {
-    ...input,
-    kind: 'approval',
-    governedIntent: ResourcePolicyRequestIntentSchema.parse({
-      operation: 'workspace.resource-access-change',
-      change,
-      origin,
-    }),
-    approval: {
-      kind: 'permission',
-      title: 'Workspace resource access change',
-      description:
-        'Review the captured family, resource, target rights and configuration revision. Approval alone changes no assignment.',
-    },
+  const governedIntent = ResourcePolicyRequestIntentSchema.parse({
+    operation: 'workspace.resource-access-change',
+    change,
+    origin,
+  });
+  const approval = {
+    kind: 'permission' as const,
+    title: 'Workspace resource access change',
+    description:
+      'Review the captured family, resource, target rights and configuration revision. Approval alone changes no assignment.',
   };
-  const prior = preflightPendingRequest(dependencies.workspaceDb.sqlite, raisedInput);
+  const prior = readPendingRequestRowFromSqlite(dependencies.workspaceDb.sqlite, input.requestId);
   if (prior) {
-    // Existing partial lineage is inspect-only; retry must not reconstruct its missing counterpart.
-    return requireUsableRecord(
-      dependencies.store,
-      dependencies.workspaceDb.sqlite,
-      prior.requestId,
-      prior.workspaceId,
-      prior.threadId
+    preflightPendingRequest({
+      requestId: input.requestId,
+      workspaceId: input.workspaceId,
+      threadId: input.threadId,
+      kind: 'approval',
+      responsibleUserId: input.responsibleUserId,
+    });
+    return prior;
+  }
+  const turnRow = dependencies.workspaceDb.sqlite
+    .prepare('SELECT revision FROM control_turns WHERE id = ?')
+    .get(input.raisingTurnId) as { readonly revision: number } | undefined;
+  if (!turnRow) {
+    throw new PendingRequestCommandError(
+      'resource_policy_unavailable',
+      'Resource Policy Gate creation requires an active raising Turn.',
+      503
     );
   }
-  const record = await raiseRecordedPendingRequest(
-    dependencies.store,
-    dependencies.workspaceDb.sqlite,
-    raisedInput
-  );
-  return record;
+  const target = await workspaceTarget(dependencies.coreDb.dataRoot, input.workspaceId, {
+    access: 'write',
+  });
+  const created = await createGate(dependencies.coreDb.dataRoot, target, {
+    requestId: input.requestId,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+    raisingTurnId: input.raisingTurnId,
+    requestItemId: input.requestItemId,
+    kind: 'approval',
+    requesterKind: input.requesterKind,
+    responsibleUserId: input.responsibleUserId,
+    expectedGeneration: target.generation,
+    expectedTurnRevision: turnRow.revision,
+    ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+    ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
+    approval,
+    governedIntent,
+    now: input.now,
+  });
+  return created;
 }
 
 /** Rechecks the original credential or trusted Worker responsibility without replaying its original Turn. */
@@ -252,7 +391,7 @@ export function checkResourcePolicyCommandIntent(
   if (!isResourcePolicyRequest(record)) return;
   if (!actor || !isAdministratorCredentialCurrent(dependencies, actor)) {
     throw new PendingRequestCommandError(
-      'workspace_access_denied',
+      WORKSPACE_ACCESS_DENIED.code,
       'The deciding credential is no longer current.',
       403
     );
@@ -265,18 +404,18 @@ export function checkResourcePolicyCommandIntent(
     !isResourcePolicyRequesterCurrent(dependencies, record)
   ) {
     throw new PendingRequestCommandError(
-      'workspace_access_denied',
+      WORKSPACE_ACCESS_DENIED.code,
       'Current Workspace Policy authority is required.',
       403
     );
   }
   const { change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
-  let thread: ReturnType<FsStore['getThread']>;
+  let thread: Thread;
   try {
     thread = dependencies.store.getThread(record.workspaceId, change.resource.id);
   } catch (cause) {
     throw new PendingRequestCommandError(
-      'workspace_access_denied',
+      WORKSPACE_ACCESS_DENIED.code,
       'The requested resource is unavailable.',
       403,
       { cause }
@@ -287,7 +426,7 @@ export function checkResourcePolicyCommandIntent(
     workspaceIdForOwner(thread.owner) !== record.workspaceId
   ) {
     throw new PendingRequestCommandError(
-      'workspace_access_denied',
+      WORKSPACE_ACCESS_DENIED.code,
       'The requested resource is unavailable.',
       403
     );
@@ -308,7 +447,7 @@ export function checkResourcePolicyCommandIntent(
           .agentManifests.some((manifest) => manifest.id === subject.agentId))
     ) {
       throw new PendingRequestCommandError(
-        'workspace_access_denied',
+        WORKSPACE_ACCESS_DENIED.code,
         'A current allocation target is unavailable.',
         403
       );
@@ -324,228 +463,33 @@ export function checkResourcePolicyCommandIntent(
   }
 }
 
-/** Applies one unused approved intent under distinct current confirmation through the sole CAS writer. */
+/**
+ * Applies one unused approved intent under distinct current confirmation.
+ *
+ * Claiming and settling a `pending_requests` command intent requires Gate's protected lifecycle
+ * claim/finish operations from History. Until those operations land on the shared storage path,
+ * refuse fail-closed rather than writing `pending_requests` outside the runner or returning false
+ * success.
+ */
 export async function applyResourcePolicyRequest(
-  dependencies: ResourcePolicyRequestDependencies,
-  input: {
+  _dependencies: ResourcePolicyRequestDependencies,
+  _input: {
     readonly requestId: string;
     readonly workspaceId: string;
     readonly threadId: string;
     readonly actor: Actor;
     readonly confirmation: string;
   }
-) {
-  let record = requireUsableRecord(
-    dependencies.store,
-    dependencies.workspaceDb.sqlite,
-    input.requestId,
-    input.workspaceId,
-    input.threadId
+): Promise<{
+  readonly saved: Awaited<ReturnType<ResourcePolicyRequestDependencies['files']['updateFile']>>;
+  readonly reload: Awaited<ReturnType<ResourcePolicyRequestDependencies['manager']['reload']>>;
+}> {
+  throw new PendingRequestCommandError(
+    'resource_policy_unavailable',
+    'Resource Policy approval claim/finish operation is not wired on Gate yet.',
+    503
   );
-  if (
-    !isResourcePolicyRequest(record) ||
-    input.confirmation !== 'APPLY WORKSPACE RESOURCE POLICY' ||
-    record.state !== 'resolved' ||
-    record.resolution !== 'granted' ||
-    record.claim !== 'unclaimed' ||
-    !record.decidingActorContext
-  ) {
-    throw new PendingRequestCommandError(
-      'resource_policy_confirmation_required',
-      'An unused approval and distinct confirmation are required.',
-      409
-    );
-  }
-  const policySubjects =
-    ResourcePolicyRequestIntentSchema.parse(
-      record.governedIntent
-    ).change.replacement?.statements.flatMap((statement) => {
-      const subject = workspacePolicyRecipient(statement);
-      return subject ? [subject.userId] : [];
-    }) ?? [];
-  const membership = {
-    mode: 'workspace',
-    workspaceId: record.workspaceId,
-    memberUserIds: [
-      ...new Set([
-        input.actor.userId,
-        record.responsibleUserId,
-        record.decidingActorContext.userId,
-        ...policySubjects,
-      ]),
-    ],
-  } as const;
-  const checkCurrentPolicyAuthority = () => {
-    checkResourcePolicyCommandIntent(dependencies, record, input.actor);
-    checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
-  };
-  await withWorkerWorkspaceMembership(dependencies.coreDb, membership, checkCurrentPolicyAuthority);
-  // r17 (Policy): fail-closed Policy decision gate before authoring Workspace policy changes.
-  verifyObjectFactGate({
-    ownerModule: 'Policy',
-    object: 'Policy',
-    originalKey: `${record.workspaceId}:${record.requestId}`,
-    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-    liveAuthority: true,
-  });
-  const { change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
-  const id = `workspaces/${record.workspaceId}/workspace.jsonc`;
-  const file = dependencies.files.readFile(id);
-  const config = WorkspaceConfigSchema.parse(parse(file.content));
-  const current = parseWorkspacePolicyDocument(
-    record.workspaceId,
-    config.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-  );
-  const statements = current.statements.filter(
-    (statement) =>
-      !statement.scope.resources.some(
-        (resource) =>
-          resource.kind === 'container' &&
-          resource.container.kind === 'thread' &&
-          resource.container.id === change.resource.id
-      )
-  );
-  const authoredAt = new Date().toISOString();
-  for (const statement of change.replacement?.statements ?? [])
-    statements.push({
-      ...statement,
-      author: { kind: 'human', id: input.actor.userId },
-      authority: { kind: 'human', userId: input.actor.userId },
-      authoredAt,
-    });
-  const document = parseWorkspacePolicyDocument(record.workspaceId, {
-    schemaVersion: 1,
-    statements,
-  });
-  let content = applyEdits(
-    file.content,
-    modify(file.content, ['workspace', 'policy', 'mediation'], document, {})
-  );
-  const requiredFeatures = [
-    ...new Set([...(config.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
-  ];
-  content = applyEdits(content, modify(content, ['requiredFeatures'], requiredFeatures, {}));
-  WorkspaceConfigSchema.parse(parse(content));
-  const claimed = await dependencies.store.applyPendingRequestCommand(input.workspaceId, {
-    action: 'claim-command',
-    workspaceId: input.workspaceId,
-    threadId: input.threadId,
-    requestId: record.requestId,
-    expected: [{ requestId: record.requestId, sourceHash: commandInputHash(record) }],
-    now: new Date().toISOString(),
-  });
-  if (claimed.applied !== 'claimed' || !claimed.requestIds.includes(record.requestId))
-    throw new PendingRequestCommandError(
-      'request_not_pending',
-      'This approved change is no longer unused.',
-      409
-    );
-  record = requireUsableRecord(
-    dependencies.store,
-    dependencies.workspaceDb.sqlite,
-    record.requestId,
-    input.workspaceId,
-    input.threadId
-  );
-  if (record.claim !== 'claimed' || record.disposition !== null)
-    throw new PendingRequestCommandError(
-      'recovery_required',
-      'The claimed Policy intent is already settled; execution will not repeat.',
-      409
-    );
-  let effectAttempted = false;
-  let result: {
-    saved: Awaited<ReturnType<ResourcePolicyRequestDependencies['files']['updateFile']>>;
-    reload: Awaited<ReturnType<ResourcePolicyRequestDependencies['manager']['reload']>>;
-  };
-
-  try {
-    await withWorkerWorkspaceMembership(
-      dependencies.coreDb,
-      membership,
-      checkCurrentPolicyAuthority
-    );
-    effectAttempted = true;
-    const saved = await dependencies.files.updateFile({
-      id,
-      kind: 'workspace',
-      content,
-      expectedRevision: change.expectedRevision,
-    });
-    const reload = await dependencies.manager.reload({ dryRun: false, mode: 'safe' });
-    result = { saved, reload };
-  } catch (error) {
-    // Saved configuration and loaded state remain separate effect domains.
-    const current = requireUsableRecord(
-      dependencies.store,
-      dependencies.workspaceDb.sqlite,
-      record.requestId,
-      input.workspaceId,
-      input.threadId
-    );
-    const failed = await dependencies.store.applyPendingRequestCommand(input.workspaceId, {
-      action: 'finish',
-      workspaceId: input.workspaceId,
-      threadId: input.threadId,
-      requestId: record.requestId,
-      expected: [{ requestId: record.requestId, sourceHash: commandInputHash(current) }],
-      disposition: effectAttempted ? 'outcome-unknown' : 'execution-error',
-      reason: effectAttempted
-        ? 'Inspect saved and effective Workspace configuration before retry.'
-        : 'Current authority refused the change before effect submission.',
-      heldResult: null,
-      now: new Date().toISOString(),
-    });
-    const failedRecord = requireUsableRecord(
-      dependencies.store,
-      dependencies.workspaceDb.sqlite,
-      record.requestId,
-      input.workspaceId,
-      input.threadId
-    );
-    if (
-      failed.applied === 'lost' ||
-      !failed.requestIds.includes(record.requestId) ||
-      failedRecord.claim !== 'finished'
-    )
-      throw new PendingRequestCommandError(
-        'recovery_required',
-        'The execution disposition requires inspection.',
-        409,
-        { cause: error }
-      );
-    throw error;
-  }
-  const currentRecord = requireUsableRecord(
-    dependencies.store,
-    dependencies.workspaceDb.sqlite,
-    record.requestId,
-    input.workspaceId,
-    input.threadId
-  );
-  const settled = await dependencies.store.applyPendingRequestCommand(input.workspaceId, {
-    action: 'finish',
-    workspaceId: input.workspaceId,
-    threadId: input.threadId,
-    requestId: record.requestId,
-    expected: [{ requestId: record.requestId, sourceHash: commandInputHash(currentRecord) }],
-    disposition: 'approved-executed',
-    reason: null,
-    heldResult: z.json().parse(result),
-    now: new Date().toISOString(),
-  });
-  if (settled.applied === 'lost' || !settled.requestIds.includes(record.requestId))
-    throw new PendingRequestCommandError(
-      'recovery_required',
-      'The Policy execution disposition requires inspection.',
-      409
-    );
-  requireUsableRecord(
-    dependencies.store,
-    dependencies.workspaceDb.sqlite,
-    record.requestId,
-    input.workspaceId,
-    input.threadId
-  );
-  return result;
 }
+
+// Keep WorkspaceConfigSchema referenced for schema validation once Gate claim/finish lands.
+export type ResourcePolicyWorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;

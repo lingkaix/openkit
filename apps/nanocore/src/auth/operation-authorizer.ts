@@ -11,7 +11,6 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError } from '../api-errors.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import type { FsStore } from '../lib/store.js';
 import type {
   AssistantOperationInvocationContext,
   OperationInvocationContext,
@@ -28,8 +27,6 @@ import {
   findSchedulerAdmissionForWorkerLineage,
   type SchedulerExecutionLineage,
 } from '../scheduler-records.js';
-import { hasStorageReceiptByKey } from '../storage/command-request-records.js';
-import type { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import { quickChatWorkspaceIdForUser } from '../storage/workspace-owner-records.js';
 import { readWorkspaceDeletionRequest } from '../workspace-deletion-request.js';
@@ -53,7 +50,21 @@ import {
   isThreadIdVisible,
   readThreadPolicyAncestors,
   readThreadPolicyFacts,
+  type ThreadVisibilityReadPort,
 } from './thread-visibility.js';
+
+/** Minimal read port required for Thread audience and scheduled-event disclosure checks. */
+export interface ThreadAudienceStorePort extends ThreadVisibilityReadPort {
+  getTurnById(turnId: string): { readonly agentId?: string | null | undefined };
+  getTurnLineage(
+    turn: ReturnType<ThreadAudienceStorePort['getTurnById']>
+  ): { readonly launchId?: string | null | undefined } | null | undefined;
+}
+
+/** Narrow lifecycle-closure reader required by `authorizedWorkspaceSet`. */
+export interface WorkspaceLifecycleClosurePort {
+  isWorkspaceLifecycleClosed(dataRoot: string, workspaceId: string): boolean;
+}
 
 export type { ProductAccessTarget } from '../policy/workspace-access.js';
 /** Canonical target of the existing product-authorization entry, also used by credential adapters. */
@@ -1169,10 +1180,10 @@ export function hasWorkspaceDeletionRetryAuthority(
     return (
       current.administrator ||
       (current.ownerUserId === actor.userId &&
-        hasStorageReceiptByKey(
-          coreDb.sqlite,
-          JSON.stringify(['workspace.lifecycle-delete', workspaceId, request.requestId])
-        ))
+        coreDb.sqlite
+          .prepare('SELECT 1 FROM idempotency_requests WHERE request_key = ? LIMIT 1')
+          .get(JSON.stringify(['workspace.lifecycle-delete', workspaceId, request.requestId])) !==
+          undefined)
     );
   }
   // Administrators may inspect a contradictory request through the deletion owner, which returns recovery_required before effects. A malformed record never supplies member authority.
@@ -1314,7 +1325,7 @@ export function authorizeWorkspace(
 
 /** Audience is checked after selected-Workspace authority and before addressed content. */
 export function requireThreadAudience(
-  store: FsStore,
+  store: ThreadAudienceStorePort,
   coreDb: CoreDb,
   entry:
     | Exclude<OperationInvocationContext, { kind: 'bootstrap' }>
@@ -1548,7 +1559,7 @@ export function authorizedWorkspaceSet(
   coreDb: CoreDb,
   actor: Actor,
   access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'>,
-  nativeScope: Pick<ReturnType<typeof getControlStoreWorkerClient>, 'isWorkspaceLifecycleClosed'>
+  nativeScope: WorkspaceLifecycleClosurePort
 ): string[] {
   const candidates = isCurrentDeploymentAdministrator(coreDb, actor)
     ? listActiveWorkspaceIds(coreDb)
@@ -1582,7 +1593,7 @@ export type { PolicyPort } from './policy-port.js';
 /** A polling Worker can create a Workspace-visible child only while its original audience and lease still permit it. */
 export function canPublishScheduledEvent(
   coreDb: CoreDb,
-  store: FsStore,
+  store: ThreadAudienceStorePort,
   source: SchedulerExecutionLineage & { readonly triggerActor: ActorRef }
 ): boolean {
   const thread = store.getThread(source.workspaceId, source.threadId);

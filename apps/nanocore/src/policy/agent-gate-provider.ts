@@ -3,6 +3,7 @@ import {
   type PolicyBindingV1,
   PolicyResourceV1Schema,
   PolicySubjectV1Schema,
+  type Turn,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -16,7 +17,6 @@ import {
   type InternalAgentProviderCall,
   runInternalAgentLoop,
 } from '../internal-agents/internal-agent-loop.js';
-import type { FsStore } from '../lib/store.js';
 import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
 import { resolveLogicalModel, resolveLogicalModelSupply } from '../llm/logical-models.js';
 import { withTurnModelCapture } from '../llm/model-capture.js';
@@ -30,10 +30,16 @@ import { readAdmittedPolicyDocument } from './admitted-document.js';
 import type { AgentPolicyParticipant } from './interception.js';
 import type { PolicyProposal } from './statements.js';
 
+/** Minimal store port needed by agent policy gates to read the active Turn and capture model I/O. */
+export interface AgentGateStorePort {
+  getTurn(workspaceId: string, threadId: string, turnId: string): Turn;
+  getDataRoot(): string;
+}
+
 /** Uses the existing Gateway, capture and capability owners only when an agent gate is invoked. */
 export function createAgentPolicyParticipant(deps: {
   readonly coreDb?: CoreDb;
-  readonly store: FsStore;
+  readonly store: AgentGateStorePort;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
   readonly dispatcher: LLMGatewayProviderDispatcher;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;

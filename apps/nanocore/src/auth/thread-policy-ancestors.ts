@@ -1,11 +1,15 @@
 import { ThreadSchema, workspaceIdForOwner } from '@openkit/protocol';
-import type { FsStore } from '../lib/store.js';
 
 type Thread = import('zod').infer<typeof ThreadSchema>;
 
+/** Minimal Thread lookup port used by Thread Policy ancestry resolution. */
+export interface ThreadLookupPort {
+  getThread(workspaceId: string, threadId: string): unknown;
+}
+
 /** Restores only native containment; malformed, missing, cyclic and cross-owner parents never widen scope. */
 export function readThreadPolicyAncestors(
-  store: Partial<Pick<FsStore, 'getThread'>>,
+  store: Partial<ThreadLookupPort>,
   addressed: Thread
 ): string[] {
   const workspaceId = workspaceIdForOwner(addressed.owner);

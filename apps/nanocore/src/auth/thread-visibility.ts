@@ -5,7 +5,6 @@ import {
   type ThreadSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import type { FsStore } from '../lib/store.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   quickChatWorkspaceIdForUser,
@@ -27,15 +26,15 @@ type Artifact = import('zod').infer<typeof ArtifactSchema>;
 type Thread = import('zod').infer<typeof ThreadSchema>;
 
 /** Canonical product and loaded-Policy reads used by both Main and native visibility checks. */
-export type ThreadVisibilityReadPort = Pick<
-  FsStore,
-  'getWorkspaceResourceAccess' | 'getDataRoot' | 'getThread'
-> & {
+export interface ThreadVisibilityReadPort {
+  getWorkspaceResourceAccess(workspaceId: string): unknown;
+  getDataRoot(): string;
+  getThread(workspaceId: string, threadId: string): Thread;
   /** Visibility needs canonical Workspace kind, not aggregate product counts. */
-  getWorkspace(workspaceId: string): Pick<ReturnType<FsStore['getWorkspace']>, 'kind'>;
+  getWorkspace(workspaceId: string): { readonly kind: string };
   /** Native readers borrow the actual Core instead of opening it inside their deciding SQL. */
   readonly personalWorkspaceCore?: Pick<CoreDb, 'sqlite'>;
-};
+}
 
 /** Unique Thread audience predicate after Workspace eligibility; administrator eligibility must come from the current credential owner. */
 export function isThreadVisible(
@@ -113,7 +112,7 @@ export function isThreadIdVisible(
 
 /** Resolves immutable Artifact origin before returning metadata from these read projections. */
 export function isArtifactVisible(
-  store: FsStore,
+  store: ThreadVisibilityReadPort,
   artifact: Artifact,
   userId: string | undefined,
   administratorEligible = false,
@@ -137,7 +136,8 @@ export function isArtifactVisible(
 
 /** Preserves the source audience on product-managed transfers; matching Policy facts never grant source read authority. */
 export function canDiscloseThreadToAudience(
-  store: Pick<FsStore, 'getWorkspaceResourceAccess'> & Partial<Pick<FsStore, 'getThread'>>,
+  store: Pick<ThreadVisibilityReadPort, 'getWorkspaceResourceAccess'> &
+    Partial<Pick<ThreadVisibilityReadPort, 'getThread'>>,
   source: Thread,
   destination: Thread | null
 ): boolean {

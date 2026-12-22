@@ -5,6 +5,7 @@ import {
 import {
   type AuditEvent,
   AuditEventIdSchema,
+  type CapabilityCall,
   CapabilityCallIdSchema,
   compareCodeUnits,
   PermissionDecisionIdSchema,
@@ -24,15 +25,20 @@ import {
   listWorkspaceUsageRecords,
 } from './capability/usage-ledger.js';
 import { listWorkspaceEvidenceBundles } from './evidence-bundles.js';
-import { StoreRecordNotFoundError } from './lib/store.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 import {
-  listExportableWorkspacePermissionDecisions,
-  listServerPermissionDecisions,
+  listServerPermissionDecisionsOffMain,
+  listWorkspacePermissionDecisionsOffMain,
 } from './policy/permission-decisions.js';
 import { listWorkspaceRuntimeEvidence } from './runtime/runtime-evidence.js';
+import type { StorageCaller } from './storage/storage-caller.js';
+
+type RouteLineageEntry = NonNullable<
+  NonNullable<CapabilityCall['extensions']>['openkit.gateway/routeLineage']
+>['entries'][number];
 
 /** Joins governance reads to their retained ledger owners without a second record lifecycle. */
 export function createGovernanceOperationImplementations(
@@ -70,7 +76,7 @@ export function createGovernanceOperationImplementations(
                   ? {
                       routeLineage: {
                         logicalModelId: lineage.logicalModelId,
-                        entries: lineage.entries.map((entry) => {
+                        entries: (lineage.entries as readonly RouteLineageEntry[]).map((entry) => {
                           const common = {
                             routeMemberId: entry.routeMemberId,
                             selectionReason: entry.selectionReason,
@@ -158,57 +164,64 @@ export function createGovernanceOperationImplementations(
         governanceReadFailure(error);
       }
     },
-    'audit.workspace-list': (input, context) => {
+    'audit.workspace-list': async (input, context) => {
       try {
-        const workspaceId = input.workspaceId;
-        const workspaceDb = repositoryWorkspaceDb!(workspaceId);
-
-        try {
-          const position = decodeWorkspaceAuditCursor(input.cursor, workspaceId);
-          const filters = selectTimelineEvidenceFilter(input, position?.filters);
-          const visibleEvents = listWorkspaceAuditEvents(workspaceDb, workspaceId, coreDb)
-            .filter((event) => matchesTimelineEvidence(event, filters))
-            .filter(
-              (event) =>
-                !event.threadId ||
-                isThreadIdVisible(
-                  dependencies.store!,
-                  workspaceId,
-                  event.threadId,
-                  publicOperationActor(context).userId,
-                  isCurrentDeploymentAdministrator(coreDb!, publicOperationActor(context))
-                )
-            );
-          const remaining = visibleEvents
-            .sort(compareWorkspaceAuditPositions)
-            .filter((event) => !position || compareWorkspaceAuditPositions(event, position) > 0);
-          const auditEvents =
-            input.limit === undefined ? remaining : remaining.slice(0, input.limit);
-          const last = auditEvents.at(-1);
-          return {
-            workspaceId,
-            auditEvents: auditEvents.map(projectPublicAuditEvent),
-            nextCursor:
-              last && auditEvents.length < remaining.length
-                ? Buffer.from(
-                    JSON.stringify([
-                      'audit.workspace-list',
-                      workspaceId,
-                      filters,
-                      last.createdAt ?? '',
-                      last.id,
-                    ])
-                  ).toString('base64url')
-                : null,
-          };
-        } finally {
-          workspaceDb.sqlite.close();
+        if (!coreDb) {
+          throw new OperationError(
+            'server_audit_storage_unavailable',
+            'Audit storage is unavailable for this NanoCore instance.',
+            503
+          );
         }
+        const workspaceId = input.workspaceId;
+        const actor = publicOperationActor(context);
+        const isAdmin = isCurrentDeploymentAdministrator(coreDb, actor);
+        const caller: StorageCaller = {
+          kind: 'user',
+          userId: actor.userId,
+          isDeploymentAdministrator: isAdmin,
+        };
+        const position = decodeWorkspaceAuditCursor(input.cursor, workspaceId);
+        const filters = selectTimelineEvidenceFilter(input, position?.filters);
+        const visibleEvents = (await listWorkspaceAuditEvents(coreDb.dataRoot, workspaceId, caller))
+          .filter((event) => matchesTimelineEvidence(event, filters))
+          .filter(
+            (event) =>
+              !event.threadId ||
+              isThreadIdVisible(
+                dependencies.store!,
+                workspaceId,
+                event.threadId,
+                actor.userId,
+                isAdmin
+              )
+          );
+        const remaining = visibleEvents
+          .sort(compareWorkspaceAuditPositions)
+          .filter((event) => !position || compareWorkspaceAuditPositions(event, position) > 0);
+        const auditEvents = input.limit === undefined ? remaining : remaining.slice(0, input.limit);
+        const last = auditEvents.at(-1);
+        return {
+          workspaceId,
+          auditEvents: auditEvents.map(projectPublicAuditEvent),
+          nextCursor:
+            last && auditEvents.length < remaining.length
+              ? Buffer.from(
+                  JSON.stringify([
+                    'audit.workspace-list',
+                    workspaceId,
+                    filters,
+                    last.createdAt ?? '',
+                    last.id,
+                  ])
+                ).toString('base64url')
+              : null,
+        };
       } catch (error) {
         governanceReadFailure(error);
       }
     },
-    'audit.server-list': (input) => {
+    'audit.server-list': async (input, context) => {
       try {
         if (!coreDb) {
           throw new OperationError(
@@ -217,10 +230,15 @@ export function createGovernanceOperationImplementations(
             503
           );
         }
-
+        const actor = publicOperationActor(context);
+        const caller: StorageCaller = {
+          kind: 'user',
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(coreDb, actor),
+        };
         const position = decodeServerAuditCursor(input.cursor);
         const filters = selectTimelineEvidenceFilter(input, position?.filters);
-        const remaining = listServerAuditEvents(coreDb)
+        const remaining = (await listServerAuditEvents(coreDb.dataRoot, caller))
           .filter((event) => matchesTimelineEvidence(event, filters))
           .sort(compareWorkspaceAuditPositions)
           .filter((event) => !position || compareWorkspaceAuditPositions(event, position) > 0);
@@ -273,51 +291,71 @@ export function createGovernanceOperationImplementations(
         governanceReadFailure(error);
       }
     },
-    'permission.workspace-list': (input) => {
-      try {
-        const workspaceId = input.workspaceId;
-        const workspaceDb = repositoryWorkspaceDb!(workspaceId);
-
-        try {
-          const position = decodeWorkspacePermissionCursor(input.cursor, workspaceId);
-          const remaining = listExportableWorkspacePermissionDecisions(workspaceDb, workspaceId)
-            .sort(comparePermissionDecisionPositions)
-            .filter(
-              (decision) => !position || comparePermissionDecisionPositions(decision, position) > 0
-            );
-          const permissionDecisions =
-            input.limit === undefined ? remaining : remaining.slice(0, input.limit);
-          const last = permissionDecisions.at(-1);
-          return {
-            workspaceId,
-            permissionDecisions,
-            nextCursor:
-              last && permissionDecisions.length < remaining.length
-                ? Buffer.from(
-                    JSON.stringify([
-                      'permission.workspace-list',
-                      workspaceId,
-                      last.createdAt,
-                      last.decisionId,
-                    ])
-                  ).toString('base64url')
-                : null,
-          };
-        } finally {
-          workspaceDb.sqlite.close();
-        }
-      } catch (error) {
-        governanceReadFailure(error);
-      }
-    },
-    'permission.server-list': (input) => {
+    'permission.workspace-list': async (input, context) => {
       try {
         if (!coreDb) {
           throw new OperationError('not_found', 'Core DB is not available.', 404);
         }
-
+        const workspaceId = input.workspaceId;
+        const actor = publicOperationActor(context);
+        const caller: StorageCaller = {
+          kind: 'user',
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(coreDb, actor),
+        };
+        const position = decodeWorkspacePermissionCursor(input.cursor, workspaceId);
+        const remaining = (
+          await listWorkspacePermissionDecisionsOffMain(coreDb.dataRoot, workspaceId, caller)
+        )
+          .map((decision) => ({
+            ...decision,
+            ownerScope: 'workspace' as const,
+            workspaceId,
+          }))
+          .sort(comparePermissionDecisionPositions)
+          .filter(
+            (decision) => !position || comparePermissionDecisionPositions(decision, position) > 0
+          );
+        const permissionDecisions =
+          input.limit === undefined ? remaining : remaining.slice(0, input.limit);
+        const last = permissionDecisions.at(-1);
+        return {
+          workspaceId,
+          permissionDecisions,
+          nextCursor:
+            last && permissionDecisions.length < remaining.length
+              ? Buffer.from(
+                  JSON.stringify([
+                    'permission.workspace-list',
+                    workspaceId,
+                    last.createdAt,
+                    last.decisionId,
+                  ])
+                ).toString('base64url')
+              : null,
+        };
+      } catch (error) {
+        governanceReadFailure(error);
+      }
+    },
+    'permission.server-list': async (input, context) => {
+      try {
+        if (!coreDb) {
+          throw new OperationError('not_found', 'Core DB is not available.', 404);
+        }
+        const actor = publicOperationActor(context);
+        const caller: StorageCaller = {
+          kind: 'user',
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(coreDb, actor),
+        };
         const position = decodeServerPermissionCursor(input.cursor);
-        const remaining = listServerPermissionDecisions(coreDb)
+        const remaining = (await listServerPermissionDecisionsOffMain(coreDb.dataRoot, caller))
+          .map((decision) => ({
+            ...decision,
+            ownerScope: 'server' as const,
+            workspaceId: null,
+          }))
           .sort(comparePermissionDecisionPositions)
           .filter(
             (decision) => !position || comparePermissionDecisionPositions(decision, position) > 0

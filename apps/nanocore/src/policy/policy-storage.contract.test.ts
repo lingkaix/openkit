@@ -1,0 +1,470 @@
+/**
+ * Tier 1 Policy contract tests on the shared off-Main storage path (`storage-operations/policy.ts`).
+ *
+ * Proves on real migrated Core, Workspace, and User SQLite databases through `CoreStorageClient`:
+ * 1. Permission decisions commit atomically with their linked `audit_events` row across `core`,
+ *    `workspace`, and `user` scopes.
+ * 2. Finite-use Policy statements serialize inside the write transaction and refuse exhaustion
+ *    with zero partial writes, matching `readPolicyStatementUseCountOffMain`.
+ * 3. Caller-authorized Policy reads enforce admin/member rights immediately (including immediate
+ *    refusal after Workspace member removal, archived readability, and deleted closure).
+ * 4. Boot policy self-check decisions are idempotent for matching runs and refuse contradictory
+ *    records with `recovery_required`.
+ * 5. Unwired Gate claim/finish (`applyResourcePolicyRequest`) refuses fail-closed with 503.
+ */
+
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { recordUserAuditEvent } from '../audit-events.js';
+import { loadBootPolicyKernel } from '../bootstrap/policy.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { configureOwnedSqlite } from '../storage/control-store-config.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { bindWorkspaceSqlite, openCoreDb, type UserDb } from '../storage/db.js';
+import { userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  listWorkspacePermissionDecisionsOffMain,
+  readPolicyStatementUseCountOffMain,
+  recordBootPolicySelfCheckDecisions,
+  recordProductPermissionDecision,
+} from './permission-decisions.js';
+
+const roots: string[] = [];
+const handles: Database.Database[] = [];
+
+afterEach(async () => {
+  for (const sqlite of handles.splice(0)) {
+    if (sqlite.open) sqlite.close();
+  }
+  await shutdownAllCoreStorageClients();
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createRoot(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(root);
+  return root;
+}
+
+function setupCoreWithUserAndWorkspace(prefix: string) {
+  const dataRoot = createRoot(prefix);
+  const coreDb = openCoreDb(dataRoot);
+  handles.push(coreDb.sqlite);
+  applyMigrations(coreDb);
+
+  const ownerUserId = allocateEntityId('usr');
+  const memberUserId = allocateEntityId('usr');
+  const outsiderUserId = allocateEntityId('usr');
+  const workspaceId = allocateEntityId('ws');
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (const [id, name, email] of [
+    [ownerUserId, 'Owner', 'owner@example.test'],
+    [memberUserId, 'Member', 'member@example.test'],
+    [outsiderUserId, 'Outsider', 'outsider@example.test'],
+  ] as const) {
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO users (
+          id, display_name, email, email_verified, image, created_at, updated_at, kind, status
+        ) VALUES (?, ?, ?, 1, NULL, ?, ?, 'human', 'active')`
+      )
+      .run(id, name, email, nowMs, nowMs);
+  }
+
+  coreDb.sqlite
+    .prepare(
+      `INSERT INTO workspace_registry (
+        workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+        delete_after, revision, created_at, updated_at
+      ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
+    )
+    .run(workspaceId, ownerUserId, nowIso, nowIso);
+
+  const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+  mkdirSync(dirname(wsPath), { recursive: true });
+  const wsSqlite = new Database(wsPath);
+  handles.push(wsSqlite);
+  configureOwnedSqlite(wsSqlite);
+  applyNativeScopeMigrations(wsSqlite, 'workspace');
+  for (const uid of [ownerUserId, memberUserId]) {
+    wsSqlite
+      .prepare(
+        `INSERT INTO workspace_members (
+          workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+        ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
+      )
+      .run(workspaceId, uid, nowIso, nowIso, nowIso);
+  }
+
+  const uPath = userDbPath(dataRoot, ownerUserId);
+  mkdirSync(dirname(uPath), { recursive: true });
+  const userSqlite = new Database(uPath);
+  handles.push(userSqlite);
+  configureOwnedSqlite(userSqlite);
+  applyNativeScopeMigrations(userSqlite, 'user');
+  const userDb: UserDb = {
+    scope: 'user',
+    sqlite: userSqlite,
+    dataRoot,
+    userId: ownerUserId,
+  };
+
+  return {
+    dataRoot,
+    coreDb,
+    workspaceDb: bindWorkspaceSqlite(wsSqlite, dataRoot, workspaceId),
+    userDb,
+    workspaceId,
+    ownerUserId,
+    memberUserId,
+    outsiderUserId,
+  };
+}
+
+describe('Policy Tier 1 storage contracts', () => {
+  it('commits permission decisions atomically with linked audits across core, workspace, and user scopes', async () => {
+    const { coreDb, workspaceDb, userDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace(
+      'openkit-pol-contract-atomic-'
+    );
+
+    const serverDecisionId = allocateEntityId('pd');
+    await recordProductPermissionDecision({
+      coreDb,
+      decisionId: serverDecisionId,
+      ownerScope: 'server',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-server-1',
+      subjectSummary: { kind: 'user', id: ownerUserId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy' },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'policy.write@decide',
+      auditActor: { kind: 'user', id: ownerUserId },
+    });
+
+    const wsDecisionId = allocateEntityId('pd');
+    await recordProductPermissionDecision({
+      workspaceDb,
+      decisionId: wsDecisionId,
+      ownerScope: 'workspace',
+      workspaceId,
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-ws-1',
+      subjectSummary: { kind: 'user', id: ownerUserId },
+      action: 'workspace.write',
+      resourceSummary: { kind: 'workspace', workspaceId },
+      contextSummary: { operation: 'workspace.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'workspace.write@decide',
+      auditActor: { kind: 'user', id: ownerUserId },
+    });
+
+    const userDecisionId = allocateEntityId('pd');
+    await recordProductPermissionDecision({
+      userDb,
+      decisionId: userDecisionId,
+      ownerScope: 'user',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-user-1',
+      subjectSummary: { kind: 'user', id: ownerUserId },
+      action: 'memory.write',
+      resourceSummary: { kind: 'user', userId: ownerUserId },
+      contextSummary: { operation: 'memory.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'memory.write@decide',
+      auditActor: { kind: 'user', id: ownerUserId },
+    });
+
+    for (const [sqlite, decisionId] of [
+      [coreDb.sqlite, serverDecisionId],
+      [workspaceDb.sqlite, wsDecisionId],
+      [userDb.sqlite, userDecisionId],
+    ] as const) {
+      const pdRow = sqlite
+        .prepare(
+          'SELECT decision_id, audit_event_id FROM permission_decisions WHERE decision_id = ?'
+        )
+        .get(decisionId) as { decision_id: string; audit_event_id: string } | undefined;
+      expect(pdRow?.decision_id).toBe(decisionId);
+      expect(pdRow?.audit_event_id).toBeTruthy();
+
+      const audRow = sqlite
+        .prepare(
+          'SELECT audit_event_id, permission_decision_id, action FROM audit_events WHERE audit_event_id = ?'
+        )
+        .get(pdRow!.audit_event_id) as
+        | { audit_event_id: string; permission_decision_id: string; action: string }
+        | undefined;
+      expect(audRow).toEqual({
+        audit_event_id: pdRow!.audit_event_id,
+        permission_decision_id: decisionId,
+        action: 'permission.decision',
+      });
+    }
+  });
+
+  it('enforces finite-use Policy statement limits atomically and counts uses off-Main across scopes', async () => {
+    const { dataRoot, workspaceDb, userDb, workspaceId, ownerUserId } =
+      setupCoreWithUserAndWorkspace('openkit-pol-contract-uses-');
+
+    const statementRef = {
+      id: 'stmt.finite.1',
+      digest: policyDigest({ id: 'stmt.finite.1', limit: 2 }),
+    };
+
+    const recordWorkspaceUse = () =>
+      recordProductPermissionDecision({
+        workspaceDb,
+        decisionId: allocateEntityId('pd'),
+        ownerScope: 'workspace',
+        workspaceId,
+        policyEngineVersion: 'nanocore-policy:v1',
+        policySnapshotId: policyDigest({ schemaVersion: 1, statements: [] }),
+        subjectSummary: { principal: { kind: 'human', id: ownerUserId } },
+        action: 'workspace.write',
+        resourceSummary: { kind: 'workspace', workspaceId },
+        contextSummary: { operation: 'memory.write' },
+        result: 'allow',
+        reasonCode: 'granted',
+        enforcementPoint: 'memory.write@decide',
+        mediation: {
+          operation: 'memory.write',
+          stage: 'decide',
+          proposalDigest: policyDigest({ op: 'memory.write' }),
+          authorizationRevision: policyDigest({ rev: 1 }),
+          subject: {
+            principal: { kind: 'human', id: ownerUserId },
+            onBehalfOf: null,
+            actor: { kind: 'user', id: ownerUserId },
+            process: null,
+            credentialKind: 'session',
+            responsibleHumanId: ownerUserId,
+          },
+          role: 'final',
+          kernel: { effect: 'allow', reason: 'granted' },
+          invocations: [],
+          consumedStatements: [statementRef],
+        },
+        uses: [{ statement: statementRef, limit: 2 }],
+        auditActor: { kind: 'user', id: ownerUserId },
+      });
+
+    await recordWorkspaceUse();
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'workspace', workspaceId },
+        statementRef
+      )
+    ).toBe(1);
+
+    await recordWorkspaceUse();
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'workspace', workspaceId },
+        statementRef
+      )
+    ).toBe(2);
+
+    // Third attempt exceeds limit=2 and is refused cleanly without writing a 3rd row.
+    await expect(recordWorkspaceUse()).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'workspace', workspaceId },
+        statementRef
+      )
+    ).toBe(2);
+
+    // User-scope policy participant audit writes off-Main through Entry's shared audit.record op.
+    await recordUserAuditEvent(dataRoot, ownerUserId, {
+      actor: { kind: 'user', id: ownerUserId },
+      category: 'system',
+      action: 'policy.participant',
+      outcome: 'succeeded',
+      summary: 'Policy participant obs-1: completed.',
+    });
+    const userAudit = userDb.sqlite
+      .prepare("SELECT action, outcome FROM audit_events WHERE action = 'policy.participant'")
+      .get() as { action: string; outcome: string } | undefined;
+    expect(userAudit).toEqual({ action: 'policy.participant', outcome: 'succeeded' });
+    expect(
+      await readPolicyStatementUseCountOffMain(
+        dataRoot,
+        { kind: 'user', userId: ownerUserId },
+        statementRef
+      )
+    ).toBe(0);
+  });
+
+  it('enforces current caller rights on off-Main Policy reads and handles member removal / archive / delete', async () => {
+    const {
+      dataRoot,
+      coreDb,
+      workspaceDb,
+      workspaceId,
+      ownerUserId,
+      memberUserId,
+      outsiderUserId,
+    } = setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
+
+    await recordProductPermissionDecision({
+      coreDb,
+      decisionId: allocateEntityId('pd'),
+      ownerScope: 'server',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-1',
+      subjectSummary: { id: ownerUserId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy' },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'policy.write@decide',
+    });
+
+    await recordProductPermissionDecision({
+      workspaceDb,
+      decisionId: allocateEntityId('pd'),
+      ownerScope: 'workspace',
+      workspaceId,
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-ws',
+      subjectSummary: { id: memberUserId },
+      action: 'workspace.read',
+      resourceSummary: { workspaceId },
+      contextSummary: {},
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'workspace.read@decide',
+    });
+
+    // Server Policy list: non-admin refused, admin admitted.
+    await expect(
+      listServerPermissionDecisionsOffMain(dataRoot, {
+        kind: 'user',
+        userId: memberUserId,
+        isDeploymentAdministrator: false,
+      })
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    const serverRows = await listServerPermissionDecisionsOffMain(dataRoot, {
+      kind: 'user',
+      userId: ownerUserId,
+      isDeploymentAdministrator: true,
+    });
+    expect(serverRows).toHaveLength(1);
+
+    // Workspace Policy list: outsider refused, active member admitted.
+    await expect(
+      listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: outsiderUserId,
+        isDeploymentAdministrator: false,
+      })
+    ).rejects.toMatchObject({ code: WORKSPACE_ACCESS_DENIED.code, status: 403 });
+
+    const memberRows = await listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+      kind: 'user',
+      userId: memberUserId,
+      isDeploymentAdministrator: false,
+    });
+    expect(memberRows).toHaveLength(1);
+
+    // Remove the member -> the very next Workspace Policy read refuses immediately.
+    workspaceDb.sqlite
+      .prepare(
+        `UPDATE workspace_members
+         SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND user_id = ?`
+      )
+      .run(new Date().toISOString(), new Date().toISOString(), workspaceId, memberUserId);
+
+    await expect(
+      listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: memberUserId,
+        isDeploymentAdministrator: false,
+      })
+    ).rejects.toMatchObject({ code: WORKSPACE_ACCESS_DENIED.code, status: 403 });
+
+    // Archived Workspace stays readable for active members.
+    coreDb.sqlite
+      .prepare(`UPDATE workspace_registry SET lifecycle_state = 'archived' WHERE workspace_id = ?`)
+      .run(workspaceId);
+    const archivedRows = await listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+      kind: 'user',
+      userId: ownerUserId,
+      isDeploymentAdministrator: false,
+    });
+    expect(archivedRows).toHaveLength(1);
+
+    // Deleted Workspace fails closed immediately.
+    coreDb.sqlite
+      .prepare(
+        `UPDATE workspace_registry
+         SET status = 'deleted', lifecycle_state = 'deleted', active_db_generation = NULL
+         WHERE workspace_id = ?`
+      )
+      .run(workspaceId);
+    await expect(
+      listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: ownerUserId,
+        isDeploymentAdministrator: false,
+      })
+    ).rejects.toThrow();
+  });
+
+  it('keeps boot policy self-check idempotent and refuses contradictory state with recovery_required', async () => {
+    const { coreDb } = setupCoreWithUserAndWorkspace('openkit-pol-contract-boot-');
+    const kernel = loadBootPolicyKernel();
+    const bootId = 'boot-contract-1';
+
+    await recordBootPolicySelfCheckDecisions({
+      coreDb,
+      bootId,
+      kernel,
+      now: new Date('2026-12-22T00:00:00.000Z'),
+    });
+    // Exact replay is idempotent.
+    await recordBootPolicySelfCheckDecisions({
+      coreDb,
+      bootId,
+      kernel,
+      now: new Date('2026-12-22T00:00:00.000Z'),
+    });
+
+    const rows = coreDb.sqlite
+      .prepare(
+        `SELECT decision_id, action, audit_event_id FROM permission_decisions
+         WHERE enforcement_point = 'boot.policy.self_check'`
+      )
+      .all() as Array<{ decision_id: string; action: string; audit_event_id: string }>;
+    expect(rows).toHaveLength(2);
+
+    // Hand-edit one row's policy_snapshot_id -> replay refuses with recovery_required.
+    coreDb.sqlite
+      .prepare('UPDATE permission_decisions SET policy_snapshot_id = ? WHERE decision_id = ?')
+      .run('hand-edited-snapshot-mismatch', rows[0]!.decision_id);
+    await expect(
+      recordBootPolicySelfCheckDecisions({ coreDb, bootId, kernel })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+});

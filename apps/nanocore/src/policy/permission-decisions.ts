@@ -14,32 +14,36 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import {
-  recordServerAuditEvent,
-  recordUserAuditEvent,
-  recordWorkspaceAuditEvent,
-} from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
+import { executionCallIdForGate, type PendingRequestRecord } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import {
-  executionCallIdForRequest,
-  type PendingRequestRecord,
-  readPendingRequest,
-} from '../runtime/pending-requests.js';
-import { WorkerRawOutputAuthorityError } from '../runtime/worker-raw-output.js';
-import type { ControlCapabilityCommandInput } from '../storage/control-store-capability.js';
-import {
-  getControlStoreWorkerClient,
-  nativeUserDatabasePath,
-} from '../storage/control-store-worker-client.js';
+import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import { userDbPath } from '../storage/fs-layout.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
 import type { UserScope } from '../storage/user-memory-records.js';
+import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  listWorkspacePermissionDecisionsOffMain,
+  type PreparedControlPermissionDecision,
+  readPolicyStatementUseCountOffMain,
+  recordBootPolicySelfCheckOffMain,
+  recordPermissionDecisionOffMain,
+} from './policy-storage.js';
 import {
   PermissionDecisionRetainedV1Schema,
   readAuditEventRowV1,
   readPermissionDecisionRowV1,
 } from './retained-records-v1.js';
+
+export {
+  listServerPermissionDecisionsOffMain,
+  listWorkspacePermissionDecisionsOffMain,
+  type PreparedControlPermissionDecision,
+  readPolicyStatementUseCountOffMain,
+};
 
 /** Supported storage owner scopes for the first permission decision recorder. */
 export type PermissionDecisionOwnerScope = 'server' | 'workspace' | 'user';
@@ -364,22 +368,22 @@ export function recordPermissionDecision(input: RecordPermissionDecisionInput): 
   });
 }
 
-/** Publishes the immutable decision and linked Audit through its existing physical native owner. */
-export function recordProductPermissionDecision(
+/** Publishes the immutable decision and linked Audit through the shared off-Main Policy path. */
+export async function recordProductPermissionDecision(
   input: RecordProductPermissionDecisionInput<UserScope>
 ): Promise<void> {
   if (input.ownerScope === 'server') {
     if (!input.coreDb) throw new Error('Server-scoped permission decisions require coreDb.');
-    return getControlStoreWorkerClient()
-      .coreCapability(input.coreDb!, {
-        kind: 'server-permission',
-        stage: {
-          kind: 'record',
-          decision: prepareControlPermissionDecision(input),
-          ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-        },
-      })
-      .then(assertPermissionPublication);
+    await recordPermissionDecisionOffMain(
+      input.coreDb.dataRoot,
+      coreTarget(input.coreDb.dataRoot),
+      {
+        ownerScope: 'server',
+        workspaceId: input.workspaceId ?? null,
+        decision: prepareControlPermissionDecision(input),
+      }
+    );
+    return;
   }
   if (input.ownerScope === 'user') {
     if (
@@ -389,30 +393,29 @@ export function recordProductPermissionDecision(
       input.workspaceId != null
     )
       throw new Error('User-scoped permission decisions require their exact User database.');
-    return getControlStoreWorkerClient()
-      .userCapability(input.userDb!, {
-        kind: 'user-permission',
-        userId: input.userDb!.userId,
+    await recordPermissionDecisionOffMain(
+      input.userDb.dataRoot,
+      userTarget(input.userDb.dataRoot, input.userDb.userId),
+      {
+        ownerScope: 'user',
+        workspaceId: null,
         decision: prepareControlPermissionDecision(input),
-      })
-      .then(assertPermissionPublication);
+      }
+    );
+    return;
   }
   if (!input.workspaceDb)
     throw new Error('Workspace-scoped permission decisions require workspaceDb.');
   if (input.workspaceId !== input.workspaceDb.workspaceId)
     throw new Error('Permission decision database owner mismatch.');
-  return getControlStoreWorkerClient()
-    .workspaceCapability(input.workspaceDb, {
-      kind: 'permission',
-      workspaceId: input.workspaceDb.workspaceId,
-      decision: prepareControlPermissionDecision(input),
-    })
-    .then(assertPermissionPublication);
-}
-
-/** A permission publication has no independent result beyond its covering durable acknowledgement. */
-function assertPermissionPublication(result: unknown): void {
-  if (result !== null) throw new TypeError('Invalid native permission decision result.');
+  const target = await workspaceTarget(input.workspaceDb.dataRoot, input.workspaceDb.workspaceId, {
+    access: 'write',
+  });
+  await recordPermissionDecisionOffMain(input.workspaceDb.dataRoot, target, {
+    ownerScope: 'workspace',
+    workspaceId: input.workspaceDb.workspaceId,
+    decision: prepareControlPermissionDecision(input),
+  });
 }
 
 /** Projects only the Kernel facts retained by the original permission recorder. */
@@ -430,7 +433,7 @@ function projectKernelDecision(decision: PolicyDecision) {
 /** Normalizes descriptive JSON once; the existing native envelope validates the prepared decision. */
 export function prepareControlPermissionDecision(
   input: RecordProductPermissionDecisionInput<UserScope>
-): Extract<ControlCapabilityCommandInput, { kind: 'permission' }>['decision'] {
+): PreparedControlPermissionDecision {
   const {
     workspaceDb: _db,
     coreDb: _core,
@@ -605,35 +608,32 @@ export function recordProductPermissionDecisionInDb(
       );
 
     if (auditEventId && !input.auditEventId) {
-      const audit = {
-        action: 'permission.decision',
-        actor: input.auditActor ?? null,
-        auditEventId,
-        category: 'approval' as const,
-        capabilityCallId: optionalStringField(input.contextSummary, 'capabilityCallId'),
-        errorCode: permissionAuditErrorCode(input),
-        itemId: optionalStringField(input.contextSummary, 'itemId'),
-        now,
-        outcome: permissionAuditOutcome(input.result),
-        permissionDecisionId: input.decisionId,
-        ...(policyInvocation === undefined ? {} : { policyInvocation }),
-        requestId: optionalStringField(input.contextSummary, 'requestId'),
-        resource: `permission:${input.action}`,
-        severity: permissionAuditSeverity(input.result),
-        summary: `Permission decision ${input.result}: ${input.action}`,
-        threadId: optionalStringField(input.contextSummary, 'threadId'),
-        turnId: optionalStringField(input.contextSummary, 'turnId'),
+      const txAdapter: Pick<StorageWriteTx, 'run'> = {
+        run: (sql, ...params) => sqlite.prepare(sql).run(...params),
       };
-      if (input.ownerScope === 'workspace' && input.workspaceDb && input.workspaceId)
-        recordWorkspaceAuditEvent({
-          ...audit,
-          workspaceDb: input.workspaceDb,
-          workspaceId: input.workspaceId,
-        });
-      if (input.ownerScope === 'server' && input.coreDb)
-        recordServerAuditEvent({ ...audit, coreDb: input.coreDb });
-      if (input.ownerScope === 'user' && input.userDb)
-        recordUserAuditEvent({ ...audit, userDb: input.userDb });
+      appendAuditEvent(
+        txAdapter,
+        prepareAuditEvent({
+          action: 'permission.decision',
+          actor: input.auditActor ?? null,
+          auditEventId,
+          category: 'approval',
+          capabilityCallId: optionalStringField(input.contextSummary, 'capabilityCallId'),
+          errorCode: permissionAuditErrorCode(input),
+          itemId: optionalStringField(input.contextSummary, 'itemId'),
+          now,
+          outcome: permissionAuditOutcome(input.result),
+          permissionDecisionId: input.decisionId,
+          ...(policyInvocation === undefined ? {} : { policyInvocation }),
+          requestId: optionalStringField(input.contextSummary, 'requestId'),
+          resource: `permission:${input.action}`,
+          severity: permissionAuditSeverity(input.result),
+          summary: `Permission decision ${input.result}: ${input.action}`,
+          threadId: optionalStringField(input.contextSummary, 'threadId'),
+          turnId: optionalStringField(input.contextSummary, 'turnId'),
+          workspaceId: input.ownerScope === 'workspace' ? (input.workspaceId ?? null) : null,
+        })
+      );
     }
   });
   if (uses.length) publish.immediate();
@@ -853,7 +853,9 @@ export function listServerPermissionDecisions(
 
 /** Reads the same retained decision family from its actual User home. */
 export function listUserPermissionDecisions(userDb: UserDb) {
-  nativeUserDatabasePath(userDb);
+  if (userDb.scope !== 'user' || !userDbPath(userDb.dataRoot, userDb.userId)) {
+    throw new Error('User permission decisions require a User database.');
+  }
   return userDb.sqlite
     .prepare(`SELECT * FROM permission_decisions ORDER BY created_at ASC, decision_id ASC`)
     .all()
@@ -1071,7 +1073,7 @@ const BOOT_POLICY_REQUESTS = [
   },
 ] as const;
 
-/** Publishes the finite Kernel projections as one native boot decision/Audit tuple. */
+/** Publishes the finite Kernel projections as one off-Main boot decision/Audit tuple. */
 export function recordBootPolicySelfCheckDecisions(
   input: RecordBootPolicySelfCheckDecisionsInput
 ): Promise<void> {
@@ -1079,27 +1081,25 @@ export function recordBootPolicySelfCheckDecisions(
   const decisions = BOOT_POLICY_REQUESTS.map(({ operation, target }) =>
     projectKernelDecision(input.kernel.evaluate({ process: 'process:nanocore', operation, target }))
   );
-  return getControlStoreWorkerClient()
-    .coreCapability(input.coreDb, {
-      kind: 'server-permission',
-      stage: {
-        kind: 'boot',
-        bootId: input.bootId,
-        policySnapshotId,
-        decisions: [decisions[0]!, decisions[1]!],
-        ...(input.now ? { now: input.now.toISOString() } : {}),
-      },
-    })
-    .then(assertPermissionPublication);
+  return recordBootPolicySelfCheckOffMain(input.coreDb.dataRoot, {
+    bootId: input.bootId,
+    policySnapshotId,
+    decisions: [decisions[0]!, decisions[1]!],
+    ...(input.now ? { now: input.now.toISOString() } : {}),
+  });
 }
 
 /** Keeps retained selection, allocation and both decision/Audit pairs on the native connection. */
-export function recordBootPolicySelfCheckDecisionsInDb(
-  input: { readonly coreDb: CoreDb } & Extract<
-    Extract<ControlCapabilityCommandInput, { kind: 'server-permission' }>['stage'],
-    { kind: 'boot' }
-  >
-): void {
+export function recordBootPolicySelfCheckDecisionsInDb(input: {
+  readonly coreDb: CoreDb;
+  readonly bootId: string;
+  readonly policySnapshotId: string;
+  readonly decisions: readonly [
+    ReturnType<typeof projectKernelDecision>,
+    ReturnType<typeof projectKernelDecision>,
+  ];
+  readonly now?: string | undefined;
+}): void {
   // Both decisions and Audit share this existing Core authority and rollback boundary.
   input.coreDb.sqlite.transaction(() => {
     const bootRows = input.coreDb.sqlite
@@ -1236,8 +1236,8 @@ export function readCapturedMediationSource(
     context?.threadId !== record.threadId ||
     context?.turnId !== record.raisingTurnId ||
     process?.workspaceId !== record.workspaceId ||
-    process.threadId !== record.threadId ||
-    process.turnId !== record.raisingTurnId ||
+    process?.threadId !== record.threadId ||
+    process?.turnId !== record.raisingTurnId ||
     source.mediation.subject.responsibleHumanId !== record.responsibleUserId
   )
     throw new PendingRequestCommandError(
@@ -1265,7 +1265,7 @@ export function readCapturedMediationAllowInDb(
   const original = source.mediation!;
   const target = decision.resourceSummary as Record<string, unknown> | null;
   const context = decision.contextSummary as Record<string, unknown> | null;
-  const capabilityCallId = executionCallIdForRequest(record.requestId);
+  const capabilityCallId = executionCallIdForGate(record.requestId);
   if (
     decision.ownerScope !== 'workspace' ||
     decision.workspaceId !== record.workspaceId ||
@@ -1297,7 +1297,7 @@ export function readCapturedMediationAllowInDb(
   const audit = readAuditEventRowV1(auditRow);
   if (
     audit.actor?.kind !== 'user' ||
-    context.humanApprovalDeciderId !== audit.actor.id ||
+    context?.humanApprovalDeciderId !== audit.actor.id ||
     audit.permissionDecisionId !== decision.decisionId ||
     audit.workspaceId !== record.workspaceId ||
     audit.capabilityCallId !== capabilityCallId ||
@@ -1320,7 +1320,7 @@ export function prepareCapturedPermissionDecision(
   now: Date,
   decisionId?: string
 ) {
-  const callId = executionCallIdForRequest(record.requestId);
+  const callId = executionCallIdForGate(record.requestId);
   return prepareControlPermissionDecision({
     workspaceDb,
     now,
@@ -1352,51 +1352,4 @@ export function prepareCapturedPermissionDecision(
     reasonCode: failure ? 'mcp_approval_submission_refused' : 'mcp_approval_grant_reauthorized',
     result: failure ? 'deny' : 'allow',
   });
-}
-
-/** Reads the real claimed request and rebuilds its original admission facts before Call insertion. */
-export function prepareCapturedCapabilityAdmission(
-  workspaceDb: WorkspaceDb,
-  input: NonNullable<Extract<ControlCapabilityCommandInput, { kind: 'admit' }>['capturedSource']>,
-  commandRequestId: string | null | undefined,
-  now: Date
-) {
-  const record = readPendingRequest(workspaceDb.sqlite, input.requestId);
-  if (
-    !record ||
-    record.workspaceId !== workspaceDb.workspaceId ||
-    record.policyDecisionId !== input.sourceDecisionId
-  )
-    throw new WorkerRawOutputAuthorityError();
-  const source = readCapturedMediationSource(record, workspaceDb.sqlite);
-  const reviewed =
-    source && !input.failure && input.reviewedDecisionId
-      ? readCapturedMediationAllowInDb(record, workspaceDb.sqlite, source, {
-          decisionId: input.reviewedDecisionId,
-        })
-      : null;
-  const refusal = input.failure ?? (source && !reviewed ? 'policy-changed' : undefined);
-  return {
-    callId: executionCallIdForRequest(record.requestId),
-    context: {
-      threadId: record.threadId,
-      turnId: record.raisingTurnId,
-      agentId: record.agentId,
-      launchId: record.launchId,
-      packageSnapshotId: record.packageDigest,
-      schemaSnapshotId: record.schemaSnapshotId,
-      authorityActor: { kind: 'user' as const, id: record.responsibleUserId },
-      requestId: commandRequestId,
-      family: 'mcp' as const,
-      operation: 'mcp.call-tool',
-      capabilityId: 'mcp.call-tool',
-      itemId: null,
-      providerRef: record.serverId,
-      serviceRef: `mcp-tool:${record.toolName}`,
-      redactionClass: 'metadata-only',
-      summary: 'Captured pending call execution.',
-    },
-    decision: prepareCapturedPermissionDecision(record, workspaceDb, reviewed, refusal, now),
-    refusal,
-  };
 }

@@ -11,7 +11,7 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { prepareAuditEvent } from '../audit-events.js';
+import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import {
   evaluateProductAuthorization,
   isCurrentServerPolicyAuthor,
@@ -22,7 +22,6 @@ import { requireNativeCoordinatorGoal } from '../runtime/goal-owner.js';
 import type { GoalTaskPolicyReadPort } from '../runtime/goal-task-policy-context.js';
 import { readVaultRequesterAuthority } from '../runtime/worker-credential-authority.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
@@ -31,7 +30,7 @@ import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import {
   type PolicyUseDecision,
   type RecordProductPermissionDecisionInput,
-  readPolicyStatementUseCount,
+  readPolicyStatementUseCountOffMain,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
 import {
@@ -413,18 +412,20 @@ export class PolicyInterception {
     for (const binding of bindings.filter((value) => value.mode === 'gate')) {
       if (binding.lifetime.uses !== undefined) {
         const reference = { id: binding.id, digest: policyDigest(binding) };
-        let count: number;
-        if (input.userDb) {
-          const result = await getControlStoreWorkerClient().readUserSnapshot(
-            input.userDb.dataRoot,
-            input.userDb.userId,
-            'user.statement-uses',
-            [reference]
-          );
-          if (result.state !== 'ready' || !input.stillCurrent())
-            throw new Error('Policy statement authority is unavailable.');
-          count = result.value;
-        } else count = readPolicyStatementUseCount(input.workspaceDb, reference);
+        const count = input.userDb
+          ? await readPolicyStatementUseCountOffMain(
+              input.userDb.dataRoot,
+              { kind: 'user', userId: input.userDb.userId },
+              reference
+            )
+          : await readPolicyStatementUseCountOffMain(
+              input.workspaceDb.dataRoot,
+              { kind: 'workspace', workspaceId: input.workspaceDb.workspaceId },
+              reference
+            );
+        if (!input.stillCurrent()) {
+          throw new Error('Policy statement authority is unavailable.');
+        }
         if (count >= binding.lifetime.uses) continue;
       }
       const evaluated = await this.invoke(input, binding, advice, policyRevision, proposalDigest);
@@ -888,39 +889,30 @@ export class PolicyInterception {
       return { reference: { kind: 'decision', id: decisionId }, result };
     }
     const auditEventId = allocateEntityId('aud');
-    const event = {
-      ...prepareAuditEvent({
-        workspaceId: input.proposal.workspaceId,
-        auditEventId,
-        actor: input.proposal.subject.actor,
-        category: 'system',
-        action: 'policy.participant',
-        ...(input.proposal.capabilityCallId
-          ? { capabilityCallId: input.proposal.capabilityCallId }
-          : {}),
-        ...(input.proposal.subject.process
-          ? {
-              threadId: input.proposal.subject.process.threadId,
-              turnId: input.proposal.subject.process.turnId,
-            }
-          : {}),
-        policyInvocation: invocation,
-        outcome: outcome === 'completed' ? 'succeeded' : 'failed',
-        summary: `Policy participant ${binding.id}: ${outcome}.`,
-      }),
+    const auditInput = {
+      auditEventId,
+      actor: input.proposal.subject.actor,
+      category: 'system' as const,
       action: 'policy.participant' as const,
+      ...(input.proposal.capabilityCallId
+        ? { capabilityCallId: input.proposal.capabilityCallId }
+        : {}),
+      ...(input.proposal.subject.process
+        ? {
+            threadId: input.proposal.subject.process.threadId,
+            turnId: input.proposal.subject.process.turnId,
+          }
+        : {}),
+      policyInvocation: invocation,
+      outcome: outcome === 'completed' ? ('succeeded' as const) : ('failed' as const),
+      summary: `Policy participant ${binding.id}: ${outcome}.`,
     };
     if (input.userDb) {
-      await getControlStoreWorkerClient().userCapability(input.userDb, {
-        kind: 'user-participant-audit',
-        userId: input.userDb.userId,
-        event: { ...event, workspaceId: null },
-      });
+      await recordUserAuditEvent(input.userDb.dataRoot, input.userDb.userId, auditInput);
     } else {
-      await getControlStoreWorkerClient().workspaceCapability(input.workspaceDb, {
-        kind: 'participant-audit',
+      await recordWorkspaceAuditEvent(input.workspaceDb.dataRoot, {
+        ...auditInput,
         workspaceId: input.workspaceDb.workspaceId,
-        event,
       });
     }
     return {

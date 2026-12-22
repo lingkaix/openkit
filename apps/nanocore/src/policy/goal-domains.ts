@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { OpenKitConfigSchema, type PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import {
+  type ActorRef,
   allocateEntityId,
   isSealedTurnTerminal,
   PolicyDelegationV1Schema,
@@ -9,6 +10,7 @@ import {
   PolicyPermissionV1Schema,
   type PolicySubjectV1Schema,
   PolicyWriteProposalV1Schema,
+  type Turn,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
@@ -23,7 +25,6 @@ import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import type { FsStore } from '../lib/store.js';
 import {
   goalActor,
   readGoalView,
@@ -34,7 +35,6 @@ import {
   type GoalTaskPolicyContext,
   readGoalTaskPolicyContext,
 } from '../runtime/goal-task-policy-context.js';
-import { readPendingRequest } from '../runtime/pending-requests.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readAdmittedPolicyDocument } from './admitted-document.js';
@@ -69,6 +69,12 @@ export interface GoalDomainAdministrationInput {
   };
 }
 
+/** Minimal read store port for Goal-domain Policy inspection and write orchestration. */
+export type GoalDomainStorePort = ThreadVisibilityReadPort & {
+  getTurnById(turnId: string): Pick<Turn, 'owner' | 'threadId' | 'status'>;
+  getTurnMetadata?(workspaceId: string, threadId: string, turnId: string): Pick<Turn, 'status'>;
+};
+
 /** Real read dependencies and the complete default writer share one existing Goal owner. */
 export type GoalDomainPolicyDependencies = {
   readonly coreDb: CoreDb;
@@ -77,25 +83,72 @@ export type GoalDomainPolicyDependencies = {
 } & (
   | {
       readonly mode: 'read';
-      readonly store: ThreadVisibilityReadPort & {
-        getTurnById(
-          turnId: string
-        ): Pick<ReturnType<FsStore['getTurnById']>, 'owner' | 'threadId' | 'status'>;
-        getTurnMetadata?(
-          workspaceId: string,
-          threadId: string,
-          turnId: string
-        ): Pick<ReturnType<FsStore['getTurnMetadata']>, 'status'>;
-      };
+      readonly store: GoalDomainStorePort;
       readonly files: Pick<RuntimeConfigFileService, 'readFile'>;
     }
   | {
       readonly mode?: 'write';
-      readonly store: FsStore;
+      readonly store: GoalDomainStorePort & Parameters<typeof readGoalView>[0];
       readonly files: Pick<RuntimeConfigFileService, 'readFile' | 'validate' | 'updateFile'>;
       readonly reload: () => ReturnType<RuntimeConfigManager['reload']>;
     }
 );
+
+interface GoalApprovalPendingRow {
+  readonly request_id: string;
+  readonly workspace_id: string;
+  readonly thread_id: string;
+  readonly kind: string;
+  readonly requester_kind: string;
+  readonly agent_id: string | null;
+  readonly state: string;
+  readonly resolution: string | null;
+  readonly claim: string;
+  readonly disposition: string | null;
+  readonly deciding_actor_kind: string | null;
+  readonly deciding_actor_id: string | null;
+  readonly deciding_actor_context_json: string | null;
+  readonly decided_at: string | null;
+  readonly governed_intent_json: string | null;
+}
+
+function readGoalApprovalPendingRequest(sqlite: WorkspaceDb['sqlite'], requestId: string) {
+  const row = sqlite
+    .prepare(
+      `SELECT request_id, workspace_id, thread_id, kind, requester_kind, agent_id, state,
+              resolution, claim, disposition, deciding_actor_kind, deciding_actor_id,
+              deciding_actor_context_json, decided_at, governed_intent_json
+       FROM pending_requests WHERE request_id = ?`
+    )
+    .get(requestId) as GoalApprovalPendingRow | undefined;
+  if (!row) return null;
+  const decidingActor =
+    row.deciding_actor_kind && row.deciding_actor_id
+      ? ({ kind: row.deciding_actor_kind, id: row.deciding_actor_id } as ActorRef)
+      : null;
+  const decidingActorContext = row.deciding_actor_context_json
+    ? (JSON.parse(row.deciding_actor_context_json) as Actor)
+    : null;
+  const governedIntent = row.governed_intent_json
+    ? (JSON.parse(row.governed_intent_json) as Record<string, unknown>)
+    : null;
+  return {
+    requestId: row.request_id,
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+    kind: row.kind,
+    requesterKind: row.requester_kind,
+    agentId: row.agent_id,
+    state: row.state,
+    resolution: row.resolution,
+    claim: row.claim,
+    disposition: row.disposition,
+    decidingActor,
+    decidingActorContext,
+    decidedAt: row.decided_at,
+    governedIntent,
+  };
+}
 
 /** Known ended or unapproved authority is distinct from a failed dependency read. */
 class GoalDomainUnavailable extends Error {}
@@ -127,7 +180,7 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
 
   function approved(workspaceId: string, requestId: string, ownDecision?: PolicyUseDecision) {
     const db = deps.repositoryWorkspaceDb(workspaceId);
-    const request = readPendingRequest(db.sqlite, requestId);
+    const request = readGoalApprovalPendingRequest(db.sqlite, requestId);
     const intent = request?.governedIntent;
     const capture = CapturedDomain.parse(intent?.goalDomain);
     const statement = capture.statement;

@@ -9,17 +9,7 @@ import {
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
-import type { CoreWriteOriginalKey } from './core-write-ports.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  type DecisionCellRef,
-  hasRemainingTime,
-  readDecisionWord,
-  type StageCommitOutcome,
-  sealDecisionFinal,
-  tryWorkerDecide,
-} from './core-write-ports.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 
 /** Loaded authority content only; unrelated snapshot versions and preferences supply no lifetime. */
 export const RuntimePolicyIdentitySchema = z
@@ -122,20 +112,23 @@ export function runtimePolicyIdentityForSnapshot(
  * The caller must serialize this action with the real owner's earlier and later effects.
  * Its acknowledgement proves publication readiness, never a durable Policy commit.
  */
-function applyRuntimePolicyPublication(
+export function applyRuntimePolicyPublication(
   state: NativeRuntimePolicyPublication,
   value: RuntimePolicyPublicationInput
 ): RuntimePolicyPublicationResult {
   const input = RuntimePolicyPublicationInputSchema.parse(value);
   if (input.kind === 'inspect') return RuntimePolicyPublicationResultSchema.parse(state);
-  if (input.openingId !== state.openingId) throw new ControlProductPreconditionError();
+  if (input.openingId !== state.openingId) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
   if (input.kind === 'close') {
     if (
       input.expectedTransitionId !== state.transitionId ||
       input.transitionId === state.transitionId ||
       (state.publisherId !== null && input.publisherId !== state.publisherId)
-    )
-      throw new ControlProductPreconditionError();
+    ) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
     // A fresh explicit transition may supersede this publisher's closed failed handoff.
     // It removes no fence until the new installed identity is separately activated.
     state.state = 'closed';
@@ -147,129 +140,13 @@ function applyRuntimePolicyPublication(
       state.state !== 'closed' ||
       input.publisherId !== state.publisherId ||
       input.transitionId !== state.transitionId
-    )
-      throw new ControlProductPreconditionError();
+    ) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
     state.identity = structuredClone(input.identity);
     state.state = 'active';
   }
   return RuntimePolicyPublicationResultSchema.parse(state);
-}
-
-/** Result of applying one transient Policy publication transition under a W4 decision cell (D1-W4, D1-W11-4). */
-export type RuntimePolicyPublicationDecisionResult =
-  | {
-      readonly ok: true;
-      readonly result: RuntimePolicyPublicationResult;
-      readonly stageOutcome: StageCommitOutcome;
-      readonly mutated: boolean;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: 'revoked' | 'expired';
-      readonly stageOutcome: StageCommitOutcome;
-    };
-
-/**
- * Applies one Policy publication transition with W4 decision-word gating before mutating in-memory state (D1-W4).
- * Read-only `inspect` validates without mutating `state` and records `proved-not-committed` (`mutated: false`).
- * Mutating `close` / `activate` transitions validate preconditions first, close the revoke window via
- * `tryWorkerDecide(cell)` + `hasRemainingTime(deadline)` BEFORE mutating `state`, and seal `COMMITTED`.
- */
-export function applyRuntimePolicyPublicationWithDecision(
-  state: NativeRuntimePolicyPublication,
-  value: RuntimePolicyPublicationInput,
-  gate: {
-    readonly cell: DecisionCellRef;
-    readonly deadline: AbsoluteMonotonicDeadline;
-    readonly originalKey: CoreWriteOriginalKey;
-  }
-): RuntimePolicyPublicationDecisionResult {
-  const { cell, deadline, originalKey } = gate;
-  const finalizeNotCommitted = (): void => {
-    if (!sealDecisionFinal(cell, 'OPEN', 'NOT_COMMITTED')) {
-      sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-    }
-  };
-  const preWord = readDecisionWord(cell);
-  if (preWord.generation !== cell.generation || preWord.state === 'REVOKED') {
-    if (preWord.generation === cell.generation && preWord.state === 'REVOKED') {
-      sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-    }
-    return {
-      ok: false,
-      reason: 'revoked',
-      stageOutcome: { stage: 'policy-state', disposition: 'proved-not-committed', originalKey },
-    };
-  }
-  if (!hasRemainingTime(deadline)) {
-    finalizeNotCommitted();
-    return {
-      ok: false,
-      reason: 'expired',
-      stageOutcome: { stage: 'policy-state', disposition: 'proved-not-committed', originalKey },
-    };
-  }
-  const input = RuntimePolicyPublicationInputSchema.parse(value);
-  if (input.kind === 'inspect') {
-    finalizeNotCommitted();
-    return {
-      ok: true,
-      result: RuntimePolicyPublicationResultSchema.parse(state),
-      stageOutcome: { stage: 'policy-state', disposition: 'proved-not-committed', originalKey },
-      mutated: false,
-    };
-  }
-  // Validate preconditions BEFORE winning DECIDING so invalid transitions leave state untouched and NOT_COMMITTED.
-  if (input.openingId !== state.openingId) {
-    finalizeNotCommitted();
-    throw new ControlProductPreconditionError();
-  }
-  if (input.kind === 'close') {
-    if (
-      input.expectedTransitionId !== state.transitionId ||
-      input.transitionId === state.transitionId ||
-      (state.publisherId !== null && input.publisherId !== state.publisherId)
-    ) {
-      finalizeNotCommitted();
-      throw new ControlProductPreconditionError();
-    }
-  } else if (
-    state.state !== 'closed' ||
-    input.publisherId !== state.publisherId ||
-    input.transitionId !== state.transitionId
-  ) {
-    finalizeNotCommitted();
-    throw new ControlProductPreconditionError();
-  }
-
-  const decision = tryWorkerDecide(cell);
-  if (!decision.won) {
-    if (decision.observed.generation === cell.generation && decision.observed.state === 'REVOKED') {
-      sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-    }
-    return {
-      ok: false,
-      reason: 'revoked',
-      stageOutcome: { stage: 'policy-state', disposition: 'proved-not-committed', originalKey },
-    };
-  }
-  if (!hasRemainingTime(deadline)) {
-    sealDecisionFinal(cell, 'DECIDING', 'NOT_COMMITTED');
-    return {
-      ok: false,
-      reason: 'expired',
-      stageOutcome: { stage: 'policy-state', disposition: 'proved-not-committed', originalKey },
-    };
-  }
-
-  const result = applyRuntimePolicyPublication(state, input);
-  sealDecisionFinal(cell, 'DECIDING', 'COMMITTED');
-  return {
-    ok: true,
-    result,
-    stageOutcome: { stage: 'policy-state', disposition: 'committed', originalKey },
-    mutated: true,
-  };
 }
 
 /** Snapshot equality is content-based; no unrelated reload invalidates unchanged Policy. */

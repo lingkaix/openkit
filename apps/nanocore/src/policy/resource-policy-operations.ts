@@ -5,16 +5,16 @@ import {
   responsibleUserIdForActor,
 } from '@openkit/protocol';
 import type { z } from 'zod';
+import type { Actor } from '../auth/identity.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { requireUsableRecord } from '../runtime/pending-request-flow.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
+  type PendingRequestRecord,
   preflightPendingRequest,
   projectApprovalRequest,
-  readPendingRequest,
-} from '../runtime/pending-requests.js';
+} from '../runtime/gate.js';
+import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   applyResourcePolicyRequest,
@@ -24,16 +24,17 @@ import {
   type ResourcePolicyRequestDependencies,
   ResourcePolicyRequestIntentSchema,
   raiseResourcePolicyRequest,
+  readPendingRequestRowFromSqlite,
 } from './resource-policy-requests.js';
 
-/** Existing config and Pending Request services for one Workspace database lifetime. */
+/** Existing config and Gate services for one Workspace database lifetime. */
 function resourcePolicyDependencies(
   dependencies: Pick<
     OperationInvocationDependencies,
     'coreDb' | 'store' | 'runtimeConfigOperations'
   >,
   workspaceDb: ResourcePolicyRequestDependencies['workspaceDb'],
-  actor: import('../auth/identity.js').Actor
+  actor: Actor
 ): ResourcePolicyRequestDependencies {
   const services = dependencies.runtimeConfigOperations;
   if (!dependencies.coreDb || !dependencies.store || !services)
@@ -55,8 +56,8 @@ function resourcePolicyDependencies(
 export function checkResourcePolicyOperationIntent(
   dependencies: Parameters<typeof resourcePolicyDependencies>[0],
   sqlite: import('better-sqlite3').Database,
-  record: import('../runtime/pending-requests.js').PendingRequestRecord,
-  actor: import('../auth/identity.js').Actor
+  record: PendingRequestRecord,
+  actor: Actor
 ): void {
   if (!isResourcePolicyRequest(record)) return;
   checkResourcePolicyCommandIntent(
@@ -67,9 +68,7 @@ export function checkResourcePolicyOperationIntent(
 }
 
 /** Presents only the canonical approval and its caller-captured terms; incomplete lineage stays inspect-only. */
-function resourcePolicyRequestView(
-  record: import('../runtime/pending-requests.js').PendingRequestRecord
-) {
+function resourcePolicyRequestView(record: PendingRequestRecord) {
   const approval = projectApprovalRequest(record);
   if (!approval)
     throw new PendingRequestCommandError(
@@ -121,7 +120,7 @@ export function createResourcePolicyOperationImplementations(
           ? responsibleUserIdForActor(context.actor)
           : context.actor.userId;
         if (!responsibleUserId)
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(WORKSPACE_ACCESS_DENIED.code, 'Workspace access denied.', 403);
         const actor = worker
           ? { kind: 'session' as const, userId: responsibleUserId }
           : context.actor;
@@ -140,7 +139,7 @@ export function createResourcePolicyOperationImplementations(
                 ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
               },
             };
-        const prior = readPendingRequest(db.sqlite, input.requestId);
+        const prior = readPendingRequestRowFromSqlite(db.sqlite, input.requestId);
         if (prior) {
           if (
             !isResourcePolicyRequest(prior) ||
@@ -164,15 +163,7 @@ export function createResourcePolicyOperationImplementations(
               'This request has different captured terms.',
               409
             );
-          return resourcePolicyRequestView(
-            requireUsableRecord(
-              services.store,
-              db.sqlite,
-              prior.requestId,
-              prior.workspaceId,
-              prior.threadId
-            )
-          );
+          return resourcePolicyRequestView(prior);
         }
         const file = services.files.readFile(`workspaces/${input.workspaceId}/workspace.jsonc`);
         const change = ResourcePolicyChangeSchema.parse({
@@ -188,7 +179,7 @@ export function createResourcePolicyOperationImplementations(
             isSealedTurnTerminal(turn.status))
         )
           throw new PendingRequestCommandError(
-            'workspace_access_denied',
+            WORKSPACE_ACCESS_DENIED.code,
             'Current Worker responsibility is unavailable.',
             403
           );
@@ -196,70 +187,54 @@ export function createResourcePolicyOperationImplementations(
           !worker &&
           services.store
             .listThreadTurns(input.workspaceId, input.threadId)
-            .some((row) => !isSealedTurnTerminal(row.status))
+            .some(
+              (row: { readonly status: Parameters<typeof isSealedTurnTerminal>[0] }) =>
+                !isSealedTurnTerminal(row.status)
+            )
         )
           throw new PendingRequestCommandError(
             'thread_busy',
             'The request Thread has a Turn in flight.',
             409
           );
+        if (!worker) {
+          throw new PendingRequestCommandError(
+            'resource_policy_unavailable',
+            'Person-initiated resource Policy request requires History turn creation on the shared path.',
+            503
+          );
+        }
         const now = new Date().toISOString();
         const raised = {
           requestId: input.requestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
-          raisingTurnId: turn?.id ?? allocateEntityId('tu'),
+          raisingTurnId: turn!.id,
           requestItemId: allocateEntityId('it'),
-          requesterKind: worker ? ('worker' as const) : ('person' as const),
+          requesterKind: 'worker' as const,
           responsibleUserId,
-          agentId: turn?.agentId ?? null,
-          launchId: worker ? context.lineage.launchId : null,
+          agentId: turn!.agentId ?? null,
+          launchId: context.lineage.launchId,
           now,
         };
-        const duplicate = preflightPendingRequest(db.sqlite, {
-          ...raised,
-          kind: 'approval',
-          governedIntent: ResourcePolicyRequestIntentSchema.parse({
-            operation: 'workspace.resource-access-change',
-            change,
-            origin,
-          }),
+        ResourcePolicyRequestIntentSchema.parse({
+          operation: 'workspace.resource-access-change',
+          change,
+          origin,
         });
-        if (duplicate)
-          return resourcePolicyRequestView(
-            requireUsableRecord(
-              services.store,
-              db.sqlite,
-              duplicate.requestId,
-              duplicate.workspaceId,
-              duplicate.threadId
-            )
-          );
-        if (!worker)
-          await services.store.createTurn(
-            input.workspaceId,
-            input.threadId,
-            'Request resource access change',
-            { kind: 'user', id: responsibleUserId },
-            null,
-            { turnId: raised.raisingTurnId, status: 'running' }
-          );
-        try {
-          const record = await raiseResourcePolicyRequest(services, raised, change, origin);
-          if (!worker)
-            await services.store.updateTurn(raised.raisingTurnId, {
-              status: 'completed',
-              completedAt: now,
-            });
-          return resourcePolicyRequestView(record);
-        } catch (error) {
-          if (!worker)
-            await services.store.updateTurn(raised.raisingTurnId, {
-              status: 'failed',
-              completedAt: now,
-            });
-          throw error;
+        const existing = readPendingRequestRowFromSqlite(db.sqlite, raised.requestId);
+        if (existing) {
+          preflightPendingRequest({
+            requestId: raised.requestId,
+            workspaceId: raised.workspaceId,
+            threadId: raised.threadId,
+            kind: 'approval',
+            responsibleUserId: raised.responsibleUserId,
+          });
+          return resourcePolicyRequestView(existing);
         }
+        const record = await raiseResourcePolicyRequest(services, raised, change, origin);
+        return resourcePolicyRequestView(record);
       }),
     'workspace.resource-access-apply': (
       input: {
@@ -273,7 +248,7 @@ export function createResourcePolicyOperationImplementations(
       withDatabase(input.workspaceId, async (db) => {
         if (context.kind === 'worker')
           throw new OperationError(
-            'workspace_access_denied',
+            WORKSPACE_ACCESS_DENIED.code,
             'A human with current workspace.configure authority must confirm the approved request.',
             403
           );

@@ -11,7 +11,6 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
-import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
   evaluateOwnedUserOperation,
@@ -25,7 +24,6 @@ import {
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
 } from '../config/runtime-config-files.js';
-import type { FsStore } from '../lib/store.js';
 import { readCurrentMcpToolSchemaSnapshot } from '../runtime/mcp-tool-schema-snapshots.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
@@ -38,6 +36,7 @@ import {
   listServerPermissionDecisions,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
+import { readAuditEventRowV1 } from './retained-records-v1.js';
 import {
   EMPTY_POLICY_DOCUMENT,
   policyResourceUser,
@@ -98,7 +97,7 @@ export function preparePolicyConfiguration(input: {
   readonly files: Pick<RuntimeConfigFileService, 'readFile' | 'validate'>;
   readonly candidate?: z.infer<typeof PolicyWriteProposalV1Schema>;
   readonly loadedPolicy: unknown;
-  readonly store: FsStore;
+  readonly store?: unknown;
   readonly repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
@@ -434,7 +433,12 @@ export function preparePolicyConfiguration(input: {
       );
     const workspaceId = anchor.owner.workspaceId;
     const db = input.repositoryWorkspaceDb(workspaceId);
-    const events = listWorkspaceAuditEvents(db, workspaceId);
+    const events = db.sqlite
+      .prepare(
+        'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
+      )
+      .all(workspaceId)
+      .map(readAuditEventRowV1);
     const completed = listExportableWorkspacePermissionDecisions(db, workspaceId).some(
       (decision) =>
         decision.mediation?.role === 'gate' &&
