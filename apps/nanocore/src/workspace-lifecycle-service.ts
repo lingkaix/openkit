@@ -1,12 +1,16 @@
-import { existsSync } from 'node:fs';
-import { lstat, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
-import { resolveDataRootPath } from './storage/fs-layout.js';
+import {
+  fileWorkerInspectWorkspaceDeletionPreparations,
+  fileWorkerReapDeletedWorkspaceRoot,
+} from './storage/file-worker-client.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -15,22 +19,11 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
-import { workspaceDeletionClosureRoot } from './workspace-deletion-evidence.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
-  workspaceBackupBundleDir,
 } from './workspace-snapshot-service.js';
-
-function deriveDeterministicPrefixedV7Id(prefix: string, seed: readonly string[]): string {
-  const hex = sha256CanonicalJson(seed).slice(0, 32);
-  const variant = ((Number.parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80)
-    .toString(16)
-    .padStart(2, '0');
-  const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7${hex.slice(13, 16)}-${variant}${hex.slice(18, 20)}-${hex.slice(20, 32)}`;
-  return `${prefix}_${uuid}`;
-}
 
 async function requireOwnerOrAdminForLifecycle(
   dataRoot: string,
@@ -396,12 +389,15 @@ type DirectDelete = {
   readonly expectedRegistryRevision: number;
   readonly confirmation: string;
   readonly requestId: string;
+  readonly fileAdmission?: FileStorageAdmission | undefined;
+  readonly signal?: AbortSignal | undefined;
 };
 type ArchiveDelete = Omit<DirectDelete, 'confirmation'>;
 
 async function continueArchiveDeletion(
   dataRoot: string,
-  record: CoreWorkspaceRegistryRecord
+  record: CoreWorkspaceRegistryRecord,
+  options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
 ): Promise<CoreWorkspaceRegistryRecord> {
   const { workspaceId, registryRevision } = record;
   try {
@@ -412,7 +408,13 @@ async function continueArchiveDeletion(
     );
     await deleteUnderGate(
       dataRoot,
-      { workspaceId, requestId, caller, expectedRegistryRevision: registryRevision },
+      {
+        workspaceId,
+        requestId,
+        caller,
+        expectedRegistryRevision: registryRevision,
+        fileAdmission: options?.fileAdmission,
+      },
       true
     );
   } catch (error) {
@@ -469,19 +471,33 @@ export async function deleteWorkspaceOffMain(
   );
 }
 
-// Only absence permits a first preparation. A prior cut is evidence for inspection, not authority to erase.
-async function requireAbsentPreparation(path: string) {
-  try {
-    await lstat(path);
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
-    throw error;
+async function reapDeletedW8RootOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly retiredGeneration: number;
+    readonly finalBackupId: string;
+    readonly finalManifestDigest: string;
+    readonly closureId: string;
+    readonly closureDigest: string;
   }
-  throw new OperationError(
-    'recovery_required',
-    'Inspect the earlier deletion preparation before authorizing a new request.',
-    409
-  );
+): Promise<boolean> {
+  try {
+    const result = await fileWorkerReapDeletedWorkspaceRoot({
+      dataRoot,
+      workspaceId: input.workspaceId,
+      edge: 'W8',
+      retiredGeneration: input.retiredGeneration,
+      finalBackupId: input.finalBackupId,
+      finalManifestDigest: input.finalManifestDigest,
+      closureId: input.closureId,
+      closureDigest: input.closureDigest,
+    });
+    return result.outcome === 'cleaned';
+  } catch {
+    console.warn('Workspace cleanup remains pending.', input.workspaceId);
+    return false;
+  }
 }
 
 async function deleteUnderGate(
@@ -517,71 +533,6 @@ async function deleteUnderGate(
       reg.record.ownerUserId,
       !isAlreadyDeleted
     );
-
-    const recoveryBackupId = deriveDeterministicPrefixedV7Id('wsbak', [
-      'workspace-delete-backup',
-      input.workspaceId,
-      input.requestId,
-    ]);
-    const closureId = deriveDeterministicPrefixedV7Id('wsc', [
-      'workspace-delete-closure',
-      input.workspaceId,
-      input.requestId,
-    ]);
-
-    const client = getCoreStorageClient(dataRoot);
-    const core = coreTarget(dataRoot);
-
-    if (!isAlreadyDeleted) {
-      const personal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-        kind: 'personal-workspace',
-        userId: reg.record.ownerUserId,
-      });
-      if (personal.kind === 'personal-workspace' && personal.workspaceId === input.workspaceId) {
-        throw new OperationError(
-          'quick_chat_not_shareable',
-          'Personal Workspaces cannot be deleted.',
-          409
-        );
-      }
-      if (reg.record.lifecycleState !== 'archived') {
-        throw new OperationError(
-          'workspace_lifecycle_conflict',
-          'Workspace must be archived before permanent deletion.',
-          409
-        );
-      }
-      if (reg.record.registryRevision !== input.expectedRegistryRevision) {
-        throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
-      }
-
-      // RG-A3: refuse deletion when any active legal hold exists on retained records.
-      const wsTarget = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
-      const holds = await client.read(wsTarget, workspaceStorageOperations.ops.deletionHoldCheck, {
-        workspaceId: input.workspaceId,
-        caller: CORE_CALLER,
-      });
-      if (holds.holdRecordIds.length > 0) {
-        throw new OperationError(
-          'workspace_deletion_blocked',
-          'Workspace deletion is blocked by active legal holds.',
-          409,
-          { details: { holdRecordIds: holds.holdRecordIds } }
-        );
-      }
-
-      if (reg.record.deleteAfter) {
-        await requireAbsentPreparation(
-          workspaceBackupBundleDir(dataRoot, input.workspaceId, recoveryBackupId)
-        );
-        await requireAbsentPreparation(
-          workspaceDeletionClosureRoot(dataRoot, input.workspaceId, closureId)
-        );
-      }
-    }
-
-    // Close/checkpoint any open Workspace and Light App DB handles, capture final backup, stage &
-    // verify the immutable retention closure off-Main, commit W8 + Vault seal + receipt + audit, then reap files.
     if (input.caller.kind !== 'user') {
       throw new OperationError(
         WORKSPACE_ACCESS_DENIED.code,
@@ -590,16 +541,189 @@ async function deleteUnderGate(
       );
     }
     const deleteCaller = input.caller;
-    const closedGeneration = reg.record.activeDbGeneration ?? 1;
-    const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-    const cleaned = await client.withWorkspaceFreeze(input.workspaceId, async (freeze) => {
-      if (!isAlreadyDeleted) {
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    // 1. Early authorized replay lookup BEFORE allocating IDs, entering freeze, or capturing files.
+    if (!chain) {
+      const attempt = await client.read(core, workspaceStorageOperations.ops.deleteAttemptRead, {
+        caller: deleteCaller,
+        workspaceId: input.workspaceId,
+        expectedRegistryRevision: input.expectedRegistryRevision,
+        requestId: input.requestId,
+      });
+      if (attempt.replayed && attempt.committed) {
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: input.workspaceId,
+          check: 'retired',
+        });
+        invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+        const cleaned = await reapDeletedW8RootOffMain(dataRoot, {
+          workspaceId: input.workspaceId,
+          retiredGeneration: attempt.committed.retiredGeneration,
+          finalBackupId: attempt.committed.recoveryBackupId,
+          finalManifestDigest: attempt.committed.finalManifestDigest,
+          closureId: attempt.committed.closureId,
+          closureDigest: attempt.committed.closureDigest,
+        });
+        return {
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          status: 'deleted',
+          phase: cleaned ? 'cleaned' : 'deleted',
+          recoveryBackupId: attempt.committed.recoveryBackupId,
+          closureId: attempt.committed.closureId,
+          retainedStaging: false,
+        };
+      }
+    }
+
+    const personal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'personal-workspace',
+      userId: reg.record.ownerUserId,
+    });
+    if (personal.kind === 'personal-workspace' && personal.workspaceId === input.workspaceId) {
+      throw new OperationError(
+        'quick_chat_not_shareable',
+        'Personal Workspaces cannot be deleted.',
+        409
+      );
+    }
+    if (reg.record.lifecycleState !== 'archived' || reg.record.activeDbGeneration === null) {
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Workspace must be archived before permanent deletion.',
+        409
+      );
+    }
+    if (reg.record.registryRevision !== input.expectedRegistryRevision) {
+      throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
+    }
+
+    // Fail closed if an initialized NanoHost store is unavailable or still holds active hosting.
+    assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
+    const hostStatus = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'nanohost-status',
+    });
+    if (hostStatus.kind !== 'nanohost-status' || hostStatus.status === 'unavailable') {
+      throw new OperationError(
+        'recovery_required',
+        'NanoHost extension store is unavailable; Workspace deletion cannot prove storage coverage.',
+        409
+      );
+    }
+    if (hostStatus.status === 'present') {
+      const hosting = await client.read(
+        nanohostTarget(dataRoot),
+        workspaceStorageOperations.ops.drainHostingCensusRead,
+        {
+          workspaceId: input.workspaceId,
+          generation: reg.record.activeDbGeneration,
+          caller: CORE_CALLER,
+        }
+      );
+      if (hosting.unfinishedHosting > 0) {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          'Workspace still has unfinished hosting participants.',
+          409
+        );
+      }
+    }
+
+    // RG-A3: refuse deletion before taking any backup when any active legal hold exists.
+    const wsTarget = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
+    const holds = await client.read(wsTarget, workspaceStorageOperations.ops.deletionHoldCheck, {
+      workspaceId: input.workspaceId,
+      caller: CORE_CALLER,
+    });
+    if (holds.holdRecordIds.length > 0) {
+      throw new OperationError(
+        'workspace_deletion_blocked',
+        'Workspace deletion is blocked by active legal holds.',
+        409,
+        { details: { holdRecordIds: holds.holdRecordIds } }
+      );
+    }
+
+    // 2. Single uninterrupted freeze spanning: preparation check -> fresh ID allocation ->
+    //    fresh final backup (with fileAdmission) -> exclusive closure staging -> W8 + Vault seal ->
+    //    scope refusal -> off-Main victim-only reaping.
+    const deleteInputHash = chain
+      ? `sha256:${sha256CanonicalJson({ workspaceId: input.workspaceId, deleteAfter: true })}`
+      : sha256CanonicalJson({
+          workspaceId: input.workspaceId,
+          expectedRegistryRevision: input.expectedRegistryRevision,
+        });
+    const outcome = await client.withWorkspaceFreeze(
+      input.workspaceId,
+      async (freeze) => {
+        // Re-verify registry inside the freeze; never rely on pre-freeze selection.
+        const currentReg = await client.read(
+          core,
+          workspaceStorageOperations.ops.coreRegistryRead,
+          {
+            caller: CORE_CALLER,
+            query: { kind: 'registry', workspaceId: input.workspaceId },
+          }
+        );
+        if (
+          currentReg.kind !== 'registry' ||
+          !currentReg.record ||
+          currentReg.record.lifecycleState !== 'archived' ||
+          currentReg.record.activeDbGeneration === null
+        ) {
+          throw new OperationError(
+            'workspace_lifecycle_conflict',
+            'Workspace must remain archived throughout permanent deletion.',
+            409
+          );
+        }
+        if (currentReg.record.registryRevision !== input.expectedRegistryRevision) {
+          throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
+        }
+        const closedGeneration = currentReg.record.activeDbGeneration;
+
+        // Automatic archive-delete chain holds when an earlier sealed preparation exists without W8,
+        // preserving it for inspection rather than taking repeated unsupervised copies.
+        if (chain || currentReg.record.deleteAfter) {
+          const priorPrep = await fileWorkerInspectWorkspaceDeletionPreparations(
+            {
+              dataRoot,
+              workspaceId: input.workspaceId,
+              requestId: input.requestId,
+              command: chain ? 'workspace.archive' : 'workspace.delete',
+            },
+            input.signal
+          );
+          if (priorPrep.hasMatchingBackup || priorPrep.hasMatchingClosure) {
+            throw new OperationError(
+              'recovery_required',
+              'Inspect the earlier deletion preparation before authorizing a new request.',
+              409
+            );
+          }
+        }
+
+        // Allocate fresh independent IDs for this exact frozen cut (never reuse deterministic IDs).
+        const recoveryBackupId = allocateEntityId('wsbak');
+        const closureId = `wsc_${randomUUID()}`;
+
         const backupReport = await captureWorkspaceBackupOffMain(dataRoot, {
           caller: CORE_CALLER,
           workspaceId: input.workspaceId,
           backupId: recoveryBackupId,
           purpose: 'final',
+          requestBinding: {
+            command: chain ? 'workspace.archive' : 'workspace.delete',
+            requestId: input.requestId,
+            actorId: deleteCaller.userId,
+            inputHash: deleteInputHash,
+          },
+          fileAdmission: input.fileAdmission,
           withinFreeze: freeze,
+          signal: input.signal,
         });
         if (!backupReport.capture) {
           throw new OperationError(
@@ -608,91 +732,148 @@ async function deleteUnderGate(
             500
           );
         }
-        await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
-          caller: deleteCaller,
-          stage: {
-            dataRoot,
-            workspaceId: input.workspaceId,
-            expectedRegistryRevision: input.expectedRegistryRevision,
-            requestId: input.requestId,
-            closureId,
-            recoveryBackupId,
-            recoveryBackupManifestDigest: backupReport.capture.manifestDigest,
-          },
-        });
-      }
-      try {
-        await client.write(
+        const finalManifestDigest = backupReport.capture.manifestDigest;
+
+        const stagedClosure = await client.write(
           core,
-          chain
-            ? workspaceStorageOperations.ops.lifecycleArchiveDelete
-            : workspaceStorageOperations.ops.lifecycleDeleteCommit,
+          workspaceStorageOperations.ops.deletionClosureStage,
           {
             caller: deleteCaller,
-            del: {
+            stage: {
               dataRoot,
               workspaceId: input.workspaceId,
               expectedRegistryRevision: input.expectedRegistryRevision,
               requestId: input.requestId,
-              recoveryBackupId,
               closureId,
-              evidence: {
-                kind: 'closed',
-                workspaceId: input.workspaceId,
-                registryRevision: input.expectedRegistryRevision,
-                generation: closedGeneration,
-              },
+              recoveryBackupId,
+              recoveryBackupManifestDigest: finalManifestDigest,
             },
           }
         );
-      } catch (error) {
-        if (!chain || !(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
-          throw error;
-        // Ordered read-back under the same freeze. Never send W8 again or infer it from Deleted.
-        const result = await client.read(core, workspaceStorageOperations.ops.archiveAttemptRead, {
-          caller: deleteCaller,
-          command: 'workspace.archive',
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          deleteAfter: true,
-          cut: {
-            generation: closedGeneration,
-            revision: input.expectedRegistryRevision,
-            recoveryBackupId,
-            closureId,
-          },
+        const closureDigest = stagedClosure.value.manifestDigest;
+
+        let committedBackupId: string = recoveryBackupId;
+        let committedManifestDigest = finalManifestDigest;
+        let committedClosureId = closureId;
+        let committedClosureDigest = closureDigest;
+        let committedRetiredGen = closedGeneration;
+
+        try {
+          await client.write(
+            core,
+            chain
+              ? workspaceStorageOperations.ops.lifecycleArchiveDelete
+              : workspaceStorageOperations.ops.lifecycleDeleteCommit,
+            {
+              caller: deleteCaller,
+              del: {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                expectedRegistryRevision: input.expectedRegistryRevision,
+                requestId: input.requestId,
+                recoveryBackupId,
+                recoveryBackupManifestDigest: finalManifestDigest,
+                closureId,
+                closureDigest,
+                evidence: {
+                  kind: 'closed',
+                  workspaceId: input.workspaceId,
+                  registryRevision: input.expectedRegistryRevision,
+                  generation: closedGeneration,
+                },
+              },
+            }
+          );
+        } catch (error) {
+          if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown') {
+            throw error;
+          }
+          // Ordered Core read-back under the SAME freeze for both chained and direct W8 lost replies.
+          if (chain) {
+            const result = await client.read(
+              core,
+              workspaceStorageOperations.ops.archiveAttemptRead,
+              {
+                caller: deleteCaller,
+                command: 'workspace.archive',
+                workspaceId: input.workspaceId,
+                requestId: input.requestId,
+                deleteAfter: true,
+                cut: {
+                  generation: closedGeneration,
+                  revision: input.expectedRegistryRevision,
+                  recoveryBackupId,
+                  closureId,
+                },
+              }
+            );
+            if (
+              !result.replayed ||
+              result.record.lifecycleState !== 'deleted' ||
+              result.record.registryRevision !== input.expectedRegistryRevision + 1 ||
+              result.record.activeDbGeneration !== null
+            ) {
+              throw error;
+            }
+          } else {
+            const result = await client.read(
+              core,
+              workspaceStorageOperations.ops.deleteAttemptRead,
+              {
+                caller: deleteCaller,
+                workspaceId: input.workspaceId,
+                expectedRegistryRevision: input.expectedRegistryRevision,
+                requestId: input.requestId,
+              }
+            );
+            if (
+              !result.replayed ||
+              !result.committed ||
+              result.record.lifecycleState !== 'deleted' ||
+              result.record.activeDbGeneration !== null
+            ) {
+              throw error;
+            }
+            committedBackupId = result.committed.recoveryBackupId;
+            committedManifestDigest = result.committed.finalManifestDigest;
+            committedClosureId = result.committed.closureId;
+            committedClosureDigest = result.committed.closureDigest;
+            committedRetiredGen = result.committed.retiredGeneration;
+          }
+        }
+
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: input.workspaceId,
+          check: 'retired',
         });
-        if (
-          !result.replayed ||
-          result.record.lifecycleState !== 'deleted' ||
-          result.record.registryRevision !== input.expectedRegistryRevision + 1 ||
-          result.record.activeDbGeneration !== null
-        )
-          throw error;
-      }
-      refuseScope(dataRoot, {
-        scope: 'workspace',
-        id: input.workspaceId,
-        check: 'retired',
-      });
-      invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-      // W8 has committed. A local cleanup failure leaves this root retired for boot, not a failed deletion.
-      try {
-        await rm(workspaceRoot, { recursive: true, force: true });
-        return true;
-      } catch {
-        console.warn('Workspace cleanup remains pending.', input.workspaceId);
-        return false;
-      }
-    });
+        invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+
+        // W8 has committed. Reap only the verified retired root off-Main; a cleanup hold leaves it retired for boot.
+        const cleaned = await reapDeletedW8RootOffMain(dataRoot, {
+          workspaceId: input.workspaceId,
+          retiredGeneration: committedRetiredGen,
+          finalBackupId: committedBackupId,
+          finalManifestDigest: committedManifestDigest,
+          closureId: committedClosureId,
+          closureDigest: committedClosureDigest,
+        });
+        return {
+          cleaned,
+          recoveryBackupId: committedBackupId,
+          closureId: committedClosureId,
+        };
+      },
+      { ...(input.signal ? { signal: input.signal } : {}) }
+    );
 
     return {
       workspaceId: input.workspaceId,
       requestId: input.requestId,
       status: 'deleted',
-      phase: cleaned ? 'cleaned' : 'deleted',
-      recoveryBackupId,
-      closureId,
+      phase: outcome.cleaned ? 'cleaned' : 'deleted',
+      recoveryBackupId: outcome.recoveryBackupId,
+      closureId: outcome.closureId,
       retainedStaging: false,
     };
   } catch (error) {
@@ -702,20 +883,26 @@ async function deleteUnderGate(
 
 /**
  * Boot recovery for interrupted Workspace lifecycle transitions:
+ * - Continues pending `Archived (delete_after = 1)` deletions under their original W4 identity.
  * - Settles `Archiving` -> `Archived` (`W5`) after a crash mid-archive.
- * - Ensures every `Deleted` Workspace is retired in readiness and finishes reaping leftover files.
+ * - Retires every `Deleted` Workspace and reaps only verified committed W8/W3 victims off-Main.
  */
 export async function recoverWorkspaceLifecyclesOffMain(
   dataRoot: string,
-  shutdown?: AbortSignal
+  shutdown?: AbortSignal,
+  options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
 ): Promise<void> {
   if (shutdown) shutdownSignals.set(getCoreStorageClient(dataRoot), shutdown);
   const pending = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'delete-after-list' });
   if (pending.kind === 'delete-after-list') {
     for (const record of pending.records) {
-      await withWorkspacePublisherGate(dataRoot, record.workspaceId, () =>
-        continueArchiveDeletion(dataRoot, record)
-      );
+      try {
+        await withWorkspacePublisherGate(dataRoot, record.workspaceId, () =>
+          continueArchiveDeletion(dataRoot, record, options)
+        );
+      } catch {
+        // Isolate local failure per Workspace; preserve healthy Workspaces.
+      }
     }
   }
   const archiving = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'archiving-list' });
@@ -730,13 +917,40 @@ export async function recoverWorkspaceLifecyclesOffMain(
     }
   }
 
-  const deleted = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'deleted-list' });
-  if (deleted.kind === 'deleted-list') {
-    for (const record of deleted.records) {
-      refuseScope(dataRoot, { scope: 'workspace', id: record.workspaceId, check: 'retired' });
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', record.workspaceId);
-      if (existsSync(workspaceRoot)) {
-        await rm(workspaceRoot, { recursive: true, force: true }).catch(() => undefined);
+  const deletedVictims = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'deleted-victims',
+  });
+  if (deletedVictims.kind === 'deleted-victims') {
+    for (const victim of deletedVictims.victims) {
+      refuseScope(dataRoot, { scope: 'workspace', id: victim.workspaceId, check: 'retired' });
+      if (victim.kind === 'hold') {
+        console.warn(
+          'Deleted Workspace lacks a valid terminal original; holding root.',
+          victim.workspaceId
+        );
+        continue;
+      }
+      try {
+        if (victim.kind === 'w8') {
+          await fileWorkerReapDeletedWorkspaceRoot({
+            dataRoot,
+            workspaceId: victim.workspaceId,
+            edge: 'W8',
+            retiredGeneration: victim.retiredGeneration,
+            finalBackupId: victim.finalBackupId,
+            finalManifestDigest: victim.finalManifestDigest,
+            closureId: victim.closureId,
+            closureDigest: victim.closureDigest,
+          });
+        } else {
+          await fileWorkerReapDeletedWorkspaceRoot({
+            dataRoot,
+            workspaceId: victim.workspaceId,
+            edge: 'W3',
+          });
+        }
+      } catch {
+        console.warn('Deleted Workspace victim reap remains pending.', victim.workspaceId);
       }
     }
   }

@@ -110,6 +110,10 @@ import type {
   WorkspaceExportWorkerAdmission,
 } from '../storage-operations/workspace.js';
 import {
+  existingWorkspaceDeletionClosureRoot,
+  WorkspaceDeletionClosureSchema,
+} from '../workspace-deletion-evidence.js';
+import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from './agent-environment-snapshot-errors.js';
@@ -134,6 +138,7 @@ import type {
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerReapDeletedWorkspaceRootResult,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerReverseWorkspaceRestoreResult,
@@ -143,6 +148,7 @@ import type {
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
+  FileWorkerWorkspaceDeletionPreparationsResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
@@ -4497,7 +4503,82 @@ function inspectAndReverseWorkspaceRestoreSync(input: {
   );
 }
 
-/** Safe bottom-up victim removal (never follows symlinks, never crosses mounts, removes `db/` and root last). */
+/** Read-only safety audit of a victim directory BEFORE any entry is unlinked (no partial damage on hold). */
+function auditVerifiedVictimTreeSync(
+  victimDir: string,
+  expectedParentDev: number,
+  workspaceId: string,
+  expectedGeneration: number
+): void {
+  const rootStat = lstatSync(victimDir, { throwIfNoEntry: false });
+  if (!rootStat) return;
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== expectedParentDev) {
+    throw new WorkerTaskError('recovery_required', `Victim directory is unsafe: ${victimDir}`);
+  }
+  assertCanonicalDirectory(victimDir);
+
+  const victimDbDir = join(victimDir, 'db');
+  const victimDbDirStat = lstatSync(victimDbDir, { throwIfNoEntry: false });
+  if (victimDbDirStat) {
+    if (
+      !victimDbDirStat.isDirectory() ||
+      victimDbDirStat.isSymbolicLink() ||
+      victimDbDirStat.dev !== expectedParentDev
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Victim db directory is unsafe: ${victimDbDir}`
+      );
+    }
+    const expectedBase = relative(
+      victimDbDir,
+      workspaceGenerationPath(victimDir, workspaceId, expectedGeneration)
+    );
+    for (const entry of readdirSync(victimDbDir, { withFileTypes: true })) {
+      const child = join(victimDbDir, entry.name);
+      const meta = lstatSync(child);
+      if (meta.dev !== expectedParentDev || meta.isSymbolicLink() || !meta.isFile()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Victim db directory contains unsafe entry: ${entry.name}`
+        );
+      }
+      const matchesExpected =
+        entry.name === expectedBase ||
+        SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name === `${expectedBase}${suffix}`);
+      if (!matchesExpected) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Victim db directory contains unexpected generation file: ${entry.name}`
+        );
+      }
+    }
+  }
+
+  const auditDir = (dir: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    );
+    for (const entry of entries) {
+      const child = join(dir, entry.name);
+      const meta = lstatSync(child);
+      if (meta.dev !== expectedParentDev) {
+        throw new WorkerTaskError('recovery_required', `Victim tree mount crossing at ${child}`);
+      }
+      if (meta.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', `Victim tree symlink at ${child}`);
+      }
+      if (meta.isDirectory()) {
+        auditDir(child);
+      } else if (!meta.isFile()) {
+        throw new WorkerTaskError('recovery_required', `Victim tree special file at ${child}`);
+      }
+    }
+  };
+  auditDir(victimDir);
+}
+
+/** Safe bottom-up victim removal (never follows symlinks, never crosses mounts, removes `db/` sidecars, DB, and root last). */
 function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: number): void {
   const rootStat = lstatSync(victimDir, { throwIfNoEntry: false });
   if (!rootStat) return;
@@ -4506,13 +4587,17 @@ function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: numb
   }
   assertCanonicalDirectory(victimDir);
 
-  const removeDirContents = (dir: string, isRoot: boolean): void => {
+  const removeDirContents = (dir: string, isRoot: boolean, isDbDir: boolean): void => {
     const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
       compareCodeUnits(a.name, b.name)
     );
     const deferred: typeof entries = [];
     for (const entry of entries) {
       if (isRoot && entry.name === 'db') {
+        deferred.push(entry);
+        continue;
+      }
+      if (isDbDir && !SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name.endsWith(suffix))) {
         deferred.push(entry);
         continue;
       }
@@ -4525,7 +4610,7 @@ function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: numb
         throw new WorkerTaskError('recovery_required', `Victim tree symlink at ${child}`);
       }
       if (meta.isDirectory()) {
-        removeDirContents(child, false);
+        removeDirContents(child, false, false);
         rmdirSync(child);
       } else if (meta.isFile()) {
         unlinkSync(child);
@@ -4536,16 +4621,247 @@ function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: numb
     for (const entry of deferred) {
       const child = join(dir, entry.name);
       const meta = lstatSync(child);
-      if (meta.dev !== expectedParentDev || meta.isSymbolicLink() || !meta.isDirectory()) {
-        throw new WorkerTaskError('recovery_required', `Victim db directory is unsafe: ${child}`);
+      if (meta.dev !== expectedParentDev || meta.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', `Victim db entry is unsafe: ${child}`);
       }
-      removeDirContents(child, false);
-      rmdirSync(child);
+      if (meta.isDirectory()) {
+        removeDirContents(child, false, true);
+        rmdirSync(child);
+      } else if (meta.isFile()) {
+        unlinkSync(child);
+      } else {
+        throw new WorkerTaskError('recovery_required', `Victim db entry is unsafe: ${child}`);
+      }
     }
   };
 
-  removeDirContents(victimDir, true);
+  removeDirContents(victimDir, true, false);
   rmdirSync(victimDir);
+}
+
+/**
+ * Inspects published `final` backups and retention closures off-Main to detect any sealed
+ * deletion preparation left without W8 for a given `(workspaceId, requestId)` (gaps Part 5).
+ */
+function inspectWorkspaceDeletionPreparationsSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly requestId: string;
+  readonly command: 'workspace.delete' | 'workspace.archive';
+}): FileWorkerWorkspaceDeletionPreparationsResult {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const matchingBackupIds: string[] = [];
+  const matchingClosureIds: string[] = [];
+
+  const wsBackupsDir = resolveDataRootPath(
+    input.dataRoot,
+    'server',
+    'backups',
+    'workspaces',
+    workspaceId
+  );
+  const backupsStat = lstatSync(wsBackupsDir, { throwIfNoEntry: false });
+  if (backupsStat) {
+    if (!backupsStat.isDirectory() || backupsStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Workspace backups parent is not a canonical directory.'
+      );
+    }
+    assertCanonicalDirectory(wsBackupsDir);
+    for (const entry of readdirSync(wsBackupsDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      if (
+        !entry.isDirectory() ||
+        entry.isSymbolicLink() ||
+        entry.name.startsWith('.') ||
+        entry.name.startsWith('workspace-capture-')
+      ) {
+        continue;
+      }
+      const manifestPath = join(wsBackupsDir, entry.name, 'manifest.json');
+      const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
+      if (!manifestStat || !manifestStat.isFile() || manifestStat.isSymbolicLink()) continue;
+      try {
+        const parsed = JSON.parse(readCanonicalTextFile(manifestPath)) as {
+          readonly purpose?: unknown;
+          readonly request?: { readonly command?: unknown; readonly requestId?: unknown } | null;
+        };
+        if (
+          parsed.purpose === 'final' &&
+          parsed.request &&
+          parsed.request.command === input.command &&
+          parsed.request.requestId === input.requestId
+        ) {
+          matchingBackupIds.push(entry.name);
+        }
+      } catch {
+        // Unreadable manifest in published backups dir fails closed for deletion preparation inspection.
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Published Workspace backup manifest is unreadable: ${entry.name}`
+        );
+      }
+    }
+  }
+
+  const wsClosuresDir = resolveDataRootPath(
+    input.dataRoot,
+    'server',
+    'exports',
+    'workspace-closures',
+    workspaceId
+  );
+  const closuresStat = lstatSync(wsClosuresDir, { throwIfNoEntry: false });
+  if (closuresStat) {
+    if (!closuresStat.isDirectory() || closuresStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Workspace closures parent is not a canonical directory.'
+      );
+    }
+    assertCanonicalDirectory(wsClosuresDir);
+    for (const entry of readdirSync(wsClosuresDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) {
+        continue;
+      }
+      const manifestPath = join(wsClosuresDir, entry.name, 'workspace-closure.json');
+      const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
+      if (!manifestStat || !manifestStat.isFile() || manifestStat.isSymbolicLink()) continue;
+      try {
+        const parsed = JSON.parse(readCanonicalTextFile(manifestPath)) as {
+          readonly deletionRequestId?: unknown;
+        };
+        if (parsed.deletionRequestId === input.requestId) {
+          matchingClosureIds.push(entry.name);
+        }
+      } catch {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Published Workspace deletion closure manifest is unreadable: ${entry.name}`
+        );
+      }
+    }
+  }
+
+  return {
+    hasMatchingBackup: matchingBackupIds.length > 0,
+    hasMatchingClosure: matchingClosureIds.length > 0,
+    matchingBackupIds,
+    matchingClosureIds,
+  };
+}
+
+/**
+ * Victim-only off-Main reaper for committed W8 and W3 Workspace deletions (gaps Part 5, design §Delete and reap #5).
+ * Never sweeps by prefix or infers erasure from a failed existence check: verifies parent, mount,
+ * protected W8 backup + closure, and exact retired generation BEFORE unlinking a single byte.
+ */
+function reapDeletedWorkspaceRootSync(
+  input:
+    | {
+        readonly dataRoot: string;
+        readonly workspaceId: string;
+        readonly edge: 'W8';
+        readonly retiredGeneration: number;
+        readonly finalBackupId: string;
+        readonly finalManifestDigest: string;
+        readonly closureId: string;
+        readonly closureDigest: string;
+      }
+    | {
+        readonly dataRoot: string;
+        readonly workspaceId: string;
+        readonly edge: 'W3';
+      }
+): FileWorkerReapDeletedWorkspaceRootResult {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
+  assertCanonicalDirectory(workspacesDir);
+  const wsDev = lstatSync(workspacesDir).dev;
+
+  const liveDir = workspaceLiveDir(input.dataRoot, workspaceId);
+  const rootStat = lstatSync(liveDir, { throwIfNoEntry: false });
+  if (!rootStat) {
+    return { outcome: 'cleaned', removed: false };
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== wsDev) {
+    throw new WorkerTaskError('recovery_required', `Deleted Workspace root is unsafe: ${liveDir}`);
+  }
+  assertCanonicalDirectory(liveDir);
+
+  if (input.edge === 'W8') {
+    const marker = readDataRootLayoutMarker(input.dataRoot);
+    try {
+      verifyServerWorkspaceBackupSealSync({
+        bundleDir: resolveDataRootPath(
+          input.dataRoot,
+          'server',
+          'backups',
+          'workspaces',
+          workspaceId,
+          input.finalBackupId
+        ),
+        expectedWorkspaceId: workspaceId,
+        expectedBackupId: input.finalBackupId,
+        expectedDeploymentId: marker.deploymentId,
+        expectedPurposes: ['final'],
+        expectedSourceGeneration: input.retiredGeneration,
+        expectedManifestDigest: input.finalManifestDigest,
+      });
+    } catch (error) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Protected W8 final backup could not be verified before reaping: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    let closureRoot: string;
+    try {
+      closureRoot = existingWorkspaceDeletionClosureRoot(
+        input.dataRoot,
+        workspaceId,
+        input.closureId
+      );
+    } catch (error) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Protected W8 deletion closure root is unavailable: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    const closureManifestPath = join(closureRoot, 'workspace-closure.json');
+    const closureStat = lstatSync(closureManifestPath, { throwIfNoEntry: false });
+    if (!closureStat || !closureStat.isFile() || closureStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Protected W8 deletion closure manifest is missing: ${input.closureId}`
+      );
+    }
+    const closureManifestText = readCanonicalTextFile(closureManifestPath);
+    const closureManifest = WorkspaceDeletionClosureSchema.parse(JSON.parse(closureManifestText));
+    const actualClosureDigest = `sha256:${sha256Hex(closureManifestText)}`;
+    if (
+      closureManifest.sourceDeploymentId !== marker.deploymentId ||
+      closureManifest.sourceWorkspaceId !== workspaceId ||
+      closureManifest.closureId !== input.closureId ||
+      closureManifest.recoveryBackupId !== input.finalBackupId ||
+      closureManifest.recoveryBackupManifestDigest !== input.finalManifestDigest ||
+      actualClosureDigest !== input.closureDigest
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Protected W8 deletion closure disagrees with committed W8 original: ${input.closureId}`
+      );
+    }
+  }
+
+  const expectedGen = input.edge === 'W8' ? input.retiredGeneration : 1;
+  auditVerifiedVictimTreeSync(liveDir, wsDev, workspaceId, expectedGen);
+  removeVerifiedVictimTreeSync(liveDir, wsDev);
+  syncCanonicalDirectory(workspacesDir);
+  return { outcome: 'cleaned', removed: true };
 }
 
 function retireWorkspaceRestoreSlotSync(input: {
@@ -5401,6 +5717,14 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'sync-workspace-config-name': {
       return syncWorkspaceConfigNameSync(request);
+    }
+
+    case 'inspect-workspace-deletion-preparations': {
+      return inspectWorkspaceDeletionPreparationsSync(request);
+    }
+
+    case 'reap-deleted-workspace-root': {
+      return reapDeletedWorkspaceRootSync(request);
     }
 
     case 'observe-gateway-supply': {

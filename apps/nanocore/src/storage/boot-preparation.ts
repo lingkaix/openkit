@@ -215,10 +215,10 @@ function prepareScope(
 }
 
 /**
- * Reaps abandoned private capture staging directories (`server/backups/.staging/workspaces/**` and
- * legacy `workspace-capture-*` staging directories) left behind by a crash during backup or
- * deletion capture (RG-TA-6). Runs strictly after the exclusive Data Root lock is held, never
- * touching sealed backup bundles.
+ * Reaps abandoned private capture staging directories (`server/backups/.staging/workspaces/**`,
+ * legacy `workspace-capture-*` staging directories, and `server/exports/workspace-closures/.staging/**`)
+ * left behind by a crash during backup or deletion capture (RG-TA-6). Runs strictly after the
+ * exclusive Data Root lock is held, never touching sealed backup bundles or published closures.
  */
 function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
   const privateStagingRoot = join(dataRoot, 'server', 'backups', '.staging', 'workspaces');
@@ -226,6 +226,16 @@ function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
     for (const wsEntry of readdirSync(privateStagingRoot, { withFileTypes: true })) {
       if (!wsEntry.isDirectory()) continue;
       const wsStageDir = join(privateStagingRoot, wsEntry.name);
+      for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
+        rmSync(join(wsStageDir, entry.name), { recursive: true, force: true });
+      }
+    }
+  }
+  const closureStagingRoot = join(dataRoot, 'server', 'exports', 'workspace-closures', '.staging');
+  if (existsSync(closureStagingRoot)) {
+    for (const wsEntry of readdirSync(closureStagingRoot, { withFileTypes: true })) {
+      if (!wsEntry.isDirectory()) continue;
+      const wsStageDir = join(closureStagingRoot, wsEntry.name);
       for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
         rmSync(join(wsStageDir, entry.name), { recursive: true, force: true });
       }

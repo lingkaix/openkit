@@ -85,6 +85,7 @@ import {
 import {
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
+  workspaceDeletionClosureRoot,
 } from './workspace-deletion-evidence.js';
 import {
   archiveWorkspaceOffMain,
@@ -726,23 +727,25 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A5: direct W8 commit with unused backup/closure IDs refuses under legal hold; recovery does not reap it.
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
-        caller: admin,
-        del: {
-          dataRoot,
-          workspaceId: heldWorkspaceId,
-          expectedRegistryRevision: heldRev,
-          requestId: randomUUID(),
-          recoveryBackupId: allocateEntityId('wsbak'),
-          closureId: `wsc_${randomUUID()}`,
-          evidence: {
-            kind: 'closed',
+      client.withWorkspaceFreeze(heldWorkspaceId, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+          caller: admin,
+          del: {
+            dataRoot,
             workspaceId: heldWorkspaceId,
-            registryRevision: heldRev,
-            generation: 1,
+            expectedRegistryRevision: heldRev,
+            requestId: randomUUID(),
+            recoveryBackupId: allocateEntityId('wsbak'),
+            closureId: `wsc_${randomUUID()}`,
+            evidence: {
+              kind: 'closed',
+              workspaceId: heldWorkspaceId,
+              registryRevision: heldRev,
+              generation: 1,
+            },
           },
-        },
-      })
+        })
+      )
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
 
     await recoverWorkspaceLifecyclesOffMain(dataRoot);
@@ -794,23 +797,25 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Direct W8 without backup/closure refuses recovery_required.
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
-        caller: admin,
-        del: {
-          dataRoot,
-          workspaceId: cleanWorkspaceId,
-          expectedRegistryRevision: cleanRev,
-          requestId: randomUUID(),
-          recoveryBackupId: allocateEntityId('wsbak'),
-          closureId: `wsc_${randomUUID()}`,
-          evidence: {
-            kind: 'closed',
+      client.withWorkspaceFreeze(cleanWorkspaceId, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+          caller: admin,
+          del: {
+            dataRoot,
             workspaceId: cleanWorkspaceId,
-            registryRevision: cleanRev,
-            generation: 1,
+            expectedRegistryRevision: cleanRev,
+            requestId: randomUUID(),
+            recoveryBackupId: allocateEntityId('wsbak'),
+            closureId: `wsc_${randomUUID()}`,
+            evidence: {
+              kind: 'closed',
+              workspaceId: cleanWorkspaceId,
+              registryRevision: cleanRev,
+              generation: 1,
+            },
           },
-        },
-      })
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
 
     // Normal delete succeeds, produces verified closure & catalog-bearing final backup, and removes root.
@@ -4223,5 +4228,446 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(followUpRes.status).toBe(200);
     const followUpBytes = Buffer.from(await followUpRes.arrayBuffer());
     expect(zstdDecompressSync(followUpBytes).byteLength).toBeGreaterThan(0);
+  });
+
+  it('gaps Part 5 + review2-n1-40603bb73 A3: single-freeze fresh final deletion ignores preplaced backups, captures same-revision and post-rearchive changes, replays exact IDs, and refuses expired receipts', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'part5-a3@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    // Part A (review2-n1-40603bb73 A3): fail after final backup seals at rev R1, unarchive,
+    // advance catalog rev 1 -> 2, rearchive at rev R2, resubmit SAME requestId -> fresh backup
+    // captures catalog rev 2 and NEVER reuses the stale rev R1 backup.
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Part 5 A3 Workspace',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+    importWorkspaceSkill({
+      dataRoot,
+      workspaceId: ws.id,
+      activate: true,
+      displayName: 'Skill Rev 1',
+      expectedRevision: 0,
+      createdAt: '2026-12-22T02:00:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: skill-rev-1\ndescription: v1\n---\n# v1\n'
+          ).toString('base64'),
+        },
+      ],
+    });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: ws.id,
+    });
+    const reg1 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    const rev1 = reg1.kind === 'registry' ? reg1.record!.registryRevision : 0;
+
+    // Preplace a valid sealed backup at the old deterministic backup ID that pre-Part-5 code derived.
+    const deleteReqId = randomUUID();
+    const legacyHex = sha256CanonicalJson(['workspace-delete-backup', ws.id, deleteReqId]).slice(
+      0,
+      32
+    );
+    const legacyVariant = ((Number.parseInt(legacyHex.slice(16, 18), 16) & 0x3f) | 0x80)
+      .toString(16)
+      .padStart(2, '0');
+    const preplacedLegacyId = `wsbak_${legacyHex.slice(0, 8)}-${legacyHex.slice(8, 12)}-7${legacyHex.slice(13, 16)}-${legacyVariant}${legacyHex.slice(18, 20)}-${legacyHex.slice(20, 32)}`;
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: preplacedLegacyId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+
+    // Fail first delete attempt right before deletionClosureStage (after a final backup at rev1 seals).
+    const origWrite = client.write.bind(client);
+    const failOnceSpy = vi.spyOn(client, 'write').mockImplementation((async (
+      target,
+      op,
+      payload,
+      opts
+    ) => {
+      if (op.op === workspaceStorageOperations.ops.deletionClosureStage.op) {
+        throw new Error('Injected failure before closure stage.');
+      }
+      return origWrite(target, op, payload, opts);
+    }) as typeof client.write);
+    await expect(
+      deleteWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        expectedRegistryRevision: rev1,
+        confirmation: `permanently-delete-workspace:${ws.id}:${rev1}`,
+        requestId: deleteReqId,
+      })
+    ).rejects.toThrow('Injected failure before closure stage.');
+    failOnceSpy.mockRestore();
+
+    const backupsAfterFail = readdirSync(
+      join(dataRoot, 'server', 'backups', 'workspaces', ws.id)
+    ).filter((name) => !name.startsWith('.'));
+    expect(backupsAfterFail).toContain(preplacedLegacyId);
+    const rev1FinalBackupId = backupsAfterFail.find((id) => id !== preplacedLegacyId)!;
+    expect(rev1FinalBackupId).toBeTruthy();
+
+    // Unarchive, advance catalog revision, rearchive -> rev2, AND edit a user file at rev2.
+    await unarchiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: ws.id,
+    });
+    importWorkspaceSkill({
+      dataRoot,
+      workspaceId: ws.id,
+      activate: true,
+      displayName: 'Skill Rev 2',
+      expectedRevision: 1,
+      createdAt: '2026-12-22T02:05:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: skill-rev-2\ndescription: v2\n---\n# v2\n'
+          ).toString('base64'),
+        },
+      ],
+    });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: ws.id,
+    });
+    const reg2 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    const rev2 = reg2.kind === 'registry' ? reg2.record!.registryRevision : 0;
+    expect(rev2).toBeGreaterThan(rev1);
+
+    // Mutate a file at the SAME archived revision rev2 before deletion.
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'same-rev-edit.txt'), 'latest-bytes-at-rev2\n');
+    const latestCatalogText = readFileSync(join(wsRoot, 'catalog', 'catalog.json'), 'utf8');
+
+    // Direct W8 pointing at the stale rev1 backup MUST be refused (revision mismatch).
+    await expect(
+      client.withWorkspaceFreeze(ws.id, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+          caller: admin,
+          del: {
+            dataRoot,
+            workspaceId: ws.id,
+            expectedRegistryRevision: rev2,
+            requestId: deleteReqId,
+            recoveryBackupId: rev1FinalBackupId,
+            closureId: `wsc_${randomUUID()}`,
+            evidence: {
+              kind: 'closed',
+              workspaceId: ws.id,
+              registryRevision: rev2,
+              generation: 1,
+            },
+          },
+        })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // Resubmitting SAME deleteReqId with changed input (rev2 !== rev1) MUST refuse 409 idempotency_key_conflict
+    // without touching wsRoot or reusing rev1's stale backup (review2-n1-40603bb73 A3, design §Delete #4).
+    await expect(
+      deleteWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        expectedRegistryRevision: rev2,
+        confirmation: `permanently-delete-workspace:${ws.id}:${rev2}`,
+        requestId: deleteReqId,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    expect(existsSync(wsRoot)).toBe(true);
+
+    // Newly authorized delete request at rev2 (also with a preplaced backup at its old deterministic ID)
+    // allocates brand-new fresh backup + closure capturing rev2 catalog + latest file bytes.
+    const freshDeleteReqId = randomUUID();
+    const freshLegacyHex = sha256CanonicalJson([
+      'workspace-delete-backup',
+      ws.id,
+      freshDeleteReqId,
+    ]).slice(0, 32);
+    const freshLegacyVariant = ((Number.parseInt(freshLegacyHex.slice(16, 18), 16) & 0x3f) | 0x80)
+      .toString(16)
+      .padStart(2, '0');
+    const preplacedFreshLegacyId = `wsbak_${freshLegacyHex.slice(0, 8)}-${freshLegacyHex.slice(8, 12)}-7${freshLegacyHex.slice(13, 16)}-${freshLegacyVariant}${freshLegacyHex.slice(18, 20)}-${freshLegacyHex.slice(20, 32)}`;
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: preplacedFreshLegacyId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    // Mutate file AGAIN at the SAME archived revision rev2 after preplacedFreshLegacyId was sealed.
+    writeFileSync(join(wsRoot, 'files', 'same-rev-edit.txt'), 'latest-bytes-after-preplace\n');
+
+    const deleted = await deleteWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      expectedRegistryRevision: rev2,
+      confirmation: `permanently-delete-workspace:${ws.id}:${rev2}`,
+      requestId: freshDeleteReqId,
+    });
+    expect(deleted.status).toBe('deleted');
+    expect(deleted.phase).toBe('cleaned');
+    expect(deleted.recoveryBackupId).not.toBe(preplacedLegacyId);
+    expect(deleted.recoveryBackupId).not.toBe(preplacedFreshLegacyId);
+    expect(deleted.recoveryBackupId).not.toBe(rev1FinalBackupId);
+    expect(existsSync(wsRoot)).toBe(false);
+
+    const finalDir = join(
+      dataRoot,
+      'server',
+      'backups',
+      'workspaces',
+      ws.id,
+      deleted.recoveryBackupId
+    );
+    expect(readFileSync(join(finalDir, 'catalog', 'catalog.json'), 'utf8')).toBe(latestCatalogText);
+    expect(readFileSync(join(finalDir, 'files', 'same-rev-edit.txt'), 'utf8')).toBe(
+      'latest-bytes-after-preplace\n'
+    );
+    // Preplaced and earlier backups remain untouched on disk.
+    expect(
+      existsSync(join(dataRoot, 'server', 'backups', 'workspaces', ws.id, preplacedLegacyId))
+    ).toBe(true);
+    expect(
+      existsSync(join(dataRoot, 'server', 'backups', 'workspaces', ws.id, preplacedFreshLegacyId))
+    ).toBe(true);
+    expect(
+      existsSync(join(dataRoot, 'server', 'backups', 'workspaces', ws.id, rev1FinalBackupId))
+    ).toBe(true);
+
+    // Exact replay returns the exact committed IDs without taking another backup.
+    const backupCountBeforeReplay = readdirSync(
+      join(dataRoot, 'server', 'backups', 'workspaces', ws.id)
+    ).length;
+    const replayed = await deleteWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      expectedRegistryRevision: rev2,
+      confirmation: `permanently-delete-workspace:${ws.id}:${rev2}`,
+      requestId: freshDeleteReqId,
+    });
+    expect(replayed).toEqual(deleted);
+    expect(readdirSync(join(dataRoot, 'server', 'backups', 'workspaces', ws.id)).length).toBe(
+      backupCountBeforeReplay
+    );
+
+    // Expired receipt on freshDeleteReqId refuses 409 recovery_required.
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      const key = storageIdempotencyKey('workspace.delete', freshDeleteReqId, {
+        workspaceId: ws.id,
+        actorId: adminId,
+      });
+      coreDb.sqlite
+        .prepare('UPDATE idempotency_requests SET expires_at = ? WHERE request_key = ?')
+        .run('2020-01-01T00:00:00.000Z', key);
+    } finally {
+      coreDb.sqlite.close();
+    }
+    await expect(
+      deleteWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        expectedRegistryRevision: rev2,
+        confirmation: `permanently-delete-workspace:${ws.id}:${rev2}`,
+        requestId: freshDeleteReqId,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+  });
+
+  it('gaps Part 5 + 93062c5e2 B1: enforces whileFrozen, exclusive closure collision safety, low-space admission refusal, NanoHost unavailability refusal, and victim-only reaper holds', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'part5-safety@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Part 5 Safety Workspace',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: ws.id,
+    });
+    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    const rev = reg.kind === 'registry' ? reg.record!.registryRevision : 0;
+
+    // 1. Unfrozen deletionClosureStage and lifecycleDeleteCommit MUST be refused by whileFrozen.
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
+        caller: admin,
+        stage: {
+          dataRoot,
+          workspaceId: ws.id,
+          expectedRegistryRevision: rev,
+          requestId: randomUUID(),
+          closureId: `wsc_${randomUUID()}`,
+          recoveryBackupId: allocateEntityId('wsbak'),
+          recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+        },
+      })
+    ).rejects.toThrow();
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
+        caller: admin,
+        del: {
+          dataRoot,
+          workspaceId: ws.id,
+          expectedRegistryRevision: rev,
+          requestId: randomUUID(),
+          recoveryBackupId: allocateEntityId('wsbak'),
+          closureId: `wsc_${randomUUID()}`,
+          evidence: { kind: 'closed', workspaceId: ws.id, registryRevision: rev, generation: 1 },
+        },
+      })
+    ).rejects.toThrow();
+
+    // 2. Exclusive closure collision refuses recovery_required WITHOUT deleting the pre-existing closure.
+    const existingClosureId = `wsc_${randomUUID()}`;
+    const existingClosureRoot = workspaceDeletionClosureRoot(dataRoot, ws.id, existingClosureId);
+    mkdirSync(existingClosureRoot, { recursive: true });
+    const sentinelFile = join(existingClosureRoot, 'preexisting-sentinel.txt');
+    writeFileSync(sentinelFile, 'must-survive-collision\n');
+    await expect(
+      client.withWorkspaceFreeze(ws.id, () =>
+        client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
+          caller: admin,
+          stage: {
+            dataRoot,
+            workspaceId: ws.id,
+            expectedRegistryRevision: rev,
+            requestId: randomUUID(),
+            closureId: existingClosureId,
+            recoveryBackupId: allocateEntityId('wsbak'),
+            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+          },
+        })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(readFileSync(sentinelFile, 'utf8')).toBe('must-survive-collision\n');
+
+    // 3. Low-space fileAdmission refuses deletion BEFORE sealing or committing W8, keeping live root intact.
+    const tinyAdmission = new FileStorageAdmission(
+      dataRoot,
+      () => 0n,
+      () => 64n
+    );
+    await expect(
+      deleteWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        expectedRegistryRevision: rev,
+        confirmation: `permanently-delete-workspace:${ws.id}:${rev}`,
+        requestId: randomUUID(),
+        fileAdmission: tinyAdmission,
+      })
+    ).rejects.toMatchObject({ status: 507, code: 'storage_capacity_unavailable' });
+    expect(existsSync(wsRoot)).toBe(true);
+    const stillArchived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(stillArchived.kind === 'registry' && stillArchived.record?.lifecycleState).toBe(
+      'archived'
+    );
+
+    // 4. Victim-only reaper holds on foreign generation file or symlink WITHOUT deleting a single file.
+    const normalAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+    const skipReapSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerReapDeletedWorkspaceRoot')
+      .mockRejectedValueOnce(new Error('Pause initial reap'));
+    const deletedPending = await deleteWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      expectedRegistryRevision: rev,
+      confirmation: `permanently-delete-workspace:${ws.id}:${rev}`,
+      requestId: randomUUID(),
+      fileAdmission: normalAdmission,
+    });
+    skipReapSpy.mockRestore();
+    expect(deletedPending.status).toBe('deleted');
+    expect(deletedPending.phase).toBe('deleted');
+    expect(existsSync(wsRoot)).toBe(true);
+
+    // Inject a foreign generation file in db/ -> boot recovery MUST hold and leave wsRoot intact.
+    const foreignGenFile = workspaceGenerationPath(wsRoot, ws.id, 2);
+    writeFileSync(foreignGenFile, 'foreign-gen-2');
+    const keepProbeFile = join(wsRoot, 'files', 'keep-probe.txt');
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(keepProbeFile, 'must-not-unlink-on-hold');
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(existsSync(keepProbeFile)).toBe(true);
+    expect(existsSync(foreignGenFile)).toBe(true);
+
+    // Remove foreign gen_2 and inject a symlink -> STILL holds without deleting a single file.
+    rmSync(foreignGenFile);
+    const badLink = join(wsRoot, 'files', 'escape-link');
+    symlinkSync('/etc/hosts', badLink);
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(existsSync(keepProbeFile)).toBe(true);
+    expect(existsSync(badLink)).toBe(true);
+
+    // Remove symlink -> boot recovery verifies protected copies and reaps cleanly!
+    rmSync(badLink);
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(existsSync(wsRoot)).toBe(false);
+
+    // 5. Deleted row with NO terminal W8/W3 original in lifecycle_original_commits is held, never swept.
+    const orphanWs = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Orphan Deleted Hold',
+    });
+    const orphanRoot = workspaceLiveDir(dataRoot, orphanWs.id);
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      coreDb.sqlite
+        .prepare(
+          `UPDATE workspace_registry
+           SET status = 'deleted', lifecycle_state = 'deleted', active_db_generation = NULL
+           WHERE workspace_id = ?`
+        )
+        .run(orphanWs.id);
+    } finally {
+      coreDb.sqlite.close();
+    }
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(existsSync(orphanRoot)).toBe(true);
   });
 });

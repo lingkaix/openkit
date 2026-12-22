@@ -1623,6 +1623,8 @@ export function createWorkspaceOperations(
           expectedRegistryRevision: value.expectedRegistryRevision,
           confirmation: value.confirmation,
           requestId: lifecycleRequestId(context),
+          fileAdmission,
+          signal: context.signal,
         });
         return WorkspaceDeletionResponseSchema.parse({ deletion });
       } catch (error) {

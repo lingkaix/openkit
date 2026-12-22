@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { dirname, join, relative, sep } from 'node:path';
 import {
   compareCodeUnits,
   DeploymentIdSchema,
@@ -13,7 +13,6 @@ import { EvidenceBundleRecordSchema, WorkspaceBackupIdSchema } from '@openkit/pr
 import {
   assertCanonicalDirectory,
   copyRetainedEvidenceTree as copyRetainedEvidence,
-  createPrivateRetainedTreeRoot,
   syncRetainedDirectory as fsyncDirectory,
   prepareRetainedPrivateDirectory as mkdirPrivate,
   writeRetainedPrivateFile as writePrivateText,
@@ -386,21 +385,46 @@ export function createWorkspaceDeletionClosureOffMain(input: {
   readonly recoveryBackupId: string;
   readonly recoveryBackupManifestDigest: string;
 }): VerifiedWorkspaceDeletionClosure {
+  const expectedDeploymentId = readDataRootLayoutMarker(input.dataRoot).deploymentId;
   const closureRoot = workspaceDeletionClosureRoot(
     input.dataRoot,
     input.workspaceId,
     input.closureId
   );
+  // Refuse collisions BEFORE creating or deleting anything; never remove a pre-existing closure.
+  if (lstatSync(closureRoot, { throwIfNoEntry: false })) {
+    throw new Error(`Workspace deletion closure already exists: ${input.closureId}`);
+  }
+  const exportsRoot = join(input.dataRoot, 'server', 'exports');
+  const closuresRoot = join(exportsRoot, 'workspace-closures');
+  const workspaceClosuresRoot = join(closuresRoot, input.workspaceId);
+  const stagingRoot = join(closuresRoot, '.staging');
+  const workspaceStagingRoot = join(stagingRoot, input.workspaceId);
+  const createdAncestors: string[] = [];
+  for (const dir of [
+    exportsRoot,
+    closuresRoot,
+    workspaceClosuresRoot,
+    stagingRoot,
+    workspaceStagingRoot,
+  ]) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat) {
+      mkdirPrivate(dir);
+      createdAncestors.push(dir);
+    } else if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw new Error(`Workspace deletion closure parent is not a canonical directory: ${dir}`);
+    } else {
+      assertCanonicalDirectory(dir);
+    }
+  }
+  const stageRoot = join(workspaceStagingRoot, `${input.closureId}-${randomUUID()}`);
   const workspaceRoot = join(input.dataRoot, 'workspaces', input.workspaceId);
-  const recordsRoot = join(closureRoot, 'records');
+  const recordsRoot = join(stageRoot, 'records');
+  let published = false;
 
   try {
-    createPrivateRetainedTreeRoot(
-      join(input.dataRoot, 'server', 'exports'),
-      join(input.dataRoot, 'server', 'exports', 'workspace-closures'),
-      join(input.dataRoot, 'server', 'exports', 'workspace-closures', input.workspaceId),
-      closureRoot
-    );
+    mkdirSync(stageRoot, { mode: 0o700 });
     mkdirPrivate(recordsRoot);
     const {
       storedEvidence,
@@ -437,23 +461,23 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       ['records/evidence-manifests.jsonl', storedEvidence],
     ]);
     for (const [path, rows] of records) {
-      writePrivateText(join(closureRoot, path), jsonLines(rows));
+      writePrivateText(join(stageRoot, path), jsonLines(rows));
     }
+    const copiedEvidenceDirs: string[] = [];
     for (const bundle of storedEvidence) {
       if (bundle.retentionClass !== 'restricted-raw' || bundle.importStatus === 'expired') {
         continue;
       }
-      copyRetainedEvidence(
-        join(workspaceRoot, 'evidence', 'backend', bundle.id),
-        join(closureRoot, 'evidence', bundle.id)
-      );
+      const destEvidenceDir = join(stageRoot, 'evidence', bundle.id);
+      copyRetainedEvidence(join(workspaceRoot, 'evidence', 'backend', bundle.id), destEvidenceDir);
+      copiedEvidenceDirs.push(destEvidenceDir);
     }
     const recurringHistory = JSON.stringify(
       exportRecurringPortableHistory(input.workspaceSqlite, input.workspaceId)
     );
-    writePrivateText(join(closureRoot, RECURRING_HISTORY_PATH), `${recurringHistory.trimEnd()}\n`);
-    const contentInventory = listRegularFiles(closureRoot)
-      .map((path) => inventoryEntry(closureRoot, path))
+    writePrivateText(join(stageRoot, RECURRING_HISTORY_PATH), `${recurringHistory.trimEnd()}\n`);
+    const contentInventory = listRegularFiles(stageRoot)
+      .map((path) => inventoryEntry(stageRoot, path))
       .sort((left, right) => compareCodeUnits(left.path, right.path));
     const manifest = WorkspaceDeletionClosureSchema.parse({
       schemaVersion: 1,
@@ -469,7 +493,7 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       requiredFeatures: [RECURRING_HISTORY_FEATURE],
       extensions: {},
       closureVersion: 1,
-      sourceDeploymentId: readDataRootLayoutMarker(input.dataRoot).deploymentId,
+      sourceDeploymentId: expectedDeploymentId,
       sourceWorkspaceId: input.workspaceId,
       deletionRequestId: input.requestId,
       originalOwnerUserId: input.originalOwnerUserId,
@@ -482,12 +506,39 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       contentInventory,
     });
     writePrivateText(
-      join(closureRoot, 'workspace-closure.json'),
+      join(stageRoot, 'workspace-closure.json'),
       `${JSON.stringify(manifest, null, 2)}\n`
     );
-    fsyncDirectory(closureRoot);
+    // Sync staged closure tree bottom-up and verify before exclusive publication rename.
+    fsyncDirectory(recordsRoot);
+    if (copiedEvidenceDirs.length > 0) {
+      for (const dir of copiedEvidenceDirs) fsyncDirectory(dir);
+      fsyncDirectory(join(stageRoot, 'evidence'));
+    }
+    fsyncDirectory(stageRoot);
+    verifyWorkspaceDeletionClosure({
+      closureRoot: stageRoot,
+      expectedDeploymentId,
+      workspaceId: input.workspaceId,
+      requestId: input.requestId,
+      originalOwnerUserId: input.originalOwnerUserId,
+      sourceRegistryRevision: input.sourceRegistryRevision,
+      closureId: input.closureId,
+      recoveryBackupId: input.recoveryBackupId,
+      recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
+    });
+    if (lstatSync(closureRoot, { throwIfNoEntry: false })) {
+      throw new Error(`Workspace deletion closure collision at publication: ${input.closureId}`);
+    }
+    renameSync(stageRoot, closureRoot);
+    published = true;
+    fsyncDirectory(workspaceClosuresRoot);
+    for (const dir of [...createdAncestors].reverse()) {
+      fsyncDirectory(dirname(dir));
+    }
     return verifyWorkspaceDeletionClosure({
       closureRoot,
+      expectedDeploymentId,
       workspaceId: input.workspaceId,
       requestId: input.requestId,
       originalOwnerUserId: input.originalOwnerUserId,
@@ -497,7 +548,9 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
     });
   } catch (error) {
-    rmSync(closureRoot, { force: true, recursive: true });
+    if (!published) {
+      rmSync(stageRoot, { force: true, recursive: true });
+    }
     throw error;
   }
 }
@@ -505,6 +558,7 @@ export function createWorkspaceDeletionClosureOffMain(input: {
 /** Verifies one exact immutable Workspace deletion closure without repairing it. */
 export function verifyWorkspaceDeletionClosure(input: {
   closureRoot: string;
+  expectedDeploymentId?: string | undefined;
   workspaceId: string;
   requestId: string;
   originalOwnerUserId: string;
@@ -522,6 +576,8 @@ export function verifyWorkspaceDeletionClosure(input: {
   const manifestText = readFileSync(manifestPath, 'utf8');
   const manifest = WorkspaceDeletionClosureSchema.parse(JSON.parse(manifestText));
   if (
+    (input.expectedDeploymentId !== undefined &&
+      manifest.sourceDeploymentId !== input.expectedDeploymentId) ||
     manifest.sourceWorkspaceId !== input.workspaceId ||
     manifest.deletionRequestId !== input.requestId ||
     manifest.originalOwnerUserId !== input.originalOwnerUserId ||

@@ -182,6 +182,7 @@ import {
   createWorkspaceDeletionClosureOffMain,
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
+  workspaceDeletionClosureRoot,
 } from '../workspace-deletion-evidence.js';
 
 const WORKSPACE_INVITATION_DEFAULT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -198,6 +199,20 @@ export interface CoreWorkspaceRegistryRecord {
   readonly registryRevision: number;
 }
 
+/** One deleted Workspace row paired with its committed W8 or W3 terminal original for off-Main victim reaping. */
+export type DeletedWorkspaceVictim =
+  | {
+      readonly kind: 'w8';
+      readonly workspaceId: string;
+      readonly retiredGeneration: number;
+      readonly finalBackupId: string;
+      readonly finalManifestDigest: string;
+      readonly closureId: string;
+      readonly closureDigest: string;
+    }
+  | { readonly kind: 'w3'; readonly workspaceId: string }
+  | { readonly kind: 'hold'; readonly workspaceId: string; readonly reason: string };
+
 /** Closed query union for off-Main Core Workspace registry reads. */
 export type CoreWorkspaceRegistryQuery =
   | { readonly kind: 'registry'; readonly workspaceId: string }
@@ -207,6 +222,7 @@ export type CoreWorkspaceRegistryQuery =
   | { readonly kind: 'archiving-list' }
   | { readonly kind: 'delete-after-list' }
   | { readonly kind: 'deleted-list' }
+  | { readonly kind: 'deleted-victims' }
   | { readonly kind: 'email-lookup'; readonly email: string }
   | { readonly kind: 'nanohost-status' };
 
@@ -219,6 +235,7 @@ export type CoreWorkspaceRegistryReadResult =
   | { readonly kind: 'archiving-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'delete-after-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'deleted-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'deleted-victims'; readonly victims: readonly DeletedWorkspaceVictim[] }
   | { readonly kind: 'email-lookup'; readonly userId: string | null; readonly active: boolean }
   | {
       readonly kind: 'nanohost-status';
@@ -1267,6 +1284,7 @@ const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('archiving-list') }),
   z.strictObject({ kind: z.literal('delete-after-list') }),
   z.strictObject({ kind: z.literal('deleted-list') }),
+  z.strictObject({ kind: z.literal('deleted-victims') }),
   z.strictObject({ kind: z.literal('email-lookup'), email: z.string().min(1) }),
   z.strictObject({ kind: z.literal('nanohost-status') }),
 ]);
@@ -1318,7 +1336,9 @@ const WorkspaceLifecycleDeleteCommitSchema = z.strictObject({
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
   recoveryBackupId: z.string().min(1),
+  recoveryBackupManifestDigest: SealedBackupDigestSchema.optional(),
   closureId: z.string().min(1),
+  closureDigest: SealedBackupDigestSchema.optional(),
   evidence: z.strictObject({
     kind: z.literal('closed'),
     workspaceId: WorkspaceIdSchema,
@@ -1326,6 +1346,32 @@ const WorkspaceLifecycleDeleteCommitSchema = z.strictObject({
     generation: z.number().int().positive(),
   }),
 });
+
+const WorkspaceDeleteW8IntentSchema = z.object({
+  object: z.literal('Workspace'),
+  edgeId: z.literal('W8'),
+  nextState: z.literal('Deleted'),
+  subjectId: WorkspaceIdSchema,
+  command: z.enum(['workspace.delete', 'workspace.archive']),
+  requestId: RequestIdSchema,
+  actor: z.object({ kind: z.literal('user'), id: UserIdSchema }),
+  fromRevision: z.number().int().positive(),
+  toRevision: z.number().int().positive(),
+  fromGeneration: z.number().int().positive(),
+  toGeneration: z.null(),
+  finalBackupId: z.string().min(1),
+  finalManifestDigest: SealedBackupDigestSchema,
+  closureId: z.string().min(1),
+  closureDigest: SealedBackupDigestSchema,
+});
+
+function workspaceDeleteW8OriginalKey(
+  workspaceId: string,
+  actorUserId: string,
+  requestId: string
+): string {
+  return `workspace-w8:${workspaceId}:${actorUserId}:${requestId}`;
+}
 
 const WorkspaceDeletionClosureStageSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
@@ -2401,7 +2447,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
   return {
     kind: 'write',
     op,
-    ...(chain ? { whileFrozen: (input: DeleteInput) => input.del.workspaceId } : {}),
+    whileFrozen: (input: DeleteInput) => input.del.workspaceId,
     families: ['core'],
     lifecycleObjects: ['Workspace'],
     validateInput: (payload: unknown) => {
@@ -2490,25 +2536,33 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         }
         return { allowed: true as const, grant: { caller: input.caller } };
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: DeleteInput) => {
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: DeleteInput,
+        expired: StoredIdempotencyReceipt | null
+      ) => {
         if (chain) {
           assertArchiveMiss(tx, chainedAttempt(input));
-          return 'never-happened';
+          return onlyReceiptTells(expired);
         }
         const priorW8 = tx.get<{ readonly ok: number }>(
           `SELECT 1 AS ok
            FROM lifecycle_original_commits
            WHERE object_name = 'Workspace'
              AND edge_id = 'W8'
-             AND original_key = ?
+             AND original_key IN (?, ?)
            LIMIT 1`,
+          workspaceDeleteW8OriginalKey(
+            input.del.workspaceId,
+            input.caller.userId,
+            input.del.requestId
+          ),
           `workspace-w8:${input.del.workspaceId}:${input.del.requestId}`
         );
         if (priorW8) {
           throw refusal('recovery_required', 'workspace-delete-prior', 'receipt');
         }
-
-        return 'never-happened';
+        return onlyReceiptTells(expired);
       },
     },
     handler: (ctx, input: DeleteInput): void => {
@@ -2518,6 +2572,9 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       const row = readRegistryRow(ctx.tx, del.workspaceId);
       if (!row) {
         throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-delete-missing', 'execute');
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, row.owner_user_id)) {
+        throw refusal('workspace_deletion_blocked', 'workspace-delete-owner-inactive', 'execute');
       }
       if (isReservedPersonalWorkspaceInTx(ctx.tx, row)) {
         throw refusal('quick_chat_not_shareable', 'workspace-delete-personal', 'execute');
@@ -2542,8 +2599,16 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       const origin = chain ? currentDeleteOrigin(ctx, del.workspaceId, row.revision) : null;
       if (origin && (origin.requestId !== del.requestId || origin.caller.userId !== actorUserId))
         throw refusal('recovery_required', 'archive-delete-origin', 'execute');
-      // review-n1-694f1fa66 A5+A6: bind W8 inside the worker to (1) zero active legal holds,
-      // (2) verified final operational backup, and (3) verified immutable retention closure.
+      const commandName = origin ? ('workspace.archive' as const) : ('workspace.delete' as const);
+      const inputHash = origin
+        ? archiveDigest(del.workspaceId, true)
+        : sha256CanonicalJson({
+            workspaceId: del.workspaceId,
+            expectedRegistryRevision: del.expectedRegistryRevision,
+          });
+      // Bind W8 inside the frozen worker to: (1) zero active legal holds, (2) verified fresh final
+      // backup matching exact purpose='final', generation, revision, and request binding, and
+      // (3) verified immutable retention closure matching deployment, revision, and final backup.
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', del.workspaceId);
       const genPath = workspaceGenerationPath(
         workspaceRoot,
@@ -2559,10 +2624,12 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       if (holdIds.length > 0) {
         throw refusal('workspace_deletion_blocked', 'workspace-delete-legal-hold', 'execute');
       }
-      // Fast metadata-only seal and identity proof on the shared writer (full verification runs on the file worker).
-      let verifiedBackup: { readonly manifestDigest: string };
+      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+      let verifiedBackup: {
+        readonly manifest: { readonly capturedRevision: number };
+        readonly manifestDigest: string;
+      };
       try {
-        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
         verifiedBackup = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
@@ -2575,10 +2642,23 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           expectedWorkspaceId: del.workspaceId,
           expectedBackupId: del.recoveryBackupId,
           expectedDeploymentId,
+          expectedPurposes: ['final'],
           expectedSourceGeneration: row.active_db_generation,
+          expectedRequest: {
+            command: commandName,
+            requestId: del.requestId,
+            actorId: actorUserId,
+            inputHash,
+          },
+          ...(del.recoveryBackupManifestDigest
+            ? { expectedManifestDigest: del.recoveryBackupManifestDigest }
+            : {}),
         });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
+      }
+      if (verifiedBackup.manifest.capturedRevision !== row.revision) {
+        throw refusal('recovery_required', 'workspace-delete-backup-revision', 'execute');
       }
       let verifiedClosure: { readonly manifestDigest: string };
       try {
@@ -2589,6 +2669,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         );
         verifiedClosure = verifyWorkspaceDeletionClosure({
           closureRoot,
+          expectedDeploymentId,
           workspaceId: del.workspaceId,
           requestId: del.requestId,
           originalOwnerUserId: row.owner_user_id,
@@ -2599,6 +2680,9 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-closure-unverified', 'execute');
+      }
+      if (del.closureDigest && verifiedClosure.manifestDigest !== del.closureDigest) {
+        throw refusal('recovery_required', 'workspace-delete-closure-digest', 'execute');
       }
       // RG-B5: seal origin-scoped Vault tokens, plans, and active receipts in this SAME transaction
       // BEFORE W8 so the mandatory W8 binding guard verifies the live Vault seal rows in Core DB.
@@ -2611,21 +2695,16 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         expectedVersion: del.expectedRegistryRevision,
         originalKey: chain
           ? archiveResultKey(chainedAttempt(input))
-          : `workspace-w8:${del.workspaceId}:${del.requestId}`,
+          : workspaceDeleteW8OriginalKey(del.workspaceId, actorUserId, del.requestId),
         intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
           object: 'Workspace',
           subjectId: del.workspaceId,
           edgeId: 'W8',
           nextState: 'Deleted',
-          command: origin ? 'workspace.archive' : 'workspace.delete',
+          command: commandName,
           requestId: del.requestId,
           actor: { kind: 'user', id: actorUserId },
-          inputHash: origin
-            ? archiveDigest(del.workspaceId, true)
-            : sha256CanonicalJson({
-                workspaceId: del.workspaceId,
-                expectedRegistryRevision: del.expectedRegistryRevision,
-              }),
+          inputHash,
           archiveOriginalKey: origin ? origin.archiveOriginalKey : null,
           fromRevision: before.revision,
           toRevision: after.revision,
@@ -2798,7 +2877,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
             `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
              FROM workspace_registry
-             WHERE status = 'active' AND lifecycle_state <> 'deleted'
+             WHERE status = 'active'
+               AND lifecycle_state = 'active'
+               AND active_db_generation IS NOT NULL
              ORDER BY workspace_id`
           );
           return {
@@ -2847,6 +2928,68 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             kind: 'deleted-list',
             records: rows.map(projectRegistryRow),
           };
+        }
+        case 'deleted-victims': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE lifecycle_state = 'deleted'
+             ORDER BY workspace_id`
+          );
+          const victims: DeletedWorkspaceVictim[] = [];
+          for (const row of rows) {
+            const orig = ctx.tx.get<{ readonly edge_id: string; readonly intent_json: string }>(
+              `SELECT edge_id, intent_json
+               FROM lifecycle_original_commits
+               WHERE object_name = 'Workspace'
+                 AND owner_module = 'Workspace'
+                 AND json_extract(intent_json, '$.subjectId') = ?
+                 AND edge_id IN ('W8', 'W3')
+                 AND committed_state = 'Deleted'
+               ORDER BY committed_at DESC
+               LIMIT 1`,
+              row.workspace_id
+            );
+            if (!orig) {
+              victims.push({
+                kind: 'hold',
+                workspaceId: row.workspace_id,
+                reason: 'missing-terminal-original',
+              });
+              continue;
+            }
+            if (orig.edge_id === 'W3') {
+              victims.push({ kind: 'w3', workspaceId: row.workspace_id });
+              continue;
+            }
+            try {
+              const parsed = WorkspaceDeleteW8IntentSchema.parse(JSON.parse(orig.intent_json));
+              if (parsed.subjectId !== row.workspace_id) {
+                victims.push({
+                  kind: 'hold',
+                  workspaceId: row.workspace_id,
+                  reason: 'w8-subject-mismatch',
+                });
+                continue;
+              }
+              victims.push({
+                kind: 'w8',
+                workspaceId: row.workspace_id,
+                retiredGeneration: parsed.fromGeneration,
+                finalBackupId: parsed.finalBackupId,
+                finalManifestDigest: parsed.finalManifestDigest,
+                closureId: parsed.closureId,
+                closureDigest: parsed.closureDigest,
+              });
+            } catch {
+              victims.push({
+                kind: 'hold',
+                workspaceId: row.workspace_id,
+                reason: 'w8-intent-invalid',
+              });
+            }
+          }
+          return { kind: 'deleted-victims', victims };
         }
         case 'email-lookup': {
           const normalized = input.query.email.trim().toLowerCase();
@@ -6045,6 +6188,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
   deletionClosureStage: {
     kind: 'write',
     op: 'workspace.deletion.closure-stage',
+    whileFrozen: (input: { readonly stage: z.infer<typeof WorkspaceDeletionClosureStageSchema> }) =>
+      input.stage.workspaceId,
     families: ['core'],
     validateInput: (payload: unknown) => {
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -6111,8 +6256,54 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
+      if (!isCanonicalUserActiveInTx(ctx.tx, row.owner_user_id)) {
+        throw refusal(
+          'workspace_deletion_blocked',
+          'workspace-deletion-closure-owner-inactive',
+          'execute'
+        );
+      }
       if (row.revision !== stage.expectedRegistryRevision) {
         throw refusal('revision_conflict', 'workspace-deletion-closure-rev', 'execute');
+      }
+      // Refuse ANY collision or unreadable entry at closureRoot; never treat error as absence.
+      const targetClosureRoot = workspaceDeletionClosureRoot(
+        dataRoot,
+        stage.workspaceId,
+        stage.closureId
+      );
+      let existingEntry: ReturnType<typeof lstatSync> | undefined;
+      try {
+        existingEntry = lstatSync(targetClosureRoot, { throwIfNoEntry: false });
+      } catch {
+        throw refusal('recovery_required', 'workspace-deletion-closure-stat', 'execute');
+      }
+      if (existingEntry) {
+        throw refusal('recovery_required', 'workspace-deletion-closure-collision', 'execute');
+      }
+      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+      try {
+        const backupCheck = verifyServerWorkspaceBackupSealSync({
+          bundleDir: resolveDataRootPath(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            stage.workspaceId,
+            stage.recoveryBackupId
+          ),
+          expectedWorkspaceId: stage.workspaceId,
+          expectedBackupId: stage.recoveryBackupId,
+          expectedDeploymentId,
+          expectedPurposes: ['final'],
+          expectedSourceGeneration: row.active_db_generation,
+          expectedManifestDigest: stage.recoveryBackupManifestDigest,
+        });
+        if (backupCheck.manifest.capturedRevision !== row.revision) {
+          throw new Error('Final backup revision disagrees with deleting Workspace revision.');
+        }
+      } catch {
+        throw refusal('recovery_required', 'workspace-deletion-closure-backup', 'execute');
       }
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', stage.workspaceId);
       const genPath = workspaceGenerationPath(
@@ -6123,30 +6314,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const holdIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(genPath, stage.workspaceId);
       if (holdIds.length > 0) {
         throw refusal('workspace_deletion_blocked', 'workspace-deletion-closure-hold', 'execute');
-      }
-      let existingManifestDigest: string | null = null;
-      try {
-        const existingRoot = existingWorkspaceDeletionClosureRoot(
-          dataRoot,
-          stage.workspaceId,
-          stage.closureId
-        );
-        const verifiedExisting = verifyWorkspaceDeletionClosure({
-          closureRoot: existingRoot,
-          workspaceId: stage.workspaceId,
-          requestId: stage.requestId,
-          originalOwnerUserId: row.owner_user_id,
-          sourceRegistryRevision: row.revision,
-          closureId: stage.closureId,
-          recoveryBackupId: stage.recoveryBackupId,
-          recoveryBackupManifestDigest: stage.recoveryBackupManifestDigest,
-        });
-        existingManifestDigest = verifiedExisting.manifestDigest;
-      } catch {
-        existingManifestDigest = null;
-      }
-      if (existingManifestDigest !== null) {
-        return { closureId: stage.closureId, manifestDigest: existingManifestDigest };
       }
       const created = withReadOnlySqliteInWorker(genPath, (workspaceSqlite) =>
         createWorkspaceDeletionClosureOffMain({
@@ -6237,6 +6404,161 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 
   lifecycleDeleteCommit: deleteStep('workspace.lifecycle.delete-commit', false),
   lifecycleArchiveDelete: deleteStep('workspace.lifecycle.archive-delete', true),
+  deleteAttemptRead: {
+    kind: 'read',
+    op: 'workspace.lifecycle.delete-attempt',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const input = z
+        .strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          workspaceId: WorkspaceIdSchema,
+          expectedRegistryRevision: z.number().int().positive(),
+          requestId: RequestIdSchema,
+        })
+        .parse(payload);
+      return { ...input, caller: requireUserCaller(input.caller, 'delete-attempt') };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { caller: UserStorageCaller; workspaceId: string }) => {
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const row = readRegistryRow(ctx.tx, input.workspaceId);
+      if (!row) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          replayed: z.boolean(),
+          record: CoreWorkspaceRegistryRecordSchema,
+          committed: z
+            .strictObject({
+              recoveryBackupId: z.string().min(1),
+              finalManifestDigest: SealedBackupDigestSchema,
+              closureId: z.string().min(1),
+              closureDigest: SealedBackupDigestSchema,
+              retiredGeneration: z.number().int().positive(),
+            })
+            .optional(),
+        })
+        .parse(value),
+    handler: (
+      ctx,
+      input: {
+        caller: UserStorageCaller;
+        workspaceId: string;
+        expectedRegistryRevision: number;
+        requestId: string;
+      }
+    ) => {
+      const row = readRegistryRow(ctx.tx, input.workspaceId);
+      if (!row) throw refusal(WORKSPACE_ACCESS_DENIED.code, 'delete-attempt-missing', 'read');
+      const scope = { workspaceId: input.workspaceId, actorId: input.caller.userId };
+      const key = storageIdempotencyKey('workspace.delete', input.requestId, scope);
+      const expectedInputHash = sha256CanonicalJson({
+        workspaceId: input.workspaceId,
+        expectedRegistryRevision: input.expectedRegistryRevision,
+      });
+      const receipt = ctx.tx.get<{
+        readonly command: string;
+        readonly requestId: string;
+        readonly inputHash: string;
+        readonly responseKind: string;
+        readonly responseId: string;
+        readonly expiresAt: string | null;
+        readonly scopeJson: string;
+      }>(
+        `SELECT command_name AS command,
+                request_id AS requestId,
+                input_hash AS inputHash,
+                response_kind AS responseKind,
+                response_id AS responseId,
+                expires_at AS expiresAt,
+                scope_json AS scopeJson
+         FROM idempotency_requests
+         WHERE request_key = ?`,
+        key
+      );
+      const actorOriginalKey = workspaceDeleteW8OriginalKey(
+        input.workspaceId,
+        input.caller.userId,
+        input.requestId
+      );
+      const legacyOriginalKey = `workspace-w8:${input.workspaceId}:${input.requestId}`;
+      const origRow = ctx.tx.get<{ readonly intent_json: string }>(
+        `SELECT intent_json
+         FROM lifecycle_original_commits
+         WHERE object_name = 'Workspace'
+           AND owner_module = 'Workspace'
+           AND edge_id = 'W8'
+           AND committed_state = 'Deleted'
+           AND original_key IN (?, ?)
+           AND request_id = ?
+         LIMIT 1`,
+        actorOriginalKey,
+        legacyOriginalKey,
+        input.requestId
+      );
+      if (receipt) {
+        if (
+          !receipt.expiresAt ||
+          !(Date.parse(receipt.expiresAt) > Date.now()) ||
+          receipt.command !== 'workspace.delete' ||
+          receipt.requestId !== input.requestId ||
+          receipt.responseKind !== 'workspace_deletion' ||
+          receipt.responseId !== input.workspaceId ||
+          storageIdempotencyKey(
+            'workspace.delete',
+            input.requestId,
+            JSON.parse(receipt.scopeJson)
+          ) !== key
+        ) {
+          throw refusal('recovery_required', 'workspace-delete-receipt', 'read');
+        }
+        if (receipt.inputHash !== expectedInputHash) {
+          throw refusal('idempotency_key_conflict', 'workspace-delete-input', 'read');
+        }
+        if (!origRow) {
+          throw refusal('recovery_required', 'workspace-delete-original-missing', 'read');
+        }
+        const parsed = WorkspaceDeleteW8IntentSchema.safeParse(JSON.parse(origRow.intent_json));
+        if (
+          !parsed.success ||
+          parsed.data.subjectId !== input.workspaceId ||
+          parsed.data.actor.id !== input.caller.userId ||
+          parsed.data.fromRevision !== input.expectedRegistryRevision ||
+          parsed.data.fromRevision + 1 !== parsed.data.toRevision
+        ) {
+          throw refusal('recovery_required', 'workspace-delete-original-invalid', 'read');
+        }
+        return {
+          replayed: true,
+          record: projectRegistryRow(row),
+          committed: {
+            recoveryBackupId: parsed.data.finalBackupId,
+            finalManifestDigest: parsed.data.finalManifestDigest,
+            closureId: parsed.data.closureId,
+            closureDigest: parsed.data.closureDigest,
+            retiredGeneration: parsed.data.fromGeneration,
+          },
+        };
+      }
+      if (origRow) {
+        throw refusal('recovery_required', 'workspace-delete-prior', 'read');
+      }
+      if (row.lifecycle_state === 'deleted') {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-delete-unknown-request', 'read');
+      }
+      return { replayed: false, record: projectRegistryRow(row) };
+    },
+  },
   deleteOriginRead: {
     kind: 'read',
     op: 'workspace.lifecycle.delete-origin',

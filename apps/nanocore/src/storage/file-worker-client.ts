@@ -31,6 +31,7 @@ import type {
   FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerReapDeletedWorkspaceRootResult,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerReverseWorkspaceRestoreResult,
@@ -40,6 +41,7 @@ import type {
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
+  FileWorkerWorkspaceDeletionPreparationsResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
@@ -119,6 +121,9 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config-name' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'inspect-workspace-deletion-preparations' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'reap-deleted-workspace-root'; edge: 'W8' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'reap-deleted-workspace-root'; edge: 'W3' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
@@ -143,7 +148,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'inspect-and-reverse-workspace-restore' ||
     request.kind === 'retire-workspace-restore-slot' ||
     request.kind === 'record-aep-snapshot' ||
-    request.kind === 'sync-workspace-config-name'
+    request.kind === 'sync-workspace-config-name' ||
+    request.kind === 'reap-deleted-workspace-root'
   );
 }
 
@@ -1047,6 +1053,54 @@ export function fileWorkerSyncWorkspaceConfigName(
 ): Promise<FileWorkerSyncWorkspaceConfigNameResult> {
   return sharedFileWorker.call<FileWorkerSyncWorkspaceConfigNameResult>(
     { kind: 'sync-workspace-config-name', ...input },
+    signal
+  );
+}
+
+/**
+ * Inspects published `final` backups and retention closures off-Main to detect any sealed
+ * deletion preparation left without W8 for a given `(workspaceId, requestId)` (Part 5).
+ */
+export function fileWorkerInspectWorkspaceDeletionPreparations(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly command: 'workspace.delete' | 'workspace.archive';
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDeletionPreparationsResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceDeletionPreparationsResult>(
+    { kind: 'inspect-workspace-deletion-preparations', ...input },
+    signal
+  );
+}
+
+/**
+ * Reaps a committed W8 or W3 deleted Workspace root off-Main after verifying canonical parent,
+ * same-device boundaries, protected final backup + closure (for W8), and exact retired generation.
+ */
+export function fileWorkerReapDeletedWorkspaceRoot(
+  input:
+    | {
+        readonly dataRoot: string;
+        readonly workspaceId: string;
+        readonly edge: 'W8';
+        readonly retiredGeneration: number;
+        readonly finalBackupId: string;
+        readonly finalManifestDigest: string;
+        readonly closureId: string;
+        readonly closureDigest: string;
+      }
+    | {
+        readonly dataRoot: string;
+        readonly workspaceId: string;
+        readonly edge: 'W3';
+      },
+  signal?: AbortSignal
+): Promise<FileWorkerReapDeletedWorkspaceRootResult> {
+  return sharedFileWorker.call<FileWorkerReapDeletedWorkspaceRootResult>(
+    { kind: 'reap-deleted-workspace-root', ...input },
     signal
   );
 }

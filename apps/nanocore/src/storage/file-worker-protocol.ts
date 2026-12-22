@@ -393,6 +393,33 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'inspect-workspace-deletion-preparations';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly requestId: string;
+      readonly command: 'workspace.delete' | 'workspace.archive';
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'reap-deleted-workspace-root';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly edge: 'W8';
+      readonly retiredGeneration: number;
+      readonly finalBackupId: string;
+      readonly finalManifestDigest: string;
+      readonly closureId: string;
+      readonly closureDigest: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'reap-deleted-workspace-root';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly edge: 'W3';
+    }
+  | {
+      readonly id: number;
       readonly kind: 'observe-gateway-supply';
       readonly dataRoot: string;
       readonly vaultStoreDir: string;
@@ -516,6 +543,20 @@ export interface FileWorkerBackupDownloadChunkResult {
 export type FileWorkerSyncWorkspaceConfigNameResult =
   | { readonly synced: true; readonly changed: boolean }
   | { readonly synced: false; readonly reason: 'base-changed' };
+
+/** Result of off-Main inspection for prior sealed final deletion preparations left without W8. */
+export interface FileWorkerWorkspaceDeletionPreparationsResult {
+  readonly hasMatchingBackup: boolean;
+  readonly hasMatchingClosure: boolean;
+  readonly matchingBackupIds: readonly string[];
+  readonly matchingClosureIds: readonly string[];
+}
+
+/** Result of off-Main verified victim-only reaping of a committed W8 or W3 Workspace root. */
+export interface FileWorkerReapDeletedWorkspaceRootResult {
+  readonly outcome: 'cleaned';
+  readonly removed: boolean;
+}
 
 export type {
   FileWorkerGatewaySupplyObservation,

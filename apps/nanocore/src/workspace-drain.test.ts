@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -26,7 +25,10 @@ import { prepareDatabases } from './storage/boot-preparation.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
-import { fileWorkerCaptureWorkspaceBackup } from './storage/file-worker-client.js';
+import {
+  fileWorkerCaptureWorkspaceBackup,
+  fileWorkerReapDeletedWorkspaceRoot,
+} from './storage/file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
@@ -48,9 +50,12 @@ import {
   restoreWorkspaceBackupOffMain,
 } from './workspace-snapshot-service.js';
 
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const fs = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...fs, rm: vi.fn(fs.rm) };
+vi.mock('./storage/file-worker-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./storage/file-worker-client.js')>();
+  return {
+    ...actual,
+    fileWorkerReapDeletedWorkspaceRoot: vi.fn(actual.fileWorkerReapDeletedWorkspaceRoot),
+  };
 });
 
 let dataRoot: string;
@@ -456,15 +461,19 @@ it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
     name: 'Other',
   });
   const root = join(dataRoot, 'workspaces', workspaceId);
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const actual = await vi.importActual<typeof import('./storage/file-worker-client.js')>(
+    './storage/file-worker-client.js'
+  );
   let busy = 0;
-  const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
-    if (path === root) {
-      busy++;
-      throw Object.assign(new Error('Busy.'), { code: 'EBUSY' });
-    }
-    return actual.rm(path, options);
-  });
+  const remove = vi
+    .mocked(fileWorkerReapDeletedWorkspaceRoot)
+    .mockImplementation(async (input, signal) => {
+      if (input.workspaceId === workspaceId) {
+        busy++;
+        throw Object.assign(new Error('Busy.'), { code: 'EBUSY' });
+      }
+      return actual.fileWorkerReapDeletedWorkspaceRoot(input, signal);
+    });
   try {
     await recoverWorkspaceLifecyclesOffMain(dataRoot);
   } finally {
