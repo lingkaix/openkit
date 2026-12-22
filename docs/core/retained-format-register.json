@@ -558,7 +558,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0001_supply_publication_audit; J(workspace): 0000_baseline..0002_supply_publication_audit; J(user): one `0000_baseline`; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0001_supply_publication_audit; J(workspace): 0000_baseline..0002_supply_publication_audit; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
@@ -586,6 +586,18 @@
       "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates closed target keys and Audit IDs; C/catalog/resource-catalog.ts computes canonical per-target digests excluding document revision, unrelated targets, and descriptive extensions; C/catalog/supply-storage.ts verifies unbroken linear per-target completion chains on every write pre-guard, first answer, live receipt hit, and expired lookup, failing closed with recovery_required without back-filling history.",
       "fixtureSources": "C/catalog/supply-storage.contract.test.ts",
       "gapOrLimit": "Pre-CR completion Audit rows without supply_publication_json v1 cannot prove file continuity and refuse replay with recovery_required; old catalog files without publicationAuditRefs remain readable."
+    }
+  ],
+  "userMemoryProposalControl": [
+    {
+      "family": "User Memory published head, immutable Proposals and ordered Reviews",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite`: `user_memory_heads`, `user_memory_proposals` (`0001_user_memory_control`); referenced Git notebook commits and Proposal Markdown",
+      "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
+      "class": "additive canonical User Memory publication pointer and append-only Proposal/Review control state",
+      "versionMarkerOrIdentity": "J(user) `0001_user_memory_control`; `schema_version = 1`; `record_json` schemaVersion 1 and ordered `reviews_json` schemaVersion 1 entries matching existing `MemoryNotebookReview`",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only.",
+      "fixtureSources": "C/knowledge/user-memory-service.test.ts; C/knowledge/user-memory-decision.contract.test.ts",
+      "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state."
     }
   ]
 }

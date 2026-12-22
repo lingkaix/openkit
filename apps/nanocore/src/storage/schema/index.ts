@@ -18,7 +18,12 @@ export { evidenceBundles } from './evidence-bundles.js';
 export { controlExecutionSteps, controlExecutions } from './execution-journal.js';
 export { generativePresentations } from './generative-presentations.js';
 export * from './goals.js';
-export { knowledgeNotebookHeads, knowledgeNotebookProposals } from './knowledge.js';
+export {
+  knowledgeNotebookHeads,
+  knowledgeNotebookProposals,
+  userMemoryHeads,
+  userMemoryProposals,
+} from './knowledge.js';
 export type { McpToolSchemaSnapshotSource } from './mcp-tool-schema-snapshots.js';
 export { mcpToolSchemaSnapshots } from './mcp-tool-schema-snapshots.js';
 export type {

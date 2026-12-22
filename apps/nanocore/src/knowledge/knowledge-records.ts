@@ -7,7 +7,10 @@ import {
   KnowledgeContentReferenceSchema,
   type KnowledgeOwnerScope,
   KnowledgeSourceIdSchema,
+  RequestIdSchema,
   readRetainedV1,
+  TimestampSchema,
+  UserIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -406,6 +409,164 @@ export function deriveKnowledgeReviewId(
     proposalId,
     requestId,
   });
+}
+
+/** Derives the deterministic User Memory Review identity for one `(user, proposal, request)` tuple. */
+export function deriveUserMemoryReviewId(
+  userId: string,
+  proposalId: string,
+  requestId: string
+): string {
+  return deriveEntityId('kr', {
+    ownerScope: { kind: 'user', userId },
+    proposalId,
+    requestId,
+  });
+}
+
+/** Authoritative published User Memory notebook head stored in `user_memory_heads`. */
+export interface ControlUserMemoryHead {
+  readonly userId: string;
+  readonly knowledgeBaseId: string;
+  readonly notebookCommit: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** Immutable User Memory Proposal metadata stored in `user_memory_proposals.record_json`. */
+export interface ControlUserMemoryProposal {
+  readonly userId: string;
+  readonly proposalId: string;
+  readonly draftRequestId: string;
+  readonly proposalDigest: string;
+  readonly baseRevision: string;
+  readonly candidateRevision: string;
+  readonly contentDigest: string;
+  readonly changedPageIds: readonly string[];
+  readonly targetAbsentAtDecision: boolean | null;
+  readonly producer: z.infer<typeof ActorRefReaderSchema>;
+  readonly sourceReferences: readonly string[];
+  readonly rationale: string;
+  readonly createdAt: string;
+}
+
+const { workspaceId: _userReviewWorkspaceId, ...userReviewBaseShape } =
+  KnowledgeProposalReviewSchema.shape;
+
+/** Retained User Memory Review record stored inside `user_memory_proposals.reviews_json`. */
+export const UserMemoryProposalReviewRecordSchema = z
+  .object({
+    ...userReviewBaseShape,
+    ownerScope: z.object({ kind: z.literal('user'), userId: UserIdSchema }).strict(),
+    reviewId: z.string().regex(entityIdPattern('kr')),
+    actor: ActorRefReaderSchema,
+  })
+  .strip()
+  .refine(
+    (value) => (value.knowledgePageId !== undefined) !== (value.changedPageIds !== undefined),
+    'User Memory Review must identify one complete candidate.'
+  );
+
+/** Retained User Memory Proposal Review record. */
+export type UserMemoryProposalReviewRecord = z.infer<typeof UserMemoryProposalReviewRecordSchema>;
+
+/** Authoritative User Memory Proposal row plus its ordered append-only Review entries. */
+export interface ControlUserMemoryProposalState {
+  readonly proposal: ControlUserMemoryProposal;
+  readonly reviews: readonly UserMemoryProposalReviewRecord[];
+}
+
+const controlUserMemoryProposalSchema = z.object({
+  userId: UserIdSchema,
+  proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
+  draftRequestId: RequestIdSchema,
+  proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  baseRevision: z.string().min(1),
+  candidateRevision: z.string().min(1),
+  contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  changedPageIds: z.array(z.string().min(1)).min(1).max(256),
+  targetAbsentAtDecision: z.boolean().nullable(),
+  producer: ActorRefReaderSchema,
+  sourceReferences: z.array(z.string().min(1)),
+  rationale: z.string().min(1),
+  createdAt: TimestampSchema,
+  requiredFeatures: requiredKnowledgeFeaturesSchema,
+});
+
+/** Validates immutable User Memory Proposal facts stored in `user_memory_proposals.record_json`. */
+export function decodeControlUserMemoryProposal(record: unknown): ControlUserMemoryProposal {
+  const { requiredFeatures: _requiredFeatures, ...proposal } =
+    controlUserMemoryProposalSchema.parse(record);
+  if (
+    proposal.baseRevision === proposal.candidateRevision ||
+    proposal.producer.kind !== 'agent' ||
+    proposal.producer.responsibleUserId !== proposal.userId ||
+    knowledgeProposalId({ kind: 'user', userId: proposal.userId }, proposal.draftRequestId) !==
+      proposal.proposalId ||
+    (proposal.changedPageIds.length === 1
+      ? proposal.targetAbsentAtDecision === null
+      : proposal.targetAbsentAtDecision !== null)
+  ) {
+    throw new TypeError('User Memory Proposal has inconsistent immutable identity.');
+  }
+  const uniqueSorted = [...new Set(proposal.changedPageIds)].sort();
+  if (!isDeepStrictEqual(proposal.changedPageIds, uniqueSorted)) {
+    throw new TypeError('User Memory Proposal changedPageIds must be sorted and unique.');
+  }
+  return proposal;
+}
+
+/** Encodes a validated User Memory Proposal into canonical retained v1 JSON. */
+export function encodeControlUserMemoryProposalV1(proposal: ControlUserMemoryProposal): string {
+  const validated = decodeControlUserMemoryProposal({ ...proposal, requiredFeatures: [] });
+  return JSON.stringify(writeRetainedV1({ ...validated, requiredFeatures: [] }));
+}
+
+/** Validates ordered User Memory Proposal Reviews against their immutable Proposal core. */
+export function validateUserMemoryProposalReviews(
+  proposal: ControlUserMemoryProposal,
+  decisions: readonly unknown[]
+): UserMemoryProposalReviewRecord[] {
+  const reviews: UserMemoryProposalReviewRecord[] = [];
+  const requestIds = new Set<string>();
+  const reviewIds = new Set<string>();
+  let terminal = false;
+  const ownerScope = { kind: 'user' as const, userId: proposal.userId };
+  const expectedActor = { kind: 'user' as const, id: proposal.userId };
+
+  for (const raw of decisions) {
+    const review = UserMemoryProposalReviewRecordSchema.parse(raw);
+    const expectedReviewId = deriveUserMemoryReviewId(
+      proposal.userId,
+      proposal.proposalId,
+      review.requestId
+    );
+    if (
+      terminal ||
+      review.proposalId !== proposal.proposalId ||
+      !isDeepStrictEqual(review.ownerScope, ownerScope) ||
+      !isDeepStrictEqual(review.actor, expectedActor) ||
+      review.reviewId !== expectedReviewId ||
+      review.requestId === proposal.draftRequestId ||
+      requestIds.has(review.requestId) ||
+      reviewIds.has(review.reviewId) ||
+      review.proposalDigest !== proposal.proposalDigest ||
+      review.baseRevision !== proposal.baseRevision ||
+      review.candidateRevision !== proposal.candidateRevision ||
+      review.contentDigest !== proposal.contentDigest ||
+      review.knowledgePageId !== undefined ||
+      !isDeepStrictEqual(review.changedPageIds, proposal.changedPageIds) ||
+      review.targetAbsentAtDecision !== proposal.targetAbsentAtDecision ||
+      !Number.isFinite(Date.parse(review.decidedAt))
+    ) {
+      throw new TypeError('User Memory Review does not match its immutable Proposal history.');
+    }
+    requestIds.add(review.requestId);
+    reviewIds.add(review.reviewId);
+    terminal ||= review.decision === 'accepted' || review.decision === 'rejected';
+    reviews.push(review);
+  }
+  return reviews;
 }
 
 /** Derives the deterministic Knowledge Source identity for one `(workspace, request)` tuple. */

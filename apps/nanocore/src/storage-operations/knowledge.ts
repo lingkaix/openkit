@@ -22,20 +22,28 @@ import {
   type ControlKnowledgeHead,
   type ControlKnowledgeProposal,
   type ControlKnowledgeProposalState,
+  type ControlUserMemoryHead,
+  type ControlUserMemoryProposal,
+  type ControlUserMemoryProposalState,
   decodeControlKnowledgeHead,
   decodeControlKnowledgeHeadRow,
   decodeControlKnowledgeProposal,
+  decodeControlUserMemoryProposal,
+  deriveUserMemoryReviewId,
   encodeControlKnowledgeHeadV1,
   encodeControlKnowledgeProposalV1,
+  encodeControlUserMemoryProposalV1,
   type KnowledgeProposalReviewRecord,
   KnowledgeProposalReviewRecordSchema,
   UNAMBIGUOUS_KNOWLEDGE_HEAD_CORE_SQL,
+  type UserMemoryProposalReviewRecord,
   validateProposalReviews,
+  validateUserMemoryProposalReviews,
 } from '../knowledge/knowledge-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
-  ANSWERS_NO_RECORD,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type EarlierRequest,
   type SealedStorageOperationBundle,
@@ -527,6 +535,70 @@ interface RawAuditEvidenceRow {
   readonly resource: string | null;
   readonly actor_json: string | null;
   readonly notebook_admission_json: string | null;
+  readonly created_at?: string | undefined;
+  readonly occurred_at?: string | undefined;
+  readonly summary?: string | undefined;
+  readonly request_id?: string | null | undefined;
+}
+
+/**
+ * Verifies a receipt miss or expiry without relying on the expired row for result derivation (A-PRT-109).
+ * Refuses missing live receipts inside the 7-day window, missing receipts before the prune horizon,
+ * and expired rows whose identity, input digest, or (when required) creation timestamp contradict
+ * the owner's durable records (A-PRT-106).
+ */
+function verifyExpiredOrPrunedReceiptInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly commitTimestamp: string;
+    readonly expiredReceipt: StoredIdempotencyReceipt | null;
+    readonly expectedResponseId: string;
+    readonly expectedInputDigest: string;
+    readonly requireTimestampMatchOnExpired?: boolean | undefined;
+    readonly checkPrefix: string;
+  }
+): void {
+  const commitMs = Date.parse(input.commitTimestamp);
+  if (!Number.isFinite(commitMs)) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: `${input.checkPrefix}-invalid-commit-time`,
+      stage: 'replay',
+    });
+  }
+  if (input.expiredReceipt !== null) {
+    if (
+      input.expiredReceipt.responseId !== input.expectedResponseId ||
+      `sha256:${input.expiredReceipt.inputHash}` !== input.expectedInputDigest ||
+      (input.requireTimestampMatchOnExpired &&
+        input.expiredReceipt.createdAt !== input.commitTimestamp)
+    ) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: `${input.checkPrefix}-expired-receipt-contradiction`,
+        stage: 'replay',
+      });
+    }
+    return;
+  }
+  const expiresMs = commitMs + DEFAULT_IDEMPOTENCY_TTL_MS;
+  if (Date.now() < expiresMs) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: `${input.checkPrefix}-live-receipt-missing`,
+      stage: 'replay',
+    });
+  }
+  const horizon = tx.get<{ readonly pruned_through_ms: number }>(
+    'SELECT pruned_through_ms FROM receipt_prune_horizon WHERE id = 1'
+  );
+  if (horizon && horizon.pruned_through_ms < expiresMs) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: `${input.checkPrefix}-receipt-missing-before-prune-horizon`,
+      stage: 'replay',
+    });
+  }
 }
 
 type ExpectedAdmissionAuthority =
@@ -1971,8 +2043,108 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         responseKind: 'knowledge_proposal_review',
         responseId: input.reviewId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, input: ProposalReviewInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ProposalReviewInput,
+        existing: StoredIdempotencyReceipt | null
+      ) => {
+        const decision = authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
+        if (!decision.allowed || existing === null) return decision;
+        const stored = readProposalRowInTx(ctx.tx, input.workspaceId, input.proposalId);
+        const review = stored?.state.reviews.find(
+          (entry) =>
+            entry.reviewId === existing.responseId &&
+            entry.requestId === input.requestId &&
+            isDeepStrictEqual(entry.actor, input.actor)
+        );
+        if (!stored || !review) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'proposal-review-live-receipt-missing-evidence',
+            stage: 'replay',
+          });
+        }
+        const storedInputDigest = semanticInputDigest({
+          workspaceId: input.workspaceId,
+          proposalId: input.proposalId,
+          decision: review.decision,
+          proposalDigest: review.proposalDigest,
+          baseRevision: review.baseRevision,
+          candidateRevision: review.candidateRevision,
+        });
+        if (storedInputDigest !== `sha256:${existing.inputHash}`) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'proposal-review-live-receipt-hash-mismatch',
+            stage: 'replay',
+          });
+        }
+        const authority: ExpectedAdmissionAuthority = {
+          kind: 'proposal',
+          proposalId: input.proposalId,
+        };
+        const { completionRows, admitRows } = collectScopedWorkspaceAuditRows(ctx.tx, {
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          commandName: 'knowledge.proposal.decide',
+          actor: input.actor,
+          authority,
+          expectedCompletionResource: `knowledge-proposal:${input.proposalId}`,
+          corruptAdmitResourcePrefix: 'knowledge-notebook:',
+        });
+        if (completionRows.length !== 1) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'proposal-review-live-receipt-missing-audit',
+            stage: 'replay',
+          });
+        }
+        if (review.decision === 'accepted') {
+          if (admitRows.length !== 1) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Knowledge',
+              check: 'proposal-review-live-receipt-missing-admit',
+              stage: 'replay',
+            });
+          }
+          const expectedAdmit = {
+            ownerScope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
+            requestId: input.requestId,
+            authority,
+            candidateRevision: stored.state.proposal.candidateRevision,
+            baseRevision: stored.state.proposal.baseRevision,
+            inputDigest: storedInputDigest,
+          };
+          const admitAdmission = parseVerifiedNotebookAdmission(
+            admitRows[0]!.notebook_admission_json,
+            expectedAdmit,
+            'replay'
+          );
+          const completionAdmission = parseVerifiedNotebookAdmission(
+            completionRows[0]!.notebook_admission_json,
+            expectedAdmit,
+            'replay'
+          );
+          if (
+            !isDeepStrictEqual(admitAdmission, completionAdmission) ||
+            admitRows[0]!.resource !==
+              `knowledge-notebook:${stored.state.proposal.candidateRevision}`
+          ) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Knowledge',
+              check: 'proposal-review-live-receipt-admission-mismatch',
+              stage: 'replay',
+            });
+          }
+        } else if (admitRows.length !== 0) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'proposal-review-live-receipt-unexpected-admit',
+            stage: 'replay',
+          });
+        }
+        return decision;
+      },
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         input: ProposalReviewInput,
@@ -2008,20 +2180,12 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           }
           return 'never-happened';
         }
-        if (expiredReceipt === null) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'prior-review-without-receipt',
-            stage: 'replay',
-          });
-        }
         if (
           !stored ||
           !priorReview ||
           priorReview.reviewId !== input.reviewId ||
           priorReview.requestId !== input.requestId ||
-          completionRows.length !== 1 ||
-          expiredReceipt.responseId !== input.reviewId
+          completionRows.length !== 1
         ) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Knowledge',
@@ -2038,13 +2202,13 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           candidateRevision: priorReview.candidateRevision,
         };
         const storedInputDigest = semanticInputDigest(storedSemanticInput);
-        if (storedInputDigest !== `sha256:${expiredReceipt.inputHash}`) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-receipt-mismatch',
-            stage: 'replay',
-          });
-        }
+        verifyExpiredOrPrunedReceiptInTx(tx, {
+          commitTimestamp: priorReview.decidedAt,
+          expiredReceipt,
+          expectedResponseId: priorReview.reviewId,
+          expectedInputDigest: storedInputDigest,
+          checkPrefix: 'proposal-review',
+        });
         if (priorReview.decision === 'accepted') {
           if (admitRows.length !== 1) {
             throw new StorageOperationRefusalError('recovery_required', {
@@ -2090,7 +2254,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           });
         }
         return storedInputDigest === semanticInputDigest(input.semanticInput)
-          ? { repeats: input.reviewId }
+          ? { repeats: priorReview.reviewId }
           : 'key-used';
       },
     },
@@ -2114,11 +2278,15 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           stage: 'apply',
         });
       }
+      const stampedReview: KnowledgeProposalReviewRecord = {
+        ...input.review,
+        decidedAt: ctx.now,
+      };
       let nextReviews: KnowledgeProposalReviewRecord[];
       try {
         nextReviews = validateProposalReviews(stored.state.proposal, [
           ...stored.state.reviews,
-          input.review,
+          stampedReview,
         ]);
       } catch (error: unknown) {
         throw new StorageOperationRefusalError(
@@ -2128,7 +2296,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         );
       }
       const appended = nextReviews.at(-1)!;
-      if (input.review.decision === 'accepted') {
+      if (stampedReview.decision === 'accepted') {
         if (!input.expectedHead || !input.nextHead) {
           invalidRequest('proposal-review-head-required', 'apply');
         }
@@ -2157,7 +2325,11 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         });
       }
       for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
+        appendAuditEvent(ctx.tx, {
+          ...audit,
+          createdAt: ctx.now,
+          occurredAt: ctx.now,
+        });
       }
       return { ok: true };
     },
@@ -2165,6 +2337,41 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
 });
 
 const ProposalIdPattern = /^kp_[a-f0-9]{64}$/;
+const DigestPattern = /^sha256:[a-f0-9]{64}$/;
+
+interface RawUserHeadRow {
+  readonly user_id: string;
+  readonly knowledge_base_id: string;
+  readonly notebook_commit: string;
+  readonly schema_version: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface RawUserProposalRow {
+  readonly user_id: string;
+  readonly proposal_id: string;
+  readonly proposal_digest: string;
+  readonly base_revision: string;
+  readonly candidate_revision: string;
+  readonly content_digest: string;
+  readonly record_json: string;
+  readonly reviews_json: string;
+  readonly schema_version: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface RawUserAuditRow {
+  readonly action: string;
+  readonly resource: string | null;
+  readonly request_id: string | null;
+  readonly actor_json: string | null;
+  readonly summary: string;
+  readonly created_at: string;
+  readonly occurred_at: string;
+  readonly notebook_admission_json: string | null;
+}
 
 const UserMemoryEvidenceReadPayloadSchema = z.strictObject({
   userId: UserIdSchema,
@@ -2172,21 +2379,54 @@ const UserMemoryEvidenceReadPayloadSchema = z.strictObject({
   proposalId: z.string().regex(ProposalIdPattern).optional(),
 });
 
-const UserMemoryStageAuditPayloadSchema = z.strictObject({
+const UserMemoryHeadInitPayloadSchema = z.strictObject({
   userId: UserIdSchema,
-  expectedBaseRevision: z.string().min(1).nullable().optional(),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8),
+  knowledgeBaseId: KnowledgeBaseIdSchema,
+  requestId: RequestIdSchema,
+  notebookCommit: z.string().min(1),
+  instructionReference: z.string().min(1),
+  inputDigest: z.string().regex(DigestPattern),
 });
 
-const UserMemoryCommitPayloadSchema = z.strictObject({
+const UserMemoryProposalReadPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  proposalId: z.string().regex(ProposalIdPattern),
+});
+
+const UserMemoryProposalListPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+});
+
+const UserMemoryProposalDraftPayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  requestId: RequestIdSchema,
+  actor: ActorRefSchema,
+  proposalId: z.string().regex(ProposalIdPattern),
+  semanticInput: z.record(z.string(), z.unknown()),
+});
+
+const UserMemoryProposalDecidePayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+  requestId: RequestIdSchema,
+  actor: ActorRefSchema,
+  proposalId: z.string().regex(ProposalIdPattern),
+  decision: z.enum(['accepted', 'rejected', 'deferred']),
+  proposalDigest: z.string().regex(DigestPattern),
+  baseRevision: z.string().min(1),
+  candidateRevision: z.string().min(1),
+});
+
+const UserMemoryDirectCommitPayloadSchema = z.strictObject({
   userId: UserIdSchema,
   requestId: RequestIdSchema,
   actor: ActorRefSchema,
   responseId: z.string().min(1).optional(),
-  proposalId: z.string().regex(ProposalIdPattern).optional(),
+  committedRevision: z.string().min(1).optional(),
+  knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
   expectedBaseRevision: z.string().min(1).nullable().optional(),
+  sourceReferences: z.array(z.string().min(1)).optional(),
+  summary: z.string().min(1).optional(),
   semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
 });
 
 interface UserMemoryEvidenceReadInput {
@@ -2196,49 +2436,110 @@ interface UserMemoryEvidenceReadInput {
   readonly proposalId?: string | undefined;
 }
 
-/** One durable User Memory Proposal decision recorded in `user.sqlite` (`audit_events`). */
-export interface UserProposalDecisionAuditRow {
-  readonly requestId: string;
-  readonly decision: 'accepted' | 'rejected' | 'deferred';
-  readonly decidedAt: string;
-  readonly admittedRevision: string | null;
-}
-
 /** Off-Main User Memory evidence read snapshot from `user.sqlite`. */
 export interface UserMemoryEvidenceReadOutput {
   readonly initialized: boolean;
+  readonly head: ControlUserMemoryHead | null;
   readonly headRevision: string | null;
   readonly captures: readonly (string | null)[];
   readonly priorSourceAdmission: string | null;
-  readonly proposalDecisions: readonly UserProposalDecisionAuditRow[];
+  readonly proposalState: ControlUserMemoryProposalState | null;
 }
 
-interface UserMemoryStageAuditInput {
+interface UserMemoryHeadInitInput {
   readonly userId: string;
   readonly caller: StorageCaller;
-  readonly expectedBaseRevision?: string | null | undefined;
-  readonly audits: readonly KernelAuditEvent[];
+  readonly knowledgeBaseId: string;
+  readonly requestId: string;
+  readonly notebookCommit: string;
+  readonly instructionReference: string;
+  readonly inputDigest: string;
 }
 
-interface UserMemoryCommitInput {
+export interface UserMemoryHeadInitOutput {
+  readonly head: ControlUserMemoryHead;
+  readonly initialized: boolean;
+}
+
+interface UserMemoryProposalReadInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly proposalId: string;
+}
+
+export interface UserMemoryProposalReadOutput {
+  readonly head: ControlUserMemoryHead | null;
+  readonly proposalState: ControlUserMemoryProposalState | null;
+}
+
+interface UserMemoryProposalListInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+}
+
+export interface UserMemoryProposalListOutput {
+  readonly head: ControlUserMemoryHead | null;
+  readonly proposals: readonly ControlUserMemoryProposalState[];
+}
+
+interface UserMemoryProposalDraftInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: z.infer<typeof ActorRefSchema>;
+  readonly proposalId: string;
+  readonly proposal?: ControlUserMemoryProposal | undefined;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+}
+
+export interface UserMemoryProposalDraftOutput {
+  readonly proposalState: ControlUserMemoryProposalState;
+  readonly head: ControlUserMemoryHead;
+}
+
+interface UserMemoryProposalDecideInput {
+  readonly userId: string;
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: z.infer<typeof ActorRefSchema>;
+  readonly proposalId: string;
+  readonly decision: 'accepted' | 'rejected' | 'deferred';
+  readonly proposalDigest: string;
+  readonly baseRevision: string;
+  readonly candidateRevision: string;
+}
+
+export interface UserMemoryProposalDecideOutput {
+  readonly responseId: string;
+  readonly proposal: ControlUserMemoryProposal;
+  readonly review: UserMemoryProposalReviewRecord;
+  readonly reviews: readonly UserMemoryProposalReviewRecord[];
+  readonly head: ControlUserMemoryHead | null;
+  readonly admittedProducer?: ActorRef | undefined;
+  readonly sourceReferences: readonly string[];
+}
+
+interface UserMemoryDirectCommitInput {
   readonly userId: string;
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: z.infer<typeof ActorRefSchema>;
   readonly responseId?: string | undefined;
-  readonly proposalId?: string | undefined;
+  readonly committedRevision?: string | undefined;
+  readonly knowledgeBaseId?: string | undefined;
   readonly expectedBaseRevision?: string | null | undefined;
+  readonly sourceReferences?: readonly string[] | undefined;
+  readonly summary?: string | undefined;
   readonly semanticInput: Readonly<Record<string, unknown>>;
-  readonly audits?: readonly KernelAuditEvent[] | undefined;
 }
 
-interface UserMemoryCommitOutput {
+interface UserMemoryDirectCommitOutput {
   readonly responseId: string;
-  readonly headRevision: string | null;
-  readonly committedRevision: string | null;
+  readonly headRevision: string;
+  readonly committedRevision: string;
   readonly baseRevision: string | null;
   readonly sourceReferences: readonly string[];
-  readonly admittedProducer?: ActorRef | undefined;
+  readonly admittedProducer: ActorRef;
 }
 
 function authorizeUserMemoryCaller(
@@ -2251,132 +2552,469 @@ function authorizeUserMemoryCaller(
   return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
 }
 
-function validateAuditsForUser(audits: readonly KernelAuditEvent[]): void {
-  for (const event of audits) {
-    if (event.workspaceId !== null) {
-      invalidRequest('user-audit-workspace-must-be-null', 'validate');
+function userProposalDecisionSemanticInput(input: {
+  readonly proposalId: string;
+  readonly proposalDigest: string;
+  readonly baseRevision: string;
+  readonly candidateRevision: string;
+  readonly decision: 'accepted' | 'rejected' | 'deferred';
+}): Readonly<Record<string, unknown>> {
+  return {
+    proposalId: input.proposalId,
+    proposalDigest: input.proposalDigest,
+    baseRevision: input.baseRevision,
+    candidateRevision: input.candidateRevision,
+    decision: input.decision,
+  };
+}
+
+function userProposalDraftSemanticInput(proposal: {
+  readonly userId: string;
+  readonly proposalId: string;
+  readonly proposalDigest: string;
+  readonly baseRevision: string;
+  readonly candidateRevision: string;
+  readonly contentDigest: string;
+}): Readonly<Record<string, unknown>> {
+  return {
+    userId: proposal.userId,
+    proposalId: proposal.proposalId,
+    proposalDigest: proposal.proposalDigest,
+    baseRevision: proposal.baseRevision,
+    candidateRevision: proposal.candidateRevision,
+    contentDigest: proposal.contentDigest,
+  };
+}
+
+function decodeRawUserProposalRow(
+  userId: string,
+  row: RawUserProposalRow,
+  stage: 'read' | 'apply' | 'replay' | 'project'
+): {
+  readonly row: RawUserProposalRow;
+  readonly proposal: ControlUserMemoryProposal;
+  readonly reviews: readonly UserMemoryProposalReviewRecord[];
+  readonly rawReviews: readonly unknown[];
+} {
+  try {
+    if (row.user_id !== userId || row.schema_version !== 1) {
+      throw new TypeError('User Memory Proposal ownership or schema_version mismatch.');
     }
+    const proposal = readRetainedV1(JSON.parse(row.record_json), decodeControlUserMemoryProposal);
+    if (
+      proposal.userId !== userId ||
+      proposal.proposalId !== row.proposal_id ||
+      proposal.proposalDigest !== row.proposal_digest ||
+      proposal.baseRevision !== row.base_revision ||
+      proposal.candidateRevision !== row.candidate_revision ||
+      proposal.contentDigest !== row.content_digest ||
+      !Number.isFinite(Date.parse(row.created_at)) ||
+      !Number.isFinite(Date.parse(row.updated_at))
+    ) {
+      throw new TypeError('User Memory Proposal columns disagree with immutable record_json.');
+    }
+    const rawReviews: unknown = JSON.parse(row.reviews_json);
+    if (!Array.isArray(rawReviews)) {
+      throw new TypeError('User Memory Review history is not an array.');
+    }
+    const reviews = validateUserMemoryProposalReviews(
+      proposal,
+      rawReviews.map((entry) =>
+        readRetainedV1(entry, (value) => {
+          z.array(z.never()).parse((value as { requiredFeatures?: unknown }).requiredFeatures);
+          return value;
+        })
+      )
+    );
+    return { row, proposal, reviews, rawReviews };
+  } catch (error: unknown) {
+    if (error instanceof StorageOperationRefusalError) throw error;
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Knowledge', check: 'user-proposal-decode', stage },
+      { cause: error }
+    );
   }
 }
 
-/** Authoritative published User Memory revision stored in `user.sqlite` (`A-STO-7`). */
-function latestUserAdmittedRevision(tx: StorageReadTx, userId?: string): string | null {
-  const row = tx.get<{ readonly notebook_admission_json: string | null }>(
-    `SELECT notebook_admission_json FROM audit_events
-     WHERE workspace_id IS NULL AND action = 'knowledge.notebook.admit' AND outcome = 'succeeded'
-     ORDER BY rowid DESC
+/**
+ * Single authoritative published User Memory head reader (`user_memory_heads`, `A-STO-7`).
+ * Verifies the head row against its paired `knowledge.notebook.admit` Audit (and Proposal row
+ * when admitted by a Proposal), refusing missing or damaged evidence with `recovery_required`.
+ */
+function readUserMemoryHeadInTx(
+  tx: StorageReadTx,
+  userId: string,
+  stage: 'read' | 'apply' | 'replay' | 'project'
+): ControlUserMemoryHead | null {
+  const rows = tx.all<RawUserHeadRow>(
+    `SELECT user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at
+     FROM user_memory_heads`
+  );
+  if (rows.length === 0) {
+    const priorAudit = tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok
+       FROM audit_events
+       WHERE workspace_id IS NULL
+         AND outcome = 'succeeded'
+         AND action IN ('knowledge.notebook.admit', 'knowledge.notebook.initialize')
+       LIMIT 1`
+    );
+    if (priorAudit) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-missing-with-audit',
+        stage,
+      });
+    }
+    return null;
+  }
+  if (rows.length !== 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-ambiguous',
+      stage,
+    });
+  }
+  const row = rows[0]!;
+  if (
+    row.user_id !== userId ||
+    row.schema_version !== 1 ||
+    !KnowledgeBaseIdSchema.safeParse(row.knowledge_base_id).success ||
+    !row.notebook_commit ||
+    !Number.isFinite(Date.parse(row.created_at)) ||
+    !Number.isFinite(Date.parse(row.updated_at))
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-corrupt',
+      stage,
+    });
+  }
+  const corruptAdmit = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM audit_events
+     WHERE workspace_id IS NULL
+       AND action = 'knowledge.notebook.admit'
+       AND outcome = 'succeeded'
+       AND (notebook_admission_json IS NULL OR NOT json_valid(notebook_admission_json))
      LIMIT 1`
   );
-  if (!row) return null;
-  return parseVerifiedNotebookAdmission(
-    row.notebook_admission_json,
-    userId ? { ownerScope: { kind: 'user', userId } } : {},
-    'read'
-  ).candidateRevision;
+  if (corruptAdmit) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-corrupt-admit-audit',
+      stage,
+    });
+  }
+  const admitRows = tx.all<RawUserAuditRow>(
+    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
+     FROM audit_events
+     WHERE workspace_id IS NULL
+       AND action = 'knowledge.notebook.admit'
+       AND outcome = 'succeeded'
+       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?`,
+    row.notebook_commit
+  );
+  if (admitRows.length !== 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-missing-admit-audit',
+      stage,
+    });
+  }
+  const admitRow = admitRows[0]!;
+  const admission = parseVerifiedNotebookAdmission(
+    admitRow.notebook_admission_json,
+    {
+      ownerScope: { kind: 'user', userId },
+      candidateRevision: row.notebook_commit,
+    },
+    stage
+  );
+  if (
+    admitRow.created_at !== admitRow.occurred_at ||
+    admitRow.created_at !== row.updated_at ||
+    !admitRow.request_id ||
+    admitRow.request_id !== admission.requestId
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-admit-time-mismatch',
+      stage,
+    });
+  }
+  if (admission.authority.kind === 'proposal') {
+    const propRow = tx.get<RawUserProposalRow>(
+      `SELECT user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
+              content_digest, record_json, reviews_json, schema_version, created_at, updated_at
+       FROM user_memory_proposals
+       WHERE proposal_id = ?`,
+      admission.authority.proposalId
+    );
+    if (!propRow) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-proposal-missing',
+        stage,
+      });
+    }
+    const decoded = decodeRawUserProposalRow(userId, propRow, stage);
+    const accepted = decoded.reviews.find(
+      (entry) => entry.decision === 'accepted' && entry.requestId === admitRow.request_id
+    );
+    if (
+      !accepted ||
+      decoded.proposal.candidateRevision !== row.notebook_commit ||
+      accepted.decidedAt !== row.updated_at
+    ) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-proposal-mismatch',
+        stage,
+      });
+    }
+  }
+  return {
+    userId: row.user_id,
+    knowledgeBaseId: row.knowledge_base_id,
+    notebookCommit: row.notebook_commit,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
-/** Reads and verifies all durable decisions for one User Memory Proposal directly from `user.sqlite`. */
-function readUserProposalDecisionsInTx(
+function requireUserMemoryHeadInTx(
+  tx: StorageReadTx,
+  userId: string,
+  stage: 'read' | 'apply' | 'replay' | 'project'
+): ControlUserMemoryHead {
+  const head = readUserMemoryHeadInTx(tx, userId, stage);
+  if (!head) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-head-missing',
+      stage,
+    });
+  }
+  return head;
+}
+
+function casUpdateUserMemoryHeadInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly userId: string;
+    readonly expectedBaseRevision: string;
+    readonly nextRevision: string;
+    readonly now: string;
+  }
+): void {
+  const current = requireUserMemoryHeadInTx(tx, input.userId, 'apply');
+  if (current.notebookCommit !== input.expectedBaseRevision) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Knowledge',
+      check: 'user-head-cas',
+      stage: 'apply',
+    });
+  }
+  const updated = tx.run(
+    `UPDATE user_memory_heads
+     SET notebook_commit = ?, updated_at = ?
+     WHERE user_id = ? AND knowledge_base_id = ? AND notebook_commit = ?`,
+    input.nextRevision,
+    input.now,
+    current.userId,
+    current.knowledgeBaseId,
+    current.notebookCommit
+  );
+  if (updated.changes !== 1) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Knowledge',
+      check: 'user-head-cas-update',
+      stage: 'apply',
+    });
+  }
+}
+
+/**
+ * Single authoritative verifier for one User Memory Proposal and all of its SQLite evidence
+ * (`user_memory_proposals` + `knowledge.proposal.draft` + `knowledge.proposal.decide` +
+ * `knowledge.notebook.admit`), shared across every read, replay, list, and commit path.
+ */
+function verifyUserProposalEvidenceInTx(
   tx: StorageReadTx,
   userId: string,
   proposalId: string,
-  stage: 'read' | 'apply' | 'replay'
-): readonly UserProposalDecisionAuditRow[] {
-  const actor: ActorRef = { kind: 'user', id: userId };
+  stage: 'read' | 'apply' | 'replay' | 'project'
+): {
+  readonly row: RawUserProposalRow;
+  readonly rawReviews: readonly unknown[];
+  readonly proposal: ControlUserMemoryProposal;
+  readonly reviews: readonly UserMemoryProposalReviewRecord[];
+  readonly draftAudit: RawUserAuditRow;
+  readonly acceptedAdmission: KnowledgeNotebookAdmission | null;
+} | null {
   const resource = `knowledge-proposal:${proposalId}`;
-  const rows = tx.all<{
-    readonly request_id: string | null;
-    readonly actor_json: string | null;
-    readonly summary: string;
-    readonly occurred_at: string;
-    readonly notebook_admission_json: string | null;
-  }>(
-    `SELECT request_id, actor_json, summary, occurred_at, notebook_admission_json
+  const corruptAdmit = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
      FROM audit_events
      WHERE workspace_id IS NULL
-       AND action = 'knowledge.proposal.decide'
+       AND action = 'knowledge.notebook.admit'
+       AND outcome = 'succeeded'
+       AND (notebook_admission_json IS NULL OR NOT json_valid(notebook_admission_json))
+     LIMIT 1`
+  );
+  if (corruptAdmit) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-corrupt-admit-audit',
+      stage,
+    });
+  }
+  const proposalRow = tx.get<RawUserProposalRow>(
+    `SELECT user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
+            content_digest, record_json, reviews_json, schema_version, created_at, updated_at
+     FROM user_memory_proposals
+     WHERE proposal_id = ?`,
+    proposalId
+  );
+  const proposalAudits = tx.all<RawUserAuditRow>(
+    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
+     FROM audit_events
+     WHERE workspace_id IS NULL
        AND resource = ?
        AND outcome = 'succeeded'
+       AND action IN ('knowledge.proposal.draft', 'knowledge.proposal.decide')
      ORDER BY rowid ASC`,
     resource
   );
-  const decisions: UserProposalDecisionAuditRow[] = [];
-  const seenRequestIds = new Set<string>();
-  const acceptedRequestIds = new Set<string>();
-  let sawTerminal = false;
-  for (const row of rows) {
-    if (!row.request_id || seenRequestIds.has(row.request_id)) {
+  const draftRows = proposalAudits.filter((r) => r.action === 'knowledge.proposal.draft');
+  const decideRows = proposalAudits.filter((r) => r.action === 'knowledge.proposal.decide');
+  const admitRows = tx.all<RawUserAuditRow>(
+    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
+     FROM audit_events
+     WHERE workspace_id IS NULL
+       AND action = 'knowledge.notebook.admit'
+       AND outcome = 'succeeded'
+       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'
+       AND json_extract(notebook_admission_json, '$.authority.proposalId') = ?
+     ORDER BY rowid ASC`,
+    proposalId
+  );
+
+  if (!proposalRow) {
+    if (draftRows.length > 0 || decideRows.length > 0 || admitRows.length > 0) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Knowledge',
-        check: 'user-proposal-decision-request-id',
+        check: 'user-proposal-row-missing-with-audit',
         stage,
       });
     }
-    seenRequestIds.add(row.request_id);
-    const storedActor = parseStoredActorStrict(row.actor_json, stage);
-    if (!isDeepStrictEqual(storedActor, actor)) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-decision-actor',
-        stage,
-      });
-    }
-    let decision: 'accepted' | 'rejected' | 'deferred';
-    if (row.summary === 'User Memory Proposal accepted.') {
-      decision = 'accepted';
-    } else if (row.summary === 'User Memory Proposal rejected.') {
-      decision = 'rejected';
-    } else if (row.summary === 'User Memory Proposal deferred.') {
-      decision = 'deferred';
-    } else {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-decision-unknown',
-        stage,
-      });
-    }
-    if (sawTerminal) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-post-terminal-decision',
-        stage,
-      });
-    }
-    const scoped = collectScopedUserAuditRows(tx, {
-      requestId: row.request_id,
-      commandName: 'knowledge.proposal.decide',
-      actor,
-      authority: { kind: 'proposal', proposalId },
-      expectedCompletionResource: resource,
-      corruptAdmitResourcePrefix: 'knowledge-notebook:',
+    return null;
+  }
+
+  const decoded = decodeRawUserProposalRow(userId, proposalRow, stage);
+  const { proposal, reviews } = decoded;
+  const userActor: ActorRef = { kind: 'user', id: userId };
+
+  if (draftRows.length !== 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-draft-audit-missing',
+      stage,
     });
-    let admittedRevision: string | null = null;
-    if (decision === 'accepted') {
-      if (scoped.admitRows.length !== 1 || !row.notebook_admission_json) {
+  }
+  const draftAudit = draftRows[0]!;
+  const draftActor = parseStoredActorStrict(draftAudit.actor_json, stage);
+  if (
+    draftAudit.request_id !== proposal.draftRequestId ||
+    draftAudit.created_at !== draftAudit.occurred_at ||
+    draftAudit.created_at !== proposalRow.created_at ||
+    draftAudit.notebook_admission_json !== null ||
+    (!isDeepStrictEqual(draftActor, userActor) && !isDeepStrictEqual(draftActor, proposal.producer))
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-draft-audit-mismatch',
+      stage,
+    });
+  }
+
+  if (decideRows.length !== reviews.length) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-decide-audit-count-mismatch',
+      stage,
+    });
+  }
+
+  const acceptedRequestIds = new Set<string>();
+  let acceptedAdmission: KnowledgeNotebookAdmission | null = null;
+  for (let i = 0; i < reviews.length; i += 1) {
+    const review = reviews[i]!;
+    const decideRow = decideRows[i]!;
+    const storedActor = parseStoredActorStrict(decideRow.actor_json, stage);
+    const expectedSummary = `User Memory Proposal ${review.decision}.`;
+    if (
+      decideRow.request_id !== review.requestId ||
+      decideRow.request_id === proposal.draftRequestId ||
+      !isDeepStrictEqual(storedActor, userActor) ||
+      decideRow.summary !== expectedSummary ||
+      decideRow.created_at !== review.decidedAt ||
+      decideRow.occurred_at !== review.decidedAt
+    ) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-proposal-decide-audit-mismatch',
+        stage,
+      });
+    }
+    const matchingAdmits = admitRows.filter((row) => row.request_id === review.requestId);
+    if (review.decision === 'accepted') {
+      if (matchingAdmits.length !== 1 || !decideRow.notebook_admission_json) {
         throw new StorageOperationRefusalError('recovery_required', {
           owner: 'Knowledge',
           check: 'user-proposal-accepted-missing-admit',
           stage,
         });
       }
+      const admitRow = matchingAdmits[0]!;
+      const admitActor = parseStoredActorStrict(admitRow.actor_json, stage);
+      if (
+        !isDeepStrictEqual(admitActor, userActor) ||
+        admitRow.resource !== `knowledge-notebook:${proposal.candidateRevision}` ||
+        admitRow.created_at !== review.decidedAt ||
+        admitRow.occurred_at !== review.decidedAt
+      ) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Knowledge',
+          check: 'user-proposal-admit-metadata-mismatch',
+          stage,
+        });
+      }
+      const expectedInputDigest = semanticInputDigest(userProposalDecisionSemanticInput(review));
       const expected = {
         ownerScope: { kind: 'user' as const, userId },
-        requestId: row.request_id,
+        requestId: review.requestId,
+        inputDigest: expectedInputDigest,
+        baseRevision: proposal.baseRevision,
+        candidateRevision: proposal.candidateRevision,
+        producer: proposal.producer,
         authority: { kind: 'proposal' as const, proposalId },
       };
       const admitAdmission = parseVerifiedNotebookAdmission(
-        scoped.admitRows[0]!.notebook_admission_json,
+        admitRow.notebook_admission_json,
         expected,
         stage
       );
-      const completionAdmission = parseVerifiedNotebookAdmission(
-        row.notebook_admission_json,
+      const decideAdmission = parseVerifiedNotebookAdmission(
+        decideRow.notebook_admission_json,
         expected,
         stage
       );
       if (
-        !isDeepStrictEqual(admitAdmission, completionAdmission) ||
-        scoped.admitRows[0]!.resource !== `knowledge-notebook:${admitAdmission.candidateRevision}`
+        !isDeepStrictEqual(admitAdmission, decideAdmission) ||
+        !isDeepStrictEqual(admitAdmission.sourceReferences, proposal.sourceReferences)
       ) {
         throw new StorageOperationRefusalError('recovery_required', {
           owner: 'Knowledge',
@@ -2384,108 +3022,80 @@ function readUserProposalDecisionsInTx(
           stage,
         });
       }
-      admittedRevision = admitAdmission.candidateRevision;
-      acceptedRequestIds.add(row.request_id);
-      sawTerminal = true;
-    } else {
-      if (scoped.admitRows.length !== 0 || row.notebook_admission_json !== null) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Knowledge',
-          check: 'user-proposal-unexpected-admit',
-          stage,
-        });
-      }
-      if (decision === 'rejected') {
-        sawTerminal = true;
-      }
-    }
-    decisions.push({
-      requestId: row.request_id,
-      decision,
-      decidedAt: row.occurred_at,
-      admittedRevision,
-    });
-  }
-  const allAdmits = tx.all<{
-    readonly request_id: string | null;
-    readonly notebook_admission_json: string | null;
-  }>(
-    `SELECT request_id, notebook_admission_json
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND resource LIKE 'knowledge-notebook:%'
-       AND outcome = 'succeeded'`
-  );
-  for (const admitRow of allAdmits) {
-    if (!admitRow.notebook_admission_json) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(admitRow.notebook_admission_json);
-    } catch {
-      continue;
-    }
-    const checked = KnowledgeNotebookAdmissionSchema.safeParse(parsed);
-    if (
-      checked.success &&
-      checked.data.authority.kind === 'proposal' &&
-      checked.data.authority.proposalId === proposalId &&
-      (!admitRow.request_id || !acceptedRequestIds.has(admitRow.request_id))
-    ) {
+      acceptedRequestIds.add(review.requestId);
+      acceptedAdmission = admitAdmission;
+    } else if (matchingAdmits.length !== 0 || decideRow.notebook_admission_json !== null) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Knowledge',
-        check: 'user-proposal-orphaned-admit',
+        check: 'user-proposal-unexpected-admit',
         stage,
       });
     }
   }
-  return decisions;
+
+  if (admitRows.length !== acceptedRequestIds.size) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-orphaned-admit',
+      stage,
+    });
+  }
+
+  const expectedUpdatedAt = reviews.at(-1)?.decidedAt ?? proposalRow.created_at;
+  if (proposalRow.updated_at !== expectedUpdatedAt) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-proposal-updated-at-mismatch',
+      stage,
+    });
+  }
+
+  return {
+    row: proposalRow,
+    rawReviews: decoded.rawReviews,
+    proposal,
+    reviews,
+    draftAudit,
+    acceptedAdmission,
+  };
 }
 
-function collectScopedUserAuditRows(
+function collectScopedUserDirectAuditRows(
   tx: StorageReadTx,
   input: {
     readonly requestId: string;
     readonly commandName: string;
     readonly actor: ActorRef;
     readonly authority: ExpectedAdmissionAuthority;
-    readonly expectedCompletionResource?: string | undefined;
-    readonly corruptAdmitResourcePrefix?: string | undefined;
+    readonly corruptAdmitResourcePrefix: string;
+    readonly stage: 'replay' | 'project';
   }
 ): {
-  readonly completionRows: readonly RawAuditEvidenceRow[];
-  readonly admitRows: readonly RawAuditEvidenceRow[];
+  readonly completionRows: readonly RawUserAuditRow[];
+  readonly admitRows: readonly RawUserAuditRow[];
 } {
-  const rows = tx.all<RawAuditEvidenceRow>(
-    `SELECT action, resource, actor_json, notebook_admission_json FROM audit_events
+  const rows = tx.all<RawUserAuditRow>(
+    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
+     FROM audit_events
      WHERE workspace_id IS NULL AND request_id = ? AND outcome = 'succeeded'
        AND action IN (?, 'knowledge.notebook.admit')`,
     input.requestId,
     input.commandName
   );
-  const completionRows: RawAuditEvidenceRow[] = [];
-  const admitRows: RawAuditEvidenceRow[] = [];
+  const completionRows: RawUserAuditRow[] = [];
+  const admitRows: RawUserAuditRow[] = [];
   for (const row of rows) {
-    const storedActor = parseStoredActorStrict(row.actor_json, 'replay');
+    const storedActor = parseStoredActorStrict(row.actor_json, input.stage);
     if (!isDeepStrictEqual(storedActor, input.actor)) continue;
     if (row.action === input.commandName) {
-      if (
-        input.expectedCompletionResource !== undefined &&
-        row.resource !== input.expectedCompletionResource
-      ) {
-        continue;
-      }
       completionRows.push(row);
     } else if (row.action === 'knowledge.notebook.admit') {
       if (!row.notebook_admission_json) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
+        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Knowledge',
             check: 'user-missing-notebook-admission',
-            stage: 'replay',
+            stage: input.stage,
           });
         }
         continue;
@@ -2494,13 +3104,10 @@ function collectScopedUserAuditRows(
       try {
         parsed = JSON.parse(row.notebook_admission_json);
       } catch (error: unknown) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
+        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
           throw new StorageOperationRefusalError(
             'recovery_required',
-            { owner: 'Knowledge', check: 'user-invalid-notebook-admission', stage: 'replay' },
+            { owner: 'Knowledge', check: 'user-invalid-notebook-admission', stage: input.stage },
             { cause: error }
           );
         }
@@ -2508,14 +3115,11 @@ function collectScopedUserAuditRows(
       }
       const checked = KnowledgeNotebookAdmissionSchema.safeParse(parsed);
       if (!checked.success) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
+        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Knowledge',
             check: 'user-invalid-notebook-admission',
-            stage: 'replay',
+            stage: input.stage,
           });
         }
         continue;
@@ -2528,29 +3132,140 @@ function collectScopedUserAuditRows(
   return { completionRows, admitRows };
 }
 
-function checkPriorUserAuditOnReceiptMiss(
+function verifyUserDirectAuditPairInTx(
   tx: StorageReadTx,
-  input: UserMemoryCommitInput,
+  input: {
+    readonly userId: string;
+    readonly requestId: string;
+    readonly commandName: string;
+    readonly responseKind: 'knowledge_notebook_revision' | 'knowledge_source';
+    readonly actor: ActorRef;
+    readonly expectedResponseId?: string | undefined;
+    readonly expectedInputDigest?: string | undefined;
+    readonly expectedTimestamp?: string | undefined;
+    readonly stage: 'replay' | 'project';
+  }
+): {
+  readonly responseId: string;
+  readonly admission: KnowledgeNotebookAdmission;
+  readonly commitTimestamp: string;
+} {
+  const authority: ExpectedAdmissionAuthority = {
+    kind: 'direct',
+    instructionReference: `${input.commandName}:${input.requestId}`,
+  };
+  const admitPrefix =
+    input.responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
+  const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
+    requestId: input.requestId,
+    commandName: input.commandName,
+    actor: input.actor,
+    authority,
+    corruptAdmitResourcePrefix: admitPrefix,
+    stage: input.stage,
+  });
+  if (completionRows.length !== 1 || admitRows.length !== 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: `user-incomplete-direct-audit-${input.commandName}`,
+      stage: input.stage,
+    });
+  }
+  const completionRow = completionRows[0]!;
+  const admitRow = admitRows[0]!;
+  if (
+    completionRow.created_at !== completionRow.occurred_at ||
+    admitRow.created_at !== admitRow.occurred_at ||
+    completionRow.created_at !== admitRow.created_at ||
+    (input.expectedTimestamp !== undefined && completionRow.created_at !== input.expectedTimestamp)
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-direct-audit-time-mismatch',
+      stage: input.stage,
+    });
+  }
+  const expectedBase = {
+    ownerScope: { kind: 'user' as const, userId: input.userId },
+    requestId: input.requestId,
+    authority,
+    producer: input.actor,
+    ...(input.expectedInputDigest !== undefined ? { inputDigest: input.expectedInputDigest } : {}),
+    ...(input.responseKind === 'knowledge_notebook_revision' &&
+    input.expectedResponseId !== undefined
+      ? { candidateRevision: input.expectedResponseId }
+      : {}),
+  };
+  const admitAdmission = parseVerifiedNotebookAdmission(
+    admitRow.notebook_admission_json,
+    expectedBase,
+    input.stage
+  );
+  const completionAdmission = parseVerifiedNotebookAdmission(
+    completionRow.notebook_admission_json,
+    expectedBase,
+    input.stage
+  );
+  if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-notebook-admission-disagreement',
+      stage: input.stage,
+    });
+  }
+  const responseId =
+    input.responseKind === 'knowledge_notebook_revision'
+      ? admitAdmission.candidateRevision
+      : admitRow.resource?.startsWith('knowledge-source:')
+        ? admitRow.resource.slice('knowledge-source:'.length)
+        : '';
+  const expectedAdmitResource =
+    input.responseKind === 'knowledge_source'
+      ? `knowledge-source:${responseId}`
+      : `knowledge-notebook:${admitAdmission.candidateRevision}`;
+  const expectedCompletionResource =
+    input.responseKind === 'knowledge_source'
+      ? `knowledge-source:${responseId}`
+      : `knowledge-notebook:user:${input.userId}`;
+  if (
+    !responseId ||
+    admitRow.resource !== expectedAdmitResource ||
+    completionRow.resource !== expectedCompletionResource ||
+    (input.expectedResponseId !== undefined && responseId !== input.expectedResponseId)
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Knowledge',
+      check: 'user-direct-audit-resource-mismatch',
+      stage: input.stage,
+    });
+  }
+  return {
+    responseId,
+    admission: admitAdmission,
+    commitTimestamp: completionRow.created_at,
+  };
+}
+
+function checkPriorUserDirectAuditOnReceiptMiss(
+  tx: StorageReadTx,
+  input: UserMemoryDirectCommitInput,
   commandName: string,
-  responseKind: string,
+  responseKind: 'knowledge_notebook_revision' | 'knowledge_source',
   expiredReceipt: StoredIdempotencyReceipt | null
 ): EarlierRequest {
-  const authority: ExpectedAdmissionAuthority = input.proposalId
-    ? { kind: 'proposal', proposalId: input.proposalId }
-    : { kind: 'direct', instructionReference: `${commandName}:${input.requestId}` };
-  const expectedCompletionResource =
-    commandName === 'knowledge.proposal.decide' && input.proposalId
-      ? `knowledge-proposal:${input.proposalId}`
-      : undefined;
+  const authority: ExpectedAdmissionAuthority = {
+    kind: 'direct',
+    instructionReference: `${commandName}:${input.requestId}`,
+  };
   const admitPrefix =
     responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
-  const { completionRows, admitRows } = collectScopedUserAuditRows(tx, {
+  const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
     requestId: input.requestId,
     commandName,
     actor: input.actor,
     authority,
-    expectedCompletionResource,
     corruptAdmitResourcePrefix: admitPrefix,
+    stage: 'replay',
   });
   if (completionRows.length === 0 && admitRows.length === 0) {
     if (expiredReceipt !== null) {
@@ -2562,141 +3277,78 @@ function checkPriorUserAuditOnReceiptMiss(
     }
     return 'never-happened';
   }
-  if (expiredReceipt === null) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-prior-effect-without-receipt',
-      stage: 'replay',
-    });
-  }
-  if (completionRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-incomplete-prior-audit',
-      stage: 'replay',
-    });
-  }
-  const requiresNotebookAdmit =
-    commandName !== 'knowledge.proposal.decide' ||
-    admitRows.length > 0 ||
-    completionRows[0]!.notebook_admission_json !== null;
-  if (!requiresNotebookAdmit) {
-    if (
-      !input.proposalId ||
-      (input.responseId !== undefined && expiredReceipt.responseId !== input.responseId)
-    ) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-prior-proposal-receipt-mismatch',
-        stage: 'replay',
-      });
-    }
-    return `sha256:${expiredReceipt.inputHash}` === semanticInputDigest(input.semanticInput)
-      ? { repeats: expiredReceipt.responseId }
-      : 'key-used';
-  }
-  if (admitRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-incomplete-prior-admit-audit',
-      stage: 'replay',
-    });
-  }
-  const expectedBase = {
-    ownerScope: { kind: 'user' as const, userId: input.userId },
+  const verified = verifyUserDirectAuditPairInTx(tx, {
+    userId: input.userId,
     requestId: input.requestId,
-    authority,
-    ...(input.proposalId ? {} : { producer: input.actor }),
-  };
-  const admitAdmission = parseVerifiedNotebookAdmission(
-    admitRows[0]!.notebook_admission_json,
-    expectedBase,
-    'replay'
-  );
-  const completionAdmission = parseVerifiedNotebookAdmission(
-    completionRows[0]!.notebook_admission_json,
-    expectedBase,
-    'replay'
-  );
-  if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-notebook-admission-disagreement',
-      stage: 'replay',
-    });
-  }
-  const expectedResponseId =
-    responseKind === 'knowledge_notebook_revision'
-      ? admitAdmission.candidateRevision
-      : responseKind === 'knowledge_source'
-        ? admitRows[0]!.resource?.startsWith('knowledge-source:')
-          ? admitRows[0]!.resource.slice('knowledge-source:'.length)
-          : ''
-        : expiredReceipt.responseId;
-  const expectedAdmitResource =
-    responseKind === 'knowledge_source'
-      ? `knowledge-source:${expectedResponseId}`
-      : `knowledge-notebook:${admitAdmission.candidateRevision}`;
-  if (
-    !expectedResponseId ||
-    admitRows[0]!.resource !== expectedAdmitResource ||
-    expiredReceipt.responseId !== expectedResponseId ||
-    admitAdmission.inputDigest !== `sha256:${expiredReceipt.inputHash}`
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-prior-audit-receipt-mismatch',
-      stage: 'replay',
-    });
-  }
-  return admitAdmission.inputDigest === semanticInputDigest(input.semanticInput)
-    ? { repeats: expectedResponseId }
+    commandName,
+    responseKind,
+    actor: input.actor,
+    stage: 'replay',
+  });
+  requireUserMemoryHeadInTx(tx, input.userId, 'replay');
+  verifyExpiredOrPrunedReceiptInTx(tx, {
+    commitTimestamp: verified.commitTimestamp,
+    expiredReceipt,
+    expectedResponseId: verified.responseId,
+    expectedInputDigest: verified.admission.inputDigest,
+    requireTimestampMatchOnExpired: true,
+    checkPrefix: `user-direct-${commandName}`,
+  });
+  return verified.admission.inputDigest === semanticInputDigest(input.semanticInput)
+    ? { repeats: verified.responseId }
     : 'key-used';
 }
 
-function defineUserMemoryCommitOp(op: string, commandName: string, responseKind: string) {
-  const admitPrefix =
-    responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
+function defineUserMemoryDirectCommitOp(
+  op: string,
+  commandName: string,
+  responseKind: 'knowledge_notebook_revision' | 'knowledge_source'
+) {
   return {
     kind: 'write' as const,
     op,
     families: ['user'] as const,
-    validateInput: (payload: unknown): UserMemoryCommitInput => {
+    validateInput: (payload: unknown): UserMemoryDirectCommitInput => {
       const record = payload as Record<string, unknown> | null;
       const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryCommitPayloadSchema.safeParse({
+      const parsed = UserMemoryDirectCommitPayloadSchema.safeParse({
         userId: record?.userId,
         requestId: record?.requestId,
         actor: record?.actor,
         responseId: record?.responseId,
-        proposalId: record?.proposalId,
+        committedRevision: record?.committedRevision,
+        knowledgeBaseId: record?.knowledgeBaseId,
         expectedBaseRevision: record?.expectedBaseRevision,
+        sourceReferences: record?.sourceReferences,
+        summary: record?.summary,
         semanticInput: record?.semanticInput,
-        audits: record?.audits,
       });
       if (!parsed.success) invalidRequest(`${commandName}-user-payload`);
       if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
         invalidRequest(`${commandName}-user-actor-self`);
       }
       assertActorIsCaller(parsed.data.actor, caller);
-      if (parsed.data.audits) {
-        validateAuditsForUser(parsed.data.audits);
-      }
-      return { ...parsed.data, caller };
+      const committedRevision =
+        parsed.data.committedRevision ??
+        (responseKind === 'knowledge_notebook_revision' ? parsed.data.responseId : undefined);
+      const responseId =
+        parsed.data.responseId ??
+        (responseKind === 'knowledge_notebook_revision' ? committedRevision : undefined);
+      return { ...parsed.data, responseId, committedRevision, caller };
     },
-    bindSubject: (input: UserMemoryCommitInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryCommitInput) =>
+    bindSubject: (input: UserMemoryDirectCommitInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryDirectCommitInput) =>
       authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryCommitOutput,
+    validateOutput: (value: unknown) => value as UserMemoryDirectCommitOutput,
     answer: {
-      requested: (_ctx: StorageReadContext, input: UserMemoryCommitInput) =>
+      requested: (_ctx: StorageReadContext, input: UserMemoryDirectCommitInput) =>
         input.responseId ?? null,
-      key: (result: UserMemoryCommitOutput) => result.responseId,
+      key: (result: UserMemoryDirectCommitOutput) => result.responseId,
       project: (
         tx: StorageReadTx,
-        input: UserMemoryCommitInput,
+        input: UserMemoryDirectCommitInput,
         source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): UserMemoryCommitOutput => {
+      ): UserMemoryDirectCommitOutput => {
         const responseId = source.receipt ? source.receipt.responseId : input.responseId;
         if (!responseId) {
           throw new StorageOperationRefusalError('recovery_required', {
@@ -2705,101 +3357,24 @@ function defineUserMemoryCommitOp(op: string, commandName: string, responseKind:
             stage: 'project',
           });
         }
-        const authority: ExpectedAdmissionAuthority = input.proposalId
-          ? { kind: 'proposal', proposalId: input.proposalId }
-          : { kind: 'direct', instructionReference: `${commandName}:${input.requestId}` };
-        const expectedCompletionResource =
-          commandName === 'knowledge.proposal.decide' && input.proposalId
-            ? `knowledge-proposal:${input.proposalId}`
-            : responseKind === 'knowledge_source'
-              ? `knowledge-source:${responseId}`
-              : `knowledge-notebook:user:${input.userId}`;
-        const { completionRows, admitRows } = collectScopedUserAuditRows(tx, {
+        const verified = verifyUserDirectAuditPairInTx(tx, {
+          userId: input.userId,
           requestId: input.requestId,
           commandName,
+          responseKind,
           actor: input.actor,
-          authority,
-          expectedCompletionResource,
-          corruptAdmitResourcePrefix: admitPrefix,
+          expectedResponseId: responseId,
+          expectedInputDigest: semanticInputDigest(input.semanticInput),
+          stage: 'project',
         });
-        if (completionRows.length !== 1) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: `user-missing-audit-${commandName}`,
-            stage: 'project',
-          });
-        }
-        const publishesNotebook =
-          commandName !== 'knowledge.proposal.decide' ||
-          input.semanticInput.decision === 'accepted';
-        if (publishesNotebook) {
-          if (admitRows.length !== 1) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'user-missing-notebook-admit',
-              stage: 'project',
-            });
-          }
-          const expected = {
-            ownerScope: { kind: 'user' as const, userId: input.userId },
-            requestId: input.requestId,
-            authority,
-            ...(responseKind === 'knowledge_notebook_revision'
-              ? { candidateRevision: responseId }
-              : {}),
-            inputDigest: semanticInputDigest(input.semanticInput),
-            ...(input.proposalId ? {} : { producer: input.actor }),
-          };
-          const admitAdmission = parseVerifiedNotebookAdmission(
-            admitRows[0]!.notebook_admission_json,
-            expected,
-            'project'
-          );
-          const completionAdmission = parseVerifiedNotebookAdmission(
-            completionRows[0]!.notebook_admission_json,
-            expected,
-            'project'
-          );
-          if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'user-notebook-admission-disagreement',
-              stage: 'project',
-            });
-          }
-          const expectedAdmitResource =
-            responseKind === 'knowledge_source'
-              ? `knowledge-source:${responseId}`
-              : `knowledge-notebook:${admitAdmission.candidateRevision}`;
-          if (admitRows[0]!.resource !== expectedAdmitResource) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'user-admit-resource-mismatch',
-              stage: 'project',
-            });
-          }
-          return {
-            responseId,
-            headRevision: latestUserAdmittedRevision(tx, input.userId),
-            committedRevision: admitAdmission.candidateRevision,
-            baseRevision: admitAdmission.baseRevision,
-            sourceReferences: admitAdmission.sourceReferences,
-            admittedProducer: admitAdmission.producer,
-          };
-        }
-        if (admitRows.length !== 0 || completionRows[0]!.notebook_admission_json !== null) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-unexpected-notebook-admit',
-            stage: 'project',
-          });
-        }
+        const head = requireUserMemoryHeadInTx(tx, input.userId, 'project');
         return {
-          responseId,
-          headRevision: latestUserAdmittedRevision(tx, input.userId),
-          committedRevision: null,
-          baseRevision: null,
-          sourceReferences: [],
+          responseId: verified.responseId,
+          headRevision: head.notebookCommit,
+          committedRevision: verified.admission.candidateRevision,
+          baseRevision: verified.admission.baseRevision,
+          sourceReferences: verified.admission.sourceReferences,
+          admittedProducer: verified.admission.producer,
         };
       },
     },
@@ -2807,69 +3382,200 @@ function defineUserMemoryCommitOp(op: string, commandName: string, responseKind:
       mode: 'required' as const,
       commandName,
       allocatedIdField: 'responseId' as const,
-      keyFromInput: (input: UserMemoryCommitInput) => ({
+      keyFromInput: (input: UserMemoryDirectCommitInput) => ({
         requestId: input.requestId,
-        scope: input.proposalId
-          ? { userId: input.userId, proposalId: input.proposalId, actorId: input.actor.id }
-          : { userId: input.userId, actorId: input.actor.id },
+        scope: { userId: input.userId, actorId: input.actor.id },
         semanticInput: input.semanticInput,
         responseKind,
         responseId: input.responseId ?? 'replay-probe',
       }),
-      authorizeReplay: (ctx: StorageReadContext, input: UserMemoryCommitInput) =>
-        authorizeUserMemoryCaller(ctx, input),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: UserMemoryDirectCommitInput,
+        existing: StoredIdempotencyReceipt | null
+      ) => {
+        const decision = authorizeUserMemoryCaller(ctx, input);
+        if (!decision.allowed || existing === null) return decision;
+        verifyUserDirectAuditPairInTx(ctx.tx, {
+          userId: input.userId,
+          requestId: input.requestId,
+          commandName,
+          responseKind,
+          actor: input.actor,
+          expectedResponseId: existing.responseId,
+          expectedInputDigest: `sha256:${existing.inputHash}`,
+          expectedTimestamp: existing.createdAt,
+          stage: 'replay',
+        });
+        requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
+        return decision;
+      },
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
-        input: UserMemoryCommitInput,
+        input: UserMemoryDirectCommitInput,
         expiredReceipt: StoredIdempotencyReceipt | null
       ): EarlierRequest =>
-        checkPriorUserAuditOnReceiptMiss(tx, input, commandName, responseKind, expiredReceipt),
+        checkPriorUserDirectAuditOnReceiptMiss(
+          tx,
+          input,
+          commandName,
+          responseKind,
+          expiredReceipt
+        ),
     },
-    handler: (ctx: StorageWriteContext, input: UserMemoryCommitInput): { readonly ok: true } => {
-      if (!input.responseId || !input.audits) {
+    handler: (
+      ctx: StorageWriteContext,
+      input: UserMemoryDirectCommitInput
+    ): { readonly ok: true } => {
+      if (
+        !input.responseId ||
+        !input.committedRevision ||
+        input.expectedBaseRevision === undefined
+      ) {
         invalidRequest(`${commandName}-user-commit-required`, 'apply');
       }
-      if (commandName === 'knowledge.proposal.decide') {
-        if (!input.proposalId) {
-          invalidRequest('user-proposal-id-required', 'apply');
+      const nowDate = new Date(ctx.now);
+      const ownerScope = { kind: 'user' as const, userId: input.userId };
+      const inputDigest = semanticInputDigest(input.semanticInput);
+      const authority: ExpectedAdmissionAuthority = {
+        kind: 'direct',
+        instructionReference: `${commandName}:${input.requestId}`,
+      };
+      const admission: KnowledgeNotebookAdmission = {
+        ownerScope,
+        requestId: input.requestId,
+        inputDigest,
+        baseRevision: input.expectedBaseRevision,
+        candidateRevision: input.committedRevision,
+        producer: input.actor,
+        authority,
+        sourceReferences: [...(input.sourceReferences ?? [])],
+      };
+
+      if (commandName === 'knowledge.notebook.create' && input.expectedBaseRevision === null) {
+        if (!input.knowledgeBaseId) {
+          invalidRequest('user-create-initial-kb-required', 'apply');
         }
-        const priorDecisions = readUserProposalDecisionsInTx(
-          ctx.tx,
+        const existingHead = readUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
+        if (existingHead !== null) {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Knowledge',
+            check: 'user-head-already-initialized',
+            stage: 'apply',
+          });
+        }
+        ctx.tx.run(
+          `INSERT INTO user_memory_heads
+             (user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?)`,
           input.userId,
-          input.proposalId,
-          'apply'
+          input.knowledgeBaseId,
+          input.committedRevision,
+          ctx.now,
+          ctx.now
         );
-        if (
-          priorDecisions.some(
-            (entry) => entry.decision === 'accepted' || entry.decision === 'rejected'
-          )
-        ) {
-          throw new StorageOperationRefusalError('conflict', {
-            owner: 'Knowledge',
-            check: 'user-proposal-already-decided',
-            stage: 'apply',
-          });
-        }
-        if (
-          input.semanticInput.decision === 'accepted' &&
-          input.expectedBaseRevision === undefined
-        ) {
-          invalidRequest('user-proposal-accepted-base-required', 'apply');
-        }
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: null,
+            requestId: input.requestId,
+            actor: input.actor,
+            category: 'knowledge',
+            action: 'knowledge.notebook.admit',
+            resource: `knowledge-notebook:${input.committedRevision}`,
+            outcome: 'succeeded',
+            notebookAdmission: admission,
+            summary: 'User Memory Notebook initial page admitted.',
+            now: nowDate,
+          })
+        );
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: null,
+            requestId: input.requestId,
+            actor: input.actor,
+            category: 'knowledge',
+            action: 'knowledge.notebook.initialize',
+            resource: `knowledge-notebook:user:${input.userId}`,
+            outcome: 'succeeded',
+            notebookAdmission: admission,
+            summary: 'User Memory Notebook initialized on first save.',
+            now: nowDate,
+          })
+        );
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: null,
+            requestId: input.requestId,
+            actor: input.actor,
+            category: 'knowledge',
+            action: 'knowledge.notebook.create',
+            resource: `knowledge-notebook:user:${input.userId}`,
+            outcome: 'succeeded',
+            notebookAdmission: admission,
+            summary: input.summary ?? 'User Memory page created.',
+            now: nowDate,
+          })
+        );
+        return { ok: true };
       }
-      if (input.expectedBaseRevision !== undefined) {
-        const currentHead = latestUserAdmittedRevision(ctx.tx, input.userId);
-        if (currentHead !== input.expectedBaseRevision) {
-          throw new StorageOperationRefusalError('conflict', {
-            owner: 'Knowledge',
-            check: 'user-head-cas',
-            stage: 'apply',
-          });
-        }
+
+      if (input.expectedBaseRevision === null) {
+        invalidRequest(`${commandName}-base-required`, 'apply');
       }
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
-      }
+      casUpdateUserMemoryHeadInTx(ctx.tx, {
+        userId: input.userId,
+        expectedBaseRevision: input.expectedBaseRevision,
+        nextRevision: input.committedRevision,
+        now: ctx.now,
+      });
+      const admitResource =
+        responseKind === 'knowledge_source'
+          ? `knowledge-source:${input.responseId}`
+          : `knowledge-notebook:${input.committedRevision}`;
+      const completionResource =
+        responseKind === 'knowledge_source'
+          ? `knowledge-source:${input.responseId}`
+          : `knowledge-notebook:user:${input.userId}`;
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor: input.actor,
+          category: 'knowledge',
+          action: 'knowledge.notebook.admit',
+          resource: admitResource,
+          outcome: 'succeeded',
+          notebookAdmission: admission,
+          summary:
+            responseKind === 'knowledge_source'
+              ? 'User Memory Source admitted for publication.'
+              : 'User Memory publication evidence retained.',
+          now: nowDate,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor: input.actor,
+          category: 'knowledge',
+          action: commandName,
+          resource: completionResource,
+          outcome: 'succeeded',
+          notebookAdmission: admission,
+          summary:
+            input.summary ??
+            (responseKind === 'knowledge_source'
+              ? 'User Memory Source registered.'
+              : `${commandName} committed.`),
+          now: nowDate,
+        })
+      );
       return { ok: true };
     },
   };
@@ -2900,12 +3606,7 @@ export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowled
       ctx: StorageReadContext,
       input: UserMemoryEvidenceReadInput
     ): UserMemoryEvidenceReadOutput => {
-      const headRevision = latestUserAdmittedRevision(ctx.tx, input.userId);
-      const initRow = ctx.tx.get<{ readonly ok: number }>(
-        `SELECT 1 AS ok FROM audit_events
-         WHERE workspace_id IS NULL AND action = 'knowledge.notebook.initialize' AND outcome = 'succeeded'
-         LIMIT 1`
-      );
+      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
       const captureRows = ctx.tx.all<{ readonly resource: string | null }>(
         `SELECT resource FROM audit_events
          WHERE workspace_id IS NULL AND action = 'knowledge.source.register' AND outcome = 'succeeded'`
@@ -2921,96 +3622,865 @@ export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowled
             input.priorAdmissionRequestId
           )
         : undefined;
-      const proposalDecisions = input.proposalId
-        ? readUserProposalDecisionsInTx(ctx.tx, input.userId, input.proposalId, 'read')
-        : [];
+      const verifiedProposal = input.proposalId
+        ? verifyUserProposalEvidenceInTx(ctx.tx, input.userId, input.proposalId, 'read')
+        : null;
       return {
-        initialized: headRevision !== null || initRow !== undefined,
-        headRevision,
+        initialized: head !== null,
+        head,
+        headRevision: head?.notebookCommit ?? null,
         captures: captureRows.map((row) => row.resource),
         priorSourceAdmission: priorSourceRow?.notebook_admission_json ?? null,
-        proposalDecisions,
+        proposalState: verifiedProposal
+          ? { proposal: verifiedProposal.proposal, reviews: verifiedProposal.reviews }
+          : null,
       };
     },
   },
 
-  stageAudit: {
+  headInit: {
     kind: 'write',
-    op: 'knowledge.memory.stage-audit',
+    op: 'knowledge.memory.head-init',
     families: ['user'],
-    validateInput: (payload: unknown): UserMemoryStageAuditInput => {
+    validateInput: (payload: unknown): UserMemoryHeadInitInput => {
       const record = payload as Record<string, unknown> | null;
       const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryStageAuditPayloadSchema.safeParse({
+      const parsed = UserMemoryHeadInitPayloadSchema.safeParse({
         userId: record?.userId,
-        expectedBaseRevision: record?.expectedBaseRevision,
-        audits: record?.audits,
+        knowledgeBaseId: record?.knowledgeBaseId,
+        requestId: record?.requestId,
+        notebookCommit: record?.notebookCommit,
+        instructionReference: record?.instructionReference,
+        inputDigest: record?.inputDigest,
       });
-      if (!parsed.success) invalidRequest('user-stage-audit-payload');
-      validateAuditsForUser(parsed.data.audits);
+      if (!parsed.success) invalidRequest('user-head-init-payload');
       return { ...parsed.data, caller };
     },
-    bindSubject: (input: UserMemoryStageAuditInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryStageAuditInput) =>
+    bindSubject: (input: UserMemoryHeadInitInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryHeadInitInput) =>
       authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as { readonly ok: true },
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as UserMemoryHeadInitOutput,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: UserMemoryHeadInitInput) =>
+        input.knowledgeBaseId,
+      key: (result: UserMemoryHeadInitOutput) => result.head.knowledgeBaseId,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx: StorageWriteContext,
-      input: UserMemoryStageAuditInput
-    ): { readonly ok: true } => {
-      if (input.expectedBaseRevision !== undefined) {
-        const currentHead = latestUserAdmittedRevision(ctx.tx, input.userId);
-        if (currentHead !== input.expectedBaseRevision) {
+      input: UserMemoryHeadInitInput
+    ): UserMemoryHeadInitOutput => {
+      const existing = readUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
+      if (existing) {
+        if (existing.knowledgeBaseId !== input.knowledgeBaseId) {
           throw new StorageOperationRefusalError('conflict', {
             owner: 'Knowledge',
-            check: 'user-init-cas',
+            check: 'user-head-init-kb-mismatch',
             stage: 'apply',
           });
         }
+        return { head: existing, initialized: false };
       }
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
+      ctx.tx.run(
+        `INSERT INTO user_memory_heads
+           (user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)`,
+        input.userId,
+        input.knowledgeBaseId,
+        input.notebookCommit,
+        ctx.now,
+        ctx.now
+      );
+      const actor: ActorRef = { kind: 'user', id: input.userId };
+      const admission: KnowledgeNotebookAdmission = {
+        ownerScope: { kind: 'user', userId: input.userId },
+        requestId: input.requestId,
+        inputDigest: input.inputDigest,
+        baseRevision: null,
+        candidateRevision: input.notebookCommit,
+        producer: actor,
+        authority: { kind: 'direct', instructionReference: input.instructionReference },
+        sourceReferences: [],
+      };
+      const nowDate = new Date(ctx.now);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor,
+          category: 'knowledge',
+          action: 'knowledge.notebook.admit',
+          resource: `knowledge-notebook:${input.notebookCommit}`,
+          outcome: 'succeeded',
+          notebookAdmission: admission,
+          summary: 'User Memory Notebook initialization admitted.',
+          now: nowDate,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor,
+          category: 'knowledge',
+          action: 'knowledge.notebook.initialize',
+          resource: `knowledge-notebook:user:${input.userId}`,
+          outcome: 'succeeded',
+          notebookAdmission: admission,
+          summary: 'User Memory Notebook initialized.',
+          now: nowDate,
+        })
+      );
+      return {
+        head: {
+          userId: input.userId,
+          knowledgeBaseId: input.knowledgeBaseId,
+          notebookCommit: input.notebookCommit,
+          createdAt: ctx.now,
+          updatedAt: ctx.now,
+        },
+        initialized: true,
+      };
+    },
+  },
+
+  proposalRead: {
+    kind: 'read',
+    op: 'knowledge.memory.proposal-read',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryProposalReadInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryProposalReadPayloadSchema.safeParse({
+        userId: record?.userId,
+        proposalId: record?.proposalId,
+      });
+      if (!parsed.success) invalidRequest('user-proposal-read-payload');
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryProposalReadInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryProposalReadInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryProposalReadOutput,
+    handler: (
+      ctx: StorageReadContext,
+      input: UserMemoryProposalReadInput
+    ): UserMemoryProposalReadOutput => {
+      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
+      const verified = verifyUserProposalEvidenceInTx(
+        ctx.tx,
+        input.userId,
+        input.proposalId,
+        'read'
+      );
+      return {
+        head,
+        proposalState: verified ? { proposal: verified.proposal, reviews: verified.reviews } : null,
+      };
+    },
+  },
+
+  proposalList: {
+    kind: 'read',
+    op: 'knowledge.memory.proposal-list',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryProposalListInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryProposalListPayloadSchema.safeParse({
+        userId: record?.userId,
+      });
+      if (!parsed.success) invalidRequest('user-proposal-list-payload');
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryProposalListInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryProposalListInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryProposalListOutput,
+    handler: (
+      ctx: StorageReadContext,
+      input: UserMemoryProposalListInput
+    ): UserMemoryProposalListOutput => {
+      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
+      const rows = ctx.tx.all<{ readonly user_id: string; readonly proposal_id: string }>(
+        `SELECT user_id, proposal_id
+         FROM user_memory_proposals
+         ORDER BY created_at ASC, proposal_id ASC`
+      );
+      const presentIds = new Set<string>();
+      const proposals: ControlUserMemoryProposalState[] = [];
+      for (const row of rows) {
+        if (row.user_id !== input.userId) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-list-foreign-owner',
+            stage: 'read',
+          });
+        }
+        presentIds.add(row.proposal_id);
+        const verified = verifyUserProposalEvidenceInTx(
+          ctx.tx,
+          input.userId,
+          row.proposal_id,
+          'read'
+        );
+        if (!verified) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-list-missing',
+            stage: 'read',
+          });
+        }
+        proposals.push({ proposal: verified.proposal, reviews: verified.reviews });
       }
+      const auditProposalRows = ctx.tx.all<{ readonly resource: string | null }>(
+        `SELECT DISTINCT resource
+         FROM audit_events
+         WHERE workspace_id IS NULL
+           AND outcome = 'succeeded'
+           AND action IN ('knowledge.proposal.draft', 'knowledge.proposal.decide')
+           AND resource LIKE 'knowledge-proposal:%'`
+      );
+      for (const auditRow of auditProposalRows) {
+        const id = auditRow.resource?.slice('knowledge-proposal:'.length) ?? '';
+        if (!presentIds.has(id)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-list-orphaned-audit',
+            stage: 'read',
+          });
+        }
+      }
+      return { head, proposals };
+    },
+  },
+
+  proposalDraftCommit: {
+    kind: 'write',
+    op: 'knowledge.memory.proposal-draft-commit',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryProposalDraftInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryProposalDraftPayloadSchema.safeParse({
+        userId: record?.userId,
+        requestId: record?.requestId,
+        actor: record?.actor,
+        proposalId:
+          record?.proposalId ??
+          (record?.proposal as { readonly proposalId?: unknown } | undefined)?.proposalId,
+        semanticInput: record?.semanticInput,
+      });
+      if (!parsed.success) invalidRequest('user-proposal-draft-payload');
+      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
+        invalidRequest('user-proposal-draft-actor-self');
+      }
+      assertActorIsCaller(parsed.data.actor, caller);
+      let proposal: ControlUserMemoryProposal | undefined;
+      if (record?.proposal !== undefined) {
+        try {
+          proposal = decodeControlUserMemoryProposal({
+            ...(record.proposal as Record<string, unknown>),
+            requiredFeatures: [],
+          });
+        } catch {
+          invalidRequest('user-proposal-draft-record');
+        }
+        if (
+          proposal.userId !== parsed.data.userId ||
+          proposal.proposalId !== parsed.data.proposalId ||
+          proposal.draftRequestId !== parsed.data.requestId
+        ) {
+          invalidRequest('user-proposal-draft-owner');
+        }
+      }
+      return { ...parsed.data, caller, proposal };
+    },
+    bindSubject: (input: UserMemoryProposalDraftInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryProposalDraftInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryProposalDraftOutput,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: UserMemoryProposalDraftInput) =>
+        input.proposalId,
+      key: (result: UserMemoryProposalDraftOutput) => result.proposalState.proposal.proposalId,
+      project: (
+        tx: StorageReadTx,
+        input: UserMemoryProposalDraftInput,
+        source: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): UserMemoryProposalDraftOutput => {
+        const proposalId = source.receipt ? source.receipt.responseId : input.proposalId;
+        const verified = verifyUserProposalEvidenceInTx(tx, input.userId, proposalId, 'project');
+        if (!verified || verified.proposal.draftRequestId !== input.requestId) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-draft-project-missing',
+            stage: 'project',
+          });
+        }
+        if (
+          semanticInputDigest(userProposalDraftSemanticInput(verified.proposal)) !==
+          semanticInputDigest(input.semanticInput)
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-draft-project-mismatch',
+            stage: 'project',
+          });
+        }
+        return {
+          proposalState: { proposal: verified.proposal, reviews: verified.reviews },
+          head: requireUserMemoryHeadInTx(tx, input.userId, 'project'),
+        };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'knowledge.proposal.draft',
+      keyFromInput: (input: UserMemoryProposalDraftInput) => ({
+        requestId: input.requestId,
+        scope: { userId: input.userId, actorId: input.actor.id },
+        semanticInput: input.semanticInput,
+        responseKind: 'knowledge_proposal',
+        responseId: input.proposalId,
+      }),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: UserMemoryProposalDraftInput,
+        existing: StoredIdempotencyReceipt | null
+      ) => {
+        const decision = authorizeUserMemoryCaller(ctx, input);
+        if (!decision.allowed || existing === null) return decision;
+        const verified = verifyUserProposalEvidenceInTx(
+          ctx.tx,
+          input.userId,
+          existing.responseId,
+          'replay'
+        );
+        if (
+          !verified ||
+          verified.proposal.draftRequestId !== input.requestId ||
+          verified.draftAudit.created_at !== existing.createdAt ||
+          semanticInputDigest(userProposalDraftSemanticInput(verified.proposal)) !==
+            `sha256:${existing.inputHash}`
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-draft-live-receipt-mismatch',
+            stage: 'replay',
+          });
+        }
+        requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
+        return decision;
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: UserMemoryProposalDraftInput,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ): EarlierRequest => {
+        const verified = verifyUserProposalEvidenceInTx(
+          tx,
+          input.userId,
+          input.proposalId,
+          'replay'
+        );
+        if (!verified) {
+          if (expiredReceipt !== null) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Knowledge',
+              check: 'user-proposal-draft-expired-without-row',
+              stage: 'replay',
+            });
+          }
+          return 'never-happened';
+        }
+        if (verified.proposal.draftRequestId !== input.requestId) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-draft-request-mismatch',
+            stage: 'replay',
+          });
+        }
+        const storedDigest = semanticInputDigest(userProposalDraftSemanticInput(verified.proposal));
+        requireUserMemoryHeadInTx(tx, input.userId, 'replay');
+        verifyExpiredOrPrunedReceiptInTx(tx, {
+          commitTimestamp: verified.draftAudit.created_at,
+          expiredReceipt,
+          expectedResponseId: verified.proposal.proposalId,
+          expectedInputDigest: storedDigest,
+          requireTimestampMatchOnExpired: true,
+          checkPrefix: 'user-proposal-draft',
+        });
+        return storedDigest === semanticInputDigest(input.semanticInput)
+          ? { repeats: verified.proposal.proposalId }
+          : 'key-used';
+      },
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      input: UserMemoryProposalDraftInput
+    ): { readonly ok: true } => {
+      if (!input.proposal) {
+        invalidRequest('user-proposal-draft-commit-required', 'apply');
+      }
+      const currentHead = requireUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
+      if (currentHead.notebookCommit !== input.proposal.baseRevision) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-draft-base-stale',
+          stage: 'apply',
+        });
+      }
+      const existing = verifyUserProposalEvidenceInTx(
+        ctx.tx,
+        input.userId,
+        input.proposal.proposalId,
+        'apply'
+      );
+      if (existing) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-already-exists',
+          stage: 'apply',
+        });
+      }
+      ctx.tx.run(
+        `INSERT INTO user_memory_proposals
+           (user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
+            content_digest, record_json, reviews_json, schema_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?)`,
+        input.proposal.userId,
+        input.proposal.proposalId,
+        input.proposal.proposalDigest,
+        input.proposal.baseRevision,
+        input.proposal.candidateRevision,
+        input.proposal.contentDigest,
+        encodeControlUserMemoryProposalV1(input.proposal),
+        ctx.now,
+        ctx.now
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor: input.proposal.producer,
+          category: 'knowledge',
+          action: 'knowledge.proposal.draft',
+          resource: `knowledge-proposal:${input.proposal.proposalId}`,
+          outcome: 'succeeded',
+          summary: 'User Memory Proposal drafted.',
+          now: new Date(ctx.now),
+        })
+      );
       return { ok: true };
     },
   },
 
-  createCommit: defineUserMemoryCommitOp(
+  proposalDecideCommit: {
+    kind: 'write',
+    op: 'knowledge.memory.proposal-decide-commit',
+    families: ['user'],
+    validateInput: (payload: unknown): UserMemoryProposalDecideInput => {
+      const record = payload as Record<string, unknown> | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = UserMemoryProposalDecidePayloadSchema.safeParse({
+        userId: record?.userId,
+        requestId: record?.requestId,
+        actor: record?.actor,
+        proposalId: record?.proposalId,
+        decision: record?.decision,
+        proposalDigest: record?.proposalDigest,
+        baseRevision: record?.baseRevision,
+        candidateRevision: record?.candidateRevision,
+      });
+      if (!parsed.success) invalidRequest('user-proposal-decide-payload');
+      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
+        invalidRequest('user-proposal-decide-human-only');
+      }
+      assertActorIsCaller(parsed.data.actor, caller);
+      return { ...parsed.data, caller };
+    },
+    bindSubject: (input: UserMemoryProposalDecideInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: UserMemoryProposalDecideInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as UserMemoryProposalDecideOutput,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: UserMemoryProposalDecideInput) =>
+        deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId),
+      key: (result: UserMemoryProposalDecideOutput) => result.responseId,
+      project: (
+        tx: StorageReadTx,
+        input: UserMemoryProposalDecideInput,
+        source: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): UserMemoryProposalDecideOutput => {
+        const expectedReviewId =
+          source.receipt?.responseId ??
+          deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId);
+        const verified = verifyUserProposalEvidenceInTx(
+          tx,
+          input.userId,
+          input.proposalId,
+          'project'
+        );
+        if (!verified) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-project-missing',
+            stage: 'project',
+          });
+        }
+        const review = verified.reviews.find((entry) => entry.reviewId === expectedReviewId);
+        if (!review || review.requestId !== input.requestId) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-project-review-missing',
+            stage: 'project',
+          });
+        }
+        const expectedDigest = semanticInputDigest(userProposalDecisionSemanticInput(input));
+        if (semanticInputDigest(userProposalDecisionSemanticInput(review)) !== expectedDigest) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-project-input-mismatch',
+            stage: 'project',
+          });
+        }
+        const head =
+          review.decision === 'accepted'
+            ? requireUserMemoryHeadInTx(tx, input.userId, 'project')
+            : readUserMemoryHeadInTx(tx, input.userId, 'project');
+        return {
+          responseId: review.reviewId,
+          proposal: verified.proposal,
+          review,
+          reviews: verified.reviews,
+          head,
+          admittedProducer: review.decision === 'accepted' ? verified.proposal.producer : undefined,
+          sourceReferences:
+            review.decision === 'accepted' ? [...verified.proposal.sourceReferences] : [],
+        };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'knowledge.proposal.decide',
+      keyFromInput: (input: UserMemoryProposalDecideInput) => ({
+        requestId: input.requestId,
+        scope: {
+          userId: input.userId,
+          proposalId: input.proposalId,
+          actorId: input.actor.id,
+        },
+        semanticInput: userProposalDecisionSemanticInput(input),
+        responseKind: 'knowledge_proposal_review',
+        responseId: deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId),
+      }),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: UserMemoryProposalDecideInput,
+        existing: StoredIdempotencyReceipt | null
+      ) => {
+        // Check current caller authority FIRST, then verify original committed evidence BEFORE
+        // the runner compares inputHash (A-PRT-106 / CR-MEMORY-DECISION-1222).
+        const decision = authorizeUserMemoryCaller(ctx, input);
+        if (!decision.allowed || existing === null) return decision;
+        const verified = verifyUserProposalEvidenceInTx(
+          ctx.tx,
+          input.userId,
+          input.proposalId,
+          'replay'
+        );
+        const review = verified?.reviews.find(
+          (entry) => entry.reviewId === existing.responseId && entry.requestId === input.requestId
+        );
+        if (!verified || !review) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-live-receipt-missing-evidence',
+            stage: 'replay',
+          });
+        }
+        const storedDigest = semanticInputDigest(userProposalDecisionSemanticInput(review));
+        if (
+          review.decidedAt !== existing.createdAt ||
+          storedDigest !== `sha256:${existing.inputHash}`
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-live-receipt-mismatch',
+            stage: 'replay',
+          });
+        }
+        if (review.decision === 'accepted') {
+          requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
+        }
+        return decision;
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: UserMemoryProposalDecideInput,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ): EarlierRequest => {
+        const expectedReviewId = deriveUserMemoryReviewId(
+          input.userId,
+          input.proposalId,
+          input.requestId
+        );
+        const verified = verifyUserProposalEvidenceInTx(
+          tx,
+          input.userId,
+          input.proposalId,
+          'replay'
+        );
+        const priorReview = verified?.reviews.find(
+          (entry) => entry.requestId === input.requestId || entry.reviewId === expectedReviewId
+        );
+        if (!priorReview) {
+          const orphanForRequest = tx.get<{ readonly ok: number }>(
+            `SELECT 1 AS ok
+             FROM audit_events
+             WHERE workspace_id IS NULL
+               AND request_id = ?
+               AND outcome = 'succeeded'
+               AND (
+                 (action = 'knowledge.proposal.decide' AND resource = ?)
+                 OR (
+                   action = 'knowledge.notebook.admit'
+                   AND json_valid(notebook_admission_json)
+                   AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'
+                   AND json_extract(notebook_admission_json, '$.authority.proposalId') = ?
+                 )
+               )
+             LIMIT 1`,
+            input.requestId,
+            `knowledge-proposal:${input.proposalId}`,
+            input.proposalId
+          );
+          if (orphanForRequest || expiredReceipt !== null) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Knowledge',
+              check: 'user-proposal-expired-without-review',
+              stage: 'replay',
+            });
+          }
+          return 'never-happened';
+        }
+        if (
+          priorReview.reviewId !== expectedReviewId ||
+          priorReview.requestId !== input.requestId
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'user-proposal-prior-review-identity-mismatch',
+            stage: 'replay',
+          });
+        }
+        const storedDigest = semanticInputDigest(userProposalDecisionSemanticInput(priorReview));
+        if (priorReview.decision === 'accepted') {
+          requireUserMemoryHeadInTx(tx, input.userId, 'replay');
+        }
+        verifyExpiredOrPrunedReceiptInTx(tx, {
+          commitTimestamp: priorReview.decidedAt,
+          expiredReceipt,
+          expectedResponseId: priorReview.reviewId,
+          expectedInputDigest: storedDigest,
+          requireTimestampMatchOnExpired: true,
+          checkPrefix: 'user-proposal-decide',
+        });
+        const currentDigest = semanticInputDigest(userProposalDecisionSemanticInput(input));
+        return storedDigest === currentDigest ? { repeats: priorReview.reviewId } : 'key-used';
+      },
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      input: UserMemoryProposalDecideInput
+    ): { readonly ok: true } => {
+      const verified = verifyUserProposalEvidenceInTx(
+        ctx.tx,
+        input.userId,
+        input.proposalId,
+        'apply'
+      );
+      if (!verified) {
+        throw new StorageOperationRefusalError('not_found', {
+          owner: 'Knowledge',
+          check: 'user-proposal-not-found',
+          stage: 'apply',
+        });
+      }
+      const { proposal, reviews } = verified;
+      if (input.requestId === proposal.draftRequestId) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-decide-reuses-draft-request-id',
+          stage: 'apply',
+        });
+      }
+      if (
+        proposal.proposalDigest !== input.proposalDigest ||
+        proposal.baseRevision !== input.baseRevision ||
+        proposal.candidateRevision !== input.candidateRevision
+      ) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-tuple-mismatch',
+          stage: 'apply',
+        });
+      }
+      if (reviews.some((entry) => entry.decision === 'accepted' || entry.decision === 'rejected')) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-already-decided',
+          stage: 'apply',
+        });
+      }
+      if (reviews.some((entry) => entry.requestId === input.requestId)) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-duplicate-request',
+          stage: 'apply',
+        });
+      }
+
+      const ownerScope = { kind: 'user' as const, userId: input.userId };
+      const reviewId = deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId);
+      const review: UserMemoryProposalReviewRecord = {
+        reviewId,
+        proposalId: proposal.proposalId,
+        ownerScope,
+        requestId: input.requestId,
+        decision: input.decision,
+        actor: input.actor,
+        proposalDigest: proposal.proposalDigest,
+        baseRevision: proposal.baseRevision,
+        candidateRevision: proposal.candidateRevision,
+        changedPageIds: [...proposal.changedPageIds],
+        contentDigest: proposal.contentDigest,
+        targetAbsentAtDecision: proposal.targetAbsentAtDecision,
+        decidedAt: ctx.now,
+      };
+      let nextReviews: UserMemoryProposalReviewRecord[];
+      try {
+        nextReviews = validateUserMemoryProposalReviews(proposal, [...reviews, review]);
+      } catch (error: unknown) {
+        throw new StorageOperationRefusalError(
+          'conflict',
+          { owner: 'Knowledge', check: 'user-proposal-review-validate', stage: 'apply' },
+          { cause: error }
+        );
+      }
+      const appended = nextReviews.at(-1)!;
+
+      if (input.decision === 'accepted') {
+        casUpdateUserMemoryHeadInTx(ctx.tx, {
+          userId: input.userId,
+          expectedBaseRevision: proposal.baseRevision,
+          nextRevision: proposal.candidateRevision,
+          now: ctx.now,
+        });
+      }
+
+      const updated = ctx.tx.run(
+        `UPDATE user_memory_proposals
+         SET reviews_json = ?, updated_at = ?
+         WHERE user_id = ? AND proposal_id = ? AND record_json = ? AND reviews_json = ?`,
+        JSON.stringify([
+          ...verified.rawReviews,
+          writeRetainedV1({ ...appended, requiredFeatures: [] }),
+        ]),
+        ctx.now,
+        verified.row.user_id,
+        verified.row.proposal_id,
+        verified.row.record_json,
+        verified.row.reviews_json
+      );
+      if (updated.changes !== 1) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Knowledge',
+          check: 'user-proposal-review-cas',
+          stage: 'apply',
+        });
+      }
+
+      const nowDate = new Date(ctx.now);
+      let acceptedAdmission: KnowledgeNotebookAdmission | undefined;
+      if (input.decision === 'accepted') {
+        acceptedAdmission = {
+          ownerScope,
+          requestId: input.requestId,
+          inputDigest: semanticInputDigest(userProposalDecisionSemanticInput(input)),
+          baseRevision: proposal.baseRevision,
+          candidateRevision: proposal.candidateRevision,
+          producer: proposal.producer,
+          authority: { kind: 'proposal', proposalId: proposal.proposalId },
+          sourceReferences: [...proposal.sourceReferences],
+        };
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: null,
+            requestId: input.requestId,
+            actor: input.actor,
+            category: 'knowledge',
+            action: 'knowledge.notebook.admit',
+            resource: `knowledge-notebook:${proposal.candidateRevision}`,
+            outcome: 'succeeded',
+            notebookAdmission: acceptedAdmission,
+            summary: 'Reviewed User Memory Proposal admitted for publication.',
+            now: nowDate,
+          })
+        );
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          requestId: input.requestId,
+          actor: input.actor,
+          category: 'knowledge',
+          action: 'knowledge.proposal.decide',
+          resource: `knowledge-proposal:${proposal.proposalId}`,
+          outcome: 'succeeded',
+          ...(acceptedAdmission ? { notebookAdmission: acceptedAdmission } : {}),
+          summary: `User Memory Proposal ${input.decision}.`,
+          now: nowDate,
+        })
+      );
+      return { ok: true };
+    },
+  },
+
+  createCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.create-commit',
     'knowledge.notebook.create',
     'knowledge_notebook_revision'
   ),
 
-  updateCommit: defineUserMemoryCommitOp(
+  updateCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.update-commit',
     'knowledge.notebook.update',
     'knowledge_notebook_revision'
   ),
 
-  restoreCommit: defineUserMemoryCommitOp(
+  restoreCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.restore-commit',
     'knowledge.notebook.restore',
     'knowledge_notebook_revision'
   ),
 
-  deleteCommit: defineUserMemoryCommitOp(
+  deleteCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.delete-commit',
     'knowledge.notebook.delete',
     'knowledge_notebook_revision'
   ),
 
-  sourceRegisterCommit: defineUserMemoryCommitOp(
+  sourceRegisterCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.source-register-commit',
     'knowledge.source.register',
     'knowledge_source'
-  ),
-
-  proposalDecideCommit: defineUserMemoryCommitOp(
-    'knowledge.memory.proposal-decide-commit',
-    'knowledge.proposal.decide',
-    'knowledge_proposal_review'
   ),
 });
 
