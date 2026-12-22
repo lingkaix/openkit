@@ -8,7 +8,7 @@ import {
   pendingGateEffects,
   SELECT_GATE_COLUMNS,
 } from './gate-records.js';
-import { endTurn } from './history-turns.js';
+import { endTurn, endTurnEffects } from './history-turns.js';
 
 /*
  * What the end of a membership does to the requests of that person (`A-PRT-61`).
@@ -65,7 +65,11 @@ export function memberRequestEffects(tx: StorageReadTx, userId: string): Lifecyc
       })
     ),
     ...waited.flatMap(({ gate }): LifecycleEffect[] => [
-      { object: 'Turn', subjectKey: { id: gate.raising_turn_id }, endsIn: ['Failed'] },
+      ...endTurnEffects(
+        { tx, owner: { kind: 'workspace', workspaceId: gate.workspace_id }, contentRoot: null },
+        gate.raising_turn_id,
+        { outcome: 'failed' }
+      ).filter((effect) => effect.object !== 'Gate'),
       {
         object: 'Item',
         subjectKey: { id: gateItemId(gate.request_id, 'ending') },

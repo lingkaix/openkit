@@ -401,6 +401,7 @@ function moveTurn(
     edgeId,
     subjectKey: { id: row.turn.id },
     expectedVersion: row.revision,
+    evidence: { generation: writer.generation },
     originalKey: ending?.key ?? `turn:${edgeId}:${row.turn.id}:${row.revision}`,
     committedAt: writer.now,
     decide: () => ({ authorized: true, patch: { record: { ...record, ...facts } } }),

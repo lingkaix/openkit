@@ -1,3 +1,4 @@
+import { createAgentsModule } from './agents.js';
 import { createAssistantModule } from './assistant.js';
 import { createChannelsModule } from './channels.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -28,6 +29,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     gateway,
     createVaultModule(services, gateway),
     createHistoryModule(services),
+    createAgentsModule(services),
     createFilesModule(services),
     createHostsModule(services),
     createExecutionModule(services),

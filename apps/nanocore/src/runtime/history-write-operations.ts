@@ -31,6 +31,7 @@ import {
   readActiveMemberRevision,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { claimEffects } from './agent-turns.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { isRecordedItem, putItems } from './history-items.js';
 import {
@@ -104,8 +105,6 @@ function parseWriteRequest(payload: unknown, fields: readonly string[]): History
   if (requestId != null && typeof requestId !== 'string') refuse('invalid_request', 'request-id');
   return { ...parseHistoryRequest(payload), contentRoot, requestId: requestId ?? null };
 }
-
-import { claimEffects } from './agent-turns.js';
 
 function writerOf(ctx: StorageWriteContext, input: HistoryWriteRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
@@ -307,7 +306,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         ? [{ object: 'Turn', subjectKey, endsIn: [existing.state], optional: true }]
         : [
             { object: 'Turn', subjectKey, endsIn: [input.start ? 'Running' : 'Queued'] },
-            ...(input.start ? claimEffects(input.turn, ctx.generation) : []),
+            ...(input.start ? claimEffects(ctx.tx, input.turn, ctx.generation) : []),
           ];
     },
     validateInput: (payload: unknown): CreateTurnInput => {
@@ -542,7 +541,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
             !changesTurnFacts(turn, input.facts) && !(input.start && turn.state === 'Queued'),
         },
         ...(input.start && turn.state === 'Queued' && !turn.stored.agentScope
-          ? claimEffects({ ...turn.turn, ...input.facts }, ctx.generation)
+          ? claimEffects(ctx.tx, { ...turn.turn, ...input.facts }, ctx.generation)
           : []),
         ...itemEffects(ctx.tx, input.items),
       ];

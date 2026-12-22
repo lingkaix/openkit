@@ -2,7 +2,7 @@
 
 The [NanoCore build](scripts/README.md) bundles the native writer and the C2A snapshot reader separately. Both bundles exclude the model catalog. Main loads it on first lookup during provider diagnostics.
 
-[Thread binding](../../docs/decisions/20261212-launch_evidence.md) selects the original session report by run. Workspace archive drains the Agent scopes on each main Thread.
+[Thread binding](../../docs/decisions/20261212-launch_evidence.md) selects the original session report by run. [Agent operations](src/agents/README.md) use History to claim and release a retained Agent with its Turn.
 
 NanoCore publishes a Sandbox to the [NanoHost object exchange](src/runtime/README.md) only after it reserves storage and checks the Create intent and placement under [lifecycle protocol P2](../../docs/core/lifecycle-contract.json). The Host can act on the first snapshot that contains the Sandbox.
 

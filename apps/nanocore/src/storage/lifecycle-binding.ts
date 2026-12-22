@@ -155,7 +155,7 @@ export interface LifecycleEdgeMap {
 export interface LifecycleEvidenceMap {
   readonly Agent: AgentActivation;
   readonly Gate: never;
-  readonly Turn: never;
+  readonly Turn: { readonly generation: number | undefined };
   readonly Item: never;
   readonly Host: HostEdgeEvidence;
   readonly Volume: HostReport;

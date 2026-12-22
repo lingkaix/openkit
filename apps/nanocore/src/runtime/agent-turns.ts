@@ -1,3 +1,4 @@
+import type { StorageReadTx } from '../storage/control-store.js';
 import {
   type AgentKey,
   agentScopeKey,
@@ -12,26 +13,31 @@ import {
 import { type HistoryReader, type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 
-type TurnIdentity = Pick<TurnMetadata, 'owner' | 'threadId' | 'agentId'>;
-function initialKey(turn: TurnIdentity, generation: number | undefined): AgentKey | null {
+type TurnIdentity = Pick<TurnMetadata, 'id' | 'owner' | 'threadId' | 'agentId'>;
+function initialKey(
+  tx: StorageReadTx,
+  turn: TurnIdentity,
+  generation: number | undefined
+): AgentKey | null {
   const { owner, threadId, agentId } = turn;
-  if (owner.kind !== 'workspace' || !requiresAgent(agentId)) return null;
+  if (owner.kind !== 'workspace' || !requiresAgent(tx, turn.id, agentId)) return null;
   if (!generation) return refuseHistoryConflict('agent-generation');
   return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, 'chat', threadId) };
 }
 
 export function claimEffects(
+  tx: StorageReadTx,
   turn: TurnIdentity,
   generation: number | undefined
 ): LifecycleEffect[] {
-  const subjectKey = initialKey(turn, generation);
+  const subjectKey = initialKey(tx, turn, generation);
   return subjectKey ? [{ object: 'Agent', subjectKey, endsIn: ['Active'] }] : [];
 }
 
 /** The first T1 claims the slot. A resumed Turn still owns it while queued after T5. */
 export function claimAgent(writer: HistoryWriter, row: TurnRow) {
   if (row.stored.agentScope) return row.stored.agentScope;
-  const key = initialKey(row.turn, writer.generation);
+  const key = initialKey(writer.tx, row.turn, writer.generation);
   if (!key) return undefined;
   const { tx, now } = writer;
   const turnId = row.turn.id;

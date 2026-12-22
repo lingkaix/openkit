@@ -1,3 +1,4 @@
+import { agentOperations } from '../agents/agent-storage.js';
 import { artifactReviewStorageOperations } from '../artifact-review-storage-operations.js';
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
@@ -18,6 +19,7 @@ import type { SealedStorageOperationBundle } from '../storage/core-write-operati
 /** Storage operation bundles that History registers in the storage worker. */
 export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   approvedCommandOperations,
+  agentOperations,
   artifactReviewStorageOperations,
   artifactStorageOperations,
   conversationTurnOperations,

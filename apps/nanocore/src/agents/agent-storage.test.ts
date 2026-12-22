@@ -1,0 +1,244 @@
+import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
+import { createGate, respondGate } from '../runtime/gate.js';
+import { getTurn, workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { controlStoreFor } from '../storage/control-store.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  assertLifecycleEffects,
+  declareLifecycleEffects,
+} from '../storage/lifecycle-commit-p03.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { agentOperations } from './agent-storage.js';
+
+const caller = {
+  kind: 'user' as const,
+  userId: 'usr_00000000-0000-7000-8000-000000000001',
+  isDeploymentAdministrator: false,
+};
+const other = { ...caller, userId: 'usr_00000000-0000-7000-8000-000000000002' };
+const now = '2026-12-22T00:00:00.000Z';
+let fixture: StorageFixture;
+beforeEach(() => {
+  fixture = createStorageFixture([caller.userId, other.userId]);
+});
+afterEach(() => fixture.close());
+async function setup() {
+  const { workspaceId, dataRoot, workspace } = fixture;
+  const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const threadId = allocateEntityId('th');
+  await createThread(scope, {
+    id: threadId,
+    owner,
+    entryPath: 'conversation',
+    name: 'Chat',
+    preview: 'Chat',
+    status: 'active',
+    visibility: 'private',
+    privateOwnerUserId: caller.userId,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const turn = {
+    id: allocateEntityId('tu'),
+    owner,
+    threadId,
+    triggerActor: { kind: 'user' as const, id: caller.userId },
+    error: null,
+    configVersion: null,
+    startedAt: null,
+    completedAt: null,
+    durationMs: null,
+  };
+  const scopeKey = JSON.stringify([workspaceId, 1, 'chat', threadId]);
+  function seed(state: 'Stopped' | 'Stopping' | 'Active', active_turn_id: string | null = null) {
+    const agent = {
+      workspaceId,
+      dbGeneration: 1,
+      scope_kind: 'chat',
+      scope_ref: threadId,
+      state,
+      active_turn_id,
+      original_key: 'seed',
+      revision: 9,
+    };
+    workspace
+      .prepare('UPDATE control_threads SET agent_scopes_json=? WHERE id=?')
+      .run(JSON.stringify({ [scopeKey]: agent }), threadId);
+  }
+  function agent() {
+    const row = workspace
+      .prepare<[string], { scopes: string }>(
+        'SELECT agent_scopes_json AS scopes FROM control_threads WHERE id=?'
+      )
+      .get(threadId);
+    return JSON.parse(row!.scopes)[scopeKey];
+  }
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const input = { workspaceId, scopeKey, caller, expectedRevision: 9, requestId: randomUUID() };
+  const start = (changes: Partial<typeof input> = {}) =>
+    getCoreStorageClient(dataRoot).write(target, agentOperations.ops.start, {
+      ...input,
+      ...changes,
+    });
+  function stop() {
+    const key = { threadId, scopeKey };
+    controlStoreFor(workspace).write((tx) => {
+      const writer = { tx, owner, contentRoot: null, now, requestId: randomUUID(), generation: 1 };
+      declareLifecycleEffects(tx, stopAgentEffects(writer, key));
+      stopAgent(writer, key, '2026-12-22T00:00:30.000Z');
+      assertLifecycleEffects(tx);
+    });
+  }
+  return { scope, scopeKey, turn, seed, agent, start, stop };
+}
+
+it('T1 refuses an Agent stopped after queueing, without a claim or a started Turn', async () => {
+  const { scope, turn, seed, agent } = await setup();
+  await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'queue', start: false });
+  expect(agent()).toBeUndefined();
+  seed('Stopped');
+  await expect(recordTurn(scope, turn.id, { start: true })).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  expect(agent()).toMatchObject({ state: 'Stopped', active_turn_id: null, revision: 9 });
+  expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'pending', startedAt: null });
+});
+
+it('the first T1 claims a late-bound Agent, freezes its identity and releases only at the terminal edge', async () => {
+  const { scope, turn, agent } = await setup();
+  await createTurn(scope, { turn, preview: 'queue', start: false });
+  await recordTurn(scope, turn.id, { start: true, facts: { agentId: 'writer' } });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 1 });
+  await expect(recordTurn(scope, turn.id, { facts: { agentId: 'another' } })).rejects.toMatchObject(
+    { code: 'conflict' }
+  );
+  await endTurn(scope, turn.id, { outcome: 'completed' });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: null, revision: 2 });
+});
+
+it('a user-selected Assistant name does not prove a Core-run Turn', async () => {
+  const { scope, turn, seed, agent } = await setup();
+  seed('Stopped');
+  await expect(
+    createTurn(scope, { turn: { ...turn, agentId: 'assistant' }, preview: 'run', start: true })
+  ).rejects.toMatchObject({ code: 'conflict' });
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: 9, active_turn_id: null });
+});
+
+it('T5 protects the exact slot through the wait and on resume', async () => {
+  const { scope, turn, seed, agent } = await setup();
+  const { workspaceId, dataRoot, workspace } = fixture;
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
+  const revision = () =>
+    workspace
+      .prepare<[string], { revision: number }>('SELECT revision FROM control_turns WHERE id=?')
+      .get(turn.id)!.revision;
+  const gate = await createGate(dataRoot, target, {
+    requestId: allocateEntityId('ar'),
+    workspaceId,
+    threadId: turn.threadId,
+    raisingTurnId: turn.id,
+    requestItemId: allocateEntityId('it'),
+    kind: 'approval',
+    requesterKind: 'worker',
+    responsibleUserId: caller.userId,
+    expectedGeneration: 1,
+    expectedTurnRevision: revision(),
+    policyVersionId: 'pol_v1',
+    approval: { kind: 'permission', title: 'Publish?', description: 'Publish the page.' },
+  });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 1 });
+  const respond = () =>
+    respondGate(dataRoot, target, {
+      approvalRequestId: gate.requestId,
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      decision: 'denied',
+      actorId: caller.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_v1',
+      },
+      requestId: randomUUID(),
+      expectedUpdatedAt: gate.updatedAt,
+      expectedGeneration: 1,
+      expectedTurnRevision: revision(),
+    });
+  seed('Active', allocateEntityId('tu'));
+  await expect(respond()).rejects.toMatchObject({ status: 409 });
+  expect(workspace.prepare('SELECT state FROM pending_requests').pluck().get()).toBe('pending');
+  seed('Active', turn.id);
+  await respond();
+  await recordTurn(scope, turn.id, { start: true });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 9 });
+  await endTurn(scope, turn.id, { outcome: 'completed' });
+  expect(agent()).toMatchObject({ active_turn_id: null, revision: 10 });
+});
+
+it('A1 stops an idle Agent without rewriting a repeated stop', async () => {
+  const { seed, agent, stop } = await setup();
+  seed('Active');
+  stop();
+  stop();
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
+});
+
+it('A2 and A3 cancel the exact running Turn and settle the claim in one commit', async () => {
+  const { scope, turn, agent, stop } = await setup();
+  await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
+  stop();
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: 3, active_turn_id: null });
+  expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'cancelled' });
+});
+
+it('A3 settles a stopping Agent in the same write as its Turn', async () => {
+  const { scope, turn, seed, agent } = await setup();
+  await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
+  seed('Stopping', turn.id);
+  await endTurn(scope, turn.id, {
+    outcome: 'failed',
+    error: { code: 'worker_error', message: 'Worker stopped.' },
+  });
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
+});
+
+it('A4 starts an idle retained Chat Agent once, checks current visibility on replay, and preserves Thread revision', async () => {
+  const { scopeKey, seed, agent, start } = await setup();
+  seed('Stopped');
+  const revision = () =>
+    fixture.workspace.prepare('SELECT revision FROM control_threads').pluck().get();
+  const before = revision();
+  await expect(start({ caller: other })).rejects.toMatchObject({ code: 'workspace_access_denied' });
+  await expect(start({ expectedRevision: 8 })).rejects.toMatchObject({
+    code: 'agent_start_conflict',
+  });
+  await expect(start({ scopeKey: scopeKey.replace('chat', 'task') })).rejects.toMatchObject({
+    code: 'agent_start_conflict',
+  });
+  await expect(start({ scopeKey: scopeKey.replace(',1,', ',2,') })).rejects.toMatchObject({
+    code: 'agent_start_conflict',
+  });
+  const expected = { scopeKey, state: 'Active', revision: 10 };
+  expect((await start()).value).toEqual(expected);
+  expect((await start()).value).toEqual(expected);
+  expect(agent()).toMatchObject({ state: 'Active', revision: 10, active_turn_id: null });
+  expect(revision()).toBe(before);
+  expect(
+    fixture.workspace
+      .prepare("SELECT count(*) FROM lifecycle_original_commits WHERE edge_id='A4'")
+      .pluck()
+      .get()
+  ).toBe(1);
+  fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
+  await expect(start()).rejects.toMatchObject({ code: 'workspace_access_denied' });
+});

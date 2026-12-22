@@ -3142,7 +3142,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     const unboundByOwner = [
       { owner: 'History', object: 'Goal' },
       { owner: 'History', object: 'Task' },
-      { owner: 'History', object: 'Agent' },
     ] as const;
     for (const { owner, object } of unboundByOwner) {
       expect(() =>
@@ -3163,8 +3162,9 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         })
       ).toThrow(/enforceable subject binding/i);
     }
-    // Bound nanohost and core objects must still refuse registration when effects are omitted.
+    // Every bound object must refuse registration when effects are omitted.
     const boundByOwner = [
+      { owner: 'History', object: 'Agent', family: 'workspace' },
       { owner: 'Hosts', object: 'Host', family: 'nanohost' },
       { owner: 'Execution', object: 'Sandbox', family: 'nanohost' },
       { owner: 'Execution', object: 'SandboxParticipant', family: 'nanohost' },

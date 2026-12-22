@@ -1,11 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   LifecycleGateError,
+  readRetainedV1,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { isCoreRunTurn } from '../runtime/core-run-turns.js';
+import { StoredGoalV1Schema } from '../runtime/goal-retained-v1.js';
 import type { StorageReadTx } from './control-store.js';
 import type { BuiltRunnerStatement, DeclarativeLifecycleBinding } from './lifecycle-binding.js';
 
@@ -106,8 +109,91 @@ export function readAgent(tx: StorageReadTx, key: AgentKey): AgentRow | null {
     invalid('Agent scope contradicts its stored identity or Turn slot.');
   return { ...key, column: value, fact };
 }
-export function requiresAgent(agentId: string | null | undefined) {
-  return !!agentId;
+export function requiresAgent(
+  tx: StorageReadTx,
+  turnId: string,
+  agentId: string | null | undefined
+) {
+  return !!agentId && !isCoreRunTurn(tx, turnId);
+}
+
+/** A Goal gate blocks only its own Coordinator. A child Task has a separate lifecycle. */
+function activeGoal(tx: StorageReadTx, workspaceId: string, goalId: string, threadId?: string) {
+  const row = tx.get<{ schemaVersion: number; payload: string; threadId: string; blocked: number }>(
+    `
+    SELECT schema_version AS schemaVersion,payload_json AS payload,thread_id AS threadId,
+      EXISTS(SELECT 1 FROM pending_requests p WHERE p.workspace_id=? AND p.thread_id=goals.thread_id
+      AND p.state='pending' AND p.kind='approval' AND p.server_id IS NULL
+      AND json_extract(p.governed_intent_json,'$.goalId')=goals.goal_id) AS blocked
+    FROM goals WHERE goal_id=?`,
+    workspaceId,
+    goalId
+  );
+  if (!row || row.blocked || (threadId !== undefined && row.threadId !== threadId)) return false;
+  const goal = readRetainedV1(row, () => StoredGoalV1Schema.parse(JSON.parse(row.payload)));
+  return (
+    goal.workspaceId === workspaceId &&
+    goal.threadId === row.threadId &&
+    goal.goalId === goalId &&
+    !goal.stopping &&
+    !goal.disposition &&
+    !!goal.activePlanVersionId
+  );
+}
+
+const parentTask = z.object({
+  taskId: z.string(),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  dbGeneration: z.int().positive(),
+  agentScopeKey: z.string(),
+  state: z.literal('Active'),
+  parent: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('standalone') }),
+    z.object({ kind: z.literal('goal'), goalId: z.string().min(1), cardId: z.string().min(1) }),
+  ]),
+});
+
+/** A Goal card citation is not Task state. Only the retained Task instance can permit a Turn. */
+export function agentParentsActive(tx: StorageReadTx, agent: AgentRow): boolean {
+  const { workspaceId, scope_kind, scope_ref, dbGeneration } = agent.fact;
+  const { scopeKey, threadId } = agent;
+  if (scope_kind === 'goal') return activeGoal(tx, workspaceId, scope_ref, threadId);
+  if (scope_kind === 'chat')
+    return !tx.get(
+      'SELECT 1 FROM goals WHERE thread_id=? UNION ALL SELECT 1 FROM goal_card_tasks WHERE thread_id=? LIMIT 1',
+      threadId,
+      threadId
+    );
+  const entry = tx.get<{ value: string }>(
+    `SELECT value FROM control_threads,json_each(task_instances_json)
+    WHERE control_threads.id=? AND control_threads.workspace_id=? AND json_each.key=?`,
+    threadId,
+    workspaceId,
+    scope_ref
+  );
+  if (!entry) return false;
+  const parsed = parentTask.safeParse(JSON.parse(entry.value));
+  if (!parsed.success) return false;
+  const task = parsed.data;
+  if (
+    task.taskId !== scope_ref ||
+    task.workspaceId !== workspaceId ||
+    task.threadId !== threadId ||
+    task.dbGeneration !== dbGeneration ||
+    task.agentScopeKey !== scopeKey
+  )
+    return false;
+  const citation = tx.get<{ goalId: string; cardId: string }>(
+    'SELECT goal_id AS goalId,card_id AS cardId FROM goal_card_tasks WHERE thread_id=?',
+    threadId
+  );
+  if (task.parent.kind === 'standalone') return !citation;
+  return (
+    citation?.goalId === task.parent.goalId &&
+    citation.cardId === task.parent.cardId &&
+    activeGoal(tx, workspaceId, task.parent.goalId)
+  );
 }
 
 /** T1 and T5 both require the live slot that the exact Turn names. */
@@ -115,12 +201,13 @@ export function agentMayRun(
   tx: StorageReadTx,
   turnId: string,
   threadId: string,
-  record: Readonly<Record<string, unknown>>
+  record: Readonly<Record<string, unknown>>,
+  generation: number | undefined
 ) {
   const { owner, agentId, agentScope } = record;
   if (!owner || typeof owner !== 'object' || !('kind' in owner) || owner.kind !== 'workspace')
     return null;
-  if (!requiresAgent(typeof agentId === 'string' ? agentId : null))
+  if (!requiresAgent(tx, turnId, typeof agentId === 'string' ? agentId : null))
     return agentScope ? 'no claim without an Agent' : null;
   const scope = z
     .object({ scopeKey: z.string(), scopeThreadId: ThreadIdSchema })
@@ -131,12 +218,13 @@ export function agentMayRun(
   if (
     !agent ||
     agent.fact.workspaceId !== owner.workspaceId ||
+    agent.fact.dbGeneration !== generation ||
     agent.fact.state !== 'Active' ||
     agent.fact.active_turn_id !== turnId ||
     (agent.fact.scope_kind === 'chat' && scopeThreadId !== threadId)
   )
     return 'an Active Agent holding this Turn';
-  return null;
+  return agentParentsActive(tx, agent) ? null : 'active Task and Goal parents';
 }
 function hasWork(tx: StorageReadTx, row: AgentRow) {
   return !!tx.get(

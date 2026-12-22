@@ -7,6 +7,7 @@
 export const APPROVED_STORAGE_REFUSALS = {
   // Shared
   invalid_request: { status: 400, message: 'Invalid request.' },
+  agent_start_conflict: { status: 409, message: 'Chat Agent cannot start at this revision.' },
   workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
   pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
   forbidden: { status: 403, message: 'Operation is not permitted.' },

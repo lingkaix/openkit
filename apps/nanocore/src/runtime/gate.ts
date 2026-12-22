@@ -1136,7 +1136,7 @@ function appendGateItem(
   } as Item);
 }
 
-function assertScopedParentsAndAgentActiveForT5(
+function queueDeadlineForT5(
   readTx: StorageReadTx,
   workspaceId: string,
   thread: RawThreadRow,
@@ -1150,63 +1150,6 @@ function assertScopedParentsAndAgentActiveForT5(
       check: 't5-workspace-thread',
       stage: 'apply',
     });
-  }
-  // If Thread is scoped to a Goal or Task, require that parent Goal/Task to be Active (G-A5).
-  const scopedGoal = readTx.get<{ readonly payload_json: string }>(
-    `SELECT payload_json FROM goals WHERE thread_id = ? LIMIT 1`,
-    thread.id
-  );
-  if (scopedGoal) {
-    try {
-      const parsed = JSON.parse(scopedGoal.payload_json) as Record<string, unknown>;
-      const goalState = parsed.state ?? parsed.status;
-      if (typeof goalState === 'string' && goalState !== 'Active' && goalState !== 'active') {
-        throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-          owner: 'History',
-          check: 't5-goal-active',
-          stage: 'apply',
-        });
-      }
-    } catch (error) {
-      if (error instanceof StorageOperationRefusalError) throw error;
-      throw new StorageOperationRefusalError(
-        'pending_request_parent_invalid',
-        {
-          owner: 'History',
-          check: 't5-goal-active',
-          stage: 'apply',
-        },
-        { cause: error }
-      );
-    }
-  }
-  const scopedTask = readTx.get<{ readonly payload_json: string }>(
-    `SELECT payload_json FROM goal_card_tasks WHERE thread_id = ? LIMIT 1`,
-    thread.id
-  );
-  if (scopedTask) {
-    try {
-      const parsed = JSON.parse(scopedTask.payload_json) as Record<string, unknown>;
-      const taskState = parsed.state ?? parsed.status;
-      if (typeof taskState === 'string' && taskState !== 'Active' && taskState !== 'active') {
-        throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-          owner: 'History',
-          check: 't5-task-active',
-          stage: 'apply',
-        });
-      }
-    } catch (error) {
-      if (error instanceof StorageOperationRefusalError) throw error;
-      throw new StorageOperationRefusalError(
-        'pending_request_parent_invalid',
-        {
-          owner: 'History',
-          check: 't5-task-active',
-          stage: 'apply',
-        },
-        { cause: error }
-      );
-    }
   }
   const nowMs = parseIsoMs(nowIso);
   if (nowMs === null) {
@@ -1243,6 +1186,7 @@ function transitionOwningTurnT5(
     readonly threadId: string;
     readonly turnId: string;
     readonly gateRequestId: string;
+    readonly generation: number | undefined;
     readonly requestId: string;
     readonly expectedTurnRevision: number;
     readonly decision: 'granted' | 'denied' | 'answered';
@@ -1253,6 +1197,7 @@ function transitionOwningTurnT5(
     object: 'Turn',
     ownerModule: 'History',
     edgeId: 'T5',
+    evidence: { generation: input.generation },
     subjectKey: { id: input.turnId },
     expectedVersion: input.expectedTurnRevision,
     originalKey: `turn:T5:${input.turnId}:${input.requestId}`,
@@ -1280,7 +1225,7 @@ function transitionOwningTurnT5(
           stage: 'apply',
         });
       }
-      const { queueDeadlineAt } = assertScopedParentsAndAgentActiveForT5(
+      const { queueDeadlineAt } = queueDeadlineForT5(
         readTx,
         input.workspaceId,
         thread,
@@ -2031,6 +1976,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             gateRequestId: updatedRow.request_id,
             requestId: input.requestId,
             expectedTurnRevision: input.expectedTurnRevision,
+            generation: ctx.generation,
             decision: input.decision,
             now,
           });
@@ -2338,6 +2284,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             gateRequestId: updatedRow.request_id,
             requestId: input.requestId,
             expectedTurnRevision: input.expectedTurnRevision,
+            generation: ctx.generation,
             decision: 'answered',
             now,
           });

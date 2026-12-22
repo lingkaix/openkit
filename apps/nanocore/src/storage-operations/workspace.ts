@@ -2546,7 +2546,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     op: 'workspace.sharing.member-remove',
     families: ['workspace'],
     readsCore: true,
-    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent'],
     effects: (ctx, input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }) =>
       memberRequestEffects(ctx.tx, input.remove.memberUserId),
     validateInput: (payload: unknown) => {

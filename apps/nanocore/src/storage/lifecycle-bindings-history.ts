@@ -9,6 +9,7 @@ import {
   requirePlainJsonObject,
   startStateOnly,
 } from './lifecycle-binding.js';
+import { agentMayRun } from './lifecycle-bindings-agents.js';
 
 /** Canonical stored `pending_requests` row loaded privately by the runner. */
 export interface StoredGateRow {
@@ -572,8 +573,6 @@ const turnWorkIsClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
       : null;
 
 /** A server Turn has no Gates, and its database has no table for them. */
-import { agentMayRun } from './lifecycle-bindings-agents.js';
-
 function isWorkspaceTurn(turn: StoredTurnRow): boolean {
   const { owner } = JSON.parse(turn.record_json) as { owner?: { kind?: unknown } };
   return owner?.kind !== 'server';
@@ -589,7 +588,8 @@ const turnMayStart: EdgeGuard<'Turn'> = (input) => {
     input.tx,
     input.current.id,
     input.current.thread_id,
-    input.patch.record
+    input.patch.record,
+    input.evidence?.generation
   );
   if (conflict) return conflict;
   const { queueDeadlineAt } = JSON.parse(input.current.record_json) as {
@@ -616,7 +616,8 @@ const turnMayContinue: EdgeGuard<'Turn'> = (input) => {
     input.tx,
     input.current.id,
     input.current.thread_id,
-    input.patch.record
+    input.patch.record,
+    input.evidence?.generation
   );
   if (conflict) return conflict;
   const { waitingGateId } = JSON.parse(input.current.record_json) as { waitingGateId?: unknown };
