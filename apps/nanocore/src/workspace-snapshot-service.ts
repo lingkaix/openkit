@@ -684,6 +684,7 @@ export async function restoreWorkspaceBackupOffMain(
         {
           caller: input.caller,
           start: {
+            dataRoot,
             workspaceId: input.workspaceId,
             actorUserId: input.actorUserId,
             expectedRegistryRevision: reg.record.registryRevision,

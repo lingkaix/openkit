@@ -7,7 +7,7 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
-import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
@@ -54,6 +54,42 @@ async function requireOwnerOrAdminForLifecycle(
       );
     }
   }
+}
+
+async function measureWorkspaceDrainEvidenceOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+): Promise<{
+  readonly kind: 'drained';
+  readonly generation: number;
+  readonly unfinishedWork: number;
+  readonly unfinishedHosting: number;
+  readonly databaseClosed: true;
+}> {
+  const client = getCoreStorageClient(dataRoot);
+  const wsReadTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const work = await client.read(wsReadTarget, workspaceStorageOperations.ops.drainWorkCensusRead, {
+    workspaceId,
+    caller: CORE_CALLER,
+  });
+  let unfinishedHosting = 0;
+  const hostDb = nanohostTarget(dataRoot);
+  if (existsSync(hostDb.dbPath)) {
+    const hosting = await client.read(
+      hostDb,
+      workspaceStorageOperations.ops.drainHostingCensusRead,
+      { workspaceId, caller: CORE_CALLER }
+    );
+    unfinishedHosting = hosting.unfinishedHosting;
+  }
+  return {
+    kind: 'drained',
+    generation,
+    unfinishedWork: work.unfinishedWork,
+    unfinishedHosting,
+    databaseClosed: true,
+  };
 }
 
 /** Archives one Workspace off-Main through `W4 -> hold/checkpoint -> W5` (`workspace.archive`). */
@@ -122,6 +158,18 @@ export async function archiveWorkspaceOffMain(
       }
 
       if (currentRecord.lifecycleState === 'archiving') {
+        if (currentRecord.activeDbGeneration === null) {
+          throw new OperationError(
+            'recovery_required',
+            'Archiving Workspace has no selected database generation.',
+            500
+          );
+        }
+        const drained = await measureWorkspaceDrainEvidenceOffMain(
+          dataRoot,
+          input.workspaceId,
+          currentRecord.activeDbGeneration
+        );
         await client.withDatabaseHold(
           `workspace:${input.workspaceId}`,
           async () => {
@@ -137,6 +185,7 @@ export async function archiveWorkspaceOffMain(
                   actorUserId: input.actorUserId,
                   ...(input.requestId ? { requestId: input.requestId } : {}),
                   originalKey: `workspace-w5:${input.workspaceId}:rev${currentRecord.registryRevision}`,
+                  evidence: drained,
                 },
               }
             );
@@ -204,6 +253,7 @@ export async function unarchiveWorkspaceOffMain(
         {
           caller: input.caller,
           commit: {
+            dataRoot,
             workspaceId: input.workspaceId,
             edgeId,
             expectedRegistryRevision: reg.record.registryRevision,
@@ -345,6 +395,7 @@ export async function deleteWorkspaceOffMain(
       }
 
       // Close/checkpoint any open Workspace DB handle, commit W8 + receipt + audit, then reap files.
+      const closedGeneration = reg.record.activeDbGeneration ?? 1;
       await client.withDatabaseHold(
         `workspace:${input.workspaceId}`,
         async () => {
@@ -357,6 +408,10 @@ export async function deleteWorkspaceOffMain(
               requestId: input.requestId,
               recoveryBackupId,
               closureId,
+              evidence: {
+                kind: 'closed',
+                generation: closedGeneration,
+              },
             },
           });
           refuseScope(dataRoot, {
@@ -399,7 +454,13 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
   const archiving = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'archiving-list' });
   if (archiving.kind === 'archiving-list') {
     for (const record of archiving.records) {
+      if (record.activeDbGeneration === null) continue;
       try {
+        const drained = await measureWorkspaceDrainEvidenceOffMain(
+          dataRoot,
+          record.workspaceId,
+          record.activeDbGeneration
+        );
         await client.withDatabaseHold(
           `workspace:${record.workspaceId}`,
           async () => {
@@ -410,6 +471,7 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
                 edgeId: 'W5',
                 expectedRegistryRevision: record.registryRevision,
                 originalKey: `workspace-w5-recover:${record.workspaceId}:rev${record.registryRevision}`,
+                evidence: drained,
               },
             });
           },
