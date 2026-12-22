@@ -544,7 +544,7 @@ async function readUserEvidenceOffMain(
   caller: StorageCaller,
   options?: {
     readonly priorAdmissionRequestId?: string;
-    readonly proposalDecisionCheck?: { readonly requestId: string; readonly proposalId: string };
+    readonly proposalId?: string;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<UserMemoryEvidenceReadOutput> {
@@ -558,9 +558,7 @@ async function readUserEvidenceOffMain(
       ...(options?.priorAdmissionRequestId
         ? { priorAdmissionRequestId: options.priorAdmissionRequestId }
         : {}),
-      ...(options?.proposalDecisionCheck
-        ? { proposalDecisionCheck: options.proposalDecisionCheck }
-        : {}),
+      ...(options?.proposalId ? { proposalId: options.proposalId } : {}),
     },
     { signal: options?.signal }
   );
@@ -1568,18 +1566,40 @@ export function createUserMemoryOperationImplementations(dependencies: {
       throw new NotebookError('invalid_request');
     }
     await assertPagesNotSuppressedAsync(loaded.memoryRoot, userId, paths, signal);
-    const latest = reviewFile.decisions.at(-1);
-    if (latest) {
-      // A saved Review file alone cannot prove decision or publication (A3 / docs/core/knowledge.md:193).
-      const proof = await readUserEvidenceOffMain(dataRoot, userId, caller, {
-        proposalDecisionCheck: { requestId: latest.requestId, proposalId },
-        signal,
+    // Always verify durable decision history in user.sqlite independently of whether reviews/<proposalId>.json exists.
+    const proposalDigest = sha256Digest(bytes);
+    const proof = await readUserEvidenceOffMain(dataRoot, userId, caller, {
+      proposalId,
+      signal,
+    });
+    if (reviewFile.decisions.length !== proof.proposalDecisions.length) {
+      throw new NotebookError('recovery_required');
+    }
+    const ownerScope = { kind: 'user' as const, userId };
+    for (let i = 0; i < proof.proposalDecisions.length; i += 1) {
+      const durable = proof.proposalDecisions[i]!;
+      const fileReview = reviewFile.decisions[i]!;
+      const expectedReviewId = deriveEntityId('kr', {
+        ownerScope,
+        proposalId,
+        requestId: durable.requestId,
       });
-      if (proof.priorProposalDecisions === 0) {
+      if (
+        fileReview.requestId !== durable.requestId ||
+        fileReview.decision !== durable.decision ||
+        fileReview.reviewId !== expectedReviewId ||
+        fileReview.proposalId !== proposalId ||
+        fileReview.ownerScope.userId !== userId ||
+        fileReview.actor.kind !== 'user' ||
+        fileReview.actor.id !== userId ||
+        fileReview.proposalDigest !== proposalDigest ||
+        fileReview.baseRevision !== proposal.baseRevision ||
+        fileReview.candidateRevision !== proposal.candidateRevision
+      ) {
         throw new NotebookError('recovery_required');
       }
-      if (latest.decision === 'accepted') {
-        if (proof.proposalDecisionAdmittedRevision !== proposal.candidateRevision) {
+      if (durable.decision === 'accepted') {
+        if (durable.admittedRevision !== proposal.candidateRevision) {
           throw new NotebookError('recovery_required');
         }
         await verifyPublishedGitRevisionAsync(loaded.notebook, proposal.candidateRevision, {
@@ -1588,13 +1608,14 @@ export function createUserMemoryOperationImplementations(dependencies: {
         });
       }
     }
+    const latest = reviewFile.decisions.at(-1);
     const status: 'pending' | 'accepted' | 'rejected' | 'deferred' = latest
       ? latest.decision
       : 'pending';
     return {
       loaded,
       proposal,
-      proposalDigest: sha256Digest(bytes),
+      proposalDigest,
       status,
       reviews: reviewFile.decisions,
       reviewFilePath,
@@ -2571,35 +2592,19 @@ export function createUserMemoryOperationImplementations(dependencies: {
             const storedReview = selected.reviews.find(
               (r) => r.reviewId === replay.value.responseId
             );
-            if (storedReview && storedReview.decision !== input.decision) {
+            if (
+              !storedReview ||
+              storedReview.decision !== input.decision ||
+              storedReview.requestId !== input.requestId
+            ) {
               throw new NotebookError('recovery_required');
             }
-            const projectedReview =
-              storedReview ??
-              MemoryNotebookReviewSchema.parse({
-                reviewId: replay.value.responseId,
-                proposalId: proposal.id,
-                ownerScope,
-                requestId: input.requestId,
-                decision: input.decision,
-                actor: { kind: 'user', id: userId },
-                proposalDigest: selected.proposalDigest,
-                baseRevision: proposal.baseRevision,
-                candidateRevision: proposal.candidateRevision,
-                changedPageIds: proposal.changes!.map(({ path }) => path.slice(0, -3)),
-                contentDigest: proposal.contentDigest,
-                targetAbsentAtDecision:
-                  proposal.changes!.length === 1
-                    ? selected.baseFiles[proposal.changes![0]!.path] === undefined
-                    : null,
-                decidedAt: new Date(0).toISOString(),
-              });
             return MemoryProposalDecisionResponseSchema.parse({
               proposalId: proposal.id,
-              status: projectedReview.decision,
-              review: projectedReview,
+              status: storedReview.decision,
+              review: storedReview,
               application:
-                projectedReview.decision === 'accepted'
+                storedReview.decision === 'accepted'
                   ? {
                       changedPageIds: proposal.changes!.map(({ path }) => path.slice(0, -3)),
                       contentDigest: proposal.contentDigest,

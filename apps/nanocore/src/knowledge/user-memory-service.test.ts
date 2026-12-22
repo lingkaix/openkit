@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { type ActorRef, allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -12,10 +13,16 @@ import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { CoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  CoreStorageClient,
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import * as fileWorkerClient from '../storage/file-worker-client.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { userMemoryStorageOperations } from '../storage-operations/knowledge.js';
 import {
   addUserDatabase,
   createStorageFixture,
@@ -824,6 +831,204 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     await expect(
       ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, aliceCtx)
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+  });
+
+  it('A3-cut2 (review2-n1-e8d58675e A1): blocks contrary final decisions and refuses invented Review projections when Review file write fails after SQLite commit, including after reopen', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+
+    const basePage = makeUserMemoryPage(aliceId, 'Base2', 'Initial memory two.');
+    const created = await ops['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: null,
+        pageId: 'base2',
+        content: basePage,
+        summary: 'Seed base2 page',
+      },
+      aliceCtx
+    );
+
+    const draftReqId = randomUUID();
+    const ownerScope = { kind: 'user' as const, userId: aliceId };
+    const proposalId = knowledgeProposalId(ownerScope, draftReqId);
+    const proposedBytes = makeUserMemoryPage(aliceId, 'Proposed2', 'Agent suggested preference 2.');
+    const memoryRoot = userMemoryRoot(dataRoot, aliceId);
+    const nb = new KnowledgeNotebook({
+      repositoryPath: join(memoryRoot, 'notebook.git'),
+      selectedRevision: created.notebookRevision,
+    });
+    const candidateRevision = await nb.prepareAsync({
+      baseRevision: created.notebookRevision,
+      changes: { 'proposed2.md': proposedBytes },
+      metadata: {
+        summary: 'Propose second preference page',
+        producer: { kind: 'agent', id: 'memory-agent', responsibleUserId: aliceId },
+        authority: { kind: 'proposal', proposalId },
+        changeRequest: {
+          requestId: draftReqId,
+          inputDigest: sha256(proposedBytes),
+        },
+        sourceReferences: [],
+        externallyInfluenced: false,
+      },
+    });
+    await nb.retainCandidateAsync({ proposalId, candidateRevision });
+    const proposalsDir = join(memoryRoot, 'proposals');
+    mkdirSync(proposalsDir, { recursive: true });
+    writeFileSync(
+      join(proposalsDir, `${proposalId}.md`),
+      [
+        '---',
+        'type: "proposal"',
+        'review_required: true',
+        'created_at: "2026-12-22T00:00:00.000Z"',
+        '---',
+        'Propose second preference page',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    const preview = await ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx);
+
+    // Fail fileWorkerWriteAtomic ONCE when persisting reviews/<proposalId>.json after SQLite commit.
+    const origWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
+    let failedReviewWrite = false;
+    const writeSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
+      .mockImplementation((path, bytes, options) => {
+        if (!failedReviewWrite && path.endsWith(`${proposalId}.json`)) {
+          failedReviewWrite = true;
+          return Promise.reject(
+            new fileWorkerClient.FileWorkerError('io_error', 'Simulated Review file write failure')
+          );
+        }
+        return origWriteAtomic(path, bytes, options);
+      });
+
+    const acceptInput = {
+      proposalId,
+      requestId: randomUUID(),
+      decision: 'accepted' as const,
+      proposalDigest: preview.proposalDigest,
+      baseRevision: preview.baseRevision,
+      candidateRevision: preview.candidateRevision,
+    };
+    await expect(ops['memory.proposal.decide'](acceptInput, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 503,
+    });
+    writeSpy.mockRestore();
+    expect(failedReviewWrite).toBe(true);
+
+    // SQLite committed the acceptance, so memory.read already shows the proposed page.
+    expect((await ops['memory.read']({ pageId: 'proposed2' }, aliceCtx)).page?.content).toContain(
+      'Agent suggested preference 2.'
+    );
+
+    const assertBlockedAfterLostReviewWrite = async (
+      currentOps: ReturnType<typeof createUserMemoryOperationImplementations>
+    ) => {
+      // 1. memory.proposal.read MUST report recovery_required (never pending).
+      await expect(
+        currentOps['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx)
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 503 });
+
+      // 2. Exact retry MUST report recovery_required (never invent 1970-01-01T00:00:00.000Z).
+      await expect(
+        currentOps['memory.proposal.decide'](acceptInput, aliceCtx)
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 503 });
+
+      // 3. Contrary decision with a fresh requestId MUST be refused and NEVER commit rejection.
+      const contraryReqId = randomUUID();
+      await expect(
+        currentOps['memory.proposal.decide'](
+          {
+            ...acceptInput,
+            requestId: contraryReqId,
+            decision: 'rejected',
+          },
+          aliceCtx
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 503 });
+
+      // 4. Direct storage write for a contrary decision MUST be refused by user.sqlite independently of the Review file!
+      const directReqId = randomUUID();
+      await expect(
+        getCoreStorageClient(dataRoot).write(
+          userTarget(dataRoot, aliceId),
+          userMemoryStorageOperations.ops.proposalDecideCommit,
+          {
+            userId: aliceId,
+            caller: aliceCtx.caller,
+            requestId: directReqId,
+            actor: { kind: 'user', id: aliceId },
+            proposalId,
+            responseId: deriveEntityId('kr', {
+              ownerScope,
+              proposalId,
+              requestId: directReqId,
+            }),
+            semanticInput: {
+              proposalId,
+              proposalDigest: preview.proposalDigest,
+              baseRevision: preview.baseRevision,
+              candidateRevision: preview.candidateRevision,
+              decision: 'rejected',
+            },
+            audits: [
+              prepareAuditEvent({
+                workspaceId: null,
+                requestId: directReqId,
+                actor: { kind: 'user', id: aliceId },
+                category: 'knowledge',
+                action: 'knowledge.proposal.decide',
+                resource: `knowledge-proposal:${proposalId}`,
+                outcome: 'succeeded',
+                summary: 'User Memory Proposal rejected.',
+              }),
+            ],
+          }
+        )
+      ).rejects.toMatchObject({ code: 'conflict' });
+
+      // Accepted page remains published and ZERO rejection Audit row was written.
+      expect(
+        (await currentOps['memory.read']({ pageId: 'proposed2' }, aliceCtx)).page?.content
+      ).toContain('Agent suggested preference 2.');
+      const checkDb = new Database(userDbPath(dataRoot, aliceId));
+      try {
+        const rows = checkDb
+          .prepare(
+            `SELECT summary FROM audit_events
+             WHERE workspace_id IS NULL AND action = 'knowledge.proposal.decide' AND resource = ?`
+          )
+          .all(`knowledge-proposal:${proposalId}`) as Array<{ summary: string }>;
+        expect(rows.map((r) => r.summary)).toEqual(['User Memory Proposal accepted.']);
+      } finally {
+        checkDb.close();
+      }
+    };
+
+    // Verify before reopen.
+    await assertBlockedAfterLostReviewWrite(ops);
+
+    // Reopen fresh storage clients and file worker on the same dataRoot and re-verify.
+    fixture.workspace.close();
+    fixture.core.close();
+    await shutdownAllCoreStorageClients();
+    await shutdownFileWorker();
+    const reopenedOps = createUserMemoryOperationImplementations({
+      dataRoot,
+      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    });
+    await assertBlockedAfterLostReviewWrite(reopenedOps);
   });
 
   it('A4 + A5: searches unpinned literal queries in both Latin and non-Latin scripts and keeps Main-loop latency within budget', async () => {
