@@ -1,20 +1,22 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
-import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
   eventually,
-  openWorkers,
   seedWorkers,
-  startTask,
   type WorkerSeed,
-  type WorkerTurn,
-  workerTurn,
 } from '../test-support/outside-host.js';
+import {
+  reportOf as report,
+  restrictTool,
+  runWorker,
+  SUBMIT,
+  useTool as use,
+} from '../test-support/worker-tools.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -27,62 +29,11 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** A Worker that runs until the test ends it, and the files that it has written. */
-async function runningWorker(from = seed) {
-  const { workspaceId, owner } = from.team;
-  const { core, host } = await openWorkers(from);
-  const files = new Map<string, Buffer>();
-  host.exported = (path, turn) =>
-    path.includes('/outputs/')
-      ? (files.get(path.slice(path.indexOf('/outputs/') + '/outputs/'.length)) ?? null)
-      : turn.transcript(path);
-  host.worker = (turn) => turn.start();
-  const task = await startTask(core, workspaceId, owner);
-  const worker = await workerTurn(host, task);
-  const read = async (operation: string, input: object = {}) =>
-    ok(await core.call(operation, { workspaceId, ...input }, owner.session));
-  return { core, host, files, task, worker, owner, read, workspaceId };
-}
+const runningWorker = (from = seed) => runWorker(from);
+const restricted = (toolName: string, effect: 'prohibit' | 'require_approval') =>
+  restrictTool(seed, toolName, effect);
 
-/** What the agent gets: the structured result of the Tool, also when it is a refusal. */
-async function use(
-  worker: WorkerTurn,
-  name: string,
-  input: Record<string, unknown>,
-  protocolId?: string | number
-) {
-  const reply = await worker.tool('openkit-work', name, input, protocolId);
-  accepted(reply);
-  const { content, structuredContent } = JSON.parse(reply.text).result;
-  // An agent that reads only text gets the same facts.
-  expect(JSON.parse(content[0].text)).toEqual(structuredContent);
-  return structuredContent;
-}
-
-/** A seed whose Policy restricts one Tool for the owner of the Workspace. */
-async function restricted(toolName: string, effect: 'prohibit' | 'require_approval') {
-  const { administrator, owner, workspaceId } = seed.team;
-  const dataRoot = await copyRoot(seed.team.dataRoot);
-  await arrangeToolRestriction(dataRoot, administrator.userId, {
-    serverId: 'openkit-work',
-    toolName,
-    effect,
-    workspaceId,
-    userId: owner.userId,
-  });
-  return { ...seed, team: { ...seed.team, dataRoot } };
-}
-
-const report = (worker: WorkerTurn, over: Record<string, unknown> = {}) => ({
-  requestId: 'report',
-  path: `/openkit/sessions/${worker.lineage.launchId}/outputs/report.md`,
-  kind: 'report',
-  title: 'Report',
-  mediaType: 'text/markdown',
-  ...over,
-});
 type Row = Readonly<Record<string, unknown>>;
-const SUBMIT = 'work_artifact_submit';
 
 it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may hand in a file', async () => {
   const { worker } = await runningWorker();

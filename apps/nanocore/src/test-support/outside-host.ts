@@ -289,8 +289,10 @@ export class OutsideHost {
   /** The Turns that Core started on this Host, in their order. */
   readonly turns: WorkerTurn[] = [];
   /** The bytes of one file that the Sandbox still has; the default is the transcript of the Worker. */
-  exported: (path: string, turn: WorkerTurn) => Buffer | null = (path, turn) =>
-    turn.transcript(path);
+  exported: (path: string, turn: WorkerTurn) => Buffer | null | Promise<Buffer | null> = (
+    path,
+    turn
+  ) => turn.transcript(path);
   /** What the Host reports about the files of the Worker; `undefined` keeps the ordinary report, an unchanged empty directory. */
   collected: (mode: 'baseline' | 'capture') => Json | undefined = () => undefined;
   /** The commands that Core gave to the Harness, in their order. */
@@ -574,7 +576,7 @@ export class OutsideHost {
           ? { outcome: 'baseline', head: EMPTY_HEAD }
           : { outcome: 'no_new_head', unstable: false })
       );
-    const bytes = sandbox?.turn ? this.exported(spec.relativePath, sandbox.turn) : null;
+    const bytes = sandbox?.turn ? await this.exported(spec.relativePath, sandbox.turn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
     const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.exportUpload, bytes, {

@@ -213,6 +213,28 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
       })
     ).rejects.toThrow();
 
+    // A repeat that leaves out what the stored call names is a different attribution too.
+    const context = {
+      workspaceId: fixture.workspaceId,
+      authorityActor: { kind: 'user' as const, id: memberId },
+      family: 'llm' as const,
+      operation: 'responses',
+      capabilityId: 'llm.responses',
+      redactionClass: 'metadata-only' as const,
+      itemId: allocateEntityId('it'),
+      requestId: randomUUID(),
+    };
+    const named = await startCapabilityCallOffMain(owner, { context });
+    for (const missing of ['itemId', 'requestId'])
+      await expect(
+        startCapabilityCallOffMain(owner, {
+          callId: named.id,
+          context: { ...context, [missing]: undefined },
+        }),
+        missing
+      ).rejects.toThrow();
+    await finishCapabilityCallOffMain(owner, { callId: named.id, status: 'succeeded' });
+
     await finishCapabilityCall({ workspaceDb: owner, callId: call.id, status: 'succeeded' });
 
     // Conflicting late finish cannot overwrite an already-terminal succeeded call or add a second finish audit.

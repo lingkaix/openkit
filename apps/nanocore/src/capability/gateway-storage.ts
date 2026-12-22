@@ -1052,6 +1052,28 @@ function capabilityAuditSummary(
   );
 }
 
+/**
+ * Whether only the link to a Pending Request, which a Tool call gets after its start, tells this
+ * stored call from a repeat of its start. Any other difference is a conflict.
+ */
+function isLinkedToRequest(
+  tx: StorageReadTx,
+  stored: CapabilityCallRow,
+  context: GatewayCallContext | ServerGatewayCallContext
+): boolean {
+  return (
+    'workspaceId' in context &&
+    context.family === 'mcp' &&
+    context.requestId == null &&
+    context.itemId == null &&
+    tx.get(
+      'SELECT 1 AS held FROM pending_requests WHERE thread_id = ? AND request_item_id = ?',
+      stored.thread_id,
+      stored.item_id
+    ) !== undefined
+  );
+}
+
 /** Starts one durable capability call inside a storage write transaction. */
 export function startCapabilityCallInTx(
   tx: StorageWriteTx,
@@ -1247,8 +1269,7 @@ export function startCapabilityCallInTx(
     if (
       byId &&
       byId.workspace_id === workspaceId &&
-      // The owner of a call may link its request and its Item after the start.
-      (context.requestId == null || byId.request_id === context.requestId) &&
+      (byId.request_id === (context.requestId ?? null) || isLinkedToRequest(tx, byId, context)) &&
       byId.family === context.family &&
       byId.operation === context.operation
     ) {
@@ -1266,7 +1287,7 @@ export function startCapabilityCallInTx(
     stored.capability_id !== protocolCall.capabilityId ||
     stored.thread_id !== protocolCall.threadId ||
     stored.turn_id !== protocolCall.turnId ||
-    (protocolCall.itemId !== null && stored.item_id !== protocolCall.itemId) ||
+    (stored.item_id !== protocolCall.itemId && !isLinkedToRequest(tx, stored, context)) ||
     stored.agent_id !== protocolCall.agentId ||
     stored.launch_id !== protocolCall.launchId ||
     stored.package_snapshot_id !== protocolCall.packageSnapshotId ||

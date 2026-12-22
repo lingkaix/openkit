@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import { Server } from '@modelcontextprotocol/server';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
+  allocateEntityId,
   canonicalJsonText,
   deriveEntityId,
   MAX_ARTIFACT_FILE_BYTES,
@@ -29,6 +30,10 @@ import {
   WorkerControlGatewayError,
 } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import {
+  type PreparedControlPermissionDecision,
+  recordPermissionDecisionOffMain,
+} from '../policy/policy-storage.js';
 import { selectHumanToolConditions } from '../policy/statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
@@ -129,6 +134,17 @@ interface ToolCall {
   readonly toolName: string;
   readonly input: unknown;
 }
+
+/** What the checks before a call decided: who may do what, or how the call ends without an effect. */
+type CallCheck = { readonly policyRevision: string } & (
+  | { readonly refusal: CallEnd }
+  | {
+      readonly refusal?: undefined;
+      readonly worker: CallingWorker;
+      readonly call: CheckedCall;
+      readonly needsApproval: boolean;
+    }
+);
 
 /** The method of the protocol that all these calls use. */
 const TOOL_CALL = 'tools/call';
@@ -412,24 +428,56 @@ export function createWorkerTools(
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
     const tool = tools.get(toolName);
     const server = `mcp.${OPENKIT_WORK_MCP_ID}`;
-    let policyRevision = 'unknown';
-    let checked: { worker: CallingWorker; call: CheckedCall; needsApproval: boolean } | undefined;
-    let refusal: CallEnd | undefined;
-    try {
-      const worker = await authorize();
-      const document = await readPolicy();
-      policyRevision = policyDigest(document);
-      const conditions = toolConditions(worker, document)(toolName);
-      // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
-      if (!tool || conditions.includes('prohibit'))
-        refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
-      else {
+    const check = async (): Promise<CallCheck> => {
+      let policyRevision = 'unknown';
+      try {
+        const worker = await authorize();
+        const document = await readPolicy();
+        policyRevision = policyDigest(document);
+        const conditions = toolConditions(worker, document)(toolName);
+        // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
+        if (!tool || conditions.includes('prohibit')) {
+          const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
+          return { policyRevision, refusal };
+        }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
-        checked = { worker, call: tool(worker, input), needsApproval: conditions.length > 0 };
+        const needsApproval = conditions.length > 0;
+        return { policyRevision, worker, call: tool(worker, input), needsApproval };
+      } catch (error) {
+        return { policyRevision, refusal: endFor(error) };
       }
-    } catch (error) {
-      refusal = endFor(error);
-    }
+    };
+    /** The decision about an approved call, under the identity that its approval gives it. */
+    const decisionOf = (
+      { policyRevision, refusal }: CallCheck,
+      { requestId, responsibleUserId }: NonNullable<typeof approval>,
+      isFirst: boolean
+    ): PreparedControlPermissionDecision => ({
+      decisionId: isFirst
+        ? deriveEntityId('pd', ['pending_execution', requestId])
+        : allocateEntityId('pd'),
+      action: 'tool.use',
+      result: refusal ? 'deny' : 'allow',
+      reasonCode: refusal ? 'mcp_approval_submission_refused' : 'mcp_approval_grant_reauthorized',
+      // One decision settles an approval. A later refusal only names the request.
+      approvalId: isFirst ? requestId : null,
+      auditActor: { kind: 'user', id: responsibleUserId },
+      subjectSummary: { responsibleUserId, agentId },
+      resourceSummary: { serverId: OPENKIT_WORK_MCP_ID, toolName },
+      contextSummary: {
+        capabilityCallId: id,
+        humanApprovalRequestId: requestId,
+        threadId,
+        turnId,
+        packageSnapshotId: environment.snapshotId,
+        ...(refusal ? { upstreamContacted: false, refusalReason: refusal.code } : {}),
+      },
+      enforcementPoint: 'approval.respond',
+      policyEngineVersion: APPROVED_CALL_ENGINE,
+      policySnapshotId: policyRevision,
+      now: new Date().toISOString(),
+    });
+    const first = await check();
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -447,44 +495,26 @@ export function createWorkerTools(
         serviceRef: OPENKIT_WORK_MCP_ID,
         redactionClass: 'metadata-only',
       },
-      ...(approval
-        ? {
-            decision: {
-              decisionId: deriveEntityId('pd', ['pending_execution', approval.requestId]),
-              action: 'tool.use',
-              result: refusal ? 'deny' : 'allow',
-              reasonCode: refusal
-                ? 'mcp_approval_submission_refused'
-                : 'mcp_approval_grant_reauthorized',
-              approvalId: approval.requestId,
-              auditActor: { kind: 'user', id: approval.responsibleUserId },
-              subjectSummary: { responsibleUserId: approval.responsibleUserId, agentId },
-              resourceSummary: { serverId: OPENKIT_WORK_MCP_ID, toolName },
-              contextSummary: {
-                capabilityCallId: id,
-                threadId,
-                turnId,
-                packageSnapshotId: environment.snapshotId,
-                ...(refusal ? { upstreamContacted: false, refusalReason: refusal.code } : {}),
-              },
-              enforcementPoint: 'approval.respond',
-              policyEngineVersion: APPROVED_CALL_ENGINE,
-              policySnapshotId: policyRevision,
-              now: new Date().toISOString(),
-            },
-          }
-        : {}),
+      ...(approval ? { decision: decisionOf(first, approval, true) } : {}),
     });
-    if (!started.inserted) {
-      if (!checked) return refusal ?? unknownOutcome();
-      return repeated(checked.worker, started, checked.call, signal);
-    }
+    if (!started.inserted)
+      return first.refusal ?? repeated(first.worker, started, first.call, signal);
     let used = false;
     const end =
-      refusal ??
+      first.refusal ??
       (await endOf(async () => {
-        if (!checked) return unknownOutcome();
-        const { worker, call, needsApproval } = checked;
+        // What allowed the call can have changed while its start was written.
+        const now = await check();
+        if (now.refusal) {
+          if (approval)
+            await recordPermissionDecisionOffMain(
+              dataRoot,
+              await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+              { ownerScope: 'workspace', workspaceId, decision: decisionOf(now, approval, false) }
+            );
+          return now.refusal;
+        }
+        const { worker, call, needsApproval } = now;
         if (needsApproval && !approval) {
           const result = await requestApproval(worker, { id, toolName, input }, signal);
           return { status: 'denied', code: 'approval_required', result };
