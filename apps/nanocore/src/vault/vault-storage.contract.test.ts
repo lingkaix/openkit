@@ -1383,6 +1383,31 @@ describe('Vault Tier 1 storage contracts', () => {
     });
     expect(plan.status).toBe('active');
 
+    // Repeating the same planId with a different supplied materialVersion refuses 409 vault_plan_conflict.
+    const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    await expect(
+      getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        vaultStorageOperations.ops.planCreate,
+        {
+          planId,
+          grantId,
+          grantOrigin: {
+            scope: 'workspace',
+            id: workspaceId,
+            generation: wsTarget.generation ?? 1,
+          },
+          materialVersion: 2,
+          injectionVisibility: 'gateway-only',
+          expirationBehavior: 'fail-closed',
+          revocationBehavior: 'immediate-revoke',
+          redactionRule: 'no-secret-material',
+          backendCapabilityRequirement: 'gateway',
+          now,
+        }
+      )
+    ).rejects.toMatchObject({ code: 'vault_plan_conflict', status: 409 });
+
     const firstReceipt = await createVaultInjectionReceiptOffMain(dataRoot, {
       receiptId,
       planId,

@@ -16,6 +16,7 @@ import {
   AgentIdSchema,
   canonicalIdentifierName,
   type PolicyBindingV1,
+  type PolicyDelegationV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   PolicyPermissionV1Schema,
@@ -30,7 +31,9 @@ import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
 import { credentialPresets } from '../auth/operation-access.js';
-import type { GoalDomainStatement } from './goal-domains.js';
+
+/** Existing Goal-domain delegation statement shape consumed by Goal/Task access compilation. */
+export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;
 
 /** Exact finite selectors make disclosure containment decidable without a wildcard language. */
 export function policyScopeContains(
