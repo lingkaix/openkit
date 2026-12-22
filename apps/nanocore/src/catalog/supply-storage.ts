@@ -2007,6 +2007,52 @@ function requirePublishedCatalogForReplay(input: {
   return catalog;
 }
 
+function verifyMcpBindingReplay(
+  catalog: ResourceCatalogDocument,
+  input: {
+    readonly mcpId: string;
+    readonly bindingRevision: number;
+    readonly enabled: boolean;
+    readonly allowedTools: readonly string[];
+    readonly timeoutMs: number;
+    readonly schemaPolicy: string;
+    readonly credentialBindings?: readonly unknown[] | undefined;
+    readonly pinnedSchemaSnapshotId?: string | null | undefined;
+  }
+): boolean {
+  const entry = catalog.mcp.entries.find((item) => item.id === input.mcpId);
+  const binding = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
+  const committedBindingRevision = input.bindingRevision + 1;
+  if (!entry || !binding || binding.revision < committedBindingRevision) {
+    return false;
+  }
+  if (binding.revision > committedBindingRevision) {
+    return true;
+  }
+  if (
+    binding.enabled !== input.enabled ||
+    binding.timeoutMs !== input.timeoutMs ||
+    binding.schemaPolicy !== input.schemaPolicy ||
+    sha256CanonicalJson(binding.allowedTools) !== sha256CanonicalJson(input.allowedTools)
+  ) {
+    return false;
+  }
+  if (
+    input.credentialBindings !== undefined &&
+    sha256CanonicalJson(binding.credentialBindings) !==
+      sha256CanonicalJson(input.credentialBindings)
+  ) {
+    return false;
+  }
+  if (
+    input.pinnedSchemaSnapshotId !== undefined &&
+    binding.pinnedSchemaSnapshotId !== input.pinnedSchemaSnapshotId
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function projectSupplyRevisionAudit(
   tx: StorageReadTx,
   input: {
@@ -4086,13 +4132,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           recordedRevision: audit.revision,
           check: 'mcp-binding-project',
         });
-        const entry = catalog.mcp.entries.find((item) => item.id === payload.input.mcpId);
-        const binding = catalog.mcp.bindings.find((item) => item.entryId === payload.input.mcpId);
-        if (
-          !entry ||
-          !binding ||
-          (catalog.revision === audit.revision && binding.enabled !== payload.input.enabled)
-        ) {
+        if (!verifyMcpBindingReplay(catalog, payload.input)) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Supply',
             check: 'mcp-binding-entry-missing',
@@ -4696,9 +4736,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             return Boolean(
               entry &&
                 hasVersion &&
+                entry.binding !== null &&
+                entry.binding.revision >= 1 &&
                 (catalog.revision > recordedRevision ||
                   (entry.currentDigest === payload.input.versionDigest &&
-                    entry.binding?.enabled === true))
+                    entry.binding.enabled === true))
             );
           },
         }),
@@ -5150,9 +5192,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             return Boolean(
               entry &&
                 hasVersion &&
+                entry.binding !== null &&
+                entry.binding.revision >= 1 &&
                 (catalog.revision > recordedRevision ||
                   (entry.currentDigest === payload.input.versionDigest &&
-                    entry.binding?.enabled === true))
+                    entry.binding.enabled === true))
             );
           },
         }),
@@ -5809,17 +5853,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: payload.input.expectedRevision,
           expectedResource: `catalog_mcp:${payload.input.mcpId}`,
           check: 'server-mcp-update-binding-project',
-          verifyCatalog: (catalog, recordedRevision) => {
-            const entry = catalog.mcp.entries.find((item) => item.id === payload.input.mcpId);
-            const binding = catalog.mcp.bindings.find(
-              (item) => item.entryId === payload.input.mcpId
-            );
-            return Boolean(
-              entry &&
-                binding &&
-                (catalog.revision > recordedRevision || binding.enabled === payload.input.enabled)
-            );
-          },
+          verifyCatalog: (catalog) => verifyMcpBindingReplay(catalog, payload.input),
         }),
     },
     handler: (ctx: StorageWriteContext, payload: ServerMcpUpdateBindingPayload) => {

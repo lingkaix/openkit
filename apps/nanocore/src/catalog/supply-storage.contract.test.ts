@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
@@ -25,8 +25,10 @@ import {
   createServerMcpOffMain,
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
+  removeServerMcpOffMain,
   stageConnectorOffMain,
   supplyStorageOperations,
+  updateServerMcpBindingOffMain,
 } from './supply-storage.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -1988,5 +1990,246 @@ describe('Supply storage and composition contract', () => {
     expect(
       await runAs(fixture, adminA, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
     ).toEqual(selected);
+  });
+
+  it('checks target MCP binding revision and supplied fields on replay across both Server and Workspace scopes even when unrelated edits advance catalog.revision (A-PRT-105..106)', async () => {
+    const { fixture, members, ops } = setup(2);
+    const [adminA, adminB] = members as [string, string];
+    const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
+    const callerB = { kind: 'user' as const, userId: adminB, isDeploymentAdministrator: true };
+    const senderA = { actor: { kind: 'user' as const, id: adminA } };
+    const senderB = { actor: { kind: 'user' as const, id: adminB } };
+
+    // 1. Server scope: create entry (catalog rev 1, binding rev 1), update binding to rev 2 (timeout 5137).
+    const createdServer = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'srv-bind-check',
+        displayName: 'Server Binding Check',
+        allowedTools: ['search'],
+        declaration: { kind: 'http', endpoint: 'https://srv-bind.example.test/mcp' },
+      },
+    });
+    expect(createdServer.value.revision).toBe(1);
+    const serverCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
+      kind: 'server',
+    });
+    const serverCatalogRev1 = readFileSync(serverCatalogPath, 'utf8');
+
+    const srvUpdateCmd = {
+      requestId: randomUUID(),
+      mcpId: 'srv-bind-check',
+      expectedRevision: 1,
+      bindingRevision: 1,
+      allowedTools: ['search'],
+      enabled: false,
+      schemaPolicy: 'tracking' as const,
+      timeoutMs: 5137,
+    };
+    const srvUpdated = await updateServerMcpBindingOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: srvUpdateCmd,
+    });
+    expect(srvUpdated.value.revision).toBe(2);
+    const serverCatalogRev2 = readFileSync(serverCatalogPath, 'utf8');
+
+    // Roll back catalog.json to rev 1 -> immediate replay refuses recovery_required.
+    writeFileSync(serverCatalogPath, serverCatalogRev1);
+    await expect(
+      updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Advance catalog.json back to rev 2 via an UNRELATED entry -> binding is still rev 1 (< 2),
+    // so replaying srvUpdateCmd MUST STILL refuse recovery_required without rewriting the catalog.
+    const unrelatedServer = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerB,
+      sender: senderB,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        id: 'srv-unrelated',
+        displayName: 'Unrelated Server Tool',
+        allowedTools: ['ping'],
+        declaration: { kind: 'http', endpoint: 'https://srv-other.example.test/mcp' },
+      },
+    });
+    expect(unrelatedServer.value.revision).toBe(2);
+    const bytesBeforeStaleReplay = readFileSync(serverCatalogPath, 'utf8');
+    await expect(
+      updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(readFileSync(serverCatalogPath, 'utf8')).toBe(bytesBeforeStaleReplay);
+
+    // Same binding revision (2) with contradictory timeoutMs on disk also refuses recovery_required.
+    const contradictedDoc = JSON.parse(serverCatalogRev2) as {
+      mcp: { bindings: Array<{ entryId: string; timeoutMs: number }> };
+    };
+    contradictedDoc.mcp.bindings.find((b) => b.entryId === 'srv-bind-check')!.timeoutMs = 60_000;
+    writeFileSync(serverCatalogPath, `${JSON.stringify(contradictedDoc, null, 2)}\n`);
+    await expect(
+      updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Restore genuine rev 2 -> replay succeeds; then a genuinely newer binding update (rev 3) and
+    // retained removal (rev 4) both keep the earlier rev 2 command replayable without republishing.
+    writeFileSync(serverCatalogPath, serverCatalogRev2);
+    expect(
+      await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).toMatchObject({ replayed: true, value: { revision: 2 } });
+
+    const srvLaterUpdate = await updateServerMcpBindingOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: {
+        ...srvUpdateCmd,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        bindingRevision: 2,
+        timeoutMs: 9123,
+      },
+    });
+    expect(srvLaterUpdate.value.revision).toBe(3);
+    expect(
+      await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).toMatchObject({ replayed: true, value: { revision: 2 } });
+
+    const srvRemoved = await removeServerMcpOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: {
+        requestId: randomUUID(),
+        mcpId: 'srv-bind-check',
+        expectedRevision: 3,
+      },
+    });
+    expect(srvRemoved.value.revision).toBe(4);
+    expect(
+      await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).toMatchObject({ replayed: true, value: { revision: 2 } });
+
+    // 2. Workspace scope: same binding-revision check on catalog.mcp-binding.
+    const createdWs = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.mcp-create'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          id: 'ws-bind-check',
+          displayName: 'Workspace Binding Check',
+          allowedTools: ['search'],
+          declaration: { kind: 'http', endpoint: 'https://ws-bind.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    expect(createdWs.revision).toBe(1);
+    const wsCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
+      kind: 'workspace',
+      workspaceId: fixture.workspaceId,
+    });
+    const wsCatalogRev1 = readFileSync(wsCatalogPath, 'utf8');
+
+    const wsUpdateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: randomUUID(),
+      mcpId: 'ws-bind-check',
+      expectedRevision: 1,
+      bindingRevision: 1,
+      allowedTools: ['search'],
+      enabled: false,
+      schemaPolicy: 'tracking' as const,
+      timeoutMs: 5137,
+    };
+    const wsUpdated = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.mcp-binding'](wsUpdateInput, ctx)
+    );
+    expect(wsUpdated.revision).toBe(2);
+    const wsCatalogRev2 = readFileSync(wsCatalogPath, 'utf8');
+
+    // Restore rev 1 and advance catalog to rev 2 via an unrelated Workspace MCP creation.
+    writeFileSync(wsCatalogPath, wsCatalogRev1);
+    const unrelatedWs = await runAs(fixture, adminB, (ctx) =>
+      ops['catalog.mcp-create'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+          id: 'ws-unrelated',
+          displayName: 'Unrelated Workspace Tool',
+          allowedTools: ['ping'],
+          declaration: { kind: 'http', endpoint: 'https://ws-other.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    expect(unrelatedWs.revision).toBe(2);
+    await expect(
+      runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Restore rev 2 -> later update (rev 3) and removal (rev 4) both allow replay of wsUpdateInput.
+    writeFileSync(wsCatalogPath, wsCatalogRev2);
+    const wsLaterUpdate = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.mcp-binding'](
+        {
+          ...wsUpdateInput,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          bindingRevision: 2,
+          timeoutMs: 9123,
+        },
+        ctx
+      )
+    );
+    expect(wsLaterUpdate.revision).toBe(3);
+    expect(
+      (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
+        .revision
+    ).toBe(2);
+
+    const wsRemoved = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.mcp-remove'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          mcpId: 'ws-bind-check',
+          expectedRevision: 3,
+        },
+        ctx
+      )
+    );
+    expect(wsRemoved.revision).toBe(4);
+    expect(
+      (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
+        .revision
+    ).toBe(2);
   });
 });

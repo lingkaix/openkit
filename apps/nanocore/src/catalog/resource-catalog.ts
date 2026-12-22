@@ -1324,7 +1324,7 @@ export function inspectMcpBindingUpdate(input: {
   if (current.mcp.entries.find((entry) => entry.id === input.entryId)?.availability === 'removed') {
     throw new CatalogNotFoundError('MCP entry was removed.');
   }
-  if (existing && existing.revision !== input.binding.revision) {
+  if ((existing?.revision ?? 0) !== input.binding.revision) {
     throw new CatalogConflictError('MCP binding revision conflict.');
   }
   const packageDataKey =
