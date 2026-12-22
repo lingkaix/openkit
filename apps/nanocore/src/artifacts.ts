@@ -7,6 +7,7 @@ import {
   type CommitArtifactVersionInput,
   type ImportArtifactInput,
   type IntroduceArtifactInput,
+  type OutputArtifactInput,
 } from './artifact-storage-operations.js';
 import { OperationError } from './operation-error.js';
 import type { WorkspaceHistoryScope } from './runtime/work-history.js';
@@ -108,6 +109,17 @@ export async function commitArtifactVersion(
   const { client, target, request, options } = await connectArtifacts(scope, 'write');
   const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
   return (await client.write(target, ops.commit, { ...request, contentRoot, ...input }, options))
+    .value;
+}
+
+/** Stores what a running Assistant Turn produced and shows it in that Turn. Core only. */
+export async function outputArtifact(
+  scope: WorkspaceHistoryScope,
+  input: Omit<OutputArtifactInput, Scoped>
+): Promise<ArtifactVersionRecord['artifact']> {
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
+  const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
+  return (await client.write(target, ops.output, { ...request, contentRoot, ...input }, options))
     .value;
 }
 

@@ -1,0 +1,231 @@
+import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { OperationError } from '../operation-error.js';
+import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
+import { type ConversationMessage, submitConversationTurn } from '../runtime/conversation-turns.js';
+import type { TurnMetadata } from '../runtime/history-records.js';
+import {
+  getTurn,
+  getTurnMetadata,
+  listUnfinishedTurns,
+  type WorkspaceHistoryScope,
+  workspaceHistory,
+} from '../runtime/work-history.js';
+import { endTurn } from '../runtime/work-history-writes.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { redactInternalAgentText } from './redaction.js';
+
+/**
+ * Agents that this process runs itself. Their Turns live only as long as it does; a scheduler or a
+ * Worker recovery must leave them alone.
+ */
+export const ASSISTANT_AGENT_IDS = [
+  'assistant',
+  'administration',
+  'quick-chat',
+  'knowledge-manager',
+  'security-investigation',
+  'goal-coordinator',
+  'goal-orchestrator',
+] as const;
+
+/** One accepted message while its answer is made. */
+export interface AssistantRun {
+  readonly turn: TurnMetadata;
+  /** History of the conversation, on the authority of the person who asked. */
+  readonly history: WorkspaceHistoryScope;
+  /** Aborts when the person stops the Turn, or when the server stops. */
+  readonly signal: AbortSignal;
+}
+
+/** How a run ended: with the text of the answer, or with the reason why there is none. */
+export type AssistantOutcome =
+  | { readonly kind: 'answered'; readonly text: string }
+  | { readonly kind: 'refused'; readonly code: string; readonly explanation: string };
+
+/** What differs between the Assistants. */
+export interface AssistantRole {
+  /** Its name at the start of a sentence that a person reads. */
+  readonly name: string;
+  readonly answer: (run: AssistantRun) => Promise<AssistantOutcome>;
+}
+
+/** The Item that ended an Assistant Turn. */
+export function assistantResultItem(turn: Turn): Item | undefined {
+  const ids = [resultItemId('answer', turn.id), resultItemId('refusal', turn.id)];
+  return turn.items.find((item) => ids.includes(item.id));
+}
+
+function resultItemId(kind: 'answer' | 'refusal', turnId: string): string {
+  return deriveEntityId('it', [`assistant-${kind}`, turnId]);
+}
+
+export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
+
+/**
+ * Runs the Turns whose Agent is Core itself.
+ *
+ * A Turn that was accepted here always ends here: with an answer, with a reason, or, when the
+ * process stopped before that, as interrupted at the next start. The answer and the end of the Turn
+ * are one write. The caller's connection does not matter: the run goes on without it.
+ *
+ * @param shutdown Aborts when the process starts to stop.
+ */
+export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
+  const runs = new Map<string, { readonly stop: AbortController; readonly ended: Promise<void> }>();
+
+  /** Ends a Turn, unless something else did it first. */
+  async function end(
+    turn: TurnMetadata,
+    name: string,
+    outcome: AssistantOutcome,
+    status: 'failed' | 'interrupted'
+  ): Promise<void> {
+    const history = workspaceHistory(dataRoot, workspaceOf(turn), CORE_CALLER);
+    const at = new Date().toISOString();
+    const base = {
+      owner: turn.owner,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      status: 'completed',
+      createdAt: at,
+      completedAt: at,
+    } as const;
+    try {
+      if (outcome.kind === 'answered') {
+        const answer: Item = {
+          ...base,
+          id: resultItemId('answer', turn.id),
+          type: 'assistant-message',
+          ingress: 'provider',
+          text: redactInternalAgentText(outcome.text),
+        };
+        await endTurn(history, turn.id, { outcome: 'completed', completedAt: at, items: [answer] });
+        return;
+      }
+      const { code, explanation } = outcome;
+      const refusal: Item = {
+        ...base,
+        id: resultItemId('refusal', turn.id),
+        type: 'status',
+        ingress: 'core',
+        level: 'warning',
+        title: `${name} request did not complete`,
+        summary: explanation,
+      };
+      await endTurn(history, turn.id, {
+        outcome: status,
+        completedAt: at,
+        error: { code, message: explanation },
+        items: [refusal],
+      });
+    } catch (error) {
+      if (isEnded(await getTurnMetadata(history, turn.id))) return;
+      throw error;
+    }
+  }
+
+  async function run(role: AssistantRole, input: Omit<AssistantRun, 'signal'>, stop: AbortSignal) {
+    let outcome: AssistantOutcome;
+    try {
+      outcome = await role.answer({ ...input, signal: AbortSignal.any([stop, shutdown]) });
+    } catch (error) {
+      logRedactedErrorCause('assistant_turn_failed', error);
+      outcome = {
+        kind: 'refused',
+        code: 'internal_agent_failed',
+        explanation: `${role.name} could not settle the current bounded run.`,
+      };
+    }
+    const stopped = stop.aborted
+      ? `${role.name} was explicitly interrupted.`
+      : shutdown.aborted
+        ? `${role.name} was interrupted because the server stopped.`
+        : null;
+    // A stop that arrives after the answer was complete still counts: nothing was published yet.
+    await (stopped
+      ? end(
+          input.turn,
+          role.name,
+          { kind: 'refused', code: 'internal_agent_aborted', explanation: stopped },
+          'interrupted'
+        )
+      : end(input.turn, role.name, outcome, 'failed'));
+  }
+
+  return {
+    /**
+     * Accepts a message, waits for its answer, and returns the ended Turn as the person sees it.
+     *
+     * A repeat of the same request waits for the same Turn and never asks a model again.
+     *
+     * @throws OperationError `recovery_required` when the Turn did not end and nothing runs it.
+     */
+    submit: async (
+      history: WorkspaceHistoryScope,
+      message: ConversationMessage,
+      role: AssistantRole
+    ): Promise<Turn> => {
+      const { turn, replayed } = await submitConversationTurn(history, message);
+      if (!replayed) {
+        // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
+        const stop = new AbortController();
+        const ended = run(role, { turn, history }, stop.signal).finally(() => runs.delete(turn.id));
+        runs.set(turn.id, { stop, ended });
+      }
+      const turnId = conversationTurnId(message);
+      // A failure to end the Turn shows in the stored Turn, which is read next.
+      await runs.get(turnId)?.ended.catch((error) => {
+        logRedactedErrorCause('assistant_turn_not_ended', error);
+      });
+      const result = await getTurn(history, turnId);
+      if (!isEnded(result))
+        throw new OperationError(
+          'recovery_required',
+          'The Turn of this message did not end. Inspect it before a new request.',
+          409
+        );
+      return result;
+    },
+    /** Stops a Turn that runs here and waits for its end. Returns false for any other Turn. */
+    interrupt: async (turnId: string): Promise<boolean> => {
+      const live = runs.get(turnId);
+      if (!live) return false;
+      live.stop.abort();
+      await live.ended;
+      return true;
+    },
+    /** Ends the Turns that an earlier process left. Their answers are lost; no model is asked again. */
+    recover: async (): Promise<void> => {
+      for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
+        const history = workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER);
+        for (const turn of await listUnfinishedTurns(history, ASSISTANT_AGENT_IDS)) {
+          await end(
+            turn,
+            'Assistant',
+            {
+              kind: 'refused',
+              code: 'internal_agent_aborted',
+              explanation: 'The server stopped before this request had its answer.',
+            },
+            'interrupted'
+          );
+        }
+      }
+    },
+    /** Waits until every run has ended. `shutdown` has asked them to. */
+    stop: async (): Promise<void> => {
+      await Promise.allSettled([...runs.values()].map(({ ended }) => ended));
+    },
+  };
+}
+
+function workspaceOf({ owner }: TurnMetadata): string {
+  if (owner.kind !== 'workspace') throw new Error('An Assistant Turn belongs to a Workspace.');
+  return owner.workspaceId;
+}
+
+function isEnded({ status }: TurnMetadata): boolean {
+  return status === 'completed' || status === 'failed' || status === 'interrupted';
+}

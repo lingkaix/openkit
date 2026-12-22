@@ -24,6 +24,7 @@ import {
   listTurnEvents,
   listTurnItems,
   listTurnRows,
+  listUnfinishedTurnRows,
   type RetainedTurnEvent,
   readActiveTurnRow,
   readItemEntry,
@@ -39,6 +40,10 @@ import { mayReadThreadItem } from './reference-audience.js';
 export interface HistoryRequest {
   readonly owner: ContentOwner;
   readonly caller: StorageCaller;
+}
+
+interface UnfinishedTurnsRequest extends HistoryRequest {
+  readonly agentIds: readonly string[];
 }
 
 /** Threads or Turns on one metadata page. */
@@ -293,6 +298,21 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       readVisibleThread(ctx.tx, input, input.threadId)
         ? (readActiveTurnRow(ctx.tx, input.owner, input.threadId)?.turn ?? null)
         : null,
+  },
+  unfinishedTurns: {
+    ...shared,
+    op: 'history.turn.unfinished',
+    authorize: (_ctx: StorageReadContext, input: UnfinishedTurnsRequest) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: input.caller }
+        : { allowed: false as const, refusal: 'forbidden' as const },
+    validateInput: (payload: unknown): UnfinishedTurnsRequest => ({
+      ...parseHistoryRequest(payload),
+      agentIds: requireTexts(payload, 'agentIds'),
+    }),
+    validateOutput: (value: unknown) => value as readonly TurnMetadata[],
+    handler: (ctx: StorageReadContext, input: UnfinishedTurnsRequest): readonly TurnMetadata[] =>
+      listUnfinishedTurnRows(ctx.tx, input.owner, input.agentIds).map((row) => row.turn),
   },
   turnList: {
     ...shared,

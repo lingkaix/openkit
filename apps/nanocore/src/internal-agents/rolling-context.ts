@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { Item } from '@openkit/protocol';
-import { compareCodeUnits, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
-import type { FsStore } from '../lib/store.js';
+import type { Item, Thread, Turn } from '@openkit/protocol';
+import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import type { PiAiFailure } from '../llm/pi-ai-failure.js';
-import {
-  contextIsExternallyInfluenced,
-  receiveContextInfluence,
-} from '../security/context-influence.js';
+import type { TurnMetadata } from '../runtime/history-records.js';
+import { getThread, listThreadTurns, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { recordTurn } from '../runtime/work-history-writes.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { threadSegmentHistory } from '../storage/thread-segmentation.js';
 import { assertInternalAgentContextFits } from './gateway-provider.js';
 import {
   type AgentMessage,
@@ -19,46 +20,49 @@ import {
 } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 
-type Turn = ReturnType<FsStore['getTurnById']>;
 type Summary = Extract<Item, { type: 'context-summary' }>;
+type SourceRange = Pick<Summary['sourceRange'], 'firstItemId' | 'lastItemId' | 'sourceDigest'>;
 
-/** Inputs of the shared assembler; the existing role owns admission, source authority and Provider dispatch. */
+/** The largest summary that a model may write. */
+const SUMMARY_LIMIT_BYTES = 65_536;
+
+/** What one run needs to build the messages that its model sees. */
 export interface InternalAgentContextInput {
-  readonly store: FsStore;
-  readonly turn: Turn;
+  /** History as the person of this run may read it. */
+  readonly history: WorkspaceHistoryScope;
+  /** The running Turn. It is the only unfinished one of its Thread. */
+  readonly turn: TurnMetadata;
   readonly systemPrompt: string;
-  /** Existing admitted resource/configuration facts, without credentials or provider-private state. */
+  /** Admitted facts about resources and configuration, without credentials. */
   readonly environmentFacts?: unknown;
   readonly tools: readonly AgentTool[];
   readonly model: InternalAgentLogicalModel;
-  /** Selected role profile; omission retains that no profile was selected. */
   readonly profileId?: string | null;
   readonly bounds: {
     readonly context: number | null | undefined;
     readonly output: number | null | undefined;
   };
   readonly requiredMessages: readonly AgentMessage[];
-  /** Fixed admitted resource metadata stays before historical context on every dispatch. */
+  /** Fixed messages that stay before the history on every call. */
   readonly prefixMessages?: readonly AgentMessage[];
   readonly limits: InternalAgentLoopInput['limits'];
   readonly signal: AbortSignal;
-  readonly assertCurrent: () => void;
-  /** Prepares off-Main evidence inputs immediately before synchronous evidence verification. */
-  readonly prepareEvidence?:
-    | ((items: readonly Item[], signal: AbortSignal) => Promise<void>)
+  /** Throws when the person may not continue this run. It reads current facts each time. */
+  readonly assertCurrent: () => Promise<void>;
+  /** Checks what these Items were based on, and answers with a digest of that evidence. */
+  readonly readEvidence?:
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<string>)
     | undefined;
-  /** Verifies current dependent sources and returns the sorted canonical retrieval-evidence inventory digest. */
-  readonly readEvidence: (items: readonly Item[]) => string;
   readonly callProvider: InternalAgentProviderCall;
 }
 
-/** A transient admitted window; all durable truth remains in the existing Items and effect owners. */
+/** The messages of one run and what is left of its limits. */
 export interface InternalAgentContext {
   readonly messages: readonly AgentMessage[];
   readonly limits: InternalAgentLoopInput['limits'];
   readonly signal: AbortSignal;
-  readonly assertCurrent: () => void;
-  readonly assertCurrentAsync: () => Promise<void>;
+  /** Checks deadline, authority and evidence again, before each call and before the answer. */
+  readonly assertCurrent: () => Promise<void>;
 }
 
 /** Hashes a normalized known canonical representation without allocating a record identity. */
@@ -66,64 +70,71 @@ export function internalContextDigest(value: unknown): string {
   return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 }
 
-/** Derives stable Thread history using Turn order and the canonical first-seen per-Turn Item sequence. */
-export function internalContextItems(
-  store: Pick<FsStore, 'listThreadTurns' | 'getThreadSegmentHistory'>,
-  turn: Turn
-): Item[] {
-  return store
-    .getThreadSegmentHistory(workspaceIdForOwner(turn.owner), turn.threadId)
-    .flatMap((thread) =>
-      store
-        .listThreadTurns(workspaceIdForOwner(turn.owner), thread.id)
-        .filter((candidate) => candidate.id !== turn.id)
-        .sort(
-          (left, right) =>
-            compareCodeUnits(left.startedAt ?? '', right.startedAt ?? '') ||
-            compare(left.id, right.id)
-        )
-    )
-    .flatMap((candidate) =>
-      candidate.items.filter(
-        (item) =>
-          item.type !== 'reasoning' &&
-          item.type !== 'context-summary' &&
-          ((item.type !== 'assistant-message' && item.type !== 'user-message') ||
-            item.status === 'completed')
-      )
+/** Reads the Turns of a conversation, with the earlier segments that it continues, oldest first. */
+export async function readConversationTurns(
+  history: WorkspaceHistoryScope,
+  threadId: string
+): Promise<Turn[]> {
+  const threads = new Map<string, Thread>();
+  let next: string | null | undefined = threadId;
+  while (next && !threads.has(next)) {
+    const thread: Thread = await getThread(history, next);
+    threads.set(thread.id, thread);
+    next = thread.segment ? thread.parentThreadId : null;
+  }
+  const chain = threadSegmentHistory((id) => {
+    const thread = threads.get(id);
+    if (!thread) throw new Error('recovery_required: unresolved Thread segment');
+    return thread;
+  }, threads.get(threadId) as Thread);
+  const turns: Turn[] = [];
+  for (const { id } of chain) turns.push(...(await listThreadTurns(history, id)));
+  return turns;
+}
+
+/** The Items of a conversation that a model may be shown again, in order. */
+export function internalContextItems(turns: readonly Turn[], runningTurnId?: string): Item[] {
+  return turns
+    .filter((turn) => turn.id !== runningTurnId)
+    .flatMap(({ items }) => items)
+    .filter(
+      (item) =>
+        item.type !== 'reasoning' &&
+        item.type !== 'context-summary' &&
+        ((item.type !== 'assistant-message' && item.type !== 'user-message') ||
+          item.status === 'completed')
     );
 }
 
 /**
- * Resolves an exact retained range using its canonical summary's continuity boundary.
+ * Finds the Items that a summary covers.
  *
- * Valid rolling proofs keep their existing interpretation. A matching compaction summary selects only its producing Turn's complete pre-summary Items. The caller still verifies the returned source digest and current audience; the summary supplies no read authority. Import may pass the strategy already retained on the summary it is verifying.
+ * A rolling summary covers whole earlier Turns. A compaction summary covers what its own Turn had
+ * done before it. The caller still compares the digest and checks who may read the result.
  */
 export function internalContextRange(
-  store: Pick<FsStore, 'listThreadTurns' | 'getTurnById' | 'getThreadSegmentHistory'>,
-  query: Turn,
-  range: Pick<Summary['sourceRange'], 'firstItemId' | 'lastItemId' | 'sourceDigest'> & {
-    readonly threadId: string;
-  },
-  strategy?: Summary['strategy']
+  turns: readonly Turn[],
+  range: SourceRange,
+  options: { readonly runningTurnId?: string; readonly strategy?: Summary['strategy'] } = {}
 ): { readonly items: Item[]; readonly strategy: Summary['strategy'] } {
-  const select = (history: readonly Item[]): Item[] | undefined => {
-    const first = history.findIndex((item) => item.id === range.firstItemId);
-    const last = history.findIndex((item) => item.id === range.lastItemId);
-    return first < 0 || last < first ? undefined : history.slice(first, last + 1);
+  const { runningTurnId, strategy } = options;
+  const select = (items: readonly Item[]): Item[] | undefined => {
+    const first = items.findIndex((item) => item.id === range.firstItemId);
+    const last = items.findIndex((item) => item.id === range.lastItemId);
+    return first < 0 || last < first ? undefined : items.slice(first, last + 1);
   };
-  const rolling = select(internalContextItems(store, { ...query, threadId: range.threadId }));
+  const rolling = select(internalContextItems(turns, runningTurnId));
   if (
     strategy === 'rolling' ||
     (strategy === undefined &&
       rolling &&
-      internalContextSourceDigest(store, rolling) === range.sourceDigest)
+      internalContextSourceDigest(turns, rolling) === range.sourceDigest)
   ) {
     if (!rolling) throw capacity();
     return { items: rolling, strategy: 'rolling' };
   }
-  for (const turn of store.listThreadTurns(workspaceIdForOwner(query.owner), range.threadId)) {
-    for (const [index, summary] of turn.items.entries()) {
+  for (const { items: all } of turns) {
+    for (const [index, summary] of all.entries()) {
       if (
         summary.type !== 'context-summary' ||
         summary.strategy !== 'compaction' ||
@@ -132,7 +143,7 @@ export function internalContextRange(
       )
         continue;
       const items = select(
-        turn.items
+        all
           .slice(0, index)
           .filter(
             (item) =>
@@ -151,26 +162,17 @@ export function internalContextRange(
   return { items: rolling, strategy: 'rolling' };
 }
 
-/** Binds canonical Items and current rolling outcomes; each synchronous invocation reads each source Turn once. */
+/** Identifies the exact Items of a range, and for a rolling one how each of their Turns ended. */
 export function internalContextSourceDigest(
-  store: Pick<FsStore, 'getTurnById'>,
+  turns: readonly Pick<Turn, 'id' | 'status' | 'error'>[],
   items: readonly Item[],
   strategy: Summary['strategy'] = 'rolling'
 ): string {
   if (strategy === 'compaction') return internalContextDigest({ version: 1, sources: items });
-  // Reuse only within this assembly; every later authority check reads current owners again.
-  const outcomes = new Map<string, Pick<Turn, 'status' | 'error'>>();
+  const outcomes = new Map(turns.map(({ id, status, error }) => [id, { status, error }]));
   return internalContextDigest({
     version: 1,
-    sources: items.map((item) => {
-      let turnOutcome = outcomes.get(item.turnId);
-      if (!turnOutcome) {
-        const { status, error } = store.getTurnById(item.turnId);
-        turnOutcome = { status, error };
-        outcomes.set(item.turnId, turnOutcome);
-      }
-      return { item, turnOutcome };
-    }),
+    sources: items.map((item) => ({ item, turnOutcome: outcomes.get(item.turnId) })),
   });
 }
 
@@ -192,180 +194,65 @@ export function internalContextMessage(item: Item): AgentMessage {
     : { role: 'user', content: [{ type: 'text', text }] };
 }
 
-/** Keeps canonical failure and interruption outcomes beside their exact source Items. */
+/** Shows Items to a model, and beside them how a Turn ended that did not simply complete. */
 function contextMessages(
-  store: Pick<FsStore, 'getTurnById'>,
+  outcomes: ReadonlyMap<string, Turn>,
   items: readonly Item[]
 ): AgentMessage[] {
   const observedTurns = new Set<string>();
   return items.flatMap((item) => {
     const messages = [internalContextMessage(item)];
-    const turn = store.getTurnById(item.turnId);
-    if (!observedTurns.has(turn.id) && (turn.status !== 'completed' || turn.error)) {
-      messages.push({
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `<retained_turn_outcome>${redactInternalAgentText(JSON.stringify({ turnId: turn.id, status: turn.status, error: turn.error }))}</retained_turn_outcome>`,
-          },
-        ],
-      });
+    const turn = outcomes.get(item.turnId);
+    if (turn && !observedTurns.has(turn.id) && (turn.status !== 'completed' || turn.error)) {
+      messages.push(
+        userMessage(
+          `<retained_turn_outcome>${redactInternalAgentText(JSON.stringify({ turnId: turn.id, status: turn.status, error: turn.error }))}</retained_turn_outcome>`
+        )
+      );
     }
-    observedTurns.add(turn.id);
+    observedTurns.add(item.turnId);
     return messages;
   });
 }
 
+function userMessage(text: string): AgentMessage {
+  return { role: 'user', content: [{ type: 'text', text }] };
+}
+
+/** Digest of the evidence of a run whose Tools leave none behind. */
+const NO_EVIDENCE = internalContextDigest({ version: 1, entries: [] });
+
 /**
- * Reconstructs one bounded internal-role window from canonical history and verified summary Items.
+ * Builds the messages of one run from the history of its conversation.
  *
- * Capacity pressure may require several whole-prefix summary batches for retained unbounded history. Each batch uses the caller's ordinary Provider, fixed environment and remaining run budget. Only complete source-verified output becomes an Item; failures do not advance that batch. No Tool closure executes during summary production.
+ * Ended Turns never change, so the history is read once. When it does not fit, the model first
+ * writes summaries of whole earlier parts, with this run's own budget and without Tools. Each
+ * summary is stored as an Item, and later runs use it as long as what it covers is still the same.
  *
- * @param input Existing role owner, physical fitting bounds and exact fresh required input.
- * @returns Window, remaining fuses and a current-source publication guard for the ordinary loop.
- * @throws InternalAgentProviderError for unsafe capacity, invalid summary output or deadline exhaustion; original source and Provider failures otherwise remain visible.
+ * @throws InternalAgentProviderError when the history cannot fit, a summary is not usable, or the
+ * deadline passes. Other failures come from the person's authority, the evidence or the provider.
  */
 export async function prepareInternalAgentContext(
   input: InternalAgentContextInput
 ): Promise<InternalAgentContext> {
-  if (
-    ![
-      'quick-chat',
-      'assistant',
-      'administration',
-      'security-investigation',
-      'knowledge-manager',
-      'goal-coordinator',
-      'goal-orchestrator',
-    ].includes(input.turn.agentId ?? '')
-  )
-    throw capacity();
+  const { history, turn, systemPrompt, tools, model, limits } = input;
   const startedAt = Date.now();
-  const deadline = AbortSignal.timeout(input.limits.deadlineMs);
+  const deadline = AbortSignal.timeout(limits.deadlineMs);
   const signal = AbortSignal.any([input.signal, deadline]);
-  // Pin the rolling admission and initial run metadata before summary or answer inference.
-  assertInternalAgentContextFits(
-    { systemPrompt: input.systemPrompt, messages: [], tools: input.tools },
-    input.bounds.context ?? undefined,
-    input.bounds.output ?? undefined
-  );
-  const assertCurrentAuthority = () => {
-    try {
-      input.assertCurrent();
-    } catch {
-      throw internalContextSourceUnavailable('assertCurrent');
-    }
-  };
-  assertCurrentAuthority();
-  const currentTurn = input.store.getTurnById(input.turn.id);
-  const execution = {
-    ...currentTurn.internalExecution,
-    profileId:
-      currentTurn.internalExecution?.profileId !== undefined
-        ? currentTurn.internalExecution.profileId
-        : (input.profileId ?? null),
-    limits: currentTurn.internalExecution?.limits ?? input.limits,
-    roleId: currentTurn.agentId!,
-    logicalModelId: input.model.logicalModelId,
-    contextStrategy: 'rolling' as const,
-    threshold: input.bounds.context! - (input.bounds.output ?? 0),
-  };
-  if (
-    currentTurn.internalExecution &&
-    (currentTurn.internalExecution.roleId !== execution.roleId ||
-      currentTurn.internalExecution.logicalModelId !== execution.logicalModelId ||
-      currentTurn.internalExecution.contextStrategy !== execution.contextStrategy ||
-      currentTurn.internalExecution.threshold !== execution.threshold)
-  )
-    throw capacity();
-  if (
-    !currentTurn.internalExecution ||
-    currentTurn.internalExecution.profileId === undefined ||
-    currentTurn.internalExecution.limits === undefined
-  )
-    await input.store.updateTurn(input.turn.id, { internalExecution: execution });
-  const environmentDigest = internalContextDigest({
-    version: 1,
-    strategy: 'rolling',
-    systemPrompt: input.systemPrompt,
-    tools: input.tools.map(({ name, description, inputSchema }) => ({
-      name,
-      description,
-      inputSchema,
-    })),
-    model: input.model,
-    environmentFacts: input.environmentFacts,
-  });
-  const items = structuredClone(internalContextItems(input.store, input.turn));
-  // Summaries and later segments inherit the actual source context even when their own ingress is Core.
-  if (items.some((item) => contextIsExternallyInfluenced(input.store.getTurnById(item.turnId))))
-    await receiveContextInfluence(
-      { store: input.store, outputThreadId: input.turn.threadId, outputTurnId: input.turn.id },
-      { externallyInfluenced: true }
+  const deadlineError = () =>
+    new InternalAgentProviderError(
+      'internal_agent_context_deadline',
+      'Internal Agent deadline elapsed.'
     );
-  const sourceDigest = (sources: readonly Item[]) =>
-    internalContextSourceDigest(input.store, sources);
-  const originalSourceDigest = sourceDigest(items);
-  const readEvidence = (sources: readonly Item[]) => {
-    try {
-      return input.readEvidence(sources);
-    } catch (error) {
-      if (
-        error instanceof InternalAgentProviderError &&
-        error.code === 'internal_agent_context_source_unavailable'
-      )
-        throw error;
-      throw internalContextSourceUnavailable('readInternalContextEvidence');
-    }
-  };
-  const prepareEvidence = async (sources: readonly Item[]) => {
-    if (input.prepareEvidence) await input.prepareEvidence(sources, signal);
-  };
-  const assertDeadline = () => {
-    if (signal.aborted || Date.now() - startedAt >= input.limits.deadlineMs) {
-      if (input.signal.aborted) throw input.signal.reason;
-      throw new InternalAgentProviderError(
-        'internal_agent_context_deadline',
-        'Internal Agent deadline elapsed.'
-      );
-    }
-  };
-  assertDeadline();
-  assertCurrentAuthority();
-  await prepareEvidence(items);
-  assertDeadline();
-  assertCurrentAuthority();
-  if (sourceDigest(internalContextItems(input.store, input.turn)) !== originalSourceDigest)
-    throw internalContextSourceUnavailable('internalContextSourceDigest');
-  const originalEvidenceDigest = readEvidence(items);
-  assertDeadline();
-  const assertCurrent = () => {
-    assertDeadline();
-    assertCurrentAuthority();
-    const current = internalContextItems(input.store, input.turn);
-    if (sourceDigest(current) !== originalSourceDigest)
-      throw internalContextSourceUnavailable('internalContextSourceDigest');
-    if (readEvidence(current) !== originalEvidenceDigest)
-      throw internalContextSourceUnavailable('readInternalContextEvidence');
-    assertDeadline();
-  };
-  const assertCurrentAsync = async () => {
-    assertDeadline();
-    assertCurrentAuthority();
-    const current = internalContextItems(input.store, input.turn);
-    if (sourceDigest(current) !== originalSourceDigest)
-      throw internalContextSourceUnavailable('internalContextSourceDigest');
-    await prepareEvidence(current);
-    assertCurrent();
-  };
+  const assertFits = (messages: readonly AgentMessage[]) =>
+    assertInternalAgentContextFits(
+      { systemPrompt, messages, tools },
+      input.bounds.context ?? undefined,
+      input.bounds.output ?? undefined
+    );
   const fits = (messages: readonly AgentMessage[]) => {
     try {
-      assertInternalAgentContextFits(
-        { systemPrompt: input.systemPrompt, messages, tools: input.tools },
-        input.bounds.context ?? undefined,
-        input.bounds.output ?? undefined
-      );
+      assertFits(messages);
       return true;
     } catch (error) {
       if (
@@ -376,99 +263,131 @@ export async function prepareInternalAgentContext(
       throw error;
     }
   };
-  const allSummaries = input.store
-    .getThreadSegmentHistory(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
-    .flatMap((thread) =>
-      input.store.listThreadItems(workspaceIdForOwner(input.turn.owner), thread.id)
-    )
-    .filter((item): item is Summary => item.type === 'context-summary');
-  const summaries = new Map(allSummaries.map((item) => [item.id, item]));
-  const validSummary = (summary: Summary, seen = new Set<string>()): boolean => {
-    if (seen.has(summary.id)) return false;
-    seen.add(summary.id);
-    const producer = input.store.getTurnById(summary.turnId);
-    const range = items.slice(0, summary.sourceRange.itemCount);
+  assertFits([]);
+
+  const turns = await readConversationTurns(history, turn.threadId);
+  const byId = new Map(turns.map((earlier) => [earlier.id, earlier]));
+  const items = internalContextItems(turns, turn.id);
+  const evidenceOf = async (sources: readonly Item[]) =>
+    (await input.readEvidence?.(sources, signal)) ?? NO_EVIDENCE;
+  const evidence = await evidenceOf(items);
+  const assertCurrent = async () => {
+    if (input.signal.aborted) throw input.signal.reason;
+    if (deadline.aborted) throw deadlineError();
+    await input.assertCurrent();
+    if ((await evidenceOf(items)) !== evidence)
+      throw internalContextSourceUnavailable('readInternalContextEvidence');
+  };
+  await assertCurrent();
+
+  const internalExecution = {
+    profileId: input.profileId ?? null,
+    limits,
+    roleId: turn.agentId ?? '',
+    logicalModelId: model.logicalModelId,
+    contextStrategy: 'rolling' as const,
+    threshold: (input.bounds.context ?? 0) - (input.bounds.output ?? 0),
+  };
+  const core = { ...history, caller: CORE_CALLER };
+  await recordTurn(core, turn.id, {
+    facts: {
+      internalExecution,
+      // A run that reads external content passes that on, also through its summaries.
+      ...(items.some((item) => contextIsExternallyInfluenced(byId.get(item.turnId) ?? {}))
+        ? { externallyInfluenced: true }
+        : {}),
+    },
+  });
+
+  const environmentDigest = internalContextDigest({
+    version: 1,
+    strategy: 'rolling',
+    systemPrompt,
+    tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+    model,
+    environmentFacts: input.environmentFacts,
+  });
+  const summaries = new Map(
+    turns
+      .flatMap((earlier) => earlier.items)
+      .filter((item): item is Summary => item.type === 'context-summary')
+      .map((item) => [item.id, item])
+  );
+  /** Whether a summary was written for this same work, and what it covers is unchanged. */
+  const isValid = async (summary: Summary): Promise<boolean> => {
+    const { sourceRange, previousSummary } = summary;
+    const range = items.slice(0, sourceRange.itemCount);
     if (
       summary.strategy !== 'rolling' ||
-      summary.logicalModelId !== input.model.logicalModelId ||
-      producer.agentId !== input.turn.agentId ||
+      summary.logicalModelId !== model.logicalModelId ||
+      byId.get(summary.turnId)?.agentId !== turn.agentId ||
       summary.environmentDigest !== environmentDigest ||
-      range.length !== summary.sourceRange.itemCount ||
-      range[0]?.id !== summary.sourceRange.firstItemId ||
-      range.at(-1)?.id !== summary.sourceRange.lastItemId ||
-      sourceDigest(range) !== summary.sourceRange.sourceDigest ||
-      input.readEvidence(range) !== summary.sourceRange.evidenceDigest
+      range.length !== sourceRange.itemCount ||
+      range[0]?.id !== sourceRange.firstItemId ||
+      range.at(-1)?.id !== sourceRange.lastItemId ||
+      internalContextSourceDigest(turns, range) !== sourceRange.sourceDigest ||
+      (await evidenceOf(range)) !== sourceRange.evidenceDigest
     )
       return false;
-    if (summary.previousSummary) {
-      const previous = summaries.get(summary.previousSummary.itemId);
-      if (
-        !previous ||
-        internalContextDigest(previous) !== summary.previousSummary.digest ||
-        previous.sourceRange.itemCount >= summary.sourceRange.itemCount ||
-        !validSummary(previous, seen)
-      )
-        return false;
-    }
-    return true;
+    if (!previousSummary) return true;
+    const previous = summaries.get(previousSummary.itemId);
+    return (
+      previous !== undefined &&
+      internalContextDigest(previous) === previousSummary.digest &&
+      // Each earlier summary covers less, so this ends.
+      previous.sourceRange.itemCount < sourceRange.itemCount &&
+      (await isValid(previous))
+    );
   };
+
   let summary: Summary | undefined;
   let boundary = 0;
   let usedModelTurns = 0;
-  const assemble = () => [
-    ...(input.prefixMessages ?? []),
+  const prefix = input.prefixMessages ?? [];
+  const covered = (end?: number) => [
     ...(summary ? [internalContextSummaryMessage(summary)] : []),
-    ...contextMessages(input.store, items.slice(boundary)),
-    ...input.requiredMessages,
+    ...contextMessages(byId, items.slice(boundary, end)),
   ];
+  const assemble = () => [...prefix, ...covered(), ...input.requiredMessages];
   if (!fits(assemble())) {
-    summary = allSummaries.sort(
+    const newest = [...summaries.values()].sort(
       (left, right) =>
         right.sourceRange.itemCount - left.sourceRange.itemCount ||
         compareCodeUnits(right.createdAt, left.createdAt) ||
-        compare(right.id, left.id)
-    )[0];
-    if (summary) {
-      try {
-        if (!validSummary(summary)) throw capacity();
-      } catch {
-        throw capacity();
-      }
-      boundary = summary.sourceRange.itemCount;
+        compareCodeUnits(right.id, left.id)
+    );
+    // An unusable summary only costs the work to write a new one.
+    for (const candidate of newest) {
+      if (!(await isValid(candidate))) continue;
+      summary = candidate;
+      boundary = candidate.sourceRange.itemCount;
+      break;
     }
   }
   while (!fits(assemble())) {
-    await assertCurrentAsync();
     if (
-      usedModelTurns >= input.limits.maxModelTurns - 1 ||
+      usedModelTurns >= limits.maxModelTurns - 1 ||
       boundary >= items.length ||
       !fits([
-        ...(input.prefixMessages ?? []),
+        ...prefix,
         { role: 'assistant', content: [{ type: 'text', text: 'Continuation.' }], truncated: false },
         ...input.requiredMessages,
       ])
     )
       throw capacity();
     const requestFor = (end: number): AgentMessage[] => [
-      ...(input.prefixMessages ?? []),
-      ...(summary ? [internalContextSummaryMessage(summary)] : []),
-      ...contextMessages(input.store, items.slice(boundary, end)),
-      {
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `<openkit_context_summary_task>${JSON.stringify({
-              firstItemId: items[0]!.id,
-              lastItemId: items[end - 1]!.id,
-              itemCount: end,
-              maximumSummaryBytes: 65_536,
-            })}</openkit_context_summary_task>`,
-          },
-        ],
-      },
+      ...prefix,
+      ...covered(end),
+      userMessage(
+        `<openkit_context_summary_task>${JSON.stringify({
+          firstItemId: items[0]?.id,
+          lastItemId: items[end - 1]?.id,
+          itemCount: end,
+          maximumSummaryBytes: SUMMARY_LIMIT_BYTES,
+        })}</openkit_context_summary_task>`
+      ),
     ];
-    // Serialized request size is monotonic for these whole-source prefixes.
+    // A longer part never makes a smaller request, so the longest one that fits is found by halves.
     let low = boundary + 1;
     let high = items.length;
     let end = boundary;
@@ -480,108 +399,99 @@ export async function prepareInternalAgentContext(
       } else high = candidate - 1;
     }
     if (end === boundary) throw capacity();
-    const messages = requestFor(end);
-    const beforeBytes = Buffer.byteLength(
-      JSON.stringify([
-        ...(summary ? [internalContextSummaryMessage(summary)] : []),
-        ...contextMessages(input.store, items.slice(boundary, end)),
-      ])
-    );
-    await assertCurrentAsync();
-    const response = await raceWithSignal(
+    const beforeBytes = Buffer.byteLength(JSON.stringify(covered(end)));
+    await assertCurrent();
+    const { message } = await raceWithSignal(
       input.callProvider({
-        systemPrompt: input.systemPrompt,
-        messages,
-        tools: input.tools.map(({ name, description, inputSchema }) => ({
+        systemPrompt,
+        messages: requestFor(end),
+        tools: tools.map(({ name, description, inputSchema }) => ({
           name,
           description,
           inputSchema,
         })),
-        model: input.model,
+        model,
         signal,
       }),
       signal
     ).catch((error: unknown) => {
-      if (deadline.aborted && !input.signal.aborted)
-        throw new InternalAgentProviderError(
-          'internal_agent_context_deadline',
-          'Internal Agent deadline elapsed.'
-        );
+      if (deadline.aborted && !input.signal.aborted) throw deadlineError();
       throw error;
     });
     usedModelTurns += 1;
-    await assertCurrentAsync();
-    const message = response.message;
-    const text = message.content
-      .flatMap((part) => (part.type === 'text' ? [part.text] : []))
-      .join('');
-    if (
-      message.truncated ||
-      message.role !== 'assistant' ||
-      message.content.some((part) => part.type !== 'text') ||
-      !text.trim() ||
-      text.trim() === '<context_capacity_failure/>' ||
-      Buffer.byteLength(text) > 65_536 ||
-      redactInternalAgentText(text) !== text
-    )
-      throw invalidSummary();
-    const prefix = items.slice(0, end);
+    const range = items.slice(0, end);
     const sourceRange = {
-      firstItemId: prefix[0]!.id,
-      lastItemId: prefix.at(-1)!.id,
-      itemCount: prefix.length,
-      sourceDigest: sourceDigest(prefix),
-      evidenceDigest: input.readEvidence(prefix),
+      firstItemId: (range[0] as Item).id,
+      lastItemId: (range.at(-1) as Item).id,
+      itemCount: range.length,
+      sourceDigest: internalContextSourceDigest(turns, range),
+      evidenceDigest: await evidenceOf(range),
     };
-    const completedAt = new Date().toISOString();
+    const now = new Date().toISOString();
     const next: Summary = {
       id: deriveEntityId('it', {
         kind: 'internal-context-summary',
-        turnId: input.turn.id,
+        turnId: turn.id,
         environmentDigest,
         sourceRange,
       }),
-      owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(input.turn.owner) },
-      threadId: input.turn.threadId,
-      turnId: input.turn.id,
+      owner: history.owner,
+      threadId: turn.threadId,
+      turnId: turn.id,
       type: 'context-summary',
+      ingress: 'provider',
       strategy: 'rolling',
-      logicalModelId: input.model.logicalModelId,
+      logicalModelId: model.logicalModelId,
       status: 'completed',
-      text,
+      text: summaryText(message),
       environmentDigest,
       sourceRange,
       ...(summary
         ? { previousSummary: { itemId: summary.id, digest: internalContextDigest(summary) } }
         : {}),
-      createdAt: completedAt,
-      completedAt,
+      createdAt: now,
+      completedAt: now,
     };
     if (Buffer.byteLength(JSON.stringify([internalContextSummaryMessage(next)])) >= beforeBytes)
       throw invalidSummary();
-    await assertCurrentAsync();
-    const stored = await input.store.createItem(next);
-    if (stored.type !== 'context-summary') throw invalidSummary();
-    summaries.set(stored.id, stored);
-    summary = stored;
+    await assertCurrent();
+    await recordTurn(core, turn.id, { items: [next] });
+    summaries.set(next.id, next);
+    summary = next;
     boundary = end;
   }
-  await assertCurrentAsync();
+  await assertCurrent();
   return {
     messages: assemble(),
     limits: {
-      ...input.limits,
-      maxModelTurns: input.limits.maxModelTurns - usedModelTurns,
-      deadlineMs: Math.max(1, input.limits.deadlineMs - (Date.now() - startedAt)),
+      ...limits,
+      maxModelTurns: limits.maxModelTurns - usedModelTurns,
+      deadlineMs: Math.max(1, limits.deadlineMs - (Date.now() - startedAt)),
     },
     signal,
     assertCurrent,
-    assertCurrentAsync,
   };
 }
 
+/** The text of a complete summary. Anything else is no summary. */
+function summaryText(message: Extract<AgentMessage, { role: 'assistant' }>): string {
+  const text = message.content
+    .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+    .join('');
+  if (
+    message.truncated ||
+    message.content.some((part) => part.type !== 'text') ||
+    !text.trim() ||
+    text.trim() === '<context_capacity_failure/>' ||
+    Buffer.byteLength(text) > SUMMARY_LIMIT_BYTES ||
+    redactInternalAgentText(text) !== text
+  )
+    throw invalidSummary();
+  return text;
+}
+
 /** Range annotation remains model-visible untrusted context and gives exact history retrieval endpoints. */
-export function internalContextSummaryMessage(summary: Summary | Summary): AgentMessage {
+export function internalContextSummaryMessage(summary: Summary): AgentMessage {
   return {
     role: 'assistant',
     truncated: false,
@@ -604,9 +514,6 @@ export function internalContextSummaryMessage(summary: Summary | Summary): Agent
   };
 }
 
-function compare(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 function capacity(): InternalAgentProviderError {
   return new InternalAgentProviderError(
     'internal_agent_context_exceeded',
@@ -617,7 +524,6 @@ function capacity(): InternalAgentProviderError {
 export function internalContextSourceUnavailable(
   check:
     | 'assertCurrent'
-    | 'internalContextSourceDigest'
     | 'readInternalContextEvidence'
     | 'readTurnRetrievalTraces'
     | 'readThreadRetrievalTraces'

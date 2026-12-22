@@ -1,3 +1,4 @@
+import { createAssistantModule } from './assistant.js';
 import { createChannelsModule } from './channels.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
@@ -32,6 +33,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createExecutionModule(services),
     createLightAppsModule(services),
     createChannelsModule(services),
+    createAssistantModule(services, gateway),
   ];
   // Entry joins what the other owners offer, so it is the last one.
   return [

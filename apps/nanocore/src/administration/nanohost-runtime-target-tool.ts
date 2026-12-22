@@ -1,19 +1,13 @@
 import { ADMINISTRATION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import type { CoreMode } from '../config/mode.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
-import type { createOperationInvocation } from '../operation-composition.js';
 import { OperationError } from '../operation-error.js';
-import type { CoreDb } from '../storage/db.js';
+import type { EntryPort } from '../operation-invocation.js';
 
 /** Trusted dependencies for the configured RuntimeTarget read. */
 export interface CreateAdministrationNanoHostRuntimeTargetToolInput {
-  readonly coreDb: CoreDb | undefined;
-  readonly createOperationInvocation: typeof createOperationInvocation;
-  readonly mode: CoreMode;
-  readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'>;
+  readonly invoke: EntryPort;
   /** Authenticated administrator; never supplied by the model. */
   readonly actor: Actor;
   /** Actual private administration Turn supplied by entry assembly. */
@@ -30,14 +24,17 @@ export function createAdministrationNanoHostRuntimeTargetTool(
 ): AgentTool {
   const id = 'nanohost.runtime-target';
   const definition = ADMINISTRATION_OPERATION_DEFINITIONS[id];
-  const invoke = input.createOperationInvocation(input);
   return {
     name: id,
     description: definition.description,
     inputSchema: z.toJSONSchema(definition.inputSchema),
     execute: async (value): Promise<AgentToolResult> => {
       try {
-        const output = await invoke(id, value, { kind: 'public', actor: input.actor });
+        const output = await input.invoke(id, value as never, {
+          kind: 'public',
+          actor: input.actor,
+          delivery: 'model',
+        });
         return {
           content: [{ type: 'text', text: JSON.stringify(output) }],
           details: {

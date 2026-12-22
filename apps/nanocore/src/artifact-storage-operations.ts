@@ -10,6 +10,7 @@ import {
   type Item,
   RequestIdSchema,
   ThreadIdSchema,
+  TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -17,6 +18,7 @@ import { z } from 'zod';
 import { projectArtifactVersion } from './artifact-authority.js';
 import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
 import type { HistoryWriter } from './runtime/history-events.js';
+import { putItems } from './runtime/history-items.js';
 import { readThreadRow, readTurnRow, type ThreadRow } from './runtime/history-records.js';
 import { createTurn, endTurn } from './runtime/history-turns.js';
 import {
@@ -109,6 +111,18 @@ const IntroduceInput = z.strictObject({
   artifactId: ArtifactIdSchema,
   expectedArtifactVersion: version,
 });
+const OutputInput = z.strictObject({
+  ...artifactRequestShape,
+  contentRoot: directory,
+  turnId: TurnIdSchema,
+  requestId: RequestIdSchema,
+  artifactId: ArtifactIdSchema,
+  kind: z.enum(['report', 'summary']),
+  title: z.string().min(1),
+  content: z.strictObject({ format: z.literal('json'), body: z.string() }),
+});
+export type OutputArtifactInput = z.input<typeof OutputInput>;
+type Output = z.output<typeof OutputInput>;
 export type ImportArtifactInput = z.input<typeof ImportInput>;
 export type CommitArtifactVersionInput = z.input<typeof CommitInput>;
 export type IntroduceArtifactInput = z.input<typeof IntroduceInput>;
@@ -248,6 +262,34 @@ function committedMeaning(input: Commit) {
   };
 }
 
+/** The Item that shows one Artifact version in a Turn. */
+function artifactReference(
+  artifact: Artifact,
+  place: {
+    readonly owner: ReturnType<typeof ownerOf>;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly at: string;
+  }
+) {
+  const { owner, threadId, turnId, at } = place;
+  return {
+    id: artifactReferenceItemId(artifact.id, turnId),
+    owner,
+    threadId,
+    turnId,
+    type: 'artifact-reference',
+    status: 'completed',
+    artifactId: artifact.id,
+    artifactVersion: artifact.version,
+    lastMutationRequestId: artifact.lastMutationRequestId,
+    title: artifact.title,
+    summary: artifact.summary,
+    createdAt: at,
+    completedAt: at,
+  } satisfies Item;
+}
+
 /** Ends one completed Turn that presents an Artifact version in a Thread that has no other work. */
 function presentInThread(
   ctx: StorageWriteContext,
@@ -282,21 +324,12 @@ function presentInThread(
     start: true,
     captureCoverage: null,
   });
-  const reference: Item = {
-    id: artifactReferenceItemId(artifact.id, turnId),
+  const reference = artifactReference(artifact, {
     owner,
     threadId: input.threadId,
     turnId,
-    type: 'artifact-reference',
-    status: 'completed',
-    artifactId: artifact.id,
-    artifactVersion: artifact.version,
-    lastMutationRequestId: input.requestId,
-    title: artifact.title,
-    summary: artifact.summary,
-    createdAt: ctx.now,
-    completedAt: ctx.now,
-  };
+    at: ctx.now,
+  });
   endTurn(writer, turnId, { outcome: 'completed', completedAt: ctx.now, items: [reference] });
 }
 
@@ -473,6 +506,61 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         },
         ctx.now
       );
+    },
+  },
+  output: {
+    ...shared,
+    kind: 'write',
+    op: 'history.artifact.output',
+    lifecycleObjects: ['Item'],
+    // Only Core records what an Assistant produced while its Turn runs.
+    authorize: (_ctx: StorageReadContext, { caller }: Output) =>
+      caller.kind === 'core'
+        ? { allowed: true as const, grant: caller }
+        : { allowed: false as const, refusal: 'forbidden' as const },
+    effects: (_ctx: StorageReadContext, input: Output): LifecycleEffect[] => [
+      {
+        object: 'Item',
+        subjectKey: { id: artifactReferenceItemId(input.artifactId, input.turnId) },
+        endsIn: ['Complete'],
+      },
+    ],
+    validateInput: (payload: unknown) => parseArtifactInput(OutputInput, payload),
+    validateOutput: (value: unknown) => value as Artifact,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Output) => input.artifactId,
+      key: (artifact: Artifact) => artifact.id,
+      project: (tx: StorageReadTx, input: Output) =>
+        requireArtifactVersion(tx, input, input.artifactId, 1).artifact,
+    },
+    receipt: { mode: 'none' as const },
+    handler: (ctx: StorageWriteContext, input: Output): void => {
+      const owner = ownerOf(input);
+      const { artifactId, turnId, requestId, content } = input;
+      const { turn } =
+        readTurnRow(ctx.tx, owner, turnId) ?? refuseArtifact('not_found', 'artifact-turn');
+      const { threadId } = turn;
+      const artifact = createArtifact(
+        ctx.tx,
+        input,
+        {
+          artifactId,
+          kind: input.kind,
+          title: input.title,
+          content,
+          contentDigest: contentDigestOf(content.body),
+          origin: { kind: 'turn-output', threadId, turnId, requestId },
+          producer: turn.triggerActor,
+        },
+        ctx.now
+      );
+      const { contentRoot } = input;
+      putItems({ tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now }, turnId, [
+        {
+          ...artifactReference(artifact, { owner, threadId, turnId, at: ctx.now }),
+          ingress: 'core',
+        },
+      ]);
     },
   },
   commit: {

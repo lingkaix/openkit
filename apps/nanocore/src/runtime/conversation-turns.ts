@@ -1,0 +1,29 @@
+import { contentMount } from '../storage/content-body.js';
+import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
+import {
+  conversationTurnOperations,
+  type SubmitConversationInput,
+} from './conversation-turn-operations.js';
+import type { TurnMetadata } from './history-records.js';
+import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
+
+/** One message as its sender gives it; the History scope adds where it goes. */
+export type ConversationMessage = Omit<SubmitConversationInput, 'owner' | 'caller' | 'contentRoot'>;
+
+/**
+ * Accepts a message and starts its Turn. `replayed` tells that an earlier call of the same request
+ * did this already, and that the Turn may have its answer.
+ */
+export async function submitConversationTurn(
+  scope: WorkspaceHistoryScope,
+  message: ConversationMessage
+): Promise<{ readonly turn: TurnMetadata; readonly replayed: boolean }> {
+  const { owner, caller, dataRoot, signal } = scope;
+  const { value, replayed } = await getCoreStorageClient(dataRoot).write(
+    (await historyTarget(scope, 'write')) as StorageDbTarget<'workspace'>,
+    conversationTurnOperations.ops.submit,
+    { ...message, owner, caller, contentRoot: contentMount(dataRoot, owner).root },
+    { signal }
+  );
+  return { turn: value, replayed };
+}

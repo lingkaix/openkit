@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
 import { redactInternalAgentText } from './redaction.js';
 
 /** JSON Schema supplied to a model-visible internal Tool. */
@@ -229,11 +228,7 @@ export async function runInternalAgentLoop(
           providerCancelled ?? {
             kind: 'failed',
             messages,
-            code:
-              error instanceof InternalAgentProviderError ||
-              error instanceof ObservationCollectionStoppedError
-                ? error.code
-                : 'provider_call_failed',
+            code: error instanceof InternalAgentProviderError ? error.code : 'provider_call_failed',
           }
         );
       }

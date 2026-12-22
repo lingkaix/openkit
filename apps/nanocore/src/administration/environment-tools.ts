@@ -7,7 +7,6 @@ import type {
 import {
   operationModelInput,
   type PrepareWorkerEnvironmentRequest,
-  type PrepareWorkerEnvironmentResponse,
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { entityIdPattern } from '@openkit/protocol';
@@ -104,7 +103,7 @@ export function createAdministrationEnvironmentCandidateTools(input: {
   readonly prepare: (
     context: { actor: Actor; administrationTurnId: string },
     request: PrepareWorkerEnvironmentRequest
-  ) => Promise<PrepareWorkerEnvironmentResponse>;
+  ) => Promise<unknown>;
 }): readonly [AgentTool, AgentTool] {
   function candidateTool(mode: 'prepare' | 'recover'): AgentTool {
     const definition = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[`worker-environment.${mode}`];

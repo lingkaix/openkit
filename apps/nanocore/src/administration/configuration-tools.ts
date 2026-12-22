@@ -6,13 +6,17 @@ import {
 import { type AuthoredAgentConfig, getConfigSchemaCatalog } from '@openkit/config-schema';
 import { z } from 'zod';
 
-import type { createAdministrationConfiguration } from '../config/administration-configuration.js';
-import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import {
-  type RuntimeConfigFileService,
-  RuntimeConfigFileServiceError,
-} from '../config/runtime-config-files.js';
-import { findRegisteredAgentConfiguration } from '../config/worker-git-read-correction.js';
+  type CatalogFamily,
+  type ConfigurationCandidateOwner,
+  catalogChangeSchema,
+  findAgentConfiguration,
+  type PublishedCandidate,
+  proposeConfiguration,
+  readCatalogConfiguration,
+} from '../config/configuration-candidate.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 
 /** Exact public Policy refusal that the Administration surface may publish without disclosing private Tool output. */
@@ -26,19 +30,17 @@ export type AdministrationConfigurationTools = readonly [
   AgentTool,
 ];
 
-/**
- * Creates bounded administration configuration Tools for one admitted snapshot.
- *
- * @param snapshot Immutable runtime configuration admitted for this Turn.
- * @returns Read, schema, immutable proposal and bounded delegated apply Tools in stable order.
- */
+/** The configuration that one administration Turn may read and propose to change. */
+export interface AdministrationConfigurationOwner extends ConfigurationCandidateOwner {
+  /** Configuration that was loaded when the Turn started. */
+  readonly snapshot: RuntimeConfigSnapshot;
+  /** Stores the text of a candidate as an output of this Turn. */
+  readonly publish: (text: string) => Promise<PublishedCandidate>;
+}
+
+/** Creates the read, schema, proposal and delegated apply Tools of one Turn, in a fixed order. */
 export function createAdministrationConfigurationTools(
-  snapshot: RuntimeConfigSnapshot,
-  files: Pick<RuntimeConfigFileService, 'listFiles' | 'readFile'>,
-  catalog: Pick<ReturnType<typeof createAdministrationConfiguration>, 'read' | 'schema'> & {
-    propose: (value: unknown) => unknown;
-    applyDelegated: (value: unknown, context: Parameters<AgentTool['execute']>[1]) => unknown;
-  }
+  owner: AdministrationConfigurationOwner
 ): AdministrationConfigurationTools {
   return [
     {
@@ -57,7 +59,7 @@ export function createAdministrationConfigurationTools(
       },
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
-        if (args.targetFamily === 'agent') return readAgentConfiguration(snapshot, files, value);
+        if (args.targetFamily === 'agent') return readAgentConfiguration(owner, value);
         if (
           args.targetFamily !== 'gateway' &&
           args.targetFamily !== 'provider' &&
@@ -65,7 +67,7 @@ export function createAdministrationConfigurationTools(
         )
           return configurationFailure('configuration_target_not_found');
         return catalogResult(() =>
-          catalog.read(args.targetFamily as 'gateway' | 'provider' | 'policy', args.targetId)
+          readCatalogConfiguration(owner, args.targetFamily as CatalogFamily, args.targetId)
         );
       },
     },
@@ -84,7 +86,7 @@ export function createAdministrationConfigurationTools(
         if (family !== 'agent') {
           if (family !== 'gateway' && family !== 'provider' && family !== 'policy')
             return configurationFailure('configuration_schema_unavailable');
-          return catalogResult(() => catalog.schema(family));
+          return catalogResult(() => catalogChangeSchema(family));
         }
         const entry = getConfigSchemaCatalog().find((candidate) => candidate.kind === 'agent');
         if (!entry) return configurationFailure('configuration_schema_unavailable');
@@ -107,21 +109,22 @@ export function createAdministrationConfigurationTools(
             delete jsonSchema.type;
         },
       }),
-      execute: async (value) => catalogResult(() => catalog.propose(value)),
+      execute: async (value) =>
+        catalogResult(() => proposeConfiguration(owner, value, owner.publish)),
     },
     {
       name: 'administration.configuration.dispatch',
       description:
         'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. Inspect the receipt and source after an unknown outcome; do not regenerate a request to retry.',
       inputSchema: z.toJSONSchema(ApplyDelegatedAdministrationConfigurationRequestSchema),
-      execute: async (value, context) => applyResult(() => catalog.applyDelegated(value, context)),
+      // The delegated apply is not offered yet, so nothing changes and the model is told that.
+      execute: async () => configurationFailure('configuration_apply_unavailable'),
     },
   ];
 }
 
 function readAgentConfiguration(
-  snapshot: RuntimeConfigSnapshot,
-  files: Pick<RuntimeConfigFileService, 'listFiles' | 'readFile'>,
+  { snapshot, files }: Pick<AdministrationConfigurationOwner, 'snapshot' | 'files'>,
   value: unknown
 ): AgentToolResult {
   const args = value as { agentId?: string };
@@ -191,11 +194,11 @@ interface AgentConfigurationSource {
 
 /** Finds one unambiguous registered Agent identity without accepting caller-selected paths. */
 function findAgentSource(
-  files: Pick<RuntimeConfigFileService, 'listFiles' | 'readFile'>,
+  files: ConfigurationCandidateOwner['files'],
   agentId: string
 ): AgentConfigurationSource | null {
   try {
-    const source = findRegisteredAgentConfiguration(files, agentId);
+    const source = findAgentConfiguration(files, agentId);
     return {
       fileId: source.read.file.id,
       revision: source.read.file.revision!,
@@ -224,19 +227,6 @@ async function catalogResult(operation: () => unknown): Promise<AgentToolResult>
   }
 }
 
-/** A mutating owner can fail after CAS; unclassified failures must retain the existing inspection fence. */
-async function applyResult(operation: () => unknown): Promise<AgentToolResult> {
-  try {
-    return configurationResult(await operation());
-  } catch (error) {
-    return configurationFailure(
-      error instanceof RuntimeConfigFileServiceError
-        ? error.code
-        : 'configuration_recovery_required'
-    );
-  }
-}
-
 function configurationResult(value: unknown): AgentToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(value) }] };
 }
@@ -244,8 +234,8 @@ function configurationResult(value: unknown): AgentToolResult {
 function configurationFailure(code: string, publicRefusal: string | null = null): AgentToolResult {
   const message =
     publicRefusal ??
-    (code === 'configuration_recovery_required'
-      ? 'Configuration application could not be confirmed. Inspect the exact receipt, start status Item, outcome Artifact, current source revision and loaded state before a new request. Do not repeat an unknown effect.'
+    (code === 'configuration_apply_unavailable'
+      ? 'This server cannot apply a candidate from here. Nothing was changed.'
       : code === 'configuration_target_not_found'
         ? 'The requested Server Agent configuration is unavailable.'
         : code === 'configuration_schema_unavailable'

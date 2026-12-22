@@ -161,6 +161,15 @@ export async function getActiveTurn(
   return client.read(target, operations.activeTurn, { ...request, threadId }, options);
 }
 
+/** Lists the Turns of the given Agents that have not ended. Core only. */
+export async function listUnfinishedTurns(
+  scope: HistoryScope,
+  agentIds: readonly string[]
+): Promise<readonly TurnMetadata[]> {
+  const { client, target, request, options } = await reader(scope);
+  return client.read(target, operations.unfinishedTurns, { ...request, agentIds }, options);
+}
+
 /** Lists a Thread's Turns without Items, in admission order. */
 export async function listThreadTurnMetadata(
   scope: HistoryScope,

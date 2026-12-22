@@ -29,8 +29,8 @@ import {
 import { readActiveTurnRow, readThreadRow, type ThreadRow } from './history-records.js';
 import { createThread, updateThread } from './history-turns.js';
 
-/** Who sent one Thread command, for its receipt and its Audit record. */
-interface ThreadCommandRequest extends HistoryRequest {
+/** Who sent one command of a person in a Thread, for its receipt and its Audit record. */
+export interface ThreadCommandRequest extends HistoryRequest {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
   readonly contentRoot: string;
   readonly requestId: string;
@@ -54,21 +54,24 @@ export interface ChangeThreadInput extends ThreadCommandRequest {
   readonly status?: Thread['status'] | undefined;
 }
 
-type Command = 'thread.create' | 'thread.update' | 'thread.archive';
+type Command = 'thread.create' | 'thread.update' | 'thread.archive' | 'conversation.submit';
 
-function refuse(
+/** Refuses a command with a code that a person can act on, and a check that tells an operator where. */
+export function refuse(
   code: 'invalid_request' | 'not_found' | 'thread_busy' | 'request_executing' | 'recovery_required',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
 }
 
-function text(payload: unknown, field: string): string {
+/** Reads one required text field. */
+export function text(payload: unknown, field: string): string {
   const value = (payload as Record<string, unknown>)[field];
   return typeof value === 'string' && value.length > 0 ? value : refuse('invalid_request', field);
 }
 
-function parseCommand(payload: unknown): ThreadCommandRequest {
+/** Reads who sends a command, and refuses an actor other than the caller. */
+export function parseCommand(payload: unknown): ThreadCommandRequest {
   const { owner, caller } = parseHistoryRequest(payload);
   if (owner.kind !== 'workspace') return refuse('invalid_request', 'owner');
   const { actor, authentication } = payload as Partial<ThreadCommandRequest>;
@@ -102,34 +105,42 @@ function openedThreadId(input: OpenThreadInput): string {
     : deriveEntityId('th', ['thread.create', workspaceId, input.userId, input.requestId]);
 }
 
-function visibleThread(tx: StorageReadTx, input: HistoryRequest, threadId: string): ThreadRow {
+/** A Thread that the caller may see; any other one is reported as missing. */
+export function visibleThread(
+  tx: StorageReadTx,
+  input: HistoryRequest,
+  threadId: string
+): ThreadRow {
   const row = readThreadRow(tx, input.owner, threadId);
   return row && mayReadThreadRecord(row.thread, input.caller) ? row : refuse('not_found', 'thread');
 }
 
-function writerOf(ctx: StorageWriteContext, input: ThreadCommandRequest): HistoryWriter {
+export function writerOf(ctx: StorageWriteContext, input: ThreadCommandRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
   return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now };
 }
 
-function audit(
+/** Records that a command was carried out, on its Thread or on the Turn that it started. */
+export function audit(
   ctx: StorageWriteContext,
   input: ThreadCommandRequest,
   command: Command,
   threadId: string,
-  summary: string
+  summary: string,
+  turnId?: string
 ): void {
   appendAuditEvent(
     ctx.tx,
     prepareAuditEvent({
       workspaceId: input.owner.workspaceId,
       threadId,
+      ...(turnId ? { turnId } : {}),
       requestId: input.requestId,
       actor: input.actor,
       ...(input.authentication ? { authentication: input.authentication } : {}),
       category: 'command',
       action: command,
-      resource: `thread:${threadId}`,
+      resource: turnId ? `turn:${turnId}` : `thread:${threadId}`,
       outcome: 'succeeded',
       summary,
       now: new Date(ctx.now),

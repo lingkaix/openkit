@@ -187,6 +187,22 @@ export function readActiveTurnRow(
   return row ? decodeTurnRow(owner, row) : null;
 }
 
+/** Reads every Turn of the given Agents that has not ended. */
+export function listUnfinishedTurnRows(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  agentIds: readonly string[]
+): TurnRow[] {
+  return tx
+    .all<StoredTurnColumns>(
+      `${SELECT_TURN} WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
+       AND json_extract(record_json, '$.agentId') IN (SELECT value FROM json_each(?))
+       ORDER BY admission_order`,
+      JSON.stringify(agentIds)
+    )
+    .map((row) => decodeTurnRow(owner, row));
+}
+
 /** Reads one page of a Thread's Turns in admission order. */
 export function listTurnRows(
   tx: StorageReadTx,

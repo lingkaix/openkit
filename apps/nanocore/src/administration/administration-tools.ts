@@ -19,8 +19,8 @@ export type AdministrationEnvironmentTools = readonly [AgentTool, AgentTool, Age
 
 /** Dependencies used to assemble the fixed private administration Tool set. */
 export interface AdministrationToolAssemblyOptions {
-  /** Rechecks the initiating user's current usable deployment-administrator authority. */
-  readonly requireCurrentAdministrator: (operation: string) => void | Promise<void>;
+  /** Runs one call with the current authority of the person, who must still be an administrator. */
+  readonly asAdministrator: <T>(use: () => Promise<T>) => Promise<T>;
   /** Exact read, schema, and proposal closures from the configuration adapter. */
   readonly configurationTools: AdministrationConfigurationTools;
   /** Exact list, status, prepare, and recover closures from the Worker environment owner. */
@@ -59,9 +59,7 @@ export function createAdministrationTools(
     options.runtimeTargetTool,
   ].map((tool) => ({
     ...tool,
-    execute: async (input: unknown, context): Promise<AgentToolResult> => {
-      await options.requireCurrentAdministrator(tool.name);
-      return tool.execute(input, context);
-    },
+    execute: (input: unknown, context): Promise<AgentToolResult> =>
+      options.asAdministrator(() => tool.execute(input, context)),
   }));
 }
