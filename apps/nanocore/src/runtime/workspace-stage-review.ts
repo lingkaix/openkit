@@ -1,29 +1,25 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   type ControlWorkspaceStageReview,
   ControlWorkspaceStageReviewSchema,
 } from '../storage/workspace-stage-review-codecs.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 
-/** Publishes the original complete StageReview after the separate immutable Artifact ACK. */
+/** Publishes the original complete StageReview off-Main through the shared storage worker. */
 export async function publishWorkspaceStageReview(
-  db: WorkspaceDb,
-  input: ControlWorkspaceStageReview
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  input: ControlWorkspaceStageReview,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<void> {
   const exact = ControlWorkspaceStageReviewSchema.parse(input);
   if (exact.workspaceId !== db.workspaceId) throw new Error('Workspace stage scope mismatch.');
-  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId: db.workspaceId });
-  const database = `workspace:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  await client.workspaceStageReview(database, exact);
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
+  await getCoreStorageClient(db.dataRoot).write(
+    target,
+    filesSyncStorageOperations.ops.stageReviewPublish,
+    { workspaceId: db.workspaceId, caller, stageReview: exact }
+  );
 }

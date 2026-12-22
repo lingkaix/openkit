@@ -1,54 +1,49 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  type ControlWorkspaceBaseline,
-  ControlWorkspaceBaselineSchema,
-} from '../storage/workspace-baseline-codecs.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
+  type FilesBaselinePublishInput,
+  filesSyncStorageOperations,
+} from '../storage-operations/files.js';
 import type { WorkspaceSnapshotPair } from './workspace-collect-wire.js';
 import type { WorkspaceCollectionIdentity } from './workspace-snapshot-chain.js';
 
-/** Opens the actual Workspace owner and awaits the covering FULL acknowledgement for one stage. */
 async function publishBaseline(
-  db: WorkspaceDb,
-  input: ControlWorkspaceBaseline,
-  continueReleasedPredecessor?: true
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  baseline: FilesBaselinePublishInput,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<void> {
-  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId: db.workspaceId });
-  const client = getControlStoreWorkerClient();
-  const database = `workspace:${scope.path}`;
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  await client.workspaceBaseline(
-    database,
-    ControlWorkspaceBaselineSchema.parse(input),
-    continueReleasedPredecessor ? db.dataRoot : undefined
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
+  await getCoreStorageClient(db.dataRoot).write(
+    target,
+    filesSyncStorageOperations.ops.baselinePublish,
+    { workspaceId: db.workspaceId, caller, baseline }
   );
 }
 
 /** Publishes only the original initialization identity, before the separate Host source verification. */
 export async function authorizeWorkspaceBaselineInitialization(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   identity: WorkspaceCollectionIdentity,
-  continueReleasedPredecessor?: true
+  _continueReleasedPredecessor?: true,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<void> {
-  await publishBaseline(db, { action: 'initialize', identity }, continueReleasedPredecessor);
+  await publishBaseline(db, { action: 'initialize', identity }, caller);
 }
 
 /** Publishes the accepted pair only after independent Host source verification, preserving pair-based replay. */
 export async function acceptWorkspaceBaseline(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   identity: WorkspaceCollectionIdentity,
   head: WorkspaceSnapshotPair,
   expectedTree: string | null,
-  acceptedCommit: string | null = null
+  acceptedCommit: string | null = null,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<void> {
-  await publishBaseline(db, { action: 'accept', identity, head, expectedTree, acceptedCommit });
+  await publishBaseline(
+    db,
+    { action: 'accept', identity, head, expectedTree, acceptedCommit },
+    caller
+  );
 }

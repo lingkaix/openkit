@@ -22,12 +22,19 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
-import type { WorkspaceReconciliationRecord } from '@openkit/protocol/retained';
-import type { FsStore } from '../lib/store.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
+import type {
+  EvidenceBundleRecord,
+  WorkspaceReconciliationRecord,
+} from '@openkit/protocol/retained';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type FilesCaptureReadQuery,
+  filesSyncStorageOperations,
+} from '../storage-operations/files.js';
 import { findNamedAgentEnvironmentPackageSnapshotAsync } from './aep-snapshot-ledger.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -130,21 +137,36 @@ export function listExportableWorkspaceReconciliationRecords(
 }
 
 type CaptureScope = Pick<WorkspaceDb, 'workspaceId' | 'dataRoot'>;
-async function readCapture<
-  Name extends Extract<keyof CoreWriteReadQueryMap, `core.retained-capture-${string}`>,
->(
+
+interface CaptureAttachmentFact {
+  readonly threadId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+  readonly agentId: string | null;
+  readonly retainedStorage: {
+    readonly storageRef: string;
+    readonly workSlotRef: string;
+    readonly attachmentGeneration: number;
+  } | null;
+}
+
+interface CaptureCollectionFact {
+  readonly identity: WorkspaceCollectionIdentity;
+  readonly result: Record<string, unknown>;
+  readonly hasCandidate: boolean;
+}
+
+async function readCaptureOffMain<T>(
   db: CaptureScope,
-  name: Name,
-  params: CoreWriteReadQueryMap[Name]['params']
-): Promise<CoreWriteReadQueryMap[Name]['result']> {
-  const result = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(
-    db.dataRoot,
-    name,
-    params
-  );
-  if (result.state !== 'value')
-    throw new Error('Original Workspace capture authority is unavailable.');
-  return result.value;
+  query: FilesCaptureReadQuery
+): Promise<{ readonly value: T; readonly databasePath: string }> {
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'read' });
+  const value = (await getCoreStorageClient(db.dataRoot).read(
+    target,
+    filesSyncStorageOperations.ops.captureRead,
+    { workspaceId: db.workspaceId, caller: CORE_CALLER, query }
+  )) as T;
+  return { value, databasePath: target.dbPath };
 }
 
 export async function readAbandonedWorkspaceCapture(
@@ -152,10 +174,12 @@ export async function readAbandonedWorkspaceCapture(
   anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'packageSnapshotId'>,
   boundary: Parameters<typeof hasAbandonedWorkspaceCapture>[2]
 ): Promise<boolean> {
-  const { records } = await readCapture(db, 'core.retained-capture-records', [
-    db.workspaceId,
-    workspaceCaptureCollectionIds(anchor.packageSnapshotId),
-  ]);
+  const {
+    value: { records },
+  } = await readCaptureOffMain<{ readonly records: WorkspaceReconciliationRecord[] }>(db, {
+    kind: 'records',
+    collectionIds: workspaceCaptureCollectionIds(anchor.packageSnapshotId),
+  });
   return abandonedCapture(records, anchor, boundary);
 }
 
@@ -179,12 +203,12 @@ async function originalCaptureIdentity(
     retained.backend.preferred !== anchor.backendKind
   )
     throw new Error('Workspace capture original package or backend lineage conflicts.');
-  const launch = await readCapture(db, 'core.retained-capture-attachment', [
-    db.workspaceId,
-    anchor.threadId,
-    anchor.turnId,
-    anchor.attemptId,
-  ]);
+  const { value: launch } = await readCaptureOffMain<CaptureAttachmentFact>(db, {
+    kind: 'attachment',
+    threadId: anchor.threadId,
+    turnId: anchor.turnId,
+    attemptId: anchor.attemptId,
+  });
   const slot = (retained.extensions.openkit as { workerStorage?: { workSlotRef?: string } })
     .workerStorage?.workSlotRef;
   const original = launch.retainedStorage;
@@ -242,7 +266,7 @@ export async function hasPendingWorkspaceCapture(
       >
     >,
   environmentPackage?: AgentEnvironmentPackage,
-  _store?: FsStore,
+  _store?: unknown,
   beforePublication?: () => void,
   publicationGuard?: NanoHostFinalPublicationGuard
 ): Promise<boolean> {
@@ -253,10 +277,13 @@ export async function hasPendingWorkspaceCapture(
   )
     throw new Error('Workspace capture recovery scope conflicts.');
   const collectionIds = workspaceCaptureCollectionIds(anchor.packageSnapshotId);
-  const { records, databasePath } = await readCapture(db, 'core.retained-capture-records', [
-    db.workspaceId,
+  const {
+    value: { records },
+    databasePath,
+  } = await readCaptureOffMain<{ readonly records: WorkspaceReconciliationRecord[] }>(db, {
+    kind: 'records',
     collectionIds,
-  ]);
+  });
   let original: Awaited<ReturnType<typeof originalCaptureIdentity>> | undefined;
   let fullOwner: WorkerBackendSessionRecord | undefined =
     'backendLineage' in anchor ? anchor : undefined;
@@ -267,9 +294,13 @@ export async function hasPendingWorkspaceCapture(
     const metadata = await readWorkspaceCaptureMetadata(db.dataRoot, db.workspaceId, collectionId);
     if (!metadata && !prior) continue;
     fullOwner ??=
-      (await requireNanoHostSnapshot(coreDb, 'nanohost.backend-session', {
-        attemptId: anchor.attemptId,
-      })) ?? undefined;
+      ((await requireNanoHostSnapshot(
+        coreDb,
+        'nanohost.backend-session' as never,
+        {
+          attemptId: anchor.attemptId,
+        } as never
+      )) as WorkerBackendSessionRecord | null) ?? undefined;
     const owner = fullOwner;
     if (
       !owner ||
@@ -306,12 +337,12 @@ export async function hasPendingWorkspaceCapture(
     }
     const { historicalGeneration, ...lineage } = original;
     const expected = { ...lineage, collectionId };
-    const receipt = await readCapture(db, 'core.retained-capture-collection', [
-      expected.workspaceId,
-      expected.storageRef,
-      expected.workSlot,
+    const { value: receipt } = await readCaptureOffMain<CaptureCollectionFact | null>(db, {
+      kind: 'collection',
+      storageRef: expected.storageRef,
+      workSlot: expected.workSlot,
       collectionId,
-    ]);
+    });
     const recorded = prior
       ? WorkspaceCollectionIdentitySchema.parse(prior.backendHandleSummary.identity)
       : receipt?.identity;
@@ -323,9 +354,23 @@ export async function hasPendingWorkspaceCapture(
       if (!isDeepStrictEqual(coordinates, expected))
         throw new Error('Workspace capture retained original identity conflicts.');
     } else {
-      const hold = await requireNanoHostSnapshot(coreDb, 'nanohost.sandbox-storage', [
-        owner.sandboxBindingRef,
-      ]);
+      const hold = (await requireNanoHostSnapshot(
+        coreDb,
+        'nanohost.sandbox-storage' as never,
+        [owner.sandboxBindingRef] as never
+      )) as {
+        readonly storageRef: string;
+        readonly scopeDigest: string;
+        readonly workspaceId: string;
+        readonly runtimeTargetId: string;
+        readonly deploymentId: string;
+        readonly attachmentGeneration: number;
+        readonly contributors: readonly {
+          readonly threadId: string;
+          readonly workSlotRef: string;
+          readonly attachmentGeneration: number;
+        }[];
+      } | null;
       if (hold) {
         if (
           hold.storageRef !== expected.storageRef ||
@@ -390,10 +435,10 @@ export async function hasPendingWorkspaceCapture(
     );
     const digest = record.backendHandleSummary.candidateDigest;
     if (digest !== null) {
-      const bundle = await readCapture(db, 'core.retained-capture-bundle', [
-        db.workspaceId,
+      const { value: bundle } = await readCaptureOffMain<EvidenceBundleRecord | null>(db, {
+        kind: 'bundle',
         collectionId,
-      ]);
+      });
       if (
         !source ||
         digest !== source.result.sha256 ||

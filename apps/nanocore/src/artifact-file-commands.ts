@@ -1,20 +1,31 @@
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
   type CommitArtifactFileVersionRequest,
   type CommitArtifactVersionRequest,
   type CommitArtifactVersionResponse,
+  CommitArtifactVersionResponseSchema,
   type ImportWorkspaceArtifactRequest,
   ImportWorkspaceArtifactResponseSchema,
 } from '@openkit/app-api-schemas';
-import { deriveEntityId, responsibleUserIdForActor, writeRetainedV1 } from '@openkit/protocol';
-import { ArtifactAuthorityError } from './artifact-authority.js';
-import { type CommandRequestRecord, commandRequestKey, type FsStore } from './lib/store.js';
-import type { AdmittedOperationContext } from './operation-contract.js';
-import { isSqliteError, OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import {
-  type InflightIdempotentCommand,
-  runIdempotentCommand,
-} from './runtime/idempotent-command.js';
+  type ArtifactVersionRecord,
+  canonicalJsonText,
+  deriveEntityId,
+  responsibleUserIdForActor,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import { ensureCanonicalDirectory, readCanonicalTextFile } from '@openkit/storage';
+import { ArtifactAuthorityError } from './artifact-authority.js';
+import type { AdmittedOperationContext } from './operation-contract.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import {
+  artifactVersionRecordPath,
+  publishArtifactVersionRecord,
+  readArtifactVersionRecord,
+} from './storage/artifacts/artifact-version-records.js';
 import type {
   FileStorageAdmission,
   FileStorageReservation,
@@ -23,17 +34,72 @@ import {
   ArtifactPayloadCleanupError,
   stageArtifactPayload,
 } from './storage/artifacts/file-payload.js';
-import { withCanonicalFileWriteAdmission } from './storage/canonical-write-capacity.js';
+import {
+  withCanonicalFileWriteAdmission,
+  writeFileAtomic,
+} from './storage/canonical-write-capacity.js';
 import { commandInputHash } from './storage/control-store-input.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import { getCoreStorageClient } from './storage/core-write-entry.js';
 import type { WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { StoredArtifactV1Schema } from './storage/retained-work-metadata-v1.js';
+import type { StorageCaller } from './storage/storage-caller.js';
+import { workspaceTarget } from './storage/workspace-target.js';
+import { filesSyncStorageOperations } from './storage-operations/files.js';
 
-/** Imports one streamed original through the existing Artifact and command receipt owners. */
+function artifactCaller(actorId: string, isDeploymentAdministrator = false): StorageCaller {
+  return { kind: 'user', userId: actorId, isDeploymentAdministrator };
+}
+
+function stableCommandKey(
+  command: string,
+  requestId: string,
+  scope: Record<string, string>
+): string {
+  return canonicalJsonText([command, requestId, scope]);
+}
+
+function contentDigestForInline(content: CommitArtifactVersionRequest['content']): string {
+  return `sha256:${createHash('sha256').update(content.body, 'utf8').digest('hex')}`;
+}
+
+function writeArtifactHead(
+  workspaceRoot: string,
+  artifact: ArtifactVersionRecord['artifact']
+): void {
+  const artifactDir = resolveDataRootPath(workspaceRoot, 'artifacts', artifact.id);
+  ensureCanonicalDirectory(artifactDir);
+  const head = StoredArtifactV1Schema.parse(
+    writeRetainedV1({
+      ...artifact,
+      content:
+        artifact.content.format === 'file' ? artifact.content : { format: artifact.content.format },
+    })
+  );
+  writeFileAtomic(join(artifactDir, 'artifact.json'), `${JSON.stringify(head)}\n`);
+}
+
+function readArtifactHead(
+  workspaceRoot: string,
+  artifactId: string
+): ArtifactVersionRecord['artifact'] | null {
+  const headPath = join(
+    resolveDataRootPath(workspaceRoot, 'artifacts', artifactId),
+    'artifact.json'
+  );
+  if (!existsSync(headPath)) return null;
+  const parsed = StoredArtifactV1Schema.parse(JSON.parse(readCanonicalTextFile(headPath)));
+  const { schemaVersion: _schemaVersion, ...artifact } = parsed;
+  return artifact as ArtifactVersionRecord['artifact'];
+}
+
+/** Imports one streamed original through the shared off-Main Files storage worker and immutable Artifact files. */
 export async function importArtifactFile(input: {
-  readonly store: FsStore;
-  readonly workspaceDb: WorkspaceDb;
-  readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+  readonly store?: unknown;
+  readonly workspaceDb?: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'> | undefined;
+  readonly dataRoot?: string | undefined;
+  readonly isDeploymentAdministrator?: boolean | undefined;
+  readonly inflightCommands?: unknown;
   readonly admission: FileStorageAdmission;
   readonly metadata: ImportWorkspaceArtifactRequest & { readonly workspaceId: string };
   readonly context: AdmittedOperationContext;
@@ -41,9 +107,14 @@ export async function importArtifactFile(input: {
   /** Rechecks live authority after capture, without trusting the original admission forever. */
   readonly assertAuthorized: () => void;
 }) {
-  const { store, workspaceDb, metadata, context } = input;
+  const { metadata, context } = input;
+  const dataRoot = input.dataRoot ?? input.workspaceDb?.dataRoot;
   const actorId = responsibleUserIdForActor(context.actorRef);
-  if (!actorId || workspaceDb.workspaceId !== metadata.workspaceId) {
+  if (
+    !actorId ||
+    !dataRoot ||
+    (input.workspaceDb && input.workspaceDb.workspaceId !== metadata.workspaceId)
+  ) {
     throw new OperationError(
       WORKSPACE_ACCESS_DENIED.code,
       WORKSPACE_ACCESS_DENIED.message,
@@ -51,191 +122,163 @@ export async function importArtifactFile(input: {
     );
   }
   input.assertAuthorized();
-  store.getWorkspace(metadata.workspaceId);
   const artifactId = deriveEntityId('ar', [
     context.actorRef,
     metadata.workspaceId,
     'artifact.import',
     metadata.requestId,
   ]);
+  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', metadata.workspaceId);
+  const stagingParent = resolveDataRootPath(dataRoot, 'workspaces', '.staging');
+  const publicationRoot = resolveDataRootPath(workspaceRoot, 'artifacts');
+  const scope = { actorId, workspaceId: metadata.workspaceId };
+  const semanticInput = {
+    title: metadata.title,
+    mediaType: metadata.mediaType,
+    contentDigest: metadata.contentDigest,
+    byteLength: metadata.byteLength,
+  };
+  const commandKey = stableCommandKey('artifact.import', metadata.requestId, scope);
+  const inputHash = commandInputHash(semanticInput);
+
   let reservation: FileStorageReservation | undefined;
   let staged: Awaited<ReturnType<typeof stageArtifactPayload>> | undefined;
   let cleanupUnproved = false;
-  let artifactCreated = false;
   const failures: unknown[] = [];
   let response: ReturnType<typeof ImportWorkspaceArtifactResponseSchema.parse> | undefined;
+
   try {
-    response = await runIdempotentCommand({
-      store,
-      workspaceDb,
-      inflightCommands: input.inflightCommands,
-      command: 'artifact.import',
-      requestId: metadata.requestId,
-      scope: { actorId, workspaceId: metadata.workspaceId },
-      input: {
+    const metadataJsonBytes = Buffer.byteLength(JSON.stringify(metadata));
+    const requestIdJsonBytes = Buffer.byteLength(JSON.stringify(metadata.requestId));
+    const publicationBytes = BigInt(metadataJsonBytes * 2 + requestIdJsonBytes * 6 + 65_536);
+    input.assertAuthorized();
+    context.signal?.throwIfAborted();
+    reservation = await input.admission.reserveTargetsAsync(
+      [
+        {
+          path: stagingParent,
+          writes: {
+            stagingBytes: BigInt(metadata.byteLength),
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes: 0n,
+          },
+        },
+        {
+          path: publicationRoot,
+          writes: {
+            stagingBytes: 0n,
+            extractionBytes: 0n,
+            derivativeBytes: 0n,
+            publicationBytes,
+          },
+        },
+      ],
+      { sameDevice: true, ...(context.signal ? { signal: context.signal } : {}) }
+    );
+    input.assertAuthorized();
+    context.signal?.throwIfAborted();
+    staged = await stageArtifactPayload({
+      workspaceRoot,
+      stagingParent,
+      source: input.source,
+      expectedByteLength: metadata.byteLength,
+      expectedDigest: metadata.contentDigest,
+      reservation,
+      ...(context.signal ? { signal: context.signal } : {}),
+    });
+    input.assertAuthorized();
+    context.signal?.throwIfAborted();
+    await reservation.assertAvailableAsync();
+    await reservation.assertReceivingDevice?.(publicationRoot);
+    input.assertAuthorized();
+    context.signal?.throwIfAborted();
+
+    const target = await workspaceTarget(dataRoot, metadata.workspaceId, { access: 'write' });
+    const committed = await getCoreStorageClient(dataRoot).write(
+      target,
+      filesSyncStorageOperations.ops.artifactImport,
+      {
+        caller: artifactCaller(actorId, input.isDeploymentAdministrator),
+        import: {
+          workspaceId: metadata.workspaceId,
+          actorId,
+          requestId: metadata.requestId,
+          artifactId,
+          title: metadata.title,
+          mediaType: metadata.mediaType,
+          contentDigest: staged.contentDigest,
+          byteLength: staged.byteLength,
+          commandKey,
+          inputHash,
+        },
+      }
+    );
+
+    const versionDir = dirname(artifactVersionRecordPath(workspaceRoot, artifactId, 1));
+    if (!existsSync(versionDir)) {
+      const acceptedAt = new Date().toISOString();
+      const artifact: ArtifactVersionRecord['artifact'] = {
+        id: artifactId,
+        workspaceId: metadata.workspaceId,
+        threadId: null,
+        turnId: null,
+        kind: 'file',
         title: metadata.title,
-        mediaType: metadata.mediaType,
-        contentDigest: metadata.contentDigest,
-        byteLength: metadata.byteLength,
-      },
-      responseKind: 'artifact',
-      execute: async (receipt) => {
-        if (
-          store.listArtifacts(metadata.workspaceId).some((artifact) => artifact.id === artifactId)
-        ) {
-          throw new ArtifactAuthorityError(
-            'recovery_required',
-            'The request-owned Artifact already exists without an accepted receipt.'
-          );
-        }
-        const workspaceRoot = resolveDataRootPath(
-          workspaceDb.dataRoot,
-          'workspaces',
-          metadata.workspaceId
-        );
-        const stagingParent = resolveDataRootPath(workspaceDb.dataRoot, 'workspaces', '.staging');
-        const publicationRoot = resolveDataRootPath(workspaceRoot, 'artifacts');
-        const metadataJsonBytes = Buffer.byteLength(JSON.stringify(metadata));
-        const requestIdJsonBytes = Buffer.byteLength(JSON.stringify(metadata.requestId));
-        // artifact.json and version-record.json each retain requestId in lastMutationRequestId, origin.sourceId, and origin.requestId (6 copies total).
-        const publicationBytes = BigInt(metadataJsonBytes * 2 + requestIdJsonBytes * 6 + 65_536);
-        input.assertAuthorized();
-        context.signal?.throwIfAborted();
-        reservation = await input.admission.reserveTargetsAsync(
-          [
-            {
-              path: stagingParent,
-              writes: {
-                stagingBytes: BigInt(metadata.byteLength),
-                extractionBytes: 0n,
-                derivativeBytes: 0n,
-                publicationBytes: 0n,
-              },
-            },
-            {
-              path: publicationRoot,
-              writes: {
-                stagingBytes: 0n,
-                extractionBytes: 0n,
-                derivativeBytes: 0n,
-                publicationBytes,
-              },
-            },
-          ],
-          { sameDevice: true, ...(context.signal ? { signal: context.signal } : {}) }
-        );
-        input.assertAuthorized();
-        context.signal?.throwIfAborted();
-        staged = await stageArtifactPayload({
+        status: 'ready',
+        summary: null,
+        version: 1,
+        content: {
+          format: 'file',
+          mediaType: metadata.mediaType,
+          byteLength: staged.byteLength,
+        },
+        contentDigest: staged.contentDigest,
+        lastMutationRequestId: metadata.requestId,
+        origin: {
+          kind: 'imported',
+          sourceKind: 'direct-import',
+          sourceId: metadata.requestId,
+          sourceDigest: staged.contentDigest,
+          actor: { kind: 'user', id: actorId },
+          requestId: metadata.requestId,
+          recordedAt: acceptedAt,
+        },
+        createdAt: acceptedAt,
+        updatedAt: acceptedAt,
+      };
+      withCanonicalFileWriteAdmission(reservation, () => {
+        publishArtifactVersionRecord({
           workspaceRoot,
-          stagingParent,
-          source: input.source,
-          expectedByteLength: metadata.byteLength,
-          expectedDigest: metadata.contentDigest,
-          reservation,
-          ...(context.signal ? { signal: context.signal } : {}),
-        });
-        input.assertAuthorized();
-        context.signal?.throwIfAborted();
-        await reservation.assertAvailableAsync();
-        await reservation.assertReceivingDevice?.(publicationRoot);
-        input.assertAuthorized();
-        context.signal?.throwIfAborted();
-        const acceptedAt = new Date().toISOString();
-        const payload = staged;
-        const artifact = withCanonicalFileWriteAdmission(reservation, () =>
-          store.createArtifact(
-            {
-              id: artifactId,
-              workspaceId: metadata.workspaceId,
+          record: {
+            artifact,
+            version: {
+              actor: { kind: 'user', id: actorId },
               threadId: null,
               turnId: null,
-              kind: 'file',
-              title: metadata.title,
-              status: 'ready',
-              summary: null,
-              version: 1,
-              content: {
-                format: 'file',
-                mediaType: metadata.mediaType,
-                byteLength: payload.byteLength,
-              },
-              contentDigest: payload.contentDigest,
-              lastMutationRequestId: metadata.requestId,
-              origin: {
-                kind: 'imported',
-                sourceKind: 'direct-import',
-                sourceId: metadata.requestId,
-                sourceDigest: payload.contentDigest,
-                actor: { kind: 'user', id: actorId },
-                requestId: metadata.requestId,
-                recordedAt: acceptedAt,
-              },
-              createdAt: acceptedAt,
-              updatedAt: acceptedAt,
             },
-            payload
-          )
+          },
+          payloadPath: staged!.path,
+        });
+        writeArtifactHead(workspaceRoot, artifact);
+      });
+    } else if (committed.replayed) {
+      const existing = readArtifactVersionRecord(workspaceRoot, artifactId, 1);
+      if (existing.artifact.contentDigest !== metadata.contentDigest) {
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'The Artifact import proof is inconsistent.'
         );
-        artifactCreated = true;
-        if (store.getDataRoot() !== null) {
-          const { responseKind, ...originalReceipt } = receipt;
-          await store.publishCommandReceipt(
-            {
-              ...originalReceipt,
-              command: 'artifact.import',
-              scope: { actorId, workspaceId: metadata.workspaceId },
-              response: { kind: 'artifact', id: artifact.id },
-            },
-            {
-              artifactId: artifact.id,
-              version: 1,
-              previousVersion: 0,
-              contentDigest: artifact.contentDigest,
-              commandKey: receipt.key,
-              inputHash: receipt.inputHash,
-              threadId: null,
-              turnId: null,
-              referenceId: null,
-            }
-          );
-        }
-        return ImportWorkspaceArtifactResponseSchema.parse({
-          artifactId: artifact.id,
-          artifactVersion: artifact.version,
-        });
-      },
-      replay: (record) => replayImportedFile(store, artifactId, actorId, metadata, record),
-      responseId: (result) => result.artifactId,
+      }
+    }
+
+    response = ImportWorkspaceArtifactResponseSchema.parse({
+      artifactId: committed.value.artifactId,
+      artifactVersion: committed.value.artifactVersion,
     });
   } catch (error) {
     cleanupUnproved = error instanceof ArtifactPayloadCleanupError;
     failures.push(error);
-    if (artifactCreated) {
-      try {
-        const receipt = store.getCommandRequest(
-          'artifact.import',
-          metadata.requestId,
-          { actorId, workspaceId: metadata.workspaceId },
-          workspaceDb
-        );
-        // A later maintenance failure can follow a committed receipt. Unknown results retain authority.
-        if (
-          !receipt &&
-          ((isSqliteError(error) && error.code.startsWith('SQLITE_CONSTRAINT')) ||
-            (error instanceof ControlStoreWorkerError &&
-              error.code === 'constraint' &&
-              error.commit === 'not-committed'))
-        ) {
-          withCanonicalFileWriteAdmission(reservation ?? input.admission, () =>
-            store.rollbackArtifactCreation(artifactId)
-          );
-        }
-      } catch (rollbackError) {
-        cleanupUnproved = true;
-        failures.push(rollbackError);
-      }
-    }
   }
   input.source.destroy();
   try {
@@ -247,47 +290,11 @@ export async function importArtifactFile(input: {
   if (!cleanupUnproved) reservation?.release();
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new ArtifactPayloadCleanupError(failures);
-  if (!response)
+  if (!response) {
     throw new OperationError('recovery_required', 'Artifact acknowledgement is unavailable.', 503);
+  }
   input.assertAuthorized();
   return response;
-}
-
-/** Proves an accepted receipt against the same immutable original without consuming retry bytes. */
-function replayImportedFile(
-  store: FsStore,
-  artifactId: string,
-  actorId: string,
-  metadata: ImportWorkspaceArtifactRequest & { readonly workspaceId: string },
-  record: CommandRequestRecord
-) {
-  const artifact = store.getArtifactVersion(metadata.workspaceId, artifactId, 1).artifact;
-  const origin = artifact.origin;
-  if (
-    record.response.kind !== 'artifact' ||
-    record.response.id !== artifactId ||
-    artifact.version !== 1 ||
-    artifact.content.format !== 'file' ||
-    artifact.content.byteLength !== metadata.byteLength ||
-    artifact.content.mediaType !== metadata.mediaType ||
-    artifact.contentDigest !== metadata.contentDigest ||
-    artifact.title !== metadata.title ||
-    origin.kind !== 'imported' ||
-    origin.sourceKind !== 'direct-import' ||
-    origin.sourceId !== metadata.requestId ||
-    origin.requestId !== metadata.requestId ||
-    origin.sourceDigest !== metadata.contentDigest ||
-    origin.actor.kind !== 'user' ||
-    origin.actor.id !== actorId ||
-    artifact.lastMutationRequestId !== metadata.requestId
-  ) {
-    throw new ArtifactAuthorityError(
-      'recovery_required',
-      'The Artifact import proof is inconsistent.'
-    );
-  }
-  store.assertArtifactContent(artifact);
-  return ImportWorkspaceArtifactResponseSchema.parse({ artifactId, artifactVersion: 1 });
 }
 
 type Selectors = {
@@ -296,12 +303,14 @@ type Selectors = {
   readonly threadId: string;
 };
 
-/** Shared exact-version command owner for inline and streamed originals; receipts never contain response snapshots. */
+/** Shared exact-version command owner for inline and streamed immutable Artifact versions off-Main. */
 export async function commitArtifactVersionCommand(
   input: {
-    readonly store: FsStore;
-    readonly workspaceDb: WorkspaceDb;
-    readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+    readonly store?: unknown;
+    readonly workspaceDb?: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'> | undefined;
+    readonly dataRoot?: string | undefined;
+    readonly isDeploymentAdministrator?: boolean | undefined;
+    readonly inflightCommands?: unknown;
     readonly context: AdmittedOperationContext;
     readonly assertAuthorized: () => void;
   } & (
@@ -319,14 +328,22 @@ export async function commitArtifactVersionCommand(
       }
   )
 ): Promise<CommitArtifactVersionResponse> {
-  const { store, metadata, context, workspaceDb } = input;
+  const { metadata, context } = input;
+  const dataRoot = input.dataRoot ?? input.workspaceDb?.dataRoot;
   const actorId = responsibleUserIdForActor(context.actorRef);
-  if (!actorId || metadata.workspaceId !== workspaceDb.workspaceId)
+  if (
+    !actorId ||
+    !dataRoot ||
+    (input.workspaceDb && metadata.workspaceId !== input.workspaceDb.workspaceId)
+  ) {
     throw new OperationError(
       WORKSPACE_ACCESS_DENIED.code,
       WORKSPACE_ACCESS_DENIED.message,
       WORKSPACE_ACCESS_DENIED.status
     );
+  }
+
+  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', metadata.workspaceId);
   const expectedVersion = metadata.expectedArtifactVersion + 1;
   const scope = {
     actorId,
@@ -341,254 +358,178 @@ export async function commitArtifactVersionCommand(
     threadId: undefined,
     artifactId: undefined,
   };
-  const receiptIdentity = {
-    key: commandRequestKey(input.command, metadata.requestId, scope),
-    inputHash: commandInputHash(commandInput),
-    artifactId: metadata.artifactId,
-    version: expectedVersion,
-    threadId: metadata.threadId,
-    turnId: deriveEntityId('tu', [
-      context.actorRef,
-      metadata.workspaceId,
-      metadata.threadId,
-      input.command,
-      metadata.requestId,
-    ]),
-  };
-  const replay = async () => {
-    input.assertAuthorized();
-    const result = await store.commitArtifactVersion({
-      replay: { db: workspaceDb, ...receiptIdentity },
-    });
-    if (!result) throw recovery('The Artifact acceptance record is unavailable.');
-    return result;
-  };
+  const commandKey = stableCommandKey(input.command, metadata.requestId, scope);
+  const inputHash = commandInputHash(commandInput);
+  const turnId = deriveEntityId('tu', [
+    context.actorRef,
+    metadata.workspaceId,
+    metadata.threadId,
+    input.command,
+    metadata.requestId,
+  ]);
+  const referenceId = deriveEntityId('it', [
+    metadata.workspaceId,
+    metadata.threadId,
+    turnId,
+    metadata.artifactId,
+    expectedVersion,
+  ]);
+  const contentDigest =
+    input.command === 'artifact.version-commit'
+      ? contentDigestForInline(input.metadata.content)
+      : input.metadata.contentDigest;
+
   let reservation: FileStorageReservation | undefined;
-  let publicationReservation: FileStorageReservation | undefined;
-  let publicationReservationAdopted = false;
   let staged: Awaited<ReturnType<typeof stageArtifactPayload>> | undefined;
   let cleanupUnproved = false;
   const failures: unknown[] = [];
   let response: CommitArtifactVersionResponse | undefined;
+
   try {
     input.assertAuthorized();
-    response =
-      (await store.commitArtifactVersion({ replay: { db: workspaceDb, ...receiptIdentity } })) ??
-      (await runIdempotentCommand<CommitArtifactVersionResponse>({
-        store,
-        workspaceDb,
-        inflightCommands: input.inflightCommands,
-        command: input.command,
-        requestId: metadata.requestId,
-        scope,
-        input: commandInput,
-        responseKind: 'artifact',
-        responseId: (result) => result.artifact.id,
-        execute: async (receipt) => {
-          const prior = await store.commitArtifactVersion({
-            replay: { db: workspaceDb, ...receiptIdentity },
-          });
-          if (prior) return prior;
-          store.assertArtifactVersionCommit(metadata);
-          let versionReceivingDirs: readonly string[] | undefined;
-          if (input.command === 'artifact.version-file-commit') {
-            const workspaceRoot = resolveDataRootPath(
-              workspaceDb.dataRoot,
-              'workspaces',
-              metadata.workspaceId
-            );
-            const stagingParent = resolveDataRootPath(
-              workspaceDb.dataRoot,
-              'workspaces',
-              '.staging'
-            );
-            const requestStageParent = resolveDataRootPath(
-              workspaceRoot,
-              'runtime',
-              'artifact-requests'
-            );
-            const artifactDir = resolveDataRootPath(
-              workspaceRoot,
-              'artifacts',
-              metadata.artifactId
-            );
-            const versionsDir = resolveDataRootPath(artifactDir, 'versions');
-            versionReceivingDirs = [artifactDir, versionsDir];
-            const current = store.getArtifact(metadata.workspaceId, metadata.artifactId);
-            const projectedArtifact = {
-              ...current,
-              version: expectedVersion,
-              title: input.metadata.title,
-              summary: input.metadata.summary,
-              content: {
-                format: 'file' as const,
+    const current = readArtifactHead(workspaceRoot, metadata.artifactId);
+    if (!current) {
+      throw new OperationError('not_found', `Artifact not found: ${metadata.artifactId}`, 404);
+    }
+
+    if (input.command === 'artifact.version-file-commit') {
+      const stagingParent = resolveDataRootPath(dataRoot, 'workspaces', '.staging');
+      const artifactDir = resolveDataRootPath(workspaceRoot, 'artifacts', metadata.artifactId);
+      const versionsDir = resolveDataRootPath(artifactDir, 'versions');
+      input.assertAuthorized();
+      context.signal?.throwIfAborted();
+      reservation = await input.file.admission.reserveTargetsAsync(
+        [
+          {
+            path: stagingParent,
+            writes: {
+              stagingBytes: BigInt(input.metadata.byteLength),
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: 0n,
+            },
+          },
+          {
+            path: versionsDir,
+            writes: {
+              stagingBytes: 0n,
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: BigInt(input.metadata.byteLength + 65_536),
+            },
+          },
+        ],
+        { sameDevice: true, ...(context.signal ? { signal: context.signal } : {}) }
+      );
+      input.assertAuthorized();
+      context.signal?.throwIfAborted();
+      staged = await stageArtifactPayload({
+        workspaceRoot,
+        stagingParent,
+        source: input.file.source,
+        expectedByteLength: input.metadata.byteLength,
+        expectedDigest: input.metadata.contentDigest,
+        reservation,
+        ...(context.signal ? { signal: context.signal } : {}),
+      });
+      await reservation.assertAvailableAsync();
+      await reservation.assertReceivingDevice?.(versionsDir);
+    }
+
+    input.assertAuthorized();
+    context.signal?.throwIfAborted();
+    const target = await workspaceTarget(dataRoot, metadata.workspaceId, { access: 'write' });
+    const committed = await getCoreStorageClient(dataRoot).write(
+      target,
+      filesSyncStorageOperations.ops.artifactVersionCommit,
+      {
+        caller: artifactCaller(actorId, input.isDeploymentAdministrator),
+        commit: {
+          workspaceId: metadata.workspaceId,
+          actorId,
+          requestId: metadata.requestId,
+          command: input.command,
+          artifactId: metadata.artifactId,
+          expectedArtifactVersion: metadata.expectedArtifactVersion,
+          contentDigest,
+          commandKey,
+          inputHash,
+          threadId: metadata.threadId,
+          turnId,
+          referenceId,
+        },
+      }
+    );
+
+    const versionDir = dirname(
+      artifactVersionRecordPath(workspaceRoot, metadata.artifactId, committed.value.version)
+    );
+    if (!existsSync(versionDir)) {
+      const recordedAt = new Date().toISOString();
+      const nextArtifact: ArtifactVersionRecord['artifact'] = {
+        ...current,
+        version: committed.value.version,
+        title: metadata.title,
+        summary: metadata.summary,
+        content:
+          input.command === 'artifact.version-commit'
+            ? input.metadata.content
+            : {
+                format: 'file',
                 mediaType: input.metadata.mediaType,
                 byteLength: input.metadata.byteLength,
               },
-              contentDigest: input.metadata.contentDigest,
-              lastMutationRequestId: input.metadata.requestId,
-              updatedAt: receipt.createdAt,
-            };
-            const projectedReferenceId = `it_${'0'.repeat(36)}`;
-            const projectedDescriptorBytes = Buffer.byteLength(
-              JSON.stringify(
-                writeRetainedV1({
-                  artifact: projectedArtifact,
-                  version: {
-                    actor: context.actorRef,
-                    threadId: input.metadata.threadId,
-                    turnId: receiptIdentity.turnId,
-                  },
-                  reference: {
-                    artifactId: input.metadata.artifactId,
-                    version: expectedVersion,
-                    id: projectedReferenceId,
-                    turnId: receiptIdentity.turnId,
-                  },
-                })
-              ),
-              'utf8'
-            );
-            const projectedHeadBytes = Buffer.byteLength(
-              JSON.stringify(writeRetainedV1(projectedArtifact)),
-              'utf8'
-            );
-            const projectedMarkerBytes = Buffer.byteLength(
-              JSON.stringify({
-                artifactId: input.metadata.artifactId,
-                version: expectedVersion,
-                previousVersion: input.metadata.expectedArtifactVersion,
-                contentDigest: input.metadata.contentDigest,
-                commandKey: receiptIdentity.key,
-                inputHash: receiptIdentity.inputHash,
-                threadId: input.metadata.threadId,
-                turnId: receiptIdentity.turnId,
-                referenceId: projectedReferenceId,
-              }),
-              'utf8'
-            );
-            const publicationOverhead = BigInt(
-              projectedDescriptorBytes + projectedHeadBytes + projectedMarkerBytes + 65_536
-            );
-            input.assertAuthorized();
-            context.signal?.throwIfAborted();
-            const [stagedRes, pubRes] = await input.file.admission.reserveBatchAsync(
-              [
-                {
-                  targets: [
-                    {
-                      path: stagingParent,
-                      writes: {
-                        stagingBytes: BigInt(input.metadata.byteLength),
-                        extractionBytes: 0n,
-                        derivativeBytes: 0n,
-                        publicationBytes: 0n,
-                      },
-                    },
-                  ],
-                },
-                {
-                  sameDevice: true,
-                  targets: [
-                    {
-                      path: requestStageParent,
-                      writes: {
-                        stagingBytes: BigInt(input.metadata.byteLength),
-                        extractionBytes: 0n,
-                        derivativeBytes: 0n,
-                        publicationBytes: publicationOverhead,
-                      },
-                    },
-                    {
-                      path: artifactDir,
-                      writes: {
-                        stagingBytes: 0n,
-                        extractionBytes: 0n,
-                        derivativeBytes: 0n,
-                        publicationBytes: 0n,
-                      },
-                    },
-                    {
-                      path: versionsDir,
-                      writes: {
-                        stagingBytes: 0n,
-                        extractionBytes: 0n,
-                        derivativeBytes: 0n,
-                        publicationBytes: 0n,
-                      },
-                    },
-                  ],
-                },
-              ],
-              context.signal ? { signal: context.signal } : {}
-            );
-            reservation = stagedRes!;
-            publicationReservation = pubRes!;
-            input.assertAuthorized();
-            context.signal?.throwIfAborted();
-            staged = await stageArtifactPayload({
-              workspaceRoot,
-              stagingParent,
-              source: input.file.source,
-              expectedByteLength: input.metadata.byteLength,
-              expectedDigest: input.metadata.contentDigest,
-              reservation,
-              ...(context.signal ? { signal: context.signal } : {}),
-            });
-          }
-          input.assertAuthorized();
-          context.signal?.throwIfAborted();
-          await reservation?.assertAvailableAsync();
-          await publicationReservation?.assertAvailableAsync();
-          if (publicationReservation && versionReceivingDirs) {
-            for (const dir of versionReceivingDirs) {
-              await publicationReservation.assertReceivingDevice?.(dir);
-            }
-          }
-          input.assertAuthorized();
-          context.signal?.throwIfAborted();
-          const admission =
-            input.command === 'artifact.version-file-commit'
-              ? input.file.admission
-              : input.admission;
-          const result = await store.commitArtifactVersion(
-            {
-              ...metadata,
+        contentDigest,
+        lastMutationRequestId: metadata.requestId,
+        updatedAt: recordedAt,
+      };
+      const publish = () => {
+        publishArtifactVersionRecord({
+          workspaceRoot,
+          record: {
+            artifact: nextArtifact,
+            version: {
               actor: context.actorRef,
-              recordedAt: receipt.createdAt,
-              command: input.command,
-              content:
-                input.command === 'artifact.version-commit'
-                  ? input.metadata.content
-                  : {
-                      format: 'file',
-                      mediaType: input.metadata.mediaType,
-                      byteLength: input.metadata.byteLength,
-                    },
-              ...(input.command === 'artifact.version-file-commit'
-                ? { contentDigest: input.metadata.contentDigest }
-                : {}),
+              threadId: metadata.threadId,
+              turnId,
             },
-            staged,
-            admission,
-            receipt,
-            () => {
-              input.assertAuthorized();
-              context.signal?.throwIfAborted();
-            },
-            publicationReservation
-              ? {
-                  reservation: publicationReservation,
-                  onAdopt: () => {
-                    publicationReservationAdopted = true;
-                  },
-                }
-              : undefined
-          );
-          return result;
-        },
-        replay,
-      }));
+          },
+          ...(staged ? { payloadPath: staged.path } : {}),
+        });
+        writeArtifactHead(workspaceRoot, nextArtifact);
+      };
+      const admission =
+        reservation ??
+        (input.command === 'artifact.version-file-commit' ? input.file.admission : input.admission);
+      if (admission) {
+        withCanonicalFileWriteAdmission(admission, publish);
+      } else {
+        publish();
+      }
+    }
+
+    const published = readArtifactVersionRecord(
+      workspaceRoot,
+      metadata.artifactId,
+      committed.value.version
+    );
+    response = CommitArtifactVersionResponseSchema.parse({
+      artifact: published.artifact,
+      version: {
+        artifactId: published.artifact.id,
+        workspaceId: published.artifact.workspaceId,
+        artifactVersion: published.artifact.version,
+        parentVersion: published.artifact.version === 1 ? null : published.artifact.version - 1,
+        title: published.artifact.title,
+        summary: published.artifact.summary,
+        contentDigest: published.artifact.contentDigest,
+        actor: published.version.actor,
+        threadId: published.version.threadId,
+        turnId: published.version.turnId,
+        requestId: published.artifact.lastMutationRequestId,
+        recordedAt: published.artifact.updatedAt,
+      },
+    });
   } catch (error) {
     cleanupUnproved = error instanceof ArtifactPayloadCleanupError;
     failures.push(error);
@@ -601,15 +542,14 @@ export async function commitArtifactVersionCommand(
     failures.push(error);
   }
   if (!cleanupUnproved) reservation?.release();
-  if (!publicationReservationAdopted) publicationReservation?.release();
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new ArtifactPayloadCleanupError(failures);
-  if (!response) throw recovery('The Artifact version acknowledgement is unavailable.');
+  if (!response) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact version acknowledgement is unavailable.'
+    );
+  }
   input.assertAuthorized();
   return response;
-}
-
-/** Creates the existing fail-closed Artifact-family unknown-result refusal. */
-function recovery(message: string): ArtifactAuthorityError {
-  return new ArtifactAuthorityError('recovery_required', message);
 }

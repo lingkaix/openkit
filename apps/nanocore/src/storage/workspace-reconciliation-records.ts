@@ -5,12 +5,12 @@ import {
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type WorkspaceReconciliationRecord,
   WorkspaceReconciliationRecordSchema,
 } from '@openkit/protocol/retained';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
-import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
 import {
   listWorkspaceReconciliationRecords,
   matchesCompletedWorkspaceCaptureRecovery,
@@ -29,6 +29,13 @@ import { listWorkspaceMaterializationRecords } from './workspace-handoff-read.js
 interface WorkspaceReconciliationRecordRow {
   readonly schemaVersion: unknown;
   readonly payload_json: string;
+}
+
+function workspaceScopeDigest(workspaceId: string): string {
+  if (workspaceId.length < 1 || workspaceId.length > 512) {
+    throw new Error('Worker Workspace is invalid.');
+  }
+  return `sha256:${sha256Hex(JSON.stringify({ workspaceId }))}`;
 }
 /** Only original backend facts used by this Workspace reconciliation tuple; no current-authority boolean. */
 export type WorkspaceCaptureAnchor = Pick<
@@ -153,7 +160,7 @@ export function recordWorkspaceCaptureRecovery(
     identity.turnId !== anchor.turnId ||
     identity.launchId !== anchor.launchId ||
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
-    identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
+    identity.scopeDigest !== workspaceScopeDigest(anchor.workspaceId) ||
     identity.sandboxId !== incarnationId ||
     !['turn-end', 'release', 'successor', 'launch'].some(
       (boundary) => identity.collectionId === `${boundary}-${hash}`

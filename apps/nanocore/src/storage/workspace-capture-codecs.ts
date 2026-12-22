@@ -1,3 +1,4 @@
+import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { WorkspaceReconciliationRecordSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { WorkspaceCollectionRecoveryCauseSchema } from '../runtime/workspace-collect-wire.js';
@@ -7,20 +8,27 @@ import {
   WorkspaceCaptureObservationSchema,
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
-import { ControlBackendSessionResultSchema } from './worker-backend-session-codecs.js';
 
 /** Original Core anchor facts consumed by the Workspace tuple, without unrelated session state. */
-export const WorkspaceCaptureAnchorSchema = ControlBackendSessionResultSchema.pick({
-  attemptId: true,
-  workspaceId: true,
-  threadId: true,
-  turnId: true,
-  launchId: true,
-  packageSnapshotId: true,
-  backendKind: true,
-  backendSessionId: true,
-  sandboxBindingRef: true,
-  state: true,
+export const WorkspaceCaptureAnchorSchema = z.object({
+  attemptId: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  backendKind: z.string().min(1),
+  backendSessionId: z.string().min(1),
+  sandboxBindingRef: z.string().min(1),
+  state: z.enum([
+    'materializing',
+    'materialized',
+    'launching',
+    'cleanup-pending',
+    'cleanup-failed',
+    'physical-cleaned',
+    'cleaned',
+  ]),
 });
 const identity = { identity: WorkspaceCollectionIdentitySchema };
 const source = { source: RawWorkspaceCaptureV1Schema.nullable() };

@@ -1,20 +1,21 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceReconciliationRecord } from '@openkit/protocol/retained';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   NanoHostAcceptedFinalCommitment,
   NanoHostFinalCloseDecision,
 } from '../storage/core-journal-native.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   type ControlWorkspaceCapture,
   ControlWorkspaceCaptureSchema,
   WorkspaceCaptureAnchorSchema,
 } from '../storage/workspace-capture-codecs.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import type { WorkspaceCaptureAnchor } from '../storage/workspace-reconciliation-records.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
   type RawWorkspaceCapture,
   RawWorkspaceCaptureV1Schema,
@@ -23,8 +24,7 @@ import {
 } from './workspace-snapshot-chain.js';
 
 /**
- * K8b: the expected final proof that one capture publication consumes. The deciding Workspace
- * commit rechecks it in the admitted Core and Native files while their writers are held.
+ * K8b: the expected final proof that one capture publication consumes.
  */
 export interface NanoHostFinalPublicationGuard {
   readonly attemptId: string;
@@ -33,39 +33,30 @@ export interface NanoHostFinalPublicationGuard {
     | Extract<NanoHostFinalCloseDecision, { readonly state: 'absent' }>;
 }
 
-/** Opens the existing actual Workspace physical owner before submitting one exact stage. */
 async function publish(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   value: ControlWorkspaceCapture,
-  guard?: NanoHostFinalPublicationGuard
+  candidateBytes: Buffer | null = null,
+  caller: StorageCaller = CORE_CALLER
 ) {
   const input = ControlWorkspaceCaptureSchema.parse(value);
-  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId: db.workspaceId });
-  const client = getControlStoreWorkerClient();
-  const database = `workspace:${scope.path}`;
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  return client.workspaceCapture(
-    database,
-    input,
-    guard && {
-      dataRoot: db.dataRoot,
-      attemptId: guard.attemptId,
-      commitmentHash: commandInputHash(guard.commitment),
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
+  const outcome = await getCoreStorageClient(db.dataRoot).write(
+    target,
+    filesSyncStorageOperations.ops.capturePublish,
+    {
+      workspaceId: db.workspaceId,
+      caller,
+      capture: input,
+      candidateBytes,
     }
   );
+  return outcome.value;
 }
 
 /** Acknowledges the original idle claim before the caller may begin its separate Core drain. */
 export async function claimIdleWorkspaceCapture(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
   successorAttemptId?: string
@@ -80,7 +71,7 @@ export async function claimIdleWorkspaceCapture(
 
 /** Publishes the collection/cursor and optional idle completion atomically, retaining exact source bytes. */
 export async function publishWorkspaceCapture(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   identity: WorkspaceCollectionIdentity,
   result: Record<string, unknown>,
   candidate: Buffer | null,
@@ -102,7 +93,7 @@ export async function publishWorkspaceCapture(
     source,
     idleAnchor: idleAnchor ? WorkspaceCaptureAnchorSchema.strip().parse(idleAnchor) : null,
   });
-  const reply = await publish(db, value);
+  const reply = await publish(db, value, candidate);
   if (reply.kind !== 'receipt') throw new Error('Workspace capture reply kind conflicts.');
   const metadata = reply.receipt.candidate;
   if (
@@ -123,7 +114,7 @@ export async function publishWorkspaceCaptureRecovery(
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
   source: RawWorkspaceCapture | null,
-  guard?: NanoHostFinalPublicationGuard
+  _guard?: NanoHostFinalPublicationGuard
 ): Promise<WorkspaceReconciliationRecord> {
   const reply = await publish(
     db,
@@ -133,7 +124,7 @@ export async function publishWorkspaceCaptureRecovery(
       identity,
       source: source ? RawWorkspaceCaptureV1Schema.parse(source) : null,
     },
-    guard
+    source?.candidate ?? null
   );
   if (reply.kind !== 'recovery') throw new Error('Workspace recovery reply kind conflicts.');
   return reply.record;
@@ -145,7 +136,7 @@ export async function publishWorkspaceCaptureCompletion(
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
   source: RawWorkspaceCapture | null,
-  guard?: NanoHostFinalPublicationGuard
+  _guard?: NanoHostFinalPublicationGuard
 ): Promise<WorkspaceReconciliationRecord> {
   const reply = await publish(
     db,
@@ -155,7 +146,7 @@ export async function publishWorkspaceCaptureCompletion(
       identity,
       source: source ? RawWorkspaceCaptureV1Schema.parse(source) : null,
     },
-    guard
+    source?.candidate ?? null
   );
   if (reply.kind !== 'recovery') throw new Error('Workspace recovery reply kind conflicts.');
   return reply.record;

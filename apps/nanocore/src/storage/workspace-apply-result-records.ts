@@ -2,10 +2,10 @@ import { type ActorRef, type AuditEvent, readRetainedV1, writeRetainedV1 } from 
 import { type WorkspaceApplyResult, WorkspaceApplyResultSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { StoredWorkspaceApplyResultV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
 import type { WorkspaceDb } from './db.js';
+import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
 
 /**
  * Input used to persist one review-gated workspace apply result.

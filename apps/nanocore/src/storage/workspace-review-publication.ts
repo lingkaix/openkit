@@ -1,73 +1,50 @@
 import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import type { WorkspaceDb } from './db.js';
-import { nativeProductScope } from './workspace-file-records.js';
+import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import {
   type ControlWorkspaceReviewDecision,
   ControlWorkspaceReviewDecisionSchema,
   type ControlWorkspaceReviewFinish,
   ControlWorkspaceReviewFinishSchema,
 } from './workspace-review-codecs.js';
+import { workspaceTarget } from './workspace-target.js';
 
-/**
- * Publishes the original nonaccepted Review/Audit tuple through its actual Workspace owner.
- * @param workspaceDb Existing admitted Workspace connection; Main stays a reader.
- * @param input Exact original decision and attributable Audit facts.
- * @param changeSetId Existing verified Review lineage for local reconstruction of a bounded native refusal.
- * @param beforeSubmit Current Main authority check after awaited native opening, never transmitted.
- * @returns The original joined Review only after its covering FULL acknowledgement.
- */
+/** Publishes the original nonaccepted Review/Audit tuple through the shared storage worker. */
 export async function publishWorkspaceReviewDecision(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   input: ControlWorkspaceReviewDecision,
-  changeSetId: string,
-  beforeSubmit: () => void
+  _changeSetId: string,
+  beforeSubmit: () => void,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<WorkspaceSyncReviewItem> {
   const parsed = ControlWorkspaceReviewDecisionSchema.parse(input);
-  const scope = nativeProductScope(workspaceDb.dataRoot, {
-    kind: 'workspace',
-    workspaceId: workspaceDb.workspaceId,
-  });
-  const database = `workspace:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: workspaceDb.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
+  const target = await workspaceTarget(workspaceDb.dataRoot, workspaceDb.workspaceId, {
+    access: 'write',
   });
   beforeSubmit();
-  return client.workspaceReviewDecision(database, parsed, changeSetId);
+  const outcome = await getCoreStorageClient(workspaceDb.dataRoot).write(
+    target,
+    filesSyncStorageOperations.ops.reviewDecide,
+    { workspaceId: workspaceDb.workspaceId, caller, decision: parsed }
+  );
+  return outcome.value;
 }
 
-/**
- * Publishes the complete original accepted finish after its separately durable Plan and filesystem effect.
- * @param workspaceDb Actual admitted Workspace connection; Main remains a reader.
- * @param input Exact Result, original request and attributable decision facts.
- * @returns Only after the covering FULL acknowledgement; missing ACK remains unknown.
- */
+/** Publishes the complete original accepted finish through the shared storage worker. */
 export async function publishWorkspaceReviewFinish(
-  workspaceDb: WorkspaceDb,
-  input: ControlWorkspaceReviewFinish
+  workspaceDb: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  input: ControlWorkspaceReviewFinish,
+  caller: StorageCaller = CORE_CALLER
 ): Promise<void> {
   const parsed = ControlWorkspaceReviewFinishSchema.parse(input);
-  const scope = nativeProductScope(workspaceDb.dataRoot, {
-    kind: 'workspace',
-    workspaceId: workspaceDb.workspaceId,
+  const target = await workspaceTarget(workspaceDb.dataRoot, workspaceDb.workspaceId, {
+    access: 'write',
   });
-  const client = getControlStoreWorkerClient();
-  const database = `workspace:${scope.path}`;
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: workspaceDb.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  return client.workspaceReviewFinish(database, parsed, parsed.result.changeSetId);
+  await getCoreStorageClient(workspaceDb.dataRoot).write(
+    target,
+    filesSyncStorageOperations.ops.reviewFinish,
+    { workspaceId: workspaceDb.workspaceId, caller, finish: parsed }
+  );
 }

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Item, Turn } from '@openkit/protocol';
 import {
+  ActorRefSchema,
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
   readRetainedV1,
@@ -35,17 +36,31 @@ import {
   syncCanonicalTreeAsync,
   syncTreeDirectory,
 } from '@openkit/storage';
+import { z } from 'zod';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
-import {
-  type ArtifactVersionCommit,
-  ArtifactVersionCommitSchema,
-} from '../control-store-product-records.js';
-import { ActorRefReaderSchema } from '../knowledge-proposal-codecs.js';
 import { StoredArtifactSnapshotV1Schema as ArtifactReaderSchema } from '../retained-work-events-v1.js';
 import type { FileStorageAdmission } from './file-admission.js';
 import { ArtifactPayloadCleanupError } from './file-payload.js';
 import { artifactFilePayloadPath, verifyArtifactFilePayload } from './file-records.js';
+
+const ArtifactIdentitySchema = z.string().min(1);
+const ArtifactContentDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const ActorRefReaderSchema = z.union(ActorRefSchema.options.map((schema) => schema.strip()));
+
+/** Committed Artifact version proof persisted in `artifact_version_heads` and request staging. */
+export const ArtifactVersionCommitSchema = z.strictObject({
+  artifactId: ArtifactIdentitySchema,
+  version: z.number().int().positive(),
+  previousVersion: z.number().int().nonnegative(),
+  contentDigest: ArtifactContentDigestSchema,
+  commandKey: ArtifactIdentitySchema,
+  inputHash: z.string().regex(/^(sha256:)?[a-f0-9]{64}$/),
+  threadId: ArtifactIdentitySchema.nullable(),
+  turnId: ArtifactIdentitySchema.nullable(),
+  referenceId: ArtifactIdentitySchema.nullable(),
+});
+export type ArtifactVersionCommit = z.infer<typeof ArtifactVersionCommitSchema>;
 
 type Artifact = ArtifactVersionRecord['artifact'];
 

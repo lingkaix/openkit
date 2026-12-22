@@ -2,7 +2,7 @@ import {
   GetWorkspaceSyncReviewResponseSchema,
   type SubmitWorkspaceSyncReviewDecisionResponse,
 } from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
+import type { ActorRef, ArtifactSchema } from '@openkit/protocol';
 import { compareCodeUnits } from '@openkit/protocol';
 import {
   type WorkspaceApplyPlan,
@@ -11,12 +11,12 @@ import {
   type WorkspaceSyncReviewDecision,
   type WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
+import type { z } from 'zod';
 import { listArtifactReviews } from '../artifact-reviews.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import type { FsStore } from '../lib/store.js';
-import { StoreRecordNotFoundError } from '../lib/store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import {
@@ -44,7 +44,7 @@ import {
 const workspaceReviewDecisionTails = new Map<string, Promise<void>>();
 
 /** Parsed artifact read model used by workspace-review projections. */
-type ArtifactReadModel = ReturnType<FsStore['listArtifacts']>[number];
+type ArtifactReadModel = z.infer<typeof ArtifactSchema>;
 
 /**
  * Parses one workspace synchronization review artifact into a public App API item.
@@ -131,7 +131,7 @@ export async function decideWorkspaceSyncReview(input: {
   readonly decision: WorkspaceSyncReviewDecision;
   readonly requestId: string;
   readonly reviewId: string;
-  readonly store: FsStore;
+  readonly store?: unknown;
   readonly workspaceDb: WorkspaceDb;
   readonly workspaceId: string;
 }): Promise<SubmitWorkspaceSyncReviewDecisionResponse> {
