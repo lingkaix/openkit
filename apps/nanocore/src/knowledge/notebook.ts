@@ -1334,6 +1334,26 @@ export class KnowledgeNotebook {
     return { revisions, nextRevision: revision };
   }
 
+  /** Reads the commit that gave a page the bytes that it has in this revision. */
+  async introducingRevisionAsync(
+    revision: string,
+    path: string
+  ): Promise<Omit<NotebookRevision, 'files'>> {
+    if (!(await this.inspectRevisionAsync(revision)).entries[path])
+      throw new NotebookError('invalid_request');
+    const introduced = await this.gitAsync([
+      '--literal-pathspecs',
+      'log',
+      '-1',
+      '--format=%H',
+      revision,
+      '--',
+      path,
+    ]);
+    const { entries: _entries, ...record } = await this.inspectRevisionAsync(introduced.trim());
+    return record;
+  }
+
   /** Returns the same bounded published ancestry page off the event loop without synchronous Git children. */
   async historyAsync(input: { readonly revision?: string; readonly limit?: number } = {}): Promise<{
     readonly revisions: readonly Omit<NotebookRevision, 'files'>[];

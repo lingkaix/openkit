@@ -8,7 +8,11 @@ import {
   LIGHT_APP_CAPABILITIES,
   type LightAppCatalogItem,
 } from '@openkit/protocol/retained';
-import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  callingWork,
+  type FamilyImplementations,
+} from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -43,12 +47,7 @@ export function validateKernelInput<T>(run: () => T): T {
 }
 
 export function appSender(context: AdmittedOperationContext): Sender {
-  const source =
-    context.kind === 'worker'
-      ? context.lineage
-      : context.kind === 'coordinator'
-        ? context
-        : context.queryContext;
+  const source = callingWork(context);
   return {
     actor: context.actorRef,
     authentication: context.authentication,

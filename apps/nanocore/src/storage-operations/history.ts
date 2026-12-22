@@ -15,6 +15,7 @@ import { historySearchOperations } from '../runtime/history-message-search.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
 import { historyWriteOperations } from '../runtime/history-write-operations.js';
 import { readableCountOperations } from '../runtime/readable-counts.js';
+import { sourceLineageOperations } from '../runtime/source-lineage-read.js';
 import { threadCommandOperations } from '../runtime/thread-command-operations.js';
 import { threadDashboardOperations } from '../runtime/thread-dashboard-read.js';
 import { threadReceiptOperations } from '../runtime/thread-read-receipts.js';
@@ -45,6 +46,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   historyWriteOperations,
   presentationWrites,
   readableCountOperations,
+  sourceLineageOperations,
   threadCommandOperations,
   threadDashboardOperations,
   threadReceiptOperations,

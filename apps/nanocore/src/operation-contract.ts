@@ -94,6 +94,13 @@ export type FamilyImplementations<T> = Pick<
   OperationImplementations,
   Extract<keyof T, JsonOperationId>
 >;
+/** The running work that makes this call, or null when a person or an integration makes it. */
+export function callingWork(
+  context: AdmittedOperationContext
+): { readonly threadId: string; readonly turnId?: string } | null {
+  if (context.kind === 'worker') return context.lineage;
+  return context.kind === 'coordinator' ? context : (context.queryContext ?? null);
+}
 /** Requires a human-authenticated entry where the family has no worker projection. */
 export function publicOperationActor(context: OperationInvocationContext): Actor {
   if (context.kind === 'worker' || context.kind === 'bootstrap')

@@ -1,36 +1,35 @@
-import { createHash } from 'node:crypto';
 import { formatReferenceUri, parseReferenceUri } from '@openkit/protocol';
-import { parseOkfDocument, stringListFrontmatterField } from './okf.js';
+import { type OkfDocument, stringListFrontmatterField } from './okf.js';
 
-/** Reads current unresolved subjects from the Notebook, without treating evidence as a subject. */
+/**
+ * Pages of a notebook that an Observation reports as contradicted and that nobody has settled.
+ *
+ * A page that the Observation only cites as evidence is not one of them. An Observation about exact
+ * bytes says nothing about other bytes of the same page.
+ *
+ * @returns References of the contradicted pages, without a digest.
+ */
 export function unresolvedNotebookSubjects(
-  files: Readonly<Record<string, string>>,
+  pages: ReadonlyMap<
+    string,
+    { readonly document: OkfDocument | null; readonly contentDigest: string }
+  >,
   pageScopeId: string
 ): ReadonlySet<string> {
   const subjects = new Set<string>();
-  for (const [path, content] of Object.entries(files)) {
-    const parsed = parseOkfDocument({ path, content });
-    if (!parsed.ok) continue;
-    const fields = parsed.document.frontmatter;
+  for (const { document } of pages.values()) {
     if (
-      fields.type !== 'Observation' ||
-      fields.conflict_status !== 'unresolved' ||
-      !['draft', 'active'].includes(String(fields.openkit_status))
+      document?.frontmatter.type !== 'Observation' ||
+      document.frontmatter.conflict_status !== 'unresolved' ||
+      !['draft', 'active'].includes(String(document.frontmatter.openkit_status))
     )
       continue;
-    for (const reference of stringListFrontmatterField(parsed.document, 'subject_refs') ?? []) {
+    for (const reference of stringListFrontmatterField(document, 'subject_refs') ?? []) {
       const subject = parseReferenceUri(reference);
-      if (!subject || subject.reference.scopeId !== pageScopeId) continue;
-      // A version-specific assessment cannot acquire an object-wide claim about later bytes.
-      if (subject.contentDigest !== undefined) {
-        const target = files[`${subject.reference.objectId}.md`];
-        if (
-          target === undefined ||
-          subject.contentDigest !== `sha256:${createHash('sha256').update(target).digest('hex')}`
-        )
-          continue;
-      }
-      subjects.add(formatReferenceUri(subject.reference));
+      if (subject?.reference.scopeId !== pageScopeId) continue;
+      const about = subject.contentDigest;
+      if (about === undefined || pages.get(subject.reference.objectId)?.contentDigest === about)
+        subjects.add(formatReferenceUri(subject.reference));
     }
   }
   return subjects;

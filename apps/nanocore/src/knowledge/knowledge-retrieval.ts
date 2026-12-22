@@ -1,0 +1,455 @@
+import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
+import {
+  type ActorRef,
+  allocateEntityId,
+  canonicalJsonText,
+  RetrievalTraceReferenceSchema,
+} from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  type KnowledgeRetrievalResponse,
+  KnowledgeRetrievalResponseSchema,
+  type RetrieveKnowledgeRequest,
+  RetrieveKnowledgeRequestSchema,
+} from '@openkit/protocol/retained';
+import { parseDocument } from 'yaml';
+import { z } from 'zod';
+import {
+  type AdmittedOperationContext,
+  callingWork,
+  type OperationImplementations,
+} from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import {
+  getRetrievalService,
+  type RetrievalDocument,
+  type RetrievalResult,
+  RetrievalServiceError,
+} from '../retrieval-service.js';
+import { type WorkspaceHistoryScope, workspaceHistory } from '../runtime/work-history.js';
+import { recordTurn } from '../runtime/work-history-writes.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  type NotebookPage,
+  type NotebookPages,
+  type PageExclusion,
+  type PageState,
+  readNotebookPages,
+} from './notebook-pages.js';
+import { stringFrontmatterField, stringListFrontmatterField } from './okf.js';
+import { mapKnowledgeError } from './workspace-knowledge-service.js';
+
+/*
+ * Selection of notebook pages for a question.
+ *
+ * The Retrieval Kernel ranks, and only pages that are open for this answer reach it. The notebook
+ * owner then decides which of the ranked pages count as facts. Every page that a caller learns about
+ * is compared again with the current notebook before the result leaves.
+ */
+
+/** Most text matches that the Kernel ranks for one question. */
+const MAX_MATCHES = 1000;
+/** Default number of pages that a caller gets as context. */
+const CONTEXT_PAGES = 5;
+
+/** Who asks, in which Workspace, and what receives the result. */
+export interface KnowledgeAsker {
+  readonly scope: WorkspaceHistoryScope;
+  readonly actor: ActorRef;
+  /** The deployment, for the record of the retrieval. */
+  readonly serverId: string;
+  readonly caller: KnowledgeRetrievalResponse['caller'];
+  /** The running work that asks. Null when a person or an integration asks directly. */
+  readonly work: { readonly threadId: string; readonly turnId?: string | undefined } | null;
+  /** Whether a model reads the result. */
+  readonly toModel: boolean;
+  /** Throws when the caller lost its right to ask. */
+  readonly assertCurrent: () => Promise<void>;
+}
+
+/** Describes the caller of one admitted operation. */
+export function knowledgeAsker(
+  dataRoot: string,
+  serverId: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): KnowledgeAsker {
+  const work = callingWork(context);
+  const { actorRef, caller, delivery, kind, signal } = context;
+  return {
+    scope: { ...workspaceHistory(dataRoot, workspaceId, caller), signal },
+    actor: actorRef,
+    serverId,
+    caller:
+      kind === 'worker' || kind === 'coordinator' ? 'task-mode' : work ? 'assistant' : 'app-api',
+    work: work && { threadId: work.threadId, turnId: work.turnId },
+    toModel: delivery === 'model' || kind !== 'public',
+    assertCurrent: async () => {
+      signal?.throwIfAborted();
+      await context.recheckAdmission?.();
+    },
+  };
+}
+
+const failed = (message: string, status: 409 | 503, cause?: unknown) =>
+  new OperationError('knowledge_retrieval_failed', message, status, { cause });
+
+/** Gives the error of an operation that reads the notebook a public form. */
+export function mapRetrievalError(error: unknown): never {
+  if (error instanceof RetrievalServiceError)
+    throw failed('The search of the notebook is not available now.', 503, error);
+  return mapKnowledgeError(error);
+}
+
+/** Byte ranges that the Kernel searches: the body, the description and the tags. */
+function searchedRanges(content: string, body: string): { start: number; end: number }[] {
+  const bodyStart = content.length - body.length;
+  const range = (start: number, end: number) => ({
+    start: Buffer.byteLength(content.slice(0, start)),
+    end: Buffer.byteLength(content.slice(0, end)),
+  });
+  const ranges = body.length > 0 ? [range(bodyStart, content.length)] : [];
+  const yamlEnd = content.lastIndexOf('\n---\n', bodyStart);
+  if (content.startsWith('---\n') && yamlEnd >= 4) {
+    const yaml = parseDocument(content.slice(4, yamlEnd));
+    for (const key of ['description', 'tags']) {
+      const node = yaml.get(key, true);
+      if (node && typeof node === 'object' && 'range' in node && Array.isArray(node.range))
+        ranges.push(range(4 + node.range[0], 4 + node.range[1]));
+    }
+  }
+  return ranges.sort((left, right) => left.start - right.start);
+}
+
+/** The language that a page names, when the Kernel can analyze it. */
+export function pageLanguage({ document }: NotebookPage): 'zh' | 'ja' | 'unicode' | undefined {
+  const language = document && stringFrontmatterField(document, 'language');
+  return language === 'zh' || language === 'ja' || language === 'unicode' ? language : undefined;
+}
+
+/** The title that a reader sees for a page. */
+export function pageTitle({ id, document }: NotebookPage): string {
+  return (document && stringFrontmatterField(document, 'title')) || id;
+}
+
+function kernelDocument(page: NotebookPage, revision: string): RetrievalDocument {
+  const { id, content, contentDigest, document } = page;
+  const size = Buffer.byteLength(content);
+  const language = pageLanguage(page);
+  return {
+    key: { namespace: 'knowledge', id },
+    revision,
+    digest: contentDigest.slice('sha256:'.length),
+    size,
+    name: `${id}.md`,
+    title: pageTitle(page),
+    media_type: 'text/markdown',
+    text_ranges: document ? searchedRanges(content, document.body) : [{ start: 0, end: size }],
+    ...(language ? { language } : {}),
+    locator: `knowledge/pages/${id}.md`,
+    content: { kind: 'inline-text', text: content },
+  };
+}
+
+/** Searches of one partition, one after the other: each needs the index that it published. */
+const searches = new Map<string, Promise<unknown>>();
+
+/** Ranks the open pages for a query. */
+async function rank(
+  { scope: { dataRoot, owner, signal }, actor, work }: KnowledgeAsker,
+  notebook: NotebookPages,
+  query: string
+): Promise<RetrievalResult> {
+  const documents: RetrievalDocument[] = [];
+  let everyPageIsOpen = true;
+  for (const page of notebook.pages.values()) {
+    if (page.isOpen) documents.push(kernelDocument(page, notebook.revision));
+    else everyPageIsOpen = false;
+    if (documents.length % 8 === 7) await yieldToMain();
+  }
+  // Most notebooks are open to every member, who then share one index.
+  const audience = everyPageIsOpen ? 'everyone' : [actor.kind, actor.id, work ? 'thread' : 'self'];
+  const partition = JSON.stringify([
+    'knowledge',
+    owner.workspaceId,
+    notebook.knowledgeBaseId,
+    audience,
+  ]);
+  const view = { scope: partition, documents };
+  const service = getRetrievalService(dataRoot, notebook.workspaceRoot);
+  const key = `${notebook.workspaceRoot}\n${partition}`;
+  const search = (searches.get(key) ?? Promise.resolve())
+    .catch(() => undefined)
+    .then(async () => {
+      await service.publish(view, await service.inspect(partition, signal), signal);
+      return service.search({ mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES }, signal);
+    });
+  searches.set(key, search);
+  try {
+    const result = await search;
+    const { inventory_complete: inventory, representations_complete: texts } = result.coverage;
+    if (!inventory || !texts) throw failed('The search did not reach every page.', 503);
+    return result;
+  } finally {
+    if (searches.get(key) === search) searches.delete(key);
+  }
+}
+
+interface Position {
+  readonly pinned: boolean;
+  readonly score: number;
+  readonly pageId: string;
+}
+
+const byRank = (left: Position, right: Position): number =>
+  Number(right.pinned) - Number(left.pinned) ||
+  right.score - left.score ||
+  Buffer.compare(Buffer.from(left.pageId), Buffer.from(right.pageId));
+
+const cursorSchema = z.tuple([
+  z.literal('knowledge.retrieval'),
+  z.string(),
+  z.boolean(),
+  z.number().finite().nonnegative(),
+  z.string().min(1),
+]);
+
+function encodeCursor(workspaceId: string, { pinned, score, pageId }: Position): string {
+  const position: z.infer<typeof cursorSchema> = [
+    'knowledge.retrieval',
+    workspaceId,
+    pinned,
+    score,
+    pageId,
+  ];
+  return Buffer.from(JSON.stringify(position)).toString('base64url');
+}
+
+function decodeCursor(cursor: string, workspaceId: string): Position {
+  try {
+    const [, owner, pinned, score, pageId] = cursorSchema.parse(
+      JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+    );
+    if (owner === workspaceId) return { pinned, score, pageId };
+  } catch {
+    // Reported below, like a cursor of another Workspace.
+  }
+  throw invalid('Invalid retrieval continuation.');
+}
+
+const invalid = (message: string) => new OperationError('invalid_request', message, 400);
+
+const inOrder = (values: readonly string[]) =>
+  [...new Set(values)].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+
+/**
+ * Marks running work that reads this notebook as externally influenced, when the notebook is.
+ *
+ * It must be stored before the work can use what it reads.
+ */
+export async function receiveNotebookInfluence(
+  scope: WorkspaceHistoryScope,
+  turnId: string | undefined,
+  { metadata }: NotebookPages
+): Promise<void> {
+  if (!turnId || !contextIsExternallyInfluenced(metadata)) return;
+  await recordTurn({ ...scope, caller: CORE_CALLER }, turnId, {
+    facts: { externallyInfluenced: true },
+  });
+}
+
+/** Throws unless each of these pages still has the same bytes and is open. */
+export function assertPagesUnchanged(
+  current: NotebookPages,
+  pages: Iterable<Pick<NotebookPage, 'id' | 'contentDigest'>>
+): void {
+  for (const { id, contentDigest } of pages) {
+    const now = id === current.overview?.id ? current.overview : current.pages.get(id);
+    if (!now?.isOpen || now.contentDigest !== contentDigest)
+      throw failed('The notebook changed during this request. Ask again.', 409);
+  }
+}
+
+/**
+ * Selects pages of the Workspace notebook for a query, and records the selection for running work.
+ *
+ * @param notebook The notebook that the caller works with already. Without it, the current one.
+ */
+export async function retrieveKnowledge(
+  asker: KnowledgeAsker,
+  given: RetrieveKnowledgeRequest,
+  notebook?: NotebookPages
+): Promise<KnowledgeRetrievalResponse> {
+  const { scope, actor, caller, serverId, work, toModel } = asker;
+  const { workspaceId } = scope.owner;
+  const request = RetrieveKnowledgeRequestSchema.parse(given);
+  const { limit, query } = request;
+  const states = inOrder(request.states) as PageState[];
+  const after = request.cursor === undefined ? null : decodeCursor(request.cursor, workspaceId);
+  if (request.sourceScope === 'server')
+    throw new OperationError(
+      'knowledge_unavailable',
+      'Server Knowledge is not available now.',
+      503
+    );
+  if (work && states.some((state) => state !== 'active'))
+    throw invalid('Work that runs can only use active Knowledge.');
+  if (
+    !work &&
+    actor.kind !== 'user' &&
+    !(actor.kind === 'integration' && actor.responsibleUserId !== null)
+  )
+    throw invalid('This caller must name the Thread that it works in.');
+
+  const pinned = notebook ?? (await readNotebookPages(scope, work?.threadId ?? null));
+  const { pageScopeId, revision } = pinned;
+  if (request.pinnedReferences.some(({ scopeId }) => scopeId !== pageScopeId))
+    throw invalid('A pinned page is outside this notebook.');
+  const pins = inOrder(request.pinnedReferences.map(({ objectId }) => objectId));
+  const { hits } = await rank(asker, pinned, query);
+  const scores = new Map(pins.map((id) => [id, 0]));
+  for (const { key, digest, score } of hits) {
+    if (pinned.pages.get(key.id)?.contentDigest !== `sha256:${digest}`)
+      throw failed('The search answered for another notebook.', 503);
+    scores.set(key.id, Math.max(scores.get(key.id) ?? 0, score ?? 0));
+  }
+  const candidates = [...scores]
+    .map(([pageId, score]): Position => ({ pageId, score, pinned: pins.includes(pageId) }))
+    .sort(byRank);
+
+  const matchesSelectors = ({ document }: NotebookPage): boolean => {
+    const { types, appliesTo } = request;
+    const type = (document && stringFrontmatterField(document, 'type')) ?? '';
+    const subjects = (document && stringListFrontmatterField(document, 'applies_to')) ?? [];
+    return (
+      (!types || types.includes(type)) &&
+      (!appliesTo ||
+        (['Rule', 'Effect', 'Objective'].includes(type) &&
+          appliesTo.some((subject) => subjects.includes(subject))))
+    );
+  };
+  const selected: Position[] = [];
+  const excluded: (PageExclusion & { readonly pageId: string })[] = [];
+  let more = false;
+  for (const [index, candidate] of candidates.entries()) {
+    if (index % 8 === 7) await yieldToMain();
+    const { pageId } = candidate;
+    const page = pinned.pages.get(pageId);
+    if (!page) {
+      excluded.push({ pageId, reason: 'source_unavailable', contentDigest: null });
+      continue;
+    }
+    const { contentDigest } = page;
+    const exclusion =
+      (await pinned.exclusionOf(page, states)) ??
+      (matchesSelectors(page) ? null : { reason: 'selector_mismatch' as const, contentDigest });
+    if (exclusion) excluded.push({ pageId, ...exclusion });
+    else if (after && byRank(candidate, after) <= 0) continue;
+    else if (selected.length < limit) selected.push(candidate);
+    else {
+      more = true;
+      excluded.push({ pageId, reason: 'budget_exceeded', contentDigest });
+    }
+  }
+
+  const pageOf = (pageId: string) => pinned.pages.get(pageId) as NotebookPage;
+  const known = [
+    ...selected.map(({ pageId }) => pageOf(pageId)),
+    ...excluded.flatMap(({ pageId, contentDigest }) => (contentDigest ? [pageOf(pageId)] : [])),
+  ];
+  const refer = (objectId: string) => ({
+    reference: { scopeId: pageScopeId, objectId },
+    revision,
+  });
+  const queryContext = {
+    serverId,
+    workspaceId,
+    actor,
+    ...(work ? { threadId: work.threadId, ...(work.turnId ? { turnId: work.turnId } : {}) } : {}),
+  };
+  const retrievalParameters = {
+    limit,
+    states,
+    pinnedReferences: pins.map((id) => refer(id).reference),
+    sourceScope: 'workspace' as const,
+    ...(request.types ? { types: inOrder(request.types) } : {}),
+    ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
+  };
+  const asked = { queryContext, sourceScope: pageScopeId, caller, query, retrievalParameters };
+  const facts = {
+    queryContext,
+    sourceScope: pageScopeId,
+    notebookRevision: revision,
+    caller,
+    requestDigest: `sha256:${sha256Hex(canonicalJsonText(asked))}`,
+    retrievalParameters,
+    createdAt: new Date().toISOString(),
+    excluded: excluded.map(({ pageId, ...exclusion }) => ({
+      ...refer(pageId),
+      ...exclusion,
+      sourceReferences: exclusion.contentDigest ? [...pageOf(pageId).sourceReferences] : [],
+    })),
+  };
+  const chosen = selected.map(({ pageId, score }) => ({
+    ...refer(pageId),
+    contentDigest: pageOf(pageId).contentDigest,
+    sourceReferences: [...pageOf(pageId).sourceReferences],
+    score,
+  }));
+
+  await asker.assertCurrent();
+  assertPagesUnchanged(await pinned.refresh(), known);
+  if (chosen.length > 0 && toModel) await receiveNotebookInfluence(scope, work?.turnId, pinned);
+  const last = selected.at(-1);
+  const response = {
+    ...facts,
+    workspaceId,
+    selected: chosen,
+    nextCursor: more && last ? encodeCursor(workspaceId, last) : null,
+  };
+  if (!work) return KnowledgeRetrievalResponseSchema.parse(response);
+  const reference = await writeRetrievalTrace(scope.dataRoot, {
+    ...facts,
+    traceId: allocateEntityId('krt'),
+    selected: chosen.map(({ score: _score, ...page }) => page),
+  });
+  return KnowledgeRetrievalResponseSchema.parse({
+    ...response,
+    retrievalTraceRef: RetrievalTraceReferenceSchema.parse(reference),
+  });
+}
+
+/** The operations that select pages without a model. */
+export function createKnowledgeRetrievalOperations({
+  dataRoot,
+  serverId,
+}: {
+  readonly dataRoot: string;
+  readonly serverId: string;
+}): Pick<OperationImplementations, 'knowledge.retrieval' | 'knowledge.context.prepare'> {
+  return {
+    'knowledge.retrieval': async ({ workspaceId, ...request }, context) =>
+      retrieveKnowledge(knowledgeAsker(dataRoot, serverId, workspaceId, context), request).catch(
+        mapRetrievalError
+      ),
+    'knowledge.context.prepare': async ({ workspaceId, query, limit }, context) => {
+      const { caller, excluded, retrievalTraceRef, selected } = await retrieveKnowledge(
+        knowledgeAsker(dataRoot, serverId, workspaceId, context),
+        { query, limit: limit ?? CONTEXT_PAGES }
+      ).catch(mapRetrievalError);
+      return {
+        operationId: randomUUID(),
+        operation: 'prepare-context-material',
+        workspaceId,
+        caller,
+        ...(retrievalTraceRef ? { retrievalTraceRef } : {}),
+        outcome: selected.length > 0 ? 'prepared' : 'insufficient-evidence',
+        selected,
+        excluded,
+      };
+    },
+  };
+}
