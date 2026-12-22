@@ -21,19 +21,16 @@ import {
   goalState,
   readAgent,
 } from '../storage/lifecycle-bindings-agents.js';
-import {
-  type LifecycleEffect,
-  runLifecycleTransition,
-  runObjectFactWrite,
-} from '../storage/lifecycle-commit-p03.js';
+import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   authorizeWorkspaceCaller,
   mayReadThreadRecord,
   parseStorageCaller,
 } from '../storage/storage-caller.js';
-import { stopAgent, stopAgentEffects } from './agent-stop.js';
+import { stopAgentEffects } from './agent-stop.js';
 import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
+import { stopGoal } from './goal-stop.js';
 import { readThreadRow } from './history-records.js';
 import { createThread } from './history-turns.js';
 
@@ -224,33 +221,9 @@ function cancel(
 ) {
   const { tx, now, generation } = ctx;
   const { goal } = row;
-  const { requestId, workspaceId, goalId, actor, reason } = input;
+  const { requestId, workspaceId, actor, reason } = input;
   expectRevision(goal.changeRevision, input.expectedRevision);
-  if (!generation) throw new StorageOperationRefusalError('recovery_required');
-  const key = agentOf(input, generation);
-  const common = {
-    object: 'Goal' as const,
-    ownerModule: 'History' as const,
-    requestId,
-    committedAt: now,
-    subjectKey: { workspaceId, goalId },
-    evidence: { generation },
-  };
-  const facts = { actorId: actor.userId, reason, at: now };
-  const stopping = {
-    ...goal,
-    changeRevision: goal.changeRevision + 1,
-    updatedAt: now,
-    stopping: { ...facts, target_terminal: 'Cancelled' as const },
-  };
-  runLifecycleTransition(tx, {
-    ...common,
-    originalKey: original(input),
-    expectedVersion: goal.changeRevision,
-    edgeId: goalState(row) === 'Active' ? 'G3_' : 'G4_',
-    decide: () => ({ authorized: true, patch: stopping }),
-  });
-  stopAgent(
+  stopGoal(
     {
       tx,
       owner: { kind: 'workspace', workspaceId },
@@ -259,25 +232,10 @@ function cancel(
       contentRoot: null,
       generation,
     },
-    key,
-    new Date(Date.parse(now) + 30000).toISOString()
+    row,
+    agentOf(input, generation),
+    { actorId: actor.userId, reason, target: 'Cancelled', originalKey: original(input) }
   );
-  if (readAgent(tx, key)?.fact.state !== 'Stopped') return;
-  runLifecycleTransition(tx, {
-    ...common,
-    originalKey: `goal-cancelled:${goalId}`,
-    expectedVersion: stopping.changeRevision,
-    edgeId: 'G7_',
-    decide: () => ({
-      authorized: true,
-      patch: {
-        ...stopping,
-        stopping: null,
-        changeRevision: stopping.changeRevision + 1,
-        disposition: { ...facts, kind: 'cancelled' },
-      },
-    }),
-  });
 }
 function apply(ctx: StorageWriteContext, input: Change) {
   if (input.operation === 'goal.create') return create(ctx, input);

@@ -5,14 +5,16 @@ import { join } from 'node:path';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { workspaceHistory } from './runtime/work-history.js';
-import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
+import { getTurn, listTurnItems, workspaceHistory } from './runtime/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
+import { prepareDatabases } from './storage/boot-preparation.js';
 import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
 import {
   ensureLayout,
   ensureWorkspaceLayout,
+  serverStoragePath,
   workspaceGenerationPath,
 } from './storage/fs-layout.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
@@ -40,6 +42,52 @@ import {
 } from './workspace-provisioning.js';
 
 const tempRoots: string[] = [];
+
+async function withPhysicalBlocker(
+  dataRoot: string,
+  workspaceId: string,
+  ownerId: string,
+  check: () => Promise<void>
+) {
+  const hostSeed = new Database(serverStoragePath(dataRoot, 'nanohost'), { fileMustExist: true });
+  try {
+    hostSeed
+      .prepare(
+        `INSERT INTO sandbox_participants (
+             workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+             agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+             principal_id, role, sharing_group, exposure_digest, exposure_version,
+             physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+             attempt_id, harness_handle_id, harness_instance_id, harness_sequence, state, schema_version
+           ) VALUES (
+             ?, 1, 'sbx_1', 'inc_1', 'part_1',
+             'ag_1', 'th_1', 'tu_1', 'occ_1', 1,
+             ?, 'worker', 'default', 'sha256:0000', 'v1',
+             'pg_1', 'launch_1', 'sha256:1111', 'place_1',
+             'att_1', 'hh_1', 'hi_1', 1, 'claimed', 1
+           )`
+      )
+      .run(workspaceId, ownerId);
+
+    await check();
+    expect(
+      hostSeed
+        .prepare(
+          "SELECT state FROM sandbox_participants WHERE workspace_id=? AND participant_id='part_1'"
+        )
+        .get(workspaceId)
+    ).toEqual({ state: 'claimed' });
+    expect(
+      hostSeed
+        .prepare(
+          "DELETE FROM sandbox_participants WHERE workspace_id=? AND participant_id='part_1'"
+        )
+        .run(workspaceId).changes
+    ).toBe(1);
+  } finally {
+    hostSeed.close();
+  }
+}
 
 function createTestRoot(): {
   readonly dataRoot: string;
@@ -269,16 +317,18 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // Terminal Deleted row refuses further transitions and fact updates.
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-        caller: CORE_CALLER,
-        commit: {
-          workspaceId: unstagedReserved.value.workspaceId,
-          edgeId: 'W6',
-          expectedRegistryRevision:
-            unstagedAfter.kind === 'registry' ? unstagedAfter.record!.registryRevision : 1,
-          originalKey: 'illegal-revive',
-        },
-      })
+      client.withWorkspaceFreeze(unstagedReserved.value.workspaceId, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+          caller: { kind: 'user', userId: unstagedUser, isDeploymentAdministrator: true },
+          commit: {
+            workspaceId: unstagedReserved.value.workspaceId,
+            edgeId: 'W6',
+            expectedRegistryRevision:
+              unstagedAfter.kind === 'registry' ? unstagedAfter.record!.registryRevision : 1,
+            originalKey: 'illegal-revive',
+          },
+        })
+      )
     ).rejects.toThrow(LifecycleGateError);
 
     // Next sign-in for unstagedUser allocates a fresh personal Workspace cleanly.
@@ -288,6 +338,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
   it('enforces idempotency, W4/W5/W6/W8/W9 lifecycle edges, and transfer-vs-remove serialization', async () => {
     const { dataRoot, seedUser } = createTestRoot();
+    await prepareDatabases(dataRoot, { freshInitialization: true });
     const ownerId = allocateEntityId('usr');
     const memberId = allocateEntityId('usr');
     seedUser(ownerId, 'owner@example.invalid');
@@ -406,22 +457,35 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       deleteAfter?: boolean,
       evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]()
     ) => {
-      const out = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-        caller: CORE_CALLER,
-        commit: {
-          dataRoot,
-          workspaceId: created.id,
-          edgeId,
-          expectedRegistryRevision: rev,
-          ...(deleteAfter !== undefined ? { deleteAfter } : {}),
-          originalKey: `ws-step:${created.id}:${edgeId}:${rev}`,
-          evidence,
-        },
-      });
+      const out = await client.withWorkspaceFreeze(created.id, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+          caller: adminCaller,
+          commit: {
+            dataRoot,
+            workspaceId: created.id,
+            edgeId,
+            expectedRegistryRevision: rev,
+            ...(deleteAfter !== undefined ? { deleteAfter } : {}),
+            originalKey: `ws-step:${created.id}:${edgeId}:${rev}`,
+            evidence,
+          },
+        })
+      );
       rev = out.value.registryRevision;
       return out.value;
     };
 
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        caller: adminCaller,
+        commit: {
+          workspaceId: created.id,
+          edgeId: 'W4',
+          expectedRegistryRevision: rev,
+          originalKey: 'unfrozen',
+        },
+      })
+    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
     // Archiving ends only on an examination of this database that found nothing unfinished.
     for (const evidence of [
@@ -439,7 +503,12 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect((await step('W5')).lifecycleState).toBe('archived');
     expect((await step('W6')).lifecycleState).toBe('active');
     expect((await step('W4', true)).status).toBe('deleting');
-    expect((await step('W9')).lifecycleState).toBe('active');
+    await expect(step('W9')).rejects.toThrow(LifecycleGateError);
+    await withPhysicalBlocker(dataRoot, created.id, ownerId, async () => {
+      const reopened = await step('W9');
+      expect(reopened.lifecycleState).toBe('active');
+      expect(reopened.deleteAfter).toBe(false);
+    });
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
     expect((await step('W5')).lifecycleState).toBe('archived');
     const deleted = await deleteWorkspaceOffMain(dataRoot, {
@@ -584,6 +653,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const { dataRoot, seedUser } = createTestRoot();
     const ownerId = allocateEntityId('usr');
     seedUser(ownerId, 'a3a4b1@example.invalid');
+    await prepareDatabases(dataRoot, { freshInitialization: true });
     const ownerCaller = {
       kind: 'user' as const,
       userId: ownerId,
@@ -709,6 +779,26 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       preview: 'Running work',
       start: true,
     });
+    await recordTurn(history, turnId, {
+      items: [
+        {
+          id: allocateEntityId('it'),
+          owner: wsOwner,
+          threadId,
+          turnId,
+          createdAt: new Date().toISOString(),
+          completedAt: null,
+          type: 'tool-call',
+          status: 'in_progress',
+          tool: 'publish',
+          server: null,
+          arguments: {},
+          result: null,
+          error: null,
+          durationMs: null,
+        },
+      ],
+    });
 
     await expect(
       archiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId })
@@ -722,11 +812,26 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     );
 
     // Cancel blocked drain via W9, end the Turn, then archive succeeds through W4 -> W5 -> Archived.
-    await unarchiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId });
+    const reopen = () =>
+      unarchiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId });
+    await expect(reopen()).rejects.toThrow();
+    const blocked = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: generalId,
+    });
+    expect(blocked.kind === 'registry' && blocked.record?.lifecycleState).toBe('archiving');
+    await withPhysicalBlocker(dataRoot, generalId, ownerId, async () => {
+      expect((await reopen()).state).toBe('active');
+      expect((await getTurn(history, turnId)).status).toBe('running');
+    });
     await endTurn(history, turnId, {
       outcome: 'completed',
       completedAt: '2026-12-22T02:00:05.000Z',
     });
+    expect((await getTurn(history, turnId)).status).toBe('cancelled');
+    expect(await listTurnItems(history, turnId)).toContainEqual(
+      expect.objectContaining({ status: 'failed', error: expect.stringContaining('unknown') })
+    );
     const archived = await archiveWorkspaceOffMain(dataRoot, {
       caller: ownerCaller,
       workspaceId: generalId,
@@ -1279,17 +1384,19 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // W4 guard: personal Workspace cannot be archived even through direct lifecycleArchiveCommit.
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-        caller: CORE_CALLER,
-        commit: {
-          dataRoot,
-          workspaceId: boundC.value.workspaceId,
-          edgeId: 'W4',
-          expectedRegistryRevision: boundC.value.registryRevision,
-          originalKey: 'illegal-personal-archive',
-        },
-      })
-    ).rejects.toThrow();
+      client.withWorkspaceFreeze(boundC.value.workspaceId, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+          caller: adminCaller,
+          commit: {
+            dataRoot,
+            workspaceId: boundC.value.workspaceId,
+            edgeId: 'W4',
+            expectedRegistryRevision: boundC.value.registryRevision,
+            originalKey: 'illegal-personal-archive',
+          },
+        })
+      )
+    ).rejects.toMatchObject({ code: 'quick_chat_not_shareable' });
 
     // W6 & W7 guards: Archived Workspace with delete_after=1 refuses unarchive (W6) and overwrite-restore (W7).
     const delMarkedWs = await createWorkspaceOffMain(dataRoot, {
@@ -1364,10 +1471,8 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       workspaceId: forgedWs.id,
     });
     const forgedRev1 = forgedReg1.kind === 'registry' ? forgedReg1.record!.registryRevision : 0;
-    const forgedW4 = await client.write(
-      core,
-      workspaceStorageOperations.ops.lifecycleArchiveCommit,
-      {
+    const forgedW4 = await client.withWorkspaceFreeze(forgedWs.id, () =>
+      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
         caller: adminCaller,
         commit: {
           dataRoot,
@@ -1376,28 +1481,30 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           expectedRegistryRevision: forgedRev1,
           originalKey: `forged-w4:${forgedWs.id}`,
         },
-      }
+      })
     );
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-        caller: adminCaller,
-        commit: {
-          dataRoot,
-          workspaceId: forgedWs.id,
-          edgeId: 'W5',
-          expectedRegistryRevision: forgedW4.value.registryRevision,
-          originalKey: `forged-w5:${forgedWs.id}`,
-          evidence: {
-            kind: 'drained',
+      client.withWorkspaceFreeze(forgedWs.id, () =>
+        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+          caller: adminCaller,
+          commit: {
+            dataRoot,
             workspaceId: forgedWs.id,
-            registryRevision: forgedW4.value.registryRevision,
-            generation: 1,
-            unfinishedWork: 0,
-            unfinishedHosting: 0,
-            databaseClosed: true,
+            edgeId: 'W5',
+            expectedRegistryRevision: forgedW4.value.registryRevision,
+            originalKey: `forged-w5:${forgedWs.id}`,
+            evidence: {
+              kind: 'drained',
+              workspaceId: forgedWs.id,
+              registryRevision: forgedW4.value.registryRevision,
+              generation: 1,
+              unfinishedWork: 0,
+              unfinishedHosting: 0,
+              databaseClosed: true,
+            },
           },
-        },
-      })
+        })
+      )
     ).rejects.toThrow(LifecycleGateError);
   });
 });

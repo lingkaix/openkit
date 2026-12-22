@@ -69,6 +69,11 @@ async function measureWorkspaceDrainEvidenceOffMain(
   const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
   const wsReadTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  await client.write(wsReadTarget, workspaceStorageOperations.ops.drainWorkspaceWork, {
+    workspaceId,
+    revision: registryRevision,
+    caller: CORE_CALLER,
+  });
   const work = await client.read(wsReadTarget, workspaceStorageOperations.ops.drainWorkCensusRead, {
     workspaceId,
     caller: CORE_CALLER,
@@ -152,18 +157,20 @@ export async function archiveWorkspaceOffMain(
       let currentRecord = reg.record;
 
       if (currentRecord.lifecycleState === 'active') {
-        const w4 = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-          caller: input.caller,
-          commit: {
-            dataRoot,
-            workspaceId: input.workspaceId,
-            edgeId: 'W4',
-            expectedRegistryRevision: currentRecord.registryRevision,
-            deleteAfter: Boolean(input.deleteAfter),
-            ...(input.requestId ? { requestId: input.requestId } : {}),
-            originalKey: `workspace-w4:${input.workspaceId}:rev${currentRecord.registryRevision}`,
-          },
-        });
+        const w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
+          client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+            caller: input.caller,
+            commit: {
+              dataRoot,
+              workspaceId: input.workspaceId,
+              edgeId: 'W4',
+              expectedRegistryRevision: currentRecord.registryRevision,
+              deleteAfter: Boolean(input.deleteAfter),
+              ...(input.requestId ? { requestId: input.requestId } : {}),
+              originalKey: `workspace-w4:${input.workspaceId}:${currentRecord.registryRevision}`,
+            },
+          })
+        );
         currentRecord = w4.value;
       }
 
@@ -259,21 +266,21 @@ export async function unarchiveWorkspaceOffMain(
         );
       }
       const edgeId = reg.record.lifecycleState === 'archiving' ? 'W9' : 'W6';
-      const unarchived = await getCoreStorageClient(dataRoot).write(
-        coreTarget(dataRoot),
-        workspaceStorageOperations.ops.lifecycleArchiveCommit,
-        {
+      const registryRevision = reg.record.registryRevision;
+      const client = getCoreStorageClient(dataRoot);
+      const unarchived = await client.withWorkspaceFreeze(input.workspaceId, () =>
+        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
           caller: input.caller,
           commit: {
             dataRoot,
             workspaceId: input.workspaceId,
             edgeId,
-            expectedRegistryRevision: reg.record.registryRevision,
+            expectedRegistryRevision: registryRevision,
             deleteAfter: false,
             ...(input.requestId ? { requestId: input.requestId } : {}),
-            originalKey: `workspace-${edgeId.toLowerCase()}:${input.workspaceId}:rev${reg.record.registryRevision}`,
+            originalKey: `workspace-${edgeId.toLowerCase()}:${input.workspaceId}:rev${registryRevision}`,
           },
-        }
+        })
       );
       if (unarchived.value.lifecycleState !== 'active') {
         throw new OperationError(
@@ -514,7 +521,7 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
               workspaceId: record.workspaceId,
               edgeId: 'W5',
               expectedRegistryRevision: record.registryRevision,
-              originalKey: `workspace-w5-recover:${record.workspaceId}:rev${record.registryRevision}`,
+              originalKey: `workspace-w5:${record.workspaceId}:rev${record.registryRevision}`,
               evidence: drained,
             },
           });

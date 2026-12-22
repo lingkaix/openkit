@@ -50,9 +50,13 @@ import {
   listTurnRows,
   readThreadRow,
 } from '../runtime/history-records.js';
-import { cancelTurn, endTurn } from '../runtime/history-turns.js';
+import {
+  archiveWorkEffects,
+  countUnfinishedWorkInTx,
+  settleRestoredWork,
+  settleWorkspaceWork,
+} from '../runtime/workspace-drain.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
-import { bindStorageTxOwner } from '../storage/control-store.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -270,90 +274,114 @@ function nanoHostStoreStatusInCoreTx(
   return 'never-created';
 }
 
-function countUnfinishedWorkInTx(tx: StorageReadTx): number {
-  const activeTurns =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM control_turns
-       WHERE status NOT IN ('Completed', 'Failed', 'Cancelled')`
-    )?.count ?? 0;
-  const openItems =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM control_product_entries
-       WHERE kind = 'item' AND is_current = 1
-         AND json_extract(content_json, '$.status') IN ('in_progress', 'open', 'streaming')`
-    )?.count ?? 0;
-  const pendingGates =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM pending_requests
-       WHERE state = 'pending'`
-    )?.count ?? 0;
-  const activeGoals =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM goals
-       WHERE COALESCE(json_extract(payload_json, '$.state'), json_extract(payload_json, '$.status'))
-         NOT IN ('Completed', 'completed', 'Cancelled', 'cancelled', 'Failed', 'failed', 'Archived', 'archived')`
-    )?.count ?? 0;
-  const activeTasks =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM goal_card_tasks
-       WHERE COALESCE(json_extract(payload_json, '$.state'), json_extract(payload_json, '$.status'))
-         NOT IN ('Completed', 'completed', 'Cancelled', 'cancelled', 'Failed', 'failed', 'Archived', 'archived')`
-    )?.count ?? 0;
-  const openExecutions =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM control_executions
-       WHERE phase <> 'closed'`
-    )?.count ?? 0;
-  return activeTurns + openItems + pendingGates + activeGoals + activeTasks + openExecutions;
+const archiveStartKey = (workspaceId: string, revision: number) =>
+  `workspace-w4:${workspaceId}:${revision}`;
+
+const ArchiveIntent = z.object({
+  object: z.literal('Workspace'),
+  subjectId: WorkspaceIdSchema,
+  edgeId: z.literal('W4'),
+  nextState: z.literal('Archiving'),
+  command: z.literal('workspace.archive'),
+  requestId: RequestIdSchema.nullable(),
+  actor: z.object({ kind: z.literal('user'), id: UserIdSchema }),
+  inputHash: z.string(),
+  fromGeneration: z.number().int().positive(),
+  toGeneration: z.number().int().positive(),
+  fromRevision: z.number().int().positive(),
+  toRevision: z.number().int().positive(),
+  deleteAfter: z.boolean(),
+});
+function archiveStart(tx: StorageReadTx, row: RawWorkspaceRegistryRow) {
+  const originalKey = archiveStartKey(row.workspace_id, row.revision - 1);
+  const stored = tx.get<{ intent: string; requestId: string | null }>(
+    `SELECT intent_json AS intent,request_id AS requestId FROM lifecycle_original_commits WHERE original_key=? AND object_name='Workspace' AND owner_module='Workspace' AND edge_id='W4' AND committed_state='Archiving'`,
+    originalKey
+  );
+  const intent = stored && ArchiveIntent.safeParse(JSON.parse(stored.intent));
+  if (
+    !intent?.success ||
+    intent.data.subjectId !== row.workspace_id ||
+    intent.data.fromGeneration !== row.active_db_generation ||
+    intent.data.toGeneration !== row.active_db_generation ||
+    intent.data.fromRevision !== row.revision - 1 ||
+    intent.data.toRevision !== row.revision ||
+    intent.data.requestId !== stored?.requestId ||
+    intent.data.deleteAfter !== (row.delete_after === 1) ||
+    intent.data.inputHash !== archiveDigest(row.workspace_id, intent.data.deleteAfter)
+  )
+    throw refusal('recovery_required', 'workspace-archive-origin', 'execute');
+  return { ...intent.data, originalKey };
+}
+function archiveDigest(workspaceId: string, deleteAfter: boolean) {
+  return `sha256:${sha256CanonicalJson({ workspaceId, deleteAfter })}`;
+}
+interface DrainInput {
+  checkedAt?: number;
+  workspaceId: string;
+  revision: number;
+  caller: StorageCaller;
+}
+function archiveDrain(ctx: StorageReadContext, input: DrainInput) {
+  const core = ctx.coreTx;
+  const { workspaceId } = input;
+  const row = core && readRegistryRow(core, workspaceId);
+  if (
+    !core ||
+    !row ||
+    row.lifecycle_state !== 'archiving' ||
+    row.revision !== input.revision ||
+    row.active_db_generation !== ctx.generation
+  )
+    throw refusal('revision_conflict', 'workspace-drain-revision', 'execute');
+  const start = archiveStart(core, row);
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const contentRoot = contentMount(
+    requireWorkerDataRoot(ctx.dataRoot, 'workspace-drain-root'),
+    owner
+  ).root;
+  return {
+    reader: { tx: ctx.tx, owner, contentRoot },
+    drain: {
+      workspaceId,
+      actorUserId: start.actor.id,
+      reason: 'workspace-archived' as const,
+      checkedAt: input.checkedAt ?? 0,
+    },
+    requestId: start.requestId,
+  };
+}
+
+function liveHostingCount(tx: StorageReadTx, dataRoot: string, workspaceId: string) {
+  const status = nanoHostStoreStatusInCoreTx(tx, dataRoot);
+  if (status === 'never-created') return 0;
+  if (status === 'unavailable')
+    throw refusal('recovery_required', 'workspace-archive-host-unavailable', 'execute');
+  try {
+    return withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (host) =>
+      countUnfinishedHostingInTx(host, workspaceId)
+    );
+  } catch {
+    throw refusal('recovery_required', 'workspace-archive-host-read', 'execute');
+  }
 }
 
 function countUnfinishedHostingInTx(tx: StorageReadTx, workspaceId: string): number {
-  const openParticipants =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM sandbox_participants
-       WHERE workspace_id = ? AND state <> 'disposed'`,
-      workspaceId
-    )?.count ?? 0;
-  const activeVolumes =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM worker_storage_bindings
-       WHERE workspace_id = ? AND state IN ('attached', 'unknown', 'purge-pending')`,
-      workspaceId
-    )?.count ?? 0;
-  const nonStoppedSandboxes =
-    tx.get<{ readonly count: number }>(
-      `SELECT COUNT(DISTINCT s.sandbox_runtime_id) AS count
-       FROM sandbox_runtime_records s
-       WHERE s.lifecycle_state <> 'stopped'
-         AND (
-           EXISTS (
-             SELECT 1 FROM sandbox_participants p
-             WHERE p.workspace_id = ? AND p.sandbox_id = s.sandbox_runtime_id
-           )
-           OR EXISTS (
-             SELECT 1 FROM worker_storage_bindings v
-             WHERE v.workspace_id = ? AND v.current_sandbox_binding_ref = s.sandbox_binding_ref
-           )
-           OR EXISTS (
-             SELECT 1 FROM worker_backend_sessions b
-             WHERE b.workspace_id = ?
-               AND b.sandbox_binding_ref = s.sandbox_binding_ref
-               AND b.state NOT IN ('closed', 'cleaned', 'stopped', 'completed', 'failed', 'cancelled')
-           )
-         )`,
-      workspaceId,
-      workspaceId,
-      workspaceId
-    )?.count ?? 0;
-  return openParticipants + activeVolumes + nonStoppedSandboxes;
+  // A disposed member or ended session is not proof that the entire incarnation stopped.
+  // Keep the exclusion until the physical owner can attest the frozen set and its cleanup.
+  const row = tx.get<{ count: number }>(
+    `SELECT
+      (SELECT count(*) FROM sandbox_participants WHERE workspace_id=?) +
+      (SELECT count(*) FROM worker_backend_sessions WHERE workspace_id=?) +
+      (SELECT count(*) FROM worker_storage_bindings WHERE workspace_id=?
+        AND (state NOT IN ('idle','purged') OR writer_hold<>0 OR current_sandbox_binding_ref IS NOT NULL OR current_work_slot_ref IS NOT NULL))
+      AS count`,
+    workspaceId,
+    workspaceId,
+    workspaceId
+  );
+  if (!row) throw refusal('recovery_required', 'workspace-hosting-census', 'read');
+  return row.count;
 }
 
 /** Scans canonical `artifacts/<id>/artifact.json` metadata off-Main when no caller list is passed. */
@@ -1272,6 +1300,7 @@ const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('stage-restore'),
+    actorUserId: UserIdSchema,
     sourcePortablePath: z.string().min(1),
     targetGenPath: z.string().min(1),
     bundleDir: z.string().min(1),
@@ -3974,6 +4003,46 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  drainWorkspaceWork: {
+    kind: 'write',
+    op: 'workspace.lifecycle.drain-work',
+    families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Gate', 'Item', 'Agent', 'Goal'],
+    readsCore: true,
+    whileArchiving: true,
+    validateInput: (payload: unknown): DrainInput => ({
+      // Both the effects declaration and the write use this worker clock sample, never a caller deadline.
+      checkedAt: Date.now(),
+      workspaceId: requireWorkspaceId(payload),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+      revision: z
+        .number()
+        .int()
+        .positive()
+        .parse((payload as { revision?: unknown } | null)?.revision),
+    }),
+    bindSubject: (input: DrainInput) => `workspace:${input.workspaceId}`,
+    authorize: (_ctx, input: DrainInput) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    effects: (ctx, input: DrainInput) => {
+      const { reader, drain } = archiveDrain(ctx, input);
+      return archiveWorkEffects(reader, drain);
+    },
+    validateOutput: (value: unknown) => z.strictObject({ settled: z.literal(true) }).parse(value),
+    handler: (ctx, input: DrainInput): { settled: true } => {
+      const { reader, drain, requestId } = archiveDrain(ctx, input);
+      settleWorkspaceWork(
+        { ...reader, tx: ctx.tx, now: ctx.now, generation: ctx.generation, requestId },
+        drain
+      );
+      return { settled: true };
+    },
+  },
+
   drainWorkCensusRead: {
     kind: 'read',
     op: 'workspace.lifecycle.drain-work-census',
@@ -3989,8 +4058,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
     validateOutput: (value: unknown) =>
       z.strictObject({ unfinishedWork: z.number().int().nonnegative() }).parse(value),
-    handler: (ctx): { readonly unfinishedWork: number } => ({
-      unfinishedWork: countUnfinishedWorkInTx(ctx.tx),
+    handler: (ctx, input: { workspaceId: string }): { readonly unfinishedWork: number } => ({
+      unfinishedWork: countUnfinishedWorkInTx(ctx.tx, input.workspaceId),
     }),
   },
 
@@ -4403,6 +4472,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
   lifecycleArchiveCommit: {
     kind: 'write',
     op: 'workspace.lifecycle.archive-commit',
+    whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
     families: ['core'],
     lifecycleObjects: ['Workspace'],
     validateInput: (payload: unknown) => {
@@ -4424,7 +4494,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
     ) => {
       if (input.caller.kind === 'core') {
-        return { allowed: true as const, grant: { caller: input.caller } };
+        return input.commit.edgeId === 'W5'
+          ? { allowed: true as const, grant: { caller: input.caller } }
+          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
       if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
         return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
@@ -4433,8 +4505,22 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!row) {
         return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
-      if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      if (!input.caller.isDeploymentAdministrator) {
+        const root = requireWorkerDataRoot(ctx.dataRoot, 'archive-owner');
+        if (
+          row.owner_user_id !== input.caller.userId ||
+          row.active_db_generation === null ||
+          readWorkspaceMemberStatusInGenerationReadOnly(
+            workspaceGenerationPath(
+              resolveDataRootPath(root, 'workspaces', row.workspace_id),
+              row.workspace_id,
+              row.active_db_generation
+            ),
+            row.workspace_id,
+            input.caller.userId
+          )?.status !== 'active'
+        )
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
       return { allowed: true as const, grant: { caller: input.caller } };
     },
@@ -4495,6 +4581,29 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('revision_conflict', 'workspace-archive-rev', 'execute');
       }
       let evidence: WorkspaceEdgeEvidence | undefined = commit.evidence;
+      const { edgeId, workspaceId } = commit;
+      const start =
+        (edgeId === 'W5' || edgeId === 'W9') && row.lifecycle_state === 'archiving'
+          ? archiveStart(ctx.tx, row)
+          : null;
+      const actor =
+        edgeId === 'W5' && start
+          ? start.actor
+          : caller.kind === 'user'
+            ? { kind: 'user' as const, id: caller.userId }
+            : null;
+      if (!actor) throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-archive-actor', 'execute');
+      const requestId = edgeId === 'W5' && start ? start.requestId : (commit.requestId ?? null);
+      const command =
+        edgeId === 'W4' || edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive';
+      const inputHash =
+        edgeId === 'W5' && start
+          ? start.inputHash
+          : edgeId === 'W4'
+            ? archiveDigest(workspaceId, !!commit.deleteAfter)
+            : `sha256:${sha256CanonicalJson({ workspaceId })}`;
+      if (edgeId === 'W4' && row.active_db_generation !== null)
+        evidence = { kind: 'frozen', ...examinedDatabaseOf(row, row.active_db_generation) };
       if (
         commit.edgeId === 'W5' &&
         row.lifecycle_state === 'archiving' &&
@@ -4519,25 +4628,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
         let liveWork: number;
         try {
-          liveWork = withReadOnlyTxInWorker(genPath, countUnfinishedWorkInTx);
+          liveWork = withReadOnlyTxInWorker(genPath, (tx) =>
+            countUnfinishedWorkInTx(tx, commit.workspaceId)
+          );
         } catch {
           throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
         }
-        let liveHosting = 0;
-        const hostStatus = nanoHostStoreStatusInCoreTx(ctx.tx, dataRoot);
-        if (hostStatus === 'unavailable') {
-          throw refusal('recovery_required', 'workspace-archive-w5-host-unavailable', 'execute');
-        }
-        if (hostStatus === 'present') {
-          const hostDb = nanohostTarget(dataRoot);
-          try {
-            liveHosting = withReadOnlyTxInWorker(hostDb.dbPath, (hostTx) =>
-              countUnfinishedHostingInTx(hostTx, commit.workspaceId)
-            );
-          } catch {
-            throw refusal('recovery_required', 'workspace-archive-w5-host-read', 'execute');
-          }
-        }
+        const liveHosting = liveHostingCount(ctx.tx, dataRoot, commit.workspaceId);
         evidence = {
           ...commit.evidence,
           unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
@@ -4578,7 +4675,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           if (!readable) {
             throw refusal('recovery_required', 'workspace-unarchive-unreadable', 'execute');
           }
-          evidence = { kind: 'readable', ...examinedDatabaseOf(row, row.active_db_generation) };
+          const examined = examinedDatabaseOf(row, row.active_db_generation);
+          evidence =
+            edgeId === 'W9'
+              ? {
+                  kind: 'blocked',
+                  ...examined,
+                  humanCancellation: true,
+                  physicalBlockers: liveHostingCount(ctx.tx, dataRoot, workspaceId),
+                }
+              : { kind: 'readable', ...examined };
         }
       }
       runLifecycleTransition(ctx.tx, {
@@ -4587,10 +4693,27 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         edgeId: commit.edgeId,
         subjectKey: { workspaceId: commit.workspaceId },
         expectedVersion: commit.expectedRegistryRevision,
-        originalKey: commit.originalKey,
-        requestId: commit.requestId ?? null,
+        originalKey:
+          edgeId === 'W4' ? archiveStartKey(workspaceId, row.revision) : commit.originalKey,
+        requestId,
         ...(evidence ? { evidence } : {}),
         committedAt: ctx.now,
+        intent: (before, after) => ({
+          object: 'Workspace',
+          subjectId: workspaceId,
+          edgeId,
+          nextState: edgeId === 'W4' ? 'Archiving' : edgeId === 'W5' ? 'Archived' : 'Active',
+          command,
+          requestId,
+          actor,
+          inputHash,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          ...(edgeId === 'W4' ? { deleteAfter: !!commit.deleteAfter } : {}),
+          ...(start ? { archiveOriginalKey: start.originalKey } : {}),
+        }),
         decide: () => ({
           authorized: true,
           patch: {
@@ -4598,8 +4721,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             updatedAt: ctx.now,
           },
         }),
-        ...(caller.kind === 'user' &&
-        (commit.edgeId === 'W5' || commit.edgeId === 'W6' || commit.edgeId === 'W9')
+        ...(commit.edgeId === 'W5' || commit.edgeId === 'W6' || commit.edgeId === 'W9'
           ? {
               audit: (tx: StorageWriteTx) => {
                 appendAuditEvent(
@@ -4608,8 +4730,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                     workspaceId: commit.workspaceId,
                     action: commit.edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive',
                     category: 'command',
-                    actor: { kind: 'user', id: caller.userId },
-                    ...(commit.requestId ? { requestId: commit.requestId } : {}),
+                    actor,
+                    ...(requestId ? { requestId } : {}),
                     outcome: 'succeeded',
                     resource: `workspace:${commit.workspaceId}`,
                     resourceRevision: row.revision + 1,
@@ -5287,8 +5409,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           verifyPortableSqliteIntegrity(task.sqlitePath, task.expectedScope);
           return { ok: true };
         case 'stage-restore': {
-          // review-n1-694f1fa66 B1: interrupt captured running/queued/waiting/cancelling Turns
-          // through the real History lifecycle runner so restored work never returns as running (A-STO-32).
           const staged = stageRestoredWorkspaceGeneration({
             sourcePortablePath: task.sourcePortablePath,
             targetGenPath: task.targetGenPath,
@@ -5296,39 +5416,18 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             currentMembers: task.currentMembers,
             currentInvitations: task.currentInvitations,
             pauseAutomations: task.pauseAutomations,
-            afterStage: (tx, nowIso) => {
-              bindStorageTxOwner(tx, {
-                ownerModule: 'History',
-                scope: 'workspace',
-                allowedObjects: ['Turn', 'Item', 'Gate'],
-              });
-              const writer = {
-                tx,
-                owner: { kind: 'workspace' as const, workspaceId: task.workspaceId },
-                contentRoot: join(task.bundleDir, 'content'),
-                now: nowIso,
-                requestId: null,
-              };
-              const openTurns = tx.all<{ readonly id: string }>(
-                `SELECT id
-                 FROM control_turns
-                 WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
-                 ORDER BY id`
-              );
-              const interruptedTurnIds: string[] = [];
-              for (const { id: turnId } of openTurns) {
-                cancelTurn(writer, turnId, { outcome: 'interrupted', abortDeadlineAt: nowIso });
-                const afterCancel = tx.get<{ readonly status: string }>(
-                  'SELECT status FROM control_turns WHERE id = ?',
-                  turnId
-                );
-                if (afterCancel?.status === 'Cancelling') {
-                  endTurn(writer, turnId, { outcome: 'interrupted', completedAt: nowIso });
-                }
-                interruptedTurnIds.push(turnId);
-              }
-              return interruptedTurnIds;
-            },
+            afterStage: (tx, now) =>
+              settleRestoredWork(
+                {
+                  tx,
+                  now,
+                  owner: { kind: 'workspace', workspaceId: task.workspaceId },
+                  contentRoot: join(task.bundleDir, 'content'),
+                  requestId: null,
+                },
+                task.workspaceId,
+                task.actorUserId
+              ),
           });
           return { ok: true, interruptedTurnIds: staged.interruptedTurnIds };
         }

@@ -66,6 +66,15 @@ export type WorkspaceEdgeEvidence = {
       readonly legalHoldsCheckedZero?: boolean | undefined;
     }
   | {
+      /** The worker holds exclusive admission after draining ordinary writers and dispatches. */
+      readonly kind: 'frozen';
+    }
+  | {
+      readonly kind: 'blocked';
+      readonly physicalBlockers: number;
+      readonly humanCancellation: true;
+    }
+  | {
       /** New work is refused, everything has ended, and the database is closed. */
       readonly kind: 'drained';
       /** Goals, Tasks, Turns, Items, Gates and Agents that had not ended. */
@@ -379,7 +388,9 @@ const abortWithoutPredecessor: EdgeGuard<'Workspace'> = ({ tx, current }) => {
   return null;
 };
 
-const canBeginArchiving: EdgeGuard<'Workspace'> = ({ tx, current }) => {
+const canBeginArchiving: EdgeGuard<'Workspace'> = ({ tx, current, evidence }) => {
+  if (evidence?.kind !== 'frozen' || evidence.generation !== current.active_db_generation)
+    return 'exclusive drained admission on the selected generation';
   if (!isPositiveSafeInt(current.active_db_generation)) {
     return 'an active database generation before archiving';
   }
@@ -447,11 +458,13 @@ const canCommitPermanentDelete: EdgeGuard<'Workspace'> = ({ tx, current, evidenc
 };
 
 const canCancelBlockedDrain: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
-  !isPositiveSafeInt(current.active_db_generation)
-    ? 'a selected database generation'
-    : evidence?.kind === 'readable' && evidence.generation === current.active_db_generation
-      ? null
-      : 'the selected database to be readable';
+  isPositiveSafeInt(current.active_db_generation) &&
+  evidence?.kind === 'blocked' &&
+  evidence.humanCancellation === true &&
+  isPositiveSafeInt(evidence.physicalBlockers) &&
+  evidence.generation === current.active_db_generation
+    ? null
+    : 'a human cancellation, a readable selected database and unproved physical cleanup';
 
 export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
   object: 'Workspace',
@@ -485,7 +498,7 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
     W1: examined(stagedFileMatchesReservationAndGeneration),
     W2: examined(rollbackToPredecessor),
     W3: abortWithoutPredecessor,
-    W4: canBeginArchiving,
+    W4: examined(canBeginArchiving),
     W5: examined(allWorkHasEnded),
     W6: examined(canUnarchiveArchived),
     W7: examined(canStartOverwriteRestore),

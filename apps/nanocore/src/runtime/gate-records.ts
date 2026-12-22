@@ -98,6 +98,8 @@ export function writeGateAuditInTx(
 const INVALIDATING_EVENTS = {
   cancelled: 'turn_ended',
   'thread-archived': 'thread-archived',
+  'workspace-archived': 'workspace-archived',
+  'workspace-restored': 'workspace-restored',
   'member-removed': 'member-removed',
 } as const;
 
@@ -173,7 +175,11 @@ export function endPendingGate(
     summary:
       reason === 'member-removed'
         ? 'Pending request ended with the membership of its responsible person.'
-        : 'Pending request ended with its Turn.',
+        : reason === 'workspace-restored'
+          ? 'Pending request ended when its Workspace was restored.'
+          : reason === 'workspace-archived'
+            ? 'Pending request ended when its Workspace began archiving.'
+            : 'Pending request ended with its Turn.',
     now,
   });
   return after;

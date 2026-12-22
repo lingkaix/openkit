@@ -618,6 +618,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnEnd: {
     ...shared,
     op: 'history.turn.end',
+    whileArchiving: true,
     lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     effects: (
       ctx: StorageReadContext,

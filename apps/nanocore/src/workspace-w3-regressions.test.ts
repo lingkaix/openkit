@@ -501,10 +501,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(inviteeMembership).toBeNull();
 
-    // B1: captured Running Turn returns as interrupted, NEVER running; exact replay preserves interruptedTurnIds (review2-n1-40603bb73 B1).
+    // W1/T10: captured Running work fails. Replay preserves the exact interruption list.
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
     const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
-    expect(restoredTurn.status).toBe('interrupted');
+    expect(restoredTurn.status).toBe('failed');
+    expect(restoredTurn.error?.code).toBe('restored_from_snapshot');
     expect(restoredTurn.completedAt).not.toBeNull();
 
     const replayWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
@@ -830,25 +831,27 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const client = getCoreStorageClient(dataRoot);
     await expect(
-      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-        caller: admin,
-        commit: {
-          dataRoot,
-          workspaceId: hostedWs.id,
-          edgeId: 'W5',
-          expectedRegistryRevision: archivingRev,
-          originalKey: `a5-forged-w5:${hostedWs.id}`,
-          evidence: {
-            kind: 'drained',
+      client.withWorkspaceFreeze(hostedWs.id, () =>
+        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+          caller: admin,
+          commit: {
+            dataRoot,
             workspaceId: hostedWs.id,
-            registryRevision: archivingRev,
-            generation: 1,
-            unfinishedWork: 0,
-            unfinishedHosting: 0,
-            databaseClosed: true,
+            edgeId: 'W5',
+            expectedRegistryRevision: archivingRev,
+            originalKey: `a5-forged-w5:${hostedWs.id}`,
+            evidence: {
+              kind: 'drained',
+              workspaceId: hostedWs.id,
+              registryRevision: archivingRev,
+              generation: 1,
+              unfinishedWork: 0,
+              unfinishedHosting: 0,
+              databaseClosed: true,
+            },
           },
-        },
-      })
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
 
     const regStillArchiving = await readCoreWorkspaceRegistryOffMain(dataRoot, {

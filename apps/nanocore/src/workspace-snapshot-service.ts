@@ -726,6 +726,7 @@ export async function restoreWorkspaceBackupOffMain(
             caller: CORE_CALLER,
             task: {
               kind: 'stage-restore',
+              actorUserId: restoreCaller.userId,
               sourcePortablePath: join(verified.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
               targetGenPath: nextGenPath,
               bundleDir: verified.bundleDir,

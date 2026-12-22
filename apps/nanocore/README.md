@@ -903,7 +903,7 @@ Automatic daily Workspace backup rechecks idleness at its actual freeze boundary
 
 ### Workspace lifecycle commands
 
-Use `workspace.archive` to close admission to a Workspace and start drain. The response reports `archiving` while work or physical cleanup remains, or `archived` when the drain and checkpoint finish during the request. Set `deleteAfter` to chain delete after archive. `workspace.unarchive` reopens an Archived Workspace or cancels a blocked archive. Direct delete and overwrite restore require an Archived Workspace. Active Workspace backup remains available. See the [storage guide](src/storage/README.md#workspace-lifecycle-and-database-generation) for the database publication and reaping boundaries.
+Use `workspace.archive` to close admission and stop work through History. A blocked drain leaves the Workspace Archiving. It becomes Archived only after the storage worker closes the selected generation and all Light Apps and verifies the work and hosting records. `workspace.unarchive` reopens a readable Archived Workspace without pending deletion. An authorized person can cancel an archive blocked on physical cleanup without releasing the outstanding claims. Restore settles captured work in the staged generation before publication. See the [storage guide](src/storage/README.md#workspace-lifecycle-and-database-generation).
 
 The stopped-server Workspace fault fixtures resolve the published generation with `publishedWorkspaceDatabasePath` before corrupting or removing its SQLite file. Their restart checks use that same path to verify preservation.
 

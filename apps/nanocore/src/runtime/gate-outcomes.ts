@@ -23,7 +23,7 @@ export interface ShownOutcome {
   /** What became of the captured call that it approved. */
   readonly result: boolean;
   /** Reason of an ending that this same write makes. The stored row does not have it yet. */
-  readonly endsBy?: 'thread-archived' | undefined;
+  readonly endsBy?: 'thread-archived' | 'workspace-archived' | 'workspace-restored' | undefined;
   /** Why an approval that nobody used is no longer valid. */
   readonly unusedBecause: string | null;
 }
@@ -81,6 +81,8 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   turn_ended: 'Its Turn ended before it was answered.',
   'thread-archived': 'Its Thread was archived.',
   'thread-not-active': 'Its Thread was archived.',
+  'workspace-archived': 'Its Workspace began archiving.',
+  'workspace-restored': 'Its Workspace was restored.',
   'member-removed': 'The person responsible for it left the Workspace.',
   'responsible-user-lost': 'The person responsible for it left the Workspace.',
 };

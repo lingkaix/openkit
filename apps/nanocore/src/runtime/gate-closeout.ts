@@ -58,7 +58,11 @@ export function hasExecutingRequest(tx: StorageReadTx, threadId: string): boolea
 }
 
 /** Requests of a Thread that its archive has to close out, in the order in which they were raised. */
-export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedRequest[] {
+export function requestsToCloseOut(
+  tx: StorageReadTx,
+  threadId: string,
+  reason: NonNullable<ShownOutcome['endsBy']> = 'thread-archived'
+): ClosedRequest[] {
   return tx
     .all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
@@ -84,9 +88,9 @@ export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedR
         revokes,
         undelivered,
         ...(undelivered ? unshownParts(tx, gate) : { outcome: false, result: false }),
-        endsBy: ends ? ('thread-archived' as const) : undefined,
+        endsBy: ends ? reason : undefined,
         unusedBecause: revokes
-          ? 'thread-archived'
+          ? reason
           : hasUnshownInvalidation(gate)
             ? (gate.disposition_reason ?? '')
             : null,
@@ -130,13 +134,14 @@ export function closeOutRequests(
 ): void {
   const { tx, now } = writer;
   const { turnId, actor } = input;
+  const reason = closed.find(({ ends }) => ends)?.endsBy ?? 'thread-archived';
   const raisingTurns = new Set(
     closed.filter(({ ends }) => ends).map(({ gate }) => gate.raising_turn_id)
   );
   for (const raisingTurn of raisingTurns) {
     endPendingGatesOfTurn(tx, {
       turnId: raisingTurn,
-      reason: 'thread-archived',
+      reason,
       endingActor: actor.kind === 'user' ? actor : { kind: 'system', id: 'archive' },
       now,
     });
@@ -147,7 +152,7 @@ export function closeOutRequests(
     {
       id: turnId,
       actor,
-      source: { kind: 'system-input', summary: 'Open requests closed with the Thread.' },
+      source: { kind: 'system-input', summary: 'Open requests closed.' },
     },
     closed
   );
@@ -161,7 +166,7 @@ export function closeOutRequests(
         ? {
             claim: 'finished',
             disposition: 'denied-not-executed',
-            dispositionReason: 'thread-archived',
+            dispositionReason: unusedBecause,
           }
         : {}),
       updatedAt: now,
