@@ -53,7 +53,7 @@ import {
   correctMaterialRange,
   readMaterialJudgement,
 } from './material-range-corrections.js';
-import { OperationError } from './operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   type ApprovedStorageRefusalCode,
@@ -477,13 +477,13 @@ function mapMaterialErrorToStorageRefusal(error: unknown, stage: string): never 
     refusal = 'invalid_request';
     check = 'material-input';
   } else if (code === 'source_digest_mismatch') {
-    refusal = 'invalid_request';
+    refusal = 'source_digest_mismatch';
     check = 'source-digest-mismatch';
   } else if (code === 'not_found') {
     refusal = 'not_found';
     check = 'material-not-found';
   } else if (code === 'stale') {
-    refusal = 'conflict';
+    refusal = 'stale';
     check = 'material-stale';
   } else if (code === 'recovery_required') {
     refusal = 'recovery_required';
@@ -491,8 +491,8 @@ function mapMaterialErrorToStorageRefusal(error: unknown, stage: string): never 
   } else if (code === 'idempotency_key_conflict') {
     refusal = 'idempotency_key_conflict';
     check = 'material-idempotency';
-  } else if (code === 'workspace_access_denied') {
-    refusal = 'workspace_access_denied';
+  } else if (code === WORKSPACE_ACCESS_DENIED.code) {
+    refusal = WORKSPACE_ACCESS_DENIED.code;
     check = 'material-access';
   } else if (code === 'conflict') {
     refusal = 'conflict';
@@ -629,7 +629,7 @@ function assertThreadExistsInTx(
     readonly privateOwnerUserId?: unknown;
   };
   if (!mayReadThreadRecord(parsed, caller)) {
-    throw new StorageOperationRefusalError('workspace_access_denied', {
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
       owner: 'Files',
       check: 'thread-visibility',
       stage: 'authorize',
