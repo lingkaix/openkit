@@ -23,7 +23,7 @@ const FailureCodeSchema = z.enum([
 ]);
 
 /** Structural Core request references shared by Attention input and retained rows. */
-const SourceSchema = z
+export const SourceSchema = z
   .object({
     workspaceId: z.string().refine(isWorkspaceId),
     threadId: z.string().refine(isThreadId),
@@ -32,19 +32,8 @@ const SourceSchema = z
   })
   .strict();
 
-/** Original delivery selection and prior-attempt comparison input. */
-const DeliverSchema = z
-  .object({
-    deliveryId: RequestIdSchema,
-    recipientUserId: z.string().refine(isUserId),
-    channel: ChannelSchema,
-    retry: z.boolean().optional(),
-    expectedAttemptId: z.number().int().positive().nullable(),
-  })
-  .strict();
-
 /** Original retained Attention and latest-attempt row shape; unrelated SQL columns stay ignored. */
-const RowSchema = z.object({
+export const RowSchema = z.object({
   id: RequestIdSchema,
   workspaceId: z.string().refine(isWorkspaceId),
   threadId: z.string().refine(isThreadId),
@@ -62,11 +51,8 @@ const RowSchema = z.object({
   invalidHistory: z.number().int(),
 });
 
-/** The existing admitted claim fields, shared with only the private native wire codec. */
-export const AttentionAttemptClaimSchema = DeliverSchema;
-
 /** Exact original in-transaction claim snapshot; request identities keep their existing unbounded semantics. */
-export const AttentionClaimedDeliverySchema = z
+const AttentionClaimedDeliverySchema = z
   .object({
     id: RowSchema.shape.id,
     source: SourceSchema,
@@ -85,48 +71,6 @@ export const AttentionClaimedDeliverySchema = z
       .strict(),
   })
   .strict();
-
-export {
-  AttemptStatusSchema,
-  ChannelSchema,
-  DeliverSchema,
-  FailureCodeSchema,
-  RowSchema,
-  SourceSchema,
-};
-
-/** Prepared startup clock, consumed only after all affected retained rows validate. */
-export const AttentionReconciliationSchema = z
-  .object({ finishedAt: z.string().datetime().nullable() })
-  .strict();
-
-/** Original count or safe refusal after the complete reconciliation transaction rolls back. */
-export const AttentionReconciliationResultSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('reconciled'), changes: z.number().int().nonnegative() }).strict(),
-  z
-    .object({
-      status: z.literal('refused'),
-      code: z.enum(['invalid_attention_input', 'attention_recovery_required']),
-    })
-    .strict(),
-]);
-
-export type AttentionReconciliation = z.infer<typeof AttentionReconciliationSchema>;
-export type AttentionReconciliationResult = z.infer<typeof AttentionReconciliationResultSchema>;
-
-/** Generic Pending Request enqueue; native security notices enter only with their outbox commit. */
-export const AttentionEnqueueSchema = z
-  .object({
-    // Security notices enter only through their original native outbox transaction.
-    source: SourceSchema.extend({ kind: z.enum(['approval-request', 'user-input-request']) }),
-    recipientUserId: z.string().refine(isUserId),
-  })
-  .strict();
-
-/** Prepared clock is consumed at the original INSERT argument inside whole-operation rollback. */
-export const AttentionEnqueueCommandSchema = AttentionEnqueueSchema.extend({
-  createdAt: z.string().datetime().nullable(),
-});
 
 /** Exact original enqueue projection, including an existing attempt on deduplicated replay. */
 export const AttentionDeliverySchema = AttentionClaimedDeliverySchema.extend({
@@ -162,17 +106,3 @@ export const AttentionDeliverySchema = AttentionClaimedDeliverySchema.extend({
   if (!legal)
     context.addIssue({ code: 'custom', message: 'Invalid Attention delivery projection.' });
 });
-
-/** Original committed row or a safe domain refusal after complete enqueue rollback. */
-export const AttentionEnqueueResultSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('enqueued'), delivery: AttentionDeliverySchema }).strict(),
-  z
-    .object({
-      status: z.literal('refused'),
-      code: z.enum(['invalid_attention_input', 'attention_recovery_required']),
-    })
-    .strict(),
-]);
-
-export type AttentionEnqueueCommand = z.infer<typeof AttentionEnqueueCommandSchema>;
-export type AttentionEnqueueResult = z.infer<typeof AttentionEnqueueResultSchema>;

@@ -4,6 +4,7 @@ import {
   lookupCanonicalUserOffMain,
   readBootstrapAuthorityOffMain,
 } from '../auth/identity-storage.js';
+import { createCommunicationCredentials } from '../channel-services.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -14,7 +15,11 @@ export function createIdentityModule({ dataRoot, mode }: CoreServices): CoreModu
   return {
     owner: 'Identity',
     operations: {
-      ...createCredentialOperationImplementations({ coreDb: { dataRoot }, mode }),
+      ...createCredentialOperationImplementations({
+        coreDb: { dataRoot },
+        mode,
+        communicationCredentials: createCommunicationCredentials(dataRoot),
+      }),
       'user.lookup': async (input) => {
         const user = await lookupCanonicalUserOffMain(dataRoot, input.selector);
         if (!user) {

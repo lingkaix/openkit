@@ -2,7 +2,6 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
 import type { AttentionSource } from '../attention.js';
-import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
@@ -25,28 +24,31 @@ import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-r
 import { createTurnOperations } from '../turn-operations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
-export function createHistoryModule(services: CoreServices): CoreModule {
-  const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
-  const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
-    mayReadItem(workspaceHistory(dataRoot, workspaceId, caller), item.id);
-  // The operation engine loaded the authority facts that these checks read.
-  const mayDecide = (
-    actor: Actor,
-    workspaceId: string,
-    policyOperation: 'approval.respond' | 'review.apply'
-  ) =>
-    authorizeWorkspace(admission, actor, workspaceId, { mutating: true, policyOperation }) !== null;
-  const authorityOf: EvaluateGateActorAuthority = ({ actor, workspaceId, policyOperation }) => ({
+/** Reads the current Gate authority inside a request admitted by Core. */
+export function authorityOf({
+  admission,
+  runtimeConfig,
+}: CoreServices): EvaluateGateActorAuthority {
+  return ({ actor, workspaceId, policyOperation }) => ({
     isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
-    policyPermits: mayDecide(actor, workspaceId, policyOperation),
+    policyPermits:
+      authorizeWorkspace(admission, actor, workspaceId, { mutating: true, policyOperation }) !==
+      null,
     policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
   });
+}
+
+/** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
+export function createHistoryModule(services: CoreServices): CoreModule {
+  const { admission, dataRoot, fileAdmission } = services;
+  const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
+    mayReadItem(workspaceHistory(dataRoot, workspaceId, caller), item.id);
+  const evaluate = authorityOf(services);
   const checkCommandIntent = createCommandIntentCheck(services.commandIntentChecks);
   const attention: AttentionSource = async (request) => {
     const { workspaceId } = request;
     const actor = publicOperationActor(request.context);
-    const actorAuthority = await authorityOf({
+    const actorAuthority = await evaluate({
       actor,
       workspaceId,
       policyOperation: 'approval.respond',
@@ -60,7 +62,10 @@ export function createHistoryModule(services: CoreServices): CoreModule {
             (gate) => passesCommandIntentCheck(() => checkCommandIntent(gate, actor))
           )
         : []),
-      ...(mayDecide(actor, workspaceId, 'review.apply')
+      ...(authorizeWorkspace(admission, actor, workspaceId, {
+        mutating: true,
+        policyOperation: 'review.apply',
+      }) !== null
         ? await artifactReviewAttention(dataRoot, request)
         : []),
     ];
@@ -83,7 +88,7 @@ export function createHistoryModule(services: CoreServices): CoreModule {
       ...createPendingRequestOperationImplementations({
         dataRoot,
         resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),
-        evaluateActorAuthority: authorityOf,
+        evaluateActorAuthority: evaluate,
         checkCommandIntent,
       }),
     },

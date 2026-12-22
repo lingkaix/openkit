@@ -28,7 +28,7 @@ export type DiscordPendingView =
       /** False for secret questions, unsupported decision strength, or incomplete disclosure. */
       readonly responseAllowed: boolean;
     }
-  | { readonly status: 'app-only' }
+  | { readonly status: 'app-only'; readonly automation?: boolean }
   | { readonly status: 'unavailable'; readonly code: string };
 
 const verifiedInputs = new WeakSet<object>();
