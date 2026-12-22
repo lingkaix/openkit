@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,14 +17,22 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { zstdDecompressSync } from 'node:zlib';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
+import { importWorkspaceSkill, readWorkspaceResourceCatalog } from './catalog/resource-catalog.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
+import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
+import {
+  prepareWorkerStorageContributor,
+  type WorkerStorageLayout,
+} from './runtime/worker-storage-binding-records.js';
 import { beginWorkspaceCaptureWrite } from './runtime/workspace-snapshot-chain.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
@@ -45,8 +54,13 @@ import {
 import { runLifecycleTransition } from './storage/lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
-import { ServerWorkspaceBackupManifestSchema } from './storage/workspace-backup-bundle.js';
-import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+import { mutateWorkerStorageBindingOffMain } from './storage/worker-storage-binding-storage-ops.js';
+import {
+  ServerWorkspaceBackupManifestSchema,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+} from './storage/workspace-backup-bundle.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
@@ -391,11 +405,28 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const workspaceId = created.id;
     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
 
-    // A2: seed catalog/catalog.json rev 1, evidence, and runtime launch files.
-    mkdirSync(join(workspaceRoot, 'catalog'), { recursive: true });
+    // A2: seed valid catalog/catalog.json rev 1 via real Skill import, evidence, and runtime launch files.
+    const skillV1 = importWorkspaceSkill({
+      dataRoot,
+      workspaceId,
+      activate: true,
+      displayName: 'Alpha Skill',
+      expectedRevision: 0,
+      createdAt: '2026-12-22T01:00:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: alpha-skill\ndescription: Alpha v1 skill\n---\n# Alpha v1\n'
+          ).toString('base64'),
+        },
+      ],
+    });
+    const catalogRev1Text = readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8');
     mkdirSync(join(workspaceRoot, 'evidence', 'bundles'), { recursive: true });
     mkdirSync(join(workspaceRoot, 'runtime', 'launches'), { recursive: true });
-    writeFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), '{"revision":1}\n');
     writeFileSync(join(workspaceRoot, 'evidence', 'bundles', 'ev1.json'), '{"ok":true}\n');
     writeFileSync(join(workspaceRoot, 'runtime', 'launches', 'l1.json'), '{"launch":1}\n');
 
@@ -417,7 +448,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       },
     });
 
-    // B1: create a real Running Turn before backup.
+    // B1: create a real Running Turn -> live capture MUST refuse (review2-n1-93062c5e2 A3),
+    // and separately prepare a sealed historical fixture to keep W1 restore sanitation coverage.
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     const wsOwner = { kind: 'workspace' as const, workspaceId };
     const threadId = allocateEntityId('th');
@@ -450,16 +482,42 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       start: true,
     });
 
-    // Capture backup while catalog=1, invitation=pending, turn=Running.
+    // Live capture while a Turn is running refuses 409 workspace_lifecycle_conflict.
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'workspace_lifecycle_conflict' });
+
+    // Prepare a sealed historical backup fixture containing catalog rev 1, pending invite, Running Turn.
     const backupId = allocateEntityId('wsbak');
-    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
+    const regSnap = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
       workspaceId,
-      backupId,
-      purpose: 'backup',
-      requestId: randomUUID(),
     });
-    expect(captured.capture?.coverage.snapshotRoots).toContain('catalog');
+    if (
+      regSnap.kind !== 'registry' ||
+      !regSnap.record ||
+      regSnap.record.activeDbGeneration === null
+    ) {
+      throw new Error('Missing Workspace registry for historical fixture.');
+    }
+    await client.withWorkspaceFreeze(workspaceId, async () => {
+      await fileWorkerClient.fileWorkerCaptureWorkspaceBackup({
+        dataRoot,
+        workspaceId,
+        backupId,
+        sourceGeneration: regSnap.record!.activeDbGeneration!,
+        capturedRevision: regSnap.record!.registryRevision,
+        purpose: 'backup',
+        request: null,
+        createdAt: new Date().toISOString(),
+      });
+    });
     expect(
       existsSync(
         join(
@@ -475,8 +533,27 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       )
     ).toBe(true);
 
-    // Advance catalog to rev 2, revoke the invitation, and end the Turn cleanly.
-    writeFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), '{"revision":2}\n');
+    // Advance catalog to rev 2 via real Skill update, revoke the invitation, and end the Turn cleanly.
+    importWorkspaceSkill({
+      dataRoot,
+      workspaceId,
+      id: skillV1.version.entryId,
+      baseDigest: skillV1.version.digest,
+      activate: true,
+      displayName: 'Alpha Skill',
+      expectedRevision: skillV1.catalog.revision,
+      createdAt: '2026-12-22T01:05:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: alpha-skill\ndescription: Alpha v2 skill\n---\n# Alpha v2\n'
+          ).toString('base64'),
+        },
+      ],
+    });
     await client.write(wsTarget, workspaceStorageOperations.ops.invitationRevoke, {
       caller: admin,
       transition: {
@@ -516,7 +593,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A2: catalog reverted to rev 1 (and evidence/runtime preserved).
     expect(readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      '{"revision":1}\n'
+      catalogRev1Text
+    );
+    expect(readWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(
+      skillV1.catalog.revision
     );
     expect(readFileSync(join(workspaceRoot, 'evidence', 'bundles', 'ev1.json'), 'utf8')).toBe(
       '{"ok":true}\n'
@@ -664,8 +744,25 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const cleanWorkspaceId = cleanWs.id;
     const cleanRoot = join(dataRoot, 'workspaces', cleanWorkspaceId);
-    mkdirSync(join(cleanRoot, 'catalog'), { recursive: true });
-    writeFileSync(join(cleanRoot, 'catalog', 'catalog.json'), '{"revision":3}\n');
+    importWorkspaceSkill({
+      dataRoot,
+      workspaceId: cleanWorkspaceId,
+      activate: true,
+      displayName: 'Delete Backup Skill',
+      expectedRevision: 0,
+      createdAt: '2026-12-22T01:10:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: delete-backup-skill\ndescription: Kept in final backup\n---\n# Delete\n'
+          ).toString('base64'),
+        },
+      ],
+    });
+    const cleanCatalogText = readFileSync(join(cleanRoot, 'catalog', 'catalog.json'), 'utf8');
     await archiveWorkspaceOffMain(dataRoot, {
       requestId: randomUUID(),
       caller: admin,
@@ -722,7 +819,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       deleted.recoveryBackupId
     );
     expect(readFileSync(join(finalBackupDir, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      '{"revision":3}\n'
+      cleanCatalogText
     );
     const seal = JSON.parse(readFileSync(join(finalBackupDir, 'seal.json'), 'utf8')) as {
       readonly manifestDigest: string;
@@ -1861,5 +1958,571 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     expect(lostReg.kind === 'registry' && lostReg.record?.lifecycleState).toBe('active');
     expect(lostReg.kind === 'registry' && lostReg.record?.activeDbGeneration).toBe(2);
+  });
+
+  it('review2-n1-93062c5e2 A1: refuses incomplete Light App store and incomplete Skill snapshot at capture and verification', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev9306-a1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const ctx = makeAdmittedContext(adminId, true);
+    const kernel = createKernelOperations(dataRoot);
+
+    // Part 1: Light App missing its data.sqlite refuses capture AND refuses tampered verification.
+    const appWs = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'A1 Light App Closure',
+    });
+    const createdApp = (await kernel['kernel.apps.create'](
+      {
+        workspaceId: appWs.id,
+        requestId: randomUUID(),
+        format: 'openkit.light-app',
+        schemaVersion: 1,
+        title: 'Tracker',
+        purpose: 'Track items',
+        collections: [
+          {
+            name: 'tasks',
+            type: 'base',
+            description: 'Tasks',
+            fields: [{ name: 'title', type: 'text', required: true, description: 'Title' }],
+            indexes: [],
+          },
+        ],
+      },
+      ctx
+    )) as { readonly appId: string };
+    await kernel['kernel.records.create'](
+      {
+        workspaceId: appWs.id,
+        appId: createdApp.appId,
+        collection: 'tasks',
+        schemaRevision: 1,
+        requestId: randomUUID(),
+        data: { title: 'first' },
+      },
+      ctx
+    );
+    await shutdownAllCoreStorageClients();
+
+    const appDbPath = join(
+      dataRoot,
+      'workspaces',
+      appWs.id,
+      'light-apps',
+      createdApp.appId,
+      'data.sqlite'
+    );
+    const movedAppDb = join(dataRoot, 'moved-app-db.tmp');
+    renameSync(appDbPath, movedAppDb);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: appWs.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    const appBackupsParent = join(dataRoot, 'server', 'backups', 'workspaces', appWs.id);
+    expect(existsSync(appBackupsParent) ? readdirSync(appBackupsParent) : []).toEqual([]);
+
+    // Restore data.sqlite -> capture succeeds; resealing a tampered bundle omitting data.sqlite fails verify.
+    renameSync(movedAppDb, appDbPath);
+    const appBakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: appWs.id,
+      backupId: appBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    const appBundleDir = join(appBackupsParent, appBakId);
+    const tamperedAppRel = `light-apps/${createdApp.appId}/data.sqlite`;
+    unlinkSync(join(appBundleDir, ...tamperedAppRel.split('/')));
+    const rawAppManifest = JSON.parse(
+      readFileSync(join(appBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE), 'utf8')
+    ) as { inventory: Array<{ path: string }> };
+    rawAppManifest.inventory = rawAppManifest.inventory.filter((e) => e.path !== tamperedAppRel);
+    writeFileSync(
+      join(appBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE),
+      `${JSON.stringify(rawAppManifest, null, 2)}\n`
+    );
+    const rawAppSeal = JSON.parse(
+      readFileSync(join(appBundleDir, WORKSPACE_BACKUP_SEAL_FILE), 'utf8')
+    ) as { manifestDigest: string };
+    rawAppSeal.manifestDigest = `sha256:${sha256CanonicalJson(rawAppManifest)}`;
+    writeFileSync(
+      join(appBundleDir, WORKSPACE_BACKUP_SEAL_FILE),
+      `${JSON.stringify(rawAppSeal, null, 2)}\n`
+    );
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: appWs.id,
+        backupId: appBakId,
+      })
+    ).rejects.toThrow();
+
+    // Part 2: Retained Skill missing SKILL.md refuses capture AND refuses tampered verification.
+    const skillWs = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'A1 Skill Closure',
+    });
+    const imported = importWorkspaceSkill({
+      dataRoot,
+      workspaceId: skillWs.id,
+      activate: true,
+      displayName: 'Review Skill',
+      expectedRevision: 0,
+      createdAt: '2026-12-22T02:00:00.000Z',
+      producer: { kind: 'user', id: adminId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(
+            '---\nname: review-skill\ndescription: Review closure skill\n---\n# Review Skill\n'
+          ).toString('base64'),
+        },
+      ],
+    });
+    const digestHex = imported.version.digest.slice('sha256:'.length);
+    const skillMdRel = `catalog/skill-snapshots/${imported.version.entryId}/${digestHex}/SKILL.md`;
+    const skillMdAbs = join(dataRoot, 'workspaces', skillWs.id, ...skillMdRel.split('/'));
+    const movedSkillMd = join(dataRoot, 'moved-skill.md');
+    renameSync(skillMdAbs, movedSkillMd);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: skillWs.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    const skillBackupsParent = join(dataRoot, 'server', 'backups', 'workspaces', skillWs.id);
+    expect(existsSync(skillBackupsParent) ? readdirSync(skillBackupsParent) : []).toEqual([]);
+
+    renameSync(movedSkillMd, skillMdAbs);
+    const skillBakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: skillWs.id,
+      backupId: skillBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    const skillBundleDir = join(skillBackupsParent, skillBakId);
+    unlinkSync(join(skillBundleDir, ...skillMdRel.split('/')));
+    const rawSkillManifest = JSON.parse(
+      readFileSync(join(skillBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE), 'utf8')
+    ) as { inventory: Array<{ path: string }> };
+    rawSkillManifest.inventory = rawSkillManifest.inventory.filter((e) => e.path !== skillMdRel);
+    writeFileSync(
+      join(skillBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE),
+      `${JSON.stringify(rawSkillManifest, null, 2)}\n`
+    );
+    const rawSkillSeal = JSON.parse(
+      readFileSync(join(skillBundleDir, WORKSPACE_BACKUP_SEAL_FILE), 'utf8')
+    ) as { manifestDigest: string };
+    rawSkillSeal.manifestDigest = `sha256:${sha256CanonicalJson(rawSkillManifest)}`;
+    writeFileSync(
+      join(skillBundleDir, WORKSPACE_BACKUP_SEAL_FILE),
+      `${JSON.stringify(rawSkillSeal, null, 2)}\n`
+    );
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: skillWs.id,
+        backupId: skillBakId,
+      })
+    ).rejects.toThrow();
+  });
+
+  it('review2-n1-93062c5e2 A2: enforces one 16 MiB metadata bound and fails closed on corrupt manifests during request recovery', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev9306-a2@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'A2 Large Manifest Recovery',
+    });
+
+    const req1 = randomUUID();
+    const bak1 = allocateEntityId('wsbak');
+    const bak2 = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bak1,
+      purpose: 'backup',
+      requestId: req1,
+    });
+
+    // Pad manifest.json with > 4 MiB trailing whitespace (< 16 MiB) without changing canonical digest.
+    const backupParent = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
+    const manifestPath = join(backupParent, bak1, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const padded = `${readFileSync(manifestPath, 'utf8')}${' '.repeat(4_300_000)}\n`;
+    writeFileSync(manifestPath, padded);
+    const verifiedPadded = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bak1,
+    });
+    expect(verifiedPadded.disposition).toBe('verified');
+
+    // Simulate pre-receipt crash (delete Core receipt + audit), then retry same (actor, req1) with bak2.
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      coreDb.sqlite
+        .prepare(`DELETE FROM idempotency_requests WHERE command_name = 'workspace.backup-capture'`)
+        .run();
+      coreDb.sqlite
+        .prepare(
+          `DELETE FROM audit_events WHERE action = 'workspace.backup-capture' AND request_id = ?`
+        )
+        .run(req1);
+    } finally {
+      coreDb.sqlite.close();
+    }
+
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    expect(readdirSync(backupParent)).toEqual([bak1]);
+
+    // Corrupting the manifest makes inspection uncertain -> fail closed with 409 recovery_required, never skip.
+    writeFileSync(manifestPath, '{corrupt');
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    expect(readdirSync(backupParent)).toEqual([bak1]);
+  });
+
+  it('review2-n1-93062c5e2 A3 + A4: refuses live capture during unsettled work, then binds retained Host volumes in manifest and reports across capture, verify, and replay', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev9306-a3a4@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    await prepareDatabases(dataRoot, { freshInitialization: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'A3 A4 Host Coverage',
+    });
+
+    // A3: start a Running Turn -> live capture refuses with 409 workspace_lifecycle_conflict.
+    const history = workspaceHistory(dataRoot, ws.id, CORE_CALLER);
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+    const nowIso = new Date().toISOString();
+    await createThread(history, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: ws.id },
+      name: 'Active Work',
+      status: 'active',
+      visibility: 'workspace',
+      entryPath: 'conversation',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      preview: 'work',
+    } as never);
+    await createTurn(history, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: ws.id },
+        triggerActor: { kind: 'user', id: adminId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'work',
+      start: true,
+    });
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'workspace_lifecycle_conflict' });
+    await endTurn(history, turnId, { outcome: 'completed', completedAt: new Date().toISOString() });
+
+    // A4: seed a real idle retained NanoHost Worker volume (not attached to any live Sandbox).
+    const hostId = 'host_a4_volume_test';
+    const physicalEpoch = allocateEntityId('hepoch');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: hostId,
+      identityId: hostId,
+      deploymentId: 'dep_a4',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: hostId,
+      identityId: hostId,
+      deploymentId: 'dep_a4',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch,
+      receiptStoreId: 'a'.repeat(64),
+      hostSequence: 1,
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+    const work = {
+      workspaceId: ws.id,
+      threadId,
+      responsibleUserId: adminId,
+      purpose: 'work' as const,
+      layout: {
+        family: 'openkit-base',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'x86_64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      } satisfies WorkerStorageLayout,
+    };
+    const volumeRef = 'vol_retained_a4_1';
+    const { contributorRef } = prepareWorkerStorageContributor(
+      { storageRef: volumeRef, workspaceId: ws.id, contributors: [] },
+      work,
+      '2026-12-22T01:01:00.000Z',
+      1
+    );
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      ...work,
+      storageRef: volumeRef,
+      expectedRevision: 1,
+      deploymentId: 'dep_a4',
+      runtimeTargetId: hostId,
+      launchId: 'launch_a4',
+      sandboxBindingRef: 'bind_a4',
+      authorizedContributorRefs: [contributorRef],
+      sandboxAllocation: {
+        sandboxRuntimeId: allocateEntityId('sbxi'),
+        sandboxBindingRef: 'bind_a4',
+        sandboxIntegrationBindingRef: 'int_a4',
+        sandboxCompatibilityKey: 'compat_a4',
+        originPhysicalEpoch: physicalEpoch,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        createRequestId: 'req_a4',
+        allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+        maxActiveTurns: 1,
+      },
+      now: '2026-12-22T01:01:00.000Z',
+    });
+    // While Sandbox is still allocating, live capture MUST refuse (active hosting).
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'workspace_lifecycle_conflict' });
+
+    // Detach volume to idle (no live Sandbox) -> retained volume stays omitted in backup coverage!
+    await shutdownAllCoreStorageClients();
+    const hostDb = new Database(nanohostTarget(dataRoot).dbPath);
+    try {
+      hostDb
+        .prepare(
+          `UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped' WHERE sandbox_binding_ref = 'bind_a4'`
+        )
+        .run();
+      hostDb
+        .prepare(
+          `UPDATE worker_storage_bindings SET state = 'idle', current_sandbox_binding_ref = NULL, current_work_slot_ref = NULL WHERE storage_ref = ?`
+        )
+        .run(volumeRef);
+    } finally {
+      hostDb.close();
+    }
+
+    const reqId = randomUUID();
+    const bakId = allocateEntityId('wsbak');
+    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: reqId,
+    });
+    const verified = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+    });
+    const replayed = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: reqId,
+    });
+
+    for (const report of [captured, verified, replayed]) {
+      expect(report.capture?.coverage.omittedVolumes).toEqual([volumeRef]);
+      expect(report.capture?.coverage.externalDependencies).toContainEqual({
+        kind: 'worker-volume',
+        reference: volumeRef,
+        availability: 'omitted',
+      });
+      expect(report.capture?.coverage.externalDependencies).toContainEqual({
+        kind: 'vault',
+        reference: 'workspace-vault',
+        availability: 'omitted',
+      });
+    }
+  });
+
+  it('review2-n1-93062c5e2 A5 + B2: preserves nonempty nested directory modes through capture, verify, tar download, and restore; fails download stream on same-size mutation', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev9306-a5b2@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'A5 B2 Modes and Stream',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+    const notesDir = join(wsRoot, 'custom-notes');
+    const nestedDir = join(notesDir, 'nested');
+    mkdirSync(nestedDir, { recursive: true });
+    const noteFile = join(nestedDir, 'entry.txt');
+    writeFileSync(noteFile, 'exact-16-bytes!!');
+    chmodSync(noteFile, 0o640);
+    chmodSync(nestedDir, 0o750);
+    chmodSync(notesDir, 0o750);
+
+    const bakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+
+    // Sealed bundle directories preserve 0o750 on disk and verify checks exact directory modes.
+    const bundleDir = join(dataRoot, 'server', 'backups', 'workspaces', ws.id, bakId);
+    const bundleNotesDir = join(bundleDir, 'custom-notes');
+    const bundleNestedDir = join(bundleNotesDir, 'nested');
+    expect(lstatSync(bundleNotesDir).mode & 0o777).toBe(0o750);
+    expect(lstatSync(bundleNestedDir).mode & 0o777).toBe(0o750);
+
+    chmodSync(bundleNotesDir, 0o700);
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+      })
+    ).rejects.toThrow();
+    chmodSync(bundleNotesDir, 0o750);
+
+    // Download tar stream headers emit 0o750 for both nonempty directories.
+    const downloadResp = await downloadWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+    });
+    const compressed = Buffer.from(await downloadResp.arrayBuffer());
+    const tarBuf = zstdDecompressSync(compressed);
+    const tarDirModes = new Map<string, number>();
+    for (let offset = 0; offset + 512 <= tarBuf.length; ) {
+      const header = tarBuf.subarray(offset, offset + 512);
+      if (header.every((byte) => byte === 0)) break;
+      const nameRaw = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+      const prefixRaw = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+      const fullName = prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw;
+      const modeOct = header.subarray(100, 108).toString('utf8').replace(/\0.*$/, '').trim();
+      const sizeOct = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
+      const typeFlag = header.subarray(156, 157).toString('utf8');
+      const size = sizeOct ? Number.parseInt(sizeOct, 8) : 0;
+      if (typeFlag === '5') {
+        tarDirModes.set(fullName, Number.parseInt(modeOct, 8));
+      }
+      offset += 512 + Math.ceil(size / 512) * 512;
+    }
+    expect(tarDirModes.get('custom-notes/')).toBe(0o750);
+    expect(tarDirModes.get('custom-notes/nested/')).toBe(0o750);
+
+    // B2: same-size mutation between fileWorkerVerifyWorkspaceBackup and opening the member fails the stream.
+    const origVerify = fileWorkerClient.fileWorkerVerifyWorkspaceBackup;
+    const bundleNotePath = join(bundleNestedDir, 'entry.txt');
+    const verifySpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerVerifyWorkspaceBackup')
+      .mockImplementationOnce(async (req, signal) => {
+        const res = await origVerify(req, signal);
+        // Same byte length (16 bytes), different content, mutated in the timing window after verification.
+        writeFileSync(bundleNotePath, 'TAMPERED-BYTES!!');
+        chmodSync(bundleNotePath, 0o640);
+        return res;
+      });
+    try {
+      const resp = await downloadWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+      });
+      await expect(resp.arrayBuffer()).rejects.toThrow(/changed during stream/i);
+    } finally {
+      verifySpy.mockRestore();
+      // Put original bytes back so restore test below uses the intact sealed bundle.
+      writeFileSync(bundleNotePath, 'exact-16-bytes!!');
+      chmodSync(bundleNotePath, 0o640);
+    }
+
+    // Restore preserves 0o750 on nonempty nested directories.
+    chmodSync(notesDir, 0o700);
+    chmodSync(nestedDir, 0o700);
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+    await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      requestId: randomUUID(),
+      acknowledgeLostSafety: true,
+    });
+    expect(lstatSync(notesDir).mode & 0o777).toBe(0o750);
+    expect(lstatSync(nestedDir).mode & 0o777).toBe(0o750);
   });
 });

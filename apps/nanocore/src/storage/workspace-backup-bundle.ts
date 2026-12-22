@@ -48,6 +48,8 @@ export const WORKSPACE_BACKUP_MAX_FILE_BYTES = 2_147_483_648;
 const MAX_TOTAL_BYTES = 34_359_738_368;
 const MAX_ENTRIES = 200_000;
 const MAX_METADATA_BYTES = 16_777_216;
+/** Single shared metadata ceiling for operational backup manifest/seal inspection (A-PRT-106). */
+export const WORKSPACE_BACKUP_MAX_METADATA_BYTES = MAX_METADATA_BYTES;
 const CHUNK_BYTES = 65_536;
 const METADATA_FILES = new Set([WORKSPACE_BACKUP_MANIFEST_FILE, WORKSPACE_BACKUP_SEAL_FILE]);
 const textSchema = z.string().min(1);
@@ -1029,6 +1031,7 @@ export const ServerWorkspaceBackupManifestSchema = z
     capturedRevision: z.number().int().positive(),
     createdAt: z.iso.datetime(),
     request: ServerWorkspaceBackupRequestBindingSchema.nullable(),
+    knowledgeBaseIds: z.array(identitySchema('kb')).max(MAX_ENTRIES).optional(),
     inventory: inventorySchema,
     directories: z.array(ServerWorkspaceBackupDirectoryEntrySchema).max(MAX_ENTRIES),
     omissions: z.array(ServerWorkspaceBackupOmissionSchema).max(MAX_ENTRIES),
@@ -1054,6 +1057,8 @@ export interface VerifiedServerWorkspaceBackup {
   readonly manifest: ServerWorkspaceBackupManifest;
   readonly seal: ServerWorkspaceBackupSeal;
   readonly manifestDigest: string;
+  readonly manifestSha256: string;
+  readonly sealSha256: string;
   readonly manifestByteLength: number;
   readonly sealByteLength: number;
   readonly fileCount: number;
@@ -1082,6 +1087,14 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
   readonly expectedSourceGeneration?: number | undefined;
   readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
   readonly verifySqlite?: ((sqlitePath: string, scope: 'workspace' | 'app') => void) | undefined;
+  readonly verifyClosure?:
+    | ((input: {
+        readonly bundleDir: string;
+        readonly workspaceId: string;
+        readonly manifest: ServerWorkspaceBackupManifest;
+        readonly inventoryPathSet: ReadonlySet<string>;
+      }) => void)
+    | undefined;
 }): VerifiedServerWorkspaceBackup {
   const { bundleDir } = input;
   const rootStat = lstatSync(bundleDir, { throwIfNoEntry: false });
@@ -1112,6 +1125,8 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
     throw new Error('Workspace backup bundle metadata is invalid.');
   }
 
+  const manifestMeasured = measureCanonicalFile(manifestPath);
+  const sealMeasured = measureCanonicalFile(sealPath);
   const rawManifestText = readCanonicalTextFile(manifestPath);
   const rawSealText = readCanonicalTextFile(sealPath);
   const rawManifest = JSON.parse(rawManifestText) as unknown;
@@ -1156,51 +1171,28 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
     }
   }
 
-  // Validate declared empty directories: unique canonical paths, no file/ancestor collisions.
+  // Validate declared directories: unique canonical paths, no collision with regular files.
   assertUnique(manifest.directories.map((dir) => dir.path));
   const inventoryPathSet = new Set(manifest.inventory.map((entry) => entry.path));
   if (!inventoryPathSet.has(PORTABLE_WORKSPACE_DB_RELATIVE_PATH)) {
     throw new Error('Workspace backup omits the portable Workspace database.');
   }
-  const nonEmptyDirAncestors = new Set<string>();
-  for (const filePath of inventoryPathSet) {
-    const parts = filePath.split('/');
-    parts.pop();
-    while (parts.length > 0) {
-      nonEmptyDirAncestors.add(parts.join('/'));
-      parts.pop();
-    }
-  }
   const expectedDirMap = new Map<string, ServerWorkspaceBackupDirectoryEntry>();
   for (const dir of manifest.directories) {
-    if (inventoryPathSet.has(dir.path) || nonEmptyDirAncestors.has(dir.path)) {
-      throw new Error(
-        `Workspace backup empty directory conflicts with file inventory: ${dir.path}`
-      );
+    if (inventoryPathSet.has(dir.path)) {
+      throw new Error(`Workspace backup directory conflicts with file inventory: ${dir.path}`);
     }
     expectedDirMap.set(dir.path, dir);
   }
-  for (const dir of manifest.directories) {
-    const parts = dir.path.split('/');
-    parts.pop();
-    while (parts.length > 0) {
-      if (expectedDirMap.has(parts.join('/'))) {
-        throw new Error(
-          `Workspace backup declares a non-empty directory as empty: ${parts.join('/')}`
-        );
-      }
-      parts.pop();
-    }
-  }
 
-  // Walk the entire bundle tree strictly (no symlinks, special files, or mount crossings).
+  // Walk the entire bundle tree strictly (no symlinks, special files, or mount crossings),
+  // verifying exact file and directory bijections including POSIX modes for every directory.
   const actualFiles: string[] = [];
-  const actualEmptyDirs: Array<{ readonly path: string; readonly mode: number }> = [];
+  const actualDirs: Array<{ readonly path: string; readonly mode: number }> = [];
   const visit = (dirAbs: string, relPrefix: string): void => {
     const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
       compareCodeUnits(a.name, b.name)
     );
-    let visibleChildren = 0;
     for (const entry of entries) {
       const childAbs = join(dirAbs, entry.name);
       const childRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -1214,18 +1206,14 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
       if (relPrefix === '' && METADATA_FILES.has(entry.name)) {
         continue;
       }
-      visibleChildren += 1;
       if (meta.isDirectory()) {
+        actualDirs.push({ path: childRel, mode: meta.mode & 0o777 });
         visit(childAbs, childRel);
       } else if (meta.isFile()) {
         actualFiles.push(childRel);
       } else {
         throw new Error(`Workspace backup contains an unsupported special file: ${childRel}.`);
       }
-    }
-    if (relPrefix !== '' && visibleChildren === 0) {
-      const dirMeta = lstatSync(dirAbs);
-      actualEmptyDirs.push({ path: relPrefix, mode: dirMeta.mode & 0o777 });
     }
   };
   visit(bundleDir, '');
@@ -1239,13 +1227,13 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
       throw new Error(`Workspace backup contains an undeclared file: ${actual}.`);
     }
   }
-  if (actualEmptyDirs.length !== expectedDirMap.size) {
-    throw new Error('Workspace backup empty directory set does not match manifest.');
+  if (actualDirs.length !== expectedDirMap.size) {
+    throw new Error('Workspace backup directory set does not match manifest.');
   }
-  for (const actualDir of actualEmptyDirs) {
+  for (const actualDir of actualDirs) {
     const expected = expectedDirMap.get(actualDir.path);
     if (!expected || expected.mode !== actualDir.mode) {
-      throw new Error(`Workspace backup empty directory mismatch: ${actualDir.path}.`);
+      throw new Error(`Workspace backup directory or mode mismatch: ${actualDir.path}.`);
     }
   }
 
@@ -1274,13 +1262,24 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
     }
   }
 
+  if (input.verifyClosure) {
+    input.verifyClosure({
+      bundleDir,
+      workspaceId: input.expectedWorkspaceId,
+      manifest,
+      inventoryPathSet,
+    });
+  }
+
   return {
     bundleDir,
     manifest,
     seal,
     manifestDigest,
-    manifestByteLength: Buffer.byteLength(rawManifestText, 'utf8'),
-    sealByteLength: Buffer.byteLength(rawSealText, 'utf8'),
+    manifestSha256: manifestMeasured.contentDigest,
+    sealSha256: sealMeasured.contentDigest,
+    manifestByteLength: manifestMeasured.byteLength,
+    sealByteLength: sealMeasured.byteLength,
     fileCount: manifest.inventory.length,
     totalBytes,
   };

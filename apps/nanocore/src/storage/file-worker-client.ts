@@ -736,6 +736,8 @@ export function fileWorkerCaptureWorkspaceBackup(
     readonly capturedRevision: number;
     readonly purpose: ServerWorkspaceBackupPurpose;
     readonly request: ServerWorkspaceBackupRequestBinding | null;
+    readonly knowledgeBaseIds?: readonly string[] | undefined;
+    readonly omittedVolumes?: readonly string[] | undefined;
     readonly createdAt: string;
     readonly maxAllowedBytes?: number | undefined;
   },

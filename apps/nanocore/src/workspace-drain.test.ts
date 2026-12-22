@@ -26,6 +26,7 @@ import { prepareDatabases } from './storage/boot-preparation.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
+import { fileWorkerCaptureWorkspaceBackup } from './storage/file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
@@ -131,6 +132,27 @@ async function capture() {
   });
   return backupId;
 }
+/** Builds a sealed historical backup fixture of active unsettled work for W1 sanitation tests. */
+async function captureHistoricalFixture() {
+  const backupId = allocateEntityId('wsbak');
+  const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId });
+  if (reg.kind !== 'registry' || !reg.record || reg.record.activeDbGeneration === null) {
+    throw new Error('Missing Workspace registry for historical fixture.');
+  }
+  await getCoreStorageClient(dataRoot).withWorkspaceFreeze(workspaceId, async () => {
+    await fileWorkerCaptureWorkspaceBackup({
+      dataRoot,
+      workspaceId,
+      backupId,
+      sourceGeneration: reg.record!.activeDbGeneration!,
+      capturedRevision: reg.record!.registryRevision,
+      purpose: 'backup',
+      request: null,
+      createdAt: new Date().toISOString(),
+    });
+  });
+  return backupId;
+}
 const restore = (backupId: string) =>
   restoreWorkspaceBackupOffMain(dataRoot, {
     workspaceId,
@@ -165,7 +187,13 @@ it.each(['Running', 'idle'])(
   async (state) => {
     const turn = await run();
     if (state === 'idle') await endTurn(history(), turn.id, { outcome: 'completed' });
-    const backup = await capture();
+    let backup: string;
+    if (state === 'Running') {
+      await expect(capture()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+      backup = await captureHistoricalFixture();
+    } else {
+      backup = await capture();
+    }
     if (state === 'Running') await endTurn(history(), turn.id, { outcome: 'completed' });
     await archive();
     await restore(backup);
@@ -670,7 +698,8 @@ it('T13 admits the known final Item while Archiving but still refuses ordinary w
 it('W1/T13 preserves the earlier interruption and seals an unconfirmed call as unknown', async () => {
   const { turnId } = await openCall();
   await cancelTurn(history(), turnId, { outcome: 'interrupted' });
-  const backup = await capture();
+  await expect(capture()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  const backup = await captureHistoricalFixture();
   await endTurn(history(), turnId, { outcome: 'completed' });
   await archive();
   await restore(backup);
@@ -712,7 +741,8 @@ it('W4 and W1 both deny a pending approval and retain distinct reasons', async (
       actorId: caller.userId,
       actorAuthority: { policyVersionId, isDeploymentAdministrator: true, policyPermits: true },
     });
-  const backup = await capture();
+  await expect(capture()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  const backup = await captureHistoricalFixture();
   await archive();
   expect(await inspect()).toMatchObject({
     resolution: 'denied',

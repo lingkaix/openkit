@@ -251,6 +251,8 @@ export type FileWorkerRequest =
       readonly capturedRevision: number;
       readonly purpose: ServerWorkspaceBackupPurpose;
       readonly request: ServerWorkspaceBackupRequestBinding | null;
+      readonly knowledgeBaseIds?: readonly string[] | undefined;
+      readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
       readonly maxAllowedBytes?: number | undefined;
     }
@@ -342,6 +344,8 @@ export interface FileWorkerWorkspaceBackupVerifyResult {
   readonly bundleDir: string;
   readonly manifest: ServerWorkspaceBackupManifest;
   readonly manifestDigest: string;
+  readonly manifestSha256: string;
+  readonly sealSha256: string;
   readonly manifestByteLength: number;
   readonly sealByteLength: number;
   readonly fileCount: number;

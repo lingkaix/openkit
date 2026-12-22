@@ -11,6 +11,7 @@ import {
   isEntityId,
   isRecoveryRewritableTurnStatus,
   isSealedTurnTerminal,
+  KnowledgeBaseIdSchema,
   type PolicyDocumentV1,
   RequestIdSchema,
   readRetainedV1,
@@ -47,6 +48,8 @@ import {
 import { parseJsoncObject } from '../config/jsonc.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
+import { isUnfinished } from '../runtime/gate-outcomes.js';
+import { SELECT_GATE_COLUMNS } from '../runtime/gate-records.js';
 import {
   decodeEventBody,
   decodeItemBody,
@@ -58,7 +61,9 @@ import {
   readThreadRow,
   type TurnMetadata,
 } from '../runtime/history-records.js';
+import { isEndedTurn } from '../runtime/history-turns.js';
 import type { StoredTurnObservation } from '../runtime/turn-observations.js';
+import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
   countUnfinishedWorkInTx,
@@ -103,6 +108,14 @@ import {
   workspaceRestorePredecessorDir,
 } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
+import { goalState, readAgent, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import {
+  GATE_BINDING,
+  ITEM_BINDING,
+  SELECT_STORED_ITEM_COLUMNS,
+  type StoredGateRow,
+  type StoredItemRow,
+} from '../storage/lifecycle-bindings-history.js';
 import {
   isReservedPersonalWorkspaceInTx,
   type WorkspaceEdgeEvidence,
@@ -123,6 +136,7 @@ import {
   stageRestoredWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
   verifyPortableSqliteIntegrity,
+  verifyWorkspaceBackupLocalReferenceClosureSync,
   withReadOnlySqliteInWorker,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
@@ -140,6 +154,7 @@ import {
 import {
   StoredArtifactV1Schema,
   StoredWorkspaceV1Schema,
+  TurnStateSchema,
 } from '../storage/retained-work-metadata-v1.js';
 import {
   authorizeWorkspaceCaller,
@@ -149,7 +164,11 @@ import {
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
-import { verifyServerWorkspaceBackupBundleSync } from '../storage/workspace-backup-bundle.js';
+import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
+import {
+  ServerWorkspaceBackupPurposeSchema,
+  verifyServerWorkspaceBackupBundleSync,
+} from '../storage/workspace-backup-bundle.js';
 import type {
   WorkspaceProductProjectionInput,
   WorkspaceProductProjectionResult,
@@ -416,6 +435,116 @@ function liveHostingCount(
   } catch {
     throw refusal('recovery_required', 'workspace-archive-host-read', 'execute');
   }
+}
+
+function countActiveUnsettledWorkForCaptureInTx(tx: StorageReadTx, workspaceId: string): number {
+  let count = 0;
+  for (const row of tx.all<{ threadId: string; workspaceId: string; scopes: string }>(
+    `SELECT id AS threadId, workspace_id AS workspaceId, agent_scopes_json AS scopes
+     FROM control_threads WHERE agent_scopes_json <> '{}'`
+  )) {
+    if (row.workspaceId !== workspaceId) {
+      throw refusal('recovery_required', 'workspace-backup-agent-scope', 'read');
+    }
+    const scopes: unknown = JSON.parse(row.scopes);
+    if (!scopes || typeof scopes !== 'object' || Array.isArray(scopes)) {
+      throw refusal('recovery_required', 'workspace-backup-agent-scopes', 'read');
+    }
+    for (const scopeKey of Object.keys(scopes)) {
+      const agent = readAgent(tx, { scopeKey, threadId: row.threadId });
+      if (!agent || agent.fact.workspaceId !== workspaceId) {
+        throw refusal('recovery_required', 'workspace-backup-agent-row', 'read');
+      }
+      if (agent.fact.state === 'Stopping' || agent.fact.active_turn_id !== null) {
+        count += 1;
+      }
+    }
+  }
+  for (const { goalId } of tx.all<{ goalId: string }>('SELECT goal_id AS goalId FROM goals')) {
+    const goal = readGoal(tx, { workspaceId, goalId });
+    if (!goal) {
+      throw refusal('recovery_required', 'workspace-backup-goal-row', 'read');
+    }
+    const st = goalState(goal);
+    if (st === 'Active' || st === 'Stopping') {
+      count += 1;
+    }
+  }
+  const taskStateSchema = z.enum([
+    'Blocked',
+    'Active',
+    'Stopping',
+    'Completed',
+    'Failed',
+    'Cancelled',
+  ]);
+  for (const { threadId, entries } of tx.all<{ threadId: string; entries: string }>(
+    `SELECT id AS threadId, task_instances_json AS entries
+     FROM control_threads WHERE task_instances_json <> '{}'`
+  )) {
+    const tasks = z
+      .record(
+        z.string(),
+        z.object({
+          taskId: z.string(),
+          workspaceId: z.string(),
+          threadId: z.string(),
+          state: taskStateSchema,
+          cleanup_unresolved: z.boolean(),
+        })
+      )
+      .parse(JSON.parse(entries));
+    for (const [id, task] of Object.entries(tasks)) {
+      if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId) {
+        throw refusal('recovery_required', 'workspace-backup-task-row', 'read');
+      }
+      if (task.cleanup_unresolved || task.state === 'Active' || task.state === 'Stopping') {
+        count += 1;
+      }
+    }
+  }
+  for (const { status, n } of tx.all<{ status: string; n: number }>(
+    'SELECT status, count(*) AS n FROM control_turns GROUP BY status'
+  )) {
+    if (!isEndedTurn(TurnStateSchema.parse(status))) count += n;
+  }
+  for (const gate of tx.all<StoredGateRow>(`SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests`)) {
+    if (gate.workspace_id !== workspaceId) {
+      throw refusal('recovery_required', 'workspace-backup-gate-row', 'read');
+    }
+    if (
+      GATE_BINDING.decodeState(gate) === 'Pending' ||
+      isUnfinished(gate) ||
+      (gate.claim === 'unclaimed' && gate.disposition === null)
+    ) {
+      count += 1;
+    }
+  }
+  for (const item of tx.all<StoredItemRow>(
+    `SELECT ${SELECT_STORED_ITEM_COLUMNS} FROM control_product_entries WHERE kind='item' AND is_current=1`
+  )) {
+    if (ITEM_BINDING.decodeState(item) === 'Open') count += 1;
+  }
+  for (const { threadId, turnId, checkpointId } of tx.all<{
+    threadId: string;
+    turnId: string;
+    checkpointId: string;
+  }>(
+    'SELECT thread_id AS threadId, turn_id AS turnId, checkpoint_id AS checkpointId FROM worker_turn_checkpoints'
+  )) {
+    const checkpoint = readWorkerCheckpointInTx(tx, workspaceId, threadId, turnId);
+    if (!checkpoint || checkpoint.checkpointId !== checkpointId) {
+      throw refusal('recovery_required', 'workspace-backup-checkpoint-row', 'read');
+    }
+    if (!isTerminalWorkerTurnStage(checkpoint.stage)) count += 1;
+  }
+  const openExecs = tx.get<{ n: number }>(
+    `SELECT count(*) AS n FROM control_executions WHERE phase IS NOT 'closed'`
+  );
+  if (!openExecs) {
+    throw refusal('recovery_required', 'workspace-backup-executions-census', 'read');
+  }
+  return count + openExecs.n;
 }
 
 function countUnfinishedHostingInTx(
@@ -2404,6 +2533,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           expectedDeploymentId,
           expectedSourceGeneration: row.active_db_generation,
           verifySqlite: verifyPortableSqliteIntegrity,
+          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
         });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
@@ -6075,6 +6205,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedDeploymentId,
           expectedPurposes: ['backup', 'preservation'],
           verifySqlite: verifyPortableSqliteIntegrity,
+          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
         });
       } catch {
         throw refusal('invalid_request', 'workspace-restore-start-source-unverified', 'execute');
@@ -6374,6 +6505,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['preservation'],
           expectedSourceGeneration: row.active_db_generation,
           verifySqlite: verifyPortableSqliteIntegrity,
+          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
         });
         if (verifiedPreservation.manifestDigest !== activate.preservationManifestDigest) {
           throw new Error('Preservation backup manifest digest mismatch.');
@@ -7246,6 +7378,155 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  backupCapturePreflight: {
+    kind: 'read',
+    op: 'workspace.backup-capture.preflight',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceBackupCapturePreflightSchema.safeParse(
+        (payload as { preflight?: unknown } | null)?.preflight
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-backup-capture-preflight', 'validate');
+      }
+      return { caller, preflight: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly preflight: z.infer<typeof WorkspaceBackupCapturePreflightSchema>;
+      }
+    ) => {
+      if (input.caller.kind === 'core') {
+        if (input.preflight.purpose === 'preservation' || input.preflight.purpose === 'final') {
+          return { allowed: true as const, grant: { caller: input.caller } };
+        }
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          registryRevision: z.number().int().positive(),
+          activeDbGeneration: z.number().int().positive(),
+          knowledgeBaseIds: z.array(KnowledgeBaseIdSchema),
+          omittedVolumes: z.array(z.string().min(1)),
+        })
+        .parse(value),
+    handler: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly preflight: z.infer<typeof WorkspaceBackupCapturePreflightSchema>;
+      }
+    ) => {
+      const dataRoot = requireWorkerDataRoot(
+        ctx.dataRoot ?? input.preflight.dataRoot,
+        'workspace-backup-capture-preflight-root'
+      );
+      const { workspaceId, purpose } = input.preflight;
+      const row = readRegistryRow(ctx.tx, workspaceId);
+      if (
+        !row ||
+        (row.lifecycle_state !== 'active' &&
+          row.lifecycle_state !== 'archived' &&
+          !(purpose === 'preservation' && row.lifecycle_state === 'restoring')) ||
+        row.active_db_generation === null
+      ) {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-backup-preflight-state', 'read');
+      }
+      const genPath = workspaceGenerationPath(
+        workspaceLiveDir(dataRoot, workspaceId),
+        workspaceId,
+        row.active_db_generation
+      );
+      const requireIdleCut = purpose === 'backup' || purpose === 'move';
+      let knowledgeBaseIds: string[] = [];
+      let unfinishedWork = 0;
+      try {
+        withReadOnlyTxInWorker(genPath, (wsTx) => {
+          const wsRow = wsTx.get<{ readonly id: string }>(
+            'SELECT id FROM control_workspaces WHERE id = ?',
+            workspaceId
+          );
+          if (!wsRow) {
+            throw new Error('Selected Workspace generation is missing control_workspaces row.');
+          }
+          if (requireIdleCut) {
+            unfinishedWork = countActiveUnsettledWorkForCaptureInTx(wsTx, workspaceId);
+          }
+          knowledgeBaseIds = wsTx
+            .all<{ readonly knowledge_base_id: string }>(
+              `SELECT knowledge_base_id
+               FROM knowledge_notebook_heads
+               WHERE workspace_id = ?
+               ORDER BY knowledge_base_id ASC`,
+              workspaceId
+            )
+            .map((entry) => entry.knowledge_base_id);
+        });
+      } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
+        throw refusal('recovery_required', 'workspace-backup-preflight-db-read', 'read');
+      }
+      if (requireIdleCut && unfinishedWork > 0) {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-backup-not-idle', 'read');
+      }
+
+      let omittedVolumes: string[] = [];
+      let unfinishedHosting = 0;
+      const hostStatus = nanoHostStoreStatusInCoreTx(ctx.tx, dataRoot);
+      if (hostStatus === 'unavailable') {
+        throw refusal('recovery_required', 'workspace-backup-host-unavailable', 'read');
+      }
+      if (hostStatus === 'present') {
+        try {
+          withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (hostTx) => {
+            if (requireIdleCut) {
+              unfinishedHosting = countUnfinishedHostingInTx(
+                hostTx,
+                workspaceId,
+                row.active_db_generation!
+              );
+            }
+            omittedVolumes = hostTx
+              .all<{ readonly storage_ref: string }>(
+                `SELECT storage_ref
+                 FROM worker_storage_bindings
+                 WHERE workspace_id = ? AND state <> 'purged'
+                 ORDER BY storage_ref ASC`,
+                workspaceId
+              )
+              .map((entry) => entry.storage_ref);
+          });
+        } catch (error) {
+          if (error instanceof StorageOperationRefusalError) throw error;
+          throw refusal('recovery_required', 'workspace-backup-host-read', 'read');
+        }
+      }
+      if (requireIdleCut && unfinishedHosting > 0) {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-backup-not-idle-hosting', 'read');
+      }
+
+      return {
+        registryRevision: row.revision,
+        activeDbGeneration: row.active_db_generation,
+        knowledgeBaseIds,
+        omittedVolumes,
+      };
+    },
+  },
+
   backupCaptureRecordReceipt: {
     kind: 'write',
     op: 'workspace.backup-capture.record-receipt',
@@ -7496,6 +7777,12 @@ export async function readCoreWorkspaceRegistryOffMain(
     { caller, query }
   );
 }
+
+const WorkspaceBackupCapturePreflightSchema = z.strictObject({
+  dataRoot: z.string().min(1).optional(),
+  workspaceId: WorkspaceIdSchema,
+  purpose: ServerWorkspaceBackupPurposeSchema,
+});
 
 const WorkspaceBackupCaptureLookupSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,

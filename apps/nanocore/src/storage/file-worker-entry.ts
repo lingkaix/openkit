@@ -133,6 +133,7 @@ import {
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   snapshotSqliteToPortableCopy,
   verifyPortableSqliteIntegrity,
+  verifyWorkspaceBackupLocalReferenceClosureSync,
 } from './migrate.js';
 import {
   RECURRING_PORTABLE_FEATURE,
@@ -155,6 +156,7 @@ import {
   ServerWorkspaceBackupSealSchema,
   verifyServerWorkspaceBackupBundleSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_MAX_METADATA_BYTES,
   WORKSPACE_BACKUP_SEAL_FILE,
 } from './workspace-backup-bundle.js';
 
@@ -1666,7 +1668,7 @@ interface WalkedWorkspaceBackupSource {
     readonly bytes: number;
     readonly mode: number;
   }[];
-  readonly emptyDirs: readonly { readonly path: string; readonly mode: number }[];
+  readonly directories: readonly { readonly path: string; readonly mode: number }[];
   readonly omissions: readonly ServerWorkspaceBackupOmission[];
   readonly totalBytes: number;
   readonly maxFileBytes: number;
@@ -1711,7 +1713,7 @@ function walkWorkspaceSourceForBackupSync(input: {
     readonly bytes: number;
     readonly mode: number;
   }> = [];
-  const emptyDirs: Array<{ readonly path: string; readonly mode: number }> = [];
+  const directories: Array<{ readonly path: string; readonly mode: number }> = [];
   const omissions: ServerWorkspaceBackupOmission[] = [
     { what: 'vault-secret-material', reason: 'vault-scrubbed-on-copy' },
   ];
@@ -1720,7 +1722,6 @@ function walkWorkspaceSourceForBackupSync(input: {
     const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
       compareCodeUnits(a.name, b.name)
     );
-    let keptChildren = 0;
     for (const entry of entries) {
       const childAbs = join(dirAbs, entry.name);
       const childRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -1772,7 +1773,6 @@ function walkWorkspaceSourceForBackupSync(input: {
           );
         }
         if (childRel === selectedWsDbRel) {
-          keptChildren += 1;
           continue;
         }
         if (
@@ -1789,14 +1789,13 @@ function walkWorkspaceSourceForBackupSync(input: {
 
       if (meta.isDirectory()) {
         assertWorkspaceArchiveFilePath(childRel);
-        keptChildren += 1;
+        directories.push({ path: childRel, mode: meta.mode & 0o777 });
         visit(childAbs, childRel);
       } else if (meta.isFile()) {
         assertWorkspaceArchiveFilePath(childRel);
         if (isLiveLightAppBackupDbPath(childRel)) {
           knownLightAppDbs.add(childRel);
         }
-        keptChildren += 1;
         rawRegulars.push({
           relPath: childRel,
           sourcePath: childAbs,
@@ -1809,10 +1808,6 @@ function walkWorkspaceSourceForBackupSync(input: {
           `Workspace tree contains unsupported special file: ${childRel}.`
         );
       }
-    }
-    if (relPrefix !== '' && relPrefix !== 'db' && keptChildren === 0) {
-      const dirMeta = lstatSync(dirAbs);
-      emptyDirs.push({ path: relPrefix, mode: dirMeta.mode & 0o777 });
     }
   };
   visit(workspaceRoot, '');
@@ -1863,7 +1858,7 @@ function walkWorkspaceSourceForBackupSync(input: {
     selectedWorkspaceDbBytes: selectedWsDbStat.size,
     liveLightAppDbs,
     regularFiles,
-    emptyDirs: emptyDirs.sort((a, b) => compareCodeUnits(a.path, b.path)),
+    directories: directories.sort((a, b) => compareCodeUnits(a.path, b.path)),
     omissions,
     totalBytes,
     maxFileBytes,
@@ -1878,7 +1873,7 @@ function estimateWorkspaceBackupSync(input: {
   const walked = walkWorkspaceSourceForBackupSync(input);
   // Account for WAL pages folded into SQLite snapshots + manifest/seal metadata overhead.
   const totalFiles = 1 + walked.liveLightAppDbs.length + walked.regularFiles.length;
-  const manifestOverhead = (totalFiles + walked.emptyDirs.length) * 512 + 65_536;
+  const manifestOverhead = (totalFiles + walked.directories.length) * 512 + 65_536;
   const walSlack = Math.max(
     4 * 1024 * 1024,
     walked.selectedWorkspaceDbBytes +
@@ -1920,6 +1915,8 @@ async function captureWorkspaceBackupAsync(input: {
   readonly capturedRevision: number;
   readonly purpose: ServerWorkspaceBackupPurpose;
   readonly request: ServerWorkspaceBackupRequestBinding | null;
+  readonly knowledgeBaseIds?: readonly string[] | undefined;
+  readonly omittedVolumes?: readonly string[] | undefined;
   readonly createdAt: string;
   readonly maxAllowedBytes?: number | undefined;
 }): Promise<FileWorkerWorkspaceBackupVerifyResult> {
@@ -1939,48 +1936,68 @@ async function captureWorkspaceBackupAsync(input: {
   ]);
   const backupParent = join(backupsRoot, 'workspaces', input.workspaceId);
   const finalBundleDir = join(backupParent, input.backupId);
-  // Under the Workspace freeze, scan existing sealed manifests for this scoped request so an
-  // interrupted publication left between rename and Core receipt commit is discovered even if
-  // the retry changed backupId or purpose (design-ws-restore-1222.md).
+  // Under the Workspace freeze, scan existing sealed manifests using the SAME 16 MiB metadata
+  // ceiling as the verifier and FAIL CLOSED on any unreadable, oversized, or malformed backup
+  // directory so an uncertain inspection can never be bypassed to publish twice (review2-n1-93062c5e2 A2).
   if (input.request !== null) {
     const existingEntries = readdirSync(backupParent, { withFileTypes: true }).sort((a, b) =>
       compareCodeUnits(a.name, b.name)
     );
     for (const entry of existingEntries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const candidateManifestPath = join(backupParent, entry.name, WORKSPACE_BACKUP_MANIFEST_FILE);
+      const entryAbs = join(backupParent, entry.name);
+      const entryMeta = lstatSync(entryAbs);
+      if (entryMeta.isSymbolicLink() || !entryMeta.isDirectory()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Unexpected non-directory entry in Workspace backups root requires inspection: ${entry.name}`
+        );
+      }
+      const candidateManifestPath = join(entryAbs, WORKSPACE_BACKUP_MANIFEST_FILE);
       const manifestStat = lstatSync(candidateManifestPath, { throwIfNoEntry: false });
       if (
         !manifestStat ||
         !manifestStat.isFile() ||
         manifestStat.isSymbolicLink() ||
-        manifestStat.size > 4 * 1024 * 1024
+        manifestStat.size > WORKSPACE_BACKUP_MAX_METADATA_BYTES
       ) {
-        continue;
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Existing backup directory "${entry.name}" has missing, oversized, or unsafe manifest and requires inspection.`
+        );
       }
+      let parsedManifest: ReturnType<typeof ServerWorkspaceBackupManifestSchema.safeParse>;
       try {
-        const parsed = ServerWorkspaceBackupManifestSchema.safeParse(
+        parsedManifest = ServerWorkspaceBackupManifestSchema.safeParse(
           JSON.parse(readCanonicalTextFile(candidateManifestPath)) as unknown
         );
-        if (!parsed.success || parsed.data.request === null) continue;
-        if (
-          parsed.data.request.command === input.request.command &&
-          parsed.data.request.requestId === input.request.requestId &&
-          parsed.data.request.actorId === input.request.actorId
-        ) {
-          if (parsed.data.request.inputHash !== input.request.inputHash) {
-            throw new WorkerTaskError(
-              'idempotency_key_conflict',
-              'A sealed backup already exists for this requestId with different input.'
-            );
-          }
+      } catch (inspectError) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Existing backup manifest "${entry.name}" could not be parsed and requires inspection: ${inspectError instanceof Error ? inspectError.message : 'invalid JSON'}`
+        );
+      }
+      if (!parsedManifest.success) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Existing backup manifest "${entry.name}" failed schema inspection.`
+        );
+      }
+      if (
+        parsedManifest.data.request !== null &&
+        parsedManifest.data.request.command === input.request.command &&
+        parsedManifest.data.request.requestId === input.request.requestId &&
+        parsedManifest.data.request.actorId === input.request.actorId
+      ) {
+        if (parsedManifest.data.request.inputHash !== input.request.inputHash) {
           throw new WorkerTaskError(
-            'recovery_required',
-            'A sealed backup already exists for this request without a recorded Core receipt.'
+            'idempotency_key_conflict',
+            'A sealed backup already exists for this requestId with different input.'
           );
         }
-      } catch (inspectError) {
-        if (inspectError instanceof WorkerTaskError) throw inspectError;
+        throw new WorkerTaskError(
+          'recovery_required',
+          'A sealed backup already exists for this request without a recorded Core receipt.'
+        );
       }
     }
   }
@@ -2049,13 +2066,20 @@ async function captureWorkspaceBackupAsync(input: {
       expectedTargetPaths.add(file.relPath);
     }
 
-    // 4. Recreate every significant empty directory with its exact mode.
-    for (const emptyDir of walked.emptyDirs) {
-      const destDir = join(stageDir, ...emptyDir.path.split('/'));
+    // 4. Recreate every directory (empty AND non-empty) and apply exact POSIX modes bottom-up (A5).
+    for (const dir of walked.directories) {
+      const destDir = join(stageDir, ...dir.path.split('/'));
       ensureStageParent(destDir);
-      mkdirSync(destDir, { mode: emptyDir.mode });
-      chmodSync(destDir, emptyDir.mode);
+      if (!lstatSync(destDir, { throwIfNoEntry: false })) {
+        mkdirSync(destDir, { mode: 0o700 });
+      }
       syncedDirs.add(destDir);
+    }
+    const bottomUpDirs = [...walked.directories].sort(
+      (a, b) => b.path.length - a.path.length || compareCodeUnits(a.path, b.path)
+    );
+    for (const dir of bottomUpDirs) {
+      chmodSync(join(stageDir, ...dir.path.split('/')), dir.mode);
     }
 
     // 5. Bidirectional source-to-stage verification: build manifest from measured stage bytes and match expectedTargetPaths.
@@ -2092,6 +2116,13 @@ async function captureWorkspaceBackupAsync(input: {
       stagedTotalBytes += measured.byteLength;
     }
 
+    const combinedOmissions: ServerWorkspaceBackupOmission[] = [
+      ...walked.omissions,
+      ...(input.omittedVolumes ?? []).map((volumeRef) => ({
+        what: `worker-volume:${volumeRef}`,
+        reason: 'host-retained-volume-not-in-backup',
+      })),
+    ];
     const manifest = ServerWorkspaceBackupManifestSchema.parse({
       schemaVersion: 1,
       workspaceId: input.workspaceId,
@@ -2102,9 +2133,10 @@ async function captureWorkspaceBackupAsync(input: {
       capturedRevision: input.capturedRevision,
       createdAt: input.createdAt,
       request: input.request,
+      ...(input.knowledgeBaseIds ? { knowledgeBaseIds: [...input.knowledgeBaseIds] } : {}),
       inventory,
-      directories: walked.emptyDirs,
-      omissions: walked.omissions,
+      directories: walked.directories,
+      omissions: combinedOmissions,
     });
     const manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
     const seal = ServerWorkspaceBackupSealSchema.parse({
@@ -2130,7 +2162,7 @@ async function captureWorkspaceBackupAsync(input: {
     atomicWrite(join(stageDir, WORKSPACE_BACKUP_MANIFEST_FILE), manifestText);
     atomicWrite(join(stageDir, WORKSPACE_BACKUP_SEAL_FILE), sealText);
 
-    // 6. Verify complete staged bundle through the ONE single verifier BEFORE publishing.
+    // 6. Verify complete staged bundle (including local reference closure) BEFORE publishing.
     const verified = verifyServerWorkspaceBackupBundleSync({
       bundleDir: stageDir,
       expectedWorkspaceId: input.workspaceId,
@@ -2140,6 +2172,7 @@ async function captureWorkspaceBackupAsync(input: {
       expectedSourceGeneration: input.sourceGeneration,
       expectedRequest: input.request,
       verifySqlite: verifyPortableSqliteIntegrity,
+      verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
     });
 
     // 7. Sync staged tree bottom-up, publish exclusively by rename, and sync parent + new ancestors.
@@ -2162,6 +2195,8 @@ async function captureWorkspaceBackupAsync(input: {
       bundleDir: finalBundleDir,
       manifest: verified.manifest,
       manifestDigest: verified.manifestDigest,
+      manifestSha256: verified.manifestSha256,
+      sealSha256: verified.sealSha256,
       manifestByteLength: verified.manifestByteLength,
       sealByteLength: verified.sealByteLength,
       fileCount: verified.fileCount,
@@ -2169,6 +2204,12 @@ async function captureWorkspaceBackupAsync(input: {
     };
   } catch (error) {
     try {
+      for (const dir of walked.directories) {
+        const abs = join(stageDir, ...dir.path.split('/'));
+        if (lstatSync(abs, { throwIfNoEntry: false })) {
+          chmodSync(abs, 0o700);
+        }
+      }
       rmSync(stageDir, { recursive: true, force: true });
       syncCanonicalDirectory(stagingParent);
     } catch {
@@ -2216,11 +2257,14 @@ function verifyWorkspaceBackupSync(input: {
       expectedSourceGeneration: input.expectedSourceGeneration,
       expectedRequest: input.expectedRequest,
       verifySqlite: verifyPortableSqliteIntegrity,
+      verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
     });
     return {
       bundleDir: verified.bundleDir,
       manifest: verified.manifest,
       manifestDigest: verified.manifestDigest,
+      manifestSha256: verified.manifestSha256,
+      sealSha256: verified.sealSha256,
       manifestByteLength: verified.manifestByteLength,
       sealByteLength: verified.sealByteLength,
       fileCount: verified.fileCount,
@@ -2375,6 +2419,7 @@ async function stageWorkspaceRestoreTreeAsync(input: {
     expectedDeploymentId: marker.deploymentId,
     expectedPurposes: input.expectedPurposes,
     verifySqlite: verifyPortableSqliteIntegrity,
+    verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
   });
 
   const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
@@ -2414,7 +2459,6 @@ async function stageWorkspaceRestoreTreeAsync(input: {
   }
 
   mkdirSync(stageDir, { mode: 0o700 });
-  const declaredEmptyDirs = new Set(verified.manifest.directories.map((dir) => dir.path));
   let copiedBytes = 0;
   let copiedFiles = 0;
 
@@ -2441,17 +2485,28 @@ async function stageWorkspaceRestoreTreeAsync(input: {
     }
   }
 
+  const declaredDirs = new Set(verified.manifest.directories.map((dir) => dir.path));
   for (const dir of verified.manifest.directories) {
     const dstDir = join(stageDir, ...dir.path.split('/'));
     ensureCanonicalDirectory(dirname(dstDir));
     if (!lstatSync(dstDir, { throwIfNoEntry: false })) {
-      mkdirSync(dstDir, { mode: dir.mode });
+      mkdirSync(dstDir, { mode: 0o700 });
     }
-    chmodSync(dstDir, dir.mode);
+  }
+  const bottomUpRestoreDirs = [...verified.manifest.directories].sort(
+    (a, b) => b.path.length - a.path.length || compareCodeUnits(a.path, b.path)
+  );
+  for (const dir of bottomUpRestoreDirs) {
+    // Keep db/ and evidence/backend writable during DB sanitation while restoring exact modes on user dirs.
+    const mode =
+      dir.path === 'db' || dir.path === 'content' || dir.path === 'evidence'
+        ? dir.mode | 0o700
+        : dir.mode;
+    chmodSync(join(stageDir, ...dir.path.split('/')), mode);
   }
 
   for (const layoutDir of REQUIRED_WORKSPACE_LAYOUT_DIRS) {
-    if (declaredEmptyDirs.has(layoutDir)) continue;
+    if (declaredDirs.has(layoutDir)) continue;
     const dstDir = join(stageDir, layoutDir);
     if (!lstatSync(dstDir, { throwIfNoEntry: false })) {
       mkdirSync(dstDir, { mode: 0o700 });

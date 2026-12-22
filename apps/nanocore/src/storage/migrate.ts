@@ -5,8 +5,10 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -16,6 +18,12 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { digestOpenKitTree, parseResourceCatalogDocument } from '@openkit/config-schema';
+import {
+  assertCanonicalDirectory,
+  measureCanonicalFile,
+  readCanonicalTextFile,
+} from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
@@ -1409,6 +1417,277 @@ export function readWorkspaceMemberStatusInGenerationReadOnly(
     return row ?? null;
   } finally {
     sqlite.close();
+  }
+}
+
+/**
+ * Verifies complete local reference closure of one sealed or staged server Workspace backup bundle
+ * (review2-n1-93062c5e2 A1, A-STO-30): every installed Light App (`light-apps/<appId>/` and
+ * `generative_presentations`) MUST include its verified `data.sqlite` with matching
+ * `(workspace_id, app_id)` identity and intact `snapshots/` pairs; every retained Catalog
+ * Skill/Plugin version MUST include its verified snapshot tree matching digest and inventory; every
+ * committed Artifact version head, Knowledge Notebook head, and file-backed content body MUST be
+ * present in `inventoryPathSet`.
+ */
+export function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
+  readonly bundleDir: string;
+  readonly workspaceId: string;
+  readonly inventoryPathSet: ReadonlySet<string>;
+}): void {
+  const { bundleDir, workspaceId, inventoryPathSet } = input;
+  const requiredLightAppIds = new Set<string>();
+
+  // 1. Every entry under bundleDir/light-apps/ represents an installed Light App directory whose
+  //    live database (and any recovery snapshot pair) must be present in the backup.
+  const lightAppsDir = join(bundleDir, 'light-apps');
+  const lightAppsStat = lstatSync(lightAppsDir, { throwIfNoEntry: false });
+  if (lightAppsStat) {
+    if (!lightAppsStat.isDirectory() || lightAppsStat.isSymbolicLink()) {
+      throw new Error('Workspace backup light-apps entry is not a directory.');
+    }
+    for (const entry of readdirSync(lightAppsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        throw new Error(`Workspace backup light-apps contains invalid entry: ${entry.name}`);
+      }
+      requiredLightAppIds.add(entry.name);
+    }
+  }
+
+  // 2. If catalog/catalog.json is present, verify every retained Skill/Plugin snapshot tree.
+  if (inventoryPathSet.has('catalog/catalog.json')) {
+    const catalogPath = join(bundleDir, 'catalog', 'catalog.json');
+    const catalog = parseResourceCatalogDocument(JSON.parse(readCanonicalTextFile(catalogPath)));
+    for (const version of catalog.skills.versions) {
+      if (version.contentState !== 'retained') continue;
+      const digestHex = version.digest.startsWith('sha256:')
+        ? version.digest.slice('sha256:'.length)
+        : version.digest;
+      const snapshotRelPrefix = `catalog/skill-snapshots/${version.entryId}/${digestHex}`;
+      const snapshotDir = join(bundleDir, 'catalog', 'skill-snapshots', version.entryId, digestHex);
+      const snapshotStat = lstatSync(snapshotDir, { throwIfNoEntry: false });
+      if (!snapshotStat || !snapshotStat.isDirectory() || snapshotStat.isSymbolicLink()) {
+        throw new Error(
+          `Workspace backup omits retained Skill snapshot: ${version.entryId}/${version.digest}`
+        );
+      }
+      assertCanonicalDirectory(snapshotDir);
+      const tree = digestOpenKitTree(snapshotDir);
+      if (tree.digest !== version.digest) {
+        throw new Error(
+          `Workspace backup Skill snapshot digest mismatch: ${version.entryId}/${version.digest}`
+        );
+      }
+      for (const item of version.inventory) {
+        if (item.kind === 'file') {
+          const itemRel = `${snapshotRelPrefix}/${item.path}`;
+          if (!inventoryPathSet.has(itemRel)) {
+            throw new Error(`Workspace backup inventory omits Skill file: ${itemRel}`);
+          }
+        }
+      }
+    }
+    for (const version of catalog.plugins.versions) {
+      if (version.contentState !== 'retained' || !version.packageRootDigest) continue;
+      const digestHex = version.packageRootDigest.startsWith('sha256:')
+        ? version.packageRootDigest.slice('sha256:'.length)
+        : version.packageRootDigest;
+      const snapshotDir = join(
+        bundleDir,
+        'catalog',
+        'plugin-snapshots',
+        version.entryId,
+        digestHex
+      );
+      const snapshotStat = lstatSync(snapshotDir, { throwIfNoEntry: false });
+      if (!snapshotStat || !snapshotStat.isDirectory() || snapshotStat.isSymbolicLink()) {
+        throw new Error(
+          `Workspace backup omits retained Plugin snapshot: ${version.entryId}/${version.packageRootDigest}`
+        );
+      }
+      assertCanonicalDirectory(snapshotDir);
+      const tree = digestOpenKitTree(snapshotDir, { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 });
+      if (tree.digest !== version.packageRootDigest) {
+        throw new Error(
+          `Workspace backup Plugin snapshot digest mismatch: ${version.entryId}/${version.packageRootDigest}`
+        );
+      }
+    }
+  }
+
+  // 3. Inspect the portable Workspace DB read-only for every local owner reference closure.
+  const wsDbPath = join(bundleDir, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/'));
+  withReadOnlySqliteInWorker(wsDbPath, (sqlite) => {
+    const wsRow = sqlite
+      .prepare('SELECT id FROM control_workspaces WHERE id = ?')
+      .get(workspaceId) as { readonly id: string } | undefined;
+    if (!wsRow) {
+      throw new Error('Workspace backup database does not belong to the declared Workspace.');
+    }
+
+    // 3a. Presentations referencing Light Apps.
+    const presentations = sqlite
+      .prepare('SELECT source_json FROM generative_presentations WHERE workspace_id = ?')
+      .all(workspaceId) as Array<{ readonly source_json: string }>;
+    for (const row of presentations) {
+      const parsed = JSON.parse(row.source_json) as { readonly appId?: unknown };
+      if (typeof parsed.appId === 'string' && parsed.appId.length > 0) {
+        requiredLightAppIds.add(parsed.appId);
+      }
+    }
+
+    // 3b. Committed Artifact version heads -> payload + version-record.json.
+    const artifactHeads = sqlite
+      .prepare('SELECT artifact_id, accepted_version_id FROM artifact_version_heads')
+      .all() as Array<{ readonly artifact_id: string; readonly accepted_version_id: number }>;
+    for (const head of artifactHeads) {
+      const payloadRel = `artifacts/${head.artifact_id}/versions/${head.accepted_version_id}/payload`;
+      const recordRel = `artifacts/${head.artifact_id}/versions/${head.accepted_version_id}/version-record.json`;
+      if (!inventoryPathSet.has(payloadRel) || !inventoryPathSet.has(recordRel)) {
+        throw new Error(
+          `Workspace backup omits committed Artifact version files: ${head.artifact_id} v${head.accepted_version_id}`
+        );
+      }
+    }
+
+    // 3c. Knowledge Notebook heads -> notebook.git/HEAD + schema content file.
+    const knowledgeHeads = sqlite
+      .prepare(
+        'SELECT knowledge_base_id, record_json FROM knowledge_notebook_heads WHERE workspace_id = ?'
+      )
+      .all(workspaceId) as Array<{
+      readonly knowledge_base_id: string;
+      readonly record_json: string;
+    }>;
+    for (const row of knowledgeHeads) {
+      if (!inventoryPathSet.has('knowledge/notebook.git/HEAD')) {
+        throw new Error(
+          `Workspace backup omits Knowledge Notebook repository for ${row.knowledge_base_id}.`
+        );
+      }
+      const parsed = JSON.parse(row.record_json) as {
+        readonly schemaContent?: {
+          readonly reference?: { readonly locator?: { readonly path?: unknown } };
+        };
+      };
+      const schemaRel = parsed.schemaContent?.reference?.locator?.path;
+      if (typeof schemaRel !== 'string' || schemaRel.length === 0) {
+        throw new Error(
+          `Workspace backup Knowledge head ${row.knowledge_base_id} has invalid schema locator.`
+        );
+      }
+      const fullSchemaRel = `knowledge/content/${schemaRel}`;
+      if (!inventoryPathSet.has(fullSchemaRel)) {
+        throw new Error(`Workspace backup omits Knowledge schema content: ${fullSchemaRel}`);
+      }
+    }
+
+    // 3d. File-backed content bodies in control_product_entries and control_work_observations.
+    const checkContentBodyRef = (rawJson: string): void => {
+      const parsed = JSON.parse(rawJson) as {
+        readonly reference?: {
+          readonly representation?: unknown;
+          readonly availability?: unknown;
+          readonly locator?: {
+            readonly mount?: unknown;
+            readonly path?: unknown;
+            readonly ownerScope?: { readonly kind?: unknown; readonly workspaceId?: unknown };
+          };
+        };
+        readonly body?: {
+          readonly reference?: {
+            readonly representation?: unknown;
+            readonly availability?: unknown;
+            readonly locator?: {
+              readonly mount?: unknown;
+              readonly path?: unknown;
+              readonly ownerScope?: { readonly kind?: unknown; readonly workspaceId?: unknown };
+            };
+          };
+        };
+      };
+      const ref = parsed.reference ?? parsed.body?.reference;
+      if (
+        ref &&
+        ref.representation === undefined &&
+        ref.availability === 'available' &&
+        ref.locator?.mount === 'backend-evidence' &&
+        ref.locator.ownerScope?.kind === 'workspace' &&
+        ref.locator.ownerScope.workspaceId === workspaceId &&
+        typeof ref.locator.path === 'string' &&
+        ref.locator.path.length > 0
+      ) {
+        const expectedRel = `evidence/backend/${ref.locator.path}`;
+        if (!inventoryPathSet.has(expectedRel)) {
+          throw new Error(`Workspace backup omits file-backed work content: ${expectedRel}`);
+        }
+      }
+    };
+    const productEntries = sqlite
+      .prepare('SELECT content_json FROM control_product_entries')
+      .all() as Array<{ readonly content_json: string }>;
+    for (const row of productEntries) {
+      checkContentBodyRef(row.content_json);
+    }
+    const observations = sqlite
+      .prepare('SELECT record_json FROM control_work_observations')
+      .all() as Array<{ readonly record_json: string }>;
+    for (const row of observations) {
+      checkContentBodyRef(row.record_json);
+    }
+  });
+
+  // 4. Verify every collected Light App has its live database in inventory, matching app_metadata
+  //    identity, and intact snapshot metadata/database pairs.
+  for (const appId of requiredLightAppIds) {
+    const appDbRel = `light-apps/${appId}/${LIGHT_APP_DB_BASENAME}`;
+    if (!inventoryPathSet.has(appDbRel)) {
+      throw new Error(`Workspace backup omits required Light App database: ${appDbRel}`);
+    }
+    const appDbPath = join(bundleDir, 'light-apps', appId, LIGHT_APP_DB_BASENAME);
+    withReadOnlySqliteInWorker(appDbPath, (appSqlite) => {
+      const meta = appSqlite
+        .prepare('SELECT workspace_id, app_id FROM app_metadata LIMIT 1')
+        .get() as { readonly workspace_id: string; readonly app_id: string } | undefined;
+      if (!meta || meta.workspace_id !== workspaceId || meta.app_id !== appId) {
+        throw new Error(`Workspace backup Light App database identity mismatch: ${appId}`);
+      }
+    });
+    const snapshotsDir = join(bundleDir, 'light-apps', appId, 'snapshots');
+    const snapshotsStat = lstatSync(snapshotsDir, { throwIfNoEntry: false });
+    if (snapshotsStat && snapshotsStat.isDirectory() && !snapshotsStat.isSymbolicLink()) {
+      for (const snapEntry of readdirSync(snapshotsDir, { withFileTypes: true })) {
+        if (!snapEntry.isFile() || snapEntry.isSymbolicLink()) continue;
+        if (/^[a-f0-9-]{36}\.json$/.test(snapEntry.name)) {
+          const snapMeta = JSON.parse(
+            readCanonicalTextFile(join(snapshotsDir, snapEntry.name))
+          ) as { readonly snapshotId?: unknown; readonly digest?: unknown };
+          if (
+            typeof snapMeta.snapshotId !== 'string' ||
+            `${snapMeta.snapshotId}.json` !== snapEntry.name ||
+            typeof snapMeta.digest !== 'string'
+          ) {
+            throw new Error(
+              `Workspace backup Light App snapshot metadata is invalid: ${appId}/${snapEntry.name}`
+            );
+          }
+          const snapDbRel = `light-apps/${appId}/snapshots/${snapMeta.snapshotId}.sqlite`;
+          if (!inventoryPathSet.has(snapDbRel)) {
+            throw new Error(`Workspace backup omits Light App snapshot database: ${snapDbRel}`);
+          }
+          const measured = measureCanonicalFile(
+            join(snapshotsDir, `${snapMeta.snapshotId}.sqlite`)
+          );
+          if (measured.contentDigest !== snapMeta.digest) {
+            throw new Error(`Workspace backup Light App snapshot digest mismatch: ${snapDbRel}`);
+          }
+        } else if (/^[a-f0-9-]{36}\.sqlite$/.test(snapEntry.name)) {
+          const snapMetaRel = `light-apps/${appId}/snapshots/${snapEntry.name.slice(0, -'.sqlite'.length)}.json`;
+          if (!inventoryPathSet.has(snapMetaRel)) {
+            throw new Error(`Workspace backup omits Light App snapshot metadata: ${snapMetaRel}`);
+          }
+        }
+      }
+    }
   }
 }
 

@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
-import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
+import { allocateEntityId, compareCodeUnits, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceSnapshotReport,
@@ -170,6 +171,29 @@ function buildSnapshotReport(input: {
   const omittedProjections = input.manifest.omissions
     .filter((entry) => entry.what.startsWith('projection:'))
     .map((entry) => entry.what.slice('projection:'.length));
+  const omittedVolumes = input.manifest.omissions
+    .filter((entry) => entry.what.startsWith('worker-volume:'))
+    .map((entry) => entry.what.slice('worker-volume:'.length));
+  const externalDependencies: Array<{
+    readonly kind: 'vault' | 'worker-volume';
+    readonly reference: string;
+    readonly availability: 'omitted';
+  }> = [];
+  for (const omission of input.manifest.omissions) {
+    if (omission.what === 'vault-secret-material') {
+      externalDependencies.push({
+        kind: 'vault',
+        reference: 'workspace-vault',
+        availability: 'omitted',
+      });
+    } else if (omission.what.startsWith('worker-volume:')) {
+      externalDependencies.push({
+        kind: 'worker-volume',
+        reference: omission.what.slice('worker-volume:'.length),
+        availability: 'omitted',
+      });
+    }
+  }
   return WorkspaceSnapshotReportSchema.parse({
     command: input.command,
     disposition: input.disposition,
@@ -179,7 +203,7 @@ function buildSnapshotReport(input: {
       workspaceId: input.manifest.workspaceId,
       backupId: input.manifest.backupId,
       sourceDeploymentId: input.manifest.sourceDeploymentId,
-      knowledgeBaseIds: [],
+      knowledgeBaseIds: [...(input.manifest.knowledgeBaseIds ?? [])],
       capturedRevision: input.manifest.capturedRevision,
       manifestDigest: input.manifestDigest,
       fileCount: input.manifest.inventory.length,
@@ -188,8 +212,8 @@ function buildSnapshotReport(input: {
         includedAuthorities: ['workspace-db', 'workspace-files'],
         snapshotRoots: [...topRoots].sort(),
         omittedProjections,
-        omittedVolumes: [],
-        externalDependencies: [],
+        omittedVolumes,
+        externalDependencies,
       },
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
@@ -312,26 +336,21 @@ export async function captureWorkspaceBackupOffMain(
           if (racedReplay) {
             return { replay: racedReplay } as const;
           }
-          const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-            kind: 'registry',
-            workspaceId: input.workspaceId,
-          });
-          if (
-            reg.kind !== 'registry' ||
-            !reg.record ||
-            (reg.record.lifecycleState !== 'active' &&
-              reg.record.lifecycleState !== 'archived' &&
-              !(input.purpose === 'preservation' && reg.record.lifecycleState === 'restoring')) ||
-            reg.record.activeDbGeneration === null
-          ) {
-            throw new OperationError(
-              'workspace_lifecycle_conflict',
-              'Workspace state does not permit backup capture.',
-              409
-            );
-          }
-          const sourceGeneration = reg.record.activeDbGeneration;
-          const capturedRevision = reg.record.registryRevision;
+          const preflight = await client.read(
+            core,
+            workspaceStorageOperations.ops.backupCapturePreflight,
+            {
+              caller: input.caller,
+              preflight: {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                purpose: input.purpose,
+              },
+            },
+            { signal: input.signal }
+          );
+          const sourceGeneration = preflight.activeDbGeneration;
+          const capturedRevision = preflight.registryRevision;
           const estimate = await fileWorkerEstimateWorkspaceBackup(
             { dataRoot, workspaceId: input.workspaceId, sourceGeneration },
             input.signal
@@ -358,6 +377,8 @@ export async function captureWorkspaceBackupOffMain(
                 capturedRevision,
                 purpose: input.purpose,
                 request: requestBinding,
+                knowledgeBaseIds: preflight.knowledgeBaseIds,
+                omittedVolumes: preflight.omittedVolumes,
                 createdAt: new Date().toISOString(),
                 ...(reservation ? { maxAllowedBytes: estimate.totalPublicationBytes } : {}),
               },
@@ -466,19 +487,37 @@ export async function downloadWorkspaceBackupOffMain(
       readonly path: string;
       readonly bytes: number;
       readonly mode: number;
+      readonly sha256: string;
     }> = [
-      { path: WORKSPACE_BACKUP_MANIFEST_FILE, bytes: verified.manifestByteLength, mode: 0o600 },
-      { path: WORKSPACE_BACKUP_SEAL_FILE, bytes: verified.sealByteLength, mode: 0o600 },
+      {
+        path: WORKSPACE_BACKUP_MANIFEST_FILE,
+        bytes: verified.manifestByteLength,
+        mode: 0o600,
+        sha256: verified.manifestSha256,
+      },
+      {
+        path: WORKSPACE_BACKUP_SEAL_FILE,
+        bytes: verified.sealByteLength,
+        mode: 0o600,
+        sha256: verified.sealSha256,
+      },
       ...manifest.inventory.map((entry) => ({
         path: entry.path,
         bytes: entry.bytes,
         mode: entry.mode,
+        sha256: entry.sha256,
       })),
     ];
 
+    const dirModeByPath = new Map(manifest.directories.map((dir) => [dir.path, dir.mode]));
+    const orderedDirs = [...manifest.directories].sort(
+      (a, b) =>
+        a.path.split('/').length - b.path.split('/').length || compareCodeUnits(a.path, b.path)
+    );
+
     const chunks = async function* (): AsyncGenerator<Buffer> {
       const emittedDirs = new Set<string>();
-      for (const dir of manifest.directories) {
+      for (const dir of orderedDirs) {
         if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
         assertWorkspaceArchiveFilePath(dir.path);
         const dirTar = `${dir.path}/`;
@@ -492,10 +531,11 @@ export async function downloadWorkspaceBackupOffMain(
         assertWorkspaceArchiveFilePath(entry.path);
         const parts = entry.path.split('/');
         for (let i = 1; i < parts.length; i += 1) {
-          const dirTar = `${parts.slice(0, i).join('/')}/`;
+          const dirPath = parts.slice(0, i).join('/');
+          const dirTar = `${dirPath}/`;
           if (!emittedDirs.has(dirTar)) {
             emittedDirs.add(dirTar);
-            yield workspaceArchiveHeader(dirTar, 'directory', 0);
+            yield workspaceArchiveHeader(dirTar, 'directory', 0, dirModeByPath.get(dirPath));
           }
         }
         const fullPath = join(bundleDir, ...parts);
@@ -508,6 +548,7 @@ export async function downloadWorkspaceBackupOffMain(
           if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(entry.bytes)) {
             throw new Error(`Workspace backup member changed before stream: ${entry.path}`);
           }
+          const memberHash = createHash('sha256');
           yield workspaceArchiveHeader(entry.path, 'file', entry.bytes, entry.mode);
           let remaining = entry.bytes;
           let readTotal = 0;
@@ -518,6 +559,7 @@ export async function downloadWorkspaceBackupOffMain(
             if (bytesRead === 0) break;
             const slice =
               bytesRead === chunkBuf.byteLength ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+            memberHash.update(slice);
             readTotal += bytesRead;
             remaining -= bytesRead;
             yield slice;
@@ -530,7 +572,8 @@ export async function downloadWorkspaceBackupOffMain(
             before.mtimeNs !== after.mtimeNs ||
             before.ctimeNs !== after.ctimeNs ||
             before.size !== after.size ||
-            after.nlink !== 1n
+            after.nlink !== 1n ||
+            `sha256:${memberHash.digest('hex')}` !== entry.sha256
           ) {
             throw new Error(`Workspace backup member changed during stream: ${entry.path}`);
           }
