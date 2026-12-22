@@ -755,6 +755,23 @@ function mutateHostRuntimeTargetInTx(
   ) {
     refuseRuntimeTarget('ready-generation-mismatch');
   }
+  if (existing.lifecycle_state !== 'Online' && existing.lifecycle_state !== 'Unreachable') {
+    refuseRuntimeTarget('ready-host-not-admissible');
+  }
+  const closedGeneration = readTx.get<{ readonly closedUpToGeneration: number | null }>(
+    `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ?`,
+    existing.deployment_id,
+    existing.target_id
+  );
+  if (
+    closedGeneration?.closedUpToGeneration !== null &&
+    closedGeneration?.closedUpToGeneration !== undefined &&
+    input.connectionGeneration <= closedGeneration.closedUpToGeneration
+  ) {
+    refuseRuntimeTarget('ready-connection-generation-closed');
+  }
   if (existing.receipt_store_id !== null && existing.receipt_store_id !== input.receiptStoreId) {
     refuseRuntimeTarget('ready-receipt-store-mismatch');
   }

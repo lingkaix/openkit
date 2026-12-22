@@ -606,4 +606,130 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch,
     });
   });
+
+  it('refuses a late ready report after the same connection generation was closed (A4)', async () => {
+    const { dataRoot } = createHostsFixture();
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const epoch1 = allocateEntityId('hepoch');
+    const epoch2 = allocateEntityId('hepoch');
+    const deploymentId = allocateEntityId('dep');
+    const receiptStoreId = 'c'.repeat(64);
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_a4',
+      identityId: 'nh_a4',
+      deploymentId,
+      observedAt: '2026-12-22T03:00:00.000Z',
+    });
+    const ready1 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_a4',
+      identityId: 'nh_a4',
+      deploymentId,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch1,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-22T03:00:01.000Z',
+    });
+    expect(ready1.ready).toBe(true);
+
+    // Close generation 1 with no remaining authority -> Unreachable, closed_up_to_generation=1.
+    const closed = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_a4',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T03:00:02.000Z',
+    });
+    expect(closed.ready).toBe(false);
+
+    // Late ready report (higher sequence 2) on closed generation 1 refuses for BOTH same and fresh epochs!
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_a4',
+        identityId: 'nh_a4',
+        deploymentId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        hostSequence: 2,
+        observedAt: '2026-12-22T03:00:03.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_a4',
+        identityId: 'nh_a4',
+        deploymentId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch2,
+        receiptStoreId,
+        hostSequence: 2,
+        observedAt: '2026-12-22T03:00:04.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    // Stored Host row remains Unreachable, not ready, generation 1, closed_up_to_generation 1.
+    const nh = new Database(nhPath, { readonly: true });
+    try {
+      const targetRow = nh
+        .prepare(
+          'SELECT lifecycle_state, ready, connection_generation FROM nanohost_runtime_targets WHERE target_id = ?'
+        )
+        .get('nh_a4') as { lifecycle_state: string; ready: number; connection_generation: number };
+      expect(targetRow).toEqual({
+        lifecycle_state: 'Unreachable',
+        ready: 0,
+        connection_generation: 1,
+      });
+      const epochRow = nh
+        .prepare(
+          'SELECT closed_up_to_generation FROM nanohost_physical_epochs WHERE runtime_target_id = ? AND physical_epoch = ?'
+        )
+        .get('nh_a4', epoch1) as { closed_up_to_generation: number };
+      expect(epochRow.closed_up_to_generation).toBe(1);
+    } finally {
+      nh.close();
+    }
+
+    // Allocating a fresh connection generation 2 allows the new connection to become Online cleanly.
+    const alloc2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_a4',
+      identityId: 'nh_a4',
+      deploymentId,
+      observedAt: '2026-12-22T03:00:05.000Z',
+    });
+    expect(alloc2.connectionGeneration).toBe(2);
+    const ready2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_a4',
+      identityId: 'nh_a4',
+      deploymentId,
+      connectionGeneration: 2,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch2,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-22T03:00:06.000Z',
+    });
+    expect(ready2.ready).toBe(true);
+    expect(ready2.connectionGeneration).toBe(2);
+  });
 });

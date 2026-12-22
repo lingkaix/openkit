@@ -94,7 +94,7 @@ export type WorkerStorageBindingCommand =
       readonly reuseWorkSlotRef?: string | undefined;
       readonly adjudicatedThreadIds?: readonly string[] | undefined;
       readonly authorizedContributorRefs: readonly string[];
-      readonly sandboxAllocation?: VolumeSandboxAllocationInput | undefined;
+      readonly sandboxAllocation: VolumeSandboxAllocationInput;
       readonly hostStoreId?: string | null | undefined;
       readonly now?: string | undefined;
     }
@@ -115,7 +115,7 @@ export type WorkerStorageBindingCommand =
       readonly reuseWorkSlotRef?: string | undefined;
       readonly adjudicatedThreadIds?: readonly string[] | undefined;
       readonly authorizedContributorRefs: readonly string[];
-      readonly sandboxAllocation?: VolumeSandboxAllocationInput | undefined;
+      readonly sandboxAllocation: VolumeSandboxAllocationInput;
       readonly now?: string | undefined;
     }
   | {
@@ -286,26 +286,70 @@ function requireVolumeBindingInTx(readTx: StorageReadTx, storageRef: string): Wo
   return binding;
 }
 
+function assertOnlineHostForVolumeAttachmentInTx(
+  readTx: StorageReadTx,
+  runtimeTargetId: string,
+  deploymentId: string,
+  expectedPhysicalEpoch: string
+): void {
+  const target = readTx.get<{
+    readonly deployment_id: string;
+    readonly lifecycle_state: string;
+    readonly ready: 0 | 1;
+    readonly predecessor_fenced: 0 | 1;
+    readonly physical_epoch: string | null;
+    readonly connection_generation: number;
+  }>(
+    `SELECT deployment_id, lifecycle_state, ready, predecessor_fenced, physical_epoch, connection_generation
+     FROM nanohost_runtime_targets
+     WHERE target_id = ?`,
+    runtimeTargetId
+  );
+  if (
+    !target ||
+    target.deployment_id !== deploymentId ||
+    target.lifecycle_state !== 'Online' ||
+    target.ready !== 1 ||
+    target.predecessor_fenced !== 1 ||
+    target.physical_epoch === null ||
+    target.physical_epoch !== expectedPhysicalEpoch
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Host is not Online on the requested physical Epoch for Volume attachment.'
+    );
+  }
+  const closed = readTx.get<{ readonly closedUpToGeneration: number | null }>(
+    `SELECT MAX(closed_up_to_generation) AS closedUpToGeneration
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ?`,
+    deploymentId,
+    runtimeTargetId
+  );
+  if (
+    closed?.closedUpToGeneration !== null &&
+    closed?.closedUpToGeneration !== undefined &&
+    target.connection_generation <= closed.closedUpToGeneration
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Host connection generation is closed for Volume attachment.'
+    );
+  }
+}
+
 function assertCurrentCreateStorageEpochInTx(
   readTx: StorageReadTx,
   binding: WorkerStorageBinding,
   originPhysicalEpoch: string | undefined
 ): void {
   if (originPhysicalEpoch === undefined) return;
-  const ready = readTx.get(
-    `SELECT 1 FROM nanohost_runtime_targets
-     WHERE target_id = ? AND deployment_id = ? AND ready = 1
-       AND predecessor_fenced = 1 AND physical_epoch = ?`,
+  assertOnlineHostForVolumeAttachmentInTx(
+    readTx,
     binding.runtimeTargetId,
     binding.deploymentId,
     originPhysicalEpoch
   );
-  if (!ready) {
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Create Epoch changed before Volume write.'
-    );
-  }
 }
 
 function insertContributorInTx(
@@ -390,15 +434,11 @@ function volumeMutationEffects(
           subjectKey: { storageRef: input.storageRef },
           endsIn: ['Attached'],
         },
-        ...(input.sandboxAllocation
-          ? [
-              {
-                object: 'Sandbox' as const,
-                subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
-                endsIn: ['Allocating'],
-              },
-            ]
-          : []),
+        {
+          object: 'Sandbox',
+          subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
+          endsIn: ['Allocating'],
+        },
       ];
     case 'reserve-existing':
       return [
@@ -408,15 +448,11 @@ function volumeMutationEffects(
           endsIn: ['Attached'],
           expectedVersion: input.expectedRevision,
         },
-        ...(input.sandboxAllocation
-          ? [
-              {
-                object: 'Sandbox' as const,
-                subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
-                endsIn: ['Allocating'],
-              },
-            ]
-          : []),
+        {
+          object: 'Sandbox',
+          subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
+          endsIn: ['Allocating'],
+        },
       ];
     case 'admit-contributor':
     case 'activate':
@@ -493,6 +529,24 @@ function mutateVolumeInTx(
         'Worker storage RuntimeTarget is unavailable.'
       );
     }
+    if (input.kind === 'create-and-reserve') {
+      const sandboxBindingRef = requireWorkerStorageIdentity(
+        input.sandboxBindingRef,
+        'Sandbox binding'
+      );
+      if (input.sandboxAllocation.sandboxBindingRef !== sandboxBindingRef) {
+        throw new WorkerStorageBindingError(
+          'layout_conflict',
+          'Coupled Sandbox allocation binding does not match Volume attachment.'
+        );
+      }
+      assertOnlineHostForVolumeAttachmentInTx(
+        readTx,
+        runtimeTargetId,
+        deploymentId,
+        input.sandboxAllocation.originPhysicalEpoch
+      );
+    }
     const targets: WorkerStorageTarget[] = layout.targets.map(({ target: targetPath }) => ({
       active: true,
       initialized: false,
@@ -567,9 +621,7 @@ function mutateVolumeInTx(
       }),
     });
     insertContributorInTx(tx, contributor, launchId);
-    if (input.sandboxAllocation) {
-      createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
-    }
+    createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
     return;
   }
 
@@ -586,16 +638,28 @@ function mutateVolumeInTx(
         'Worker storage belongs to a different RuntimeTarget.'
       );
     }
+    const sandboxBindingRef = requireWorkerStorageIdentity(
+      input.sandboxBindingRef,
+      'Sandbox binding'
+    );
+    if (input.sandboxAllocation.sandboxBindingRef !== sandboxBindingRef) {
+      throw new WorkerStorageBindingError(
+        'layout_conflict',
+        'Coupled Sandbox allocation binding does not match Volume attachment.'
+      );
+    }
+    assertOnlineHostForVolumeAttachmentInTx(
+      readTx,
+      runtimeTargetId,
+      binding.deploymentId,
+      input.sandboxAllocation.originPhysicalEpoch
+    );
     if (binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER) {
       throw new WorkerStorageBindingError(
         'revision_conflict',
         'Worker storage attachment generation is exhausted.'
       );
     }
-    const sandboxBindingRef = requireWorkerStorageIdentity(
-      input.sandboxBindingRef,
-      'Sandbox binding'
-    );
     const launchId = requireWorkerStorageIdentity(input.launchId, 'AgentSession');
     const generation = binding.attachmentGeneration + 1;
     const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
@@ -636,9 +700,7 @@ function mutateVolumeInTx(
       }),
     });
     insertContributorInTx(tx, contributor, launchId);
-    if (input.sandboxAllocation) {
-      createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
-    }
+    createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
     return;
   }
 
@@ -1080,6 +1142,45 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
         });
       }
       assertNonEmptyString(obj.storageRef, 'storageRef');
+      if (kind === 'create-and-reserve' || kind === 'reserve-existing') {
+        const sandboxBindingRef = assertNonEmptyString(obj.sandboxBindingRef, 'sandboxBindingRef');
+        const alloc = assertObject(obj.sandboxAllocation, 'sandboxAllocation');
+        assertNonEmptyString(alloc.sandboxRuntimeId, 'sandboxAllocation.sandboxRuntimeId');
+        const allocBindingRef = assertNonEmptyString(
+          alloc.sandboxBindingRef,
+          'sandboxAllocation.sandboxBindingRef'
+        );
+        assertNonEmptyString(
+          alloc.sandboxIntegrationBindingRef,
+          'sandboxAllocation.sandboxIntegrationBindingRef'
+        );
+        assertNonEmptyString(
+          alloc.sandboxCompatibilityKey,
+          'sandboxAllocation.sandboxCompatibilityKey'
+        );
+        assertNonEmptyString(alloc.originPhysicalEpoch, 'sandboxAllocation.originPhysicalEpoch');
+        assertNonEmptyString(alloc.imageDigest, 'sandboxAllocation.imageDigest');
+        assertNonEmptyString(alloc.createRequestId, 'sandboxAllocation.createRequestId');
+        assertNonEmptyString(alloc.allocDeadlineAt, 'sandboxAllocation.allocDeadlineAt');
+        if (
+          typeof alloc.maxActiveTurns !== 'number' ||
+          !Number.isInteger(alloc.maxActiveTurns) ||
+          alloc.maxActiveTurns <= 0
+        ) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'sandboxAllocation.maxActiveTurns',
+            stage: 'validate',
+          });
+        }
+        if (allocBindingRef !== sandboxBindingRef) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'sandbox-allocation-binding',
+            stage: 'validate',
+          });
+        }
+      }
       return obj as unknown as WorkerStorageBindingCommand;
     },
     bindSubject: () => 'nanohost',

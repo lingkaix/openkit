@@ -23,9 +23,11 @@ import {
   removePrivateTree,
 } from '@openkit/storage';
 import {
+  canonicalWorkerLiveReport,
   HarnessCommandBodySchemas,
   HarnessResultEnvelopeReaderSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
+  WORKER_LIVE_STEER_FEATURE,
 } from '@openkit/worker-protocol';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
@@ -1625,6 +1627,8 @@ export function registerNanoHostSessionSemanticRoutes(
 ): void {
   // Only this live transport owner holds raw command bytes. Neither restart nor changed binding can replay them.
   const deliveries = new Map<string, HarnessDelivery>();
+  // Tracks the first accepted canonical live Worker report per Sandbox session to enforce RG-B7 poll continuity.
+  const acceptedHarnessReports = new Map<string, string>();
   /** Drops private bytes and both bounded timers after settlement or loss of the live owner. */
   const releaseDelivery = (delivery: HarnessDelivery) => {
     if (deliveries.get(delivery.command.harnessInstanceId) !== delivery) return;
@@ -1807,26 +1811,47 @@ export function registerNanoHostSessionSemanticRoutes(
           if (!isSandboxBridgeBinding(sandboxBindingRef))
             throw effectTransportError(503, 'NanoHost Sandbox bridge binding is unavailable.');
           const recordRefusal = input.dispatch.recordSandboxReleaseRefusal;
-          try {
-            requireCompatibleWorkerContract(value.report);
-          } catch (error) {
-            if (recordRefusal && error instanceof WorkerReleaseIncompatibleError) {
-              try {
-                await recordRefusal(
-                  physicalConnection,
-                  sandboxIntegrationBindingRef,
-                  sandboxBindingRef
-                );
-              } catch (refusalError) {
-                throw effectTransportError(
-                  503,
-                  'NanoHost Sandbox release refusal is unavailable.',
-                  { cause: refusalError }
-                );
+          const reportKey = `${sandboxIntegrationBindingRef}\0${sandboxBindingRef}`;
+          const previousCanonicalReport = acceptedHarnessReports.get(reportKey);
+          const verifyWorkerContract = async (options?: {
+            readonly requiredAdapterKind?: string | undefined;
+            readonly requiredFeatures?: readonly string[] | undefined;
+          }): Promise<string> => {
+            try {
+              const accepted = requireCompatibleWorkerContract(value.report, {
+                ...(previousCanonicalReport !== undefined ? { previousCanonicalReport } : {}),
+                ...(options?.requiredAdapterKind !== undefined
+                  ? { requiredAdapterKind: options.requiredAdapterKind }
+                  : {}),
+                ...(options?.requiredFeatures !== undefined
+                  ? { requiredFeatures: options.requiredFeatures }
+                  : {}),
+              });
+              const canonical = canonicalWorkerLiveReport(accepted);
+              if (previousCanonicalReport === undefined) {
+                acceptedHarnessReports.set(reportKey, canonical);
               }
+              return canonical;
+            } catch (error) {
+              if (recordRefusal && error instanceof WorkerReleaseIncompatibleError) {
+                try {
+                  await recordRefusal(
+                    physicalConnection,
+                    sandboxIntegrationBindingRef,
+                    sandboxBindingRef
+                  );
+                } catch (refusalError) {
+                  throw effectTransportError(
+                    503,
+                    'NanoHost Sandbox release refusal is unavailable.',
+                    { cause: refusalError }
+                  );
+                }
+              }
+              throw error;
             }
-            throw error;
-          }
+          };
+          await verifyWorkerContract();
           if (input.nativeStorage && !nativeHarness)
             throw effectTransportError(503, 'NanoHost Harness deciding storage is unavailable.');
           const adapter = context.env as {
@@ -1926,6 +1951,11 @@ export function registerNanoHostSessionSemanticRoutes(
           }
           const boundAt = performance.now();
           if (!command) return context.body(null, 204);
+          if (command.operation === 'session.open' && typeof command.body.adapterId === 'string') {
+            await verifyWorkerContract({ requiredAdapterKind: command.body.adapterId });
+          } else if (command.operation === 'turn.steer') {
+            await verifyWorkerContract({ requiredFeatures: [WORKER_LIVE_STEER_FEATURE] });
+          }
           const handed = command;
           const canHandOff = () => {
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))

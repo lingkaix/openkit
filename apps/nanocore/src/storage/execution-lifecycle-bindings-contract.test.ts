@@ -709,7 +709,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       mutateWorkerBackendSessionOffMain(dataRoot, { kind: 'launching', attemptId })
     ).rejects.toMatchObject({ code: 'backend_session_refused', status: 409 });
 
-    // Transition -> handoff -> launching -> cleanup-pending -> physical-cleaned -> retire-orphan.
+    // Transition to materialized while handoff is still pending: BOTH launching and generic transition refuse!
     const materialized = await mutateWorkerBackendSessionOffMain(dataRoot, {
       kind: 'transition',
       attemptId,
@@ -717,6 +717,23 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       toState: 'materialized',
     });
     expect(materialized.state).toBe('materialized');
+    expect(materialized.workspaceHandoffState).toBe('pending');
+
+    await expect(
+      mutateWorkerBackendSessionOffMain(dataRoot, { kind: 'launching', attemptId })
+    ).rejects.toMatchObject({ code: 'backend_session_refused', status: 409 });
+    await expect(
+      mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'materialized',
+        toState: 'launching',
+      })
+    ).rejects.toMatchObject({ code: 'backend_session_refused', status: 409 });
+    expect(await readWorkerBackendSessionOffMain(dataRoot, attemptId)).toMatchObject({
+      state: 'materialized',
+      workspaceHandoffState: 'pending',
+    });
 
     const handedOff = await mutateWorkerBackendSessionOffMain(dataRoot, {
       kind: 'handoff',
@@ -894,6 +911,249 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(remaining).toEqual([]);
     } finally {
       await fixture.close();
+    }
+  });
+
+  it('refuses Volume V1 on Fenced/Unreachable Hosts (A1) and without an exact coupled Sandbox allocation (A2)', async () => {
+    const { dataRoot, nhPath } = createNanoHostFixture();
+    const epoch = allocateEntityId('hepoch');
+    const workspaceId = allocateEntityId('ws');
+    const threadId = allocateEntityId('th');
+    const userId = allocateEntityId('usr');
+    const layout: WorkerStorageLayout = {
+      family: 'openkit-base',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'x86_64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    };
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_a1a2',
+      identityId: 'nh_a1a2',
+      deploymentId: 'dep_a1a2',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_a1a2',
+      identityId: 'nh_a1a2',
+      deploymentId: 'dep_a1a2',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: 'e'.repeat(64),
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+
+    const mkContrib = (storageRef: string, generation: number) =>
+      prepareWorkerStorageContributor(
+        { storageRef, workspaceId, contributors: [] },
+        { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+        '2026-12-22T01:01:00.000Z',
+        generation
+      );
+
+    // A2: Omitting sandboxAllocation on Online Host fails closed with zero Volume or Sandbox rows.
+    const cNoSbx = mkContrib('vol_no_sbx', 1);
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef: 'vol_no_sbx',
+        expectedRevision: 1,
+        deploymentId: 'dep_a1a2',
+        runtimeTargetId: 'nh_a1a2',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_no_sbx',
+        sandboxBindingRef: 'sbx_bind_a',
+        authorizedContributorRefs: [cNoSbx.contributorRef],
+        now: '2026-12-22T01:01:00.000Z',
+      } as never)
+    ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+    expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_no_sbx')).toBeNull();
+
+    // A2: Mismatched sandboxBindingRef between Volume and sandboxAllocation fails closed with zero rows.
+    const cMismatch = mkContrib('vol_mismatch', 1);
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef: 'vol_mismatch',
+        expectedRevision: 1,
+        deploymentId: 'dep_a1a2',
+        runtimeTargetId: 'nh_a1a2',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_mismatch',
+        sandboxBindingRef: 'sbx_bind_a',
+        authorizedContributorRefs: [cMismatch.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId: allocateEntityId('sbxi'),
+          sandboxBindingRef: 'sbx_bind_b',
+          sandboxIntegrationBindingRef: 'sbx_int_mismatch',
+          sandboxCompatibilityKey: 'compat_mismatch',
+          originPhysicalEpoch: epoch,
+          imageDigest: `sha256:${'b'.repeat(64)}`,
+          createRequestId: 'req_mismatch',
+          allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T01:01:00.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+    expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_mismatch')).toBeNull();
+    expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_a')).toBeNull();
+    expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_b')).toBeNull();
+
+    // Create an idle Volume while Host is Online, then close connection (Unreachable) -> V1 refuses!
+    const createdIdle = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create',
+      storageRef: 'vol_existing',
+      deploymentId: 'dep_a1a2',
+      runtimeTargetId: 'nh_a1a2',
+      workspaceId,
+      layout,
+      now: '2026-12-22T01:01:00.000Z',
+    });
+    expect(createdIdle.state).toBe('idle');
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_a1a2',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T01:02:00.000Z',
+    });
+
+    const cUnreach = mkContrib('vol_unreach', 1);
+    const sbxUnreach = allocateEntityId('sbxi');
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef: 'vol_unreach',
+        expectedRevision: 1,
+        deploymentId: 'dep_a1a2',
+        runtimeTargetId: 'nh_a1a2',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_unreach',
+        sandboxBindingRef: 'sbx_bind_unreach',
+        authorizedContributorRefs: [cUnreach.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId: sbxUnreach,
+          sandboxBindingRef: 'sbx_bind_unreach',
+          sandboxIntegrationBindingRef: 'sbx_int_unreach',
+          sandboxCompatibilityKey: 'compat_unreach',
+          originPhysicalEpoch: epoch,
+          imageDigest: `sha256:${'b'.repeat(64)}`,
+          createRequestId: 'req_unreach',
+          allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T01:02:05.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    const cExistingUnreach = mkContrib('vol_existing', 1);
+    const sbxExistingUnreach = allocateEntityId('sbxi');
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'reserve-existing',
+        storageRef: 'vol_existing',
+        expectedRevision: 1,
+        runtimeTargetId: 'nh_a1a2',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_existing_unreach',
+        sandboxBindingRef: 'sbx_bind_existing_unreach',
+        authorizedContributorRefs: [cExistingUnreach.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId: sbxExistingUnreach,
+          sandboxBindingRef: 'sbx_bind_existing_unreach',
+          sandboxIntegrationBindingRef: 'sbx_int_existing_unreach',
+          sandboxCompatibilityKey: 'compat_existing_unreach',
+          originPhysicalEpoch: epoch,
+          imageDigest: `sha256:${'b'.repeat(64)}`,
+          createRequestId: 'req_existing_unreach',
+          allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T01:02:06.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    // A1: Fence the Host (H3) -> V1 create-and-reserve AND reserve-existing both refuse with zero rows!
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'fence',
+      targetId: 'nh_a1a2',
+      physicalIsolationAttested: true,
+      credentialRotationAttested: true,
+      observedAt: '2026-12-22T01:03:00.000Z',
+    });
+    const cFenced = mkContrib('vol_fenced', 1);
+    const sbxFenced = allocateEntityId('sbxi');
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef: 'vol_fenced',
+        expectedRevision: 1,
+        deploymentId: 'dep_a1a2',
+        runtimeTargetId: 'nh_a1a2',
+        workspaceId,
+        layout,
+        responsibleUserId: userId,
+        threadId,
+        purpose: 'work',
+        launchId: 'launch_fenced',
+        sandboxBindingRef: 'sbx_bind_fenced',
+        authorizedContributorRefs: [cFenced.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId: sbxFenced,
+          sandboxBindingRef: 'sbx_bind_fenced',
+          sandboxIntegrationBindingRef: 'sbx_int_fenced',
+          sandboxCompatibilityKey: 'compat_fenced',
+          originPhysicalEpoch: epoch,
+          imageDigest: `sha256:${'b'.repeat(64)}`,
+          createRequestId: 'req_fenced',
+          allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T01:03:05.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    // Verify zero Sandbox rows created and vol_existing stayed idle rev 1.
+    expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_unreach')).toBeNull();
+    expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_fenced')).toBeNull();
+    expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_existing')).toMatchObject({
+      state: 'idle',
+      revision: 1,
+    });
+    const nh = new Database(nhPath, { readonly: true });
+    try {
+      const sbxCount = nh
+        .prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records')
+        .get() as { count: number };
+      expect(sbxCount.count).toBe(0);
+    } finally {
+      nh.close();
     }
   });
 });

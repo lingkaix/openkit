@@ -378,19 +378,36 @@ function mutateBackendSessionInTx(
     }
     const existing = selectByAttemptInTx(readTx, input.attemptId);
     if (!existing) refuseBackendSession('session-missing', 'backend_session_not_found');
-    const updated = tx.run(
-      `UPDATE worker_backend_sessions
-       SET state = ?,
-           physical_cleaned_at = CASE WHEN ? = 'physical-cleaned' THEN ? ELSE physical_cleaned_at END,
-           updated_at = ?
-       WHERE attempt_id = ? AND state = ?`,
-      toState,
-      toState,
-      timestamp,
-      timestamp,
-      input.attemptId,
-      fromState
-    );
+    if (
+      toState === 'launching' &&
+      (existing.state !== 'materialized' || existing.workspaceHandoffState !== 'complete')
+    ) {
+      refuseBackendSession('launching-precondition');
+    }
+    const updated =
+      toState === 'launching'
+        ? tx.run(
+            `UPDATE worker_backend_sessions
+             SET state = ?, updated_at = ?
+             WHERE attempt_id = ? AND state = ? AND workspace_handoff_state = 'complete'`,
+            toState,
+            timestamp,
+            input.attemptId,
+            fromState
+          )
+        : tx.run(
+            `UPDATE worker_backend_sessions
+             SET state = ?,
+                 physical_cleaned_at = CASE WHEN ? = 'physical-cleaned' THEN ? ELSE physical_cleaned_at END,
+                 updated_at = ?
+             WHERE attempt_id = ? AND state = ?`,
+            toState,
+            toState,
+            timestamp,
+            timestamp,
+            input.attemptId,
+            fromState
+          );
     if (updated.changes !== 1) refuseBackendSession('transition-cas-conflict');
     return selectByAttemptInTx(readTx, input.attemptId)!;
   }
