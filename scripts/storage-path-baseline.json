@@ -62,7 +62,7 @@
     "native-database": 3
   },
   "auth/identity.ts": {
-    "native-database": 4
+    "native-database": 1
   },
   "auth/user-lifecycle.ts": {
     "native-database": 4,
@@ -276,10 +276,6 @@
   "policy/permission-decisions.ts": {
     "native-database": 3
   },
-  "policy/test-support/e10-agent-fixture.ts": {
-    "native-database": 1,
-    "retired-path": 1
-  },
   "remote-mcp-audit.ts": {
     "retired-path": 1
   },
@@ -332,12 +328,7 @@
     "native-database": 10
   },
   "runtime/harness-login-authority.ts": {
-    "native-database": 3,
-    "retired-path": 1
-  },
-  "runtime/harness-login-exchange.ts": {
-    "native-database": 1,
-    "retired-path": 1
+    "native-database": 3
   },
   "runtime/harness-login-selection.ts": {
     "native-database": 8
@@ -588,9 +579,6 @@
   "storage/user-memory-records.ts": {
     "native-database": 6
   },
-  "storage/vault-derived-native.ts": {
-    "native-database": 5
-  },
   "storage/vault-home-readers.ts": {
     "native-database": 4
   },
@@ -598,19 +586,11 @@
     "native-database": 5,
     "transaction": 1
   },
-  "storage/vault-home-writer.ts": {
-    "native-database": 1,
-    "second-writer": 1
-  },
   "storage/vault-homes.ts": {
     "native-database": 6
   },
   "storage/vault-native-codecs.ts": {
-    "native-database": 8
-  },
-  "storage/vault-native.ts": {
-    "native-database": 20,
-    "transaction": 1
+    "native-database": 7
   },
   "storage/vault-portable.ts": {
     "native-database": 1
@@ -684,39 +664,6 @@
   },
   "turn-routes.ts": {
     "native-database": 1
-  },
-  "vault-injection-plans.ts": {
-    "retired-path": 1
-  },
-  "vault-injection-receipts.ts": {
-    "retired-path": 1
-  },
-  "vault/credential-helper-use.ts": {
-    "retired-path": 1
-  },
-  "vault/vault-admin-audit-events.ts": {
-    "native-database": 1,
-    "retired-path": 1
-  },
-  "vault/vault-grant-requests.ts": {
-    "native-database": 19,
-    "retired-path": 1
-  },
-  "vault/vault-grants.ts": {
-    "retired-path": 1
-  },
-  "vault/vault-operation-implementations.ts": {
-    "native-database": 3,
-    "retired-path": 1
-  },
-  "vault/vault-references.ts": {
-    "retired-path": 1
-  },
-  "vault/vault-use-audited-backend.ts": {
-    "native-database": 1
-  },
-  "vault/vault-use-records.ts": {
-    "retired-path": 1
   },
   "worker-environments/worker-environment-activation.ts": {
     "retired-path": 1

@@ -694,6 +694,15 @@ describe('Vault Tier 1 storage contracts', () => {
     expect(coreSpy).not.toHaveBeenCalled();
     expect(wsSpy).not.toHaveBeenCalled();
 
+    // A record of another command is refused, never passed.
+    await expect(
+      checkVaultGrantCommandIntentAsync(
+        { coreDb: { dataRoot }, dataRoot, vaultUnlockState: unlockState },
+        { ...record, governedIntent: { ...record.governedIntent, operation: 'memory.forget' } },
+        localActor
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
     // Once the reference is revoked, the approval intent check immediately refuses.
     await revokeVaultReferenceOffMain(dataRoot, {
       referenceId,

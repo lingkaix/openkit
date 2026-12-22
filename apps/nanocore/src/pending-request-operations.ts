@@ -17,6 +17,7 @@ import {
   type GateReadCaller,
   type GateRecord,
   getGate,
+  isCommandIntentApproval,
   type PendingRequestRecord,
   preflightPendingRequest,
   projectApprovalRequest,
@@ -42,13 +43,49 @@ export type EvaluateGateActorAuthority = (input: {
   readonly policyOperation: 'approval.respond';
 }) => GateActorAuthority | Promise<GateActorAuthority>;
 
+/**
+ * Proves with current facts that `actor` may approve the command that a request asks for.
+ *
+ * It returns only when the command may run. Everything else is a refusal, also a record that the
+ * owner does not recognize.
+ */
+export type CommandIntentCheck = (record: GateRecord, actor: Actor) => Promise<void>;
+
+/** The check of each command, by the operation that its request names. */
+export type CommandIntentChecks = Readonly<Record<string, CommandIntentCheck>>;
+
+/** Hands a command request to the owner of the command. A request without a command passes. */
+export function createCommandIntentCheck(checks: CommandIntentChecks): CommandIntentCheck {
+  return async (record, actor) => {
+    if (!isCommandIntentApproval(record)) return;
+    const operation = record.governedIntent?.operation;
+    if (typeof operation !== 'string' || !Object.hasOwn(checks, operation))
+      throw new OperationError(
+        'pending_request_check_unavailable',
+        'The command of this request cannot be checked now.',
+        503
+      );
+    await checks[operation]!(record, actor);
+  };
+}
+
+/** Tells whether an owner's check passes. A refusal is an answer; a failure to check is not. */
+export async function passesCommandIntentCheck(check: () => Promise<void>): Promise<boolean> {
+  try {
+    await check();
+    return true;
+  } catch (error) {
+    if (error instanceof PendingRequestCommandError || error instanceof OperationError)
+      return false;
+    throw error;
+  }
+}
+
 export interface PendingRequestOperationDependencies {
   readonly dataRoot: string;
   readonly resolveWorkspaceTarget: ResolveWorkspaceStorageTarget;
   readonly evaluateActorAuthority: EvaluateGateActorAuthority;
-  readonly checkCommandIntent?:
-    | ((record: GateRecord, actor: Actor) => void | Promise<void>)
-    | undefined;
+  readonly checkCommandIntent: CommandIntentCheck;
 }
 
 /**
@@ -91,7 +128,7 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
-        if (checkCommandIntent && input.decision === 'granted' && lineage.state === 'pending') {
+        if (input.decision === 'granted' && lineage.state === 'pending') {
           const current = await getGate(dataRoot, target, input.approvalRequestId, caller);
           if (current) {
             await checkCommandIntent(current, actor);

@@ -14,13 +14,20 @@ import { createWorkspaceModule } from './workspace.js';
  * argument, so its creator is above it in this list.
  */
 export function createModules(services: CoreServices): readonly CoreModule[] {
-  return [
+  const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
     createPolicyModule(services),
     createVaultModule(services),
     createHistoryModule(services),
     createHostsModule(services),
-    createEntryModule(services),
+  ];
+  // Entry joins what the other owners offer, so it is the last one.
+  return [
+    ...owners,
+    createEntryModule(
+      services,
+      owners.flatMap(({ attention }) => attention ?? [])
+    ),
   ];
 }

@@ -156,6 +156,8 @@ interface GetGateInput {
 interface ListGatesInput {
   readonly workspaceId: string;
   readonly threadId?: string | undefined;
+  /** Leaves out requests that already have an outcome. */
+  readonly state?: 'pending' | undefined;
   readonly caller: GateReadCaller;
 }
 
@@ -2835,7 +2837,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       const threadId =
         obj.threadId === undefined ? undefined : assertNonEmptyString(obj.threadId, 'threadId');
       const caller = assertReadCaller(obj.caller);
-      return { workspaceId, threadId, caller };
+      return {
+        workspaceId,
+        threadId,
+        state: obj.state === 'pending' ? 'pending' : undefined,
+        caller,
+      };
     },
     bindSubject: (input: ListGatesInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: ListGatesInput): StorageAuthorityDecision<GateReadGrant> =>
@@ -2851,20 +2858,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       return value.map((item) => validateGateRecordOutput(item, grant));
     },
     handler: (ctx, input: ListGatesInput, grant: GateReadGrant): GateRecord[] => {
-      const rows = input.threadId
-        ? ctx.tx.all<StoredGateRow>(
-            `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-             WHERE workspace_id = ? AND thread_id = ?
-             ORDER BY created_at ASC, request_id ASC`,
-            input.workspaceId,
-            input.threadId
-          )
-        : ctx.tx.all<StoredGateRow>(
-            `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-             WHERE workspace_id = ?
-             ORDER BY created_at ASC, request_id ASC`,
-            input.workspaceId
-          );
+      const rows = ctx.tx.all<StoredGateRow>(
+        `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+         WHERE workspace_id = ? AND thread_id = coalesce(?, thread_id) AND state = coalesce(?, state)
+         ORDER BY created_at ASC, request_id ASC`,
+        input.workspaceId,
+        input.threadId ?? null,
+        input.state ?? null
+      );
       const visible: GateRecord[] = [];
       for (const row of rows) {
         if (!isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, grant)) continue;
@@ -3166,11 +3167,11 @@ export async function listGates(
   target: StorageDbTarget<'workspace'>,
   workspaceId: string,
   caller: GateReadCaller,
-  threadId?: string
+  filter: Pick<ListGatesInput, 'threadId' | 'state'> = {}
 ): Promise<GateRecord[]> {
   return getCoreStorageClient(dataRoot).read(target, gateStorageOps.list, {
     workspaceId,
-    threadId,
+    ...filter,
     caller,
   });
 }

@@ -5,7 +5,12 @@ import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-writ
 import { readImmutableContentBytesAsync } from '../storage/immutable-content-read.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { historyReadOperations, type ThreadAudience, type TurnRead } from './history-operations.js';
+import {
+  historyReadOperations,
+  type ThreadAudience,
+  type TurnRead,
+  type TurnStart,
+} from './history-operations.js';
 import {
   decodeEventBody,
   decodeItemBody,
@@ -110,6 +115,17 @@ export async function getTurn(scope: HistoryScope, turnId: string): Promise<Turn
 /** Reads one Turn without its Items. */
 export async function getTurnMetadata(scope: HistoryScope, turnId: string): Promise<TurnMetadata> {
   return (await readTurn(scope, turnId, false)).turn;
+}
+
+/** Reads who started each Turn. A Turn that is missing or that the caller may not see is left out. */
+export async function readTurnStarts(
+  scope: HistoryScope,
+  turnIds: readonly string[]
+): Promise<ReadonlyMap<string, TurnStart>> {
+  if (turnIds.length === 0) return new Map();
+  const { target, client, request, options } = await reader(scope);
+  const starts = await client.read(target, operations.turnStarts, { ...request, turnIds }, options);
+  return new Map(starts.map((start) => [start.turnId, start]));
 }
 
 /** Reads the declared capture coverage of one Turn, or null when none was recorded. */

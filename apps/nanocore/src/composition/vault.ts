@@ -1,5 +1,6 @@
 import { PolicyInterception } from '../policy/interception.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
+import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -8,6 +9,14 @@ export function createVaultModule({ dataRoot, runtimeConfig, vault }: CoreServic
   const policyInterception = new PolicyInterception();
   return {
     owner: 'Vault',
+    commandIntentChecks: {
+      'vault.grant-issue': (record, actor) =>
+        checkVaultGrantCommandIntentAsync(
+          { coreDb: { dataRoot }, dataRoot, vaultUnlockState: vault, runtimeConfig },
+          record,
+          actor
+        ),
+    },
     operations: {
       ...createVaultOperationImplementations({
         coreDb: { dataRoot },

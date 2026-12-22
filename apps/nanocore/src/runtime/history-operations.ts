@@ -58,6 +58,12 @@ export function parseHistoryRequest(payload: unknown): HistoryRequest {
   return { owner: owner.data, caller: parseStorageCaller(request?.caller) };
 }
 
+function requireTexts(payload: unknown, field: string): readonly string[] {
+  const values = (payload as Record<string, unknown> | null)?.[field];
+  if (!Array.isArray(values)) requireText(null, field);
+  return (values as unknown[]).map((value) => requireText({ [field]: value }, field));
+}
+
 function requireText(payload: unknown, field: string): string {
   const value = (payload as Record<string, unknown>)[field];
   return typeof value === 'string' && value.length > 0 ? value : refuseInvalid(field);
@@ -116,6 +122,17 @@ export interface TurnRead {
   readonly turn: TurnMetadata;
   readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
   readonly page: ItemPage;
+}
+
+/** Who started one Turn, and where its Thread stands now. */
+export interface TurnStart extends Pick<TurnMetadata, 'triggerActor' | 'triggerSource'> {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly startedAt: string | null;
+  /** Whether the Turn waits for a person now. */
+  readonly waiting: boolean;
+  /** How many Turns the Thread admitted after this one. */
+  readonly laterTurns: number;
 }
 
 /** The stored facts that decide who may use one Thread. */
@@ -233,6 +250,31 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
           : { items: [], next: null },
       };
     },
+  },
+  turnStarts: {
+    ...shared,
+    op: 'history.turn.starts',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      turnIds: requireTexts(payload, 'turnIds'),
+    }),
+    validateOutput: (value: unknown) => value as TurnStart[],
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly turnIds: readonly string[] }
+    ): TurnStart[] =>
+      [...new Set(input.turnIds)].flatMap((turnId) => {
+        const row = readVisibleTurn(ctx.tx, input, turnId);
+        if (!row) return [];
+        const { threadId, triggerActor, triggerSource, startedAt } = row.turn;
+        const laterTurns = ctx.tx.get<{ readonly count: number }>(
+          'SELECT count(*) AS count FROM control_turns WHERE thread_id = ? AND admission_order > ?',
+          threadId,
+          row.admissionOrder
+        )!.count;
+        const waiting = row.state === 'Waiting';
+        return [{ turnId, threadId, triggerActor, triggerSource, startedAt, waiting, laterTurns }];
+      }),
   },
   activeTurn: {
     ...shared,

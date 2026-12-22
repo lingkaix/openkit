@@ -5,6 +5,7 @@ import type {
 import {
   artifactReviewStorageOperations,
   type DecideArtifactReviewInput,
+  type OpenArtifactReview,
   type SelectReviewCandidateInput,
 } from './artifact-review-storage-operations.js';
 import { connectArtifacts } from './artifacts.js';
@@ -21,6 +22,14 @@ export async function listArtifactReviews(
 ): Promise<ArtifactReviewView[]> {
   const { client, target, request, options } = await connectArtifacts(scope, 'read');
   return client.read(target, ops.list, { ...request, artifactId }, options);
+}
+
+/** Lists the Reviews that can be decided now, oldest first. */
+export async function listOpenArtifactReviews(
+  scope: WorkspaceHistoryScope
+): Promise<OpenArtifactReview[]> {
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
+  return client.read(target, ops.listOpen, request, options);
 }
 
 /** Records that a person chose one exact version; it neither accepts nor applies that version. */

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { ListHumanAttentionResponseSchema } from '@openkit/app-api-schemas';
 import { deriveEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { ArtifactMaterialProposal } from '@openkit/protocol/retained';
@@ -8,9 +9,12 @@ import { createArtifactReview } from './artifact-review-storage-operations.js';
 import {
   decideArtifactReview,
   listArtifactReviews,
+  listOpenArtifactReviews,
   selectReviewCandidate,
 } from './artifact-reviews.js';
 import { commitArtifactVersion, importArtifact, withUploadedFile } from './artifacts.js';
+import { createAttentionOperations } from './attention.js';
+import { artifactReviewAttention } from './history-attention.js';
 import { openThread } from './runtime/thread-commands.js';
 import { workspaceHistory } from './runtime/work-history.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
@@ -351,4 +355,46 @@ it('keeps annotations that it does not know, and refuses a later record format',
   await expect(listArtifactReviews(as(OWNER), artifactId)).rejects.toMatchObject({
     code: 'recovery_required',
   });
+});
+
+it('asks for a decision while the Review is open, from whoever may see its Thread', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const operations = createAttentionOperations(dataRoot, [
+    (request) => artifactReviewAttention(dataRoot, request),
+  ]);
+  const listed = async (userId: string) =>
+    ListHumanAttentionResponseSchema.parse(
+      await operations['attention.list']({ workspaceId }, { caller: as(userId).caller } as never)
+    ).items;
+  await review();
+  const { reviewId } = await stored();
+  expect(await listed(MEMBER)).toMatchObject([
+    { reviewId, artifactId, artifactVersion: 2, title: 'Review Plan' },
+  ]);
+  fixture.workspace
+    .prepare(
+      `UPDATE control_threads
+       SET record_json = json_set(record_json, '$.visibility', 'private', '$.privateOwnerUserId', ?)`
+    )
+    .run(OWNER);
+  expect(await listed(MEMBER)).toEqual([]);
+  expect(await listed(OWNER)).toHaveLength(1);
+  await decide('rejected');
+  expect(await listed(OWNER)).toEqual([]);
+});
+
+it('asks for no decision about a version that another one replaced', async () => {
+  await review();
+  const { threadId } = (await listOpenArtifactReviews(as(OWNER)))[0]!;
+  await commitArtifactVersion(as(OWNER), {
+    actor: actor(OWNER),
+    requestId: randomUUID(),
+    threadId,
+    artifactId,
+    expectedArtifactVersion: 2,
+    title: 'Plan',
+    summary: null,
+    content: { format: 'markdown', body: 'Third' },
+  });
+  expect(await listOpenArtifactReviews(as(OWNER))).toEqual([]);
 });

@@ -1,13 +1,21 @@
+import { type AttentionSource, createAttentionOperations } from '../attention.js';
 import { createAuditOperations } from '../audit-operations.js';
 import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
 import { registerServiceRoutes } from '../service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Entry: health, service metadata and who the caller is. */
-export function createEntryModule({ dataRoot, mode }: CoreServices): CoreModule {
+/** Entry: health, service metadata, who the caller is, and what waits for a person. */
+export function createEntryModule(
+  { dataRoot, mode }: CoreServices,
+  attention: readonly AttentionSource[]
+): CoreModule {
   return {
     owner: 'Entry',
-    operations: { ...createCallerOperationImplementations(), ...createAuditOperations(dataRoot) },
+    operations: {
+      ...createAttentionOperations(dataRoot, attention),
+      ...createAuditOperations(dataRoot),
+      ...createCallerOperationImplementations(),
+    },
     routes: (app) => registerServiceRoutes({ app, mode }),
   };
 }

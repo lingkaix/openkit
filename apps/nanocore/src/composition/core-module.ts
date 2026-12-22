@@ -1,5 +1,6 @@
 import type { BootReadinessSnapshot, JsonOperationId } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
+import type { AttentionSource } from '../attention.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
@@ -8,6 +9,7 @@ import type { AdmissionReaders, OperationAdmissionOwner } from '../operation-adm
 import type { OperationImplementations } from '../operation-contract.js';
 import type { EntryPort } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
+import type { CommandIntentCheck, CommandIntentChecks } from '../pending-request-operations.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -35,6 +37,8 @@ export interface CoreServices {
    * a handler, a route or a background job, never while a module is created.
    */
   readonly invoke: EntryPort;
+  /** The checks that the modules supply. It is complete after composition, like `invoke`. */
+  readonly commandIntentChecks: CommandIntentChecks;
 }
 
 /**
@@ -72,6 +76,10 @@ export interface CoreModule {
   readonly readers?: AdmissionReaders;
   /** Facts of this owner that configuration checks and readiness need. */
   readonly facts?: LiveFacts;
+  /** Checks each command of this owner that a person can be asked to approve, by its operation. */
+  readonly commandIntentChecks?: Readonly<Record<string, CommandIntentCheck>>;
+  /** Reads what waits for a person in the records of this owner. */
+  readonly attention?: AttentionSource;
   /** Handles the operations whose request body is a stream of files. */
   readonly fileBodies?: Partial<Record<JsonOperationId, FileBodyHandler>>;
   /**

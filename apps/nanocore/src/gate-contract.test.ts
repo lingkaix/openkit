@@ -45,7 +45,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from './auth/identity.js';
 import { registerAppApiRoute } from './openapi.js';
 import { OperationError, projectOperationError } from './operation-error.js';
-import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
+import {
+  createCommandIntentCheck,
+  createPendingRequestOperationImplementations,
+} from './pending-request-operations.js';
 import {
   createGate,
   executionCallIdForGate,
@@ -438,6 +441,10 @@ function createPublicGateFixture(
     dataRoot,
     resolveWorkspaceTarget,
     evaluateActorAuthority,
+    // The owner of this command permits it; its own cases prove what it checks.
+    checkCommandIntent: createCommandIntentCheck({
+      'workspace.resource-access-change': async () => {},
+    }),
   });
 
   type RouteVars = { Variables: { actor: Actor } };
@@ -905,13 +912,9 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     });
     expect(expired.state).toBe('ended');
     expect(expired.ending).toBe('invalidated');
-    const listed = await listGates(
-      fixture.dataRoot,
-      fixture.target,
-      WORKSPACE_ID,
-      OWNER_CALLER,
-      THREAD_ID
-    );
+    const listed = await listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, OWNER_CALLER, {
+      threadId: THREAD_ID,
+    });
     expect(listed.length).toBe(3);
   });
 });

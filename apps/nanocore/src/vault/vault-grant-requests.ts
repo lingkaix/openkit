@@ -475,11 +475,10 @@ export async function checkVaultGrantCommandIntentAsync(
   record: PendingRequestRecord,
   actor: Actor
 ): Promise<void> {
-  if (!isVaultGrantRequest(record)) return;
   const dataRoot = resolveDataRoot(dependencies);
   const owner: AuthorityDataRoot = { dataRoot };
   const intent = IntentSchema.safeParse(record.governedIntent);
-  if (!intent.success) {
+  if (!isVaultGrantRequest(record) || !intent.success) {
     throw new PendingRequestCommandError(
       'recovery_required',
       'The captured Vault request cannot be verified.',
@@ -642,20 +641,6 @@ export async function checkVaultGrantCommandIntentAsync(
       );
       validateCurrentReference(dependencies, record.workspaceId, terms, reference);
     }
-  );
-}
-
-/** Legacy sync wrapper fails closed; callers must use `checkVaultGrantCommandIntentAsync`. */
-export function checkVaultGrantCommandIntent(
-  _dependencies: Dependencies,
-  record: PendingRequestRecord,
-  _actor: Actor
-): void {
-  if (!isVaultGrantRequest(record)) return;
-  throw new PendingRequestCommandError(
-    'pending_request_check_unavailable',
-    'Vault grant command-intent verification requires the asynchronous off-Main check.',
-    503
   );
 }
 

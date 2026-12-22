@@ -29,6 +29,7 @@ import {
   refuseArtifact,
   requireArtifactVersion,
 } from './artifact-storage-operations.js';
+import { currentArtifactVersion } from './storage/artifacts/artifact-version-records.js';
 import {
   MAX_ARTIFACT_MATERIAL_TEXT_BYTES,
   readArtifactFileText,
@@ -265,6 +266,18 @@ export function addReviewJudgement(tx: StorageWriteTx, judgement: JudgementRecor
   if (added.changes !== 1) refuseArtifact('stale', 'artifact-review');
 }
 
+/** One Review that waits for a person, with the version that it is about. */
+export interface OpenArtifactReview {
+  readonly reviewId: string;
+  readonly artifactId: string;
+  readonly artifactVersion: number;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly title: string;
+  readonly summary: string | null;
+  readonly createdAt: string;
+}
+
 const target = { artifactId: ArtifactIdSchema, artifactVersion: z.number().int().positive() };
 /** A Review request may use any text as its identity. */
 const command = { ...artifactRequestShape, actor: ActorRefSchema, requestId: z.string().min(1) };
@@ -410,6 +423,34 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
             )
             .map((row) => projectArtifactReview(readRow(row)))
         : refuseArtifact('not_found', 'artifact'),
+  },
+  listOpen: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact-review.list-open',
+    validateInput: (payload: unknown) =>
+      parseArtifactInput(z.strictObject(artifactRequestShape), payload),
+    validateOutput: (value: unknown) => value as OpenArtifactReview[],
+    handler: (ctx: StorageReadContext, input: ArtifactRequest): OpenArtifactReview[] =>
+      ctx.tx
+        .all<ReviewRow>(`${SELECT_REVIEW} WHERE decision IS NULL ORDER BY created_at, review_id`)
+        .flatMap((row) => {
+          const { reviewId, artifactId, artifactVersion, ...review } = readRow(row);
+          const { sourceThreadId: threadId, sourceTurnId: turnId, createdAt } = review;
+          // Only the current version of an output can still be decided.
+          if (
+            !threadId ||
+            !turnId ||
+            currentArtifactVersion(ctx.tx, artifactId) !== artifactVersion ||
+            isReviewBackingArtifact(ctx.tx, artifactId) ||
+            !mayReadArtifact(ctx.tx, input, artifactId)
+          )
+            return [];
+          const { artifact } = requireArtifactVersion(ctx.tx, input, artifactId, artifactVersion);
+          const { title, summary } = artifact;
+          const version = { reviewId, artifactId, artifactVersion, threadId, turnId };
+          return [{ ...version, title, summary, createdAt }];
+        }),
   },
   select: {
     ...shared,

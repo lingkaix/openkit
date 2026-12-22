@@ -7,6 +7,7 @@ import {
   unavailableOperations,
 } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
+import type { CommandIntentCheck } from '../pending-request-operations.js';
 import type { CoreModule, CoreServices, LiveFacts } from './core-module.js';
 import { createModules } from './modules.js';
 
@@ -20,7 +21,7 @@ export interface CoreComposition {
 }
 
 /**
- * Creates every owner module and joins their operations, readers and facts.
+ * Creates every owner module and joins their operations, readers, checks and facts.
  *
  * Two modules that supply the same member stop the start: one of them would silently win otherwise.
  *
@@ -28,15 +29,17 @@ export interface CoreComposition {
  * @param facts Receives the live facts of the modules; configuration and readiness read it later.
  */
 export function composeCore(
-  base: Omit<CoreServices, 'admission' | 'invoke'>,
+  base: Omit<CoreServices, 'admission' | 'invoke' | 'commandIntentChecks'>,
   facts: LiveFacts
 ): CoreComposition {
   const readers: AdmissionReaders = {};
   const admission = { dataRoot: base.dataRoot, runtimeConfig: base.runtimeConfig, readers };
+  const commandIntentChecks: Record<string, CommandIntentCheck> = {};
   let engine: EntryPort | undefined;
   const services: CoreServices = {
     ...base,
     admission,
+    commandIntentChecks,
     invoke: (id, value, entry) => {
       if (!engine) throw new Error('An operation was invoked while the modules were created.');
       return engine(id, value, entry);
@@ -50,6 +53,7 @@ export function composeCore(
     join(readers, module.readers, module.owner);
     join(facts, module.facts, module.owner);
     join(fileBodies, module.fileBodies, module.owner);
+    join(commandIntentChecks, module.commandIntentChecks, module.owner);
   }
   engine = createOperationEngine(operations, admission) as EntryPort;
   return { services, modules, fileBodies, unavailable: unavailableOperations(operations) };
