@@ -7,7 +7,11 @@ import {
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  type RuntimeConfigFileService,
+  RuntimeConfigFileServiceError,
+} from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
@@ -19,10 +23,12 @@ import {
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import { getActiveTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  checkResourcePolicyCommandIntent,
+  applyResourcePolicyRequest,
+  checkResourcePolicyCommandIntentAsync,
   isResourcePolicyRequest,
   ResourcePolicyChangeSchema,
   type ResourcePolicyRequestDependencies,
@@ -30,55 +36,88 @@ import {
   raiseResourcePolicyRequest,
 } from './resource-policy-requests.js';
 
+/** Minimal dependencies for Workspace resource Policy request, review check, and confirmed apply. */
+export interface ResourcePolicyOperationDependencies {
+  readonly dataRoot?: string | undefined;
+  readonly coreDb?: { readonly dataRoot: string } | undefined;
+  readonly runtimeConfigOperations?:
+    | {
+        readonly manager: RuntimeConfigManager;
+        readonly filesForActor: (actor: Actor, workspaceId: string) => RuntimeConfigFileService;
+      }
+    | undefined;
+}
+
 /** Existing config and Gate services without opening synchronous SQLite handles on Main. */
 function resourcePolicyDependencies(
-  dependencies: Pick<
-    OperationInvocationDependencies,
-    'coreDb' | 'store' | 'runtimeConfigOperations'
-  >,
-  actor: Actor
+  dependencies: ResourcePolicyOperationDependencies,
+  actor: Actor,
+  workspaceId: string
 ): ResourcePolicyRequestDependencies {
+  const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   const services = dependencies.runtimeConfigOperations;
-  if (!dependencies.coreDb || !dependencies.store || !services)
+  if (!dataRoot || !services) {
     throw new PendingRequestCommandError(
       'resource_policy_unavailable',
       'Workspace resource Policy is unavailable.',
       503
     );
+  }
   return {
-    coreDb: dependencies.coreDb,
-    store: dependencies.store,
+    dataRoot,
     manager: services.manager,
-    files: services.filesForActor(actor),
+    files: services.filesForActor(actor, workspaceId),
   };
 }
 
-/** Checks this intent at the existing human review seam; all other requests keep their owners. */
-export function checkResourcePolicyOperationIntent(
-  dependencies: Parameters<typeof resourcePolicyDependencies>[0],
-  _sqlite: unknown,
+/** Checks this governed intent asynchronously at human review; unrelated records are refused. */
+export async function checkResourcePolicyOperationIntentAsync(
+  dependencies: ResourcePolicyOperationDependencies,
   record: PendingRequestRecord,
   actor: Actor
-): void {
-  if (!isResourcePolicyRequest(record)) return;
-  checkResourcePolicyCommandIntent(resourcePolicyDependencies(dependencies, actor), record, actor);
+): Promise<void> {
+  if (!isResourcePolicyRequest(record)) {
+    throw new PendingRequestCommandError(
+      'invalid_request',
+      'The pending request is not a Workspace resource Policy request.',
+      400
+    );
+  }
+  await checkResourcePolicyCommandIntentAsync(
+    resourcePolicyDependencies(dependencies, actor, record.workspaceId),
+    record,
+    actor
+  );
 }
 
 /** Presents only the canonical approval and its caller-captured terms; incomplete lineage stays inspect-only. */
 function resourcePolicyRequestView(record: PendingRequestRecord) {
   const approval = projectApprovalRequest(record);
-  if (!approval)
+  if (!approval) {
     throw new PendingRequestCommandError(
       'recovery_required',
       'The resource Policy request is unavailable.',
       409
     );
+  }
   return { ...approval, change: ResourcePolicyChangeSchema.parse(record.governedIntent?.change) };
+}
+
+function mapResourcePolicyError(error: unknown): never {
+  if (error instanceof OperationError) throw error;
+  if (
+    error instanceof PendingRequestCommandError ||
+    error instanceof StorageOperationRefusalError ||
+    error instanceof RuntimeConfigFileServiceError
+  ) {
+    throw new OperationError(error.code, error.message, error.status, { cause: error });
+  }
+  throw error;
 }
 
 /** Prepares native request and confirmed application handlers; all storage reads/writes run off-Main. */
 export function createResourcePolicyOperationImplementations(
-  dependencies: OperationInvocationDependencies
+  dependencies: ResourcePolicyOperationDependencies
 ) {
   return {
     'workspace.resource-access-request': async (
@@ -107,8 +146,8 @@ export function createResourcePolicyOperationImplementations(
         if (!responsibleUserId) {
           throw new OperationError(WORKSPACE_ACCESS_DENIED.code, 'Workspace access denied.', 403);
         }
-        const actor = worker
-          ? { kind: 'session' as const, userId: responsibleUserId }
+        const actor: Actor = worker
+          ? { kind: 'session', userId: responsibleUserId }
           : context.actor;
         const isAdmin = !worker && isCurrentDeploymentAdministrator({ dataRoot }, context.actor);
         const gateCaller: GateReadCaller = {
@@ -147,7 +186,8 @@ export function createResourcePolicyOperationImplementations(
           if (
             !isResourcePolicyRequest(prior) ||
             prior.workspaceId !== input.workspaceId ||
-            prior.threadId !== input.threadId
+            prior.threadId !== input.threadId ||
+            !prior.governedIntent
           ) {
             throw new PendingRequestCommandError(
               'idempotency_key_conflict',
@@ -156,11 +196,11 @@ export function createResourcePolicyOperationImplementations(
             );
           }
           const captured = prior.governedIntent;
-          const oldChange = ResourcePolicyChangeSchema.parse(captured?.change);
+          const oldChange = ResourcePolicyChangeSchema.parse(captured.change);
           const { expectedRevision: _, ...oldTerms } = oldChange;
           if (
             !isDeepStrictEqual(oldTerms, input.change) ||
-            !isDeepStrictEqual(captured?.origin, origin)
+            !isDeepStrictEqual(captured.origin, origin)
           ) {
             throw new PendingRequestCommandError(
               'idempotency_key_conflict',
@@ -171,7 +211,7 @@ export function createResourcePolicyOperationImplementations(
           return resourcePolicyRequestView(prior);
         }
 
-        const files = configServices.filesForActor(actor);
+        const files = configServices.filesForActor(actor, input.workspaceId);
         const file = files.readFile(`workspaces/${input.workspaceId}/workspace.jsonc`);
         const change = ResourcePolicyChangeSchema.parse({
           ...input.change,
@@ -277,14 +317,12 @@ export function createResourcePolicyOperationImplementations(
           throw error;
         }
       } catch (error) {
-        if (error instanceof PendingRequestCommandError) {
-          throw new OperationError(error.code, error.message, error.status, { cause: error });
-        }
-        throw error;
+        mapResourcePolicyError(error);
       }
     },
+
     'workspace.resource-access-apply': async (
-      _input: {
+      input: {
         workspaceId: string;
         threadId: string;
         approvalRequestId: string;
@@ -292,19 +330,30 @@ export function createResourcePolicyOperationImplementations(
       },
       context: AdmittedOperationContext
     ) => {
-      if (context.kind === 'worker') {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          'Workspace resource Policy application requires a person.',
-          403
+      try {
+        if (context.kind === 'worker') {
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            'Workspace resource Policy application requires a person.',
+            403
+          );
+        }
+        const requestDeps = resourcePolicyDependencies(
+          dependencies,
+          context.actor,
+          input.workspaceId
         );
+        return await applyResourcePolicyRequest(requestDeps, {
+          requestId: input.approvalRequestId,
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          actor: context.actor,
+          confirmation: input.confirmation,
+          recheckAdmission: context.recheckAdmission,
+        });
+      } catch (error) {
+        mapResourcePolicyError(error);
       }
-      // Fail closed BEFORE any storage read until Gate exposes protected claim/finish transitions.
-      throw new OperationError(
-        'resource_policy_unavailable',
-        'Workspace resource Policy is unavailable.',
-        503
-      );
     },
   };
 }

@@ -14,7 +14,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { createGate, respondGate } from '../runtime/gate.js';
+import { createGate, getGate, respondGate } from '../runtime/gate.js';
 import {
   readHarnessLoginThread,
   readHarnessLoginThreadOffMain,
@@ -1163,14 +1163,100 @@ describe('Vault Tier 1 storage contracts', () => {
         );
         expect(listed.items).toHaveLength(1);
         expect(listed.items[0]?.approvalRequestId).toBe(requestId);
+        const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
 
-        // Exercise full approval + runApprovedCommand issuance on an active raising Turn.
-        const issueTurnId = allocateEntityId('tu');
-        const issueRequestId = allocateEntityId('ar');
+        // Duplicate submission while a matching pending Gate exists dedupes via listGates.
+        const deduped = await vaultOps['vault.grant-request'](
+          {
+            workspaceId,
+            threadId,
+            requestId: allocateEntityId('ar'),
+            terms: {
+              ownerScope: 'workspace',
+              referenceId,
+              lifetime: 'workspace',
+              injectionPath: 'gateway-only',
+            },
+          },
+          context
+        );
+        expect(deduped.approvalRequestId).toBe(requestId);
+
+        // Approve the person-initiated request (whose raising Turn already completed) with decidingCredential.
+        const pendingGate = await getGate(dataRoot, target, requestId, {
+          actorId: ownerUserId,
+          actorAuthority: {
+            isDeploymentAdministrator: true,
+            policyPermits: true,
+            policyVersionId: 'vault-test',
+          },
+        });
+        expect(pendingGate).not.toBeNull();
+        await respondGate(dataRoot, target, {
+          approvalRequestId: requestId,
+          workspaceId,
+          threadId,
+          turnId: requested.raisingTurnId,
+          decision: 'granted',
+          actorId: ownerUserId,
+          actorAuthority: {
+            isDeploymentAdministrator: true,
+            policyPermits: true,
+            policyVersionId: 'vault-test',
+          },
+          decidingCredential: localActor,
+          requestId: allocateEntityId('cap'),
+          expectedUpdatedAt: pendingGate!.updatedAt,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: 1,
+        });
+
+        // A locked Vault refuses before claiming the approval so unlocking still succeeds.
+        localUnlock.lock();
+        await expect(
+          vaultOps['vault.grant-issue'](
+            { workspaceId, threadId, approvalRequestId: requestId },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'vault_backend_not_available', status: 423 });
+
+        localUnlock.unlock({ masterKey });
+        const issued = await vaultOps['vault.grant-issue'](
+          { workspaceId, threadId, approvalRequestId: requestId },
+          context
+        );
+        expect(issued.claim).toBe('finished');
+        expect(issued.disposition).toBe('approved-executed');
+        expect(issued.grantId).toBeTruthy();
+        expect(issued.effect.status).toBe('available');
+
+        const grants = await listVaultGrantsOffMain(dataRoot, {
+          ownerScope: 'workspace',
+          workspaceId,
+        });
+        expect(grants).toHaveLength(1);
+        expect(grants[0]?.grantId).toBe(issued.grantId);
+        expect(grants[0]?.approvalId).toBe(requestId);
+        expect(grants[0]?.policyDecisionId).toBeTruthy();
+
+        // Second issue on the same approval refuses pending_request_used and creates no 2nd grant.
+        await expect(
+          vaultOps['vault.grant-issue'](
+            { workspaceId, threadId, approvalRequestId: requestId },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'pending_request_used', status: 409 });
+        expect(
+          await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
+        ).toHaveLength(1);
+
+        // An approval decided without decidingCredential fails closed as unverifiable (no fallback).
+        const missingCredTurnId = allocateEntityId('tu');
+        const missingCredRequestId = allocateEntityId('ar');
         const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
         await createTurn(history, {
           turn: {
-            id: issueTurnId,
+            id: missingCredTurnId,
             owner: { kind: 'workspace', workspaceId },
             threadId,
             triggerActor: { kind: 'user', id: ownerUserId },
@@ -1180,15 +1266,14 @@ describe('Vault Tier 1 storage contracts', () => {
             completedAt: null,
             durationMs: null,
           },
-          preview: 'Request reviewed credential grant',
+          preview: 'Grant request missing deciding credential',
           start: true,
         });
-        const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-        const createdGate = await createGate(dataRoot, target, {
-          requestId: issueRequestId,
+        const missingCredGate = await createGate(dataRoot, target, {
+          requestId: missingCredRequestId,
           workspaceId,
           threadId,
-          raisingTurnId: issueTurnId,
+          raisingTurnId: missingCredTurnId,
           requestItemId: allocateEntityId('it'),
           kind: 'approval',
           requesterKind: 'person',
@@ -1215,30 +1300,11 @@ describe('Vault Tier 1 storage contracts', () => {
           },
           now,
         });
-
-        // Duplicate submission while a matching pending Gate exists dedupes via listGates.
-        const deduped = await vaultOps['vault.grant-request'](
-          {
-            workspaceId,
-            threadId,
-            requestId: allocateEntityId('ar'),
-            terms: {
-              ownerScope: 'workspace',
-              referenceId,
-              lifetime: 'workspace',
-              injectionPath: 'gateway-only',
-            },
-          },
-          context
-        );
-        expect(deduped.approvalRequestId).toBe(issueRequestId);
-
-        // Approve the request via Gate respond.
         await respondGate(dataRoot, target, {
-          approvalRequestId: issueRequestId,
+          approvalRequestId: missingCredRequestId,
           workspaceId,
           threadId,
-          turnId: issueTurnId,
+          turnId: missingCredTurnId,
           decision: 'granted',
           actorId: ownerUserId,
           actorAuthority: {
@@ -1247,46 +1313,16 @@ describe('Vault Tier 1 storage contracts', () => {
             policyVersionId: 'vault-test',
           },
           requestId: allocateEntityId('cap'),
-          expectedUpdatedAt: createdGate.updatedAt,
+          expectedUpdatedAt: missingCredGate.updatedAt,
           expectedGeneration: target.generation,
           expectedTurnRevision: 1,
         });
-
-        // A locked Vault refuses before claiming the approval so unlocking still succeeds.
-        localUnlock.lock();
         await expect(
           vaultOps['vault.grant-issue'](
-            { workspaceId, threadId, approvalRequestId: issueRequestId },
+            { workspaceId, threadId, approvalRequestId: missingCredRequestId },
             context
           )
-        ).rejects.toMatchObject({ code: 'vault_backend_not_available', status: 423 });
-
-        localUnlock.unlock({ masterKey });
-        const issued = await vaultOps['vault.grant-issue'](
-          { workspaceId, threadId, approvalRequestId: issueRequestId },
-          context
-        );
-        expect(issued.claim).toBe('finished');
-        expect(issued.disposition).toBe('approved-executed');
-        expect(issued.grantId).toBeTruthy();
-        expect(issued.effect.status).toBe('available');
-
-        const grants = await listVaultGrantsOffMain(dataRoot, {
-          ownerScope: 'workspace',
-          workspaceId,
-        });
-        expect(grants).toHaveLength(1);
-        expect(grants[0]?.grantId).toBe(issued.grantId);
-        expect(grants[0]?.approvalId).toBe(issueRequestId);
-        expect(grants[0]?.policyDecisionId).toBeTruthy();
-
-        // Second issue on the same approval refuses pending_request_used and creates no 2nd grant.
-        await expect(
-          vaultOps['vault.grant-issue'](
-            { workspaceId, threadId, approvalRequestId: issueRequestId },
-            context
-          )
-        ).rejects.toMatchObject({ code: 'pending_request_used', status: 409 });
+        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
         expect(
           await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
         ).toHaveLength(1);

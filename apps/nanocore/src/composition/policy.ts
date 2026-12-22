@@ -1,11 +1,15 @@
 import { compareCodeUnits, PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import type { Actor } from '../auth/identity.js';
+import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
 } from '../policy/permission-decisions.js';
+import { createResourcePolicyOperationImplementations } from '../policy/resource-policy-operations.js';
+import { checkResourcePolicyCommandIntentAsync } from '../policy/resource-policy-requests.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -80,11 +84,40 @@ function policyReadFailure(error: unknown): never {
   throw error;
 }
 
-/** Policy: retained permission decision reads and off-Main authorization evidence. */
-export function createPolicyModule({ dataRoot }: CoreServices): CoreModule {
+/** Policy: retained permission decision reads, governed Workspace resource Policy, and off-Main authorization evidence. */
+export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): CoreModule {
+  const filesForActor = (actor: Actor, workspaceId: string) =>
+    new RuntimeConfigFileService({
+      actor: { kind: 'user', id: actor.userId },
+      dataRoot,
+      userId: actor.userId,
+      workspaceIds: [workspaceId],
+      runtimeConfigManager: runtimeConfig,
+      readRuntimeConfigStatus: () => runtimeConfig.status(),
+    });
+  const resourcePolicyOps = createResourcePolicyOperationImplementations({
+    dataRoot,
+    runtimeConfigOperations: {
+      manager: runtimeConfig,
+      filesForActor,
+    },
+  });
   return {
     owner: 'Policy',
+    commandIntentChecks: {
+      'workspace.resource-access-change': (record, actor) =>
+        checkResourcePolicyCommandIntentAsync(
+          {
+            dataRoot,
+            manager: runtimeConfig,
+            files: filesForActor(actor, record.workspaceId),
+          },
+          record,
+          actor
+        ),
+    },
     operations: {
+      ...resourcePolicyOps,
       'permission.workspace-list': async (input, context) => {
         try {
           const workspaceId = input.workspaceId;

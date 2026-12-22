@@ -4,7 +4,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
-  checkResourcePolicyOperationIntent,
+  checkResourcePolicyOperationIntentAsync,
   createResourcePolicyOperationImplementations,
 } from './resource-policy-operations.js';
 import { ResourcePolicyRequestIntentSchema } from './resource-policy-requests.js';
@@ -340,28 +340,20 @@ describe('resource Policy operation implementations', () => {
     });
   });
 
-  it('refuses a governed request at human review when the Workspace service is unavailable', () => {
-    // The guard must refuse before it touches storage, so this check supplies no database handle.
-    const noWorkspaceDatabase = null as unknown as Parameters<
-      typeof checkResourcePolicyOperationIntent
-    >[1];
+  it('refuses a governed request at human review when the Workspace service is unavailable', async () => {
     // Only the three record fields that identify this governed intent are readable before the guard.
     const governedRecord = {
       kind: 'approval',
       serverId: null,
+      workspaceId,
       governedIntent: { operation: 'workspace.resource-access-change' },
-    } as unknown as Parameters<typeof checkResourcePolicyOperationIntent>[2];
-    let error: unknown;
-    try {
-      checkResourcePolicyOperationIntent(
-        { coreDb: undefined },
-        noWorkspaceDatabase,
-        governedRecord,
-        { kind: 'local', userId }
-      );
-    } catch (caught) {
-      error = caught;
-    }
+    } as unknown as Parameters<typeof checkResourcePolicyOperationIntentAsync>[1];
+    const error = await refusal(
+      checkResourcePolicyOperationIntentAsync({ coreDb: undefined }, governedRecord, {
+        kind: 'local',
+        userId,
+      })
+    );
     expect(error).toBeInstanceOf(PendingRequestCommandError);
     expect(error).toMatchObject({
       code: 'resource_policy_unavailable',
@@ -370,20 +362,23 @@ describe('resource Policy operation implementations', () => {
     });
   });
 
-  it('leaves a request outside this governed intent to its existing owner', () => {
-    const noWorkspaceDatabase = null as unknown as Parameters<
-      typeof checkResourcePolicyOperationIntent
-    >[1];
+  it('refuses a request outside this governed intent instead of approving it', async () => {
     const otherRecord = {
       kind: 'approval',
       serverId: 'server-configured-elsewhere',
+      workspaceId,
       governedIntent: { operation: 'workspace.resource-access-change' },
-    } as unknown as Parameters<typeof checkResourcePolicyOperationIntent>[2];
-    expect(() =>
-      checkResourcePolicyOperationIntent({ coreDb: undefined }, noWorkspaceDatabase, otherRecord, {
+    } as unknown as Parameters<typeof checkResourcePolicyOperationIntentAsync>[1];
+    const error = await refusal(
+      checkResourcePolicyOperationIntentAsync({ coreDb: undefined }, otherRecord, {
         kind: 'local',
         userId,
       })
-    ).not.toThrow();
+    );
+    expect(error).toBeInstanceOf(PendingRequestCommandError);
+    expect(error).toMatchObject({
+      code: 'invalid_request',
+      status: 400,
+    });
   });
 });

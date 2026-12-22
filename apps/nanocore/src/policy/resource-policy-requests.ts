@@ -1,7 +1,8 @@
 import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
 import {
   parseWorkspacePolicyDocument,
-  type WorkspaceConfigSchema,
+  WORKSPACE_RESOURCE_POLICY_FEATURE,
+  WorkspaceConfigSchema,
   workspacePolicyRecipient,
 } from '@openkit/config-schema';
 import {
@@ -9,26 +10,26 @@ import {
   AuthenticationSessionIdSchema,
   LaunchIdSchema,
   responsibleUserIdForActor,
-  type Thread,
   ThreadIdSchema,
-  type Turn,
   TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
+import { applyEdits, modify, parse } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { authorizeWorkspace, requireCurrentDeploymentAdmin } from '../auth/operation-authorizer.js';
 import {
-  authorizeWorkspace,
-  isCurrentDeploymentAdministrator,
-  requireCurrentDeploymentAdmin,
-} from '../auth/operation-authorizer.js';
-import { isThreadIdVisible, type ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
+  resolveWorkspaceAuthoritySnapshot,
+  resolveWorkspaceMembershipSnapshot,
+} from '../auth/workspace-membership-context.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { runApprovedCommand } from '../runtime/approved-commands.js';
 import {
   createGate,
   type GateReadCaller,
@@ -37,9 +38,12 @@ import {
   preflightPendingRequest,
 } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import type { CoreDb } from '../storage/db.js';
+import { mayUseThread } from '../runtime/thread-access.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
+import { EMPTY_POLICY_DOCUMENT } from './statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -47,22 +51,24 @@ import {
 
 export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
 
+const ResourcePolicyActorSchema = z
+  .object({
+    userId: UserIdSchema,
+    kind: z.enum(['local', 'session', 'token']),
+    sessionId: AuthenticationSessionIdSchema.optional(),
+    tokenId: AccessTokenIdSchema.optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
+    tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
+    adminTokenId: AccessTokenIdSchema.optional(),
+  })
+  .strict();
+
 /** Captured non-secret credential or Worker lineage, rechecked by its existing current authority owners. */
 const ResourcePolicyRequestOriginSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('public'),
-      actor: z
-        .object({
-          userId: UserIdSchema,
-          kind: z.enum(['local', 'session', 'token']),
-          sessionId: AuthenticationSessionIdSchema.optional(),
-          tokenId: AccessTokenIdSchema.optional(),
-          tokenScope: OpenKitAccessTokenScopeSchema.optional(),
-          tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
-          adminTokenId: AccessTokenIdSchema.optional(),
-        })
-        .strict(),
+      actor: ResourcePolicyActorSchema,
     })
     .strict(),
   z
@@ -90,17 +96,9 @@ export const ResourcePolicyRequestIntentSchema = z
   })
   .strict();
 
-/** Minimal read store port for resource Policy request validation and creation. */
-export interface ResourcePolicyStorePort extends ThreadVisibilityReadPort {
-  getTurnById(turnId: string): Turn;
-  getTurnLineage(turn: Turn): { readonly launchId?: string | null | undefined } | null | undefined;
-  listThreadTurns(workspaceId: string, threadId: string): readonly Pick<Turn, 'status'>[];
-}
-
-/** Reuses the current configuration and Gate owners, without a separate grant store or runner. */
+/** Reuses the current off-Main configuration and Gate owners, without a separate grant store or runner. */
 export interface ResourcePolicyRequestDependencies {
-  readonly coreDb: CoreDb;
-  readonly store: ResourcePolicyStorePort;
+  readonly dataRoot: string;
   readonly manager: RuntimeConfigManager;
   readonly files: RuntimeConfigFileService;
   readonly readWorkerAdmission?:
@@ -110,7 +108,7 @@ export interface ResourcePolicyRequestDependencies {
         readonly turnId: string;
         readonly launchId: string;
         readonly packageSnapshotId: string;
-      }) => SchedulerAdmissionAuthorityRecord | null)
+      }) => Promise<SchedulerAdmissionAuthorityRecord | null>)
     | undefined;
 }
 
@@ -128,6 +126,15 @@ export interface RaiseResourcePolicyGateInput {
   readonly now: string;
 }
 
+/** Result of applying one approved Workspace resource Policy change. */
+export interface AppliedResourcePolicyChange {
+  readonly approvalRequestId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly savedRevision: string | null;
+  readonly reloadStatus: Awaited<ReturnType<RuntimeConfigManager['reload']>>['status'];
+}
+
 /** Selects only this governed intent; other requests retain their existing command owners. */
 export function isResourcePolicyRequest(record: PendingRequestRecord): boolean {
   return (
@@ -135,6 +142,37 @@ export function isResourcePolicyRequest(record: PendingRequestRecord): boolean {
     record.serverId === null &&
     record.governedIntent?.operation === 'workspace.resource-access-change'
   );
+}
+
+/** Parses the non-secret deciding credential recorded on a Gate, failing closed when absent. */
+export function parseDecidingActorFromGate(record: PendingRequestRecord): Actor {
+  const decidingUserId = record.decidingActorId;
+  const raw = record.decidingActorContext;
+  if (!decidingUserId || !raw || typeof raw !== 'object') {
+    throw new PendingRequestCommandError(
+      'recovery_required',
+      'The deciding credential cannot be verified.',
+      409
+    );
+  }
+  const candidate = {
+    userId: raw.userId,
+    kind: raw.kind,
+    ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+    ...(raw.tokenId !== undefined ? { tokenId: raw.tokenId } : {}),
+    ...(raw.tokenScope !== undefined ? { tokenScope: raw.tokenScope } : {}),
+    ...(raw.tokenWorkspaceIds !== undefined ? { tokenWorkspaceIds: raw.tokenWorkspaceIds } : {}),
+    ...(raw.adminTokenId !== undefined ? { adminTokenId: raw.adminTokenId } : {}),
+  };
+  const parsed = ResourcePolicyActorSchema.safeParse(candidate);
+  if (!parsed.success || parsed.data.userId !== decidingUserId) {
+    throw new PendingRequestCommandError(
+      'recovery_required',
+      'The deciding credential cannot be verified.',
+      409
+    );
+  }
+  return parsed.data as Actor;
 }
 
 /** Captures caller-selected terms without resolving the requested resource or disclosing its metadata. */
@@ -198,210 +236,431 @@ export async function raiseResourcePolicyRequest(
   return created;
 }
 
-/** Rechecks the original credential or trusted Worker responsibility without replaying its original Turn. */
-export function isResourcePolicyRequesterCurrent(
-  dependencies: Pick<
-    ResourcePolicyRequestDependencies,
-    'coreDb' | 'store' | 'manager' | 'readWorkerAdmission'
-  >,
-  record: PendingRequestRecord
-): boolean {
-  if (!isResourcePolicyRequest(record)) return false;
-  try {
-    const { origin } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
-    if (origin.kind === 'public') {
-      const actor: Actor = {
-        kind: origin.actor.kind,
-        userId: origin.actor.userId,
-        ...(origin.actor.sessionId ? { sessionId: origin.actor.sessionId } : {}),
-        ...(origin.actor.tokenId ? { tokenId: origin.actor.tokenId } : {}),
-        ...(origin.actor.tokenScope ? { tokenScope: origin.actor.tokenScope } : {}),
-        ...(origin.actor.tokenWorkspaceIds
-          ? { tokenWorkspaceIds: origin.actor.tokenWorkspaceIds }
-          : {}),
-        ...(origin.actor.adminTokenId ? { adminTokenId: origin.actor.adminTokenId } : {}),
-      };
-      if (
-        actor.kind === 'session' &&
-        actor.adminTokenId &&
-        requireCurrentDeploymentAdmin(dependencies.coreDb, actor).tokenId !== actor.adminTokenId
-      )
-        return false;
-      return (
-        isThreadIdVisible(
-          dependencies.store,
-          record.workspaceId,
-          record.threadId,
-          actor.userId,
-          isCurrentDeploymentAdministrator(dependencies.coreDb, actor),
-          'workspace.write'
-        ) &&
-        actor.userId === record.responsibleUserId &&
-        authorizeWorkspace(dependencies.coreDb, actor, record.workspaceId, {
-          policyOperation: 'workspace.read',
-          mutating: false,
-        }) !== null
-      );
-    }
-    const turn = dependencies.store.getTurnById(origin.lineage.turnId);
-    return (
-      workspaceIdForOwner(turn.owner) === record.workspaceId &&
-      turn.threadId === record.threadId &&
-      turn.id === record.raisingTurnId &&
-      turn.agentId === record.agentId &&
-      dependencies.store.getTurnLineage(turn)?.launchId === record.launchId &&
-      record.launchId === origin.lineage.launchId &&
-      responsibleUserIdForActor(turn.triggerActor) === record.responsibleUserId &&
-      !!turn.agentId &&
-      !!record.launchId &&
-      isThreadIdVisible(
-        dependencies.store,
-        record.workspaceId,
-        record.threadId,
-        record.responsibleUserId,
-        false,
-        'workspace.write',
-        {
-          kind: 'agent',
-          userId: record.responsibleUserId,
-          agentId: turn.agentId,
-          processId: record.launchId,
-        }
-      ) &&
-      dependencies.manager.current().agentManifests.some((agent) => agent.id === turn.agentId) &&
-      currentWorkerLineageWorkspaceAuthority(
-        dependencies.coreDb,
-        dependencies.readWorkerAdmission?.(origin.lineage) ?? null,
-        turn.triggerActor,
-        'workspace.read',
-        true
-      ) !== null
-    );
-  } catch {
-    return false;
-  }
-}
-
-function isAdministratorCredentialCurrent(
-  dependencies: ResourcePolicyRequestDependencies,
-  actor: Actor
-): boolean {
+function isAdministratorCredentialCurrent(dataRoot: string, actor: Actor): boolean {
   if (actor.kind !== 'session' || !actor.adminTokenId) return true;
   try {
-    return requireCurrentDeploymentAdmin(dependencies.coreDb, actor).tokenId === actor.adminTokenId;
+    return requireCurrentDeploymentAdmin({ dataRoot }, actor).tokenId === actor.adminTokenId;
   } catch {
     return false;
   }
 }
 
-/** Rechecks current Workspace Policy administration, requester responsibility and canonical target facts; a missing credential is denied. */
-export function checkResourcePolicyCommandIntent(
+function isActiveWorkspaceMemberInSnapshot(
+  dataRoot: string,
+  workspaceId: string,
+  userId: string
+): boolean {
+  const authority = resolveWorkspaceAuthoritySnapshot(dataRoot);
+  if (!authority?.users[userId]?.active) return false;
+  const workspaceFact = authority.workspaces[workspaceId];
+  if (
+    !workspaceFact ||
+    workspaceFact.lifecycleState !== 'active' ||
+    workspaceFact.generation === null
+  )
+    return false;
+  const snapshot = resolveWorkspaceMembershipSnapshot(
+    dataRoot,
+    workspaceId,
+    workspaceFact.generation
+  );
+  if (!snapshot) return false;
+  const ownerActive = snapshot.members.some(
+    (member) => member.user_id === workspaceFact.ownerUserId && member.status === 'active'
+  );
+  if (!ownerActive) return false;
+  return snapshot.members.some((member) => member.user_id === userId && member.status === 'active');
+}
+
+/**
+ * Rechecks current Workspace Policy administration, requester responsibility, target Thread,
+ * recipient active memberships, and configuration revision off Main.
+ *
+ * Refuses any record that is not a Workspace resource Policy request so a map lookup never
+ * counts an unrelated request as approved.
+ */
+export async function checkResourcePolicyCommandIntentAsync(
   dependencies: ResourcePolicyRequestDependencies,
   record: PendingRequestRecord,
   actor: Actor | null
-): void {
-  if (!isResourcePolicyRequest(record)) return;
-  if (!actor || !isAdministratorCredentialCurrent(dependencies, actor)) {
+): Promise<void> {
+  if (!isResourcePolicyRequest(record)) {
+    throw new PendingRequestCommandError(
+      'invalid_request',
+      'The pending request is not a Workspace resource Policy request.',
+      400
+    );
+  }
+  if (!actor) {
     throw new PendingRequestCommandError(
       WORKSPACE_ACCESS_DENIED.code,
       'The deciding credential is no longer current.',
       403
     );
   }
+
+  const { dataRoot, manager, files } = dependencies;
+  const { origin, change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
+  const history = workspaceHistory(dataRoot, record.workspaceId, CORE_CALLER);
+
+  const [targetAudience, raisingAudience, workerTurn, workerAdmission] = await Promise.all([
+    getThreadAudience(history, change.resource.id),
+    getThreadAudience(history, record.threadId),
+    origin.kind === 'worker'
+      ? getTurnMetadata(history, origin.lineage.turnId).catch(() => null)
+      : Promise.resolve(null),
+    origin.kind === 'worker'
+      ? (dependencies.readWorkerAdmission
+          ? dependencies.readWorkerAdmission(origin.lineage)
+          : findSchedulerAdmissionForTurnOffMain(dataRoot, {
+              workspaceId: origin.lineage.workspaceId,
+              threadId: origin.lineage.threadId,
+              turnId: origin.lineage.turnId,
+            })
+        ).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
   if (
-    !authorizeWorkspace(dependencies.coreDb, actor, record.workspaceId, {
-      policyOperation: 'workspace.configure',
-      mutating: true,
-    }) ||
-    !isResourcePolicyRequesterCurrent(dependencies, record)
+    !targetAudience ||
+    targetAudience.thread.visibility !== 'workspace' ||
+    workspaceIdForOwner(targetAudience.thread.owner) !== record.workspaceId
   ) {
     throw new PendingRequestCommandError(
       WORKSPACE_ACCESS_DENIED.code,
-      'Current Workspace Policy authority is required.',
-      403
-    );
-  }
-  const { change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
-  let thread: Thread;
-  try {
-    thread = dependencies.store.getThread(record.workspaceId, change.resource.id);
-  } catch (cause) {
-    throw new PendingRequestCommandError(
-      WORKSPACE_ACCESS_DENIED.code,
-      'The requested resource is unavailable.',
-      403,
-      { cause }
-    );
-  }
-  if (
-    thread.visibility !== 'workspace' ||
-    workspaceIdForOwner(thread.owner) !== record.workspaceId
-  ) {
-    throw new PendingRequestCommandError(
-      WORKSPACE_ACCESS_DENIED.code,
       'The requested resource is unavailable.',
       403
     );
   }
-  if (change.replacement) parseWorkspacePolicyDocument(record.workspaceId, change.replacement);
-  for (const statement of change.replacement?.statements ?? []) {
-    const subject = workspacePolicyRecipient(statement);
-    if (!subject) continue;
-    if (
-      !resolveWorkspaceMembershipRelation(
-        dependencies.coreDb,
-        record.workspaceId,
-        subject.userId
-      ) ||
-      (subject.kind === 'agent' &&
-        !dependencies.manager
-          .current()
-          .agentManifests.some((manifest) => manifest.id === subject.agentId))
-    ) {
-      throw new PendingRequestCommandError(
-        WORKSPACE_ACCESS_DENIED.code,
-        'A current allocation target is unavailable.',
-        403
-      );
+
+  const recipientUserIds =
+    change.replacement?.statements.flatMap((statement) => {
+      const subject = workspacePolicyRecipient(statement);
+      return subject ? [subject.userId] : [];
+    }) ?? [];
+
+  const involvedUserIds = [
+    ...new Set([
+      actor.userId,
+      record.responsibleUserId,
+      ...(origin.kind === 'public' ? [origin.actor.userId] : []),
+      ...recipientUserIds,
+    ]),
+  ];
+  const extraTokenIds = [
+    ...new Set([
+      ...(actor.tokenId ? [actor.tokenId] : []),
+      ...(actor.adminTokenId ? [actor.adminTokenId] : []),
+      ...(origin.kind === 'public' && origin.actor.tokenId ? [origin.actor.tokenId] : []),
+      ...(origin.kind === 'public' && origin.actor.adminTokenId ? [origin.actor.adminTokenId] : []),
+      ...(workerAdmission?.credentialRef?.kind === 'token'
+        ? [workerAdmission.credentialRef.id]
+        : []),
+      ...(workerAdmission?.serverAdminTokenId ? [workerAdmission.serverAdminTokenId] : []),
+    ]),
+  ];
+  const includeAdminTokensForUserIds = [
+    ...new Set([
+      actor.userId,
+      record.responsibleUserId,
+      ...(origin.kind === 'public' ? [origin.actor.userId] : []),
+    ]),
+  ];
+
+  await withWorkerWorkspaceMembership(
+    { dataRoot },
+    {
+      mode: 'workspace',
+      workspaceId: record.workspaceId,
+      actor,
+      memberUserIds: involvedUserIds,
+      extraUserIds: involvedUserIds,
+      ...(extraTokenIds.length > 0 ? { extraTokenIds } : {}),
+      includeAdminTokensForUserIds,
+    },
+    async () => {
+      if (!isAdministratorCredentialCurrent(dataRoot, actor)) {
+        throw new PendingRequestCommandError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'The deciding credential is no longer current.',
+          403
+        );
+      }
+      if (
+        !authorizeWorkspace({ dataRoot }, actor, record.workspaceId, {
+          policyOperation: 'workspace.configure',
+          mutating: true,
+        })
+      ) {
+        throw new PendingRequestCommandError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'Current Workspace Policy authority is required.',
+          403
+        );
+      }
+
+      const threadOwner = { dataRoot, runtimeConfig: manager };
+      let requesterCurrent = false;
+      if (raisingAudience) {
+        if (origin.kind === 'public') {
+          const originActor: Actor = {
+            kind: origin.actor.kind,
+            userId: origin.actor.userId,
+            ...(origin.actor.sessionId ? { sessionId: origin.actor.sessionId } : {}),
+            ...(origin.actor.tokenId ? { tokenId: origin.actor.tokenId } : {}),
+            ...(origin.actor.tokenScope ? { tokenScope: origin.actor.tokenScope } : {}),
+            ...(origin.actor.tokenWorkspaceIds
+              ? { tokenWorkspaceIds: origin.actor.tokenWorkspaceIds }
+              : {}),
+            ...(origin.actor.adminTokenId ? { adminTokenId: origin.actor.adminTokenId } : {}),
+          };
+          const verifyPublicOrigin = () =>
+            isAdministratorCredentialCurrent(dataRoot, originActor) &&
+            originActor.userId === record.responsibleUserId &&
+            authorizeWorkspace({ dataRoot }, originActor, record.workspaceId, {
+              policyOperation: 'workspace.read',
+              mutating: false,
+            }) !== null &&
+            mayUseThread(
+              threadOwner,
+              {
+                kind: 'public',
+                actor: originActor,
+              },
+              record.workspaceId,
+              raisingAudience,
+              'workspace.write'
+            );
+          const samePresentedCredential =
+            originActor.kind === actor.kind &&
+            originActor.userId === actor.userId &&
+            originActor.sessionId === actor.sessionId &&
+            originActor.tokenId === actor.tokenId &&
+            originActor.adminTokenId === actor.adminTokenId;
+          requesterCurrent = samePresentedCredential
+            ? verifyPublicOrigin()
+            : await withWorkerWorkspaceMembership(
+                { dataRoot },
+                {
+                  mode: 'workspace',
+                  workspaceId: record.workspaceId,
+                  actor: originActor,
+                  memberUserIds: [originActor.userId],
+                  extraUserIds: [originActor.userId],
+                  ...(originActor.tokenId || originActor.adminTokenId
+                    ? {
+                        extraTokenIds: [
+                          ...(originActor.tokenId ? [originActor.tokenId] : []),
+                          ...(originActor.adminTokenId ? [originActor.adminTokenId] : []),
+                        ],
+                      }
+                    : {}),
+                  includeAdminTokensForUserIds: [originActor.userId],
+                },
+                verifyPublicOrigin
+              );
+        } else if (workerTurn) {
+          const agentId = workerTurn.agentId ?? null;
+          const launchId = record.launchId ?? null;
+          requesterCurrent =
+            workspaceIdForOwner(workerTurn.owner) === record.workspaceId &&
+            workerTurn.threadId === record.threadId &&
+            workerTurn.id === record.raisingTurnId &&
+            agentId === record.agentId &&
+            launchId === origin.lineage.launchId &&
+            responsibleUserIdForActor(workerTurn.triggerActor) === record.responsibleUserId &&
+            Boolean(agentId) &&
+            Boolean(launchId) &&
+            mayUseThread(
+              threadOwner,
+              {
+                kind: 'worker',
+                actor: workerTurn.triggerActor,
+                lineage: origin.lineage,
+                requestId: record.requestId,
+                bindings: {},
+              },
+              record.workspaceId,
+              raisingAudience,
+              'workspace.write',
+              agentId ? { agentId } : null
+            ) &&
+            manager.current().agentManifests.some((agent) => agent.id === agentId) &&
+            currentWorkerLineageWorkspaceAuthority(
+              { dataRoot },
+              workerAdmission,
+              workerTurn.triggerActor,
+              'workspace.read',
+              true
+            ) !== null;
+        }
+      }
+
+      if (!requesterCurrent) {
+        throw new PendingRequestCommandError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'Current Workspace Policy authority is required.',
+          403
+        );
+      }
+
+      if (change.replacement) parseWorkspacePolicyDocument(record.workspaceId, change.replacement);
+      for (const statement of change.replacement?.statements ?? []) {
+        const subject = workspacePolicyRecipient(statement);
+        if (!subject) continue;
+        if (
+          !isActiveWorkspaceMemberInSnapshot(dataRoot, record.workspaceId, subject.userId) ||
+          (subject.kind === 'agent' &&
+            !manager.current().agentManifests.some((manifest) => manifest.id === subject.agentId))
+        ) {
+          throw new PendingRequestCommandError(
+            WORKSPACE_ACCESS_DENIED.code,
+            'A current allocation target is unavailable.',
+            403
+          );
+        }
+      }
+
+      const file = files.readFile(`workspaces/${record.workspaceId}/workspace.jsonc`);
+      if (file.file.revision !== change.expectedRevision) {
+        throw new PendingRequestCommandError(
+          'config_revision_conflict',
+          'Workspace configuration changed.',
+          409
+        );
+      }
     }
-  }
-  const file = dependencies.files.readFile(`workspaces/${record.workspaceId}/workspace.jsonc`);
-  if (file.file.revision !== change.expectedRevision) {
-    throw new PendingRequestCommandError(
-      'config_revision_conflict',
-      'Workspace configuration changed.',
-      409
-    );
-  }
+  );
 }
 
 /**
- * Applies one unused approved intent under distinct current confirmation.
- *
- * Claiming and settling a `pending_requests` command intent requires Gate's protected lifecycle
- * claim/finish operations from History. Until those operations land on the shared storage path,
- * refuse fail-closed rather than writing `pending_requests` outside the runner or returning false
- * success.
+ * Applies one unused approved Workspace resource Policy intent under distinct current confirmation
+ * via Gate's single at-most-once `runApprovedCommand` claim/finish lifecycle.
  */
 export async function applyResourcePolicyRequest(
-  _dependencies: ResourcePolicyRequestDependencies,
-  _input: {
+  dependencies: ResourcePolicyRequestDependencies,
+  input: {
     readonly requestId: string;
     readonly workspaceId: string;
     readonly threadId: string;
     readonly actor: Actor;
     readonly confirmation: string;
+    readonly recheckAdmission?: (() => Promise<void>) | undefined;
   }
-): Promise<{
-  readonly saved: Awaited<ReturnType<ResourcePolicyRequestDependencies['files']['updateFile']>>;
-  readonly reload: Awaited<ReturnType<ResourcePolicyRequestDependencies['manager']['reload']>>;
-}> {
-  throw new PendingRequestCommandError(
-    'resource_policy_unavailable',
-    'Resource Policy approval claim/finish operation is not wired on Gate yet.',
-    503
+): Promise<AppliedResourcePolicyChange> {
+  if (input.confirmation !== 'APPLY WORKSPACE RESOURCE POLICY') {
+    throw new PendingRequestCommandError(
+      'resource_policy_confirmation_required',
+      'An unused approval and distinct confirmation are required.',
+      409
+    );
+  }
+  const { dataRoot, manager, files } = dependencies;
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const prior = await getGate(dataRoot, target, input.requestId, {
+    actorId: input.actor.userId,
+    actorAuthority: {
+      isDeploymentAdministrator: false,
+      policyPermits: true,
+      policyVersionId: 'resource-policy',
+    },
+  });
+  if (!prior || prior.workspaceId !== input.workspaceId || prior.threadId !== input.threadId) {
+    throw new PendingRequestCommandError(
+      'pending_request_not_found',
+      'Pending request not found.',
+      404
+    );
+  }
+
+  const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
+  const outcome = await runApprovedCommand(
+    history,
+    { requestId: input.requestId, operation: 'workspace.resource-access-change' },
+    async (claimedRequest, effect) => {
+      if (claimedRequest.threadId !== input.threadId) {
+        throw new PendingRequestCommandError(
+          'pending_request_not_found',
+          'Pending request not found.',
+          404
+        );
+      }
+      const decidingActor = parseDecidingActorFromGate(claimedRequest);
+      await checkResourcePolicyCommandIntentAsync(dependencies, claimedRequest, input.actor);
+      await checkResourcePolicyCommandIntentAsync(dependencies, claimedRequest, decidingActor);
+      await input.recheckAdmission?.();
+
+      const { change } = ResourcePolicyRequestIntentSchema.parse(claimedRequest.governedIntent);
+      const id = `workspaces/${claimedRequest.workspaceId}/workspace.jsonc`;
+      const file = files.readFile(id);
+      if (file.file.revision !== change.expectedRevision) {
+        throw new PendingRequestCommandError(
+          'config_revision_conflict',
+          'Workspace configuration changed.',
+          409
+        );
+      }
+      const config = WorkspaceConfigSchema.parse(parse(file.content));
+      const current = parseWorkspacePolicyDocument(
+        claimedRequest.workspaceId,
+        config.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
+      );
+      const statements = current.statements.filter(
+        (statement) =>
+          !statement.scope.resources.some(
+            (resource) =>
+              resource.kind === 'container' &&
+              resource.container.kind === 'thread' &&
+              resource.container.id === change.resource.id
+          )
+      );
+      const authoredAt = new Date().toISOString();
+      for (const statement of change.replacement?.statements ?? []) {
+        statements.push({
+          ...statement,
+          author: { kind: 'human', id: input.actor.userId },
+          authority: { kind: 'human', userId: input.actor.userId },
+          authoredAt,
+        });
+      }
+      const document = parseWorkspacePolicyDocument(claimedRequest.workspaceId, {
+        schemaVersion: 1,
+        statements,
+      });
+      let content = applyEdits(
+        file.content,
+        modify(file.content, ['workspace', 'policy', 'mediation'], document, {})
+      );
+      const requiredFeatures = [
+        ...new Set([...(config.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
+      ];
+      content = applyEdits(content, modify(content, ['requiredFeatures'], requiredFeatures, {}));
+      WorkspaceConfigSchema.parse(parse(content));
+
+      const applied = await effect(async () => {
+        const saved = await files.updateFile({
+          id,
+          kind: 'workspace',
+          content,
+          expectedRevision: change.expectedRevision,
+        });
+        const reload = await manager.reload({ dryRun: false, mode: 'safe' });
+        return { saved, reload };
+      });
+      return {
+        savedRevision: applied.saved.file.revision,
+        reloadStatus: applied.reload.status,
+      };
+    }
   );
+
+  return {
+    approvalRequestId: input.requestId,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+    savedRevision: outcome.savedRevision,
+    reloadStatus: outcome.reloadStatus,
+  };
 }
 
-// Keep WorkspaceConfigSchema referenced for schema validation once Gate claim/finish lands.
 export type ResourcePolicyWorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;

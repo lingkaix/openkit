@@ -525,13 +525,6 @@ export async function checkVaultGrantCommandIntentAsync(
     },
     async () => {
       reviewerAuthorityWithReference(owner, record, actor, reference);
-      if (
-        origin.kind === 'public' &&
-        origin.actor.kind === 'session' &&
-        origin.actor.adminTokenId
-      ) {
-        administrator(owner, origin.actor as Actor);
-      }
 
       const history = workspaceHistory(dataRoot, record.workspaceId, CORE_CALLER);
       const audience = await getThreadAudience(history, record.threadId);
@@ -559,19 +552,55 @@ export async function checkVaultGrantCommandIntentAsync(
           ? ((await dependencies.readWorkerAdmission?.(origin.lineage)) ?? null)
           : null;
 
-      const authorized =
-        origin.kind === 'public'
-          ? authorizeWorkspace(owner, origin.actor as Actor, record.workspaceId, {
-              policyOperation: 'workspace.write',
-              mutating: true,
-            })
-          : currentWorkerLineageWorkspaceAuthority(
+      let authorized: unknown;
+      if (origin.kind === 'public') {
+        const originActor = origin.actor as Actor;
+        const verifyPublicOrigin = () => {
+          if (originActor.kind === 'session' && originActor.adminTokenId) {
+            administrator(owner, originActor);
+          }
+          return authorizeWorkspace(owner, originActor, record.workspaceId, {
+            policyOperation: 'workspace.write',
+            mutating: true,
+          });
+        };
+        const samePresentedCredential =
+          originActor.kind === actor.kind &&
+          originActor.userId === actor.userId &&
+          originActor.sessionId === actor.sessionId &&
+          originActor.tokenId === actor.tokenId &&
+          originActor.adminTokenId === actor.adminTokenId;
+        authorized = samePresentedCredential
+          ? verifyPublicOrigin()
+          : await withWorkerWorkspaceMembership(
               owner,
-              workerAdmission,
-              origin.actor as ActorRef,
-              'workspace.write',
-              true
+              {
+                mode: 'workspace',
+                workspaceId: record.workspaceId,
+                actor: originActor,
+                memberUserIds: [originActor.userId],
+                extraUserIds: [originActor.userId],
+                ...(originActor.tokenId || originActor.adminTokenId
+                  ? {
+                      extraTokenIds: [
+                        ...(originActor.tokenId ? [originActor.tokenId] : []),
+                        ...(originActor.adminTokenId ? [originActor.adminTokenId] : []),
+                      ],
+                    }
+                  : {}),
+                includeAdminTokensForUserIds: [originActor.userId],
+              },
+              verifyPublicOrigin
             );
+      } else {
+        authorized = currentWorkerLineageWorkspaceAuthority(
+          owner,
+          workerAdmission,
+          origin.actor as ActorRef,
+          'workspace.write',
+          true
+        );
+      }
 
       const isPublicAdmin =
         origin.kind === 'public' &&
@@ -782,6 +811,36 @@ function failure(error: unknown): never {
     409,
     { cause: error }
   );
+}
+
+function parseDecidingActorFromGate(record: PendingRequestRecord): Actor {
+  const decidingUserId = record.decidingActorId;
+  const raw = record.decidingActorContext;
+  if (!decidingUserId || !raw || typeof raw !== 'object') {
+    throw new PendingRequestCommandError(
+      'recovery_required',
+      'The deciding credential cannot be verified.',
+      409
+    );
+  }
+  const candidate = {
+    userId: raw.userId,
+    kind: raw.kind,
+    ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+    ...(raw.tokenId !== undefined ? { tokenId: raw.tokenId } : {}),
+    ...(raw.tokenScope !== undefined ? { tokenScope: raw.tokenScope } : {}),
+    ...(raw.tokenWorkspaceIds !== undefined ? { tokenWorkspaceIds: raw.tokenWorkspaceIds } : {}),
+    ...(raw.adminTokenId !== undefined ? { adminTokenId: raw.adminTokenId } : {}),
+  };
+  const parsed = ActorSchema.safeParse(candidate);
+  if (!parsed.success || parsed.data.userId !== decidingUserId) {
+    throw new PendingRequestCommandError(
+      'recovery_required',
+      'The deciding credential cannot be verified.',
+      409
+    );
+  }
+  return parsed.data as Actor;
 }
 
 /** Joins the bounded request and issue commands onto the off-Main Gate, History, and Vault owners. */
@@ -1113,47 +1172,10 @@ export function createVaultGrantRequestImplementations(
           history,
           { requestId: input.approvalRequestId, operation: 'vault.grant-issue' },
           async (claimedRequest, effect) => {
-            const decidingUserId =
-              claimedRequest.decidingActorId ??
-              (typeof claimedRequest.decidingActorContext?.userId === 'string'
-                ? claimedRequest.decidingActorContext.userId
-                : null);
-            if (!decidingUserId || !UserIdSchema.safeParse(decidingUserId).success) {
-              throw new PendingRequestCommandError(
-                'recovery_required',
-                'The deciding authority context cannot be verified.',
-                409
-              );
-            }
-            const parsedDecidingActor = ActorSchema.safeParse(claimedRequest.decidingActorContext);
+            const decidingActor = parseDecidingActorFromGate(claimedRequest);
             const claimedIntent = IntentSchema.parse(claimedRequest.governedIntent);
             const { terms } = claimedIntent;
-            if (parsedDecidingActor.success) {
-              await checkVaultGrantCommandIntentAsync(
-                dependencies,
-                claimedRequest,
-                parsedDecidingActor.data as Actor
-              );
-            } else if (decidingUserId !== actor.userId) {
-              // Gate currently records { userId, isDeploymentAdministrator, ... } rather than the
-              // deciding credential; recheck that the deciding user remains active and authorized.
-              const deciderRef = await findVaultReferenceOffMain(dataRoot, terms.referenceId);
-              await withWorkerWorkspaceMembership(
-                owner,
-                {
-                  mode: 'workspace',
-                  workspaceId: claimedRequest.workspaceId,
-                  actor,
-                  memberUserIds: [decidingUserId, actor.userId],
-                  extraUserIds: [decidingUserId, actor.userId],
-                  includeAdminTokensForUserIds: [decidingUserId],
-                },
-                async () => {
-                  const deciderActor: Actor = { kind: 'session', userId: decidingUserId };
-                  reviewerAuthorityWithReference(owner, claimedRequest, deciderActor, deciderRef);
-                }
-              );
-            }
+            await checkVaultGrantCommandIntentAsync(dependencies, claimedRequest, decidingActor);
             await checkVaultGrantCommandIntentAsync(dependencies, claimedRequest, actor);
             await context.recheckAdmission?.();
 
@@ -1165,7 +1187,7 @@ export function createVaultGrantRequestImplementations(
                 threadId: claimedRequest.threadId,
                 turnId: claimedRequest.raisingTurnId,
                 requesterId: claimedRequest.responsibleUserId,
-                decidingActorId: decidingUserId,
+                decidingActorId: decidingActor.userId,
               },
               context,
               () => currentReferenceOffMain(dependencies, input.workspaceId, terms),
