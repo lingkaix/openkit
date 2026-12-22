@@ -25,6 +25,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
+import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
 import {
   mayReadThreadRecord,
   readActiveMemberRevision,
@@ -55,8 +56,8 @@ import {
   endTurnEffects,
   isEndedTurn,
   itemEffects,
+  type PlainThreadFacts,
   startTurn,
-  type ThreadFacts,
   type TurnEnding,
   type TurnFacts,
   updateThread,
@@ -171,6 +172,7 @@ interface CreateAutomationTurnInput extends HistoryWriteRequest {
   readonly agentId: string;
   readonly agentProfileId: string | null;
   readonly reasoningEffort?: z.infer<typeof ReasoningEffortSchema> | undefined;
+  readonly captureCoverage: z.infer<typeof StoredCaptureCoverageV1Schema>;
 }
 
 const CommittedAutomationOccurrenceSchema = z
@@ -308,11 +310,15 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   threadUpdate: {
     ...shared,
     op: 'history.thread.update',
-    validateInput: (payload: unknown) => ({
-      ...parseWriteRequest(payload, ['threadId', 'facts']),
-      threadId: text(payload, 'threadId'),
-      facts: (payload as { facts: ThreadFacts }).facts,
-    }),
+    validateInput: (payload: unknown) => {
+      const { facts } = payload as { readonly facts?: PlainThreadFacts };
+      onlyFields(facts, ['name', 'updatedAt']);
+      return {
+        ...parseWriteRequest(payload, ['threadId', 'facts']),
+        threadId: text(payload, 'threadId'),
+        facts: facts ?? {},
+      };
+    },
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as Thread,
     answer: {
@@ -321,7 +327,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     handler: (
       ctx: StorageWriteContext,
-      input: HistoryWriteRequest & { readonly threadId: string; readonly facts: ThreadFacts }
+      input: HistoryWriteRequest & { readonly threadId: string; readonly facts: PlainThreadFacts }
     ): Thread =>
       updateThread(
         writerOf(ctx, input),
@@ -412,6 +418,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         'agentId',
         'agentProfileId',
         'reasoningEffort',
+        'captureCoverage',
       ]);
       if (base.owner.kind !== 'workspace') {
         refuse('invalid_request', 'workspace-owner');
@@ -446,6 +453,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         triggerActor,
         agentId: text(payload, 'agentId'),
         agentProfileId,
+        captureCoverage: parsed('captureCoverage', () =>
+          StoredCaptureCoverageV1Schema.parse(raw.captureCoverage)
+        ),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       };
     },
@@ -530,7 +540,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         },
         preview: occurrence.snapshot.prompt.slice(0, 120),
         start: false,
-        captureCoverage: null,
+        captureCoverage: input.captureCoverage,
       });
     },
   },

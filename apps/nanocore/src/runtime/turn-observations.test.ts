@@ -29,7 +29,7 @@ const as = (caller: StorageCaller) =>
   workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
 
 /** A running Turn in a private Thread, admitted with this capture setting. */
-async function runningTurn(value: 'on' | 'off' = 'on') {
+async function runningTurn(value: 'on' | 'off' | 'unknown' = 'on') {
   const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
   const thread = await createThread(as(OWNER), {
     id: allocateEntityId('th'),
@@ -57,7 +57,7 @@ async function runningTurn(value: 'on' | 'off' = 'on') {
     },
     preview: 'Do it',
     start: true,
-    captureCoverage: { scope: 'server', value },
+    ...(value === 'unknown' ? {} : { captureCoverage: { scope: 'server', value } }),
   });
   return turn;
 }
@@ -166,6 +166,35 @@ it('keeps what arrived of a response that broke off', async () => {
   const last = (await stored(turn.id)).at(-1);
   expect(last).toMatchObject({ event: 'interrupted', content: { state: 'kept' } });
   expect(JSON.parse(last!.text!).content).toEqual([{ type: 'text', text: 'On Fri' }]);
+});
+
+it('keeps what was received when the provider ends with an error that leaves it out', async () => {
+  // A-STO-92, A-STO-94
+  const turn = await runningTurn();
+  const call = capture(turn);
+  await call.request(REQUEST);
+  await call.event({ type: 'text_delta', contentIndex: 0, delta: 'On Fri' });
+  await call.event({ type: 'error', message: { type: 'message', content: [] } });
+  const last = (await stored(turn.id)).at(-1);
+  expect(last).toMatchObject({ event: 'error', content: { state: 'kept' } });
+  expect(JSON.parse(last!.text!).content).toEqual([{ type: 'text', text: 'On Fri' }]);
+
+  const next = capture(turn);
+  await next.request(REQUEST);
+  await next.event({ type: 'text_delta', contentIndex: 0, delta: 'On Fri' });
+  await next.event({ type: 'error', message: { content: [{ type: 'text', text: 'On Friday' }] } });
+  const whole = JSON.parse((await stored(turn.id)).at(-1)!.text!);
+  expect(whole.content).toEqual([{ type: 'text', text: 'On Friday' }]);
+});
+
+it('says that the capture setting is not known when the Turn does not have one', async () => {
+  // A-STO-92
+  const turn = await runningTurn('unknown');
+  await capture(turn).request(REQUEST);
+  expect((await stored(turn.id))[0]).toMatchObject({
+    content: { state: 'unavailable', reason: 'setting-unknown' },
+    text: undefined,
+  });
 });
 
 it('keeps no content when capture is off, and never a credential', async () => {

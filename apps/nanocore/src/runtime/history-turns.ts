@@ -54,6 +54,12 @@ export type TurnFacts = Partial<
 /** Thread facts that may change. Identity, owner and origin never do. */
 export type ThreadFacts = Partial<Omit<Thread, 'id' | 'owner' | 'createdAt' | 'entryPath'>>;
 
+/**
+ * Thread facts that change on their own. Whether a Thread takes work is not one of them: closing it
+ * also closes its requests, which only its command does.
+ */
+export type PlainThreadFacts = Pick<ThreadFacts, 'name' | 'updatedAt'>;
+
 /** How a Turn ends. */
 export interface TurnEnding {
   readonly outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted';

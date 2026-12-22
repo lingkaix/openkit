@@ -24,7 +24,7 @@ export const StoredWorkOwnerV1Schema = z.discriminatedUnion('kind', [
 // These payloads fix retained v1 meaning. Current wire objects project from admitted records; they do not select stored fields or vocabularies. Native I/O checks the marker before decoding.
 const Sha256DigestV1Schema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
-const StoredCaptureCoverageV1Schema = z
+export const StoredCaptureCoverageV1Schema = z
   .object({
     scope: z.enum(['server', 'workspace', 'task']),
     value: z.enum(['off', 'on']),

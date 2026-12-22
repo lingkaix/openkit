@@ -322,6 +322,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       CORE_CALLER
     );
     const createdTurn = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
       queueEntryId: first.queueEntryId,
       generation: first.generation,
       turnId: first.turnId,
@@ -829,6 +830,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
 
     // Real Core Turn creation + settle accepted, then user caller STILL refused on settled outcome replay!
     await createAutomationTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+      captureCoverage: { scope: 'server', value: 'on' },
       queueEntryId: slot!.queueEntryId,
       generation: slot!.generation,
       turnId: slot!.turnId,
@@ -1035,6 +1037,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(fakeQueued.status).toBe('queued');
     await expect(
       createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
         queueEntryId: fakeQueued.queueEntryId,
         generation: 1,
         turnId: fakeAutoTurn,
@@ -1078,6 +1081,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     // Simulate process restart before Turn creation.
     await shutdownAllCoreStorageClients();
     const recoveredTurn = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
       queueEntryId: slot1!.queueEntryId,
       generation: slot1!.generation,
       turnId: slot1!.turnId,
@@ -1091,6 +1095,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(recoveredTurn.triggerActor).toEqual(slot1!.snapshot.actor);
     // Idempotent repeat returns the exact same Turn.
     const repeatTurn = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
       queueEntryId: slot1!.queueEntryId,
       generation: slot1!.generation,
       turnId: slot1!.turnId,
@@ -1140,6 +1145,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     // Turn creation fails closed inside the deciding Workspace transaction when A is removed.
     await expect(
       createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
         queueEntryId: slot2!.queueEntryId,
         generation: slot2!.generation,
         turnId: slot2!.turnId,

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { deriveEntityId } from '@openkit/protocol';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
+import { captureCoverageOf } from '../config/runtime-config.js';
 import {
   type AutomationStore,
   scheduledHistoryPublicationIssue,
@@ -291,6 +292,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
           triggerActor: actor,
           agentId: entry.requestedAgentId,
           agentProfileId: entry.profileRef,
+          captureCoverage: captureCoverageOf(input.snapshot, workspaceId),
           requestId,
           ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
         });

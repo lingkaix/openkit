@@ -16,7 +16,11 @@ import {
 } from '../agents/setup-resolver.js';
 import type { Actor } from '../auth/identity.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { type RuntimeConfigSnapshot, resolveDefaultAgentId } from '../config/runtime-config.js';
+import {
+  captureCoverageOf,
+  type RuntimeConfigSnapshot,
+  resolveDefaultAgentId,
+} from '../config/runtime-config.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
 import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -537,6 +541,7 @@ export async function startProductTurn(input: StartProductTurnInput) {
                 triggerActor: canonicalTriggerActor,
                 agentId: requestedAgentId,
                 agentProfileId: input.input.profileId ?? null,
+                captureCoverage: captureCoverageOf(input.snapshot, input.input.workspaceId),
                 requestId: input.input.requestId,
                 ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
               }

@@ -2,7 +2,7 @@ import type { ActorRef, Item, ReasoningEffort, Thread, Turn } from '@openkit/pro
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
-import type { ThreadFacts, TurnEnding, TurnFacts } from './history-turns.js';
+import type { PlainThreadFacts, TurnEnding, TurnFacts } from './history-turns.js';
 import { historyWriteOperations } from './history-write-operations.js';
 import { type HistoryScope, historyTarget } from './work-history.js';
 
@@ -39,7 +39,7 @@ export async function createThread(scope: HistoryScope, thread: Thread): Promise
 export async function updateThread(
   scope: HistoryScope,
   threadId: string,
-  facts: ThreadFacts
+  facts: PlainThreadFacts
 ): Promise<Thread> {
   const { client, target, request, options } = await writer(scope);
   const input = { ...request, threadId, facts };
@@ -53,6 +53,7 @@ export interface NewTurn {
   readonly preview: string;
   /** Run at once. Leave it out when a scheduler hands the Turn to a worker. */
   readonly start?: boolean | undefined;
+  /** The capture setting at admission. A Turn without it says that the setting is not known. */
   readonly captureCoverage?: TurnRow['stored']['captureCoverage'];
   /** Request that caused the write; the Turn's events carry it. */
   readonly requestId?: string | null | undefined;
@@ -86,6 +87,8 @@ export interface NewAutomationTurn {
   readonly agentId: string;
   readonly agentProfileId: string | null;
   readonly reasoningEffort?: ReasoningEffort | undefined;
+  /** The capture setting that applies to the Workspace at admission. */
+  readonly captureCoverage: NonNullable<TurnRow['stored']['captureCoverage']>;
   readonly requestId?: string | null | undefined;
 }
 
@@ -111,6 +114,7 @@ export async function createAutomationTurn(
       triggerActor: input.triggerActor,
       agentId: input.agentId,
       agentProfileId: input.agentProfileId,
+      captureCoverage: input.captureCoverage,
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
     },
     options

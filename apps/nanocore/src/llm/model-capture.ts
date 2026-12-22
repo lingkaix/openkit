@@ -98,7 +98,12 @@ type Content =
   | { readonly state: 'off' | 'kept'; readonly body?: string }
   | {
       readonly state: 'unavailable';
-      readonly reason: 'credential-excluded' | 'limit-exceeded' | 'capture-failed';
+      readonly reason:
+        | 'credential-excluded'
+        | 'limit-exceeded'
+        | 'capture-failed'
+        /** The Turn does not say which capture setting it was admitted with. */
+        | 'setting-unknown';
     };
 
 /**
@@ -114,7 +119,7 @@ export class ModelCapture {
   private readonly partial = new Map<string, string[]>();
   private partialBytes = 0;
   private reportedModel: string | undefined;
-  private content = false;
+  private setting: 'on' | 'off' | 'unknown' = 'unknown';
 
   public constructor(
     private readonly context: ModelCaptureContext,
@@ -154,7 +159,7 @@ export class ModelCapture {
     if (containsExcludedCredential(configuration, this.secrets)) throw new ModelCaptureError();
     try {
       const coverage = await getTurnCaptureCoverage(this.history, this.context.turnId);
-      this.content = coverage?.value === 'on';
+      this.setting = coverage?.value ?? 'unknown';
     } catch (error) {
       throw new ModelCaptureError({ cause: error });
     }
@@ -176,7 +181,7 @@ export class ModelCapture {
     if (typeof event.reportedModel === 'string') this.reportedModel = event.reportedModel;
     if (typeof event.delta === 'string') {
       this.partialBytes += Buffer.byteLength(event.delta);
-      if (!this.content || this.partialBytes > CONTENT_LIMIT_BYTES) {
+      if (this.setting !== 'on' || this.partialBytes > CONTENT_LIMIT_BYTES) {
         this.partial.clear();
         return;
       }
@@ -191,15 +196,9 @@ export class ModelCapture {
       'response',
       event.type,
       () => {
-        if (event.message !== undefined) return event.message;
+        if (event.type === 'done' && event.message !== undefined) return event.message;
         if (this.partialBytes > CONTENT_LIMIT_BYTES) throw new ContentTooLargeError();
-        return {
-          type: 'partial',
-          content: [...this.partial].map(([key, parts]) => ({
-            type: key.startsWith('text_') ? 'text' : 'toolCall',
-            text: parts.join(''),
-          })),
-        };
+        return this.observed(event.message);
       },
       this.reportedModel ? { reportedModel: this.reportedModel } : {}
     );
@@ -210,6 +209,25 @@ export class ModelCapture {
       // The request stays without a response, which is how this gap shows.
       console.warn('A model response could not be kept with its Turn.', error);
     }
+  }
+
+  /**
+   * What was received before the response stopped. The provider's last message counts first, and
+   * every received part that it leaves out is added, so that nothing seen is lost.
+   */
+  private observed(message: unknown): Record<string, unknown> {
+    const last = record(message);
+    const kept: readonly unknown[] = Array.isArray(last.content) ? last.content : [];
+    const missing = [...this.partial].flatMap(([key, parts]) => {
+      const index = Number(key.slice(key.indexOf(':') + 1));
+      const type = key.startsWith('text_') ? 'text' : 'toolCall';
+      const text = parts.join('');
+      const part = record(kept[index]);
+      const covered =
+        part.type === type && (type === 'toolCall' || String(part.text ?? '').startsWith(text));
+      return covered ? [] : [{ type, text }];
+    });
+    return { type: 'partial', ...last, content: [...kept, ...missing] };
   }
 
   private observation(
@@ -245,7 +263,8 @@ export class ModelCapture {
 
   /** Decides whether the content is kept, or what is said in its place. */
   private admit(content: () => unknown): Content {
-    if (!this.content) return { state: 'off' };
+    if (this.setting === 'off') return { state: 'off' };
+    if (this.setting === 'unknown') return { state: 'unavailable', reason: 'setting-unknown' };
     try {
       const admitted = content();
       if (containsExcludedCredential(admitted, this.secrets)) {
