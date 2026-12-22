@@ -13,7 +13,7 @@ export function createSecretCheck(secrets: readonly string[]): (chunk: Buffer) =
     if (values.some((value) => value.byteLength > 0 && bytes.includes(value)))
       throw new OperationError(
         'invalid_request',
-        'The file or its description contains a credential of this Worker. Remove it and submit again.',
+        'The file or the arguments of this call contain a credential of this Worker. Remove it and call again.',
         400
       );
     rest = bytes.subarray(Math.max(0, bytes.byteLength - overlap));

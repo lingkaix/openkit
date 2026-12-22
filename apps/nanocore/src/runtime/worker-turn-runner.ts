@@ -151,6 +151,7 @@ export interface WorkerTurnRunner {
   }): Promise<void>;
   /** Copies one file that a running Worker finished, or answers null when it does not exist. */
   readonly captureFile: WorkerToolPorts['captureFile'];
+  readonly secretsOf: WorkerToolPorts['secretsOf'];
   steer(input: {
     readonly turnId: string;
     readonly input: string;
@@ -2190,6 +2191,8 @@ export function createWorkerTurnRunner(deps: {
   return {
     turnExecution,
     beginAutomationTurn,
+
+    secretsOf: (turnId) => activeRuns.get(turnId)?.secrets ?? [],
 
     async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
       const run = activeRuns.get(turnId);

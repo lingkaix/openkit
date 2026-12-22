@@ -82,6 +82,19 @@ const AskInput = z.strictObject({
   prompt: z.string().min(1),
   questions: z.array(UserInputQuestionSchema).min(1),
 });
+const ApprovalInput = z.strictObject({
+  ...workerTurnShape,
+  requestItemId: z.string().min(1),
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  responsibleUserId: UserIdSchema,
+  serverId: z.string().min(1),
+  catalogRevision: z.string().min(1),
+  toolName: z.string().min(1),
+  canonicalArgumentsJson: z.string().min(2),
+  argumentsDigest: z.string().min(1),
+});
+type Approval = z.output<typeof ApprovalInput>;
 type Submit = z.output<typeof SubmitInput>;
 type Submitted = z.output<typeof SubmittedInput>;
 type Ask = z.output<typeof AskInput>;
@@ -149,6 +162,30 @@ function isAsked(tx: StorageReadTx, input: Ask): boolean {
   return true;
 }
 
+/**
+ * The request that already holds this exact call: the one that the same call raised before, or one
+ * that still waits for a person. An approved or refused call does not decide about a later one.
+ */
+function heldApproval(tx: StorageReadTx, input: Approval): string | null {
+  const isSameCall = (gate: StoredGateRow) =>
+    gate.server_id === input.serverId &&
+    gate.catalog_revision === input.catalogRevision &&
+    gate.tool_name === input.toolName &&
+    gate.arguments_digest === input.argumentsDigest &&
+    gate.agent_id === input.agentId &&
+    gate.responsible_user_id === input.responsibleUserId;
+  const gates = tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE request_id = ? OR (thread_id = ? AND state = 'pending' AND server_id IS NOT NULL)
+     ORDER BY request_id`,
+    input.requestId,
+    input.threadId
+  );
+  const raised = gates.find(({ request_id }) => request_id === input.requestId);
+  if (raised && !isSameCall(raised)) refuse('idempotency_key_conflict', 'approval-request');
+  return (raised ?? gates.find(isSameCall))?.request_id ?? null;
+}
+
 export const workerToolOperations = defineOwnerStorageOperations('History', {
   /** Answers a repeat before the file is read again, because it can have changed since. */
   submitted: {
@@ -214,6 +251,63 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
         record: { artifact, version: { actor: turn.triggerActor, threadId, turnId } },
         agentId: input.agentId,
         proposal: null,
+      });
+      return null;
+    },
+  },
+  /** Finds the request that holds one call which a person has to approve. */
+  heldApproval: {
+    ...shared,
+    kind: 'read',
+    op: 'history.worker-tool.held-approval',
+    validateInput: (payload: unknown) => parseArtifactInput(ApprovalInput, payload),
+    validateOutput: (value: unknown) => value as string | null,
+    handler: (ctx: StorageReadContext, input: Approval) => heldApproval(ctx.tx, input),
+  },
+  /** Asks a person to approve one exact call of a Tool. Nothing of the call happens before. */
+  requestApproval: {
+    ...shared,
+    kind: 'write',
+    op: 'history.worker-tool.request-approval',
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx: StorageReadContext, input: Approval): LifecycleEffect[] =>
+      heldApproval(ctx.tx, input) ? [] : gateCreationEffects({ ...input, blocking: false }),
+    validateInput: (payload: unknown) => parseArtifactInput(ApprovalInput, payload),
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' as const },
+    handler: (ctx: StorageWriteContext, input: Approval): null => {
+      const { revision } = requireRunningTurn(ctx.tx, input);
+      if (heldApproval(ctx.tx, input)) return null;
+      const { workspaceId, threadId, toolName } = input;
+      createGateInTx(ctx, {
+        requestId: input.requestId,
+        workspaceId,
+        threadId,
+        raisingTurnId: input.turnId,
+        requestItemId: input.requestItemId,
+        kind: 'approval',
+        requesterKind: 'worker',
+        responsibleUserId: input.responsibleUserId,
+        expectedGeneration: ctx.generation ?? refuse('recovery_required', 'workspace-generation'),
+        expectedTurnRevision: revision,
+        blocking: false,
+        agentId: input.agentId,
+        launchId: input.launchId,
+        approval: {
+          kind: 'permission',
+          title: `Allow one use of ${toolName}`,
+          description: `The Agent asks to use the Tool ${toolName} once, with exactly the arguments of this request.`,
+        },
+        call: {
+          serverId: input.serverId,
+          catalogRevision: input.catalogRevision,
+          toolName,
+          canonicalArgumentsJson: input.canonicalArgumentsJson,
+          argumentsDigest: input.argumentsDigest,
+          // The id of the frozen package. The approved call runs with this package.
+          packageDigest: input.packageSnapshotId,
+        },
       });
       return null;
     },

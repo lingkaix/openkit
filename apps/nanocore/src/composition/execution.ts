@@ -14,6 +14,7 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import type { CapturedCall } from '../runtime/approved-commands.js';
 import {
   type AutomationSelectionOutcome,
   runAutomationScanOnce,
@@ -55,6 +56,8 @@ import type { HostsCoreModule } from './hosts.js';
 export interface ExecutionCoreModule extends CoreModule {
   readonly automationStore: AutomationStore;
   /** Reads Execution-owned Turn facts (`contextPackageDigest` and `preparation`) for `turn.read`. */
+  /** Runs a call of a Worker that a person approved. */
+  readonly capturedCall: CapturedCall;
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
@@ -233,6 +236,7 @@ export function createExecutionModule(
     gateway: workerHarnessBroker.gateway,
     readWorkerAdmission,
     captureFile: turnRunner.captureFile,
+    secretsOf: turnRunner.secretsOf,
   });
 
   const resolveAutomationSelection = async (
@@ -386,6 +390,7 @@ export function createExecutionModule(
     owner: 'Execution',
     automationStore,
     readTurnFacts,
+    capturedCall: workerTools.capturedCall,
     turnExecution: turnRunner.turnExecution,
     steerWorkerTurn: turnRunner.steer,
     selfAuthenticatedRoutes: (app) => {

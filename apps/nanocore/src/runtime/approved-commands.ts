@@ -318,6 +318,30 @@ async function finishCommand(
   });
 }
 
+/** Runs the exact call that an Agent asked for. It answers what became of it, and never throws. */
+export type CapturedCall = (request: GateRecord) => Promise<CommandOutcome>;
+
+/**
+ * Runs the call that a person just approved, and records what became of it.
+ *
+ * The approval claimed the call in its own write, so only the command that made this write may come
+ * here. After a crash the next start records the call as unknown.
+ */
+export async function runCapturedCall(
+  dataRoot: string,
+  request: GateRecord,
+  run: CapturedCall
+): Promise<void> {
+  const { workspaceId, requestId } = request;
+  const outcome = await run(request);
+  try {
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    await finishCommand(dataRoot, target, { workspaceId, requestId, outcome });
+  } catch (error) {
+    console.warn('The outcome of an approved call could not be recorded.', error);
+  }
+}
+
 /** Whether the storage worker proved that a failed write left no change. */
 function changedNothing(error: unknown): boolean {
   return (

@@ -121,9 +121,9 @@ export class WorkerTurn {
     return this.#credentials.capability;
   }
 
-  /** Calls one tool of OpenKit, as the agent inside the Sandbox does. */
-  tool(server: string, name: string, input: Json) {
-    return this.#mcp(server, 'tools/call', { name, arguments: input });
+  /** Calls one tool of OpenKit, as the agent inside the Sandbox does. The same `id` repeats a call. */
+  tool(server: string, name: string, input: Json, id?: string | number) {
+    return this.#mcp(server, 'tools/call', { name, arguments: input }, id);
   }
 
   /** Lists the tools that OpenKit offers to this Worker. */
@@ -131,10 +131,10 @@ export class WorkerTurn {
     return this.#mcp(server, 'tools/list', {});
   }
 
-  #mcp(server: string, method: string, params: Json) {
+  #mcp(server: string, method: string, params: Json, id: string | number = randomUUID()) {
     return this.#post(
       `/capabilities/mcp/${server}`,
-      { jsonrpc: '2.0', id: randomUUID(), method, params },
+      { jsonrpc: '2.0', id, method, params },
       {
         accept: 'application/json, text/event-stream',
         authorization: `Bearer ${this.#credentials.capability}`,

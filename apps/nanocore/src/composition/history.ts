@@ -16,7 +16,7 @@ import {
   type EvaluateGateActorAuthority,
   passesCommandIntentCheck,
 } from '../pending-request-operations.js';
-import { settleInterruptedCommands } from '../runtime/approved-commands.js';
+import { type CapturedCall, settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
 import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
 import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
@@ -44,7 +44,8 @@ export function authorityOf({
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
 export function createHistoryModule(
   services: CoreServices,
-  readTurnExecutionFacts: ReadTurnExecutionFacts
+  readTurnExecutionFacts: ReadTurnExecutionFacts,
+  capturedCall: CapturedCall
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -112,6 +113,7 @@ export function createHistoryModule(
         resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),
         evaluateActorAuthority: evaluate,
         checkCommandIntent,
+        capturedCall,
       }),
     },
     attention,

@@ -98,9 +98,7 @@ export async function readWorkerInput(
  * them: the Worker reports it with `input.consumed` when it processes this text.
  */
 export function submittedInput({ text, outcomesDigest }: WorkerInput, leaseId: string): string {
-  return outcomesDigest === null
-    ? text
-    : `${text.trim()}\n\nOpenKit submission ${sha256Hex(leaseId)}`;
+  return outcomesDigest === null ? text : `${text}\n\nOpenKit submission ${sha256Hex(leaseId)}`;
 }
 
 /**

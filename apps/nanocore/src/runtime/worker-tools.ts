@@ -1,8 +1,9 @@
 import { createReadStream } from 'node:fs';
 import { posix } from 'node:path';
-import { type CallToolResult, Server } from '@modelcontextprotocol/server';
+import { Server } from '@modelcontextprotocol/server';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
+  canonicalJsonText,
   deriveEntityId,
   MAX_ARTIFACT_FILE_BYTES,
   responsibleUserIdForActor,
@@ -13,6 +14,11 @@ import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import {
+  finishCapabilityCallOffMain,
+  mcpToolContactUsage,
+  startCapabilityCallOffMain,
+} from '../capability/gateway-storage.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
@@ -32,7 +38,10 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
+import type { CapturedCall } from './approved-commands.js';
 import {
+  OPENKIT_WORK_CATALOG_DIGEST,
   OPENKIT_WORK_MCP_ID,
   OPENKIT_WORK_TOOLS,
   WorkRequestInputArgsSchema,
@@ -76,6 +85,8 @@ export interface WorkerToolPorts {
     readonly maxByteLength: number;
     readonly signal: AbortSignal;
   }) => Promise<CapturedWorkerFile | null>;
+  /** The credentials that the running Worker of a Turn holds. */
+  readonly secretsOf: (turnId: string) => readonly string[];
 }
 
 /** A Worker with a current token, and the person on whose authority it acts at this moment. */
@@ -85,11 +96,37 @@ interface CallingWorker {
   readonly caller: StorageCaller;
 }
 
-type ToolRun = (
+type ToolResult = Readonly<Record<string, unknown>>;
+
+/** Checks what the model sent. The answered function has the effect, and it runs only when it may. */
+type Tool = (
   worker: CallingWorker,
-  value: unknown,
-  signal: AbortSignal
-) => Promise<Record<string, unknown>>;
+  value: unknown
+) => (use: {
+  readonly signal: AbortSignal;
+  /** Proves the authority of the Worker again, after something that took long. */
+  readonly recheck: () => Promise<CallingWorker>;
+}) => Promise<ToolResult>;
+
+/** How one call ended: for the agent, for its record and for the person who approved it. */
+interface CallEnd {
+  readonly status: 'succeeded' | 'denied' | 'failed' | 'unknown';
+  readonly code: string | null;
+  readonly result: ToolResult;
+}
+
+/** One call as the Worker sent it. */
+interface ToolCall {
+  readonly id: string;
+  readonly toolName: string;
+  readonly input: unknown;
+}
+
+/** The method of the protocol that all these calls use. */
+const TOOL_CALL = 'tools/call';
+
+const LATER_TURN =
+  'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
 
 /**
  * Serves the Tools of OpenKit to a running Worker, as one MCP server over HTTP.
@@ -102,11 +139,14 @@ type ToolRun = (
 export function createWorkerTools(
   { admission, dataRoot, runtimeConfig, shutdown }: CoreServices,
   ports: WorkerToolPorts
-): { readonly mountRoutes: (app: CoreApp) => void } {
-  async function authenticate(authorization: string | null): Promise<CallingWorker> {
-    const environment = await ports.gateway.authenticatePackageToken(authorization, {
-      tokenFamily: 'capability',
-    });
+): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
+  const authenticate = async (authorization: string | null): Promise<CallingWorker> =>
+    actingFor(
+      await ports.gateway.authenticatePackageToken(authorization, { tokenFamily: 'capability' })
+    );
+
+  /** Proves that the person of this Worker may still act here, and that the Worker may act for them. */
+  async function actingFor(environment: AgentEnvironmentPackage): Promise<CallingWorker> {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
     const record = await ports.readWorkerAdmission({
       workspaceId,
@@ -115,12 +155,14 @@ export function createWorkerTools(
       launchId,
       packageSnapshotId: environment.snapshotId,
     });
+    if (!record) throw turnIsOver();
     const userId = responsibleUserIdForActor(triggerActor);
-    const authority =
-      record &&
-      (await withWorkerWorkspaceMembership(admission, selectorForSchedulerAdmission(record), () =>
+    const authority = await withWorkerWorkspaceMembership(
+      admission,
+      selectorForSchedulerAdmission(record),
+      () =>
         currentWorkerLineageWorkspaceAuthority(admission, record, triggerActor, 'tool.use', true)
-      ));
+    );
     if (!userId || !authority) {
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
       throw new OperationError(code, message, status);
@@ -173,7 +215,7 @@ export function createWorkerTools(
     };
   };
 
-  const ask: ToolRun = async (worker, value, signal) => {
+  const ask: Tool = (worker, value) => {
     const { requestId, prompt, questions } = parse(WorkRequestInputArgsSchema, value);
     if (questions.some(({ isSecret }) => isSecret))
       throw new OperationError(
@@ -183,30 +225,27 @@ export function createWorkerTools(
       );
     if (Buffer.byteLength(JSON.stringify({ prompt, questions })) > QUESTION_BYTES)
       throw new OperationError('invalid_request', 'The questions are too long.', 400);
-    const { client, target, request } = await connect(worker, signal);
-    await client.write(
-      target,
-      workerToolOperations.ops.ask,
-      {
-        ...request,
-        requestId,
-        requestItemId: deriveEntityId('it', [requestId, 'request']),
-        launchId: worker.environment.scope.launchId,
-        responsibleUserId: worker.userId,
-        prompt,
-        questions,
-      },
-      { signal }
-    );
-    return { status: 'pending-input', requestId };
+    return async ({ signal }) => {
+      const { client, target, request } = await connect(worker, signal);
+      await client.write(
+        target,
+        workerToolOperations.ops.ask,
+        {
+          ...request,
+          requestId,
+          requestItemId: deriveEntityId('it', [requestId, 'request']),
+          launchId: worker.environment.scope.launchId,
+          responsibleUserId: worker.userId,
+          prompt,
+          questions,
+        },
+        { signal }
+      );
+      return { status: 'pending-input', requestId, nextStep: LATER_TURN };
+    };
   };
 
-  const submit = async (
-    worker: CallingWorker,
-    value: unknown,
-    signal: AbortSignal,
-    recheck: () => Promise<CallingWorker>
-  ) => {
+  const submit: Tool = (worker, value) => {
     const submission = parse(WorkSubmitArtifactArgsSchema, value);
     const { requestId, path, kind, title, mediaType, materialProposal } = submission;
     // A proposal has to start from a revision that the Worker received, and none receives any yet.
@@ -220,68 +259,195 @@ export function createWorkerTools(
     const { snapshotId, scope } = worker.environment;
     const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
     const meaning = sha256CanonicalJson(submission);
-    const { client, target, request } = await connect(worker, signal);
-    const { ops } = workerToolOperations;
-    const known = { ...request, requestId, artifactId, meaning };
-    if (await client.read(target, ops.submitted, known, { signal })) return { artifactId };
+    return async ({ signal, recheck }) => {
+      const { client, target, request } = await connect(worker, signal);
+      const { ops } = workerToolOperations;
+      const known = { ...request, requestId, artifactId, meaning };
+      if (await client.read(target, ops.submitted, known, { signal })) return { artifactId };
 
-    const { turnId } = scope;
-    const maxByteLength = MAX_ARTIFACT_FILE_BYTES;
-    const file = await ports.captureFile({
-      turnId,
-      requestId,
-      relativePath,
-      maxByteLength,
-      signal,
-    });
-    if (!file)
-      throw new OperationError('not_found', 'There is no finished file at this path.', 404);
-    try {
-      createSecretCheck(file.secrets)(Buffer.from(Object.values(submission).join('\n')));
-      const check = createSecretCheck(file.secrets);
-      for await (const chunk of createReadStream(file.path, { signal })) check(chunk as Buffer);
-      // Copying a large file takes time, and the person can lose access meanwhile.
-      const { caller } = await recheck();
-      const { byteLength, contentDigest, path: payloadPath } = file;
-      const contentRoot = contentMount(dataRoot, {
-        kind: 'workspace',
-        workspaceId: scope.workspaceId,
-      }).root;
-      await client.write(
-        target,
-        ops.submit,
-        {
-          ...known,
-          caller,
-          contentRoot,
-          kind,
-          title,
-          mediaType,
-          byteLength,
-          contentDigest,
-          payloadPath,
-        },
-        { signal }
-      );
-    } finally {
-      await file.remove();
-    }
-    return { artifactId };
+      const { turnId } = scope;
+      const maxByteLength = MAX_ARTIFACT_FILE_BYTES;
+      const file = await ports.captureFile({
+        turnId,
+        requestId,
+        relativePath,
+        maxByteLength,
+        signal,
+      });
+      if (!file)
+        throw new OperationError('not_found', 'There is no finished file at this path.', 404);
+      try {
+        const check = createSecretCheck(file.secrets);
+        for await (const chunk of createReadStream(file.path, { signal })) check(chunk as Buffer);
+        // Copying a large file takes time, and the person can lose access meanwhile.
+        const { caller } = await recheck();
+        const { byteLength, contentDigest, path: payloadPath } = file;
+        const contentRoot = contentMount(dataRoot, {
+          kind: 'workspace',
+          workspaceId: scope.workspaceId,
+        }).root;
+        await client.write(
+          target,
+          ops.submit,
+          {
+            ...known,
+            caller,
+            contentRoot,
+            kind,
+            title,
+            mediaType,
+            byteLength,
+            contentDigest,
+            payloadPath,
+          },
+          { signal }
+        );
+      } finally {
+        await file.remove();
+      }
+      return { artifactId };
+    };
   };
 
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
-  const available = (recheck: () => Promise<CallingWorker>): ReadonlyMap<string, ToolRun> =>
-    new Map<string, ToolRun>([
-      ['work_input_request', ask],
-      ['work_artifact_submit', (worker, value, signal) => submit(worker, value, signal, recheck)],
-    ]);
+  const tools: ReadonlyMap<string, Tool> = new Map([
+    ['work_input_request', ask],
+    ['work_artifact_submit', submit],
+  ]);
+
+  /** Asks the person to approve this exact call, once for each call. */
+  async function requestApproval(
+    worker: CallingWorker,
+    call: ToolCall,
+    signal: AbortSignal
+  ): Promise<ToolResult> {
+    const { client, target, request } = await connect(worker, signal);
+    const requestId = `ap_${call.id}`;
+    const input = {
+      ...request,
+      requestId,
+      requestItemId: deriveEntityId('it', [requestId, 'request']),
+      launchId: worker.environment.scope.launchId,
+      packageSnapshotId: worker.environment.snapshotId,
+      responsibleUserId: worker.userId,
+      serverId: OPENKIT_WORK_MCP_ID,
+      catalogRevision: OPENKIT_WORK_CATALOG_DIGEST,
+      toolName: call.toolName,
+      canonicalArgumentsJson: canonicalJsonText(call.input),
+      argumentsDigest: sha256CanonicalJson(call.input),
+    };
+    const { ops } = workerToolOperations;
+    await client.write(target, ops.requestApproval, input, { signal });
+    const held = await client.read(target, ops.heldApproval, input, { signal });
+    return { status: 'pending-approval', requestId: held, nextStep: LATER_TURN };
+  }
+
+  /**
+   * Answers one call of a Tool and records it. Its start is stored before anything happens. The same
+   * call again keeps its one record, and its effect belongs to the request that its arguments name.
+   *
+   * @param approved Whether a person approved this exact call. Everything else is still checked.
+   */
+  async function callTool(
+    environment: AgentEnvironmentPackage,
+    { id, toolName, input }: ToolCall,
+    authorize: () => Promise<CallingWorker>,
+    { approved, signal }: { readonly approved: boolean; readonly signal: AbortSignal }
+  ): Promise<CallEnd> {
+    const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
+    const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
+    const tool = tools.get(toolName);
+    const server = `mcp.${OPENKIT_WORK_MCP_ID}`;
+    const started = await startCapabilityCallOffMain(owner, {
+      callId: id,
+      context: {
+        workspaceId,
+        authorityActor: triggerActor,
+        threadId,
+        turnId,
+        agentId: environment.agent.agentId,
+        launchId,
+        packageSnapshotId: environment.snapshotId,
+        family: 'mcp',
+        operation: TOOL_CALL,
+        // A name that is no Tool comes from the model, so it does not go into the record.
+        capabilityId: tool ? `${server}.${toolName}` : server,
+        serviceRef: OPENKIT_WORK_MCP_ID,
+        redactionClass: 'metadata-only',
+      },
+    });
+    let used = false;
+    const end = await endOf(async () => {
+      const worker = await authorize();
+      const conditions = (await toolConditions(worker))(toolName);
+      // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
+      if (!tool || conditions.includes('prohibit'))
+        return ended('denied', 'tool_unavailable', 'This Tool is not available.');
+      createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
+      const use = tool(worker, input);
+      if (conditions.length > 0 && !approved) {
+        const result = await requestApproval(worker, { id, toolName, input }, signal);
+        return { status: 'denied', code: 'approval_required', result };
+      }
+      used = true;
+      return { status: 'succeeded', code: null, result: await use({ signal, recheck: authorize }) };
+    });
+    await finishCapabilityCallOffMain(owner, {
+      callId: started.id,
+      status: end.status,
+      errorCode: end.code,
+      ...(used
+        ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
+        : {}),
+    });
+    return end;
+  }
+
+  /**
+   * Runs a call that a person approved, with the package that its Worker had. The Tools of today all
+   * add to the running Turn, so a call that is approved later ends without an effect.
+   */
+  const capturedCall: CapturedCall = async (request) => {
+    const { workspaceId, serverId, launchId, packageDigest, executionCallId, toolName } = request;
+    const end = await endOf(async () => {
+      if (serverId !== OPENKIT_WORK_MCP_ID || !toolName || !request.canonicalArgumentsJson)
+        return ended('denied', 'tool-left-supply', 'This Tool is not available any more.');
+      const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId);
+      const stored =
+        launchId && packageDigest
+          ? await findAgentEnvironmentPackageSnapshotOffMain(
+              { workspaceId, databasePath },
+              { launchId, snapshotId: packageDigest },
+              shutdown
+            )
+          : null;
+      if (!stored || !executionCallId) throw turnIsOver();
+      const environment = stored.snapshot;
+      const input: unknown = JSON.parse(request.canonicalArgumentsJson);
+      return callTool(
+        environment,
+        { id: executionCallId, toolName, input },
+        () => actingFor(environment),
+        { approved: true, signal: shutdown }
+      );
+    });
+    return {
+      disposition:
+        end.status === 'succeeded'
+          ? 'approved-executed'
+          : end.status === 'unknown'
+            ? 'outcome-unknown'
+            : 'execution-error',
+      reason: end.code,
+      result: end.result,
+    };
+  };
 
   function createServer(
     worker: CallingWorker,
     recheck: () => Promise<CallingWorker>,
     signal: AbortSignal
   ): Server {
-    const tools = available(recheck);
     const server = new Server(
       { name: `openkit-${OPENKIT_WORK_MCP_ID}`, version: '1.0.0' },
       { capabilities: { tools: {} } }
@@ -301,36 +467,34 @@ export function createWorkerTools(
         })),
       };
     });
-    server.setRequestHandler('tools/call', async ({ params }) => {
-      const run = tools.get(params.name);
-      const conditions = (await toolConditions(worker))(params.name);
-      // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
-      if (!run || conditions.includes('prohibit'))
-        return refusal('tool_unavailable', 'This Tool is not available.');
-      if (conditions.length > 0)
-        return refusal(
-          'approval_required',
-          'A person has to approve each use of this Tool, and that is not possible for it yet.'
-        );
-      try {
-        const result = await run(worker, params.arguments ?? {}, signal);
-        return {
-          content: [{ type: 'text', text: JSON.stringify(result) }],
-          structuredContent: result,
-        };
-      } catch (error) {
-        if (error instanceof OperationError) return refusal(error.code, error.message);
-        console.warn('A Tool call of a Worker failed.', error);
-        return refusal(
-          'outcome_unknown',
-          'The call failed, and it is not known whether it took effect. Repeat it with the same requestId.'
-        );
-      }
+    server.setRequestHandler('tools/call', async ({ params }, { mcpReq }) => {
+      const { environment } = worker;
+      const protocolCall = [
+        'mcp',
+        environment.snapshotId,
+        OPENKIT_WORK_MCP_ID,
+        TOOL_CALL,
+        mcpReq.id,
+      ];
+      const call = {
+        id: deriveEntityId('cap', protocolCall),
+        toolName: params.name,
+        input: params.arguments ?? {},
+      };
+      const { status, result } = await endOf(() =>
+        callTool(environment, call, recheck, { approved: false, signal })
+      );
+      return {
+        ...(status === 'succeeded' ? {} : { isError: true }),
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+        structuredContent: result,
+      };
     });
     return server;
   }
 
   return {
+    capturedCall,
     mountRoutes(app) {
       app.post('/capabilities/mcp/:serverId', bodyLimit({ maxSize: REQUEST_BYTES }), async (c) => {
         const authorization = c.req.header('authorization') ?? null;
@@ -367,11 +531,37 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
 }
 
-const refusal = (code: string, message: string): CallToolResult => ({
-  isError: true,
-  content: [{ type: 'text', text: JSON.stringify({ code, message }) }],
-  structuredContent: { code, message },
+const ended = (status: CallEnd['status'], code: string, message: string): CallEnd => ({
+  status,
+  code,
+  result: { code, message },
 });
+
+/** Turns an error into the end of a call. The agent can act on each of them. */
+async function endOf(act: () => Promise<CallEnd>): Promise<CallEnd> {
+  try {
+    return await act();
+  } catch (error) {
+    if (error instanceof OperationError) return ended('failed', error.code, error.message);
+    console.warn('A Tool call of a Worker failed.', error);
+    return ended(
+      'unknown',
+      'outcome_unknown',
+      'The call failed, and it is not known whether it took effect. Repeat it with the same requestId.'
+    );
+  }
+}
+
+/** Every text that the model sent, at any depth. */
+function textsIn(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  return value && typeof value === 'object'
+    ? Object.entries(value).flatMap(([key, member]) => [key, ...textsIn(member)])
+    : [];
+}
+
+const turnIsOver = () =>
+  new OperationError('turn_not_active', 'The Turn of this Worker does not run any more.', 409);
 
 const outputRoots = ({ workspace }: AgentEnvironmentPackage) =>
   workspace.outputs

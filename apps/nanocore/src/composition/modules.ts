@@ -31,7 +31,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const hosts = createHostsModule(services);
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
-  const history = createHistoryModule(services, execution.readTurnFacts);
+  const history = createHistoryModule(services, execution.readTurnFacts, execution.capturedCall);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),

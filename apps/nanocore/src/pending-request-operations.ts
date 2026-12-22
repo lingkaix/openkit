@@ -11,6 +11,7 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
+import { type CapturedCall, runCapturedCall } from './runtime/approved-commands.js';
 import {
   answerGate,
   type GateActorAuthority,
@@ -87,6 +88,7 @@ export interface PendingRequestOperationDependencies {
   readonly resolveWorkspaceTarget: ResolveWorkspaceStorageTarget;
   readonly evaluateActorAuthority: EvaluateGateActorAuthority;
   readonly checkCommandIntent: CommandIntentCheck;
+  readonly capturedCall: CapturedCall;
 }
 
 /**
@@ -102,6 +104,7 @@ export function createPendingRequestOperationImplementations({
   resolveWorkspaceTarget,
   evaluateActorAuthority,
   checkCommandIntent,
+  capturedCall,
 }: PendingRequestOperationDependencies) {
   return {
     'approval.respond': async (input, context) => {
@@ -135,7 +138,7 @@ export function createPendingRequestOperationImplementations({
             await checkCommandIntent(current, actor);
           }
         }
-        const { record } = await respondGate(dataRoot, target, {
+        const { record, replayed } = await respondGate(dataRoot, target, {
           channelProof: context.channelProof,
           approvalRequestId: input.approvalRequestId,
           workspaceId: input.workspaceId,
@@ -150,6 +153,8 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
+        if (!replayed && record.serverId !== null && record.claim === 'claimed')
+          await runCapturedCall(dataRoot, record, capturedCall);
         await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         const projected = projectApprovalRequest(record);
         if (!projected) {
