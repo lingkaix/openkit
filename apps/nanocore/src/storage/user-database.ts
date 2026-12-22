@@ -87,11 +87,33 @@ export function nanoHostDatabaseState(
   dataRoot: string
 ): 'present' | 'lost' | 'never-created' {
   const path = serverStoragePath(dataRoot, 'nanohost');
-  if (existsSync(path)) return statSync(path).size > 0 ? 'present' : 'lost';
+  if (existsSync(path)) {
+    if (statSync(path).size === 0) return 'lost';
+    // An extension store reduced to an empty SQLite shell (0 tables) is lost, never a fresh DB to re-migrate.
+    if (isEmptySqliteShell(path)) return 'lost';
+    return 'present';
+  }
   for (const suffix of ['-wal', '-shm', '-journal']) {
     if (existsSync(`${path}${suffix}`)) return 'lost';
   }
   return isNanoHostRecorded(core) ? 'lost' : 'never-created';
+}
+
+function isEmptySqliteShell(path: string): boolean {
+  let inspect: Database.Database | undefined;
+  try {
+    inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
+    inspect.pragma('query_only = ON');
+    return (
+      inspect.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() ===
+      undefined
+    );
+  } catch {
+    // Damaged files are not empty shells; let integrity inspection diagnose and hold them with cause.
+    return false;
+  } finally {
+    if (inspect?.open) inspect.close();
+  }
 }
 
 /** Records that the NanoHost extension database exists, so its later absence is a loss. */

@@ -43,7 +43,7 @@ export async function prepareDatabases(
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
     applyMigrations(core);
-    prepareNanoHostDatabase(core);
+    prepareNanoHostDatabase(core, options);
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);
@@ -62,33 +62,62 @@ export async function prepareDatabases(
   }
 }
 
-/** Ensures the NanoHost extension database exists or migrates it cleanly without recreating a lost one. */
-function prepareNanoHostDatabase(core: CoreDb): void {
+/**
+ * Prepares the NanoHost extension database without recreating a lost one (A-STO-24), without
+ * provisioning on an existing unmarked root when `freshInitialization` is false, and containing
+ * extension corruption so independent Core services still boot (A-STO-25).
+ */
+function prepareNanoHostDatabase(
+  core: CoreDb,
+  options: { readonly freshInitialization: boolean }
+): void {
   const { dataRoot } = core;
   const state = nanoHostDatabaseState(core.sqlite, dataRoot);
-  if (state === 'lost') return;
+  if (state === 'lost') {
+    refuseScope(dataRoot, { scope: 'extension', id: 'nanohost', check: 'database' });
+    return;
+  }
   if (state === 'never-created') {
-    createNanoHostDatabase(core.sqlite, dataRoot);
+    if (!options.freshInitialization) return;
+    try {
+      createNanoHostDatabase(core.sqlite, dataRoot);
+    } catch (error) {
+      refuseScope(dataRoot, {
+        scope: 'extension',
+        id: 'nanohost',
+        check: 'database',
+        cause: error,
+      });
+    }
     return;
   }
   const path = serverStoragePath(dataRoot, 'nanohost');
-  assertSqliteIntegrity(path);
-  const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
   try {
-    inspect.pragma('query_only = ON');
-    assertSupportedNativeLedger(inspect, 'extensions/nanohost');
-  } finally {
-    inspect.close();
+    assertSqliteIntegrity(path);
+    const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
+    try {
+      inspect.pragma('query_only = ON');
+      assertSupportedNativeLedger(inspect, 'extensions/nanohost');
+    } finally {
+      inspect.close();
+    }
+    const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
+    try {
+      applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
+      assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
+      sqlite.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      sqlite.close();
+    }
+    recordNanoHostDatabase(core.sqlite);
+  } catch (error) {
+    refuseScope(dataRoot, {
+      scope: 'extension',
+      id: 'nanohost',
+      check: 'database',
+      cause: error,
+    });
   }
-  const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
-  try {
-    applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
-    assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
-    sqlite.pragma('wal_checkpoint(TRUNCATE)');
-  } finally {
-    sqlite.close();
-  }
-  recordNanoHostDatabase(core.sqlite);
 }
 
 function knownUsers(core: CoreDb): string[] {

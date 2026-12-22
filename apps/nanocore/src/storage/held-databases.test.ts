@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   truncateSync,
   writeSync,
 } from 'node:fs';
@@ -17,14 +18,21 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { isNanoHostStorageAvailableOffMain } from '../auth/nanohost-transport-native.js';
+import {
+  createBootReadinessSnapshot,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+  withScopeAdmissionReadiness,
+} from '../bootstrap/readiness.js';
 import { markItemsSeen, readSeenItemIds } from '../runtime/thread-read-receipts.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import { openCoreDbWithIntegrityCheck } from './db.js';
+import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { workspaceTarget } from './workspace-target.js';
+import { nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -176,5 +184,166 @@ it('refuses to write to a database that was emptied while it was in use', async 
   // The stop closes every other database and reports the one that it could not close cleanly.
   await expect(shutdownAllCoreStorageClients()).rejects.toMatchObject({
     name: 'ControlStoreWorkerError',
+  });
+});
+
+it('keeps a recorded emptied NanoHost database at zero bytes across cold opens and two restarts', async () => {
+  // A-STO-24
+  const { dataRoot, restart } = await deployment();
+  const nhPath = serverStoragePath(dataRoot, 'nanohost');
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(true);
+  await shutdownAllCoreStorageClients();
+
+  truncateSync(nhPath, 0);
+  expect(statSync(nhPath).size).toBe(0);
+
+  // Cold worker open before any restart refuses the zero-byte file without writing a SQLite shell.
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    name: 'ControlStoreWorkerError',
+    code: 'not-open',
+    commit: 'not-committed',
+  });
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+  await shutdownAllCoreStorageClients();
+  expect(statSync(nhPath).size).toBe(0);
+
+  // First restart holds the lost extension scope without writing bytes.
+  await restart();
+  expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost')).toBe(false);
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    status: 409,
+  });
+  await shutdownAllCoreStorageClients();
+  expect(statSync(nhPath).size).toBe(0);
+
+  // Second restart never recreates or re-migrates the lost store.
+  await restart();
+  expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost')).toBe(false);
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+  await shutdownAllCoreStorageClients();
+  expect(statSync(nhPath).size).toBe(0);
+});
+
+it('refuses an empty SQLite shell replacing a recorded NanoHost database without re-migrating it', async () => {
+  // A-STO-24
+  const { dataRoot, restart } = await deployment();
+  const nhPath = serverStoragePath(dataRoot, 'nanohost');
+  await shutdownAllCoreStorageClients();
+
+  rmSync(nhPath, { force: true });
+  rmSync(`${nhPath}-wal`, { force: true });
+  rmSync(`${nhPath}-shm`, { force: true });
+  const emptyShell = new Database(nhPath);
+  emptyShell.pragma('journal_mode = DELETE');
+  emptyShell.close();
+  // Create a 4096-byte valid SQLite database with zero tables.
+  const seeded = new Database(nhPath);
+  seeded.exec('CREATE TABLE __tmp(x INT); DROP TABLE __tmp;');
+  seeded.close();
+  expect(statSync(nhPath).size).toBeGreaterThan(0);
+
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    name: 'ControlStoreWorkerError',
+    code: 'not-open',
+    commit: 'not-committed',
+  });
+  await restart();
+  expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost')).toBe(false);
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+
+  const inspect = new Database(nhPath, { fileMustExist: true, readonly: true });
+  try {
+    const tables = inspect
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+      .pluck()
+      .all() as string[];
+    expect(tables).toEqual([]);
+  } finally {
+    inspect.close();
+  }
+});
+
+it('contains a corrupt NanoHost database during boot, preserves its bytes and cause, and keeps independent Core and Workspace work running', async () => {
+  // A-STO-25
+  const { dataRoot, addWorkspace, restart } = await deployment();
+  const healthy = addWorkspace();
+  const nhPath = serverStoragePath(dataRoot, 'nanohost');
+  await shutdownAllCoreStorageClients();
+
+  damage(nhPath, 'nanohost_transport_tokens');
+  const before = readFileSync(nhPath);
+
+  // Cold worker open before restart refuses corrupt pages read-only without modifying bytes.
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    name: 'ControlStoreWorkerError',
+    code: 'integrity',
+    commit: 'not-committed',
+  });
+  await shutdownAllCoreStorageClients();
+  expect(readFileSync(nhPath).equals(before)).toBe(true);
+
+  // Boot preparation contains extension corruption without aborting startup.
+  await expect(restart()).resolves.toBeUndefined();
+  expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost')).toBe(false);
+  const failure = scopeAuthorityFailure(dataRoot, 'extension', 'nanohost');
+  expect(failure?.check).toBe('database');
+  expect(failure?.cause).toBeDefined();
+
+  const readiness = withScopeAdmissionReadiness(createBootReadinessSnapshot(), dataRoot);
+  expect(readiness.acceptingProductWork).toBe(true);
+  expect(readiness.overall).toBe('degraded');
+  expect(readiness.subsystems.storage.state).toBe('degraded');
+  expect(
+    readiness.subsystems.storage.reasons.some((r) => r.blocks.includes('extension:nanohost'))
+  ).toBe(true);
+
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    status: 409,
+  });
+
+  // Independent Workspace storage keeps operating normally.
+  await recordWorkspaceAuditEvent(dataRoot, { ...probe, workspaceId: healthy.id });
+  expect(await listWorkspaceAuditEvents(dataRoot, healthy.id, CORE_CALLER)).toHaveLength(1);
+
+  await shutdownAllCoreStorageClients();
+  expect(readFileSync(nhPath).equals(before)).toBe(true);
+});
+
+it('does not provision a NanoHost database on an existing unmarked Core root when freshInitialization is false', async () => {
+  // A-STO-24
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-held-unmarked-'));
+  roots.push(dataRoot);
+  const core = openCoreDbWithIntegrityCheck(dataRoot, { freshInitialization: true });
+  try {
+    applyMigrations(core);
+  } finally {
+    core.sqlite.close();
+  }
+  const nhPath = serverStoragePath(dataRoot, 'nanohost');
+  expect(existsSync(nhPath)).toBe(false);
+
+  await prepareDatabases(dataRoot, { freshInitialization: false });
+  expect(existsSync(nhPath)).toBe(false);
+  expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
+  await expect(
+    getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+  ).rejects.toMatchObject({
+    name: 'ControlStoreWorkerError',
+    code: 'not-open',
+    commit: 'not-committed',
   });
 });

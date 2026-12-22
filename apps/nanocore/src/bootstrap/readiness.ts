@@ -5,13 +5,15 @@ import { OperationError } from '../operation-error-core.js';
 
 /** A refused authority or unavailable projection; never persisted or used as replacement truth. */
 export interface ScopeAdmissionFailure {
-  readonly scope: 'workspace' | 'user';
+  readonly scope: 'workspace' | 'user' | 'extension';
   readonly id: string;
   readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
   /** First unsupported canonical feature identifier; excludes arbitrary record or parser content. */
   readonly requiredFeature?: string;
   /** Boot Workspace walk that observed the failure; absent for ordinary scope admission. */
   readonly stage?: BootWorkspaceWalkStage;
+  /** Underlying storage or integrity cause preserved for diagnostics without exposing secrets. */
+  readonly cause?: unknown;
 }
 
 /** Boot steps that walk Workspaces and attribute a local failure to its Workspace. */
@@ -117,7 +119,8 @@ export function assertScopeAdmitted(
     throw new OperationError(
       'recovery_required',
       `storage: ${scope} ${id} quarantined; check=${failure.check}; stage=scope-admission.`,
-      409
+      409,
+      failure.cause !== undefined ? { cause: failure.cause } : undefined
     );
   }
 }

@@ -1,8 +1,17 @@
 // openkit-test-platform: posix
-import { existsSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  statSync,
+  truncateSync,
+  writeSync,
+} from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import {
@@ -24,6 +33,47 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+function damageTablePage(path: string, table: string): void {
+  const database = new Database(path);
+  const page = database
+    .prepare('SELECT rootpage FROM sqlite_master WHERE name = ?')
+    .pluck()
+    .get(table) as number;
+  const size = database.pragma('page_size', { simple: true }) as number;
+  database.close();
+  const file = openSync(path, 'r+');
+  writeSync(file, Buffer.alloc(size, 0x5a), 0, size, (page - 1) * size);
+  closeSync(file);
+}
+
+async function writeNanoHostConfig(dataRoot: string): Promise<void> {
+  const port = await freePort();
+  const slots = join(dirname(dataRoot), 'host-credentials');
+  await mkdir(slots, { recursive: true });
+  const { deploymentId } = JSON.parse(
+    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+  ) as { deploymentId: string };
+  const configPath = join(dataRoot, 'config', 'server.jsonc');
+  const authored = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      ...authored,
+      nanohost: {
+        bind: { host: '127.0.0.1', port },
+        credentialRef: 'nanohost-transport:boot-test',
+        credentialSlots: {
+          A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
+          B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
+        },
+        deploymentId,
+        identityId: 'stand-in-host',
+        rendezvousUrl: `http://127.0.0.1:${port}`,
+      },
+    })
+  );
+}
+
 describe('Core prepares the NanoHost extension database at boot', () => {
   it('opens the NanoHost database for enrollment, preserves it across restart, and never recreates a lost one', async () => {
     const { core: initial, setupToken } = await startEmptyDeployment(false);
@@ -33,32 +83,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
 
     const nhPath = serverStoragePath(dataRoot, 'nanohost');
     expect(existsSync(nhPath)).toBe(true);
-
-    const port = await freePort();
-    const slots = join(dirname(dataRoot), 'host-credentials');
-    await mkdir(slots, { recursive: true });
-    const { deploymentId } = JSON.parse(
-      await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
-    ) as { deploymentId: string };
-    const configPath = join(dataRoot, 'config', 'server.jsonc');
-    const authored = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        ...authored,
-        nanohost: {
-          bind: { host: '127.0.0.1', port },
-          credentialRef: 'nanohost-transport:boot-test',
-          credentialSlots: {
-            A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
-            B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
-          },
-          deploymentId,
-          identityId: 'stand-in-host',
-          rendezvousUrl: `http://127.0.0.1:${port}`,
-        },
-      })
-    );
+    await writeNanoHostConfig(dataRoot);
 
     const running = await startCore({ dataRoot, mode: 'server' });
     const admin = await openSession(running, 'administrator');
@@ -118,5 +143,64 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     expect(targetAfterLoss.status).toBe(503);
     expect(targetAfterLoss.body.code).toBe('nanohost_transport_storage_unavailable');
     expect(await afterLoss.stop()).toBe(0);
+  });
+
+  it('keeps an emptied NanoHost database at zero bytes across two real Core restarts', async () => {
+    const { core: initial, setupToken } = await startEmptyDeployment(false);
+    ok(await setUpAdministrator(initial, setupToken));
+    const dataRoot = initial.dataRoot;
+    expect(await initial.stop()).toBe(0);
+    await writeNanoHostConfig(dataRoot);
+
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    truncateSync(nhPath, 0);
+    expect(statSync(nhPath).size).toBe(0);
+
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+    for (const attempt of [1, 2]) {
+      const restarted = await startCore({ dataRoot, mode: 'server' });
+      const admin = await openSession(restarted, 'administrator');
+      const enroll = await restarted.call(
+        'nanohost.enroll',
+        { targetSlot: 'A', expiresAt },
+        admin.session
+      );
+      expect(enroll.status, `restart ${attempt} enroll`).toBe(503);
+      const target = await restarted.call('nanohost.runtime-target', {}, admin.session);
+      expect(target.status, `restart ${attempt} runtime-target`).toBe(503);
+      expect(target.body.code).toBe('nanohost_transport_storage_unavailable');
+      expect(await restarted.stop()).toBe(0);
+      expect(statSync(nhPath).size, `restart ${attempt} byte size`).toBe(0);
+    }
+  });
+
+  it('boots independent Core services when the NanoHost database is corrupt and preserves its bytes', async () => {
+    const { core: initial, setupToken } = await startEmptyDeployment(false);
+    ok(await setUpAdministrator(initial, setupToken));
+    const dataRoot = initial.dataRoot;
+    expect(await initial.stop()).toBe(0);
+    await writeNanoHostConfig(dataRoot);
+
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    damageTablePage(nhPath, 'nanohost_transport_tokens');
+    const before = readFileSync(nhPath);
+
+    const degraded = await startCore({ dataRoot, mode: 'server' });
+    const admin = await openSession(degraded, 'administrator');
+    const caller = await degraded.call('caller.read', {}, admin.session);
+    expect(caller.status).toBe(200);
+
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+    const enroll = await degraded.call(
+      'nanohost.enroll',
+      { targetSlot: 'A', expiresAt },
+      admin.session
+    );
+    expect(enroll.status).toBe(503);
+    const target = await degraded.call('nanohost.runtime-target', {}, admin.session);
+    expect(target.status).toBe(503);
+    expect(target.body.code).toBe('nanohost_transport_storage_unavailable');
+    expect(await degraded.stop()).toBe(0);
+    expect(readFileSync(nhPath).equals(before)).toBe(true);
   });
 });

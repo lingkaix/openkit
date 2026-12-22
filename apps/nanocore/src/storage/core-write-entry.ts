@@ -140,6 +140,10 @@ function assertValidTarget(target: StorageDbTarget): void {
  * the checks of an open, so the hold itself decides, for a direct target as for a list of targets.
  */
 function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
+  if (target.scope === 'nanohost') {
+    assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
+    return;
+  }
   const [kind, id] = target.dbKey.split(':') as [string, string | undefined];
   if (id === undefined) return;
   assertScopeAdmitted(dataRoot, kind === 'user' ? 'user' : 'workspace', id);
