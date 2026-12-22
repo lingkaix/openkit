@@ -13,6 +13,7 @@ import {
   allocateEntityId,
   isEntityId,
   POLICY_OPERATION_REFERENCE_INPUT_V1,
+  type PolicyDocumentV1,
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -27,9 +28,9 @@ import {
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -37,7 +38,7 @@ import {
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
-import type { InterceptionInput } from '../policy/interception.js';
+import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -99,15 +100,28 @@ const administrationStates = new WeakMap<
   { vaultUnlockFailuresByActor: Map<string, number[]>; providerApiKeyWrites: Set<string> }
 >();
 
+/** Optional runtime credential-binding revocation callback owned by Execution. */
+export type RevokeRuntimeCredentialBindings = (
+  launchIds: readonly string[],
+  reason: 'grant',
+  details: {
+    readonly grantIds: readonly string[];
+    readonly unacknowledged: readonly {
+      readonly launchId: string;
+      readonly planId: string | null;
+      readonly grantId: string;
+    }[];
+  }
+) => Promise<void>;
+
 /** Joins possibly exposed bindings after metadata revocation, through the current runtime owner. */
 export async function closeRevokedCredentialBindings(
   dependencies: {
     readonly coreDb?: AuthorityDataRoot | undefined;
     readonly dataRoot?: string | undefined;
-    readonly store?: OperationInvocationDependencies['store'] | undefined;
-    readonly turnExecutor?: OperationInvocationDependencies['turnExecutor'] | undefined;
+    readonly revokeCredentialBindings?: RevokeRuntimeCredentialBindings | undefined;
     readonly closeMcpCredentialGrants?:
-      | OperationInvocationDependencies['closeMcpCredentialGrants']
+      | ((grantIds: readonly string[]) => Promise<void>)
       | undefined;
   },
   target: { grantId: string } | { referenceId: string; loginQuarantine?: true }
@@ -178,14 +192,12 @@ export async function closeRevokedCredentialBindings(
       })(),
       (async () => {
         if (launchIds.size > 0) {
-          if (!dependencies.store || !dependencies.turnExecutor?.revokeCredentialBindings)
+          if (!dependencies.revokeCredentialBindings)
             throw new Error('Runtime credential revocation is unavailable.');
-          await dependencies.turnExecutor.revokeCredentialBindings(
-            dependencies.store,
-            [...launchIds],
-            'grant',
-            { grantIds: [...grantIds], unacknowledged }
-          );
+          await dependencies.revokeCredentialBindings([...launchIds], 'grant', {
+            grantIds: [...grantIds],
+            unacknowledged,
+          });
         }
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
@@ -206,17 +218,12 @@ export async function closeRevokedCredentialBindings(
 export function createVaultOperationImplementations(dependencies: {
   readonly coreDb?: AuthorityDataRoot | undefined;
   readonly dataRoot?: string | undefined;
-  readonly store?: OperationInvocationDependencies['store'] | undefined;
-  readonly turnExecutor?: OperationInvocationDependencies['turnExecutor'] | undefined;
-  readonly vaultUnlockState?: OperationInvocationDependencies['vaultUnlockState'] | undefined;
-  readonly runtimeConfigManager?:
-    | OperationInvocationDependencies['runtimeConfigManager']
-    | undefined;
-  readonly policyInterception?: OperationInvocationDependencies['policyInterception'] | undefined;
-  readonly readRuntimePolicy?: OperationInvocationDependencies['readRuntimePolicy'] | undefined;
-  readonly closeMcpCredentialGrants?:
-    | OperationInvocationDependencies['closeMcpCredentialGrants']
-    | undefined;
+  readonly revokeCredentialBindings?: RevokeRuntimeCredentialBindings | undefined;
+  readonly vaultUnlockState?: VaultUnlockState | undefined;
+  readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
+  readonly policyInterception?: PolicyInterception | undefined;
+  readonly readRuntimePolicy?: (() => PolicyDocumentV1 | undefined) | undefined;
+  readonly closeMcpCredentialGrants?: ((grantIds: readonly string[]) => Promise<void>) | undefined;
   /** Request-local Core effect only; ordinary operation results remain reference-only. */
   readonly credentialHelperUse?: GovernedCredentialHelperUse | undefined;
 }) {
@@ -227,8 +234,7 @@ export function createVaultOperationImplementations(dependencies: {
   const revocationDeps = {
     coreDb,
     dataRoot,
-    store: dependencies.store,
-    turnExecutor: dependencies.turnExecutor,
+    revokeCredentialBindings: dependencies.revokeCredentialBindings,
     closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants,
   };
   let administrationState = vaultUnlockState

@@ -34,7 +34,6 @@ import { evaluatePolicyKernel, readThreadPolicyFacts } from '../auth/policy-port
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
   type OperationImplementations,
@@ -74,12 +73,13 @@ import {
   getVaultGrantOffMain,
   readIssuedGrantIdOffMain,
 } from './vault-storage.js';
+import type { VaultUnlockState } from './vault-unlock-state.js';
 
 /** Uses only the existing request, grant, material and current authorization owners. */
 type Dependencies = {
   readonly coreDb?: AuthorityDataRoot | undefined;
   readonly dataRoot?: string | undefined;
-  readonly vaultUnlockState?: OperationInvocationDependencies['vaultUnlockState'] | undefined;
+  readonly vaultUnlockState?: VaultUnlockState | undefined;
   readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'> | undefined;
   readonly composeWorkspaceMcpCatalog?: (input: {
     readonly dataRoot: string;
@@ -1166,6 +1166,16 @@ export function createVaultGrantRequestImplementations(
           intent.terms.referenceId
         );
         reviewerAuthorityWithReference(owner, record, actor, initialReference);
+        // Check the deciding credential and current authority BEFORE consuming the approval.
+        if (
+          record.state === 'resolved' &&
+          record.resolution === 'granted' &&
+          record.claim === 'unclaimed'
+        ) {
+          const initialDecidingActor = parseDecidingActorFromGate(record);
+          await checkVaultGrantCommandIntentAsync(dependencies, record, initialDecidingActor);
+          await checkVaultGrantCommandIntentAsync(dependencies, record, actor);
+        }
 
         const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
         await runApprovedCommand(

@@ -29,7 +29,7 @@ import {
   advanceVaultReferenceOffMain,
   createVaultGrantCommandOffMain,
   createVaultReferenceOffMain,
-  deriveVaultGrantCommandId,
+  findVaultGrantCommandReplayOffMain,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
@@ -350,58 +350,16 @@ export function createServerMcpVaultOperationImplementations(
           expiresAtIso = new Date(parsedExpiry).toISOString();
         }
         const caller = callerFromContext(context);
-        const actorId = caller.kind === 'user' ? caller.userId : context.actorRef.id;
-        const derivedGrantId = deriveVaultGrantCommandId(
-          'vault.server-mcp-grant-create',
-          'core',
-          actorId,
-          input.requestId
-        );
         const target = input.connectorTarget;
-        const existingGrant = await getVaultGrantOffMain(
-          dataRoot,
-          { ownerScope: 'server' },
-          derivedGrantId
-        );
-        if (!existingGrant) {
-          await requireCurrentBackendReference(input.referenceId);
-          if (expiresAtIso !== null && Date.parse(expiresAtIso) <= Date.now()) {
-            throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
-          }
-          if (target) {
-            if (!dependencies.hasServerConnectorVersion) {
-              throw new OperationError(
-                'storage_unavailable',
-                'Server connector catalog is unavailable.',
-                503
-              );
-            }
-            if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
-              throw new OperationError('not_found', 'Server connector version not found.', 404);
-            }
-          }
-        }
-        await context.recheckAdmission?.();
-        const audit = prepareAuditEvent({
-          workspaceId: null,
-          actor: context.actorRef,
-          ...(context.authentication ? { authentication: context.authentication } : {}),
-          requestId: input.requestId,
-          action: 'vault.server-mcp-grant-create',
-          outcome: 'succeeded',
-          resource: `vault-reference:${input.referenceId}`,
-          vaultGrantId: derivedGrantId,
-          summary: 'Server MCP grant created.',
-        });
-        const created = await createVaultGrantCommandOffMain(dataRoot, {
+        const commandInput = {
           caller,
           actor: context.actorRef,
           commandName: 'vault.server-mcp-grant-create',
           requestId: input.requestId,
           vaultReferenceId: input.referenceId,
-          ownerScope: 'server',
-          lifetime: 'server',
-          allowedInjectionPaths: ['gateway-only'],
+          ownerScope: 'server' as const,
+          lifetime: 'server' as const,
+          allowedInjectionPaths: ['gateway-only'] as const,
           subjectSummary: target
             ? 'Server connector Gateway-only credential'
             : 'Shared MCP Gateway-only credential',
@@ -411,6 +369,43 @@ export function createServerMcpVaultOperationImplementations(
             ? serverConnectorCapability(target)
             : (input.targetCapabilityId ?? null),
           expiresAt: expiresAtIso,
+        };
+        const existingGrant = await findVaultGrantCommandReplayOffMain(dataRoot, commandInput);
+        if (existingGrant) {
+          return await requireGrant(existingGrant.grantId);
+        }
+        await requireCurrentBackendReference(input.referenceId);
+        if (expiresAtIso !== null && Date.parse(expiresAtIso) <= Date.now()) {
+          throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
+        }
+        if (target) {
+          if (!dependencies.hasServerConnectorVersion) {
+            throw new OperationError(
+              'storage_unavailable',
+              'Server connector catalog is unavailable.',
+              503
+            );
+          }
+          if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
+            throw new OperationError('not_found', 'Server connector version not found.', 404);
+          }
+        }
+        await context.recheckAdmission?.();
+        const grantId = allocateEntityId('grant');
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-grant-create',
+          outcome: 'succeeded',
+          resource: `vault-reference:${input.referenceId}`,
+          vaultGrantId: grantId,
+          summary: 'Server MCP grant created.',
+        });
+        const created = await createVaultGrantCommandOffMain(dataRoot, {
+          ...commandInput,
+          grantId,
           audit,
         });
         return await requireGrant(created.grantId);
@@ -476,13 +471,7 @@ export function createServerMcpVaultOperationImplementations(
         await requireGrant(input.grantId);
         await context.recheckAdmission?.();
         const caller = callerFromContext(context);
-        const actorId = caller.kind === 'user' ? caller.userId : context.actorRef.id;
-        const replacementGrantId = deriveVaultGrantCommandId(
-          'vault.server-mcp-grant-narrow',
-          'core',
-          actorId,
-          input.requestId
-        );
+        const replacementGrantId = allocateEntityId('grant');
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
@@ -496,6 +485,7 @@ export function createServerMcpVaultOperationImplementations(
             'Server MCP grant narrowed through replacement. Explicit binding update is required.',
         });
         const result = await narrowVaultGrantCommandOffMain(dataRoot, {
+          replacementGrantId,
           caller,
           actor: context.actorRef,
           commandName: 'vault.server-mcp-grant-narrow',
