@@ -5,7 +5,6 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import type { createAutomationOperationImplementations } from './automation-operations.js';
-import type { createOperationImplementations } from './operation-composition.js';
 import type { OperationImplementations } from './operation-contract.js';
 
 /** Actual family factory keys, rather than a restated generic alias, must remain exact. */
@@ -14,11 +13,6 @@ export type ActualAutomationJoin = AssertTrue<
     keyof ReturnType<typeof createAutomationOperationImplementations>,
     keyof typeof AUTOMATION_OPERATION_DEFINITIONS
   >
->;
-
-/** The concrete composition must retain every JSON family key, including accidental extras. */
-export type ActualComposedJoin = AssertTrue<
-  Identical<keyof ReturnType<typeof createOperationImplementations>, JsonOperationId>
 >;
 
 /** Compile-time equality oracle for the exact JSON definition/implementation key join. */

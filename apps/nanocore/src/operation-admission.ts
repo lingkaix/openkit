@@ -1,0 +1,1024 @@
+import {
+  OPERATION_DEFINITIONS,
+  type OperationDefinition,
+  type OperationId,
+  operationUsesBootstrapSecret,
+} from '@openkit/app-api-schemas';
+import type { PolicyDocumentV1 } from '@openkit/protocol';
+import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { accessTokenActor } from './auth/access-token-store.js';
+import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
+import type { Actor } from './auth/identity.js';
+import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
+import {
+  authorizedWorkspaceSet,
+  authorizeWorkspace,
+  classifyUnusableCredentialDenial,
+  DeploymentAdminRequiredError,
+  evaluateProductAuthorization,
+  hasWorkspaceDeletionRetryAuthority,
+  isCanonicalUserOperationAuthorized,
+  isCurrentDeploymentAdministrator,
+  permitsEntry,
+  type WorkspaceAuthority,
+} from './auth/operation-authorizer.js';
+import {
+  listLoadedWorkspaceMembershipSnapshots,
+  type WorkspaceAuthorityActorInput,
+} from './auth/workspace-membership-context.js';
+import {
+  type WorkspaceMembershipQuerySelector,
+  withWorkerWorkspaceMembership,
+} from './auth/workspace-membership-worker-read.js';
+import { assertScopeAdmitted } from './bootstrap/readiness.js';
+import type { RuntimeConfigManager } from './config/runtime-config.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
+import type {
+  AdmittedOperationContext,
+  AdmittedOperationScope,
+  OperationInvocationContext,
+} from './operation-contract.js';
+import {
+  OperationError,
+  TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
+} from './operation-error.js';
+import { PolicyInterception } from './policy/interception.js';
+import { readGateLineage } from './runtime/gate.js';
+import { requireThreadAccess, type WorkerAgent } from './runtime/thread-access.js';
+import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
+import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
+import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import { workspaceTarget } from './storage/workspace-target.js';
+
+type PublicEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
+type WorkerEntry = Extract<OperationInvocationContext, { kind: 'worker' }>;
+type CoordinatorEntry = Extract<OperationInvocationContext, { kind: 'coordinator' }>;
+type OwnedEntry = PublicEntry | WorkerEntry | CoordinatorEntry;
+
+/** Ownership of one record that an operation addresses by its own id. */
+export interface OperationLineage {
+  readonly workspaceId: string;
+  readonly threadId?: string;
+  readonly ownerUserId?: string;
+}
+
+/**
+ * Facts that only one owner can read. Each reader works off the main thread.
+ *
+ * An owner that is not composed yet leaves its reader out. An operation that needs it then answers
+ * 503; it never continues without the fact.
+ */
+export interface AdmissionReaders {
+  /** Workspace and owner of one Automation, or null. */
+  readonly automation?: (automationId: string) => Promise<OperationLineage | null>;
+  /** Workspace of one execution attempt, or null. */
+  readonly attempt?: (attemptId: string) => Promise<OperationLineage | null>;
+  /** Workspace and Thread of one Worker recovery checkpoint. Throws its owner's not-found error. */
+  readonly recoveryCheckpoint?: (workspaceId: string, turnId: string) => Promise<OperationLineage>;
+  /** Checks that a Worker's launch is current and may do this, or null. */
+  readonly worker?: (
+    entry: WorkerEntry,
+    policyOperation: string
+  ) => Promise<(WorkerAgent & { readonly authority: WorkspaceAuthority }) | null>;
+  /** Checks that a coordinator's Goal is open and belongs to its Thread and Turn. */
+  readonly coordinatorGoal?: (entry: CoordinatorEntry) => Promise<void>;
+  /** Creates the person's own Workspace when it is missing, and returns its id. */
+  readonly personalWorkspace?: (userId: string) => Promise<string>;
+  /** Tells whether the administrator holds the credential or the identity of the first setup. */
+  readonly bootstrapAuthority?: (
+    actor: Actor
+  ) => Promise<{ readonly owner: boolean; readonly bootstrap: boolean }>;
+  /** Records a conversation that was refused because its model group is off. The refusal stands without it. */
+  readonly refusedConversation?: (refusal: {
+    readonly actor: Actor;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly requestId: string;
+  }) => Promise<void>;
+}
+
+/** What admission needs from the running process. */
+export interface OperationAdmissionOwner {
+  readonly dataRoot: string;
+  readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+  readonly readers: AdmissionReaders;
+}
+
+/** One admitted call. */
+export interface AdmittedOperation {
+  readonly input: Record<string, unknown>;
+  readonly context:
+    | AdmittedOperationContext
+    | Extract<OperationInvocationContext, { kind: 'bootstrap' }>;
+}
+
+/** One call whose authority facts can be loaded and checked, now and again later. */
+export interface OperationAdmission {
+  /** Loads the current authority facts, checks the call, and runs `use` with those facts in place. */
+  readonly run: <T>(use: (admitted: AdmittedOperation) => Promise<T> | T) => Promise<T>;
+}
+
+const operationIds = new WeakMap<OperationDefinition, OperationId>(
+  (Object.entries(OPERATION_DEFINITIONS) as [OperationId, OperationDefinition][]).map(
+    ([id, definition]) => [definition, id]
+  )
+);
+
+/** Finds the id of a declared operation. A definition that is not in the table has none. */
+export function operationIdOf(definition: OperationDefinition): OperationId | null {
+  return operationIds.get(definition) ?? null;
+}
+
+/** Operations that start new Agent work. The agent-work pause stops only these. */
+const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'turn.start',
+  'task.start',
+  'conversation.submit',
+  'goal.create',
+  'administration.conversation-submit',
+  'automation.event-admit',
+  'knowledge.ask',
+  'knowledge.tell',
+  'knowledge.maintain',
+  'memory.ask',
+  'memory.tell',
+  'memory.maintain',
+  'knowledge.server.tell',
+  'knowledge.server.maintain',
+  'scheduler.retry',
+]);
+
+/** Operations that a personal memory client may use on its own person's memory. */
+const MEMORY_CLIENT: Readonly<Partial<Record<OperationId, 'read' | 'create'>>> = {
+  'memory.create': 'create',
+  'memory.read': 'read',
+  'memory.list': 'read',
+  'memory.source.read': 'read',
+  'memory.source.list': 'read',
+};
+
+/** Mutations that change the lifecycle of the Workspace itself, so it need not be active. */
+const LIFECYCLE_MUTATIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'workspace.archive',
+  'workspace.unarchive',
+]);
+
+function denied(): OperationError {
+  const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+  return new OperationError(code, message, status);
+}
+
+function administratorRequired(): OperationError {
+  return new OperationError(
+    'deployment_admin_required',
+    'Current deployment administrator authority is required.',
+    403
+  );
+}
+
+function threadNotFound(): OperationError {
+  return new OperationError('not_found', 'Thread not found.', 404);
+}
+
+function frozenWorkspace(workspaceId: string): OperationError {
+  return new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409, {
+    details: {
+      workspaceId,
+      operation: 'capture',
+      retryable: true,
+      blockers: [
+        { kind: 'publication', reason: 'frozen', reference: { workspaceId }, actions: [] },
+      ],
+    },
+  });
+}
+
+function text(input: Record<string, unknown>, field: string): string {
+  const value = input[field];
+  if (typeof value !== 'string' || !value) throw denied();
+  return value;
+}
+
+/** Returns an owner's reader. An owner that this process does not run makes the operation unavailable. */
+function requireReader<K extends keyof AdmissionReaders>(
+  owner: OperationAdmissionOwner,
+  name: K
+): NonNullable<AdmissionReaders[K]> {
+  const reader = owner.readers[name];
+  if (!reader)
+    throw new OperationError(
+      'operation_unavailable',
+      `This operation needs the ${name} reader, which this server does not run.`,
+      503
+    );
+  return reader as NonNullable<AdmissionReaders[K]>;
+}
+
+/** Identity fields that a caller may never supply. */
+const TRUSTED_FIELDS = [
+  'actor',
+  'userId',
+  'triggerActor',
+  'entryScope',
+  'launchId',
+  'packageSnapshotId',
+] as const;
+
+function bindingConflict(message: string): OperationError {
+  return new OperationError('bound_input_conflict', message, 403);
+}
+
+/** Adds the identity of a coordinator or a Worker to its input, and refuses a different one. */
+function bindInput(
+  value: unknown,
+  entry: OperationInvocationContext,
+  definition: OperationDefinition
+): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+  const input = value as Record<string, unknown>;
+  if (TRUSTED_FIELDS.some((field) => Object.hasOwn(input, field)))
+    throw bindingConflict('Caller cannot supply trusted invocation identity.');
+  if (entry.kind === 'public' || entry.kind === 'bootstrap') return input;
+
+  let identity: Readonly<Record<string, unknown>>;
+  let bindings: Readonly<Record<string, unknown>>;
+  if (entry.kind === 'coordinator') {
+    const { workspaceId, threadId, goalId, requestId } = entry;
+    identity = { workspaceId, threadId, goalId, requestId };
+    bindings = Object.fromEntries(
+      Object.entries(identity).filter(
+        ([field]) =>
+          Object.hasOwn(definition.inputSchema.shape, field) &&
+          (field !== 'requestId' || definition.mutating)
+      )
+    );
+  } else {
+    const { workspaceId, threadId, turnId } = entry.lineage;
+    identity = { workspaceId, threadId, turnId, requestId: entry.requestId };
+    bindings = entry.bindings;
+  }
+  for (const [field, bound] of Object.entries(identity)) {
+    if (Object.hasOwn(input, field) && input[field] !== bound)
+      throw bindingConflict('Caller input conflicts with bound identity.');
+  }
+  const args = { ...input };
+  if (entry.kind === 'worker' && !Object.hasOwn(bindings, 'requestId')) delete args.requestId;
+  return { ...args, ...bindings };
+}
+
+/** Validates the complete input of one call. The error names only fields that the operation declares. */
+export function parseOperationInput(
+  definition: OperationDefinition,
+  value: unknown,
+  entry: OperationInvocationContext
+): Record<string, unknown> {
+  const parsed = definition.inputSchema.safeParse(bindInput(value, entry, definition));
+  if (parsed.success) return parsed.data as Record<string, unknown>;
+  const fields = Object.keys(definition.inputSchema.shape).filter((field) =>
+    parsed.error.issues.some((issue) => issue.path[0] === field)
+  );
+  throw new OperationError(
+    definition.invalidInputCode ?? 'invalid_request',
+    'Invalid operation input.',
+    400,
+    fields.length ? { details: { fields } } : {}
+  );
+}
+
+function credentialOf(entry: OwnedEntry): string {
+  if (entry.kind === 'coordinator') return 'coordinator';
+  if (entry.kind === 'worker') return 'worker-package';
+  if (entry.actor.kind === 'local') return 'local-user';
+  if (entry.actor.kind === 'session') return 'user-session';
+  return entry.actor.tokenScope === 'server-admin' ? 'deployment-administrator' : 'user-bearer';
+}
+
+function requireCredential(
+  id: OperationId | null,
+  definition: OperationDefinition,
+  entry: OwnedEntry
+): void {
+  if ((definition.credentials as readonly string[]).includes(credentialOf(entry))) return;
+  if (entry.kind === 'coordinator' && id === 'goal.intent.revise')
+    throw new OperationError(
+      'coordinator_authority_denied',
+      'Only a person may revise Goal intent.',
+      403
+    );
+  throw definition.scope.kind === 'server' ? administratorRequired() : denied();
+}
+
+/** The presented credential, as the authority read needs it. */
+function authorityActor(actor: Actor): WorkspaceAuthorityActorInput {
+  return {
+    kind: actor.kind,
+    userId: actor.userId,
+    ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+    ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+    ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+    ...(actor.tokenWorkspaceIds ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] } : {}),
+    ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+  };
+}
+
+/** Selects the human authors of the loaded Policy: a statement counts only while its author is current. */
+function authorFacts(
+  owner: OperationAdmissionOwner,
+  workspaceId?: string
+): Pick<WorkspaceMembershipQuerySelector, 'extraUserIds' | 'includeAdminTokensForUserIds'> {
+  const loaded = owner.runtimeConfig.current();
+  const documents: (PolicyDocumentV1 | undefined)[] = [
+    loaded.openKitConfig.policy?.mediation,
+    ...loaded.workspaceConfigs
+      .filter((entry) => !workspaceId || entry.workspaceId === workspaceId)
+      .map((entry) => entry.config.workspace.policy?.mediation),
+  ];
+  const authors = documents.flatMap((document) =>
+    (document?.statements ?? []).flatMap((statement) =>
+      statement.author.kind === 'human' ? [statement.author.id] : []
+    )
+  );
+  return authors.length ? { extraUserIds: authors, includeAdminTokensForUserIds: authors } : {};
+}
+
+/** Selects the facts that decide what one person may do, in one Workspace or outside any. */
+export function workspaceAuthority(
+  owner: OperationAdmissionOwner,
+  actor: Actor,
+  workspaceId?: string
+): WorkspaceMembershipQuerySelector {
+  const selection = {
+    memberUserIds: [actor.userId],
+    actor: authorityActor(actor),
+    ...authorFacts(owner, workspaceId),
+  };
+  return workspaceId
+    ? { mode: 'workspace', workspaceId, ...selection }
+    : { mode: 'none', ...selection };
+}
+
+interface AdmissionTarget {
+  readonly workspaceId?: string;
+  readonly lineage?: OperationLineage;
+}
+
+/** Finds the Workspace of a call before its authority facts are read. */
+async function resolveWorkspace(
+  owner: OperationAdmissionOwner,
+  definition: OperationDefinition,
+  input: Record<string, unknown>,
+  entry: OwnedEntry
+): Promise<AdmissionTarget> {
+  const { scope } = definition;
+  switch (scope.kind) {
+    case 'body-workspace':
+      return { workspaceId: text(input, scope.field) };
+    case 'actor-quick-chat-workspace': {
+      if (entry.kind !== 'public') throw denied();
+      return {
+        workspaceId: await requireReader(owner, 'personalWorkspace')(entry.actor.userId),
+      };
+    }
+    case 'opaque-child-workspace': {
+      if (scope.childOwner === 'pending-request') return { workspaceId: text(input, scope.field) };
+      // A Turn id alone names no Workspace; it is looked for among the caller's own Workspaces.
+      if (scope.childOwner === 'turn') return {};
+      const lineage = await requireReader(
+        owner,
+        scope.childOwner === 'automation' ? 'automation' : 'attempt'
+      )(text(input, scope.childField));
+      if (!lineage) throw denied();
+      return { workspaceId: lineage.workspaceId, lineage };
+    }
+    case 'authorized-workspace-set':
+      return entry.kind === 'coordinator' ? { workspaceId: entry.workspaceId } : {};
+    default:
+      // User and server operations can still name the Workspace that they change.
+      return typeof input.workspaceId === 'string' ? { workspaceId: input.workspaceId } : {};
+  }
+}
+
+/** Selects the smallest set of authority facts that decides the call. */
+function selectAuthority(
+  owner: OperationAdmissionOwner,
+  id: OperationId | null,
+  definition: OperationDefinition,
+  input: Record<string, unknown>,
+  entry: OwnedEntry,
+  workspaceId: string | undefined
+): WorkspaceMembershipQuerySelector {
+  const actorId =
+    entry.kind === 'worker' ? responsibleUserIdForActor(entry.actor) : entry.actor.userId;
+  const memberUserIds = [
+    actorId,
+    input.memberUserId,
+    input.targetUserId,
+    input.ownerUserId,
+  ].flatMap((candidate) => {
+    const parsed = UserIdSchema.safeParse(candidate);
+    return parsed.success ? [parsed.data] : [];
+  });
+  const invitationId = input.invitationId;
+  const selection = {
+    memberUserIds,
+    ...(entry.kind === 'worker' ? {} : { actor: authorityActor(entry.actor) }),
+    ...(typeof invitationId === 'string' && invitationId.length > 0 && invitationId.length <= 128
+      ? { invitationId }
+      : {}),
+    ...(id === 'workspace.my-invitation-list' && actorId ? { inviteeUserId: actorId } : {}),
+    ...(id === 'workspace.member-list' ? { listMembers: true } : {}),
+    ...(id === 'workspace.invitation-list' ? { listInvitations: true } : {}),
+    ...authorFacts(owner, workspaceId),
+  };
+  const everyWorkspace =
+    (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||
+    (definition.scope.kind === 'opaque-child-workspace' &&
+      definition.scope.childOwner === 'turn') ||
+    definition.target.kind === 'invitation' ||
+    (!workspaceId && id?.startsWith('workspace.') === true);
+  if (everyWorkspace) return { mode: 'all', ...selection };
+  const parsed = WorkspaceIdSchema.safeParse(workspaceId);
+  return parsed.success
+    ? { mode: 'workspace', workspaceId: parsed.data, ...selection }
+    : { mode: 'none', ...selection };
+}
+
+/**
+ * Checks everything about a call that needs no authority facts, and returns its admission.
+ *
+ * `run` reads the current facts off the main thread and then decides synchronously where it can. A
+ * second `run` is a complete new check; it never uses the facts of the first one.
+ */
+export async function prepareOperation(
+  owner: OperationAdmissionOwner,
+  definition: OperationDefinition,
+  value: unknown,
+  entry: OperationInvocationContext
+): Promise<OperationAdmission> {
+  if ((entry.kind === 'bootstrap') !== operationUsesBootstrapSecret(definition))
+    throw new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
+  const input = parseOperationInput(definition, value, entry);
+  if (entry.kind === 'bootstrap') {
+    return { run: async (use) => await use({ input, context: entry }) };
+  }
+  const id = operationIdOf(definition);
+  requireCredential(id, definition, entry);
+  const target = await resolveWorkspace(owner, definition, input, entry);
+  const selector = selectAuthority(owner, id, definition, input, entry, target.workspaceId);
+  return {
+    run: (use) =>
+      withWorkerWorkspaceMembership(owner, selector, async () => {
+        try {
+          await entry.recheckEntry?.();
+          const context = await admit(owner, { id, definition, input, entry, target });
+          await entry.recheckEntry?.();
+          return await use({ input, context });
+        } catch (error) {
+          // A person whose session ended meanwhile learns that, not that the access is missing.
+          if (entry.kind !== 'public') throw error;
+          throw classifyUnusableCredentialDenial(owner, entry.actor, error);
+        }
+      }),
+  };
+}
+
+interface AdmissionCall {
+  readonly id: OperationId | null;
+  readonly definition: OperationDefinition;
+  readonly input: Record<string, unknown>;
+  readonly entry: OwnedEntry;
+  readonly target: AdmissionTarget;
+}
+
+/** Decides one call against the authority facts that are loaded now. */
+async function admit(
+  owner: OperationAdmissionOwner,
+  call: AdmissionCall
+): Promise<AdmittedOperationContext> {
+  const { id, definition, input } = call;
+  let { entry } = call;
+  const snapshot = resolveWorkspaceAuthoritySnapshot(owner.dataRoot);
+  const token =
+    entry.kind !== 'worker' && entry.actor.kind === 'token' && entry.actor.tokenId
+      ? (snapshot?.tokensById[entry.actor.tokenId] ?? null)
+      : null;
+  if (
+    entry.kind !== 'worker' &&
+    entry.actor.kind === 'token' &&
+    token?.ownerUserId !== entry.actor.userId
+  )
+    throw denied();
+  // A memory client acts for its person's own memory only. Each call gets its own actor for that.
+  const memory = id ? MEMORY_CLIENT[id] : undefined;
+  if (memory && entry.kind === 'public' && token?.scope === 'user' && token.principalRef)
+    entry = {
+      ...entry,
+      delivery: 'model',
+      actor: { ...entry.actor, selfMemoryAccess: memory },
+    };
+  const actorRef =
+    entry.kind === 'worker'
+      ? entry.actor
+      : token
+        ? accessTokenActor(token)
+        : { kind: 'user' as const, id: entry.actor.userId };
+
+  // A refused conversation is recorded for its Workspace, so that operation is checked after its scope.
+  const conversation = id === 'conversation.submit';
+  if (!conversation) await requireExposure(owner, { ...call, entry });
+  const admission = await admitScope(owner, { ...call, entry }, memory);
+  if (
+    !permitsEntry({
+      operationId: id,
+      policyOperation: definition.policyOperation,
+      input: {
+        scope: input.scope,
+        forMcpClient: input.forMcpClient,
+        injectionPath: input.injectionPath,
+        kind: input.kind,
+      },
+      actor: entry.kind === 'public' ? entry.actor : null,
+      modelRole: modelRoleOf(entry),
+      principal: `${actorRef.kind}:${actorRef.id}`,
+      delegated: token?.principalRef?.delegation === 'operations',
+      ...(id === 'nanohost.enroll' && entry.kind === 'public' && entry.actor.kind === 'token'
+        ? { ceremony: await requireReader(owner, 'bootstrapAuthority')(entry.actor) }
+        : {}),
+    })
+  )
+    throw denied();
+  if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
+
+  const changed = definition.mutationTarget
+    ? mutationWorkspace(owner, { ...call, entry })
+    : admission.changesWorkspaceId;
+  if (changed) {
+    const lifecycle = snapshot?.workspaces[changed]?.lifecycleState;
+    if (lifecycle && lifecycle !== 'active') throw frozenWorkspace(changed);
+  }
+  if (AGENT_WORK.has(id)) requireAgentWork(owner);
+
+  const { observeSuccessStatus } = entry;
+  return {
+    ...entry,
+    actorRef,
+    caller: admission.caller,
+    ...(entry.kind === 'public'
+      ? { authentication: auditAuthenticationFromActor(entry.actor) }
+      : {}),
+    scope: admission.scope,
+    ...(admission.isCurrentUserAuthorized && {
+      isCurrentUserAuthorized: admission.isCurrentUserAuthorized,
+    }),
+    delivery: entry.kind === 'public' ? (entry.delivery ?? 'human') : 'model',
+    ...(admission.lineage ? { resolvedLineage: admission.lineage } : {}),
+    observeSuccessStatus: (status) => {
+      if (!(definition.successStatuses ?? [definition.successStatus]).includes(status))
+        throw new OperationError(
+          'invalid_operation_output',
+          'Operation returned an undeclared success status. Inspect the effect outcome; response validation does not undo committed effects.',
+          500
+        );
+      observeSuccessStatus?.(status);
+    },
+  } as AdmittedOperationContext;
+}
+
+function modelRoleOf(entry: OwnedEntry): 'coordinator' | 'worker' | 'other' | null {
+  if (entry.kind !== 'public') return entry.kind;
+  return entry.delivery === 'model' ? 'other' : null;
+}
+
+function requireAgentWork(owner: OperationAdmissionOwner): void {
+  try {
+    assertAgentWorkNotPaused(owner.runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+  } catch (error) {
+    if (error instanceof TurnStartValidationError)
+      throw new OperationError(error.code, error.message, error.status, { cause: error });
+    throw error;
+  }
+}
+
+/** Refuses an operation whose group an administrator turned off. */
+async function requireExposure(
+  owner: OperationAdmissionOwner,
+  { definition, input, entry }: AdmissionCall,
+  scope?: AdmittedOperationScope
+): Promise<void> {
+  if (
+    PolicyInterception.isExposureAvailable({
+      coreDb: owner,
+      policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
+      exposure: definition.exposure,
+    })
+  )
+    return;
+  if (scope?.kind === 'workspace' && entry.kind === 'public')
+    await owner.readers.refusedConversation?.({
+      actor: entry.actor,
+      workspaceId: scope.workspaceId,
+      threadId: text(input, 'threadId'),
+      requestId: text(input, 'requestId'),
+    });
+  throw new OperationError('route_group_unavailable', 'Resource is unavailable.', 403);
+}
+
+interface ScopeAdmission {
+  readonly scope: AdmittedOperationScope;
+  readonly caller: StorageCaller;
+  readonly lineage?: OperationLineage | undefined;
+  /** Workspace that the operation changes. It must be active. */
+  readonly changesWorkspaceId?: string;
+  readonly isCurrentUserAuthorized?: () => boolean;
+}
+
+function personCaller(owner: OperationAdmissionOwner, actor: Actor): StorageCaller {
+  return {
+    kind: 'user',
+    userId: actor.userId,
+    isDeploymentAdministrator: isCurrentDeploymentAdministrator(owner, actor),
+  };
+}
+
+async function admitScope(
+  owner: OperationAdmissionOwner,
+  call: AdmissionCall,
+  memory: 'read' | 'create' | undefined
+): Promise<ScopeAdmission> {
+  const { definition, entry } = call;
+  switch (definition.scope.kind) {
+    case 'user': {
+      if (entry.kind !== 'public') throw denied();
+      const { actor } = entry;
+      const isCurrentUserAuthorized = () =>
+        isCanonicalUserOperationAuthorized(
+          owner,
+          actor,
+          definition.policyOperation,
+          memory === 'create'
+        );
+      if (!isCurrentUserAuthorized()) throw denied();
+      return {
+        scope: { kind: 'user' },
+        caller: personCaller(owner, actor),
+        isCurrentUserAuthorized,
+      };
+    }
+    case 'server': {
+      if (entry.kind !== 'public') throw denied();
+      try {
+        const family = definition.target.kind === 'server' ? definition.target.family : undefined;
+        if (
+          evaluateProductAuthorization(
+            owner,
+            entry.actor,
+            { kind: 'server', family },
+            definition.policyOperation,
+            definition.mutating
+          ).effect !== 'allow'
+        )
+          throw denied();
+      } catch (error) {
+        if (!(error instanceof DeploymentAdminRequiredError)) throw error;
+        const { code, message, status } = administratorRequired();
+        throw new OperationError(code, message, status, { cause: error });
+      }
+      return { scope: { kind: 'server' }, caller: personCaller(owner, entry.actor) };
+    }
+    case 'authorized-workspace-set': {
+      if (entry.kind === 'worker') throw denied();
+      return {
+        scope: {
+          kind: 'authorized-workspace-set',
+          workspaceIds:
+            entry.kind === 'coordinator'
+              ? [await admitCoordinatorWorkspace(owner, definition, entry)]
+              : authorizedWorkspaceSet(owner, entry.actor, definition),
+        },
+        caller: personCaller(owner, entry.actor),
+      };
+    }
+    default:
+      return admitWorkspace(owner, call);
+  }
+}
+
+/** A coordinator sees only its own Workspace, while its Goal is open. */
+async function admitCoordinatorWorkspace(
+  owner: OperationAdmissionOwner,
+  definition: OperationDefinition,
+  entry: CoordinatorEntry
+): Promise<string> {
+  if (!authorizeWorkspace(owner, entry.actor, entry.workspaceId, definition)) throw denied();
+  await requireReader(owner, 'coordinatorGoal')(entry);
+  await requireThreadAccess(
+    owner,
+    entry,
+    entry.workspaceId,
+    entry.threadId,
+    definition.policyOperation
+  );
+  return entry.workspaceId;
+}
+
+async function admitWorkspace(
+  owner: OperationAdmissionOwner,
+  call: AdmissionCall
+): Promise<ScopeAdmission> {
+  const { id, definition, input, entry } = call;
+  const { dataRoot } = owner;
+  let lineage = call.target.lineage;
+  let workspaceId = call.target.workspaceId;
+  if (
+    definition.scope.kind === 'opaque-child-workspace' &&
+    definition.scope.childOwner === 'turn'
+  ) {
+    lineage = await findTurn(owner, definition, entry, text(input, definition.scope.childField));
+    workspaceId = lineage.workspaceId;
+  }
+  if (!workspaceId) throw denied();
+  if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
+
+  const registered = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];
+  const permission = await permitWorkspace(owner, definition, entry, workspaceId);
+  if (
+    definition.scope.kind === 'actor-quick-chat-workspace' &&
+    (entry.kind !== 'public' || registered?.ownerUserId !== entry.actor.userId)
+  )
+    throw denied();
+  const deletion = definition.target.kind === 'workspace-deletion';
+  if (
+    !permission &&
+    !(
+      deletion &&
+      entry.kind === 'public' &&
+      hasWorkspaceDeletionRetryAuthority(owner, entry.actor, workspaceId, {
+        dataRoot,
+        requestId: text(input, 'requestId'),
+      })
+    )
+  )
+    throw denied();
+  if (registered?.lifecycleState === 'deleted') {
+    if (!deletion) throw denied();
+  } else {
+    assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+  }
+
+  const worker = permission?.worker ?? null;
+  const requireThread = async (threadId: string): Promise<void> => {
+    await requireThreadAccess(
+      owner,
+      entry,
+      workspaceId,
+      threadId,
+      definition.policyOperation,
+      worker
+    );
+  };
+  if (
+    definition.scope.kind === 'opaque-child-workspace' &&
+    definition.scope.childOwner === 'pending-request'
+  ) {
+    if (entry.kind !== 'public') throw denied();
+    lineage =
+      (await readGateLineage(
+        dataRoot,
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+        text(input, definition.scope.childField),
+        {
+          actorId: entry.actor.userId,
+          actorAuthority: {
+            isDeploymentAdministrator: isCurrentDeploymentAdministrator(owner, entry.actor),
+            policyPermits: true,
+            policyVersionId: 'admission',
+          },
+        }
+      )) ?? undefined;
+    if (!lineage) throw denied();
+  }
+  if (lineage && lineage.workspaceId !== workspaceId) throw denied();
+  if (lineage?.threadId) await requireThread(lineage.threadId);
+  const addressed = await admitTarget(owner, call, workspaceId, requireThread);
+  // A Worker that names no Thread still acts from its own one.
+  if (entry.kind === 'worker' && !addressed && !lineage?.threadId)
+    await requireThread(entry.lineage.threadId);
+
+  return {
+    scope: { kind: 'workspace', workspaceId },
+    caller:
+      entry.kind === 'worker'
+        ? {
+            kind: 'user',
+            userId: responsibleUserIdForActor(entry.actor) ?? '',
+            isDeploymentAdministrator: permission?.worker?.authority === 'administrator',
+          }
+        : personCaller(owner, entry.actor),
+    lineage,
+    ...(definition.mutating &&
+    !deletion &&
+    definition.target.kind !== 'workspace-schema' &&
+    !LIFECYCLE_MUTATIONS.has(id)
+      ? { changesWorkspaceId: workspaceId }
+      : {}),
+  };
+}
+
+type WorkerPermission = Awaited<ReturnType<NonNullable<AdmissionReaders['worker']>>>;
+
+/** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
+async function permitWorkspace(
+  owner: OperationAdmissionOwner,
+  definition: OperationDefinition,
+  entry: OwnedEntry,
+  workspaceId: string
+): Promise<{ readonly worker: WorkerPermission } | null> {
+  const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
+  const permits = async (
+    policyOperation: OperationDefinition['policyOperation']
+  ): Promise<{ readonly worker: WorkerPermission } | null> => {
+    if (entry.kind === 'worker') {
+      const worker = await requireReader(owner, 'worker')(entry, policyOperation);
+      return worker && { worker };
+    }
+    return authorizeWorkspace(owner, entry.actor, workspaceId, {
+      ...definition,
+      policyOperation,
+      ...(entry.kind === 'public' && registered?.generation != null
+        ? {
+            diagnoseOwnedScope: {
+              ownerUserId: registered.ownerUserId,
+              assertAdmitted: () => assertScopeAdmitted(owner.dataRoot, 'workspace', workspaceId),
+            },
+          }
+        : {}),
+    })
+      ? { worker: null }
+      : null;
+  };
+  const permission = await permits(definition.policyOperation);
+  if (!permission) return null;
+  switch (definition.policyOperation) {
+    case 'action.discover':
+    case 'action.read':
+      return (await permits('workspace.read')) && permission;
+    case 'action.execute':
+      return (await permits('workspace.write')) && permission;
+    default:
+      return permission;
+  }
+}
+
+/** Finds a Turn among the Workspaces that the caller may use for this operation. */
+async function findTurn(
+  owner: OperationAdmissionOwner,
+  definition: OperationDefinition,
+  entry: OwnedEntry,
+  turnId: string
+): Promise<OperationLineage> {
+  if (entry.kind !== 'public') throw denied();
+  for (const workspaceId of authorizedWorkspaceSet(owner, entry.actor, definition)) {
+    const lineage = await readTurnLineage(owner, workspaceId, turnId);
+    if (lineage) return lineage;
+  }
+  throw denied();
+}
+
+async function readTurnLineage(
+  owner: OperationAdmissionOwner,
+  workspaceId: string,
+  turnId: string
+): Promise<OperationLineage | null> {
+  try {
+    const turn = await getTurnMetadata(
+      workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER),
+      turnId
+    );
+    return { workspaceId, threadId: turn.threadId };
+  } catch (error) {
+    if (error instanceof StoreRecordNotFoundError) return null;
+    throw error;
+  }
+}
+
+/** Checks the Thread or Turn that the input addresses. Returns whether it addressed one. */
+async function admitTarget(
+  owner: OperationAdmissionOwner,
+  { definition: { target }, input }: AdmissionCall,
+  workspaceId: string,
+  requireThread: (threadId: string) => Promise<void>
+): Promise<boolean> {
+  switch (target.kind) {
+    case 'addressed-thread':
+      await requireThread(text(input, target.threadField));
+      return true;
+    case 'optional-addressed-thread':
+      if (input[target.threadField] === undefined) return false;
+      await requireThread(text(input, target.threadField));
+      return true;
+    case 'addressed-turn': {
+      const threadId = text(input, target.threadField);
+      await requireThread(threadId);
+      const turnId = text(input, target.turnField);
+      const lineage =
+        target.lineage === 'recovery-checkpoint'
+          ? await requireReader(owner, 'recoveryCheckpoint')(workspaceId, turnId)
+          : await readTurnLineage(owner, workspaceId, turnId);
+      if (!lineage)
+        throw new OperationError(
+          'missing' in target && target.missing === 'interrupt-failed'
+            ? 'turn_interrupt_failed'
+            : 'not_found',
+          `Turn not found: ${turnId}`,
+          404
+        );
+      if (lineage.workspaceId !== workspaceId) throw denied();
+      if (!lineage.threadId) throw threadNotFound();
+      if (lineage.threadId !== threadId) await requireThread(lineage.threadId);
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+/** What a route that is not an operation asks for. */
+export interface RequestAccess {
+  readonly policyOperation: OperationDefinition['policyOperation'];
+  readonly mutating: boolean;
+  /** Without a Workspace, only the person's own authority is checked. */
+  readonly workspaceId?: string | undefined;
+  readonly threadId?: string | undefined;
+}
+
+/**
+ * Admits a request of a protocol route, such as an event stream or a model call, and runs `use`.
+ *
+ * Every route that is neither a declared operation nor public must call it. A long stream calls it
+ * again before it discloses more.
+ */
+export async function admitRequest<T>(
+  owner: OperationAdmissionOwner,
+  actor: Actor,
+  access: RequestAccess,
+  use: (caller: StorageCaller) => Promise<T> | T
+): Promise<T> {
+  const { workspaceId, threadId, policyOperation, mutating } = access;
+  return await withWorkerWorkspaceMembership(
+    owner,
+    workspaceAuthority(owner, actor, workspaceId),
+    async () => {
+      try {
+        if (!workspaceId) {
+          if (!isCanonicalUserOperationAuthorized(owner, actor, policyOperation)) throw denied();
+        } else {
+          if (!authorizeWorkspace(owner, actor, workspaceId, access)) throw denied();
+          assertScopeAdmitted(owner.dataRoot, 'workspace', workspaceId);
+          const lifecycle = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[
+            workspaceId
+          ]?.lifecycleState;
+          if (lifecycle === 'deleted') throw denied();
+          if (mutating && lifecycle !== 'active') throw frozenWorkspace(workspaceId);
+          if (threadId)
+            await requireThreadAccess(
+              owner,
+              { kind: 'public', actor },
+              workspaceId,
+              threadId,
+              policyOperation
+            );
+        }
+        return await use(personCaller(owner, actor));
+      } catch (error) {
+        throw classifyUnusableCredentialDenial(owner, actor, error);
+      }
+    }
+  );
+}
+
+/** Finds the Workspace that a user or server operation changes. */
+function mutationWorkspace(
+  owner: OperationAdmissionOwner,
+  { definition, input, entry }: AdmissionCall
+): string {
+  const target = definition.mutationTarget!;
+  if (target.kind === 'body-workspace') return text(input, target.field);
+  if (entry.kind !== 'public') throw denied();
+  const invitationId = text(input, target.field);
+  const home = listLoadedWorkspaceMembershipSnapshots(owner.dataRoot).find((snapshot) =>
+    snapshot.invitations.some((invitation) => invitation.invitation_id === invitationId)
+  );
+  if (
+    !home ||
+    evaluateProductAuthorization(
+      owner,
+      entry.actor,
+      { kind: 'invitation', invitationId },
+      'invitation.respond',
+      true
+    ).effect !== 'allow'
+  )
+    throw denied();
+  return home.workspaceId;
+}

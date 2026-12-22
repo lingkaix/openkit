@@ -230,8 +230,7 @@ mode-entry-routes.ts 5c3d9d7e6d538b28 | Mode entry maps provider command failure
 mode-entry-routes.ts 337fcea426c0c782 810a8428fb463e7a 7daed45b017103f8 bd0e39f698275f81 a2e52e2e4be8baee | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 native-listener-tls.ts 23a3f3cdcc48cb2e | Invalid TLS pairs use a fixed refusal to avoid exposing private key material.
 notifications/attention.ts c004599ad5d9846f | Invalid attention input maps to the existing validation code.
-operation-invocation.ts 8a9b5e30a11236f7 | Public operation classification can replace an unusable credential denial.
-operation-resolvers.ts 6ce9513c631fa5cb b07ac826fdffc22d 27d2f51a26c1c385 27d2f51a26c1c385 | Authority checks return a denial without exposing the underlying evidence.
+operation-admission.ts d3cd70f28cb711a0 ccf9a3507de617ef | Public operation classification can replace an unusable credential denial.
 pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
 providers/vault-credential-resolver.ts d5599827d146ba61 | The provider adapter translates a vault refusal without exposing credential internals.
 retrieval-knowledge-adapter.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.

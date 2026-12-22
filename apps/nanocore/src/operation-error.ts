@@ -9,9 +9,9 @@ export {
 
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
-import type { ControlCapabilityAdmissionFailure } from './storage/control-store-capability.js';
 import { ControlStoreNoSpaceError } from './storage/control-store-config.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
 
 /** Fixed public Workspace denial facts shared by existing error subclasses and transport-neutral callers. */
 export const WORKSPACE_ACCESS_DENIED = {
@@ -29,8 +29,12 @@ export function isSqliteError(error: unknown): error is Error & { readonly code:
 
 /** Whitelists shared HTTP/MCP failure fields; only known native error classes can establish storage contention, never arbitrary thrown objects. */
 export function projectOperationError(error: unknown) {
+  // A refusal from the storage worker carries only a code, message and status from a fixed catalog.
+  if (error instanceof StorageOperationRefusalError)
+    return { code: error.code, message: error.message, status: error.status };
   const storageBusy =
-    (error instanceof ControlStoreWorkerError && error.code === 'busy') ||
+    (error instanceof ControlStoreWorkerError &&
+      (error.code === 'busy' || error.code === 'unavailable' || error.commit === 'unknown')) ||
     (isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
   const noSpace =
     error instanceof ControlStoreNoSpaceError ||
@@ -166,16 +170,4 @@ export function projectControlCapabilityFailure(error: unknown) {
         ? ('turn' as const)
         : ('operation' as const);
   return { kind, code: failure.code, message: failure.message, status: failure.status };
-}
-/** Restores the same public owner class; arbitrary native exceptions have no projection. */
-export function restoreControlCapabilityFailure(
-  value: Exclude<ControlCapabilityAdmissionFailure, { kind: 'unknown' }>
-): Error {
-  if (value.kind === 'mcp')
-    return new WorkerControlGatewayError(value.code, value.message, value.status);
-  if (value.kind === 'turn')
-    return new TurnStartValidationError(value.code, value.message, value.status);
-  if (value.code === 'capability_request_reused')
-    return new GatewayAttemptFailure({ kind: 'invalid_request', settled: true });
-  return new OperationError(value.code, value.message, value.status);
 }

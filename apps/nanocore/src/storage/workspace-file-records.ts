@@ -7,6 +7,10 @@ import {
   validKnowledgeProposalShape,
 } from '@openkit/protocol/retained';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
+} from './agent-environment-snapshot-errors.js';
 import { assertImmutableItemAttribution } from './control-store-input.js';
 import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import {
@@ -4212,6 +4216,8 @@ const StoredAgentEnvironmentSnapshotV1Schema = z
   })
   .strip();
 
+export { AgentEnvironmentSnapshotPreparationError, AgentEnvironmentSnapshotReadError };
+
 /** Durable Workspace-owned AEP snapshot record with its validated known-field V4 view. */
 export type AgentEnvironmentPackageSnapshotRecord = Omit<
   AppApiAgentEnvironmentPackageSnapshotRecord,
@@ -4223,22 +4229,6 @@ export type AgentEnvironmentPackageSnapshotReadRecord = AgentEnvironmentPackageS
   /** Known core has passed the current schema; ignored stored content remains for integrity, same-identity storage and evidence export. */
   readonly retainedSnapshot: AgentEnvironmentPackage;
 };
-
-/** Local write-intent failure whose decoder cause stays private at publication. */
-export class AgentEnvironmentSnapshotPreparationError extends Error {
-  /** @param cause Private construction or validation failure. */
-  constructor(cause: unknown) {
-    super('The agent environment snapshot could not be prepared.', { cause });
-  }
-}
-
-/** Established retained-file decoding failure, separate from snapshot preparation. */
-export class AgentEnvironmentSnapshotReadError extends Error {
-  /** @param cause Private retained-file decoder failure. */
-  constructor(cause: unknown) {
-    super('The retained record could not be read.', { cause });
-  }
-}
 
 /**
  * Lists redacted AEP snapshots for workspace export.

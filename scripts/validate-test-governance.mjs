@@ -236,7 +236,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/src/notifications/attention.test.ts',
   'apps/nanocore/src/operation-error.test.ts',
   'apps/nanocore/src/operation-projections.test.ts',
-  'apps/nanocore/src/operation-resolvers.scope-admission.test.ts',
   'apps/nanocore/src/pending-request-operations.test.ts',
   'apps/nanocore/src/personal-assistant-timeline.test.ts',
   'apps/nanocore/src/policy/agent-gate-provider.test.ts',

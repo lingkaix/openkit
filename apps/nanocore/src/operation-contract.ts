@@ -10,6 +10,8 @@ import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { OperationError } from './operation-error.js';
 import type { SchedulerExecutionLineage } from './scheduler-records.js';
+import type { StorageCaller } from './storage/storage-caller.js';
+
 /** Exact native predecessor correlation, never old Login permission or a refresh selector. */
 export interface HarnessLoginReplacement {
   readonly context: import('./runtime/harness-login-authority.js').HarnessLoginContext;
@@ -80,6 +82,8 @@ export type AdmittedOperationContext = Exclude<
   { kind: 'bootstrap' }
 > & {
   readonly actorRef: ActorRef;
+  /** On whose authority storage reads and writes of this call run. Pass it on; never build another. */
+  readonly caller: StorageCaller;
   /** Verified request authentication for owner Audit, without credential material. */
   readonly authentication?: AuditEvent['authentication'];
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */

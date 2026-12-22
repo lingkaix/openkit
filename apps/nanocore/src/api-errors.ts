@@ -12,7 +12,7 @@ import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
-} from './storage/workspace-file-records.js';
+} from './storage/agent-environment-snapshot-errors.js';
 
 /**
  * Creates a protocol-stamped API error response.

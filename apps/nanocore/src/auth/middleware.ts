@@ -8,7 +8,6 @@ import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import type { MiddlewareHandler } from 'hono';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreMode } from '../config/mode.js';
-import type { CoreDb } from '../storage/db.js';
 import {
   type Actor,
   type AuthSessionIdentity,
@@ -77,8 +76,8 @@ type SessionDeploymentAdminResolver = (userId: string) => string | null | Promis
  */
 interface AuthMiddlewareOptions {
   deniedMcp?: (actor: Actor) => Promise<void>;
-  /** Original native Server Audit owner; never supplied by a request. */
-  coreDb?: CoreDb;
+  /** Data root whose Core database takes the server Audit records. */
+  dataRoot?: string;
   /** Unique recorded local User selected at trusted app construction; never a caller input. */
   localUserId?: string;
   /** Verifier for OpenKit `okt_` bearer tokens. */
@@ -108,8 +107,8 @@ export function createAuthMiddleware(
     { startedAt: number; count: number; publication?: Promise<void> }
   >();
   async function recordBearerFailure(context: Parameters<MiddlewareHandler>[0]): Promise<void> {
-    const coreDb = options.coreDb;
-    if (!coreDb) return;
+    const { dataRoot } = options;
+    if (!dataRoot) return;
     const env = context.env as { incoming?: unknown; server?: { incoming?: unknown } } | undefined;
     const incoming = env?.incoming ?? env?.server?.incoming;
     const source = (incoming as { socket?: { remoteAddress?: unknown } } | null)?.socket
@@ -131,7 +130,7 @@ export function createAuthMiddleware(
     if (entry.count === 100 && !entry.publication) {
       // One in-flight publication per crossing, also for concurrent rejected requests.
       entry.publication = (async () => {
-        await recordServerAuditEvent(coreDb.dataRoot, {
+        await recordServerAuditEvent(dataRoot, {
           action: 'auth.failure-threshold',
           category: 'system',
           actor: null,

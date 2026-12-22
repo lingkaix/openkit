@@ -1177,6 +1177,8 @@
         "apps/nanocore/src/storage/workspace-terminal-publication.ts",
         "apps/nanocore/src/thread-operation-implementations.ts",
         "apps/nanocore/src/thread-read-state.ts",
+        "apps/nanocore/src/runtime/thread-access.ts",
+        "apps/nanocore/src/thread-item-body.ts",
         "apps/nanocore/src/thread-timeline-attributes.ts",
         "apps/nanocore/src/thread-timeline-digest.ts",
         "apps/nanocore/src/thread-timeline.ts",
@@ -2861,9 +2863,10 @@
         "apps/nanocore/src/operation-contract.ts",
         "apps/nanocore/src/operation-error-core.ts",
         "apps/nanocore/src/operation-error.ts",
+        "apps/nanocore/src/internal-operation-invocation.ts",
+        "apps/nanocore/src/operation-admission.ts",
         "apps/nanocore/src/operation-invocation.ts",
         "apps/nanocore/src/operation-json-routes.ts",
-        "apps/nanocore/src/operation-resolvers.ts",
         "apps/nanocore/src/worker-mcp-routes.ts",
         "apps/nanocore/src/quick-chat-agent.ts",
         "apps/nanocore/src/remote-mcp-audit.ts",
@@ -3481,7 +3484,6 @@
         "apps/nanocore/src/operation-composition.ts",
         "apps/nanocore/src/operation-error.ts",
         "apps/nanocore/src/operation-json-routes.ts",
-        "apps/nanocore/src/operation-resolvers.ts",
         "apps/nanocore/src/worker-mcp-routes.ts"
       ],
       "targets": [

@@ -35,6 +35,7 @@ import type {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import type { ThreadTimelineSnapshot } from './storage/workspace-file-records.js';
+import { itemBodyText } from './thread-item-body.js';
 import { readThreadReceiptMembership, receiptMessageItemIds } from './thread-read-state.js';
 import {
   projectTimelinePolicy,
@@ -62,15 +63,6 @@ const CursorSchema = z
   .strict();
 type Cursor = z.infer<typeof CursorSchema>;
 const types = ItemTypeSchema.options;
-const sourceKinds = new Set<Item['type']>([
-  'artifact-reference',
-  'knowledge-injection',
-  'generative-ui-reference',
-]);
-/** Identifies Items whose referenced source needs admission beyond the addressed Thread. */
-export function isThreadItemSourceType(type: Item['type']): boolean {
-  return sourceKinds.has(type);
-}
 const narrativeTypes = types.filter((type) => THREAD_TIMELINE_PLACEMENT[type] === 'narrative');
 
 /** Dependencies preserve current Thread admission and each separately joined source owner. */
@@ -119,22 +111,6 @@ function decode(value: string, input: ThreadTimelineInput): Cursor {
 }
 function bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value));
-}
-
-/** Selects the body's recorded text field; structured bodies retain their complete JSON through the body owner. */
-export function itemBodyText(item: Item): {
-  text: string;
-  field: 'text' | 'output' | 'result' | 'content' | 'json';
-  side: 'head' | 'tail';
-} {
-  if (item.type === 'command-execution')
-    return { text: item.output, field: 'output', side: 'tail' };
-  if ('text' in item) return { text: item.text, field: 'text', side: 'head' };
-  if (item.type === 'tool-call' && item.result !== null)
-    return { text: item.result, field: 'result', side: 'tail' };
-  if (item.type === 'reasoning')
-    return { text: item.content.join('\n'), field: 'content', side: 'head' };
-  return { text: JSON.stringify(item), field: 'json', side: 'head' };
 }
 
 /** Applies a whole-Item JSON allowance as well as the independent 4 KiB preview bound. */
