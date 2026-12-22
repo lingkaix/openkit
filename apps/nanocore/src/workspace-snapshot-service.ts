@@ -487,6 +487,18 @@ export async function downloadWorkspaceBackupOffMain(
       input.signal
     );
     const signal = input.signal;
+    let streamClosed = false;
+    const closeStreamOnce = (): Promise<void> => {
+      if (streamClosed) return Promise.resolve();
+      streamClosed = true;
+      return fileWorkerCloseBackupDownloadStream({ streamId: plan.streamId }).catch(
+        () => undefined
+      );
+    };
+    if (signal?.aborted) {
+      await closeStreamOnce();
+      throw new FileWorkerError('io_error', 'File operation aborted.');
+    }
     const dirModeByPath = new Map(plan.orderedDirs.map((dir) => [dir.path, dir.mode]));
 
     const chunks = async function* (): AsyncGenerator<Buffer> {
@@ -532,9 +544,7 @@ export async function downloadWorkspaceBackupOffMain(
         }
         yield Buffer.alloc(1024);
       } finally {
-        await fileWorkerCloseBackupDownloadStream({ streamId: plan.streamId }).catch(
-          () => undefined
-        );
+        await closeStreamOnce();
       }
     };
 
@@ -544,6 +554,7 @@ export async function downloadWorkspaceBackupOffMain(
     });
     const compressed = createZstdCompress();
     const onAbort = () => {
+      void closeStreamOnce();
       archive.destroy(new Error('Workspace backup stream aborted.'));
       compressed.destroy(new Error('Workspace backup stream aborted.'));
     };
@@ -552,9 +563,14 @@ export async function downloadWorkspaceBackupOffMain(
       .catch(() => undefined)
       .finally(() => {
         signal?.removeEventListener('abort', onAbort);
+        void closeStreamOnce();
       });
+    archive.once('close', () => {
+      void closeStreamOnce();
+    });
     compressed.once('close', () => {
       archive.destroy();
+      void closeStreamOnce();
     });
     return new Response(Readable.toWeb(compressed) as ReadableStream, {
       status: 200,

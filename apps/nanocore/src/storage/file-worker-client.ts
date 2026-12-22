@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -258,7 +259,8 @@ class SharedFileWorkerClient {
   async call<T>(
     request: FileWorkerCallRequest,
     signal?: AbortSignal,
-    transferList?: readonly Transferable[]
+    transferList?: readonly Transferable[],
+    onAbortAfterPost?: () => void
   ): Promise<T> {
     if (signal?.aborted) {
       throw new FileWorkerError('io_error', 'File operation aborted.');
@@ -307,17 +309,26 @@ class SharedFileWorkerClient {
       if (outcome.ok) return outcome.value as T;
       throw outcome.error;
     }
+    let abortNotified = false;
+    const notifyAbortAfterPost = () => {
+      if (abortNotified) return;
+      abortNotified = true;
+      onAbortAfterPost?.();
+    };
     if (signal.aborted) {
+      notifyAbortAfterPost();
       throw new FileWorkerError('io_error', 'File operation aborted.');
     }
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => {
+        notifyAbortAfterPost();
         reject(new FileWorkerError('io_error', 'File operation aborted.'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
       void workerOutcome.then((outcome) => {
         signal.removeEventListener('abort', onAbort);
         if (signal.aborted) {
+          notifyAbortAfterPost();
           reject(new FileWorkerError('io_error', 'File operation aborted.'));
           return;
         }
@@ -932,9 +943,16 @@ export function fileWorkerPrepareBackupDownloadStream(
   },
   signal?: AbortSignal
 ): Promise<FileWorkerBackupDownloadPlan> {
+  const streamId = randomUUID();
   return sharedFileWorker.call<FileWorkerBackupDownloadPlan>(
-    { kind: 'prepare-backup-download-stream', ...input },
-    signal
+    { kind: 'prepare-backup-download-stream', ...input, streamId },
+    signal,
+    undefined,
+    () => {
+      // Post close synchronously on the same worker FIFO so abandoned preparations release their
+      // slot immediately after registration before any queued follow-up prepare executes.
+      void fileWorkerCloseBackupDownloadStream({ streamId }).catch(() => undefined);
+    }
   );
 }
 

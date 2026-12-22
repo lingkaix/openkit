@@ -19,8 +19,12 @@ import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { zstdDecompressSync } from 'node:zlib';
-import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
+import {
+  AgentEnvironmentPackageSchema,
+  parseWorkspaceMcpServerCatalog,
+  redactAgentEnvironmentPackageSnapshot,
+} from '@openkit/config-schema';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -165,7 +169,7 @@ function insertLegalHold(dataRoot: string, workspaceId: string, generation = 1):
            evidence_bundle_id, workspace_id, source_kind, summary,
            raw_evidence_refs_json, redacted_evidence_refs_json, content_digests_json,
            retention_class, sensitivity_class, import_status, required_features_json, created_at
-         ) VALUES (?, ?, 'operator', 'Active Hold', '[]', '[]', '{}', 'legal-hold', 'internal', 'native', '[]', ?)`
+         ) VALUES (?, ?, 'operator', 'Active Hold', '[]', '[]', '[]', 'legal-hold', 'internal', 'collected', '[]', ?)`
       )
       .run(`evb_${randomUUID()}`, workspaceId, new Date().toISOString());
   } finally {
@@ -3452,5 +3456,706 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     expect(readdirSync(backupsRoot)).toEqual([bak1]);
+  });
+
+  it('review2-n1-a39ecfd4d A1: verifies retained Worker transcript, capture-raw, observation-body, and AEP snapshot files against owner digests while preserving absent, failed, withheld, quarantined, and expired records', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-a39e-a1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Retained Evidence Closure Workspace',
+    });
+
+    const now = new Date().toISOString();
+    const history = workspaceHistory(dataRoot, ws.id, CORE_CALLER);
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+    await createThread(history, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: ws.id },
+      name: 'Worker Transcript Thread',
+      status: 'active',
+      visibility: 'workspace',
+      entryPath: 'conversation',
+      createdAt: now,
+      updatedAt: now,
+      preview: 'Run worker task',
+    } as never);
+    await createTurn(history, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: ws.id },
+        triggerActor: { kind: 'user', id: adminId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Run worker task',
+      start: true,
+    });
+    await endTurn(history, turnId, { outcome: 'completed', completedAt: now });
+
+    await shutdownAllCoreStorageClients();
+
+    const wsLiveRoot = workspaceLiveDir(dataRoot, ws.id);
+    const wsDbFile = workspaceGenerationPath(wsLiveRoot, ws.id, 1);
+
+    // 1. Seed a valid redacted AEP snapshot file under runtime/launches/<launchId>/aep-snapshots/.
+    const launchId = allocateEntityId('launch');
+    const packageSnapshotId = `aepsnap_${turnId}_${launchId}`;
+    const aepSnapshot = redactAgentEnvironmentPackageSnapshot(
+      AgentEnvironmentPackageSchema.parse({
+        schemaVersion: 1,
+        packageId: `aepkg_${turnId}`,
+        snapshotId: packageSnapshotId,
+        createdAt: now,
+        scope: {
+          workspaceId: ws.id,
+          threadId,
+          turnId,
+          launchId,
+          triggerActor: { kind: 'user', id: adminId },
+          requestId: randomUUID(),
+        },
+        agent: {
+          agentId: 'worker-alpha',
+          profileId: 'coder',
+          displayName: 'Codex Worker',
+          runtimeKind: 'codex',
+          runtimeVersion: '0.153.4',
+          profileKind: 'coder',
+          instructions: [],
+          capabilityRequests: ['llm'],
+        },
+        runtime: {
+          image: {
+            kind: 'reference',
+            ref: 'ghcr.io/openkit/codex-worker:2026-06-16',
+            pullPolicy: 'if-not-present',
+          },
+          binaries: [{ id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' }],
+          command: {
+            argv: ['openkit-worker-shim'],
+            workingDirectory: '/workspace',
+            stdin: 'ignore',
+            stdout: 'pipe',
+            stderr: 'pipe',
+          },
+          process: { user: 'openkit-worker', group: 'openkit-worker', umask: '0022' },
+          session: { reuse: 'never', resumeHandleRef: null },
+        },
+        workspace: {
+          root: '/workspace',
+          inputs: [],
+          generatedFiles: [],
+          outputs: [],
+        },
+        supply: { skills: [], mcpServers: [], services: [] },
+        control: {
+          protocol: 'openkit-worker-control-v1',
+          mode: 'sandbox-integration',
+          bindings: {
+            capabilities: {
+              pathPrefix: '/capabilities/',
+              tokenRef: 'runtime://openkit/capability-token',
+            },
+            inference: {
+              pathPrefix: '/inference/',
+              tokenRef: 'runtime://openkit/inference-token',
+            },
+            workerControl: {
+              pathPrefix: '/worker-control/',
+              tokenRef: 'runtime://openkit/worker-control-token',
+            },
+          },
+          transcript: {
+            root: `/openkit/threads/${threadId}/codex/capture/${turnId}`,
+            eventsPath: `/openkit/threads/${threadId}/codex/capture/${turnId}/events.jsonl`,
+            itemsPath: `/openkit/threads/${threadId}/codex/capture/${turnId}/items.jsonl`,
+            flush: 'line',
+            import: 'turn-end',
+            required: true,
+          },
+          channels: {
+            events: 'batch',
+            artifacts: 'batch',
+            heartbeats: true,
+            logs: 'summary-only',
+          },
+          events: ['worker.ready', 'turn.started', 'item.created', 'turn.completed'],
+          adapter: { kind: 'openkit-worker-shim', targetRuntime: 'codex' },
+        },
+        capabilities: {
+          protocol: 'openkit-worker-capability-v1',
+          mode: 'disabled',
+          routes: [],
+        },
+        vault: { references: [], grants: [] },
+        policy: {
+          snapshotId: 'worker_turn_launch_policy',
+          filesystem: { default: 'deny', rules: [] },
+          network: { default: 'deny', rules: [] },
+          process: { default: 'deny', rules: [] },
+          inference: { allowedProviderInstanceIds: ['provider_openai_default'] },
+          secrets: { visibility: 'placeholder-only' },
+          artifacts: { outputsMustBeDeclared: true },
+        },
+        llm: {
+          mode: 'gateway',
+          preferredLogicalModelId: 'gpt-5',
+          routes: [
+            {
+              id: 'default-openai',
+              providerInstanceId: 'provider_openai_default',
+              model: 'gpt-5',
+              endpoint: { kind: 'openai-compatible', upstream: { kind: 'nanocore-gateway' } },
+              credentialVisibility: 'placeholder',
+            },
+          ],
+        },
+        resources: {
+          cpu: { maxCores: 2 },
+          memory: { maxBytes: 4_294_967_296 },
+          wallClock: { maxSeconds: 3600 },
+        },
+        observability: {
+          captureCoverage: { scope: 'server', value: 'off' },
+          audit: { required: true, formats: { preferred: 'ocsf-json' } },
+          evidence: { collectBackendLogs: true, collectSessionFiles: true },
+        },
+        backend: {
+          preferred: 'openshell',
+          allowedKinds: ['openshell'],
+          requiredCapabilities: ['container', 'transcript-sink'],
+          degrade: { allowHostMode: false, allowMissingAudit: false },
+        },
+        extensions: {},
+      })
+    );
+    const aepDigest = sha256Hex(JSON.stringify(aepSnapshot));
+    const aepPolicyDigest = `sha256:${sha256Hex(JSON.stringify(aepSnapshot.policy))}`;
+    const aepDir = join(wsLiveRoot, 'runtime', 'launches', launchId, 'aep-snapshots');
+    mkdirSync(aepDir, { recursive: true });
+    const aepPath = join(aepDir, `${packageSnapshotId}.json`);
+    const origAepBytes = Buffer.from(
+      `${JSON.stringify(
+        writeRetainedV1({
+          snapshotId: packageSnapshotId,
+          workspaceId: ws.id,
+          turnId,
+          threadId,
+          launchId,
+          agentId: 'worker-alpha',
+          packageId: `aepkg_${turnId}`,
+          runtimeKind: 'codex',
+          backendKind: 'openshell',
+          contentDigest: aepDigest,
+          snapshot: aepSnapshot,
+          createdAt: now,
+        }),
+        null,
+        2
+      )}\n`,
+      'utf8'
+    );
+    writeFileSync(aepPath, origAepBytes);
+
+    // 2. Seed retained Worker transcript files (verified + quarantined + withheld) + capture-raw + observation-body.
+    const verifiedBundleId = `evb_${sha256Hex(`worker-transcript:${packageSnapshotId}`).slice(0, 24)}`;
+    const eventsBytes = Buffer.from(
+      '{"type":"turn.started","seq":1}\n{"type":"turn.done","seq":2}\n'
+    );
+    const itemsBytes = Buffer.from('{"id":"itm_1","text":"Every line of this stays."}\n');
+    const eventsDigest = `sha256:${sha256Hex(eventsBytes)}`;
+    const itemsDigest = `sha256:${sha256Hex(itemsBytes)}`;
+    const verifiedBundleDir = join(wsLiveRoot, 'evidence', 'backend', verifiedBundleId);
+    mkdirSync(verifiedBundleDir, { recursive: true });
+    const liveEventsPath = join(verifiedBundleDir, 'events.jsonl');
+    const liveItemsPath = join(verifiedBundleDir, 'items.jsonl');
+    writeFileSync(liveEventsPath, eventsBytes);
+    writeFileSync(liveItemsPath, itemsBytes);
+    chmodSync(liveEventsPath, 0o444);
+    chmodSync(liveItemsPath, 0o444);
+
+    // Quarantined bundle (invalid UTF-8 bytes kept in quarantine).
+    const quarantinedBundleId = `evb_${sha256Hex('worker-transcript:quarantined').slice(0, 24)}`;
+    const quarantinedBytes = Buffer.from([0xff, 0x0a]);
+    const quarantinedDigest = `sha256:${sha256Hex(quarantinedBytes)}`;
+    const quarantinedDir = join(wsLiveRoot, 'evidence', 'backend', quarantinedBundleId);
+    mkdirSync(quarantinedDir, { recursive: true });
+    writeFileSync(join(quarantinedDir, 'events.jsonl'), quarantinedBytes);
+    chmodSync(join(quarantinedDir, 'events.jsonl'), 0o444);
+
+    // Withheld case: events.jsonl kept, items.jsonl withheld (listed in runtime_evidence downloadManifest, NOT in bundle or on disk).
+    const withheldBundleId = `evb_${sha256Hex('worker-transcript:withheld').slice(0, 24)}`;
+    const withheldEventsBytes = Buffer.from('{"type":"turn.started","seq":1}\n');
+    const withheldEventsDigest = `sha256:${sha256Hex(withheldEventsBytes)}`;
+    const withheldItemsDigest = `sha256:${sha256Hex('secret-token-withheld')}`;
+    const withheldDir = join(wsLiveRoot, 'evidence', 'backend', withheldBundleId);
+    mkdirSync(withheldDir, { recursive: true });
+    writeFileSync(join(withheldDir, 'events.jsonl'), withheldEventsBytes);
+    chmodSync(join(withheldDir, 'events.jsonl'), 0o444);
+
+    // workspace-capture-raw bundle.
+    const collectionId = `turn-end-${sha256Hex('capture-raw-test')}`;
+    const captureBundleId = `evb_capture_${collectionId}`;
+    const captureCompleteBytes = Buffer.from('capture-candidate-payload-bytes');
+    const captureCompleteDigest = `sha256:${sha256Hex(captureCompleteBytes)}`;
+    const captureDir = join(wsLiveRoot, 'evidence', 'backend', 'workspace-capture', collectionId);
+    mkdirSync(captureDir, { recursive: true });
+    const liveCaptureCompletePath = join(captureDir, 'complete');
+    writeFileSync(liveCaptureCompletePath, captureCompleteBytes);
+    writeFileSync(
+      join(captureDir, 'collection.json'),
+      JSON.stringify(
+        writeRetainedV1({
+          identity: { workspaceId: ws.id, collectionId },
+          result: {
+            outcome: 'candidate',
+            sha256: captureCompleteDigest,
+            byteLength: captureCompleteBytes.byteLength,
+          },
+        })
+      ),
+      'utf8'
+    );
+
+    // Promoted work-observation-body bundle (bare 64-hex digest).
+    const obsBundleId = `evb_work_${sha256Hex('obs-body-test')}`;
+    const obsBytes = Buffer.from('restricted-work-observation-body');
+    const obsHex = sha256Hex(obsBytes);
+    const obsDir = join(wsLiveRoot, 'evidence', 'backend', obsBundleId, 'raw');
+    mkdirSync(obsDir, { recursive: true });
+    writeFileSync(join(obsDir, 'content'), obsBytes);
+
+    // Expired bundle (no raw files on disk, rawEvidenceRefs = []).
+    const expiredBundleId = `evb_${sha256Hex('expired-bundle').slice(0, 24)}`;
+
+    const wsDb = new Database(wsDbFile);
+    try {
+      const insertBundle = wsDb.prepare(
+        `INSERT INTO evidence_bundles (
+           schema_version, evidence_bundle_id, workspace_id, thread_id, goal_id, turn_id,
+           launch_id, backend_type, source_kind, summary, raw_evidence_refs_json,
+           redacted_evidence_refs_json, content_digests_json, retention_class,
+           sensitivity_class, import_status, required_features_json, created_at
+         ) VALUES (1, ?, ?, ?, NULL, ?, ?, 'nanohost', ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)`
+      );
+      insertBundle.run(
+        verifiedBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'worker-transcript',
+        'Verified worker transcript',
+        JSON.stringify([
+          { kind: 'worker-transcript', ref: 'events.jsonl' },
+          { kind: 'worker-transcript', ref: 'items.jsonl' },
+        ]),
+        JSON.stringify([eventsDigest, itemsDigest]),
+        'restricted-raw',
+        'restricted',
+        'verified',
+        JSON.stringify(['evidence.bundle.v1', 'worker.runtime-provenance.v1']),
+        now
+      );
+      insertBundle.run(
+        quarantinedBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'worker-transcript',
+        'Quarantined worker transcript',
+        JSON.stringify([{ kind: 'worker-transcript', ref: 'events.jsonl' }]),
+        JSON.stringify([quarantinedDigest]),
+        'restricted-raw',
+        'restricted',
+        'quarantined',
+        JSON.stringify(['evidence.bundle.v1', 'worker.runtime-provenance.v1']),
+        now
+      );
+      insertBundle.run(
+        withheldBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'worker-transcript',
+        'Partially kept worker transcript (items.jsonl withheld)',
+        JSON.stringify([{ kind: 'worker-transcript', ref: 'events.jsonl' }]),
+        JSON.stringify([withheldEventsDigest]),
+        'restricted-raw',
+        'restricted',
+        'verified',
+        JSON.stringify(['evidence.bundle.v1', 'worker.runtime-provenance.v1']),
+        now
+      );
+      insertBundle.run(
+        captureBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'workspace-capture-raw',
+        'Original capture source',
+        JSON.stringify([
+          {
+            kind: 'workspace-capture-raw',
+            ref: `evidence/backend/workspace-capture/${collectionId}/complete`,
+          },
+          {
+            kind: 'workspace-capture-raw',
+            ref: `evidence/backend/workspace-capture/${collectionId}/collection.json`,
+          },
+        ]),
+        JSON.stringify([captureCompleteDigest]),
+        'restricted-raw',
+        'restricted',
+        'collected',
+        JSON.stringify([]),
+        now
+      );
+      insertBundle.run(
+        obsBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        null,
+        'work-observation-body',
+        'Restricted admitted work content.',
+        JSON.stringify([{ kind: 'work-observation-body', ref: 'raw/content' }]),
+        JSON.stringify([obsHex]),
+        'restricted-raw',
+        'restricted',
+        'promoted',
+        JSON.stringify(['openkit.work-observations.v1']),
+        now
+      );
+      insertBundle.run(
+        expiredBundleId,
+        ws.id,
+        threadId,
+        turnId,
+        null,
+        'work-observation-body',
+        'Expired observation body',
+        JSON.stringify([]),
+        JSON.stringify([obsHex]),
+        'restricted-raw',
+        'restricted',
+        'expired',
+        JSON.stringify([]),
+        now
+      );
+
+      const insertRuntimeEvidence = wsDb.prepare(
+        `INSERT INTO runtime_evidence (
+           schema_version, runtime_evidence_id, workspace_id, thread_id, turn_id, goal_id,
+           task_id, launch_id, backend_type, backend_version, placement, phase, summary,
+           policy_digest, worker_image, sandbox_summary, capability_summary,
+           upload_manifest_json, download_manifest_json, transcript_summary,
+           workspace_change_summary, control_summary, outcome, exit_code, signal,
+           stop_reason, error_code, error_message, redacted_stdout_summary,
+           redacted_stderr_summary, evidence_bundle_ids_json, content_digests_json,
+           required_features_json, created_at, started_at, completed_at, collected_at
+         ) VALUES (
+           1, ?, ?, ?, ?, NULL, NULL, ?, 'nanohost', NULL, 'unknown', 'transcript-collection',
+           ?, ?, NULL, NULL, NULL, '[]', ?, ?, NULL, NULL, ?, NULL, NULL, NULL, ?, NULL,
+           NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?
+         )`
+      );
+      // Verified transcript runtime evidence linking verifiedBundleId + AEP snapshot policyDigest.
+      insertRuntimeEvidence.run(
+        `rte_${sha256Hex(packageSnapshotId).slice(0, 24)}`,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'Transcript matches live reports.',
+        aepPolicyDigest,
+        JSON.stringify([
+          { path: 'events.jsonl', size: eventsBytes.byteLength, digest: eventsDigest },
+          { path: 'items.jsonl', size: itemsBytes.byteLength, digest: itemsDigest },
+        ]),
+        `events.jsonl: kept. items.jsonl: kept. Package ${packageSnapshotId}.`,
+        'succeeded',
+        null,
+        JSON.stringify([verifiedBundleId]),
+        JSON.stringify([eventsDigest, itemsDigest]),
+        JSON.stringify(['runtime.evidence.v1', 'worker.runtime-provenance.v1']),
+        now,
+        now
+      );
+      // Withheld transcript runtime evidence (items.jsonl withheld -> in downloadManifest, NOT on disk).
+      insertRuntimeEvidence.run(
+        `rte_${sha256Hex('withheld-rte').slice(0, 24)}`,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'items.jsonl withheld due to credential.',
+        aepPolicyDigest,
+        JSON.stringify([
+          {
+            path: 'events.jsonl',
+            size: withheldEventsBytes.byteLength,
+            digest: withheldEventsDigest,
+          },
+          { path: 'items.jsonl', size: 21, digest: withheldItemsDigest },
+        ]),
+        `events.jsonl: kept. items.jsonl: arrived, not kept (contains_credential). Package ${packageSnapshotId}.`,
+        'succeeded',
+        null,
+        JSON.stringify([withheldBundleId]),
+        JSON.stringify([withheldEventsDigest, withheldItemsDigest]),
+        JSON.stringify(['runtime.evidence.v1', 'worker.runtime-provenance.v1']),
+        now,
+        now
+      );
+      // Absent / failed transcript runtime evidence (0 bundles kept).
+      insertRuntimeEvidence.run(
+        `rte_${sha256Hex('absent-rte').slice(0, 24)}`,
+        ws.id,
+        threadId,
+        turnId,
+        launchId,
+        'Worker wrote no transcript files.',
+        aepPolicyDigest,
+        JSON.stringify([]),
+        `events.jsonl: the Worker wrote none. Package ${packageSnapshotId}.`,
+        'failed',
+        'worker_transcript_missing',
+        JSON.stringify([]),
+        JSON.stringify([]),
+        JSON.stringify(['runtime.evidence.v1', 'worker.runtime-provenance.v1']),
+        now,
+        now
+      );
+    } finally {
+      wsDb.close();
+    }
+
+    // Baseline: clean capture + verify MUST succeed across all retained + absent/failed/withheld/quarantined/expired records.
+    const cleanBakId = allocateEntityId('wsbak');
+    const cleanCapture = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: cleanBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    expect(cleanCapture.disposition).toBe('sealed');
+    const cleanVerify = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: cleanBakId,
+    });
+    expect(cleanVerify.disposition).toBe('verified');
+
+    const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
+
+    // Same-length 1-byte tamper of live Worker transcript events.jsonl (preserving mode 0o444) MUST fail capture.
+    const tamperedEvents = Buffer.from(eventsBytes);
+    tamperedEvents[0] = tamperedEvents[0]! ^ 0x01;
+    expect(tamperedEvents.byteLength).toBe(eventsBytes.byteLength);
+    chmodSync(liveEventsPath, 0o600);
+    writeFileSync(liveEventsPath, tamperedEvents);
+    chmodSync(liveEventsPath, 0o444);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    expect(readdirSync(backupsRoot)).toEqual([cleanBakId]);
+
+    // Missing live Worker transcript events.jsonl MUST fail capture.
+    unlinkSync(liveEventsPath);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    expect(readdirSync(backupsRoot)).toEqual([cleanBakId]);
+
+    // Restore live events.jsonl.
+    writeFileSync(liveEventsPath, eventsBytes);
+    chmodSync(liveEventsPath, 0o444);
+
+    // Same-length 1-byte tamper INSIDE sealed backup WITH matching rewritten manifest.json + seal.json MUST STILL fail verify.
+    const sealedBundleDir = join(backupsRoot, cleanBakId);
+    const sealedEventsRel = `evidence/backend/${verifiedBundleId}/events.jsonl`;
+    const sealedEventsPath = join(sealedBundleDir, ...sealedEventsRel.split('/'));
+    const sealedManifestPath = join(sealedBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const sealedSealPath = join(sealedBundleDir, WORKSPACE_BACKUP_SEAL_FILE);
+    const origManifestText = readFileSync(sealedManifestPath, 'utf8');
+    const origSealText = readFileSync(sealedSealPath, 'utf8');
+    chmodSync(sealedEventsPath, 0o600);
+    writeFileSync(sealedEventsPath, tamperedEvents);
+    chmodSync(sealedEventsPath, 0o444);
+    const rewrittenManifest = JSON.parse(origManifestText) as {
+      inventory: Array<{ path: string; sha256: string; bytes: number }>;
+    };
+    const evEntry = rewrittenManifest.inventory.find((entry) => entry.path === sealedEventsRel);
+    expect(evEntry).toBeDefined();
+    evEntry!.sha256 = `sha256:${sha256Hex(tamperedEvents)}`;
+    const rewrittenManifestText = `${JSON.stringify(rewrittenManifest, null, 2)}\n`;
+    writeFileSync(sealedManifestPath, rewrittenManifestText, 'utf8');
+    const rewrittenSeal = JSON.parse(origSealText) as { manifestDigest: string };
+    rewrittenSeal.manifestDigest = `sha256:${sha256Hex(Buffer.from(rewrittenManifestText, 'utf8'))}`;
+    writeFileSync(sealedSealPath, `${JSON.stringify(rewrittenSeal, null, 2)}\n`, 'utf8');
+
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: cleanBakId,
+      })
+    ).rejects.toThrow();
+
+    // Restore sealed backup and confirm verify passes again.
+    chmodSync(sealedEventsPath, 0o600);
+    writeFileSync(sealedEventsPath, eventsBytes);
+    chmodSync(sealedEventsPath, 0o444);
+    writeFileSync(sealedManifestPath, origManifestText, 'utf8');
+    writeFileSync(sealedSealPath, origSealText, 'utf8');
+    expect(
+      (
+        await verifyWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: cleanBakId,
+        })
+      ).disposition
+    ).toBe('verified');
+
+    // Same-length 1-byte tamper of workspace-capture-raw complete file MUST fail capture.
+    const tamperedCapture = Buffer.from(captureCompleteBytes);
+    tamperedCapture[0] = tamperedCapture[0]! ^ 0x01;
+    writeFileSync(liveCaptureCompletePath, tamperedCapture);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    writeFileSync(liveCaptureCompletePath, captureCompleteBytes);
+
+    // Same-length 1-byte tamper of retained AEP snapshot MUST fail capture.
+    const tamperedAepText = origAepBytes.toString('utf8').replace('worker-alpha', 'worker-alphb');
+    expect(Buffer.byteLength(tamperedAepText, 'utf8')).toBe(origAepBytes.byteLength);
+    writeFileSync(aepPath, tamperedAepText, 'utf8');
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    writeFileSync(aepPath, origAepBytes);
+
+    // Final capture after full restore succeeds.
+    const finalBakId = allocateEntityId('wsbak');
+    expect(
+      (
+        await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: finalBakId,
+          purpose: 'backup',
+          requestId: randomUUID(),
+        })
+      ).disposition
+    ).toBe('sealed');
+  });
+
+  it('review2-n1-a39ecfd4d B1: reclaiming aborted download preparations preserves worker stream capacity without restarting the file worker', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-a39e-b1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Download Abort Capacity Workspace',
+    });
+    const backupId = allocateEntityId('wsbak');
+    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    expect(captured.disposition).toBe('sealed');
+
+    // Control: ordinary download returns 200 and streams valid Zstd tar archive.
+    const controlRes = await downloadWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId,
+    });
+    expect(controlRes.status).toBe(200);
+    const controlBytes = Buffer.from(await controlRes.arrayBuffer());
+    expect(zstdDecompressSync(controlBytes).byteLength).toBeGreaterThan(0);
+
+    // Sequential 64 immediately-aborted downloads (exact reviewer reproducer).
+    for (let i = 0; i < 64; i += 1) {
+      const controller = new AbortController();
+      const pending = downloadWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId,
+        signal: controller.signal,
+      });
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+    }
+
+    // Concurrent 64 immediately-aborted downloads as well.
+    const concurrentControllers = Array.from({ length: 64 }, () => new AbortController());
+    const concurrentPending = concurrentControllers.map((controller) =>
+      downloadWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId,
+        signal: controller.signal,
+      })
+    );
+    for (const controller of concurrentControllers) controller.abort();
+    const settled = await Promise.allSettled(concurrentPending);
+    expect(settled.every((result) => result.status === 'rejected')).toBe(true);
+
+    // Without restarting the file worker, the next ordinary download MUST succeed cleanly.
+    const followUpRes = await downloadWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId,
+    });
+    expect(followUpRes.status).toBe(200);
+    const followUpBytes = Buffer.from(await followUpRes.arrayBuffer());
+    expect(zstdDecompressSync(followUpBytes).byteLength).toBeGreaterThan(0);
   });
 });

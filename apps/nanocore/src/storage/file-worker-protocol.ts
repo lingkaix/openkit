@@ -340,6 +340,7 @@ export type FileWorkerRequest =
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly backupId: string;
+      readonly streamId?: string | undefined;
     }
   | {
       readonly id: number;

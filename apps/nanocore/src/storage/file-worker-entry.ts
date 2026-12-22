@@ -48,6 +48,7 @@ import {
   LaunchIdSchema,
   readRetainedV1,
   ThreadIdSchema,
+  TimestampSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
@@ -125,6 +126,11 @@ import {
   readInlineContentBody,
   readVerifiedFile,
 } from './content-body.js';
+import {
+  assertEvidenceBundleDirectoryId,
+  type EvidenceBundleRow,
+  evidenceBundleFromRow,
+} from './evidence-bundle-records.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
@@ -196,6 +202,7 @@ import {
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
 } from './workspace-backup-bundle.js';
+import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
 class WorkerTaskError extends Error {
   constructor(
@@ -655,6 +662,18 @@ const ExportContextPackageTraceSchema = z.object({
   fileInventory: z.array(ExportContextPackageFileEntrySchema),
 });
 
+const CONTEXT_PACKAGE_MANIFEST_FIELDS = [
+  'fileInventory',
+  'includedItemIds',
+  'knowledgeSelections',
+  'materialSelections',
+  'policyVersion',
+  'sourceFiles',
+  'reporting',
+  'workerRequestDigest',
+  'workerRequestItemId',
+] as const;
+
 function parseExportContextPackageTrace(value: unknown, manifestBytes?: Uint8Array) {
   let combined: unknown = value;
   if (manifestBytes !== undefined) {
@@ -672,6 +691,11 @@ function parseExportContextPackageTrace(value: unknown, manifestBytes?: Uint8Arr
       .parse(manifest.fileInventory);
     combined = {
       ...metadata,
+      ...Object.fromEntries(
+        CONTEXT_PACKAGE_MANIFEST_FIELDS.filter((field) => Object.hasOwn(manifest, field)).map(
+          (field) => [field, manifest[field]]
+        )
+      ),
       fileInventory: [
         ...manifestInventory,
         {
@@ -679,8 +703,24 @@ function parseExportContextPackageTrace(value: unknown, manifestBytes?: Uint8Arr
           byteLength: manifestBytes.byteLength,
           contentDigest: `sha256:${sha256Hex(manifestBytes)}`,
         },
-      ],
+      ].sort((left, right) => compareCodeUnits(left.path, right.path)),
     };
+  }
+  const combinedObj = combined as Record<string, unknown> | null;
+  if (
+    combinedObj &&
+    typeof combinedObj === 'object' &&
+    !Array.isArray(combinedObj) &&
+    typeof combinedObj.contextPackageDigest === 'string'
+  ) {
+    const { contextPackageDigest, ...traceWithoutDigest } = combinedObj;
+    const expected = `ctxpkg_sha256_${sha256Hex(Buffer.from(canonicalJsonText(traceWithoutDigest), 'utf8'))}`;
+    if (contextPackageDigest !== expected) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Worker Context Package trace digest mismatch.'
+      );
+    }
   }
   const parsed = ExportContextPackageTraceSchema.parse(combined);
   for (const entry of parsed.fileInventory) {
@@ -1946,16 +1986,77 @@ function ensureDirectoriesTrackingCreated(
 
 const LIGHT_APP_DB_EXT = LIGHT_APP_DB_BASENAME.slice(LIGHT_APP_DB_BASENAME.lastIndexOf('.'));
 const UUID_STEM_RE = /^[a-f0-9-]{36}$/;
+const AEP_SNAPSHOT_REL_RE = /^runtime\/launches\/([^/]+)\/aep-snapshots\/([^/]+)\.json$/;
+const CONTEXT_PACKAGE_TRACE_REL_RE = /^threads\/([^/]+)\/turns\/([^/]+)\/context-package\.json$/;
+const TRANSCRIPT_PACKAGE_SUMMARY_RE = /Package ([^.\s]+)\.$/;
+
+const RetainedAepSnapshotRecordSchema = z
+  .object({
+    snapshotId: z.string().min(1),
+    workspaceId: WorkspaceIdSchema,
+    turnId: TurnIdSchema,
+    threadId: ThreadIdSchema,
+    launchId: LaunchIdSchema,
+    agentId: z.string().min(1),
+    packageId: z.string().min(1),
+    runtimeKind: z.string().min(1),
+    backendKind: z.string().min(1),
+    contentDigest: z.string().min(1),
+    snapshot: z.record(z.string(), z.any()),
+    createdAt: TimestampSchema,
+  })
+  .strip();
+
+const RetainedRawWorkspaceCaptureSchema = z
+  .object({
+    identity: z
+      .object({
+        workspaceId: WorkspaceIdSchema,
+        collectionId: z.string().min(1),
+      })
+      .passthrough(),
+    result: z
+      .object({
+        outcome: z.literal('candidate'),
+        sha256: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+        byteLength: z.number().int().positive(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+const RuntimeEvidenceManifestEntryListSchema = z.array(
+  z
+    .object({
+      path: z.string().min(1),
+      size: z.number().int().nonnegative(),
+      digest: z.string().min(1),
+    })
+    .strict()
+);
+
+function normalizeSha256Digest(raw: string): string {
+  if (/^sha256:[a-f0-9]{64}$/.test(raw)) return raw;
+  if (/^[a-f0-9]{64}$/.test(raw)) return `sha256:${raw}`;
+  throw new Error(`Invalid retained SHA-256 digest format: ${raw}`);
+}
 
 /**
  * Shared local reference closure verifier for both server Workspace backup bundles and placed
- * restored Workspace roots (review2-n1-93062c5e2 A1, review2-n1-b3b95754f A3, review2-n1-8e7dd44fa A1):
+ * restored Workspace roots (review2-n1-93062c5e2 A1, review2-n1-b3b95754f A3, review2-n1-8e7dd44fa A1,
+ * review2-n1-a39ecfd4d A1):
  * verifies every installed Light App DB + snapshot pair, every retained Catalog Skill/Plugin
  * snapshot tree digest, every committed Artifact version (current AND historical) payload and
  * version record via the Artifact owner plus all `artifact-reference` Items and `artifact_reviews`,
  * every Knowledge Notebook head, schema, Git tree, raw source file, Proposal document, and Review,
- * and every inline or file-backed `ContentBody` in `control_product_entries` and
- * `control_work_observations` against exact owner digests.
+ * every inline or file-backed `ContentBody` in `control_product_entries` and
+ * `control_work_observations`, every retained `evidence_bundles` local file member
+ * (`worker-transcript`, `workspace-capture-raw`, `work-observation-body`, and any other
+ * `restricted-raw` bundle with local refs, preserving explicit absent/failed/withheld/expired
+ * states) plus `runtime_evidence` and `workspace_reconciliation_records` bundle links, every
+ * retained AEP snapshot under `runtime/launches/<launchId>/aep-snapshots/<snapshotId>.json`, and
+ * every Worker Context Package under `threads/<threadId>/turns/<turnId>/context-package{.json,/*}`
+ * against exact owner digests.
  */
 function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
   readonly treeDir: string;
@@ -1971,6 +2072,18 @@ function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
   } = input;
   const owner: ContentOwner = { kind: 'workspace', workspaceId };
   const requiredLightAppIds = new Set<string>();
+  const threadIds = new Set<string>();
+  const turnToThread = new Map<string, string>();
+  const verifiedAepById = new Map<
+    string,
+    {
+      readonly launchId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly policyDigest: string;
+      readonly hasContextSlot: boolean;
+    }
+  >();
 
   // 1. Every entry under bundleDir/light-apps/ represents an installed Light App directory whose
   //    live database (and any recovery snapshot pair) must be present in the tree.
@@ -2049,6 +2162,65 @@ function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
     }
   }
 
+  // 2b. Verify every retained AEP snapshot file under runtime/launches/<launchId>/aep-snapshots/.
+  for (const relPath of inventoryPathSet) {
+    const match = AEP_SNAPSHOT_REL_RE.exec(relPath);
+    if (!match) continue;
+    const [, pathLaunchId, pathSnapshotId] = match;
+    assertSafeWorkspacePathSegment(pathLaunchId!, 'launch ID');
+    assertSafeWorkspacePathSegment(pathSnapshotId!, 'snapshot id');
+    const rawText = readCanonicalTextFile(join(bundleDir, ...relPath.split('/')));
+    const parsed = readRetainedV1(JSON.parse(rawText), (value) =>
+      RetainedAepSnapshotRecordSchema.parse(value)
+    );
+    if (parsed.contentDigest !== sha256Hex(JSON.stringify(parsed.snapshot))) {
+      throw new Error(
+        `Workspace backup AEP snapshot digest mismatch: ${pathLaunchId}/${pathSnapshotId}`
+      );
+    }
+    const snapshot = RetainedAgentEnvironmentPackageSchema.parse(parsed.snapshot);
+    if (
+      !isDeepStrictEqual(
+        parsed.snapshot,
+        redactAgentEnvironmentPackageSnapshot(parsed.snapshot as AgentEnvironmentPackage)
+      )
+    ) {
+      throw new Error(
+        `Workspace backup AEP snapshot is not redacted: ${pathLaunchId}/${pathSnapshotId}`
+      );
+    }
+    if (
+      parsed.workspaceId !== workspaceId ||
+      parsed.launchId !== pathLaunchId ||
+      parsed.snapshotId !== pathSnapshotId ||
+      snapshot.snapshotId !== parsed.snapshotId ||
+      snapshot.scope.workspaceId !== parsed.workspaceId ||
+      snapshot.scope.turnId !== parsed.turnId ||
+      snapshot.scope.threadId !== parsed.threadId ||
+      snapshot.scope.launchId !== parsed.launchId ||
+      snapshot.agent.agentId !== parsed.agentId ||
+      snapshot.packageId !== parsed.packageId ||
+      snapshot.agent.runtimeKind !== parsed.runtimeKind ||
+      snapshot.backend.preferred !== parsed.backendKind
+    ) {
+      throw new Error(
+        `Workspace backup AEP snapshot lineage mismatch: ${pathLaunchId}/${pathSnapshotId}`
+      );
+    }
+    if (verifiedAepById.has(parsed.snapshotId)) {
+      throw new Error(`Workspace backup contains duplicate AEP snapshot: ${parsed.snapshotId}`);
+    }
+    verifiedAepById.set(parsed.snapshotId, {
+      launchId: parsed.launchId,
+      threadId: parsed.threadId,
+      turnId: parsed.turnId,
+      policyDigest: `sha256:${sha256Hex(JSON.stringify(snapshot.policy))}`,
+      hasContextSlot: snapshot.workspace.inputs.some(
+        (entry) => entry.materialization?.slotId === 'context'
+      ),
+    });
+  }
+
   // 3. Inspect the selected Workspace DB read-only for every local owner reference closure and
   //    exact content-digest integrity.
   withReadOnlySqliteInWorker(wsDbPath, (sqlite) => {
@@ -2057,6 +2229,23 @@ function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
       .get(workspaceId) as { readonly id: string } | undefined;
     if (!wsRow) {
       throw new Error('Workspace backup database does not belong to the declared Workspace.');
+    }
+
+    const threadRows = sqlite
+      .prepare('SELECT id, workspace_id FROM control_threads')
+      .all() as Array<{ readonly id: string; readonly workspace_id: string }>;
+    for (const row of threadRows) {
+      if (row.workspace_id !== workspaceId) {
+        throw new Error(`Workspace backup Thread belongs to another Workspace: ${row.id}`);
+      }
+      threadIds.add(row.id);
+    }
+    const turnRows = sqlite.prepare('SELECT id, thread_id FROM control_turns').all() as Array<{
+      readonly id: string;
+      readonly thread_id: string;
+    }>;
+    for (const row of turnRows) {
+      turnToThread.set(row.id, row.thread_id);
     }
 
     // 3a. Presentations referencing Light Apps.
@@ -2336,6 +2525,334 @@ function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
         verifyContentBody(parsed);
       }
     }
+
+    // 3e. Retained EvidenceBundle local members (`worker-transcript`, `workspace-capture-raw`,
+    //     `work-observation-body`, and any other `restricted-raw` bundle with local refs), plus
+    //     `runtime_evidence` and `workspace_reconciliation_records` bundle links, preserving
+    //     explicit absent, failed, withheld, and expired records (review2-n1-a39ecfd4d A1).
+    const evidenceBundleRows = sqlite
+      .prepare(
+        `SELECT
+          schema_version,
+          evidence_bundle_id,
+          workspace_id,
+          thread_id,
+          goal_id,
+          turn_id,
+          launch_id,
+          backend_type,
+          source_kind,
+          summary,
+          raw_evidence_refs_json,
+          redacted_evidence_refs_json,
+          content_digests_json,
+          retention_class,
+          sensitivity_class,
+          import_status,
+          required_features_json,
+          created_at
+        FROM evidence_bundles`
+      )
+      .all() as EvidenceBundleRow[];
+    const verifiedBundles = new Map<string, ReturnType<typeof evidenceBundleFromRow>>();
+    const verifiedTranscriptFileSizes = new Map<string, number>();
+    for (const row of evidenceBundleRows) {
+      const bundle = evidenceBundleFromRow(row);
+      if (bundle.workspaceId !== workspaceId) {
+        throw new Error(
+          `Workspace backup EvidenceBundle belongs to another Workspace: ${bundle.id}`
+        );
+      }
+      assertEvidenceBundleDirectoryId(bundle.id);
+      verifiedBundles.set(bundle.id, bundle);
+
+      if (bundle.importStatus === 'expired') {
+        if (bundle.rawEvidenceRefs.length > 0) {
+          throw new Error(
+            `Workspace backup expired EvidenceBundle still declares raw refs: ${bundle.id}`
+          );
+        }
+        continue;
+      }
+
+      if (bundle.sourceKind === 'worker-transcript') {
+        if (bundle.rawEvidenceRefs.length !== bundle.contentDigests.length) {
+          throw new Error(
+            `Workspace backup worker-transcript EvidenceBundle ref/digest count mismatch: ${bundle.id}`
+          );
+        }
+        for (let i = 0; i < bundle.rawEvidenceRefs.length; i += 1) {
+          const ref = bundle.rawEvidenceRefs[i]!;
+          const expectedDigest = normalizeSha256Digest(bundle.contentDigests[i]!);
+          if (ref.kind !== 'worker-transcript' || ref.ref.includes('/')) {
+            throw new Error(
+              `Workspace backup worker-transcript ref is invalid: ${bundle.id}/${ref.ref}`
+            );
+          }
+          assertSafeWorkspacePathSegment(ref.ref, 'Worker transcript evidence file');
+          const relPath = `evidence/backend/${bundle.id}/${ref.ref}`;
+          if (!inventoryPathSet.has(relPath)) {
+            throw new Error(`Workspace backup omits retained Worker transcript file: ${relPath}`);
+          }
+          const measured = measureCanonicalFile(join(bundleDir, ...relPath.split('/')));
+          if (measured.contentDigest !== expectedDigest) {
+            throw new Error(
+              `Workspace backup Worker transcript file disagrees with owner digest: ${relPath}`
+            );
+          }
+          verifiedTranscriptFileSizes.set(`${bundle.id}\0${ref.ref}`, measured.byteLength);
+        }
+        continue;
+      }
+
+      if (bundle.sourceKind === 'workspace-capture-raw') {
+        if (bundle.rawEvidenceRefs.length === 0) continue;
+        if (bundle.contentDigests.length !== 1) {
+          throw new Error(
+            `Workspace backup workspace-capture-raw digest count is invalid: ${bundle.id}`
+          );
+        }
+        const expectedDigest = normalizeSha256Digest(bundle.contentDigests[0]!);
+        let collectionMetaRel: string | undefined;
+        let completeRel: string | undefined;
+        for (const rawRef of bundle.rawEvidenceRefs) {
+          assertWorkspaceArchiveFilePath(rawRef.ref);
+          if (!rawRef.ref.startsWith('evidence/backend/workspace-capture/')) {
+            throw new Error(
+              `Workspace backup workspace-capture-raw ref escapes capture root: ${rawRef.ref}`
+            );
+          }
+          if (!inventoryPathSet.has(rawRef.ref)) {
+            throw new Error(
+              `Workspace backup omits retained workspace-capture-raw file: ${rawRef.ref}`
+            );
+          }
+          if (rawRef.ref.endsWith('/collection.json')) collectionMetaRel = rawRef.ref;
+          else if (rawRef.ref.endsWith('/complete')) completeRel = rawRef.ref;
+        }
+        if (!collectionMetaRel || !completeRel) {
+          throw new Error(
+            `Workspace backup workspace-capture-raw bundle lacks collection.json or complete: ${bundle.id}`
+          );
+        }
+        const meta = readRetainedV1(
+          JSON.parse(readCanonicalTextFile(join(bundleDir, ...collectionMetaRel.split('/')))),
+          (value) => RetainedRawWorkspaceCaptureSchema.parse(value)
+        );
+        if (meta.identity.workspaceId !== workspaceId || meta.result.sha256 !== expectedDigest) {
+          throw new Error(
+            `Workspace backup workspace-capture-raw metadata disagrees with owner: ${bundle.id}`
+          );
+        }
+        const completeMeasured = measureCanonicalFile(join(bundleDir, ...completeRel.split('/')));
+        if (
+          completeMeasured.byteLength !== meta.result.byteLength ||
+          completeMeasured.contentDigest !== expectedDigest
+        ) {
+          throw new Error(
+            `Workspace backup workspace-capture-raw bytes disagree with owner digest: ${completeRel}`
+          );
+        }
+        continue;
+      }
+
+      if (bundle.sourceKind === 'work-observation-body') {
+        if (bundle.rawEvidenceRefs.length === 0) continue;
+        if (bundle.contentDigests.length !== 1) {
+          throw new Error(
+            `Workspace backup work-observation-body digest count is invalid: ${bundle.id}`
+          );
+        }
+        const expectedDigest = normalizeSha256Digest(bundle.contentDigests[0]!);
+        const relPath = `evidence/backend/${bundle.id}/raw/content`;
+        if (bundle.importStatus === 'promoted') {
+          if (!inventoryPathSet.has(relPath)) {
+            throw new Error(
+              `Workspace backup omits promoted work-observation-body file: ${relPath}`
+            );
+          }
+          const measured = measureCanonicalFile(join(bundleDir, ...relPath.split('/')));
+          if (measured.contentDigest !== expectedDigest) {
+            throw new Error(
+              `Workspace backup work-observation-body disagrees with owner digest: ${relPath}`
+            );
+          }
+        } else if (inventoryPathSet.has(relPath)) {
+          const measured = measureCanonicalFile(join(bundleDir, ...relPath.split('/')));
+          if (measured.contentDigest !== expectedDigest) {
+            throw new Error(
+              `Workspace backup staged work-observation-body disagrees with owner digest: ${relPath}`
+            );
+          }
+        }
+        continue;
+      }
+
+      if (bundle.retentionClass === 'restricted-raw' && bundle.rawEvidenceRefs.length > 0) {
+        const hasExactDigests = bundle.contentDigests.length === bundle.rawEvidenceRefs.length;
+        for (let i = 0; i < bundle.rawEvidenceRefs.length; i += 1) {
+          const rawRef = bundle.rawEvidenceRefs[i]!;
+          const relPath = rawRef.ref.startsWith('evidence/backend/')
+            ? rawRef.ref
+            : `evidence/backend/${bundle.id}/${rawRef.ref}`;
+          assertWorkspaceArchiveFilePath(relPath);
+          if (!inventoryPathSet.has(relPath)) {
+            throw new Error(
+              `Workspace backup omits retained restricted-raw evidence file: ${relPath}`
+            );
+          }
+          if (hasExactDigests) {
+            const expectedDigest = normalizeSha256Digest(bundle.contentDigests[i]!);
+            const measured = measureCanonicalFile(join(bundleDir, ...relPath.split('/')));
+            if (measured.contentDigest !== expectedDigest) {
+              throw new Error(
+                `Workspace backup restricted-raw evidence file disagrees with owner digest: ${relPath}`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const runtimeEvidenceRows = sqlite
+      .prepare(
+        `SELECT
+          runtime_evidence_id,
+          workspace_id,
+          phase,
+          policy_digest,
+          download_manifest_json,
+          transcript_summary,
+          evidence_bundle_ids_json
+        FROM runtime_evidence`
+      )
+      .all() as Array<{
+      readonly runtime_evidence_id: string;
+      readonly workspace_id: string;
+      readonly phase: string;
+      readonly policy_digest: string | null;
+      readonly download_manifest_json: string;
+      readonly transcript_summary: string | null;
+      readonly evidence_bundle_ids_json: string;
+    }>;
+    for (const row of runtimeEvidenceRows) {
+      if (row.workspace_id !== workspaceId) {
+        throw new Error(
+          `Workspace backup runtime_evidence belongs to another Workspace: ${row.runtime_evidence_id}`
+        );
+      }
+      const bundleIds = z.array(z.string().min(1)).parse(JSON.parse(row.evidence_bundle_ids_json));
+      for (const bundleId of bundleIds) {
+        if (!verifiedBundles.has(bundleId)) {
+          throw new Error(
+            `Workspace backup runtime_evidence references missing EvidenceBundle: ${row.runtime_evidence_id} -> ${bundleId}`
+          );
+        }
+      }
+      if (row.phase === 'transcript-collection') {
+        const downloadManifest = RuntimeEvidenceManifestEntryListSchema.parse(
+          JSON.parse(row.download_manifest_json)
+        );
+        const manifestByPath = new Map(downloadManifest.map((entry) => [entry.path, entry]));
+        for (const bundleId of bundleIds) {
+          const bundle = verifiedBundles.get(bundleId)!;
+          if (bundle.sourceKind !== 'worker-transcript' || bundle.importStatus === 'expired') {
+            continue;
+          }
+          for (let i = 0; i < bundle.rawEvidenceRefs.length; i += 1) {
+            const name = bundle.rawEvidenceRefs[i]!.ref;
+            const digest = normalizeSha256Digest(bundle.contentDigests[i]!);
+            const manifestEntry = manifestByPath.get(name);
+            if (!manifestEntry) continue;
+            const actualBytes = verifiedTranscriptFileSizes.get(`${bundle.id}\0${name}`);
+            if (manifestEntry.digest !== digest || manifestEntry.size !== actualBytes) {
+              throw new Error(
+                `Workspace backup runtime_evidence disagrees with retained Worker transcript file: ${bundle.id}/${name}`
+              );
+            }
+          }
+        }
+        if (row.policy_digest !== null && row.transcript_summary !== null) {
+          const pkgMatch = TRANSCRIPT_PACKAGE_SUMMARY_RE.exec(row.transcript_summary);
+          if (pkgMatch) {
+            const pkgId = pkgMatch[1]!;
+            const snap = verifiedAepById.get(pkgId);
+            if (!snap) {
+              throw new Error(
+                `Workspace backup omits AEP snapshot referenced by runtime_evidence: ${pkgId}`
+              );
+            }
+            if (snap.policyDigest !== row.policy_digest) {
+              throw new Error(
+                `Workspace backup AEP policy digest disagrees with runtime_evidence: ${pkgId}`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const reconciliationRows = sqlite
+      .prepare(
+        'SELECT reconciliation_record_id, workspace_id, payload_json FROM workspace_reconciliation_records'
+      )
+      .all() as Array<{
+      readonly reconciliation_record_id: string;
+      readonly workspace_id: string;
+      readonly payload_json: string;
+    }>;
+    for (const row of reconciliationRows) {
+      if (row.workspace_id !== workspaceId) {
+        throw new Error(
+          `Workspace backup reconciliation record belongs to another Workspace: ${row.reconciliation_record_id}`
+        );
+      }
+      const payload = JSON.parse(row.payload_json) as { readonly evidenceBundleIds?: unknown };
+      if (Array.isArray(payload.evidenceBundleIds)) {
+        for (const bundleId of payload.evidenceBundleIds) {
+          if (typeof bundleId !== 'string' || !verifiedBundles.has(bundleId)) {
+            throw new Error(
+              `Workspace backup reconciliation record references missing EvidenceBundle: ${row.reconciliation_record_id}`
+            );
+          }
+        }
+      }
+    }
+
+    // 3f. SQLite references to AEP snapshots (`workspace_materialization_records`,
+    //     `backend_workspace_handles`, `capability_calls`).
+    const materializationPackages = sqlite
+      .prepare('SELECT package_snapshot_id FROM workspace_materialization_records')
+      .all() as Array<{ readonly package_snapshot_id: string }>;
+    for (const row of materializationPackages) {
+      if (!verifiedAepById.has(row.package_snapshot_id)) {
+        throw new Error(
+          `Workspace backup omits AEP snapshot referenced by materialization record: ${row.package_snapshot_id}`
+        );
+      }
+    }
+    const handlePackages = sqlite
+      .prepare('SELECT package_snapshot_id FROM backend_workspace_handles')
+      .all() as Array<{ readonly package_snapshot_id: string }>;
+    for (const row of handlePackages) {
+      if (!verifiedAepById.has(row.package_snapshot_id)) {
+        throw new Error(
+          `Workspace backup omits AEP snapshot referenced by backend handle: ${row.package_snapshot_id}`
+        );
+      }
+    }
+    const capabilityPackages = sqlite
+      .prepare(
+        'SELECT DISTINCT package_snapshot_id FROM capability_calls WHERE package_snapshot_id IS NOT NULL'
+      )
+      .all() as Array<{ readonly package_snapshot_id: string }>;
+    for (const row of capabilityPackages) {
+      if (!verifiedAepById.has(row.package_snapshot_id)) {
+        throw new Error(
+          `Workspace backup omits AEP snapshot referenced by capability call: ${row.package_snapshot_id}`
+        );
+      }
+    }
   });
 
   // 4. Verify every collected Light App has its live database in inventory, matching app_metadata
@@ -2394,6 +2911,60 @@ function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
             throw new Error(`Workspace backup omits Light App snapshot metadata: ${snapMetaRel}`);
           }
         }
+      }
+    }
+  }
+
+  // 5. Verify every Worker Context Package trace and every file listed in its canonical inventory
+  //    against exact byte length and SHA-256 digest, plus reverse check from AEP context slot.
+  for (const [snapshotId, snap] of verifiedAepById) {
+    if (!snap.hasContextSlot) continue;
+    const expectedTraceRel = `threads/${snap.threadId}/turns/${snap.turnId}/context-package.json`;
+    if (!inventoryPathSet.has(expectedTraceRel)) {
+      throw new Error(
+        `Workspace backup omits Worker Context Package trace required by AEP ${snapshotId}: ${expectedTraceRel}`
+      );
+    }
+  }
+  for (const relPath of inventoryPathSet) {
+    const match = CONTEXT_PACKAGE_TRACE_REL_RE.exec(relPath);
+    if (!match) continue;
+    const [, pathThreadId, pathTurnId] = match;
+    const rawTrace = JSON.parse(readCanonicalTextFile(join(bundleDir, ...relPath.split('/'))));
+    const manifestRel = `threads/${pathThreadId}/turns/${pathTurnId}/context-package/package.json`;
+    const manifestBytes = inventoryPathSet.has(manifestRel)
+      ? Buffer.from(readCanonicalTextFile(join(bundleDir, ...manifestRel.split('/'))), 'utf8')
+      : undefined;
+    const trace = parseExportContextPackageTrace(rawTrace, manifestBytes);
+    const snap = verifiedAepById.get(trace.packageSnapshotId);
+    if (
+      trace.workspaceId !== workspaceId ||
+      trace.threadId !== pathThreadId ||
+      trace.turnId !== pathTurnId ||
+      !threadIds.has(trace.threadId) ||
+      turnToThread.get(trace.turnId) !== trace.threadId ||
+      !snap ||
+      snap.launchId !== trace.launchId ||
+      snap.threadId !== trace.threadId ||
+      snap.turnId !== trace.turnId
+    ) {
+      throw new Error(`Workspace backup Worker Context Package lineage mismatch: ${relPath}`);
+    }
+    const pkgBase = `threads/${trace.threadId}/turns/${trace.turnId}/context-package`;
+    for (const file of trace.fileInventory) {
+      const fileRel = `${pkgBase}/${file.path}`;
+      assertWorkspaceArchiveFilePath(fileRel);
+      if (!inventoryPathSet.has(fileRel)) {
+        throw new Error(`Workspace backup omits Worker Context Package file: ${fileRel}`);
+      }
+      const measured = measureCanonicalFile(join(bundleDir, ...fileRel.split('/')));
+      if (
+        measured.byteLength !== file.byteLength ||
+        measured.contentDigest !== file.contentDigest
+      ) {
+        throw new Error(
+          `Workspace backup Worker Context Package file disagrees with owner digest: ${fileRel}`
+        );
       }
     }
   }
@@ -3398,11 +3969,19 @@ function prepareBackupDownloadStreamSync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly backupId: string;
+  readonly streamId?: string | undefined;
 }): FileWorkerBackupDownloadPlan {
   if (activeBackupDownloadStreams.size >= MAX_ACTIVE_BACKUP_DOWNLOAD_STREAMS) {
     throw new WorkerTaskError(
       'recovery_required',
       'Too many concurrent Workspace backup download streams.'
+    );
+  }
+  const streamId = input.streamId ?? randomUUID();
+  if (activeBackupDownloadStreams.has(streamId)) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Duplicate Workspace backup download stream identifier.'
     );
   }
   const verified = verifyWorkspaceBackupSync({
@@ -3439,7 +4018,6 @@ function prepareBackupDownloadStreamSync(input: {
       sha256: entry.sha256,
     })),
   ];
-  const streamId = randomUUID();
   activeBackupDownloadStreams.set(streamId, {
     files,
     openFileIndex: null,
