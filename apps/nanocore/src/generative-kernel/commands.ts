@@ -216,6 +216,20 @@ export function createKernelOperations(dataRoot: string) {
           { signal: context.signal }
         )
       ).value,
+    'kernel.format.upgrade': () => {
+      throw new OperationError(
+        'unsupported_operation',
+        'No earlier Light App kernel format is supported.',
+        400
+      );
+    },
+    'kernel.snapshots.rollback': () => {
+      throw new OperationError(
+        'unsupported_operation',
+        'Restoring a Light App snapshot is not available.',
+        400
+      );
+    },
     'kernel.snapshots.list': async (input, context) =>
       client().read(
         await app(input, context, 'read'),
@@ -249,7 +263,7 @@ export function createKernelOperations(dataRoot: string) {
       typeof KERNEL_REMAINING_OPERATION_DEFINITIONS &
       Pick<
         typeof import('@openkit/app-api-schemas').LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
-        'kernel.snapshots.list'
+        'kernel.snapshots.list' | 'kernel.snapshots.rollback' | 'kernel.format.upgrade'
       >
   >;
 }
