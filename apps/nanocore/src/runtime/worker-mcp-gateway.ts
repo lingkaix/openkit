@@ -24,6 +24,7 @@ import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import type { CapabilityLedgerOwner, StartedCapabilityCall } from '../capability/usage-ledger.js';
 import { composeWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import { OperationError } from '../operation-error.js';
+import type { CoreDb } from '../storage/db.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
 import { type VaultBackend, vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -35,8 +36,8 @@ import {
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import type { RegisterWorkerMcpRoutesInput } from '../worker-mcp-routes.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 
 /** Maximum complete MCP result or explicit discovery observation, including metadata. */
@@ -1434,10 +1435,13 @@ export async function resolveWorkerMcpCredentials(input: {
     };
     readonly agent: { readonly agentId: string };
   };
-  readonly input: Pick<
-    RegisterWorkerMcpRoutesInput,
-    'coreDb' | 'workerMcpGateway' | 'vaultUnlockState'
-  > & { readonly vaultBackend?: () => VaultBackend };
+  readonly input: {
+    readonly coreDb?: CoreDb;
+    readonly workerMcpGateway: WorkerMcpGateway;
+    /** Process-local Vault state used only where the credential leaves Core. */
+    readonly vaultUnlockState?: VaultUnlockState | null;
+    readonly vaultBackend?: () => VaultBackend;
+  };
   readonly operation: 'mcp.list-tools' | 'mcp.call-tool';
   readonly resolved: ReturnType<typeof resolveWorkspaceMcpServer>;
   readonly workspaceDb: CapabilityLedgerOwner;

@@ -12,31 +12,12 @@ import { OperationError } from './operation-error.js';
 import type { SchedulerExecutionLineage } from './scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 
-/** Exact native predecessor correlation, never old Login permission or a refresh selector. */
-export interface HarnessLoginReplacement {
-  readonly context: import('./runtime/harness-login-authority.js').HarnessLoginContext;
-  readonly nativeResume: import('./runtime/worker-governance-backend.js').WorkerGovernanceNativeResume;
-  readonly previousReceiptId: string;
-  /** Complete canonical departure history frozen before governed access. */
-  readonly clearedLogin: import('./storage/native-thread-login.js').NativeThreadLogin;
-}
-
 /** Request-local facts supplied only by trusted entry assembly. */
 export interface OperationRequestFacts {
   /** From the verified Channel entry only, never from operation input. */
   readonly channelProof?: import('./channels/discord-storage.js').ChannelProof | undefined;
   /** Trusted transport currentness repeated around admission waits; never operation JSON. */
   readonly recheckEntry?: () => void | Promise<void>;
-  /** Exact previous access delivery selected by the private Login handler, never operation JSON. */
-  readonly harnessLoginRefresh?: Readonly<{
-    previousReceiptId: string;
-    receiptId: string;
-    context: import('./runtime/harness-login-authority.js').HarnessLoginContext;
-  }>;
-  /** Authenticated fresh B's actual A resume/receipt, never operation JSON or same-family refresh. */
-  readonly harnessLoginReplacement?: HarnessLoginReplacement;
-  /** Original selection observation from the exact live Worker, never operation JSON or permission. */
-  readonly harnessLoginPreferenceSkip?: import('./runtime/harness-login-selection.js').HarnessLoginPreferenceSkip;
   /** Existing querying lineage supplied by internal assembly, never an operation payload. */
   readonly queryContext?: { readonly threadId: string; readonly turnId?: string };
 

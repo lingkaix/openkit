@@ -26,7 +26,6 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import {
   requireSchedulerAdmissionEntry,
@@ -139,7 +138,10 @@ import {
 
 export { assertCurrentSchedulerRetirementSelection };
 
-import type { HarnessLoginReplacementRead } from './harness-login-selection.js';
+import type {
+  HarnessLoginReplacement,
+  HarnessLoginReplacementRead,
+} from './harness-login-selection.js';
 import { bindNanoHostAttemptRouteTokenHashes } from './nanohost-attempt-records.js';
 import {
   nanoHostHarnessCompatibilityKey,

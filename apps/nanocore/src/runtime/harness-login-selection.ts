@@ -4,7 +4,6 @@ import type {
   AgentEnvironmentPackage,
 } from '@openkit/config-schema';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
-import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { type NativeThreadLogin, nextNativeThreadLogin } from '../storage/native-thread-login.js';
@@ -15,6 +14,15 @@ import type { ThreadNativeResumeSource } from './native-resume-selection.js';
 import type { PrepareLaunchForTurnInput } from './types.js';
 import type { getWorkerBackendSession } from './worker-backend-session-records.js';
 import type { WorkerGovernanceNativeResume } from './worker-governance-backend.js';
+
+/** Exact native predecessor correlation, never old Login permission or a refresh selector. */
+export interface HarnessLoginReplacement {
+  readonly context: import('./harness-login-authority.js').HarnessLoginContext;
+  readonly nativeResume: WorkerGovernanceNativeResume;
+  readonly previousReceiptId: string;
+  /** Complete canonical departure history frozen before governed access. */
+  readonly clearedLogin: NativeThreadLogin;
+}
 
 /** Original redacted selection observation; descriptive only, never authority or retained AEP state. */
 export interface HarnessLoginPreferenceSkip {
