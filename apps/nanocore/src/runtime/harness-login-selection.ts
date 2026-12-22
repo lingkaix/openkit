@@ -6,20 +6,18 @@ import type {
 import { responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
+import type { HarnessLoginReplacement } from '../operation-contract.js';
+import { TurnStartValidationError } from '../operation-error.js';
 import {
   currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
-} from '../auth/operation-authorizer.js';
-import type { HarnessLoginReplacement } from '../operation-contract.js';
-import { TurnStartValidationError } from '../operation-error.js';
-import { readProduct } from '../storage/control-store-product-records.js';
+} from '../policy/worker-lineage-authorizer.js';
 import {
   borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
-
 import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
@@ -47,6 +45,7 @@ import {
   readSchedulerRetirementSelectionContext,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { readThreadRow } from './history-records.js';
 import {
   selectThreadSessionPlan,
   type ThreadNativeResumeSource,
@@ -110,20 +109,20 @@ export interface HarnessLoginDeparture {
 
 /** Reads canonical private affinity without allocating or repairing a Workspace. */
 export function readHarnessLoginThread(db: WorkspaceDb, threadId: string): HarnessLoginThreadRead {
-  const thread = readProduct(
-    db.sqlite,
-    { kind: 'workspace', workspaceId: db.workspaceId },
-    'thread',
-    threadId
-  );
+  const tx = {
+    get: <Row>(sqlText: string, ...params: unknown[]) =>
+      db.sqlite.prepare(sqlText).get(...params) as Row | undefined,
+    all: <Row>(sqlText: string, ...params: unknown[]) =>
+      db.sqlite.prepare(sqlText).all(...params) as Row[],
+  };
+  const thread = readThreadRow(tx, { kind: 'workspace', workspaceId: db.workspaceId }, threadId);
   if (!thread) throw unavailable();
   return {
     workspaceId: db.workspaceId,
     threadId,
     databasePath: db.sqlite.name,
     revision: thread.revision,
-    login:
-      thread.record.login === undefined ? null : NativeThreadLoginSchema.parse(thread.record.login),
+    login: thread.login === undefined ? null : NativeThreadLoginSchema.parse(thread.login),
   };
 }
 
@@ -187,12 +186,8 @@ function candidates(
     !responsibleUserId ||
     !currentScheduledTurnWorkspaceAuthority(
       coreDb,
-      {
-        workspaceId,
-        threadId: input.turn.threadId,
-        turnId: input.turn.id,
-        triggerActor: input.turn.triggerActor,
-      },
+      null,
+      input.turn.triggerActor,
       'vault.use',
       true
     )
@@ -305,12 +300,8 @@ export function prepareHarnessLoginSelection(
   if (
     !currentScheduledTurnWorkspaceAuthority(
       coreDb,
-      {
-        workspaceId,
-        threadId: input.turn.threadId,
-        turnId: input.turn.id,
-        triggerActor: input.turn.triggerActor,
-      },
+      null,
+      input.turn.triggerActor,
       'vault.use',
       true
     )
@@ -740,13 +731,8 @@ export function assertPreparedHarnessLoginReplacement(
   replacement: HarnessLoginReplacement,
   prepared: HarnessLoginReplacementRead
 ): void {
-  const thread = readProduct(
-    db.sqlite,
-    { kind: 'workspace', workspaceId: db.workspaceId },
-    'thread',
-    pkg.scope.threadId
-  );
-  const login = thread ? NativeThreadLoginSchema.safeParse(thread.record.login).data : undefined;
+  const thread = readHarnessLoginThread(db, pkg.scope.threadId);
+  const login = thread.login ?? undefined;
   const plan = getVaultInjectionPlan(coreDb, prepared.predecessor.planId);
   const receipt = getVaultInjectionReceipt(coreDb, replacement.previousReceiptId);
   const grant = plan ? getVaultGrant(coreDb, plan.grantId) : null;

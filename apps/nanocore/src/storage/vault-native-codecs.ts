@@ -18,12 +18,6 @@ import {
   type VaultCredentialExposureClass,
   VaultCredentialExposureClassSchema,
 } from '@openkit/protocol/retained';
-import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import {
-  NanoHostEpochInvalidationSchema,
-  type VaultEpochPlacement,
-  VaultEpochPlacementSchema,
-} from './command-request-codecs.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import type {
   InjectionVisibility,
@@ -599,11 +593,15 @@ export interface NarrowVaultGrantConstraints {
 /** A redacted grant-narrowing refusal that the public owner can classify. */
 export class VaultGrantNarrowingError extends Error {
   /** Classifies invalid constraints separately from unavailable current authority. */
-  constructor(readonly status: 400 | 409) {
+  constructor(
+    readonly status: 400 | 409,
+    options?: ErrorOptions
+  ) {
     super(
       status === 400
         ? 'Grant constraints do not strictly reduce authority.'
-        : 'Grant authority is not current.'
+        : 'Grant authority is not current.',
+      options
     );
     this.name = 'VaultGrantNarrowingError';
   }
@@ -1484,51 +1482,6 @@ export function requireVaultInjectionReceipt(
 }
 
 /**
- * Validates receipt actor linkage fields.
- *
- * @param coreDb Core Audit owner for an administrator preview delivery.
- * @param input Injection receipt creation input.
- * @param plan Existing injection intent.
- * @throws Error when neither Worker lineage nor exact administrator-preview delivery Audit is present.
- */
-export function assertReceiptActor(
-  coreDb: CoreDb,
-  input: CreateVaultInjectionReceiptInput,
-  plan: VaultInjectionPlanRecord
-): void {
-  if (input.launchId || input.capabilityCallId) return;
-  // Administrator tools/list has no Worker lineage. Its existing immutable Audit link must prove this exact delivery.
-  if (
-    input.auditEventId &&
-    plan.packageSnapshotId === null &&
-    plan.capabilityId === 'mcp.list-tools' &&
-    plan.injectionVisibility === 'gateway-only' &&
-    ['mcp-gateway:http', 'mcp-gateway:stdio'].includes(plan.backendCapabilityRequirement)
-  ) {
-    const event = coreDb.sqlite
-      .prepare(`SELECT * FROM audit_events
-      WHERE audit_event_id = ? AND action = 'administration.mcp-discovery-preview.delivery'
-      AND outcome = 'succeeded' AND vault_grant_id = ? AND resource = ?
-      AND request_id IS NOT NULL`)
-      .get(input.auditEventId, input.grantId, `vault-injection-plan:${input.planId}`) as
-      | { actor_json: string }
-      | undefined;
-    if (event) {
-      const { actor, authentication } = readAuditEventRowV1(event);
-      if (
-        actor?.kind === 'integration' &&
-        actor.responsibleUserId &&
-        authentication?.credentialKind === 'token' &&
-        authentication.credentialId === actor.id
-      )
-        return;
-      if (actor?.kind === 'user') return;
-    }
-  }
-  throw new Error('Injection receipts require launchId or capabilityCallId.');
-}
-
-/**
  * Returns the common injection receipt SELECT clause.
  *
  * @returns SQL SELECT fragment.
@@ -1625,7 +1578,29 @@ export const HarnessLoginObservationsSchema = z
   })
   .strict();
 
-export { NanoHostEpochInvalidationSchema, type VaultEpochPlacement, VaultEpochPlacementSchema };
+export const VaultEpochPlacementSchema = z.strictObject({
+  deploymentId: z.string().min(1).max(128),
+  runtimeTargetId: z.string().min(1).max(512),
+  physicalEpoch: z.string().min(1).max(512),
+  generation: z.string().min(1).max(512),
+});
+
+export type VaultEpochPlacement = z.infer<typeof VaultEpochPlacementSchema>;
+
+export const NanoHostEpochInvalidationSchema = z.strictObject({
+  deploymentId: VaultEpochPlacementSchema.shape.deploymentId,
+  sourceOwner: z.literal('nanohost'),
+  verb: z.literal('fence-vault-epoch'),
+  occurrenceKey: z.string().min(1).max(4096),
+  requestId: z.uuid(),
+  expectedGeneration: VaultEpochPlacementSchema.shape.generation,
+  inputDigest: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/),
+  target: z.strictObject({
+    runtimeTargetId: VaultEpochPlacementSchema.shape.runtimeTargetId,
+    physicalEpoch: VaultEpochPlacementSchema.shape.physicalEpoch,
+    holderReceiptIds: z.array(z.string().min(1).max(4096)).max(4096),
+  }),
+});
 
 const writerGeneration = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 

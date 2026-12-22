@@ -1,0 +1,464 @@
+import type { OperationInput, SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId, compareCodeUnits } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { prepareAuditEvent } from '../audit-events.js';
+import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
+import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import {
+  type VaultReferenceRecord,
+  vaultCredentialWriterOf,
+} from '../storage/vault-native-codecs.js';
+import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import {
+  isCurrentServerMcpMaterial,
+  isServerMcpGrant,
+  isServerMcpReference,
+} from './server-mcp-authority.js';
+import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
+import { VaultGrantNarrowingError } from './vault-grants.js';
+import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
+import {
+  advanceVaultReferenceOffMain,
+  createVaultGrantOffMain,
+  createVaultReferenceOffMain,
+  getVaultGrantOffMain,
+  getVaultReferenceOffMain,
+  listVaultGrantsOffMain,
+  listVaultReferencesOffMain,
+  narrowVaultGrantOffMain,
+  revokeVaultGrantOffMain,
+  revokeVaultReferenceOffMain,
+} from './vault-storage.js';
+import type { VaultUnlockState } from './vault-unlock-state.js';
+
+type ServerConnectorTarget = NonNullable<
+  OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
+>;
+
+type ServerMcpVaultOperationId =
+  | 'vault.server-mcp-reference-list'
+  | 'vault.server-mcp-secret-create'
+  | 'vault.server-mcp-secret-rotate'
+  | 'vault.server-mcp-secret-revoke'
+  | 'vault.server-mcp-grant-create'
+  | 'vault.server-mcp-grant-list'
+  | 'vault.server-mcp-grant-revoke'
+  | 'vault.server-mcp-grant-narrow';
+
+export interface ServerMcpVaultOperationDependencies {
+  readonly dataRoot: string;
+  readonly vaultUnlockState: VaultUnlockState;
+  readonly closeServerMcpSessions?: (workspaceId?: string, mcpId?: string) => Promise<void>;
+  readonly closeMcpCredentialGrants?: (grantIds: readonly string[]) => Promise<void>;
+  readonly hasServerConnectorVersion?: (entryId: string, versionDigest: string) => boolean;
+}
+
+function serverConnectorCapability(target: ServerConnectorTarget): string {
+  const { entryId, versionDigest, connection, slot } = target;
+  return `server-connector:${sha256CanonicalJson({
+    entryId,
+    versionDigest,
+    connection: { ...connection, workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits) },
+    slot,
+  })}`;
+}
+
+function projectReference(value: VaultReferenceRecord) {
+  return {
+    referenceId: value.referenceId,
+    ownerScope: 'server' as const,
+    workspaceId: null,
+    secretKind: 'mcp-credential' as const,
+    backendKind: value.backendKind,
+    currentVersion: value.currentVersion,
+    status: value.status,
+  };
+}
+
+function fail(error: unknown): never {
+  if (error instanceof OperationError) throw error;
+  if (error instanceof StorageOperationRefusalError) {
+    throw new OperationError(error.code, error.message, error.status, { cause: error });
+  }
+  if (error instanceof VaultGrantNarrowingError) {
+    throw new OperationError('invalid_request', error.message, error.status, { cause: error });
+  }
+  if (error instanceof z.ZodError) {
+    throw new OperationError(
+      'invalid_request',
+      'Invalid Server MCP secret or grant constraints.',
+      400,
+      { cause: error }
+    );
+  }
+  throw new OperationError(
+    'recovery_required',
+    'Server MCP Vault operation could not complete. Inspect current resources before another request.',
+    409,
+    { cause: error }
+  );
+}
+
+/** Off-Main Server MCP secret and grant administration composed directly onto Vault storage. */
+export function createServerMcpVaultOperationImplementations(
+  dependencies: ServerMcpVaultOperationDependencies
+): Pick<FamilyImplementations<typeof SERVER_MCP_OPERATION_DEFINITIONS>, ServerMcpVaultOperationId> {
+  const { dataRoot, vaultUnlockState } = dependencies;
+  const coreOwner = { dataRoot };
+
+  const backend = () => {
+    const value = vaultUnlockState.backend();
+    if (value.health().state !== 'available') {
+      throw new OperationError(
+        'vault_backend_not_available',
+        'Vault backend is not available.',
+        423
+      );
+    }
+    return value;
+  };
+
+  const requireReference = async (id: string) => {
+    const value = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, id);
+    if (!isServerMcpReference(value)) {
+      throw new OperationError('vault_reference_not_found', 'Server MCP reference not found.', 404);
+    }
+    return value;
+  };
+
+  const requireCurrentBackendReference = async (id: string) => {
+    const vault = backend();
+    const value = await requireReference(id);
+    if (value.status !== 'active') {
+      throw new OperationError(
+        'vault_reference_not_active',
+        'Server MCP reference is not active.',
+        409
+      );
+    }
+    if (!isCurrentServerMcpMaterial(vault, value)) {
+      throw new OperationError(
+        'recovery_required',
+        'Server MCP credential requires inspection.',
+        409
+      );
+    }
+    return { vault, value };
+  };
+
+  const requireGrant = async (id: string) => {
+    const value = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, id);
+    if (!isServerMcpGrant(value)) {
+      throw new OperationError('vault_grant_not_found', 'Server MCP grant not found.', 404);
+    }
+    await requireReference(value.vaultReferenceId);
+    return {
+      ...value,
+      ownerScope: 'server' as const,
+      workspaceId: null,
+      userId: null,
+      lifetime: 'server' as const,
+    };
+  };
+
+  return {
+    'vault.server-mcp-reference-list': async () => {
+      try {
+        const refs = await listVaultReferencesOffMain(dataRoot, { ownerScope: 'server' });
+        return {
+          items: refs.filter(isServerMcpReference).map(projectReference),
+        };
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-secret-create': async (input, context) => {
+      try {
+        const vault = backend();
+        const actor = publicOperationActor(context);
+        const referenceId = allocateEntityId('vault');
+        await recordVaultAuditEvent({
+          coreDb: coreOwner,
+          actor: context.actorRef,
+          authentication: context.authentication,
+          requestId: input.requestId,
+          action: 'vault.server-mcp-secret-create',
+          resource: `vault-reference:${referenceId}`,
+          outcome: 'unknown',
+          summary:
+            'Shared MCP material storage started; inspect this exact reference and backend inventory if no receipt is available.',
+        });
+        requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
+        await context.recheckAdmission?.();
+        const inventory = vault.store({
+          referenceId,
+          material: input.material,
+          metadata: { ownerScope: 'server' },
+        });
+        if (inventory.currentVersion !== 1 || inventory.revoked) {
+          throw new OperationError(
+            'recovery_required',
+            'Server MCP credential requires inspection.',
+            409
+          );
+        }
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-secret-create',
+          outcome: 'succeeded',
+          resource: `vault-reference:${referenceId}`,
+          summary: 'Server MCP credential created.',
+        });
+        const result = await createVaultReferenceOffMain(dataRoot, {
+          referenceId,
+          ownerScope: 'server',
+          secretKind: 'mcp-credential',
+          displayName: 'Shared MCP credential',
+          backendKind: vault.kind,
+          backendLocator: `${vault.kind}://server/vault/${referenceId}`,
+          audit,
+        });
+        if (!result.inserted) {
+          throw new OperationError(
+            'recovery_required',
+            'Server MCP credential requires inspection.',
+            409
+          );
+        }
+        return projectReference(result.reference);
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-secret-rotate': async (input, context) => {
+      try {
+        const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
+        assertCoreMayRotateCredentialFamily(current);
+        await context.recheckAdmission?.();
+        const rotated = vault.rotate({ referenceId: input.referenceId, material: input.material });
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-secret-rotate',
+          outcome: 'succeeded',
+          resource: `vault-reference:${input.referenceId}`,
+          summary: 'Server MCP credential rotated.',
+        });
+        const updated = await advanceVaultReferenceOffMain(dataRoot, {
+          owner: { ownerScope: 'server' },
+          referenceId: input.referenceId,
+          currentVersion: rotated.currentVersion,
+          expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
+          audit,
+        });
+        await dependencies.closeServerMcpSessions?.();
+        return projectReference(updated);
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-secret-revoke': async (input, context) => {
+      try {
+        await requireReference(input.referenceId);
+        await context.recheckAdmission?.();
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-secret-revoke',
+          outcome: 'succeeded',
+          resource: `vault-reference:${input.referenceId}`,
+          summary: 'Server MCP credential revoked.',
+        });
+        // Metadata first fences future use even when backend revocation or session cleanup fails.
+        const result = await revokeVaultReferenceOffMain(dataRoot, {
+          owner: { ownerScope: 'server' },
+          referenceId: input.referenceId,
+          audit,
+        });
+        const failures: unknown[] = [];
+        try {
+          backend().revoke({ referenceId: input.referenceId });
+        } catch (error) {
+          failures.push(error);
+        }
+        const closures = await Promise.allSettled([
+          closeRevokedCredentialBindings(
+            {
+              coreDb: coreOwner,
+              ...(dependencies.closeMcpCredentialGrants
+                ? { closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants }
+                : {}),
+            },
+            { referenceId: input.referenceId }
+          ),
+          dependencies.closeServerMcpSessions?.(),
+        ]);
+        for (const closure of closures) {
+          if (closure.status === 'rejected') failures.push(closure.reason);
+        }
+        if (failures.length) {
+          throw failures.length === 1 ? failures[0] : new AggregateError(failures);
+        }
+        return projectReference(result);
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-grant-create': async (input, context) => {
+      try {
+        const { value: expectedReference } = await requireCurrentBackendReference(
+          input.referenceId
+        );
+        if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now()) {
+          throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
+        }
+        const target = input.connectorTarget;
+        if (target) {
+          if (!dependencies.hasServerConnectorVersion) {
+            throw new OperationError(
+              'storage_unavailable',
+              'Server connector catalog is unavailable.',
+              503
+            );
+          }
+          if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
+            throw new OperationError('not_found', 'Server connector version not found.', 404);
+          }
+        }
+        await context.recheckAdmission?.();
+        const grantId = allocateEntityId('grant');
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-grant-create',
+          outcome: 'succeeded',
+          resource: `vault-reference:${expectedReference.referenceId}`,
+          vaultGrantId: grantId,
+          summary: 'Server MCP grant created.',
+        });
+        const created = await createVaultGrantOffMain(dataRoot, {
+          grantId,
+          vaultReferenceId: input.referenceId,
+          ownerScope: 'server',
+          lifetime: 'server',
+          allowedInjectionPaths: ['gateway-only'],
+          subjectSummary: target
+            ? 'Server connector Gateway-only credential'
+            : 'Shared MCP Gateway-only credential',
+          targetAgentId: input.targetAgentId ?? null,
+          targetLaunchId: input.targetLaunchId ?? null,
+          targetCapabilityId: target
+            ? serverConnectorCapability(target)
+            : (input.targetCapabilityId ?? null),
+          expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+          audit,
+        });
+        return await requireGrant(created.grantId);
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-grant-list': async () => {
+      try {
+        const [grants, refs] = await Promise.all([
+          listVaultGrantsOffMain(dataRoot, { ownerScope: 'server' }),
+          listVaultReferencesOffMain(dataRoot, { ownerScope: 'server' }),
+        ]);
+        const serverMcpRefIds = new Set(
+          refs.filter(isServerMcpReference).map((item) => item.referenceId)
+        );
+        return {
+          items: grants
+            .filter((item) => isServerMcpGrant(item) && serverMcpRefIds.has(item.vaultReferenceId))
+            .map((item) => ({
+              ...item,
+              ownerScope: 'server' as const,
+              workspaceId: null,
+              userId: null,
+              lifetime: 'server' as const,
+            })),
+        };
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-grant-revoke': async (input, context) => {
+      try {
+        const existing = await requireGrant(input.grantId);
+        await context.recheckAdmission?.();
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-grant-revoke',
+          outcome: 'succeeded',
+          resource: `vault-grant:${existing.grantId}`,
+          vaultGrantId: existing.grantId,
+          summary: 'Server MCP grant revoked.',
+        });
+        const result = await revokeVaultGrantOffMain(dataRoot, {
+          owner: { ownerScope: 'server' },
+          grantId: input.grantId,
+          audit,
+        });
+        await dependencies.closeServerMcpSessions?.();
+        return await requireGrant(result.grantId);
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    'vault.server-mcp-grant-narrow': async (input, context) => {
+      try {
+        await requireGrant(input.grantId);
+        await context.recheckAdmission?.();
+        const replacementGrantId = allocateEntityId('grant');
+        const audit = prepareAuditEvent({
+          workspaceId: null,
+          actor: context.actorRef,
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: input.requestId,
+          action: 'vault.server-mcp-grant-narrow',
+          outcome: 'succeeded',
+          resource: `vault-grant:${input.grantId}`,
+          vaultGrantId: replacementGrantId,
+          summary:
+            'Server MCP grant narrowed through replacement. Explicit binding update is required.',
+        });
+        const result = await narrowVaultGrantOffMain(dataRoot, {
+          owner: { ownerScope: 'server' },
+          grantId: input.grantId,
+          replacementGrantId,
+          constraints: input.constraints,
+          audit,
+        });
+        await dependencies.closeServerMcpSessions?.();
+        return {
+          revokedGrant: await requireGrant(result.revokedGrant.grantId),
+          grant: await requireGrant(result.grant.grantId),
+        };
+      } catch (error) {
+        fail(error);
+      }
+    },
+  };
+}

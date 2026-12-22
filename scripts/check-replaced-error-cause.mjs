@@ -297,9 +297,7 @@ vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the prov
 vault/vault-encrypted-file-backend.ts 0890d549132cc86b c74dd14e9480a343 0bf2747346b3b426 d60c40c4f2968d4f d60c40c4f2968d4f 172c91bd2e000962 37820a111327bcb3 172c91bd2e000962 1d2a0c715cd86d9d ca5c17cff31adc5c 95605c2d99632059 | The Vault backend controls which diagnostic may accompany its unavailable error.
 vault/vault-encrypted-file-backend.ts 035e4be7de926e78 | The vault rejects unsupported reference state without disclosing encrypted file details.
 vault/vault-encrypted-file-store.ts 11b2f772ff827145 fdf97473b2dcacf4 3d561fee0ed23a95 8349498972d7892e f915635a53961b8c 3dd5241efacdddb1 3760bc47f0039a4d 1d07fa0fbc5ca900 86392f41e357c4bf f97e59857d2a2582 | Vault format validation delegates cause handling to the encrypted store factory.
-vault/vault-grant-requests.ts 27d2f51a26c1c385 | Authority checks return a denial without exposing the underlying evidence.
 vault/vault-key-file.ts 2bc7e0c024f49dbd | The Vault key file owner handles cause options behind its secure read refusal.
-vault/vault-operation-implementations.ts f3110efb5a8d2822 60f5071ac4c1636f | Credential operations retain the combined primary and secondary failures for inspection.
 vault/vault-operation-implementations.ts 532bbec445b28206 4909237efd72e5a0 | Credential recovery wraps combined or sanitized evidence. Keep the credential boundary until its owner reviews raw cause retention.
 vault/vault-store-directory.ts c6813efeb50600aa 6c2dede5e9c5d465 4e18cf4b9c3d8b5b | Vault directory validation uses the secure directory error factory.
 worker-environments/worker-environment-activation.ts e221737d68e3f09f | Capture admission identifies the affected Workspace in its existing refusal.

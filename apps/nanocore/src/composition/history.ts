@@ -15,6 +15,10 @@ import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-ta
 import { createThreadOperations } from '../thread-operations.js';
 import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
 import { createTurnOperations } from '../turn-operations.js';
+import {
+  checkVaultGrantCommandIntentAsync,
+  isVaultGrantRequest,
+} from '../vault/vault-grant-requests.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
@@ -44,8 +48,21 @@ export function createHistoryModule(services: CoreServices): CoreModule {
             }) !== null,
           policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
         }),
-        checkCommandIntent: (record) => {
-          // The owner of the intended command re-checks it here; no owner is composed yet.
+        checkCommandIntent: async (record, actor) => {
+          if (isVaultGrantRequest(record)) {
+            await checkVaultGrantCommandIntentAsync(
+              {
+                coreDb: { dataRoot },
+                dataRoot,
+                vaultUnlockState: services.vault,
+                runtimeConfig,
+              },
+              record,
+              actor
+            );
+            return;
+          }
+          // Other command-intent owners re-check here once composed.
           if (isCommandIntentApproval(record))
             throw new OperationError(
               'pending_request_check_unavailable',

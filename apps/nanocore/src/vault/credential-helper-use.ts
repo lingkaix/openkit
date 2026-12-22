@@ -13,7 +13,6 @@ import {
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type {
   VaultGrantRecord,
@@ -21,6 +20,7 @@ import type {
   VaultReferenceRecord,
 } from '../storage/vault-native-codecs.js';
 import type { VaultBackend } from './vault-backend.js';
+import { createVaultInjectionReceiptOffMain } from './vault-storage.js';
 import { createVaultUseAuditedBackend } from './vault-use-audited-backend.js';
 
 /** Authorized inputs supplied by the existing governed binding operation, not the Worker body. */
@@ -391,7 +391,7 @@ export async function performCredentialHelperUse(
     if (Buffer.byteLength(JSON.stringify(validated)) > WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES)
       unavailable();
     await input.recheckAuthority();
-    const receipt = await getControlStoreWorkerClient().vault(input.coreDb, 'receipt-create', {
+    const receipt = await createVaultInjectionReceiptOffMain(input.coreDb.dataRoot, {
       receiptId: input.receiptId,
       planId: input.planId,
       grantId: input.grant.grantId,
@@ -402,15 +402,7 @@ export async function performCredentialHelperUse(
       attemptId,
       exposureClass: command.protocol === 'ssh-agent' ? 'mediated-handle' : 'guest-direct-bytes',
       revocationStatus: 'active',
-      workerAuthority: {
-        materialVersion: input.materialVersion,
-        consumer: {
-          scope: input.packageSnapshot.scope,
-          snapshotId: input.packageSnapshot.snapshotId,
-          agent: { agentId: input.packageSnapshot.agent.agentId },
-        },
-        declarations: [input.declaration],
-      },
+      expectedVersion: input.materialVersion,
     });
     await input.recheckAuthority();
     return { receipt, reply: validated };

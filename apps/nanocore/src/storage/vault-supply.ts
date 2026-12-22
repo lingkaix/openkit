@@ -1,4 +1,4 @@
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { CoreDb } from './vault-homes.js';
 import { type VaultOrigin, vaultOrigin } from './vault-homes.js';
 import { getVaultGrant, getVaultReference, type VaultGrantRecord } from './vault-native-codecs.js';
@@ -19,7 +19,7 @@ export function proveVaultSupply(db: CoreDb, grant: VaultGrantRecord): Supply {
     reference.currentVersion < 1 ||
     (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
   )
-    throw new ControlProductPreconditionError();
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   return { ...vaultOrigin(db, grant), version: reference.currentVersion };
 }
 
@@ -43,13 +43,15 @@ export function livePlanOrigin(
   currentVersion?: number
 ): Plan {
   const plan = planSupply(db, planId);
-  if (!plan || plan.grantId !== grantId) throw new ControlProductPreconditionError();
+  if (!plan || plan.grantId !== grantId)
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   if (active) {
     const grant = getVaultGrant(db, grantId);
-    if (!grant || plan.status !== 'active') throw new ControlProductPreconditionError();
+    if (!grant || plan.status !== 'active')
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     const origin = proveVaultSupply(db, grant);
     if (!sameOrigin(plan, origin) || (currentVersion ?? plan.version) !== origin.version)
-      throw new ControlProductPreconditionError();
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
   return plan;
 }

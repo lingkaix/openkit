@@ -6,12 +6,15 @@ import { responsibleUserIdForActor } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
-  currentWorkerLineageWorkspaceAuthority,
   currentWorkspaceAuthority,
   type WorkspaceAuthorityEvaluation,
   type WorkspaceAuthorityOptions,
 } from '../auth/operation-authorizer.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
+} from '../policy/worker-lineage-authorizer.js';
 import type { CoreDb } from '../storage/db.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
 import {
@@ -182,13 +185,16 @@ export function assertCurrentWorkerCredentialAuthority(
   coreDb: CoreDb,
   environmentPackage: WorkerCredentialConsumer,
   now: () => string,
-  originalDeclaration: AgentEnvironmentCredentialDeclaration
+  originalDeclaration: AgentEnvironmentCredentialDeclaration,
+  admission?: SchedulerAdmissionAuthorityRecord | null
 ): { grant: VaultGrantRecord; reference: VaultReferenceRecord };
 
 export function assertCurrentWorkerCredentialAuthority(
   coreDb: CoreDb,
   environmentPackage: WorkerCredentialConsumer & Pick<AgentEnvironmentPackage, 'credentials'>,
-  now?: () => string
+  now?: () => string,
+  originalDeclaration?: undefined,
+  admission?: SchedulerAdmissionAuthorityRecord | null
 ): void;
 
 export function assertCurrentWorkerCredentialAuthority(
@@ -196,7 +202,8 @@ export function assertCurrentWorkerCredentialAuthority(
   environmentPackage: WorkerCredentialConsumer &
     Partial<Pick<AgentEnvironmentPackage, 'credentials'>>,
   now: () => string = () => new Date().toISOString(),
-  originalDeclaration?: AgentEnvironmentCredentialDeclaration
+  originalDeclaration?: AgentEnvironmentCredentialDeclaration,
+  admission?: SchedulerAdmissionAuthorityRecord | null
 ): { grant: VaultGrantRecord; reference: VaultReferenceRecord } | undefined {
   for (const declaration of originalDeclaration
     ? [originalDeclaration]
@@ -234,7 +241,8 @@ export function assertCurrentWorkerCredentialAuthority(
       !effectAuthority ||
       !currentWorkerLineageWorkspaceAuthority(
         coreDb,
-        { ...scope, packageSnapshotId: environmentPackage.snapshotId },
+        admission ?? null,
+        scope.triggerActor,
         'vault.use',
         effectAuthority
       )
@@ -290,7 +298,8 @@ export function readVaultRequesterAuthority(
   requester: VaultBindingRequester,
   operation: string,
   mutating: boolean,
-  delegatedRefresh?: WorkspaceAuthorityOptions['delegatedRefresh']
+  delegatedRefresh?: WorkspaceAuthorityOptions['delegatedRefresh'],
+  admission?: SchedulerAdmissionAuthorityRecord | null
 ): WorkspaceAuthorityEvaluation {
   let evaluated: WorkspaceAuthorityEvaluation | undefined;
   const capture = {
@@ -305,7 +314,8 @@ export function readVaultRequesterAuthority(
     requester.kind === 'worker'
       ? currentWorkerLineageWorkspaceAuthority(
           coreDb,
-          { ...requester.lineage, triggerActor: requester.actor },
+          admission ?? null,
+          requester.actor,
           operation,
           true,
           capture

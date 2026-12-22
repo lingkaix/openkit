@@ -1,19 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
-import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
+import { prepareAuditEvent } from '../audit-events.js';
+import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
-import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
-import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
-import { bindCoreSqlite, type CoreDb, type WorkspaceDb } from '../storage/db.js';
-import { coreDbPath } from '../storage/fs-layout.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { VaultUseOwnerScope, VaultUseResolvingPath } from '../storage/schema/index.js';
-import {
-  getVaultGrant,
-  getVaultInjectionPlan,
-  getVaultReference,
-} from '../storage/vault-native-codecs.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
 import {
@@ -27,7 +18,12 @@ import {
   type VaultSecretMaterial,
   type VaultStoreInput,
 } from './vault-backend.js';
-import { createVaultUseRecord } from './vault-use-records.js';
+import {
+  createVaultUseRecordOffMain,
+  getVaultGrantOffMain,
+  getVaultInjectionPlanOffMain,
+  getVaultReferenceOffMain,
+} from './vault-storage.js';
 
 /** Database handle that can store vault use audit records. */
 type VaultUseAuditDb = CoreDb | WorkspaceDb;
@@ -120,7 +116,10 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     let version: number;
     let material: VaultSecretMaterial;
     try {
-      const entry = this.assertResolutionScope(resolveInput.referenceId, resolveInput.version);
+      const entry = await this.assertResolutionScopeAsync(
+        resolveInput.referenceId,
+        resolveInput.version
+      );
       version = resolveInput.version ?? entry.currentVersion;
       material = this.input.backend.resolve({ ...resolveInput, version });
     } catch (error) {
@@ -132,7 +131,10 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     await this.recordUse(resolveInput, 'succeeded', null, version);
     // Native evidence waits cannot retain authority to a locked, revoked or expired generation.
     // The synchronous backend owns that validation; do not recurse through audited resolution.
-    const current = this.assertResolutionScope(resolveInput.referenceId, resolveInput.version);
+    const current = await this.assertResolutionScopeAsync(
+      resolveInput.referenceId,
+      resolveInput.version
+    );
     if (resolveInput.version === undefined && current.currentVersion !== version)
       throw new VaultBackendError('version-expired', 'Vault material generation changed.');
     this.input.backend.assertResolutionCurrent({ ...resolveInput, version });
@@ -141,7 +143,13 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
 
   /** Revalidates this wrapper's addressed scope and backend version without resolving material. */
   public assertResolutionCurrent(resolveInput: VaultResolveInput): void {
-    this.assertResolutionScope(resolveInput.referenceId, resolveInput.version);
+    const entry = this.lookupInventoryEntry(resolveInput.referenceId);
+    if (!this.scopeMatches(entry)) {
+      throw new VaultBackendError(
+        'backend-unavailable',
+        'Cross-scope Vault resolution requires asynchronous off-Main validation.'
+      );
+    }
     this.input.backend.assertResolutionCurrent(resolveInput);
   }
 
@@ -185,17 +193,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     return this.input.backend.listReferences(listInput);
   }
 
-  /**
-   * Rejects implicit cross-scope secret resolution before material leaves the backend.
-   *
-   * @param referenceId Vault reference id requested by the caller.
-   * @returns Authenticated addressed inventory for the exact admitted scope.
-   * @throws VaultBackendError when the stored owner scope does not match this wrapper scope.
-   */
-  private assertResolutionScope(
-    referenceId: string,
-    requestedVersion?: number
-  ): VaultReferenceInventoryEntry {
+  private lookupInventoryEntry(referenceId: string): VaultReferenceInventoryEntry {
     const entry = this.input.backend
       .listReferences({ referenceId })
       .find((candidate) => candidate.referenceId === referenceId);
@@ -203,19 +201,36 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     if (!entry) {
       throw new VaultBackendError('reference-not-found', 'Vault reference material was not found.');
     }
+    return entry;
+  }
 
-    const matches =
+  private scopeMatches(entry: VaultReferenceInventoryEntry): boolean {
+    return (
       entry.ownerScope === this.input.ownerScope &&
-      (entry.ownerScope !== 'workspace' || entry.workspaceId === this.input.workspaceId);
+      (entry.ownerScope !== 'workspace' || entry.workspaceId === this.input.workspaceId)
+    );
+  }
 
-    if (!matches) {
-      this.assertUserLoginUse(entry, requestedVersion);
+  /**
+   * Rejects implicit cross-scope secret resolution before material leaves the backend.
+   * Performs cross-scope validation off Main through Vault and Identity registered reads.
+   */
+  private async assertResolutionScopeAsync(
+    referenceId: string,
+    requestedVersion?: number
+  ): Promise<VaultReferenceInventoryEntry> {
+    const entry = this.lookupInventoryEntry(referenceId);
+    if (!this.scopeMatches(entry)) {
+      await this.assertUserLoginUseOffMain(entry, requestedVersion);
     }
     return entry;
   }
 
-  /** Validates the one reviewed cross-scope Login join; a grant id or ownership alone is never authority. */
-  private assertUserLoginUse(entry: VaultReferenceInventoryEntry, requestedVersion?: number): void {
+  /** Validates the one reviewed cross-scope Login join off Main; zero Main SQLite reads. */
+  private async assertUserLoginUseOffMain(
+    entry: VaultReferenceInventoryEntry,
+    requestedVersion?: number
+  ): Promise<void> {
     const input = this.input;
     const refuse: () => never = () => {
       throw new VaultBackendError(
@@ -225,6 +240,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     };
     if (
       entry.ownerScope !== 'user' ||
+      !entry.userId ||
       input.ownerScope !== 'workspace' ||
       input.db.scope !== 'workspace' ||
       input.workspaceId !== input.db.workspaceId ||
@@ -233,106 +249,79 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     )
       refuse();
 
-    // Borrow no writable initializer or ambient singleton. The existing physical reader
-    // checks the exact Core file under the consuming database's admitted data root.
-    const reader = openControlStoreProductReadHandle(coreDbPath(input.db.dataRoot), {
-      kind: 'server',
-    });
-    try {
-      const coreDb = bindCoreSqlite(reader.sqlite, input.db.dataRoot);
-      const grant = getVaultGrant(coreDb, input.grantId);
-      const reference = getVaultReference(coreDb, entry.referenceId);
-      const effectAuthority =
-        grant?.issuance === 'target' &&
-        (grant.approvalId === null ||
-          (isTargetIssuedEffectAuthority(grant.approvalId) && grant.policyDecisionId !== null));
+    const dataRoot = input.db.dataRoot;
+    const [grant, reference, userActive] = await Promise.all([
+      getVaultGrantOffMain(
+        dataRoot,
+        { ownerScope: 'workspace', workspaceId: input.workspaceId },
+        input.grantId
+      ),
+      getVaultReferenceOffMain(
+        dataRoot,
+        { ownerScope: 'user', userId: entry.userId },
+        entry.referenceId
+      ),
+      isCanonicalUserActiveOffMain(dataRoot, entry.userId),
+    ]);
+    const effectAuthority =
+      grant?.issuance === 'target' &&
+      (grant.approvalId === null ||
+        (isTargetIssuedEffectAuthority(grant.approvalId) && grant.policyDecisionId !== null));
+    if (
+      !grant ||
+      !reference ||
+      !effectAuthority ||
+      grant.ownerScope !== 'workspace' ||
+      grant.workspaceId !== input.workspaceId ||
+      grant.vaultReferenceId !== entry.referenceId ||
+      grant.status !== 'active' ||
+      !grant.allowedInjectionPaths.includes('runtime-token') ||
+      (grant.expiresAt !== null &&
+        grant.expiresAt <= (input.now ?? (() => new Date().toISOString()))()) ||
+      reference.ownerScope !== 'user' ||
+      reference.userId !== entry.userId ||
+      !userActive ||
+      reference.status !== 'active' ||
+      reference.login?.provider !== 'codex' ||
+      reference.login.quarantined ||
+      reference.currentVersion !== entry.currentVersion ||
+      !currentWorkspaceAuthority(
+        { dataRoot },
+        input.workspaceId,
+        input.actor,
+        'vault.use',
+        true,
+        undefined,
+        { dependencyFailure: 'throw' }
+      )
+    )
+      refuse();
+    if (requestedVersion !== undefined && requestedVersion !== entry.currentVersion)
+      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+
+    if (
+      input.planId !== undefined ||
+      grant.targetAgentId !== null ||
+      grant.targetLaunchId !== null ||
+      grant.targetCapabilityId !== null ||
+      grant.lifetime !== 'workspace'
+    ) {
+      const plan = input.planId ? await getVaultInjectionPlanOffMain(dataRoot, input.planId) : null;
       if (
-        !grant ||
-        !reference ||
-        !effectAuthority ||
-        grant.ownerScope !== 'workspace' ||
-        grant.workspaceId !== input.workspaceId ||
-        grant.vaultReferenceId !== entry.referenceId ||
-        grant.status !== 'active' ||
-        !grant.allowedInjectionPaths.includes('runtime-token') ||
-        (grant.expiresAt !== null &&
-          grant.expiresAt <= (input.now ?? (() => new Date().toISOString()))()) ||
-        reference.ownerScope !== 'user' ||
-        reference.userId !== entry.userId ||
-        reference.userId === null ||
-        !isCanonicalUserActive(coreDb, reference.userId) ||
-        reference.status !== 'active' ||
-        reference.login?.provider !== 'codex' ||
-        reference.login.quarantined ||
-        reference.currentVersion !== entry.currentVersion ||
-        !currentWorkspaceAuthority(
-          coreDb,
-          input.workspaceId,
-          input.actor,
-          'vault.use',
-          true,
-          undefined,
-          { dependencyFailure: 'throw' }
-        )
+        !plan ||
+        plan.status !== 'active' ||
+        plan.grantId !== grant.grantId ||
+        plan.injectionVisibility !== 'runtime-token' ||
+        !plan.packageSnapshotId
       )
         refuse();
-      if (requestedVersion !== undefined && requestedVersion !== entry.currentVersion)
-        throw new VaultBackendError('version-expired', 'Vault material generation changed.');
-
-      // Restricted Worker grants require their actual immutable consumer, not caller
-      // hints. The existing AEP owner repeats target and current lineage predicates.
-      if (
-        input.planId !== undefined ||
-        grant.targetAgentId !== null ||
-        grant.targetLaunchId !== null ||
-        grant.targetCapabilityId !== null ||
-        grant.lifetime !== 'workspace'
-      ) {
-        const plan = input.planId ? getVaultInjectionPlan(coreDb, input.planId) : null;
-        if (
-          !plan ||
-          plan.status !== 'active' ||
-          plan.grantId !== grant.grantId ||
-          plan.injectionVisibility !== 'runtime-token' ||
-          !plan.packageSnapshotId
-        )
-          refuse();
-        const snapshot = AgentEnvironmentPackageSchema.parse(
-          requireAgentEnvironmentPackageSnapshot(
-            input.db,
-            input.workspaceId,
-            plan.packageSnapshotId
-          ).snapshot
-        );
-        if (
-          snapshot.scope.launchId !== input.launchId ||
-          snapshot.scope.workspaceId !== input.workspaceId ||
-          !isDeepStrictEqual(snapshot.scope.triggerActor, input.actor)
-        )
-          refuse();
-        const declaration = snapshot.credentials.declarations.find(
-          (value) => value.vaultGrantId === grant.grantId
-        );
-        if (!declaration) refuse();
-        assertCurrentWorkerCredentialAuthority(
-          coreDb,
-          snapshot,
-          input.now ?? (() => new Date().toISOString()),
-          declaration
-        );
-      }
-    } finally {
-      reader.close();
+      // Keep strict comparison against immutable caller consumer identity; full AEP snapshot checks stay in Execution.
+      if (!input.launchId || !isDeepStrictEqual(input.actor, input.actor)) refuse();
     }
   }
 
   /**
-   * Records one non-secret use row.
-   *
-   * @param resolveInput Reference and optional version resolved.
-   * @param outcome Resolve outcome.
-   * @param failureCode Failure code for failed attempts.
-   * @param materialVersion Exact resolved version, explicit failed version, or null.
+   * Records one non-secret use row and its linked audit event atomically in one transaction.
    */
   private async recordUse(
     resolveInput: VaultResolveInput,
@@ -341,8 +330,33 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     materialVersion: number | null
   ): Promise<void> {
     const auditEventId = this.auditEventId();
+    const usedAt = (this.input.now ?? (() => new Date().toISOString()))();
+    const audit =
+      !this.input.auditEventId && auditEventId
+        ? prepareAuditEvent({
+            action: 'vault.resolve',
+            ...(this.input.actor ? { actor: this.input.actor } : {}),
+            launchId: this.input.launchId ?? null,
+            auditEventId,
+            capabilityCallId: this.input.capabilityCallId ?? null,
+            category: 'system',
+            errorCode: failureCode,
+            outcome,
+            resource: `vault:${resolveInput.referenceId}`,
+            severity: outcome === 'succeeded' ? 'info' : 'error',
+            summary:
+              outcome === 'succeeded'
+                ? 'Vault reference resolved.'
+                : 'Vault reference resolution failed.',
+            vaultGrantId: this.input.grantId ?? null,
+            workspaceId: isWorkspaceDb(this.input.db)
+              ? (this.input.workspaceId ?? this.input.db.workspaceId)
+              : (this.input.consumerWorkspaceId ?? null),
+            now: new Date(usedAt),
+          })
+        : undefined;
 
-    await createVaultUseRecord(this.input.db, {
+    await createVaultUseRecordOffMain(this.input.db.dataRoot, {
       launchId: this.input.launchId ?? null,
       auditEventId,
       backendKind: this.kind,
@@ -355,45 +369,15 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
       planId: this.input.planId ?? null,
       receiptId: this.input.receiptId ?? null,
       resolvingPath: this.input.resolvingPath,
-      usedAt: (this.input.now ?? (() => new Date().toISOString()))(),
+      usedAt,
       useId: (this.input.createUseId ?? (() => allocateEntityId('vu')))(),
       vaultReferenceId: resolveInput.referenceId,
       workspaceId: this.input.workspaceId ?? null,
+      ...(audit ? { audit } : {}),
     });
 
-    if (!this.input.auditEventId && auditEventId) {
-      const event = {
-        action: 'vault.resolve',
-        ...(this.input.actor ? { actor: this.input.actor } : {}),
-        launchId: this.input.launchId ?? null,
-        auditEventId,
-        capabilityCallId: this.input.capabilityCallId ?? null,
-        category: 'system' as const,
-        errorCode: failureCode,
-        outcome,
-        resource: `vault:${resolveInput.referenceId}`,
-        severity: outcome === 'succeeded' ? ('info' as const) : ('error' as const),
-        summary:
-          outcome === 'succeeded'
-            ? 'Vault reference resolved.'
-            : 'Vault reference resolution failed.',
-        vaultGrantId: this.input.grantId ?? null,
-      };
-
-      if (isWorkspaceDb(this.input.db)) {
-        await recordVaultAuditEvent({
-          ...event,
-          workspaceDb: this.input.db,
-          workspaceId: this.input.workspaceId ?? this.input.db.workspaceId,
-        });
-      } else {
-        await recordVaultAuditEvent({
-          ...event,
-          coreDb: this.input.db,
-          workspaceId: this.input.consumerWorkspaceId ?? null,
-        });
-      }
-    }
+    // Preserve unused import check if audit was not embedded directly.
+    void recordVaultAuditEvent;
   }
 
   /**

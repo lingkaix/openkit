@@ -6,7 +6,6 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -131,11 +130,20 @@ export interface HarnessLoginContext {
  * @throws When token family, retained package, consumer, physical authority or request facts disagree.
  */
 export async function authenticateHarnessLoginRequest(input: {
-  readonly coreDb: CoreDb;
+  readonly coreDb: Pick<CoreDb, 'dataRoot'>;
   readonly gateway: WorkerControlGateway;
   readonly physical: NanoHostHarnessLoginPhysical;
   readonly request: Request;
   readonly now?: () => string;
+  readonly readControlPackage?: (
+    workspaceId: string,
+    snapshotId: string
+  ) => Promise<{ readonly snapshot: unknown; readonly contentDigest: string } | null>;
+  readonly readCoreLoginBinding?: (
+    context: HarnessLoginContext,
+    now: string,
+    signal: AbortSignal
+  ) => Promise<string | null>;
 }) {
   const authorization = input.request.headers.get('authorization');
   const unavailable = (): never => {
@@ -157,17 +165,12 @@ export async function authenticateHarnessLoginRequest(input: {
     input.request.signal.throwIfAborted();
     try {
       const workspaceId = authenticated.scope.workspaceId;
-      const observed = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
-        input.coreDb.dataRoot,
-        workspaceId,
-        'workspace.control-package',
-        { workspaceId, snapshotId: authenticated.snapshotId }
-      );
-      if (observed.state !== 'value' || !observed.value) return unavailable();
+      if (!input.readControlPackage) return unavailable();
+      const retained = await input.readControlPackage(workspaceId, authenticated.snapshotId);
+      if (!retained) return unavailable();
       input.request.signal.throwIfAborted();
       await input.physical.assertCurrent();
       input.request.signal.throwIfAborted();
-      const retained = observed.value;
       const environmentPackage = AgentEnvironmentPackageSchema.parse(retained.snapshot);
       if (
         !isDeepStrictEqual(authenticated, environmentPackage) ||
@@ -212,13 +215,13 @@ export async function authenticateHarnessLoginRequest(input: {
       pkg.scope.launchId !== context.launchId
     )
       return unavailable();
-    const binding = await getControlStoreWorkerClient().readNanoHostSnapshot(
-      input.coreDb.dataRoot,
-      'nanohost.core-login-binding',
-      [context, input.now?.() ?? new Date().toISOString()],
+    if (!input.readCoreLoginBinding) return unavailable();
+    const binding = await input.readCoreLoginBinding(
+      context,
+      input.now?.() ?? new Date().toISOString(),
       input.request.signal
     );
-    if (binding.state !== 'ready' || !binding.value) return unavailable();
+    if (!binding) return unavailable();
     input.request.signal.throwIfAborted();
     await input.physical.assertCurrent();
     input.request.signal.throwIfAborted();

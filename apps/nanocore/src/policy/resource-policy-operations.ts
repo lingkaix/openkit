@@ -302,7 +302,7 @@ export function createResourcePolicyOperationImplementations(
       // Fail closed BEFORE any storage read until Gate exposes protected claim/finish transitions.
       throw new OperationError(
         'resource_policy_unavailable',
-        'Resource Policy approval claim/finish operation is not wired on Gate yet.',
+        'Workspace resource Policy is unavailable.',
         503
       );
     },

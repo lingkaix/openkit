@@ -2217,7 +2217,6 @@
         "apps/nanocore/src/providers/vault-credential-resolver.ts",
         "apps/nanocore/src/runtime/credential-helper-exchange.ts",
         "apps/nanocore/src/runtime/harness-login-authority.ts",
-        "apps/nanocore/src/runtime/harness-login-exchange.ts",
         "apps/nanocore/src/runtime/harness-login-selection.ts",
         "apps/nanocore/src/runtime/provider-credential-binding.ts",
         "apps/nanocore/src/runtime/worker-credential-authority.ts",
@@ -2229,9 +2228,7 @@
         "apps/nanocore/src/storage/schema/vault-references.ts",
         "apps/nanocore/src/storage/schema/vault-use-records.ts",
         "apps/nanocore/src/storage/vault-derived-native.ts",
-        "apps/nanocore/src/storage/vault-home-writer.ts",
         "apps/nanocore/src/storage/vault-native-codecs.ts",
-        "apps/nanocore/src/storage/vault-native.ts",
         "apps/nanocore/src/storage/vault-portable.ts",
         "apps/nanocore/src/storage/vault-supply.ts",
         "apps/nanocore/src/vault-injection-plans.ts",
@@ -2258,7 +2255,7 @@
         {
           "id": "P69",
           "path": "apps/nanocore/src/storage/vault-derived-native.ts",
-          "exports": ["sealWorkspaceVault"]
+          "exports": ["sealWorkspaceVaultInTx", "sealWorkspaceVaultOffMain"]
         },
         {
           "id": "P125",
@@ -3725,8 +3722,7 @@
     "apps/nanocore/src/policy/test-support/e10-agent-fixture.ts",
     "apps/nanocore/src/runtime/turn-executor-factory.ts",
     "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
-    "apps/nanocore/src/storage/core-journal-native.ts",
-    "apps/nanocore/src/storage/vault-native.ts"
+    "apps/nanocore/src/storage/core-journal-native.ts"
   ],
   "operations": {
     "registry": {

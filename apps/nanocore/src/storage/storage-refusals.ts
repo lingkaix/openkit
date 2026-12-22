@@ -215,6 +215,64 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Staged work input conflicts with an existing record.',
   },
+
+  // Vault
+  vault_reference_not_found: {
+    status: 404,
+    message: 'Vault reference not found.',
+  },
+  vault_reference_inactive: {
+    status: 409,
+    message: 'Vault reference is not active.',
+  },
+  vault_reference_conflict: {
+    status: 409,
+    message: 'Vault reference state conflict.',
+  },
+  vault_grant_not_found: {
+    status: 404,
+    message: 'Vault grant not found.',
+  },
+  vault_grant_not_active: {
+    status: 409,
+    message: 'Vault grant is not active.',
+  },
+  vault_grant_narrow_invalid: {
+    status: 400,
+    message: 'Vault grant narrowing constraints are invalid.',
+  },
+  vault_plan_not_found: {
+    status: 404,
+    message: 'Vault injection plan not found.',
+  },
+  vault_plan_conflict: {
+    status: 409,
+    message: 'Vault injection plan conflict.',
+  },
+  vault_receipt_not_found: {
+    status: 404,
+    message: 'Vault injection receipt not found.',
+  },
+  vault_receipt_conflict: {
+    status: 409,
+    message: 'Vault injection receipt conflict.',
+  },
+  vault_use_not_found: {
+    status: 404,
+    message: 'Vault use record not found.',
+  },
+  credential_family_busy: {
+    status: 409,
+    message: 'Credential family is busy.',
+  },
+  vault_storage_unavailable: {
+    status: 503,
+    message: 'Vault storage is unavailable.',
+  },
+  vault_feature_disabled: {
+    status: 501,
+    message: 'Requested Vault feature is disabled.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */

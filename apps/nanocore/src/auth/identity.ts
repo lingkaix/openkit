@@ -1,12 +1,7 @@
-import { allocateEntityId, isEntityId } from '@openkit/protocol';
+import { isEntityId } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
-import { ensureUserLayout } from '../storage/fs-layout.js';
-import { users } from '../storage/schema/better-auth/index.js';
 import type { OpenKitAccessTokenScope } from './access-token.js';
-import { ensureLocalUserOffMain } from './identity-storage.js';
-import type { ControlLocalIdentity } from './local-identity-codecs.js';
 
 /**
  * Request actor used by the NanoCore auth facade.
@@ -88,62 +83,6 @@ export function getLocalUserId(coreDb: CoreDb): string {
     throw new Error('Canonical local User authority is missing or ambiguous.');
   }
   return rows[0]!.id;
-}
-
-/** Applies the unique-local lookup and fresh-only allocation inside a Core transaction. */
-export function applyControlLocalIdentity(coreDb: CoreDb, input: ControlLocalIdentity): string {
-  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction) {
-    throw new Error('Local identity ensure requires an open Core transaction.');
-  }
-  const existing = coreDb.sqlite.prepare("SELECT id FROM users WHERE kind = 'local'").all();
-  if (existing.length > 0) return getLocalUserId(coreDb);
-  const count = coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as {
-    count: number;
-  };
-  if (!input.freshInitialization || count.count !== 0) {
-    throw new Error('Missing local User on an initialized deployment requires inspection.');
-  }
-  const now = new Date();
-  const id = allocateEntityId('usr');
-  coreDb.db
-    .insert(users)
-    .values({
-      id,
-      kind: 'local',
-      displayName: 'Local User',
-      email: 'local@local.openkit.invalid',
-      emailVerified: false,
-      image: null,
-      createdAt: now,
-      updatedAt: now,
-      lastSeenAt: now.toISOString(),
-    })
-    .run();
-  return id;
-}
-
-/**
- * Joins canonical local initialization off-Main, then completes the existing User layout.
- * Reopen and disabled state reuse the recorded identity; an uncertain result cannot renew allocation authority.
- */
-export async function ensureLocalUser(coreDb: CoreDb): Promise<string> {
-  const freshInitialization = coreDb.canInitializeLocalUser;
-  coreDb.canInitializeLocalUser = false;
-  let id: string;
-  try {
-    id = await ensureLocalUserOffMain(coreDb.dataRoot, { freshInitialization });
-  } catch (error) {
-    if (
-      freshInitialization &&
-      error instanceof ControlStoreWorkerError &&
-      error.commit === 'not-committed'
-    ) {
-      coreDb.canInitializeLocalUser = true;
-    }
-    throw error;
-  }
-  ensureUserLayout(coreDb.dataRoot, id);
-  return id;
 }
 
 export * from './identity-port.js';

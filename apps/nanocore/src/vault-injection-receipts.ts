@@ -1,9 +1,9 @@
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
 import type {
   CreateVaultInjectionReceiptInput,
   VaultInjectionReceiptRecord,
 } from './storage/vault-native-codecs.js';
+import { createVaultInjectionReceiptOffMain } from './vault/vault-storage.js';
 
 export {
   type CreateVaultInjectionReceiptInput,
@@ -14,16 +14,11 @@ export {
 } from './storage/vault-native-codecs.js';
 
 /**
- * Creates one non-secret injection receipt idempotently.
- *
- * @param coreDb Open Core database handle.
- * @param input Receipt metadata to store.
- * @returns Stored injection receipt record.
- * @throws Error when the plan is missing, receipt linkage is invalid, or the identity conflicts.
+ * Creates one non-secret injection receipt idempotently off Main.
  */
 export async function createVaultInjectionReceipt(
-  coreDb: CoreDb,
+  coreDb: Pick<CoreDb, 'dataRoot'>,
   input: CreateVaultInjectionReceiptInput
 ): Promise<VaultInjectionReceiptRecord> {
-  return getControlStoreWorkerClient().vault(coreDb, 'receipt-create', input);
+  return createVaultInjectionReceiptOffMain(coreDb.dataRoot, input);
 }

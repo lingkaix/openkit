@@ -1,9 +1,9 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   CreateVaultUseRecordInput,
   VaultUseDb,
   VaultUseRecord,
 } from '../storage/vault-native-codecs.js';
+import { createVaultUseRecordOffMain } from './vault-storage.js';
 
 export {
   type CreateVaultUseRecordInput,
@@ -14,16 +14,11 @@ export {
 } from '../storage/vault-native-codecs.js';
 
 /**
- * Creates one non-secret vault use record idempotently.
- *
- * @param db Server- or workspace-scoped database handle.
- * @param input Vault use metadata to store.
- * @returns Stored vault use record.
- * @throws Error when scope or resolution metadata is inconsistent.
+ * Creates one non-secret vault use record idempotently off Main.
  */
 export async function createVaultUseRecord(
-  db: VaultUseDb,
+  db: Pick<VaultUseDb, 'dataRoot'>,
   input: CreateVaultUseRecordInput
 ): Promise<VaultUseRecord> {
-  return getControlStoreWorkerClient().vault(db, 'use-create', input);
+  return createVaultUseRecordOffMain(db.dataRoot, input);
 }
