@@ -259,6 +259,30 @@ export async function startCore(options: {
   }
 }
 
+/**
+ * Runs the `openkit-restore` command of the same compiled build, as an operator does while Core is stopped.
+ *
+ * @returns The exit code and everything that the command wrote.
+ */
+export async function runRestoreCommand(...args: readonly string[]) {
+  const app = await compiledCore(true);
+  const child = spawn(process.execPath, [join(app, 'dist', 'openkit-restore.js'), ...args], {
+    cwd: app,
+    env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: tmpdir() },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (chunk) => {
+      output += String(chunk);
+    });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  return { code, output };
+}
+
 /** Requires one successful reply and returns its body. */
 export function ok(reply: Reply) {
   if (reply.status < 200 || reply.status > 299)

@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -33,6 +33,10 @@ beforeAll(async () => {
   member = await openSession(core, 'member');
 });
 
+afterEach(async () => {
+  for (const person of [owner, member]) await unpair(person);
+});
+
 afterAll(disposeCores);
 
 async function crash(): Promise<void> {
@@ -64,11 +68,10 @@ async function pairNew(person: Person): Promise<string> {
 }
 
 async function unpair(person: Person): Promise<void> {
-  const { items } = ok(await core.call('credential.list', {}, person.session));
+  const { items = [] } = (await core.call('credential.list', {}, person.session)).body;
   for (const { kind, id } of items)
     if (kind === 'discord-pairing')
       ok(await core.call('credential.revoke', { kind, id }, person.session));
-  expect(await paired(person)).toBeUndefined();
 }
 
 const selectors = ({ desk, approvalRequestId }: Raised) => ({
@@ -89,6 +92,21 @@ async function disclosed(account: string, raised: Raised): Promise<string> {
   const reply = await inspect(account, raised);
   expect(shows(reply, raised), reply.raw).toBe(true);
   return /Disclosure: (\S+)/.exec(reply.body.data.content)![1]!;
+}
+
+/** Applies the change that was asked for; Core does that only after a person granted it. */
+async function applies({ desk, approvalRequestId }: Raised): Promise<boolean> {
+  const { status } = await core.call(
+    'workspace.resource-access-apply',
+    {
+      workspaceId,
+      threadId: desk,
+      approvalRequestId,
+      confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
+    },
+    member.session
+  );
+  return status < 300;
 }
 
 async function waits(person: Person, { approvalRequestId }: Raised): Promise<boolean> {
@@ -113,7 +131,6 @@ describe('a Discord command', () => {
     }
     ok(await pair('4000', challenge));
     expect(await paired(owner)).toBe('4000');
-    await unpair(owner);
   });
 
   it('pairs one Discord account with the person who asked, once for each challenge', async () => {
@@ -125,6 +142,7 @@ describe('a Discord command', () => {
     ok(await pair('4101', challenge));
     expect(await paired(member)).toBe('4100');
     await unpair(member);
+    expect(await paired(member)).toBeUndefined();
     for (const restarted of [false, true]) {
       if (restarted) await crash();
       ok(await pair('4101', challenge));
@@ -153,10 +171,10 @@ describe('a Discord command', () => {
     for (const restarted of [false, true]) {
       if (restarted) await crash();
       expect(await waits(member, raised)).toBe(false);
+      expect(await applies(raised)).toBe(false);
       expect(await waits(member, other)).toBe(true);
       expect(shows(await discord.deliver(core, answer), raised)).toBe(false);
     }
-    await unpair(member);
   });
 
   it('never grants a waiting request', async () => {
@@ -165,7 +183,7 @@ describe('a Discord command', () => {
     const raised = await raiseRestriction(core, workspaceId, member);
     ok(await discord.deliver(core, discord.command(account, 'approve', selectors(raised))));
     expect(await waits(member, raised)).toBe(true);
-    await unpair(member);
+    expect(await applies(raised)).toBe(false);
   });
 
   it('shows and changes nothing for an account that is not paired, or no longer paired', async () => {
@@ -187,7 +205,6 @@ describe('a Discord command', () => {
     const late = discord.command(account, 'deny', { ...selectors(raised), disclosure });
     ok(await discord.deliver(core, late));
     expect(await waits(member, raised)).toBe(true);
-    await unpair(member);
   });
 
   it('has only the access that its paired person has now', async () => {
