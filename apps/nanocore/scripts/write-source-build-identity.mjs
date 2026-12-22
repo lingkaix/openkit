@@ -1,22 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  ensureCanonicalDirectory,
-  removeAuthoredFileSync,
-  writeDerivedIndexFile,
-} from '@openkit/storage';
+
+// Node built-ins only: this file runs before any workspace package has been built.
 
 /** Invalidates provenance before any cache restoration or distribution mutation. */
 export function invalidateSourceBuildIdentity(
   outputPath = fileURLToPath(new URL('../dist/source-build-identity.json', import.meta.url))
 ) {
-  try {
-    removeAuthoredFileSync(outputPath);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
+  rmSync(outputPath, { force: true });
 }
 
 /** Records only a real clean build's Git identity; unidentified or dirty builds stay unidentified. */
@@ -55,8 +48,10 @@ export function writeSourceBuildIdentity(
     );
     return false;
   }
-  ensureCanonicalDirectory(dirname(outputPath));
-  writeDerivedIndexFile(outputPath, `${JSON.stringify({ releaseTag: null, sourceCommit })}\n`);
+  mkdirSync(dirname(outputPath), { recursive: true });
+  const temporaryPath = `${outputPath}.${process.pid}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify({ releaseTag: null, sourceCommit })}\n`);
+  renameSync(temporaryPath, outputPath);
   return true;
 }
 
