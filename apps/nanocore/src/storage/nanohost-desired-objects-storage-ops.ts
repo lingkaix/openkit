@@ -473,6 +473,7 @@ function verifyNativeHandoffReceiptInNanoHost(
 }
 
 function createOffMainObligationHooks(
+  coreTx: StorageReadTx,
   ownerTx: StorageReadTx | undefined,
   pinnedReady: DesiredAuthoritativeReadyContext | null
 ): HostDesiredSyncObligationHooks {
@@ -485,10 +486,84 @@ function createOffMainObligationHooks(
     verifyOperatorFenceAttestation: () => false,
     verifyNativeHandoffReceipt: (input) => verifyNativeHandoffReceiptInNanoHost(ownerTx, input),
     resolveDesiredObjectFacts: (query) => {
-      if (
-        (query.meta.metaKind === 'image-prepared' || query.meta.metaKind === 'sandbox') &&
-        query.meta.originalExecutionRef !== null
-      ) {
+      if (query.object.kind === 'sandbox' && query.meta.metaKind === 'sandbox') {
+        const spec = query.object.spec;
+        const executionId = `sandbox-allocation:${spec.createRequestId}`;
+        const stepId = `admit:${spec.incarnationId}`;
+        if (
+          query.meta.originalExecutionRef !== null &&
+          (query.meta.originalExecutionRef.executionId !== executionId ||
+            query.meta.originalExecutionRef.stepId !== stepId)
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Sandbox ${query.object.id} originalExecutionRef disagrees with ${executionId}/${stepId}.`
+          );
+        }
+        if (query.mode === 'admit' && query.object.want === 'run') {
+          const attempt = coreTx.get<{
+            readonly phase: string;
+            readonly inputRef: string | null;
+            readonly terminalCause: string | null;
+          }>(
+            `SELECT phase, input_ref AS inputRef, terminal_cause AS terminalCause
+             FROM scheduler_execution_attempts
+             WHERE attempt_id = ?`,
+            spec.attemptId
+          );
+          if (
+            !attempt ||
+            attempt.inputRef !== spec.packageSnapshotId ||
+            (!query.desiredRowExists &&
+              (attempt.phase !== 'open' || attempt.terminalCause !== null))
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              `Sandbox allocation authority for attempt ${spec.attemptId} is not open.`
+            );
+          }
+          const sandbox = ownerTx?.get<{
+            readonly runtimeTargetId: string;
+            readonly originPhysicalEpoch: string;
+            readonly createRequestId: string | null;
+            readonly sandboxBindingRef: string;
+          }>(
+            `SELECT runtime_target_id AS runtimeTargetId,
+                    origin_physical_epoch AS originPhysicalEpoch,
+                    create_request_id AS createRequestId,
+                    sandbox_binding_ref AS sandboxBindingRef
+             FROM sandbox_runtime_records
+             WHERE sandbox_runtime_id = ?`,
+            spec.incarnationId
+          );
+          if (
+            !sandbox ||
+            sandbox.runtimeTargetId !== query.targetId ||
+            sandbox.originPhysicalEpoch !== spec.originPhysicalEpoch ||
+            sandbox.createRequestId !== spec.createRequestId ||
+            sandbox.sandboxBindingRef !== spec.sandboxBindingRef
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              `Sandbox allocation ${spec.incarnationId} does not match its reserved NanoHost Sandbox record.`
+            );
+          }
+          return {
+            obligations: [],
+            obligationJournal: new Map(),
+            allocationOpen: false,
+            allocationJournal: null,
+            admission: {
+              executionId,
+              stepId,
+              intentWrite: null,
+            },
+            acquireStep: null,
+          };
+        }
+        return EMPTY_DESIRED_FACTS;
+      }
+      if (query.meta.metaKind === 'image-prepared' && query.meta.originalExecutionRef !== null) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
           `Desired object ${query.object.id} references an unsupported Core execution journal step.`
@@ -496,7 +571,19 @@ function createOffMainObligationHooks(
       }
       return EMPTY_DESIRED_FACTS;
     },
-    locateSandboxAllocation: () => null,
+    locateSandboxAllocation: (createRequestId) => {
+      const row = ownerTx?.get<{
+        readonly targetId: string;
+        readonly incarnationId: string;
+      }>(
+        `SELECT runtime_target_id AS targetId, sandbox_runtime_id AS incarnationId
+         FROM sandbox_runtime_records
+         WHERE create_request_id = ?
+         LIMIT 1`,
+        createRequestId
+      );
+      return row ?? null;
+    },
     prepareReportJournal: () => ({
       acquisitionDecisionDigest: null,
       imageResult: null,
@@ -741,7 +828,7 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
       input: z.infer<typeof MutateDesiredObjectsPayloadSchema>
     ): ControlNanoHostDesiredObjectsResult => {
       try {
-        const hooks = createOffMainObligationHooks(ctx.ownerTx, input.pinnedReady);
+        const hooks = createOffMainObligationHooks(ctx.readTx, ctx.ownerTx, input.pinnedReady);
         if (input.mutation.kind === 'apply-sync') {
           const { targetId, inventory } = input.mutation;
           const lastSync = readNanoHostLastSync(ctx.readTx, targetId);
@@ -876,7 +963,11 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
     receipt: { mode: 'none' },
     handler: (ctx, input: z.infer<typeof ReconcileOutboxPayloadSchema>) => {
       try {
-        const hooks = createOffMainObligationHooks(ctx.ownerTx, input.pinnedReady ?? null);
+        const hooks = createOffMainObligationHooks(
+          ctx.readTx,
+          ctx.ownerTx,
+          input.pinnedReady ?? null
+        );
         return reconcileNativeHandoffOutboxInTx(
           ctx.tx,
           ctx.readTx,

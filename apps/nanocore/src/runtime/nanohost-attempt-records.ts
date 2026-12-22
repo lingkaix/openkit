@@ -11,8 +11,6 @@ import {
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import {
-  bindSchedulerExecutionAttemptSession,
-  finalizeSchedulerExecutionAttemptInput,
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
   requireSchedulerExecutionAttempt,
@@ -412,8 +410,8 @@ export async function requireNanoHostExecutionAttempt(
 
 /** Binds the existing native preparation correlation without fixing or extending the submit deadline. */
 export function bindNanoHostAttemptPreparation(
-  coreDb: CoreDb,
-  input: {
+  _coreDb: CoreDb,
+  _input: {
     readonly attemptId: string;
     readonly launchId: string;
     readonly inputRef: string;
@@ -422,12 +420,7 @@ export function bindNanoHostAttemptPreparation(
     readonly now?: () => string;
   }
 ): void {
-  coreDb.sqlite
-    .transaction(() => {
-      bindSchedulerExecutionAttemptSession(coreDb, input);
-      finalizeSchedulerExecutionAttemptInput(coreDb, input);
-    })
-    .immediate();
+  nativeWriterRequired();
 }
 
 /** Admitted recovery owns the original reconnect clock and proof. */

@@ -29,7 +29,7 @@ import { createWorkspaceModule } from './workspace.js';
 export function createModules(services: CoreServices): readonly CoreModule[] {
   const gateway = createGatewayModule(services);
   const hosts = createHostsModule(services);
-  const execution = createExecutionModule(services, hosts);
+  const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
   const history = createHistoryModule(services, execution.readTurnFacts);
   const owners: readonly CoreModule[] = [

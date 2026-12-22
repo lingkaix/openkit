@@ -1,5 +1,6 @@
 import { automationStorageOperations } from '../storage/automation-storage-ops.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
+import { executionTurnStorageOperations } from '../storage/execution-turn-storage-ops.js';
 import { schedulerStorageOperations } from '../storage/scheduler-storage-ops.js';
 import { workerBackendSessionStorageOperations } from '../storage/worker-backend-session-storage-ops.js';
 import { workerCheckpointStorageOperations } from '../storage/worker-checkpoint-storage-ops.js';
@@ -9,6 +10,7 @@ import { workspaceWorkInputsStorageOperations } from '../storage/workspace-work-
 /** Storage operation bundles that Execution registers in the storage worker. */
 export const executionStorageBundles: readonly SealedStorageOperationBundle[] = [
   automationStorageOperations,
+  executionTurnStorageOperations,
   schedulerStorageOperations,
   workerBackendSessionStorageOperations,
   workerCheckpointStorageOperations,

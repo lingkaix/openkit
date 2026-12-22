@@ -32,7 +32,7 @@ import {
   storageRequestId,
 } from '../storage/storage-owner.js';
 import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
-import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
+import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import {
   CoreIdleDeleteReceiptSchema,
   CreateReceiptOutcomeSchema,
