@@ -161,6 +161,28 @@ export interface OpenWorkerAttemptSummary {
   readonly createdAt: string;
 }
 
+const SELECT_ATTEMPT = `SELECT a.attempt_id AS attemptId,
+        a.queue_entry_id AS queueEntryId,
+        a.workspace_id AS workspaceId,
+        a.thread_id AS threadId,
+        a.turn_id AS turnId,
+        a.launch_id AS launchId,
+        a.input_ref AS inputRef,
+        a.binding_ref AS bindingRef,
+        a.phase,
+        a.disposition,
+        a.terminal_cause AS terminalCause,
+        e.request_id AS requestId,
+        e.backend_id AS backendId,
+        e.requested_agent_id AS requestedAgentId,
+        e.model_id AS modelId,
+        e.worker_storage_choice_json AS workerStorageChoiceJson,
+        e.server_admin_token_id AS serverAdminTokenId,
+        e.credential_ref_json AS credentialRefJson,
+        a.created_at AS createdAt
+ FROM scheduler_execution_attempts a
+ JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id`;
+
 const FindAdmissionForWorkerInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   workspaceId: WorkspaceIdSchema,
@@ -904,30 +926,35 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     validateOutput: (value: unknown) => value as readonly OpenWorkerAttemptSummary[],
     handler: (ctx): readonly OpenWorkerAttemptSummary[] =>
       ctx.tx.all<OpenWorkerAttemptSummary>(
-        `SELECT a.attempt_id AS attemptId,
-                a.queue_entry_id AS queueEntryId,
-                a.workspace_id AS workspaceId,
-                a.thread_id AS threadId,
-                a.turn_id AS turnId,
-                a.launch_id AS launchId,
-                a.input_ref AS inputRef,
-                a.binding_ref AS bindingRef,
-                a.phase,
-                a.disposition,
-                a.terminal_cause AS terminalCause,
-                e.request_id AS requestId,
-                e.backend_id AS backendId,
-                e.requested_agent_id AS requestedAgentId,
-                e.model_id AS modelId,
-                e.worker_storage_choice_json AS workerStorageChoiceJson,
-                e.server_admin_token_id AS serverAdminTokenId,
-                e.credential_ref_json AS credentialRefJson,
-                a.created_at AS createdAt
-         FROM scheduler_execution_attempts a
-         JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id
+        `${SELECT_ATTEMPT}
          WHERE a.phase <> 'closed'
          ORDER BY a.created_at ASC, a.attempt_id ASC`
       ),
+  },
+
+  /** The attempt that ran a Turn, also after its cleanup closed it. A start that found the Host busy ran nothing. */
+  effectiveAttempt: {
+    kind: 'read',
+    op: 'execution.turn.effective-attempt',
+    families: ['core'],
+    validateInput: (payload: unknown): { caller: StorageCaller; turnId: string } =>
+      parseInput(
+        z.strictObject({ caller: z.unknown().transform(parseStorageCaller), turnId: TurnIdSchema }),
+        payload,
+        'execution.turn.effective-attempt'
+      ),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as OpenWorkerAttemptSummary | null,
+    handler: (ctx, { turnId }: { readonly turnId: string }): OpenWorkerAttemptSummary | null =>
+      ctx.tx.get<OpenWorkerAttemptSummary>(
+        `${SELECT_ATTEMPT}
+         WHERE a.turn_id = ?
+           AND NOT (a.phase = 'closed' AND a.disposition = 'not_accepted'
+                    AND a.terminal_cause IS 'busy')
+         ORDER BY a.created_at DESC, a.attempt_id DESC LIMIT 1`,
+        turnId
+      ) ?? null,
   },
 
   findAdmissionForWorker: {
@@ -1661,6 +1688,20 @@ export async function listOpenWorkerAttemptsOffMain(
     coreTarget(dataRoot),
     ops.listOpenAttempts,
     { caller: CORE_CALLER },
+    { signal }
+  );
+}
+
+/** Reads the attempt that ran one Turn, whether it is closed or not. */
+export async function readEffectiveWorkerAttemptOffMain(
+  dataRoot: string,
+  turnId: string,
+  signal?: AbortSignal
+): Promise<OpenWorkerAttemptSummary | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.effectiveAttempt,
+    { caller: CORE_CALLER, turnId },
     { signal }
   );
 }

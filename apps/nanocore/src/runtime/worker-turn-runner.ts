@@ -44,6 +44,7 @@ import {
   listUnfinishedWorkerTurnsOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxSummary,
+  readEffectiveWorkerAttemptOffMain,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
@@ -2731,7 +2732,11 @@ export function createWorkerTurnRunner(deps: {
               code: 'worker_outcome_unknown',
               message: 'Core restarted while the Worker was running; its outcome is unknown.',
             };
-            const { launchId, inputRef: packageSnapshotId } = attempt ?? {};
+            // The cleanup of the Worker can have closed its attempt before the Turn ended.
+            const { launchId, inputRef: packageSnapshotId } =
+              attempt ??
+              (await readEffectiveWorkerAttemptOffMain(dataRoot, row.turnId, shutdown)) ??
+              {};
             await safeEndTurn(row.workspaceId, row.turnId, {
               outcome: 'interrupted',
               completedAt: new Date().toISOString(),

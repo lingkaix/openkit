@@ -659,6 +659,48 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
   };
 }
 
+/** Puts a fault around the writes of one storage client, until the returned function or the test ends it. */
+function onWrite(
+  storage: ReturnType<typeof getCoreStorageClient>,
+  around: (op: string, run: () => Promise<unknown>) => Promise<unknown>
+): () => void {
+  const write = storage.write.bind(storage) as (...call: unknown[]) => Promise<unknown>;
+  const spy = vi
+    .spyOn(storage, 'write')
+    .mockImplementation(((...call: Parameters<typeof storage.write>) =>
+      around(call[1].op, () => write(...call))) as typeof storage.write);
+  const restore = () => spy.mockRestore();
+  onTestFinished(restore);
+  return restore;
+}
+
+async function startTask(h: FaultHarness) {
+  const task = await h.admitTask('Write something.');
+  await h.runner.turnExecution.begin(task, {
+    requestId: task.requestId,
+    modelId: 'smart',
+    storageChoice: null,
+    credential: null,
+    serverAdminTokenId: null,
+  });
+  return task;
+}
+
+/** The evidence that the only Turn of a harness left. */
+function readEvidence({ fixture }: FaultHarness) {
+  const db = new Database(workspaceDbPath(fixture.dataRoot, fixture.workspaceId));
+  const bundles = db.prepare('SELECT evidence_bundle_id FROM evidence_bundles').pluck().all();
+  const records = db
+    .prepare(
+      `SELECT evidence_bundle_ids_json AS ids, transcript_summary AS files, outcome,
+              policy_digest AS policyDigest
+       FROM runtime_evidence`
+    )
+    .all() as { ids: string; files: string; outcome: string; policyDigest: string | null }[];
+  db.close();
+  return { bundles, records };
+}
+
 describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)', () => {
   const harnesses: FaultHarness[] = [];
   afterEach(async () => {
@@ -839,38 +881,51 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     const h = createFaultHarness();
     harnesses.push(h);
     const storage = getCoreStorageClient(h.fixture.dataRoot);
-    const write = storage.write.bind(storage);
     let lost = 0;
-    const spy = vi.spyOn(storage, 'write').mockImplementation(async (...call) => {
-      const written = await write(...(call as Parameters<typeof write>));
-      if (call[1].op !== 'history.worker-transcript.keep') return written as never;
+    onWrite(storage, async (op, run) => {
+      const written = await run();
+      if (op !== 'history.worker-transcript.keep') return written;
       lost += 1;
       throw new OperationError('recovery_required', 'The storage worker ended.', 409);
     });
-    onTestFinished(() => spy.mockRestore());
-
-    const task = await h.admitTask('Write something.');
-    await h.runner.turnExecution.begin(task, {
-      requestId: task.requestId,
-      modelId: 'smart',
-      storageChoice: null,
-      credential: null,
-      serverAdminTokenId: null,
-    });
-    expect(await h.waitForTurnTerminal(task.turnId)).toMatchObject({ status: 'completed' });
+    const { turnId } = await startTask(h);
+    expect(await h.waitForTurnTerminal(turnId)).toMatchObject({ status: 'completed' });
     expect(lost).toBe(1);
 
-    const db = new Database(workspaceDbPath(h.fixture.dataRoot, h.fixture.workspaceId));
-    const bundles = db.prepare('SELECT evidence_bundle_id FROM evidence_bundles').pluck().all();
-    const record = db
-      .prepare(
-        'SELECT evidence_bundle_ids_json AS ids, transcript_summary AS files FROM runtime_evidence'
-      )
-      .get() as { readonly ids: string; readonly files: string };
-    db.close();
+    const { bundles, records } = readEvidence(h);
     expect(bundles).toHaveLength(1);
-    expect(JSON.parse(record.ids)).toEqual(bundles);
-    expect(record.files).toContain('events.jsonl: kept. items.jsonl: kept.');
+    expect(records).toHaveLength(1);
+    expect(JSON.parse(records[0]?.ids ?? '')).toEqual(bundles);
+    expect(records[0]?.files).toContain('events.jsonl: kept. items.jsonl: kept.');
+  });
+
+  it('records what it kept when Core ended between the cleanup of a Worker and the end of its Turn', async () => {
+    const h = createFaultHarness();
+    harnesses.push(h);
+    const ending = Promise.withResolvers<void>();
+    const restore = onWrite(getCoreStorageClient(h.fixture.dataRoot), async (op, run) => {
+      if (op !== 'history.turn.end') return run();
+      ending.resolve();
+      throw new OperationError('storage_unavailable', 'Core ended.', 503);
+    });
+    const { turnId } = await startTask(h);
+    await ending.promise;
+    expect(await listOpenWorkerAttemptsOffMain(h.fixture.dataRoot)).toEqual([]);
+    restore();
+
+    await h.runner.recover();
+    expect(await h.waitForTurnTerminal(turnId)).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'worker_outcome_unknown' },
+    });
+    const { bundles, records } = readEvidence(h);
+    expect(bundles).toHaveLength(1);
+    expect(records).toMatchObject([
+      { outcome: 'unknown', policyDigest: expect.stringMatching(/^sha256:/) },
+    ]);
+    expect(JSON.parse(records[0]?.ids ?? '')).toEqual(bundles);
+    expect(records[0]?.files).toContain('events.jsonl: kept. items.jsonl: kept.');
+    expect(h.state.createCalls).toBe(1);
   });
 
   it('throws on failed Core scheduler claim during begin and launches once on exact replay (A4)', async () => {
