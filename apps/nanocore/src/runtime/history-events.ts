@@ -50,6 +50,7 @@ export interface HistoryReader {
 
 /** The same History, open for changes. */
 export interface HistoryWriter extends HistoryReader {
+  readonly generation?: number | undefined;
   readonly tx: StorageWriteTx;
   readonly now: string;
   /** Request that caused the write. Its events carry it. */

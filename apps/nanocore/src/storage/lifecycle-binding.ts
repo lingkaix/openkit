@@ -7,6 +7,13 @@ import {
 import type { RunnerWritePermit, SqlPrimitive, StorageReadTx } from './control-store.js';
 import type { StorageScope } from './core-write-operation-table.js';
 import type {
+  AgentActivation,
+  AgentCreate,
+  AgentKey,
+  AgentRow,
+  AgentSlot,
+} from './lifecycle-bindings-agents.js';
+import type {
   HostReport,
   SandboxCreateData,
   SandboxFactPatch,
@@ -56,6 +63,7 @@ export type BoundLifecycleObject = keyof LifecycleStoredRowMap;
 
 /** Typed maps for the declarative bindings of currently bound stateful objects. */
 export interface LifecycleStoredRowMap {
+  readonly Agent: AgentRow;
   readonly Gate: StoredGateRow;
   readonly Turn: StoredTurnRow;
   readonly Item: StoredItemRow;
@@ -67,6 +75,7 @@ export interface LifecycleStoredRowMap {
 }
 
 export interface LifecycleSubjectKeyMap {
+  readonly Agent: AgentKey;
   readonly Gate: { readonly requestId: string };
   readonly Turn: { readonly id: string };
   readonly Item: { readonly id: string };
@@ -78,6 +87,7 @@ export interface LifecycleSubjectKeyMap {
 }
 
 export interface LifecycleExpectedVersionMap {
+  readonly Agent: number;
   readonly Gate: string;
   readonly Turn: number;
   readonly Item: number;
@@ -89,6 +99,7 @@ export interface LifecycleExpectedVersionMap {
 }
 
 export interface LifecycleCreateDataMap {
+  readonly Agent: AgentCreate;
   readonly Gate: GateCreateData;
   readonly Turn: TurnCreateData;
   readonly Item: ItemCreateData;
@@ -100,6 +111,7 @@ export interface LifecycleCreateDataMap {
 }
 
 export interface LifecycleTransitionPatchMap {
+  readonly Agent: null;
   readonly Gate: GateTransitionPatch;
   readonly Turn: TurnTransitionPatch;
   readonly Item: ItemTransitionPatch;
@@ -111,6 +123,7 @@ export interface LifecycleTransitionPatchMap {
 }
 
 export interface LifecycleFactPatchMap {
+  readonly Agent: AgentSlot;
   readonly Gate: GateFactPatch;
   readonly Turn: TurnFactPatch;
   readonly Item: ItemFactPatch;
@@ -123,6 +136,7 @@ export interface LifecycleFactPatchMap {
 
 /** Edges of each bound object. A guard table is complete over them, so a missing guard does not compile. */
 export interface LifecycleEdgeMap {
+  readonly Agent: Extract<LifecycleEdgeId, `A${number}`>;
   readonly Gate: Extract<LifecycleEdgeId, `G_${number}`>;
   readonly Turn: Extract<LifecycleEdgeId, `T${number}`>;
   readonly Item: Extract<LifecycleEdgeId, `I${number}`>;
@@ -139,6 +153,7 @@ export interface LifecycleEdgeMap {
  * A guard compares it with the stored row, so evidence about another subject or version refuses.
  */
 export interface LifecycleEvidenceMap {
+  readonly Agent: AgentActivation;
   readonly Gate: never;
   readonly Turn: never;
   readonly Item: never;

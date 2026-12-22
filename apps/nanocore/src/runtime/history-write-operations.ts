@@ -105,9 +105,11 @@ function parseWriteRequest(payload: unknown, fields: readonly string[]): History
   return { ...parseHistoryRequest(payload), contentRoot, requestId: requestId ?? null };
 }
 
+import { claimEffects } from './agent-turns.js';
+
 function writerOf(ctx: StorageWriteContext, input: HistoryWriteRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
-  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now };
+  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now, generation: ctx.generation };
 }
 
 function requireVisibleThread(
@@ -297,13 +299,16 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnCreate: {
     ...shared,
     op: 'history.turn.create',
-    lifecycleObjects: ['Turn'],
+    lifecycleObjects: ['Turn', 'Agent'],
     effects: (ctx: StorageReadContext, input: CreateTurnInput): LifecycleEffect[] => {
       const existing = readTurnRow(ctx.tx, input.owner, input.turn.id);
       const subjectKey = { id: input.turn.id };
       return existing
         ? [{ object: 'Turn', subjectKey, endsIn: [existing.state], optional: true }]
-        : [{ object: 'Turn', subjectKey, endsIn: [input.start ? 'Running' : 'Queued'] }];
+        : [
+            { object: 'Turn', subjectKey, endsIn: [input.start ? 'Running' : 'Queued'] },
+            ...(input.start ? claimEffects(input.turn, ctx.generation) : []),
+          ];
     },
     validateInput: (payload: unknown): CreateTurnInput => {
       const input = payload as CreateTurnInput;
@@ -523,7 +528,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnRecord: {
     ...shared,
     op: 'history.turn.record',
-    lifecycleObjects: ['Turn', 'Item'],
+    lifecycleObjects: ['Turn', 'Agent', 'Item'],
     effects: (ctx: StorageReadContext, input: RecordTurnInput): LifecycleEffect[] => {
       const turn = readTurnRow(ctx.tx, input.owner, input.turnId);
       if (!turn) return [];
@@ -536,6 +541,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           optional:
             !changesTurnFacts(turn, input.facts) && !(input.start && turn.state === 'Queued'),
         },
+        ...(input.start && turn.state === 'Queued' && !turn.stored.agentScope
+          ? claimEffects({ ...turn.turn, ...input.facts }, ctx.generation)
+          : []),
         ...itemEffects(ctx.tx, input.items),
       ];
     },
@@ -566,15 +574,15 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         if (!repeated) refuseHistoryConflict('turn-ended');
         return;
       }
-      if (input.start) startTurn(writer, turn.id);
       updateTurnFacts(writer, turn.id, input.facts);
+      if (input.start) startTurn(writer, turn.id);
       putItems(writer, turn.id, input.items);
     },
   },
   turnCancel: {
     ...shared,
     op: 'history.turn.cancel',
-    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     effects: (
       ctx: StorageReadContext,
       input: HistoryWriteRequest & {
@@ -611,7 +619,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnEnd: {
     ...shared,
     op: 'history.turn.end',
-    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     effects: (
       ctx: StorageReadContext,
       input: HistoryWriteRequest & { readonly turnId: string; readonly ending: TurnEnding }

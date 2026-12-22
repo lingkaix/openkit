@@ -309,7 +309,6 @@ interface RawThreadRow {
   readonly status: 'active' | 'archived';
   readonly revision: number;
   readonly record_json: string;
-  readonly agent_scopes_json: string;
 }
 
 const GATE_RECORD_ALLOWED_KEYS: ReadonlySet<string> = new Set([
@@ -693,7 +692,7 @@ function loadLiveParentTurn(
   turnId: string
 ): { readonly thread: RawThreadRow; readonly turn: StoredTurnRow } {
   const thread = tx.get<RawThreadRow>(
-    `SELECT id, workspace_id, status, revision, record_json, agent_scopes_json
+    `SELECT id, workspace_id, status, revision, record_json
      FROM control_threads
      WHERE id = ? AND workspace_id = ?`,
     threadId,
@@ -1151,27 +1150,6 @@ function assertScopedParentsAndAgentActiveForT5(
       check: 't5-workspace-thread',
       stage: 'apply',
     });
-  }
-  // If Thread tracks an Agent scope for the Turn's agentId, require that Agent to be Active (G-A5).
-  const agentId = typeof turnRecord.agentId === 'string' ? turnRecord.agentId : null;
-  if (agentId) {
-    try {
-      const scopes = JSON.parse(thread.agent_scopes_json) as Record<string, unknown>;
-      const entry = scopes[agentId];
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-        const agentState =
-          (entry as Record<string, unknown>).state ?? (entry as Record<string, unknown>).status;
-        if (typeof agentState === 'string' && agentState !== 'Active' && agentState !== 'active') {
-          throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-            owner: 'History',
-            check: 't5-agent-active',
-            stage: 'apply',
-          });
-        }
-      }
-    } catch (error) {
-      if (error instanceof StorageOperationRefusalError) throw error;
-    }
   }
   // If Thread is scoped to a Goal or Task, require that parent Goal/Task to be Active (G-A5).
   const scopedGoal = readTx.get<{ readonly payload_json: string }>(
@@ -2402,7 +2380,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.withdraw',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent'],
     effects: (ctx, input: WithdrawGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -2675,7 +2653,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.expire',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent'],
     effects: (ctx, input: ExpireGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,

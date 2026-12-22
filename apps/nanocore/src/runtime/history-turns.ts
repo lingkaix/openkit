@@ -14,6 +14,7 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import { claimAgent, releaseAgent, releaseEffects } from './agent-turns.js';
 import { endPendingGatesOfTurn, pendingGateEffects } from './gate-records.js';
 import {
   type HistoryReader,
@@ -146,7 +147,11 @@ export function startTurn(writer: HistoryWriter, turnId: string): void {
   const row = requireTurn(writer, turnId);
   if (row.state === 'Running') return;
   if (row.state !== 'Queued') refuseHistoryConflict('turn-not-queued');
-  moveTurn(writer, row, 'T1', { startedAt: row.turn.startedAt ?? writer.now });
+  const agentScope = claimAgent(writer, row);
+  moveTurn(writer, row, 'T1', {
+    startedAt: row.turn.startedAt ?? writer.now,
+    ...(agentScope ? { agentScope } : {}),
+  });
   publishTurnStart(writer, turnId);
 }
 
@@ -159,6 +164,12 @@ export function changesTurnFacts(row: TurnRow, facts: TurnFacts): boolean {
 export function updateTurnFacts(writer: HistoryWriter, turnId: string, facts: TurnFacts): void {
   const row = requireTurn(writer, turnId);
   if (!changesTurnFacts(row, facts)) return;
+  if (
+    (row.state !== 'Queued' || row.stored.agentScope || row.turn.startedAt) &&
+    Object.hasOwn(facts, 'agentId') &&
+    facts.agentId !== row.turn.agentId
+  )
+    refuseHistoryConflict('started-turn-agent');
   if (contextInfluenceWasCleared(row.turn, { ...row.turn, ...facts })) {
     refuseHistoryConflict('influence-cleared');
   }
@@ -264,6 +275,7 @@ export function endTurnEffects(
   const givenIds = new Set(given.map((item) => item.id));
   return [
     { object: 'Turn', subjectKey: { id: turnId }, endsIn: [end] },
+    ...releaseEffects(reader, row),
     ...itemEffects(reader.tx, given),
     ...readOpenItems(reader, turnId)
       .filter((item) => !givenIds.has(item.id))
@@ -369,6 +381,7 @@ export function endTurn(
     },
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
+  releaseAgent(writer, before);
   publishTurnEnd(writer, turnId);
 }
 

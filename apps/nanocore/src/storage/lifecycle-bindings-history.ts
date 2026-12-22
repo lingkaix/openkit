@@ -572,6 +572,8 @@ const turnWorkIsClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
       : null;
 
 /** A server Turn has no Gates, and its database has no table for them. */
+import { agentMayRun } from './lifecycle-bindings-agents.js';
+
 function isWorkspaceTurn(turn: StoredTurnRow): boolean {
   const { owner } = JSON.parse(turn.record_json) as { owner?: { kind?: unknown } };
   return owner?.kind !== 'server';
@@ -583,6 +585,13 @@ const turnHasTime = ({ current, at }: EdgeGuardInput<'Turn'>): string | null => 
 };
 
 const turnMayStart: EdgeGuard<'Turn'> = (input) => {
+  const conflict = agentMayRun(
+    input.tx,
+    input.current.id,
+    input.current.thread_id,
+    input.patch.record
+  );
+  if (conflict) return conflict;
   const { queueDeadlineAt } = JSON.parse(input.current.record_json) as {
     queueDeadlineAt?: unknown;
   };
@@ -603,6 +612,13 @@ const turnMayWait: EdgeGuard<'Turn'> = (input) => {
 };
 
 const turnMayContinue: EdgeGuard<'Turn'> = (input) => {
+  const conflict = agentMayRun(
+    input.tx,
+    input.current.id,
+    input.current.thread_id,
+    input.patch.record
+  );
+  if (conflict) return conflict;
   const { waitingGateId } = JSON.parse(input.current.record_json) as { waitingGateId?: unknown };
   return typeof waitingGateId === 'string' &&
     hasPendingGate(input.tx, input.current.id, waitingGateId)
