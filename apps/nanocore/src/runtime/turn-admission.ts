@@ -19,7 +19,11 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { TurnMetadata } from './history-records.js';
 import { startedTurnId, type WorkerTurnFacts } from './turn-command-operations.js';
-import { admitStartedTurn, recordTurnInterruption } from './turn-commands.js';
+import {
+  admitStartedTurn,
+  isTurnInterruptionRecorded,
+  recordTurnInterruption,
+} from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurnMetadata, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
 
@@ -156,7 +160,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
   /**
    * Hands a stored Turn to Execution. The Turn is accepted already, so a failure here does not take
-   * the answer away: the Turn stays queued, and a repeat of the request hands it over again.
+   * the answer away: the Turn stays queued, where a person sees it and can stop it.
    */
   async function begin(
     turn: AdmittedTurn,
@@ -182,7 +186,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       }: z.infer<typeof SubmitTurnInputRequestSchema>,
       context: AdmittedOperationContext
     ): Promise<TurnMetadata> => {
-      requireExecution();
       const actor = publicOperationActor(context);
       const history = historyOf(dataRoot, workspaceId, context);
       const { input: _text, ...choices } = request;
@@ -192,7 +195,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const facts = earlier?.agentId
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(actor, workspaceId, request);
-      const { turn } = await admitStartedTurn(history, {
+      const { turn, replayed } = await admitStartedTurn(history, {
         requestId,
         threadId,
         actor: context.actorRef,
@@ -200,7 +203,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         choices,
         facts,
       });
-      if (turn.status === 'pending')
+      // Only the request that admitted the Turn hands it over. A repeat starts nothing.
+      if (!replayed)
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
           requestId,
           modelId: request.modelId,
@@ -217,19 +221,22 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       context: AdmittedOperationContext
     ): Promise<void> => {
       const history = historyOf(dataRoot, workspaceId, context);
-      const found = await findTurn(history, turnId);
-      // A request to stop is accepted only when something here can carry it out. A queued Turn needs
-      // nobody: it ends with the request.
-      if (found?.status === 'running' && !ports.assistantTurns.runs(turnId))
-        requireExecution('Nothing on this server can stop the Turn now. It was not changed.');
-      const turn = await recordTurnInterruption(history, {
+      const command = {
         requestId,
         threadId,
         turnId,
         actor: context.actorRef,
         authentication: context.authentication ?? null,
-      });
-      if (turn.completedAt !== null || (await ports.assistantTurns.interrupt(turnId))) return;
+      };
+      if (await isTurnInterruptionRecorded(history, command)) return;
+      const found = await findTurn(history, turnId);
+      // A request to stop is accepted only when something here can carry it out. A queued Turn needs
+      // nobody: it ends with the request.
+      if (found?.status === 'running' && !ports.assistantTurns.runs(turnId))
+        requireExecution('Nothing on this server can stop the Turn now. It was not changed.');
+      const { turn, replayed } = await recordTurnInterruption(history, command);
+      if (replayed || turn.completedAt !== null || (await ports.assistantTurns.interrupt(turnId)))
+        return;
       ports.execution
         ?.stop({ workspaceId, threadId, turnId })
         .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));

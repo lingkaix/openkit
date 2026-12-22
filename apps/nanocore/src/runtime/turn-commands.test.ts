@@ -11,6 +11,7 @@ import { openThread } from './thread-commands.js';
 import { createTurnAdmission } from './turn-admission.js';
 import { workerInputId } from './turn-command-operations.js';
 import { admitStartedTurn, recordTurnInterruption } from './turn-commands.js';
+import type { TurnExecution } from './turn-execution.js';
 import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
 import { endTurn, recordTurn } from './work-history-writes.js';
 
@@ -62,7 +63,12 @@ function start(
 }
 
 function interrupt(threadId: string, turnId: string, userId = OWNER, requestId = randomUUID()) {
-  return recordTurnInterruption(as(userId), { ...from(userId), threadId, turnId, requestId });
+  return recordTurnInterruption(as(userId), {
+    ...from(userId),
+    threadId,
+    turnId,
+    requestId,
+  }).then(({ turn }) => turn);
 }
 
 const audits = (action: string) =>
@@ -192,32 +198,57 @@ it('A-FLT-59: a stop decides the end of a Turn whose Tool may have acted already
   });
 });
 
-it('A-PRT-27: accepts no stop that nothing on this server can carry out', async () => {
+/** The commands of the running server, with a Worker executor that only counts what it is asked. */
+function admission(execution: TurnExecution | undefined) {
   const { signal } = new AbortController();
   const { dataRoot, workspaceId } = fixture;
-  const { interrupt: stop } = createTurnAdmission({ dataRoot } as CoreServices, {
+  const commands = createTurnAdmission({ dataRoot } as CoreServices, {
     providerCredentialConfigured: () => false,
     subscriptionAccounts: undefined,
     assistantTurns: createAssistantTurns(dataRoot, signal),
-    execution: undefined,
+    execution,
   });
   const context = { ...from(OWNER), actorRef: from(OWNER).actor, caller: as(OWNER).caller, signal };
-  const ask = (threadId: string, turnId: string) =>
-    stop(
-      { workspaceId, threadId, turnId, requestId: randomUUID() },
-      context as unknown as AdmittedOperationContext
-    );
+  return {
+    stop: (threadId: string, turnId: string, requestId = randomUUID()) =>
+      commands.interrupt(
+        { workspaceId, threadId, turnId, requestId },
+        context as unknown as AdmittedOperationContext
+      ),
+  };
+}
+
+it('A-PRT-27: accepts no stop that nothing on this server can carry out', async () => {
+  const { stop } = admission(undefined);
   const threadId = await open();
   const running = await runTool(threadId);
-  await expect(ask(threadId, running)).rejects.toMatchObject({ code: 'scheduler_unavailable' });
+  await expect(stop(threadId, running)).rejects.toMatchObject({ code: 'scheduler_unavailable' });
   expect(audits('turn.interrupt')).toEqual([]);
   expect((await getTurn(core(), running)).status).toBe('running');
 
   // A queued Turn needs nobody to stop it.
   const other = await open();
   const { turn } = await start(other);
-  await ask(other, turn.id);
+  await stop(other, turn.id);
   expect((await getTurn(core(), turn.id)).status).toBe('cancelled');
+});
+
+it('stops the Worker once for a request, and answers its repeat without a Worker', async () => {
+  const stopped: string[] = [];
+  const execution = {
+    supportedFeatures: [],
+    begin: async () => {},
+    stop: async ({ turnId }: { turnId: string }) => void stopped.push(turnId),
+  };
+  const threadId = await open();
+  const running = await runTool(threadId);
+  const requestId = randomUUID();
+  await admission(execution).stop(threadId, running, requestId);
+  await admission(execution).stop(threadId, running, requestId);
+  // The first call was accepted, so its repeat needs nothing that can stop the Turn.
+  await admission(undefined).stop(threadId, running, requestId);
+  expect(stopped).toEqual([running]);
+  expect(audits('turn.interrupt')).toHaveLength(1);
 });
 
 it.each([

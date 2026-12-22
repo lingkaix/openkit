@@ -38,7 +38,8 @@ export interface TurnExecution {
    * Starts the Turn, or keeps it in the queue. A repeat for the same Turn changes nothing.
    *
    * A Turn that can never start is ended as failed with the reason, and `begin` still answers. It
-   * throws only when Execution could not decide; the Turn then stays queued.
+   * throws only when Execution could not decide; the Turn then stays queued until a person stops it
+   * or Core starts again, because a repeated request hands nothing over.
    */
   readonly begin: (turn: AdmittedTurn, start: TurnStart) => Promise<void>;
   /**

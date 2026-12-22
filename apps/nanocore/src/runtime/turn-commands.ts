@@ -36,27 +36,44 @@ export async function admitStartedTurn(
   return { turn: value, replayed };
 }
 
-/** Records that a person stops a Turn. The Turn has no end yet when its executor must stop first. */
+/**
+ * Records that a person stops a Turn. The Turn has no end yet when its executor must stop first.
+ *
+ * A repeat only answers. What the first call started, its executor carries on.
+ */
 export async function recordTurnInterruption(
   scope: WorkspaceHistoryScope,
   command: Command<InterruptTurnInput>
-): Promise<TurnMetadata> {
+): Promise<TurnCommandResult> {
   const { client, target, request, options } = await writer(scope);
-  const { value } = await client.write(
+  const { value, replayed } = await client.write(
     target,
     turnCommandOperations.ops.interrupt,
-    {
-      ...command,
-      ...request,
-      abortDeadlineAt: new Date(Date.now() + ABORT_WAIT_MS).toISOString(),
-    },
+    { ...command, ...request, abortDeadlineAt: abortDeadline() },
     options
   );
   // An idle Thread shows what became of its requests.
-  if (value.completedAt !== null)
+  if (!replayed && value.completedAt !== null)
     await deliverOutcomes(scope.dataRoot, scope.owner.workspaceId, value.threadId);
-  return value;
+  return { turn: value, replayed };
 }
+
+/** Tells whether this request already stopped the Turn, under every rule of the command itself. */
+export async function isTurnInterruptionRecorded(
+  scope: WorkspaceHistoryScope,
+  command: Command<InterruptTurnInput>
+): Promise<boolean> {
+  const { client, target, request, options } = await writer(scope);
+  const found = await client.findReplay(
+    target,
+    turnCommandOperations.ops.interrupt,
+    { ...command, ...request, abortDeadlineAt: abortDeadline() },
+    options
+  );
+  return found !== null;
+}
+
+const abortDeadline = () => new Date(Date.now() + ABORT_WAIT_MS).toISOString();
 
 async function writer(scope: WorkspaceHistoryScope) {
   const { owner, caller, dataRoot, signal } = scope;
