@@ -178,6 +178,8 @@ export interface GateTransitionPatch {
   readonly executionCallId?: string | null | undefined;
   readonly disposition?: StoredGateRow['disposition'] | undefined;
   readonly dispositionReason?: string | null | undefined;
+  /** The Turn that waits for this Gate, whose history shows the outcome in the same commit. */
+  readonly publicationTurnId?: string | null | undefined;
   readonly updatedAt: string;
 }
 
@@ -836,6 +838,7 @@ export const GATE_BINDING: DeclarativeLifecycleBinding<'Gate'> = {
                 execution_call_id = ?,
                 disposition = ?,
                 disposition_reason = ?,
+                publication_turn_id = ?,
                 updated_at = ?
             WHERE request_id = ?
               AND kind = ?
@@ -860,6 +863,7 @@ export const GATE_BINDING: DeclarativeLifecycleBinding<'Gate'> = {
         patch.executionCallId ?? null,
         patch.disposition ?? null,
         patch.dispositionReason ?? null,
+        patch.publicationTurnId ?? null,
         patch.updatedAt,
         key.requestId,
         current.kind,

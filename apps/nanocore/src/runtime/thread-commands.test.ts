@@ -258,6 +258,45 @@ it('shows a decision that no later Turn received when the Thread is archived', a
   expect(await listThreadTurns(core(), id)).toHaveLength(3);
 });
 
+it('closes out a decision that its running Turn never received', async () => {
+  // A-PRT-68, A-PRT-70
+  const { id } = await open(OWNER, 'workspace');
+  const asked: string[] = [];
+  for (const decision of ['denied', 'granted'] as const) {
+    const turnId = await runTurn(id);
+    const requestId = await ask(id, turnId, false);
+    await decide(requestId, decision);
+    // The Turn did not wait, so its history does not say that it knows the decision.
+    expect((await getTurn(core(), turnId)).items).toMatchObject([{ type: 'approval-request' }]);
+    await endTurn(core(), turnId, { outcome: 'completed' });
+    asked.push(requestId);
+  }
+
+  await change(id, 'archived');
+
+  const [denied, granted] = asked.map(closed);
+  expect(denied).toMatchObject({ delivery: 'closed-out', invalidation: null });
+  expect(granted).toMatchObject({ delivery: 'closed-out', invalidation: denied!.turn });
+  expect((await getTurn(core(), denied!.turn as string)).items).toMatchObject([
+    { type: 'approval-decision', decision: 'denied' },
+    { type: 'approval-decision', decision: 'granted' },
+    { type: 'status', title: 'Approval ended unused' },
+  ]);
+  expect(await listThreadTurns(core(), id)).toHaveLength(3);
+});
+
+it('shows the decision of a waiting Turn once, on that Turn', async () => {
+  // A-PRT-70
+  const { id } = await open(OWNER, 'workspace');
+  const turnId = await runTurn(id);
+  const requestId = await ask(id, turnId, true);
+  await decide(requestId, 'denied');
+  await cancelTurn(core(), turnId, { outcome: 'cancelled' });
+  await change(id, 'archived');
+  expect(closed(requestId)).toMatchObject({ delivery: 'closed-out', turn: turnId });
+  expect(await listThreadTurns(core(), id)).toHaveLength(1);
+});
+
 it('archives by the command alone, and only in the name of the person who asked', async () => {
   // A-PRT-61
   const { id } = await open(OWNER, 'workspace');

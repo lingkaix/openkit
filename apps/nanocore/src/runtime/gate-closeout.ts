@@ -18,7 +18,7 @@ import { createTurn, endTurn } from './history-turns.js';
  *
  * Nobody receives an outcome in an archived Thread. So the archive ends what is open, takes back what
  * was granted and not used, and records each outcome that no Turn shows yet on one completed Turn that
- * runs no agent.
+ * runs no agent. An outcome that its waiting Turn already shows gets no second Item.
  */
 
 /** One request that the archive changes, and why. */
@@ -28,11 +28,11 @@ interface ClosedRequest {
   readonly ends: boolean;
   /** It was granted, and its call never started. */
   readonly revokes: boolean;
-  /** No Turn shows its outcome yet. */
+  /** Nobody received its outcome. Now nobody will. */
+  readonly undelivered: boolean;
+  /** No Turn shows its outcome either. */
   readonly publishes: boolean;
 }
-
-const OUTCOME_STEPS = ['decision', 'answer', 'withdrawn', 'expired', 'ending'] as const;
 
 /** Identity of the Turn that shows what one archive closed. */
 export function closeoutTurnId(input: {
@@ -70,13 +70,7 @@ export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedR
     )
     .map((gate) => {
       const ends = gate.state === 'pending';
-      const shown = OUTCOME_STEPS.some(
-        (step) =>
-          tx.get(
-            `SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? LIMIT 1`,
-            gateItemId(gate.request_id, step)
-          ) !== undefined
-      );
+      const undelivered = gate.delivery === 'undelivered';
       return {
         gate,
         ends,
@@ -85,10 +79,11 @@ export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedR
           gate.resolution === 'granted' &&
           gate.claim === 'unclaimed' &&
           gate.disposition === null,
-        publishes: gate.delivery === 'undelivered' && !shown,
+        undelivered,
+        publishes: undelivered && gate.publication_turn_id === null,
       };
     })
-    .filter(({ ends, revokes, publishes }) => ends || revokes || publishes);
+    .filter(({ ends, revokes, undelivered }) => ends || revokes || undelivered);
 }
 
 /** Whether a granted approval already has a result that history has to show. */
@@ -116,6 +111,11 @@ function closeoutItemIds(request: ClosedRequest): string[] {
   ];
 }
 
+/** Whether something about this request is not in history yet. */
+function needsTurn(request: ClosedRequest): boolean {
+  return closeoutItemIds(request).length > 0;
+}
+
 /** Lifecycle subjects that closing out these requests changes. */
 export function closeoutEffects(
   closed: readonly ClosedRequest[],
@@ -123,7 +123,9 @@ export function closeoutEffects(
 ): LifecycleEffect[] {
   if (closed.length === 0) return [];
   return [
-    { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
+    ...(closed.some(needsTurn)
+      ? [{ object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] } as const]
+      : []),
     ...closed.flatMap((request): LifecycleEffect[] => [
       {
         object: 'Gate',
@@ -245,34 +247,37 @@ export function closeOutRequests(
       now,
     });
   }
-  createTurn(writer, thread, {
-    turn: {
-      id: turnId,
-      owner: writer.owner,
-      threadId: thread.thread.id,
-      triggerActor: actor,
-      triggerSource: { kind: 'system-input', summary: 'Open requests closed with the Thread.' },
-      error: null,
-      agentId: null,
-      agentProfileId: null,
-      configVersion: null,
-      startedAt: now,
-      completedAt: null,
-      durationMs: null,
-    },
-    preview: thread.thread.preview ?? '',
-    start: true,
-    captureCoverage: null,
-  });
-  endTurn(writer, turnId, {
-    outcome: 'completed',
-    completedAt: now,
-    items: closed.flatMap((request) => closeoutItems(writer, turnId, request)),
-  });
-  for (const { gate, ends, revokes, publishes } of closed) {
+  if (closed.some(needsTurn)) {
+    createTurn(writer, thread, {
+      turn: {
+        id: turnId,
+        owner: writer.owner,
+        threadId: thread.thread.id,
+        triggerActor: actor,
+        triggerSource: { kind: 'system-input', summary: 'Open requests closed with the Thread.' },
+        error: null,
+        agentId: null,
+        agentProfileId: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: thread.thread.preview ?? '',
+      start: true,
+      captureCoverage: null,
+    });
+    endTurn(writer, turnId, {
+      outcome: 'completed',
+      completedAt: now,
+      items: closed.flatMap((request) => closeoutItems(writer, turnId, request)),
+    });
+  }
+  for (const { gate, ends, revokes, undelivered, publishes } of closed) {
     const requestId = gate.request_id;
     const patch: GateFactPatch = {
-      ...(publishes ? { publicationTurnId: turnId, delivery: 'closed-out' } : {}),
+      ...(undelivered ? { delivery: 'closed-out' } : {}),
+      ...(publishes ? { publicationTurnId: turnId } : {}),
       ...(revokes
         ? {
             claim: 'finished',

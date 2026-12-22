@@ -1024,7 +1024,6 @@ function checkPriorGateEffectOnReceiptMiss(
   }
 }
 
-/** Appends one instant-`Complete` control Item exclusively through the shared runner (no raw SQL). */
 /** Lifecycle subjects that ending one Gate changes: the Gate, its Item, and a Turn that waits for it. */
 function gateEndingEffects(
   tx: StorageReadTx,
@@ -1056,17 +1055,14 @@ function gateEndingEffects(
     gate.raising_turn_id
   );
   if (!turn || isEndedTurn(turn.status as TurnState)) return effects;
+  // Only a Turn that waits for this Gate receives its outcome, so only it shows the outcome.
+  if (!isOwningWaitingGateOnTurn(turn, gate.request_id)) return effects;
   effects.push({
     object: 'Item',
     subjectKey: { id: gateItemId(input.requestId, ending.step) },
     endsIn: ['Complete'],
   });
   const subjectKey = { id: turn.id };
-  if (!isOwningWaitingGateOnTurn(turn, gate.request_id)) {
-    // Only its source mark may change: a person's answer can come from outside.
-    effects.push({ object: 'Turn', subjectKey, endsIn: [turn.status], optional: true });
-    return effects;
-  }
   if (ending.turn === 'Queued') {
     effects.push({
       object: 'Turn',
@@ -1109,8 +1105,9 @@ type GateItemFields = { readonly type: Item['type'] } & Readonly<Record<string, 
 /**
  * Records one step of a Gate in its Turn's history, as a sealed Item that every reader knows.
  *
- * Execution facts (claim, disposition, policy version) stay on the Gate and in the audit. A Turn that
- * already ended gets no Item: the later Turn that delivers the outcome records it (`A-PRT-68`).
+ * Execution facts (claim, disposition, policy version) stay on the Gate and in the audit. An outcome
+ * is recorded here only when this Turn waits for it, so that it receives it. Any other outcome is
+ * recorded by the later Turn that receives it, or by the closeout of its Thread (`A-PRT-68`).
  */
 function appendGateItem(
   tx: StorageWriteTx,
@@ -2020,6 +2017,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             return {
               authorized,
               patch: {
+                publicationTurnId: owningWaitingTurnId,
                 ...(input.decision === 'denied' ? { outcome: 'denied' as const } : {}),
                 decidingActorKind: 'user',
                 decidingActorId: input.actorId,
@@ -2060,15 +2058,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         }
 
         // After the Turn moved: a received answer may also mark its source as external.
-        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'decision'), {
-          type: 'approval-decision',
-          ingress: 'api',
-          actor: { kind: 'user', id: input.actorId },
-          causationId: updatedRow.request_item_id,
-          approvalRequestId: updatedRow.request_id,
-          decision: input.decision,
-          decidedAt: now,
-        });
+        if (owningWaitingTurnId !== null) {
+          appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'decision'), {
+            type: 'approval-decision',
+            ingress: 'api',
+            actor: { kind: 'user', id: input.actorId },
+            causationId: updatedRow.request_item_id,
+            approvalRequestId: updatedRow.request_id,
+            decision: input.decision,
+            decidedAt: now,
+          });
+        }
 
         // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
         const record = rowToGateRecord(updatedRow);
@@ -2331,6 +2331,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             return {
               authorized,
               patch: {
+                publicationTurnId: owningWaitingTurnId,
                 decidingActorKind: 'user',
                 decidingActorId: input.actorId,
                 decidingActorContextJson: decidingActorContext(input),
@@ -2364,15 +2365,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         }
 
         // After the Turn moved: a received answer may also mark its source as external.
-        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'answer'), {
-          type: 'user-input-response',
-          ingress: 'api',
-          actor: { kind: 'user', id: input.actorId },
-          causationId: updatedRow.request_item_id,
-          userInputRequestId: updatedRow.request_id,
-          answers: input.answers,
-          answeredAt: now,
-        });
+        if (owningWaitingTurnId !== null) {
+          appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'answer'), {
+            type: 'user-input-response',
+            ingress: 'api',
+            actor: { kind: 'user', id: input.actorId },
+            causationId: updatedRow.request_item_id,
+            userInputRequestId: updatedRow.request_id,
+            answers: input.answers,
+            answeredAt: now,
+          });
+        }
 
         const record = rowToGateRecord(updatedRow);
         writeGateAuditInTx(ctx.tx, {
@@ -2600,6 +2603,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             return {
               authorized,
               patch: {
+                publicationTurnId: owningWaitingTurnId,
                 outcome: 'withdrawn',
                 endingActorKind: 'user',
                 endingActorId: input.actorId,
@@ -2620,13 +2624,15 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'withdrawn'), {
-          type: 'status',
-          causationId: updatedRow.request_item_id,
-          level: 'info',
-          title: 'Request withdrawn',
-          summary: updatedRow.title,
-        });
+        if (owningWaitingTurnId !== null) {
+          appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'withdrawn'), {
+            type: 'status',
+            causationId: updatedRow.request_item_id,
+            level: 'info',
+            title: 'Request withdrawn',
+            summary: updatedRow.title,
+          });
+        }
 
         // G-A3 + G-A5: ONLY the owning blocking Gate may cancel its Waiting Turn (T7),
         // recording unused budget release and clearing active Turn ownership.
@@ -2791,6 +2797,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             return {
               authorized: true,
               patch: {
+                publicationTurnId: owningWaitingTurnId,
                 outcome: 'invalidated',
                 invalidatingEvent: 'expired',
                 endingActorKind: 'system',
@@ -2811,13 +2818,15 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'expired'), {
-          type: 'status',
-          causationId: updatedRow.request_item_id,
-          level: 'warning',
-          title: 'Request expired',
-          summary: updatedRow.title,
-        });
+        if (owningWaitingTurnId !== null) {
+          appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'expired'), {
+            type: 'status',
+            causationId: updatedRow.request_item_id,
+            level: 'warning',
+            title: 'Request expired',
+            summary: updatedRow.title,
+          });
+        }
 
         // G-A3 + G-A5: ONLY the owning blocking Gate fails its Waiting Turn (T6),
         // reconciling budget and clearing active Turn ownership.
