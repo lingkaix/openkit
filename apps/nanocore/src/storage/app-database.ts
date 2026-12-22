@@ -108,7 +108,17 @@ export function withAppPublication<T>(
     sync(workspace);
     return result;
   } catch (error) {
-    if (committed) throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+    if (committed)
+      throw new ControlStoreWorkerError(
+        'commit-unknown',
+        'unknown',
+        undefined,
+        undefined,
+        undefined,
+        {
+          cause: error,
+        }
+      );
     rmSync(stage, { recursive: true });
     throw error;
   }

@@ -70,11 +70,20 @@ export function createDefinitionOperations(dataRoot: string) {
           'revision_conflict',
           `Light App catalog is at revision ${current.revision}.`,
           409,
-          { details: { revision: current.revision } }
+          { details: { revision: current.revision }, cause: error }
         );
       }
       if (current?.revision === input.expectedRevision) throw error;
-      throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+      throw new ControlStoreWorkerError(
+        'commit-unknown',
+        'unknown',
+        undefined,
+        undefined,
+        undefined,
+        {
+          cause: error,
+        }
+      );
     }
   }
   return {

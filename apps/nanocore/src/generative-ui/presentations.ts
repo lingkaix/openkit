@@ -465,7 +465,9 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
       } catch (error) {
         if (error instanceof KernelCommandError)
           throw new StorageOperationRefusalError(
-            error.code === 'limit_exceeded' ? 'limit_exceeded' : 'validation_failed'
+            error.code === 'limit_exceeded' ? 'limit_exceeded' : 'validation_failed',
+            undefined,
+            { cause: error }
           );
         throw error;
       }

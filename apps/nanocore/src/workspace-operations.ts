@@ -277,8 +277,10 @@ export function registerWorkspaceRoutes(
       let rawBody: unknown;
       try {
         rawBody = await c.req.json();
-      } catch {
-        throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+      } catch (error) {
+        throw new OperationError('invalid_request', 'Invalid operation input.', 400, {
+          cause: error,
+        });
       }
       const call = await prepareOperation(admission, definition, rawBody, {
         kind: 'public',

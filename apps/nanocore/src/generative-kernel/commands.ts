@@ -36,7 +36,8 @@ export function validateKernelInput<T>(run: () => T): T {
       error.code === 'limit_exceeded'
         ? 'Light App limit exceeded.'
         : 'Invalid Light App or presentation input.',
-      error.status
+      error.status,
+      { cause: error }
     );
   }
 }

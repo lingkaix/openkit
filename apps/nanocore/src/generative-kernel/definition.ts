@@ -25,12 +25,13 @@ export function catalogCall<T>(read: () => T): T {
     return read();
   } catch (error) {
     if (error instanceof CatalogConflictError)
-      throw new StorageOperationRefusalError('revision_conflict');
-    if (error instanceof CatalogNotFoundError) throw new StorageOperationRefusalError('not_found');
+      throw new StorageOperationRefusalError('revision_conflict', undefined, { cause: error });
+    if (error instanceof CatalogNotFoundError)
+      throw new StorageOperationRefusalError('not_found', undefined, { cause: error });
     if (error instanceof CatalogInputError)
-      throw new StorageOperationRefusalError('validation_failed');
+      throw new StorageOperationRefusalError('validation_failed', undefined, { cause: error });
     if (error instanceof CatalogIntegrityError || error instanceof z.ZodError)
-      throw new StorageOperationRefusalError('recovery_required');
+      throw new StorageOperationRefusalError('recovery_required', undefined, { cause: error });
     throw error;
   }
 }

@@ -168,11 +168,12 @@ function kernel<T>(run: () => T): T {
     if (mapped instanceof KernelCommandError)
       throw new StorageOperationRefusalError(
         mapped.code === 'access_denied' ? WORKSPACE_ACCESS_DENIED.code : mapped.code,
-        { owner: 'Light Apps', check: 'kernel', stage: 'execute' }
+        { owner: 'Light Apps', check: 'kernel', stage: 'execute' },
+        { cause: error }
       );
     if (mapped instanceof z.ZodError || mapped instanceof URIError)
-      throw new StorageOperationRefusalError('validation_failed');
-    throw mapped;
+      throw new StorageOperationRefusalError('validation_failed', undefined, { cause: error });
+    throw error;
   }
 }
 
