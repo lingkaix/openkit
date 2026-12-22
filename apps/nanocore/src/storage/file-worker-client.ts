@@ -18,13 +18,17 @@ import type {
   ConfigSaveInput,
   ConfigSaveResult,
 } from '../config/runtime-config-file-ops.js';
-import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
+import type {
+  WorkspaceExportSnapshotOutput,
+  WorkspaceExportWorkerAdmission,
+} from '../storage-operations/workspace.js';
 import type {
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   WorkspaceExportLightAppSnapshot,
@@ -74,6 +78,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'publish-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>;
@@ -625,14 +630,34 @@ export function fileWorkerVerifyKnowledgePackageFormat(
     .then((res) => res.manifest);
 }
 
+export function fileWorkerEstimateWorkspaceExport(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly snapshot: WorkspaceExportSnapshotOutput;
+    readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+    readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceExportEstimateResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceExportEstimateResult>(
+    { kind: 'estimate-workspace-export', ...input },
+    signal
+  );
+}
+
 export function fileWorkerPublishWorkspaceExport(
   input: {
     readonly dataRoot: string;
     readonly workspaceId: string;
+    readonly databasePath: string;
     readonly exportId: string;
     readonly createdAt: string;
     readonly snapshot: WorkspaceExportSnapshotOutput;
     readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+    readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+    readonly maxAllowedBytes?: number | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceExportPublishResult> {

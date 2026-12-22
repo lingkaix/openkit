@@ -8,27 +8,54 @@ import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/prot
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
-import { WORKSPACE_EXPORT_CATALOG_FEATURE } from '../catalog/catalog-portability.js';
+import {
+  AGENT_RESOURCE_CATALOG_EXPORT_PATH,
+  readPortableAgentResourceCatalog,
+  skillPayloadExportPath,
+  WORKSPACE_EXPORT_CATALOG_FEATURE,
+} from '../catalog/catalog-portability.js';
+import { createMcpConfig, importWorkspaceSkill } from '../catalog/resource-catalog.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import { OperationError } from '../operation-error.js';
+import { recordTurnObservations } from '../runtime/turn-observations.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { CONTENT_BODY_LIMITS } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import * as fileWorkerClient from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../storage/workspace-archive.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  endOfTask,
+  openBeforeTheHost,
+  seedWorkers,
+  startTask,
+} from '../test-support/outside-host.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { exportWorkspaceOffMain, streamWorkspaceExportArchiveOffMain } from './export-service.js';
 
 function seedWorkspaceExportPrereqs(
-  dataRoot: string,
-  workspaceId: string,
+  fixture: StorageFixture,
   options: { readonly deploymentId?: string; readonly predecessorDeploymentId?: string } = {}
 ): string {
+  const { dataRoot, workspaceId } = fixture;
+  const nowMs = Date.parse('2026-12-22T00:00:00.000Z');
+  for (const userId of fixture.memberIds) {
+    fixture.core
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status)
+         VALUES (?, ?, ?, 1, ?, ?, 'human', 'active')`
+      )
+      .run(userId, `User ${userId}`, `${userId}@example.test`, nowMs, nowMs);
+  }
   const deploymentId = options.deploymentId ?? allocateEntityId('dep');
   mkdirSync(join(dataRoot, 'server'), { recursive: true });
   writeFileSync(
@@ -113,7 +140,7 @@ describe('workspace export-service (off-Main)', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, adminId]);
     fixtures.push(fixture);
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    seedWorkspaceExportPrereqs(fixture);
 
     const fileAdmission = new FileStorageAdmission(fixture.dataRoot, () => 0n);
     const now = '2026-12-22T00:00:00.000Z';
@@ -260,7 +287,7 @@ describe('workspace export-service (off-Main)', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, adminId]);
     fixtures.push(fixture);
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    seedWorkspaceExportPrereqs(fixture);
 
     const ownerCaller = {
       kind: 'user' as const,
@@ -420,7 +447,7 @@ describe('workspace export-service (off-Main)', () => {
     const admin2Id = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, admin1Id, admin2Id]);
     fixtures.push(fixture);
-    const deploymentId = seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    const deploymentId = seedWorkspaceExportPrereqs(fixture);
 
     const admin1Caller = {
       kind: 'user' as const,
@@ -433,11 +460,13 @@ describe('workspace export-service (off-Main)', () => {
       isDeploymentAdministrator: true,
     };
 
+    const exportRequestId = randomUUID();
     const exported = await exportWorkspaceOffMain({
       dataRoot: fixture.dataRoot,
       fileAdmission: new FileStorageAdmission(fixture.dataRoot, () => 0n),
       workspaceId: fixture.workspaceId,
       caller: admin1Caller,
+      requestId: exportRequestId,
     });
 
     const callId = deriveEntityId('cap', ['storage_export', exported.exportId]);
@@ -464,7 +493,7 @@ describe('workspace export-service (off-Main)', () => {
       ['files', exported.fileCount, admin1Id],
     ]);
 
-    // Replay of exportRecordAccounting with identical quantities creates zero duplicate rows.
+    // Replay of exportRecordAccounting with the same requestId returns the original exportId and creates zero duplicate rows.
     const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
       access: 'write',
     });
@@ -474,12 +503,14 @@ describe('workspace export-service (off-Main)', () => {
       {
         caller: admin1Caller,
         workspaceId: fixture.workspaceId,
-        exportId: exported.exportId,
+        exportId: allocateEntityId('wsexp'),
+        requestId: exportRequestId,
         fileCount: exported.fileCount,
         totalBytes: exported.totalBytes,
       }
     );
-    expect(replay.value.recorded).toBe(false);
+    expect(replay.replayed).toBe(true);
+    expect(replay.value.exportId).toBe(exported.exportId);
     expect(
       fixture.workspace
         .prepare('SELECT COUNT(*) AS count FROM usage_records WHERE capability_call_id = ?')
@@ -510,7 +541,7 @@ describe('workspace export-service (off-Main)', () => {
 
     // Foreign deployment (neither current nor predecessor) is refused (403); predecessor succeeds.
     const nextDeploymentId = allocateEntityId('dep');
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId, {
+    seedWorkspaceExportPrereqs(fixture, {
       deploymentId: nextDeploymentId,
     });
     await expect(
@@ -524,7 +555,7 @@ describe('workspace export-service (off-Main)', () => {
       (error: unknown) => error instanceof OperationError && error.status === 403
     );
 
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId, {
+    seedWorkspaceExportPrereqs(fixture, {
       deploymentId: nextDeploymentId,
       predecessorDeploymentId: deploymentId,
     });
@@ -556,7 +587,7 @@ describe('workspace export-service (off-Main)', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, adminId]);
     fixtures.push(fixture);
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    seedWorkspaceExportPrereqs(fixture);
 
     const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
     const exported = await exportWorkspaceOffMain({
@@ -632,7 +663,7 @@ describe('workspace export-service (off-Main)', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, adminId]);
     fixtures.push(fixture);
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    seedWorkspaceExportPrereqs(fixture);
 
     const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
     const knowledgeOps = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
@@ -723,7 +754,7 @@ describe('workspace export-service (off-Main)', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, adminId]);
     fixtures.push(fixture);
-    seedWorkspaceExportPrereqs(fixture.dataRoot, fixture.workspaceId);
+    seedWorkspaceExportPrereqs(fixture);
 
     const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
     const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
@@ -803,4 +834,521 @@ describe('workspace export-service (off-Main)', () => {
       expect(`sha256:${sha256Hex(bytes!)}`).toBe(expected.digest);
     }
   }, 60_000);
+
+  it('round2-A1: exports a populated catalog/catalog.json MCP entry and retained Skill payloads without config/catalog.jsonc', async () => {
+    const ownerId = allocateEntityId('usr');
+    const adminId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, adminId]);
+    fixtures.push(fixture);
+    seedWorkspaceExportPrereqs(fixture);
+
+    const now = '2026-12-22T02:00:00.000Z';
+    const mcpCreated = createMcpConfig({
+      dataRoot: fixture.dataRoot,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      displayName: 'Review Catalog MCP',
+      id: 'review-catalog-mcp',
+      createdAt: now,
+      expectedRevision: 0,
+      allowedTools: ['search'],
+      declaration: {
+        kind: 'http',
+        endpoint: 'https://mcp.example.com/review',
+      },
+    });
+    const skillBody =
+      '---\nname: review-catalog-skill\ndescription: Retained export payload check.\n---\n# Review Skill\nBody marker alpha.\n';
+    const skillImported = importWorkspaceSkill({
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      displayName: 'Review Catalog Skill',
+      id: 'review-catalog-skill',
+      createdAt: now,
+      expectedRevision: mcpCreated.catalog.revision,
+      activate: false,
+      producer: { kind: 'user', id: ownerId },
+      tree: [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(skillBody, 'utf8').toString('base64'),
+        },
+      ],
+    });
+
+    const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
+    const exported = await exportWorkspaceOffMain({
+      dataRoot: fixture.dataRoot,
+      fileAdmission: new FileStorageAdmission(fixture.dataRoot, () => 0n),
+      workspaceId: fixture.workspaceId,
+      caller: adminCaller,
+    });
+    const response = await streamWorkspaceExportArchiveOffMain({
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      exportId: exported.exportId,
+      caller: adminCaller,
+    });
+    expect(response.status).toBe(200);
+    const extracted = parseTarArchive(new Uint8Array(await response.arrayBuffer()));
+
+    const catalogText = extracted.get(AGENT_RESOURCE_CATALOG_EXPORT_PATH)?.toString('utf8');
+    expect(catalogText).toBeDefined();
+    const portable = readPortableAgentResourceCatalog(catalogText!);
+    expect(portable.mcp.entries.map((entry) => entry.id)).toContain('review-catalog-mcp');
+    expect(portable.skills.entries.map((entry) => entry.id)).toContain('review-catalog-skill');
+
+    const skillPayloadRel = skillPayloadExportPath(
+      skillImported.version.entryId,
+      skillImported.version.digest
+    );
+    const payloadText = extracted.get(skillPayloadRel)?.toString('utf8');
+    expect(payloadText).toBeDefined();
+    const parsedPayload = JSON.parse(payloadText!) as {
+      readonly tree: ReadonlyArray<{
+        readonly path: string;
+        readonly contentBase64?: string;
+      }>;
+    };
+    const skillFile = parsedPayload.tree.find((entry) => entry.path === 'SKILL.md');
+    expect(skillFile?.contentBase64).toBeDefined();
+    expect(Buffer.from(skillFile!.contentBase64!, 'base64').toString('utf8')).toContain(
+      'Body marker alpha.'
+    );
+  });
+
+  it('round2-A2: funds non-Artifact history over 4 MiB on the destination filesystem, removes orphans on proved failure, and preserves uncertain accounting', async () => {
+    const ownerId = allocateEntityId('usr');
+    const adminId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, adminId]);
+    fixtures.push(fixture);
+    seedWorkspaceExportPrereqs(fixture);
+
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+    };
+    const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
+    const scope = {
+      dataRoot: fixture.dataRoot,
+      owner: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+      caller: ownerCaller,
+    };
+    const now = '2026-12-22T03:00:00.000Z';
+    const threadId = allocateEntityId('th');
+    await createThread(scope, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      name: 'Large history thread',
+      preview: 'Large history thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+    const turnId = allocateEntityId('tu');
+    await createTurn(scope, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Large reply prompt',
+      start: true,
+    });
+    const largeText = `${'H'.repeat(3 * 1024 * 1024)}-large-history-tail`;
+    const coreScope = { ...scope, caller: CORE_CALLER };
+    await recordTurn(coreScope, turnId, {
+      items: [
+        {
+          id: allocateEntityId('it'),
+          turnId,
+          threadId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          type: 'assistant-message',
+          agentId: 'agent-pi',
+          status: 'completed',
+          createdAt: now,
+          completedAt: now,
+          text: largeText,
+        },
+      ],
+    });
+    await endTurn(coreScope, turnId, { outcome: 'completed', completedAt: now });
+
+    // 1. Over 6 MiB across items.jsonl + item-revisions.jsonl (zero Artifacts) succeeds cleanly with 0 reserve.
+    const fileAdmission = new FileStorageAdmission(fixture.dataRoot, () => 0n);
+    const largeExport = await exportWorkspaceOffMain({
+      dataRoot: fixture.dataRoot,
+      fileAdmission,
+      workspaceId: fixture.workspaceId,
+      caller: adminCaller,
+    });
+    expect(largeExport.totalBytes).toBeGreaterThan(6 * 1024 * 1024);
+    const largeRes = await streamWorkspaceExportArchiveOffMain({
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      exportId: largeExport.exportId,
+      caller: adminCaller,
+    });
+    expect(largeRes.status).toBe(200);
+    const extracted = parseTarArchive(new Uint8Array(await largeRes.arrayBuffer()));
+    expect(extracted.get('records/items.jsonl')?.toString('utf8')).toContain('large-history-tail');
+
+    const workspaceExportsDir = join(
+      fixture.dataRoot,
+      'server',
+      'exports',
+      'workspaces',
+      fixture.workspaceId
+    );
+
+    // 2. Proved failure after publication (before/during accounting) cleans up its own export directory.
+    const failedExportId = allocateEntityId('wsexp');
+    const storageClient = getCoreStorageClient(fixture.dataRoot);
+    const provedFailSpy = vi
+      .spyOn(storageClient, 'write')
+      .mockRejectedValueOnce(new Error('proved pre-commit accounting failure'));
+    await expect(
+      exportWorkspaceOffMain({
+        dataRoot: fixture.dataRoot,
+        fileAdmission,
+        workspaceId: fixture.workspaceId,
+        caller: adminCaller,
+        exportId: failedExportId,
+      })
+    ).rejects.toThrow('proved pre-commit accounting failure');
+    provedFailSpy.mockRestore();
+    expect(await readdir(workspaceExportsDir)).not.toContain(failedExportId);
+
+    // 3. Uncertain accounting outcome (commit='unknown') preserves the published directory for inspection.
+    const unknownExportId = allocateEntityId('wsexp');
+    const unknownSpy = vi
+      .spyOn(storageClient, 'write')
+      .mockRejectedValueOnce(
+        new ControlStoreWorkerError('worker-exited', 'unknown', 'Worker exited before reply.')
+      );
+    await expect(
+      exportWorkspaceOffMain({
+        dataRoot: fixture.dataRoot,
+        fileAdmission,
+        workspaceId: fixture.workspaceId,
+        caller: adminCaller,
+        exportId: unknownExportId,
+      })
+    ).rejects.toThrow(ControlStoreWorkerError);
+    unknownSpy.mockRestore();
+    expect(await readdir(workspaceExportsDir)).toContain(unknownExportId);
+  });
+
+  it('round2-B1: emits canonical openkit.work-observations.truncation.v1 for truncated observations and rejects stripped manifests', async () => {
+    const ownerId = allocateEntityId('usr');
+    const adminId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, adminId]);
+    fixtures.push(fixture);
+    seedWorkspaceExportPrereqs(fixture);
+
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+    };
+    const adminCaller = { kind: 'user' as const, userId: adminId, isDeploymentAdministrator: true };
+    const scope = {
+      dataRoot: fixture.dataRoot,
+      owner: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+      caller: ownerCaller,
+    };
+    const now = '2026-12-22T04:00:00.000Z';
+    const threadId = allocateEntityId('th');
+    await createThread(scope, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      name: 'Truncated obs thread',
+      preview: 'Truncated obs thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+    const turnId = allocateEntityId('tu');
+    await createTurn(scope, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Truncated obs turn',
+      start: true,
+    });
+    await recordTurnObservations(
+      {
+        dataRoot: fixture.dataRoot,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        caller: CORE_CALLER,
+      },
+      turnId,
+      [
+        {
+          id: 'capture:full',
+          type: 'capture.unavailable',
+          ts: now,
+          obs: 'nanocore',
+          payload: { reason: 'truncated' },
+        },
+      ]
+    );
+    await endTurn({ ...scope, caller: CORE_CALLER }, turnId, {
+      outcome: 'completed',
+      completedAt: now,
+    });
+
+    const exported = await exportWorkspaceOffMain({
+      dataRoot: fixture.dataRoot,
+      fileAdmission: new FileStorageAdmission(fixture.dataRoot, () => 0n),
+      workspaceId: fixture.workspaceId,
+      caller: adminCaller,
+    });
+    expect(exported.manifest.requiredFeatures).toContain('openkit.work-observations.v1');
+    expect(exported.manifest.requiredFeatures).toContain(WORK_OBSERVATION_TRUNCATION_FEATURE);
+
+    const okRes = await streamWorkspaceExportArchiveOffMain({
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      exportId: exported.exportId,
+      caller: adminCaller,
+    });
+    expect(okRes.status).toBe(200);
+    await okRes.arrayBuffer();
+
+    // Stripping WORK_OBSERVATION_TRUNCATION_FEATURE from the manifest must fail verification.
+    const manifestPath = join(
+      fixture.dataRoot,
+      'server',
+      'exports',
+      'workspaces',
+      fixture.workspaceId,
+      exported.exportId,
+      WORKSPACE_EXPORT_MANIFEST_FILE
+    );
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      requiredFeatures: string[];
+    };
+    writeFileSync(
+      manifestPath,
+      `${JSON.stringify(
+        {
+          ...parsed,
+          requiredFeatures: parsed.requiredFeatures.filter(
+            (feature) => feature !== WORK_OBSERVATION_TRUNCATION_FEATURE
+          ),
+        },
+        null,
+        2
+      )}\n`
+    );
+    await expect(
+      streamWorkspaceExportArchiveOffMain({
+        dataRoot: fixture.dataRoot,
+        workspaceId: fixture.workspaceId,
+        exportId: exported.exportId,
+        caller: adminCaller,
+      })
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof OperationError && error.status === 503
+    );
+  });
+
+  it('round2-A3 & A4: exports verified Worker package evidence without local bindings, fails closed on missing snapshot, and replays public x-openkit-request-id across restart with one handle and accounting pair', async () => {
+    const provider = await startModelProvider();
+    let core: Awaited<ReturnType<typeof startCore>> | undefined;
+    try {
+      const seed = await seedWorkers(provider);
+      const { workspaceId, administrator, owner } = seed.team;
+      const opened = await openBeforeTheHost(seed);
+      core = opened.core;
+      const host = opened.host;
+      seed.needHost();
+      await host.connect();
+      host.worker = async (turn) => {
+        await turn.start();
+        turn.say('Worker package evidence turn.');
+        accepted(await turn.finish());
+      };
+      await endOfTask(core, host, await startTask(core, workspaceId, owner), owner);
+
+      // Read the exact retained AEP snapshot from the public environment.snapshot-list owner.
+      const listed = ok(
+        await core.call('environment.snapshot-list', { workspaceId }, owner.session)
+      ) as {
+        readonly items: ReadonlyArray<{
+          readonly snapshotId: string;
+          readonly launchId: string;
+          readonly contentDigest: string;
+        }>;
+      };
+      expect(listed.items).toHaveLength(1);
+      const retainedPkg = listed.items[0]!;
+
+      // A4: Repeat public workspace.export with the same x-openkit-request-id (before and after restart).
+      const reqId = randomUUID();
+      const first = ok(
+        await core.call('workspace.export', { workspaceId }, administrator.session, reqId)
+      ) as { readonly exportId: string; readonly fileCount: number; readonly totalBytes: number };
+      const immediateReplay = ok(
+        await core.call('workspace.export', { workspaceId }, administrator.session, reqId)
+      ) as { readonly exportId: string; readonly fileCount: number; readonly totalBytes: number };
+      expect(immediateReplay.exportId).toBe(first.exportId);
+      expect(immediateReplay.fileCount).toBe(first.fileCount);
+      expect(immediateReplay.totalBytes).toBe(first.totalBytes);
+
+      // Simulate lost reply across a hard crash/restart.
+      await host.disconnect();
+      await core.kill();
+      core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      const restartReplay = ok(
+        await core.call('workspace.export', { workspaceId }, administrator.session, reqId)
+      ) as { readonly exportId: string; readonly fileCount: number; readonly totalBytes: number };
+      expect(restartReplay.exportId).toBe(first.exportId);
+      expect(restartReplay.fileCount).toBe(first.fileCount);
+      expect(restartReplay.totalBytes).toBe(first.totalBytes);
+
+      // Non-administrator repeating the same requestId is refused.
+      expect(
+        (await core.call('workspace.export', { workspaceId }, owner.session, reqId)).status
+      ).toBe(403);
+
+      // Only one export directory exists on disk.
+      const workspaceExportsDir = join(
+        core.dataRoot,
+        'server',
+        'exports',
+        'workspaces',
+        workspaceId
+      );
+      expect(await readdir(workspaceExportsDir)).toEqual([first.exportId]);
+
+      // A3: Download archive and verify exact retained AEP snapshot + digest and zero local bindings.
+      const download = await core.send(
+        `/api/app/workspaces/${workspaceId}/exports/${first.exportId}/archive`,
+        { method: 'GET' },
+        administrator.session
+      );
+      expect(download.status).toBe(200);
+      const extracted = parseTarArchive(new Uint8Array(await download.arrayBuffer()));
+      const aepText = extracted
+        .get('records/agent-environment-package-snapshots.jsonl')
+        ?.toString('utf8');
+      expect(aepText).toBeDefined();
+      const aepRows = aepText!
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(aepRows).toHaveLength(1);
+      expect(aepRows[0]).toMatchObject({
+        snapshotId: retainedPkg.snapshotId,
+        launchId: retainedPkg.launchId,
+        contentDigest: retainedPkg.contentDigest,
+        workspaceId,
+      });
+      expect(extracted.has('records/tables/worker_backend_sessions.jsonl')).toBe(false);
+      expect(extracted.has('records/tables/control_executions.jsonl')).toBe(false);
+      expect(extracted.has('records/tables/control_execution_steps.jsonl')).toBe(false);
+      expect(aepText).not.toContain('sandboxBindingRef');
+      expect(aepText).not.toContain('stagingDirectoryRef');
+
+      // A4: Tampering with the exported tree causes a replay of reqId to fail closed (503).
+      const exportedRecordPath = join(
+        workspaceExportsDir,
+        first.exportId,
+        'records',
+        'workspace-record.json'
+      );
+      writeFileSync(exportedRecordPath, `${readFileSync(exportedRecordPath, 'utf8')} `);
+      expect(
+        (await core.call('workspace.export', { workspaceId }, administrator.session, reqId)).status
+      ).toBe(503);
+
+      // A3: Removing the Workspace's retained AEP snapshot makes a fresh export fail closed (503).
+      const snapshotPath = join(
+        core.dataRoot,
+        'workspaces',
+        workspaceId,
+        'runtime',
+        'launches',
+        retainedPkg.launchId,
+        'aep-snapshots',
+        `${retainedPkg.snapshotId}.json`
+      );
+      rmSync(snapshotPath, { force: true });
+      expect(
+        (await core.call('workspace.export', { workspaceId }, administrator.session)).status
+      ).toBe(503);
+
+      // Verify exactly one capability_calls + two usage_records exist for the original export.
+      const coreDataRoot = core.dataRoot;
+      await core.stop();
+      core = undefined;
+      const wsTarget = await workspaceTarget(coreDataRoot, workspaceId, { access: 'read' });
+      const client = getCoreStorageClient(coreDataRoot);
+      const accountingProof = await client.read(
+        wsTarget,
+        workspaceStorageOperations.ops.exportVerifyCreator,
+        {
+          caller: {
+            kind: 'user',
+            userId: administrator.userId,
+            isDeploymentAdministrator: true,
+          },
+          workspaceId,
+          exportId: first.exportId,
+          fileCount: first.fileCount,
+          totalBytes: first.totalBytes,
+        }
+      );
+      expect(accountingProof.authorized).toBe(true);
+      const postRestartSnapshot = await client.read(
+        wsTarget,
+        workspaceStorageOperations.ops.exportSnapshot,
+        {
+          caller: {
+            kind: 'user',
+            userId: administrator.userId,
+            isDeploymentAdministrator: true,
+          },
+          workspaceId,
+          workspaceRoot: join(coreDataRoot, 'workspaces', workspaceId),
+        }
+      );
+      const exportCalls =
+        postRestartSnapshot.tables
+          .find((dump) => dump.table === 'capability_calls')
+          ?.rows.filter((row) => row.operation === 'workspace.export.write') ?? [];
+      const exportUsages =
+        postRestartSnapshot.tables
+          .find((dump) => dump.table === 'usage_records')
+          ?.rows.filter((row) => row.source === 'workspace-export-inventory') ?? [];
+      expect(exportCalls).toHaveLength(1);
+      expect(exportUsages).toHaveLength(2);
+      await shutdownCoreStorageClient(coreDataRoot);
+    } finally {
+      await disposeCores();
+      await provider.close();
+    }
+  }, 180_000);
 });

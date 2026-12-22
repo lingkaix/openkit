@@ -148,6 +148,7 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import type {
   WorkspaceProductProjectionInput,
   WorkspaceProductProjectionResult,
@@ -5962,6 +5963,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const parsed = WorkspaceExportSnapshotPayloadSchema.safeParse({
         workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
         workspaceRoot: (payload as { workspaceRoot?: unknown } | null)?.workspaceRoot,
+        ...((payload as { requestId?: unknown } | null)?.requestId !== undefined
+          ? { requestId: (payload as { requestId?: unknown }).requestId }
+          : {}),
       });
       if (!parsed.success) {
         throw refusal('invalid_request', 'workspace-export-snapshot', 'validate');
@@ -5976,6 +5980,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!ctx.coreTx) {
         return { allowed: false as const, refusal: 'recovery_required' as const };
       }
+      if (
+        input.caller.kind === 'user' &&
+        !isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)
+      ) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
       const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
       if (
         !registry ||
@@ -5988,7 +5998,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     validateOutput: (value: unknown) => value as WorkspaceExportSnapshotOutput,
     handler: (
       ctx,
-      input: { readonly workspaceId: string; readonly workspaceRoot: string }
+      input: {
+        readonly caller: StorageCaller;
+        readonly workspaceId: string;
+        readonly workspaceRoot: string;
+        readonly requestId?: string | undefined;
+      }
     ): WorkspaceExportSnapshotOutput => {
       if (!ctx.coreTx) {
         throw refusal('recovery_required', 'workspace-export-core-view', 'read');
@@ -6008,6 +6023,50 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!wsRow) {
         throw refusal('recovery_required', 'workspace-export-record', 'read');
       }
+      const rawWsRecord = JSON.parse(wsRow.record_json) as Record<string, unknown>;
+      const {
+        name: _movedName,
+        defaultAgentId: _movedDefaultAgentId,
+        defaults: _movedDefaults,
+        ...systemRecord
+      } = rawWsRecord;
+
+      // 0. Fast-path replay lookup when the caller supplies a public request identity (A-PRT-101..105).
+      if (input.requestId !== undefined && input.caller.kind === 'user') {
+        const existingExportId = lookupExistingExportByRequestInTx(ctx.tx, {
+          workspaceId: input.workspaceId,
+          actorId: input.caller.userId,
+          requestId: input.requestId,
+        });
+        if (existingExportId !== null) {
+          return {
+            existingExportId,
+            workspaceId: input.workspaceId,
+            workspace: {
+              id: wsRow.id,
+              revision: wsRow.revision,
+              lifecycleState: registry.lifecycle_state,
+              ownerUserId: registry.owner_user_id,
+              record: systemRecord,
+            },
+            threads: [],
+            turns: [],
+            truncatedTurnIds: [],
+            workerAdmissions: [],
+            workerCheckpointLaunches: [],
+            productEntries: [],
+            observations: [],
+            artifactVersions: [],
+            knowledgeHead: null,
+            recurring: { schedules: [], occurrences: [], expiredRanges: [] },
+            tables: [],
+            vaultReferences: [],
+            vaultGrants: [],
+            lightAppIds: [],
+          };
+        }
+      }
+
       const store = {
         tx: ctx.tx,
         workspaceId: input.workspaceId,
@@ -6031,16 +6090,33 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
 
       const turns: TurnMetadata[] = [];
+      const truncatedTurnIds: string[] = [];
       for (const thread of threads) {
         let afterOrder = 0;
         for (;;) {
           const page = listTurnRows(ctx.tx, owner, thread.id, afterOrder, 500);
           if (page.length === 0) break;
-          for (const row of page) turns.push(row.turn);
+          for (const row of page) {
+            turns.push(row.turn);
+            if (
+              row.stored.requiredFeatures?.includes(WORK_OBSERVATION_TRUNCATION_FEATURE) ||
+              Object.hasOwn(row.record, 'observationCutoff')
+            ) {
+              truncatedTurnIds.push(row.turn.id);
+            }
+          }
           afterOrder = page.at(-1)!.admissionOrder;
           if (page.length < 500) break;
         }
       }
+
+      // 1b. Read portable original Worker admission references (T1 commits & bound checkpoints),
+      //     strictly excluding local execution bindings.
+      const workerAdmissions = readPortableWorkerAdmissionsInTx(ctx.tx, input.workspaceId);
+      const workerCheckpointLaunches = readPortableWorkerCheckpointLaunchesInTx(
+        ctx.tx,
+        input.workspaceId
+      );
 
       // 2. Read ALL control_product_entries (every Item revision 1..N AND every Turn event).
       const entryRows = ctx.tx.all<{
@@ -6208,15 +6284,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('recovery_required', 'workspace-export-light-app-id', 'read');
       }
 
-      const rawWsRecord = JSON.parse(wsRow.record_json) as Record<string, unknown>;
-      const {
-        name: _movedName,
-        defaultAgentId: _movedDefaultAgentId,
-        defaults: _movedDefaults,
-        ...systemRecord
-      } = rawWsRecord;
-
       return {
+        existingExportId: null,
         workspaceId: input.workspaceId,
         workspace: {
           id: wsRow.id,
@@ -6227,6 +6296,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         },
         threads,
         turns,
+        truncatedTurnIds,
+        workerAdmissions,
+        workerCheckpointLaunches,
         productEntries,
         observations,
         artifactVersions,
@@ -6261,9 +6333,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     readsCore: true,
     validateInput: (payload: unknown) => {
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceExportAccountingPayloadSchema.safeParse({
+      const parsed = WorkspaceExportRecordAccountingPayloadSchema.safeParse({
         workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
         exportId: (payload as { exportId?: unknown } | null)?.exportId,
+        requestId: (payload as { requestId?: unknown } | null)?.requestId,
         fileCount: (payload as { fileCount?: unknown } | null)?.fileCount,
         totalBytes: (payload as { totalBytes?: unknown } | null)?.totalBytes,
       });
@@ -6280,6 +6353,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!ctx.coreTx) {
         return { allowed: false as const, refusal: 'recovery_required' as const };
       }
+      if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
       const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
       if (!registry || registry.lifecycle_state !== 'active') {
         return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
@@ -6287,23 +6363,110 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return { allowed: true as const, grant: { caller: input.caller } };
     },
     validateOutput: (value: unknown) =>
-      z.strictObject({ callId: z.string().min(1), recorded: z.boolean() }).parse(value),
+      z
+        .strictObject({
+          callId: z.string().min(1),
+          exportId: WorkspaceExportIdSchema,
+          fileCount: z.number().int().nonnegative(),
+          totalBytes: z.number().int().nonnegative(),
+        })
+        .parse(value),
     answer: {
-      requested: (_ctx, input: { readonly exportId: string }) =>
-        deriveEntityId('cap', ['storage_export', input.exportId]),
-      key: (result: { readonly callId: string }) => result.callId,
+      requested: (_ctx, input: { readonly exportId: string }) => input.exportId,
+      key: (result: { readonly exportId: string }) => result.exportId,
+      project: (
+        tx: StorageReadTx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly workspaceId: string;
+          readonly exportId: string;
+        }
+      ) => {
+        if (input.caller.kind !== 'user') {
+          throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-export-project-actor', 'project');
+        }
+        const stored = readExportAccountingInTx(tx, {
+          workspaceId: input.workspaceId,
+          exportId: input.exportId,
+          userId: input.caller.userId,
+        });
+        if (!stored) {
+          throw refusal('recovery_required', 'workspace-export-accounting-missing', 'project');
+        }
+        return stored;
+      },
     },
-    receipt: { mode: 'none' },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.export',
+      ttlMs: null,
+      allocatedIdField: 'exportId',
+      keyFromInput: (input: {
+        readonly caller: StorageCaller;
+        readonly workspaceId: string;
+        readonly exportId: string;
+        readonly requestId: string;
+      }) => ({
+        requestId: input.requestId,
+        scope: {
+          workspaceId: input.workspaceId,
+          actorId: input.caller.kind === 'user' ? input.caller.userId : 'core',
+        },
+        semanticInput: { workspaceId: input.workspaceId },
+        responseKind: 'workspace_export',
+        responseId: input.exportId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: { readonly caller: StorageCaller; readonly workspaceId: string }
+      ) => {
+        if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (!ctx.coreTx) {
+          return { allowed: false as const, refusal: 'recovery_required' as const };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
+        if (
+          !registry ||
+          (registry.lifecycle_state !== 'active' && registry.lifecycle_state !== 'archived')
+        ) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly workspaceId: string;
+          readonly requestId: string;
+        }
+      ) => {
+        if (input.caller.kind !== 'user') return undefined;
+        const prior = findPriorExportAuditInTx(
+          tx,
+          input.workspaceId,
+          input.caller.userId,
+          input.requestId
+        );
+        return prior ? { repeats: prior } : undefined;
+      },
+    },
     handler: (
       ctx,
       input: {
         readonly caller: StorageCaller;
         readonly workspaceId: string;
         readonly exportId: string;
+        readonly requestId: string;
         readonly fileCount: number;
         readonly totalBytes: number;
       }
-    ): { readonly callId: string; readonly recorded: boolean } => {
+    ): void => {
       if (input.caller.kind !== 'user') {
         throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-export-accounting-actor', 'write');
       }
@@ -6323,7 +6486,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!matches) {
           throw refusal('conflict', 'workspace-export-accounting-conflict', 'write');
         }
-        return { callId, recorded: false };
+        return;
       }
       const nowIso = new Date(ctx.now).toISOString();
       ctx.tx.run(
@@ -6359,7 +6522,21 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           nowIso
         );
       }
-      return { callId, recorded: true };
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.workspaceId,
+          capabilityCallId: callId,
+          action: 'workspace.export',
+          category: 'command',
+          actor: { kind: 'user', id: input.caller.userId },
+          requestId: input.requestId,
+          outcome: 'succeeded',
+          resource: `workspace-export:${input.exportId}`,
+          severity: 'info',
+          summary: `Workspace export ${input.exportId} recorded.`,
+        })
+      );
     },
   },
 
@@ -6388,6 +6565,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       if (!ctx.coreTx) {
         return { allowed: false as const, refusal: 'recovery_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
       const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
       if (
@@ -6517,6 +6697,7 @@ export async function readCoreWorkspaceRegistryOffMain(
 const WorkspaceExportSnapshotPayloadSchema = z.strictObject({
   workspaceId: z.string().min(1),
   workspaceRoot: z.string().min(1),
+  requestId: RequestIdSchema.optional(),
 });
 
 const WorkspaceExportAccountingPayloadSchema = z.strictObject({
@@ -6525,6 +6706,25 @@ const WorkspaceExportAccountingPayloadSchema = z.strictObject({
   fileCount: z.number().int().nonnegative(),
   totalBytes: z.number().int().nonnegative(),
 });
+
+const WorkspaceExportRecordAccountingPayloadSchema = WorkspaceExportAccountingPayloadSchema.extend({
+  requestId: RequestIdSchema,
+});
+
+/** Portable Worker Turn admission reference (zero local execution bindings). */
+export interface WorkspaceExportWorkerAdmission {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+}
+
+/** Portable Worker Turn checkpoint launch reference bound to an exported Turn. */
+export interface WorkspaceExportWorkerCheckpointLaunch {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly launchId: string;
+}
 
 /** One Item revision or Turn event captured in the single Workspace export read transaction. */
 export type WorkspaceExportProductEntry =
@@ -6577,6 +6777,8 @@ export interface WorkspaceExportTableDump {
 
 /** Off-Main Workspace export snapshot collected inside one read transaction. */
 export interface WorkspaceExportSnapshotOutput {
+  /** Existing export handle when a repeat public requestId already committed on this Workspace. */
+  readonly existingExportId: string | null;
   readonly workspaceId: string;
   readonly workspace: {
     readonly id: string;
@@ -6587,6 +6789,9 @@ export interface WorkspaceExportSnapshotOutput {
   };
   readonly threads: readonly Thread[];
   readonly turns: readonly TurnMetadata[];
+  readonly truncatedTurnIds: readonly string[];
+  readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+  readonly workerCheckpointLaunches: readonly WorkspaceExportWorkerCheckpointLaunch[];
   readonly productEntries: readonly WorkspaceExportProductEntry[];
   readonly observations: readonly StoredTurnObservation[];
   readonly artifactVersions: readonly ArtifactVersionRecord[];
@@ -6677,16 +6882,159 @@ function readRecurringPortableHistoryInTx(
   return readRecurringPortableHistory({ schedules, occurrences, expiredRanges }, references);
 }
 
-function verifyExportAccountingInTx(
+function findPriorExportAuditInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  actorId: string,
+  requestId: string
+): string | null {
+  const row = tx.get<{ readonly resource: string | null }>(
+    `SELECT resource FROM audit_events
+     WHERE workspace_id = ?
+       AND action = 'workspace.export'
+       AND request_id = ?
+       AND outcome = 'succeeded'
+       AND json_extract(actor_json, '$.kind') = 'user'
+       AND json_extract(actor_json, '$.id') = ?
+     ORDER BY rowid ASC LIMIT 1`,
+    workspaceId,
+    requestId,
+    actorId
+  );
+  if (!row) return null;
+  const prefix = 'workspace-export:';
+  if (!row.resource || !row.resource.startsWith(prefix)) {
+    throw refusal('recovery_required', 'workspace-export-audit-resource', 'read');
+  }
+  const exportId = row.resource.slice(prefix.length);
+  if (!isEntityId('wsexp', exportId)) {
+    throw refusal('recovery_required', 'workspace-export-audit-id', 'read');
+  }
+  return exportId;
+}
+
+function lookupExistingExportByRequestInTx(
+  tx: StorageReadTx,
+  input: { readonly workspaceId: string; readonly actorId: string; readonly requestId: string }
+): string | null {
+  const key = storageIdempotencyKey('workspace.export', input.requestId, {
+    workspaceId: input.workspaceId,
+    actorId: input.actorId,
+  });
+  const receipt = tx.get<{
+    readonly command_name: string;
+    readonly input_hash: string;
+    readonly response_kind: string;
+    readonly response_id: string;
+  }>(
+    `SELECT command_name, input_hash, response_kind, response_id
+     FROM idempotency_requests
+     WHERE request_key = ?`,
+    key
+  );
+  if (receipt) {
+    if (
+      receipt.command_name !== 'workspace.export' ||
+      receipt.response_kind !== 'workspace_export' ||
+      !isEntityId('wsexp', receipt.response_id)
+    ) {
+      throw refusal('recovery_required', 'workspace-export-receipt-shape', 'read');
+    }
+    if (receipt.input_hash !== sha256CanonicalJson({ workspaceId: input.workspaceId })) {
+      throw refusal('idempotency_key_conflict', 'workspace-export-receipt-input', 'read');
+    }
+    return receipt.response_id;
+  }
+  return findPriorExportAuditInTx(tx, input.workspaceId, input.actorId, input.requestId);
+}
+
+function readPortableWorkerAdmissionsInTx(
+  tx: StorageReadTx,
+  workspaceId: string
+): readonly WorkspaceExportWorkerAdmission[] {
+  const exists = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
+  );
+  if (!exists) return [];
+  const rows = tx.all<{ readonly intent_json: string }>(
+    `SELECT intent_json FROM lifecycle_original_commits
+     WHERE owner_module = 'History' AND object_name = 'Turn' AND edge_id = 'T1'
+       AND committed_state = 'Running'
+     ORDER BY rowid ASC`
+  );
+  const admissions: WorkspaceExportWorkerAdmission[] = [];
+  for (const row of rows) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(row.intent_json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const launch = parsed.launch as Record<string, unknown> | undefined;
+    const sandboxAdmission = parsed.sandboxAdmission as Record<string, unknown> | undefined;
+    const turnId = parsed.turnId;
+    const threadId = parsed.threadId;
+    const launchId = launch?.launchId;
+    const packageSnapshotId = launch?.packageSnapshotId;
+    if (
+      typeof turnId === 'string' &&
+      turnId.length > 0 &&
+      typeof threadId === 'string' &&
+      threadId.length > 0 &&
+      typeof launchId === 'string' &&
+      launchId.length > 0 &&
+      typeof packageSnapshotId === 'string' &&
+      packageSnapshotId.length > 0 &&
+      (sandboxAdmission === undefined || sandboxAdmission.workspaceId === workspaceId)
+    ) {
+      admissions.push({ turnId, threadId, launchId, packageSnapshotId });
+    }
+  }
+  return admissions;
+}
+
+function readPortableWorkerCheckpointLaunchesInTx(
+  tx: StorageReadTx,
+  workspaceId: string
+): readonly WorkspaceExportWorkerCheckpointLaunch[] {
+  const exists = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_turn_checkpoints'`
+  );
+  if (!exists) return [];
+  const rows = tx.all<{
+    readonly turn_id: string;
+    readonly thread_id: string;
+    readonly worker_session_id: string;
+  }>(
+    `SELECT turn_id, thread_id, worker_session_id
+     FROM worker_turn_checkpoints
+     WHERE workspace_id = ? AND worker_session_id IS NOT NULL
+     ORDER BY turn_id ASC`,
+    workspaceId
+  );
+  return rows
+    .filter((row) => row.worker_session_id.length > 0)
+    .map((row) => ({
+      turnId: row.turn_id,
+      threadId: row.thread_id,
+      launchId: row.worker_session_id,
+    }));
+}
+
+function readExportAccountingInTx(
   tx: StorageReadTx,
   input: {
     readonly workspaceId: string;
     readonly exportId: string;
     readonly userId: string;
-    readonly fileCount: number;
-    readonly totalBytes: number;
   }
-): boolean {
+): {
+  readonly callId: string;
+  readonly exportId: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+} | null {
+  const callId = deriveEntityId('cap', ['storage_export', input.exportId]);
   const rows = tx.all<{
     readonly callSchemaVersion: unknown;
     readonly schemaVersion: unknown;
@@ -6714,40 +7062,65 @@ function verifyExportAccountingInTx(
      FROM capability_calls call
      JOIN usage_records usage ON usage.capability_call_id = call.call_id
      WHERE call.call_id = ?`,
-    deriveEntityId('cap', ['storage_export', input.exportId])
+    callId
   );
+  if (rows.length !== 2) return null;
   try {
     for (const row of rows) {
       readRetainedV1(row, () => undefined);
       readRetainedV1({ schemaVersion: row.callSchemaVersion }, () => undefined);
     }
   } catch {
-    return false;
+    return null;
   }
-  const expected = new Map<string, number>([
-    ['files', input.fileCount],
-    ['bytes', input.totalBytes],
-  ]);
+  const byUnit = new Map<string, number>();
+  for (const row of rows) {
+    if (
+      !isEntityId('use', row.usage_id) ||
+      row.category !== 'storage' ||
+      row.model_id !== null ||
+      row.provider_ref !== 'nanocore-storage' ||
+      row.source !== 'workspace-export-inventory' ||
+      row.source_ids_json !== '[]' ||
+      row.call_workspace_id !== input.workspaceId ||
+      row.family !== 'storage' ||
+      row.operation !== 'workspace.export.write' ||
+      row.capability_id !== 'storage.workspace_export' ||
+      row.status !== 'succeeded' ||
+      row.workspace_id !== input.workspaceId ||
+      row.responsible_user_id !== input.userId ||
+      !Number.isSafeInteger(row.quantity) ||
+      row.quantity < 0
+    ) {
+      return null;
+    }
+    byUnit.set(row.unit, row.quantity);
+  }
+  const fileCount = byUnit.get('files');
+  const totalBytes = byUnit.get('bytes');
+  if (fileCount === undefined || totalBytes === undefined) return null;
+  return { callId, exportId: input.exportId, fileCount, totalBytes };
+}
+
+function verifyExportAccountingInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly exportId: string;
+    readonly userId: string;
+    readonly fileCount: number;
+    readonly totalBytes: number;
+  }
+): boolean {
+  const stored = readExportAccountingInTx(tx, {
+    workspaceId: input.workspaceId,
+    exportId: input.exportId,
+    userId: input.userId,
+  });
   return (
-    rows.length === expected.size &&
-    new Set(rows.map((row) => row.unit)).size === expected.size &&
-    rows.every(
-      (row) =>
-        isEntityId('use', row.usage_id) &&
-        row.category === 'storage' &&
-        row.quantity === expected.get(row.unit) &&
-        row.model_id === null &&
-        row.provider_ref === 'nanocore-storage' &&
-        row.source === 'workspace-export-inventory' &&
-        row.source_ids_json === '[]' &&
-        row.call_workspace_id === input.workspaceId &&
-        row.family === 'storage' &&
-        row.operation === 'workspace.export.write' &&
-        row.capability_id === 'storage.workspace_export' &&
-        row.status === 'succeeded' &&
-        row.workspace_id === input.workspaceId &&
-        row.responsible_user_id === input.userId
-    )
+    stored !== null &&
+    stored.fileCount === input.fileCount &&
+    stored.totalBytes === input.totalBytes
   );
 }
 

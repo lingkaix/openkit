@@ -5,6 +5,7 @@ import {
 } from '@openkit/config-schema';
 import { RECURRING_PORTABLE_FEATURE } from './recurring-portable-history.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
 
 /** Canonical media type for portable Workspace archives. */
 export const WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE =
@@ -13,7 +14,7 @@ export const WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE =
 /** File name for the root Workspace export manifest. */
 export const WORKSPACE_EXPORT_MANIFEST_FILE = 'openkit-workspace-export.json';
 
-/** Retired record paths refused by the current Workspace export format. */
+/** Retired and host-local record paths refused by the current Workspace export format. */
 export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'records/injection-plans.jsonl',
   'records/injection-receipts.jsonl',
@@ -27,6 +28,9 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'records/workspace.json',
   'workspace.json',
   'workspace-files/workspace.json',
+  'records/tables/worker_backend_sessions.jsonl',
+  'records/tables/control_executions.jsonl',
+  'records/tables/control_execution_steps.jsonl',
 ] as const;
 
 /** Portable feature markers understood by the Workspace export reader and verifier. */
@@ -38,7 +42,7 @@ export const SUPPORTED_WORKSPACE_EXPORT_FEATURES = [
   'workspace.generative-kernel.v1',
   'workspace.generative-ui.native-v1',
   'openkit.work-observations.v1',
-  'openkit.work-observation-truncation.v1',
+  WORK_OBSERVATION_TRUNCATION_FEATURE,
 ] as const;
 
 /** Validates and normalizes one regular-file or directory tar path. */

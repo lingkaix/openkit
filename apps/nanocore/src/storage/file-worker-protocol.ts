@@ -6,7 +6,10 @@ import type {
   ConfigReadTreeInput,
   ConfigSaveInput,
 } from '../config/runtime-config-file-ops.js';
-import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
+import type {
+  WorkspaceExportSnapshotOutput,
+  WorkspaceExportWorkerAdmission,
+} from '../storage-operations/workspace.js';
 import type {
   KnowledgePackageFile,
   KnowledgePackageLimits,
@@ -191,13 +194,26 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'estimate-workspace-export';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly databasePath: string;
+      readonly snapshot: WorkspaceExportSnapshotOutput;
+      readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+      readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+    }
+  | {
+      readonly id: number;
       readonly kind: 'publish-workspace-export';
       readonly dataRoot: string;
       readonly workspaceId: string;
+      readonly databasePath: string;
       readonly exportId: string;
       readonly createdAt: string;
       readonly snapshot: WorkspaceExportSnapshotOutput;
       readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+      readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+      readonly maxAllowedBytes?: number | undefined;
     }
   | {
       readonly id: number;
@@ -222,9 +238,16 @@ export interface WorkspaceExportLightAppSnapshot {
   readonly auditEvents: readonly Record<string, unknown>[];
 }
 
+/** Pre-flight byte forecast computed off-Main across every Workspace export family before admission. */
+export interface FileWorkerWorkspaceExportEstimateResult {
+  readonly totalPublicationBytes: number;
+  readonly maxFileBytes: number;
+}
+
 /** Result of off-Main Workspace export publication and on-disk readback verification. */
 export interface FileWorkerWorkspaceExportPublishResult {
   readonly manifest: WorkspaceExportManifest;
+  readonly manifestByteLength: number;
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly checkedFiles: readonly string[];
@@ -263,6 +286,7 @@ export type FileWorkerErrorCode =
   | 'invalid_request'
   | 'not_found'
   | 'recovery_required'
+  | 'storage_capacity_unavailable'
   | 'io_error';
 
 export type FileWorkerReply =

@@ -15,10 +15,14 @@ import {
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parentPort } from 'node:worker_threads';
 import {
+  type AgentEnvironmentPackage,
   parseWorkspaceExportManifest,
   type RequiredFeatureId,
+  RetainedAgentEnvironmentPackageSchema,
+  redactAgentEnvironmentPackageSnapshot,
   UserConfigSchema,
   WORKSPACE_EXPORT_FORMAT_VERSION,
   WORKSPACE_RESOURCE_POLICY_FEATURE,
@@ -28,9 +32,14 @@ import {
 } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  canonicalJsonText,
   compareCodeUnits,
   KnowledgeBaseIdSchema,
+  LaunchIdSchema,
   readRetainedV1,
+  ThreadIdSchema,
+  TurnIdSchema,
+  WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -50,10 +59,12 @@ import {
   writePrivateMetadataText,
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
+import { z } from 'zod';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
-  emptyPortableAgentResourceCatalog,
   projectWorkspaceCatalogExport,
+  readPortableAgentResourceCatalog,
+  skillPayloadExportPath,
   WORKSPACE_EXPORT_CATALOG_FEATURE,
 } from '../catalog/catalog-portability.js';
 import { parseJsoncObject } from '../config/jsonc.js';
@@ -69,8 +80,12 @@ import { decodeControlKnowledgeHead } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { decodeSourcePointer } from '../knowledge/source-pointers.js';
+import { listExportableAgentEnvironmentPackageSnapshotsOffMain } from '../runtime/aep-snapshot-store.js';
 import { decodeEventBody, decodeItemBody } from '../runtime/history-records.js';
-import type { WorkspaceExportSnapshotOutput } from '../storage-operations/workspace.js';
+import type {
+  WorkspaceExportSnapshotOutput,
+  WorkspaceExportWorkerAdmission,
+} from '../storage-operations/workspace.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import { CONTENT_BODY_LIMITS, type ContentOwner, contentMount } from './content-body.js';
 import type {
@@ -79,6 +94,7 @@ import type {
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   WorkspaceExportLightAppSnapshot,
@@ -96,6 +112,7 @@ import {
   RECURRING_PORTABLE_PATHS,
 } from './recurring-portable-history.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
 import {
   assertWorkspaceArchiveFilePath,
   SUPPORTED_WORKSPACE_EXPORT_FEATURES,
@@ -404,6 +421,19 @@ export function verifyWorkspaceExportTreeSync(input: {
       'Work observations require openkit.work-observations.v1 feature declaration.'
     );
   }
+  const hasTruncationFeature = manifest.requiredFeatures.includes(
+    WORK_OBSERVATION_TRUNCATION_FEATURE
+  );
+  if (
+    hasTruncationFeature &&
+    (!manifest.requiredFeatures.includes('openkit.work-observations.v1') ||
+      !inventoryPaths.has('records/turn-observations.jsonl'))
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Observation truncation feature requires work observations declaration and file.'
+    );
+  }
   if (!inventoryPaths.has('workspace-files/config/workspace.jsonc')) {
     throw new WorkerTaskError(
       'recovery_required',
@@ -445,7 +475,7 @@ export function verifyWorkspaceExportTreeSync(input: {
     totalBytes += measured.byteLength;
   }
 
-  // Validate required Workspace config and system record shapes on disk.
+  // Validate required Workspace config, catalog payloads, system record, truncation & AEP shapes.
   const configText = readCanonicalTextFile(
     join(input.exportRoot, 'workspace-files', 'config', 'workspace.jsonc')
   );
@@ -458,6 +488,23 @@ export function verifyWorkspaceExportTreeSync(input: {
       'recovery_required',
       'Workspace export config must contain a non-empty workspace name.'
     );
+  }
+  if (inventoryPaths.has(AGENT_RESOURCE_CATALOG_EXPORT_PATH)) {
+    const portableCatalog = readPortableAgentResourceCatalog(
+      readCanonicalTextFile(
+        join(input.exportRoot, ...AGENT_RESOURCE_CATALOG_EXPORT_PATH.split('/'))
+      )
+    );
+    for (const version of portableCatalog.skills.versions) {
+      if (version.contentState !== 'retained') continue;
+      const expectedPayload = skillPayloadExportPath(version.entryId, version.digest);
+      if (!inventoryPaths.has(expectedPayload)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace export is missing retained Skill payload: ${expectedPayload}`
+        );
+      }
+    }
   }
   if (inventoryPaths.has('records/workspace-record.json')) {
     const wsRecord = JSON.parse(
@@ -477,6 +524,35 @@ export function verifyWorkspaceExportTreeSync(input: {
       );
     }
   }
+  if (inventoryPaths.has('records/turn-observations.jsonl')) {
+    const obsText = readCanonicalTextFile(
+      join(input.exportRoot, 'records', 'turn-observations.jsonl')
+    );
+    let sawTruncation = false;
+    for (const line of obsText.split('\n')) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line) as {
+        readonly id?: unknown;
+        readonly type?: unknown;
+        readonly payload?: { readonly reason?: unknown; readonly truncation?: unknown };
+      };
+      if (isObservationTruncationRecord(row)) {
+        sawTruncation = true;
+        break;
+      }
+    }
+    if (sawTruncation && !hasTruncationFeature) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Truncated work observations require openkit.work-observations.truncation.v1 feature declaration.'
+      );
+    }
+  }
+  verifyExportedWorkerPackagesSync({
+    exportRoot: input.exportRoot,
+    workspaceId: manifest.workspaceId,
+    inventoryPaths,
+  });
 
   return {
     manifest,
@@ -487,11 +563,266 @@ export function verifyWorkspaceExportTreeSync(input: {
   };
 }
 
-async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
-  readonly dataRoot: string;
+const ExportContextPackageFileEntrySchema = z.object({
+  path: z.string().min(1),
+  byteLength: z.number().int().nonnegative(),
+  contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+});
+
+const ExportContextPackageTraceSchema = z.object({
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  fileInventory: z.array(ExportContextPackageFileEntrySchema),
+});
+
+function parseExportContextPackageTrace(value: unknown, manifestBytes?: Uint8Array) {
+  let combined: unknown = value;
+  if (manifestBytes !== undefined) {
+    const metadata = value as Record<string, unknown> | null;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+      throw new WorkerTaskError('recovery_required', 'Context Package trace metadata is invalid.');
+    }
+    const manifestText = Buffer.from(manifestBytes).toString('utf8');
+    const manifest = JSON.parse(manifestText) as Record<string, unknown>;
+    if (manifestText !== canonicalJsonText(manifest)) {
+      throw new WorkerTaskError('recovery_required', 'Context Package manifest is not canonical.');
+    }
+    const manifestInventory = z
+      .array(ExportContextPackageFileEntrySchema)
+      .parse(manifest.fileInventory);
+    combined = {
+      ...metadata,
+      fileInventory: [
+        ...manifestInventory,
+        {
+          path: 'package.json',
+          byteLength: manifestBytes.byteLength,
+          contentDigest: `sha256:${sha256Hex(manifestBytes)}`,
+        },
+      ],
+    };
+  }
+  const parsed = ExportContextPackageTraceSchema.parse(combined);
+  for (const entry of parsed.fileInventory) {
+    assertWorkspaceArchiveFilePath(entry.path);
+  }
+  return parsed;
+}
+
+function isObservationTruncationRecord(row: {
+  readonly id?: unknown;
+  readonly type?: unknown;
+  readonly payload?: { readonly reason?: unknown; readonly truncation?: unknown } | undefined;
+}): boolean {
+  return (
+    row.id === 'capture:full' ||
+    (row.type === 'capture.unavailable' && row.payload?.reason === 'truncated') ||
+    (row.type === 'turn.reap' && row.payload?.truncation !== undefined)
+  );
+}
+
+function verifyExportedWorkerPackagesSync(input: {
+  readonly exportRoot: string;
+  readonly workspaceId: string;
+  readonly inventoryPaths: ReadonlySet<string>;
+}): void {
+  const { exportRoot, workspaceId, inventoryPaths } = input;
+  const threadIds = new Set<string>();
+  if (inventoryPaths.has('records/threads.jsonl')) {
+    const text = readCanonicalTextFile(join(exportRoot, 'records', 'threads.jsonl'));
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line) as { readonly id?: unknown };
+      if (typeof parsed.id === 'string' && parsed.id.length > 0) threadIds.add(parsed.id);
+    }
+  }
+  const turnToThread = new Map<string, string>();
+  if (inventoryPaths.has('records/turns.jsonl')) {
+    const text = readCanonicalTextFile(join(exportRoot, 'records', 'turns.jsonl'));
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line) as {
+        readonly id?: unknown;
+        readonly threadId?: unknown;
+      };
+      if (
+        typeof parsed.id === 'string' &&
+        parsed.id.length > 0 &&
+        typeof parsed.threadId === 'string' &&
+        parsed.threadId.length > 0
+      ) {
+        turnToThread.set(parsed.id, parsed.threadId);
+      }
+    }
+  }
+  const snapshotsById = new Map<
+    string,
+    { readonly turnId: string; readonly threadId: string; readonly launchId: string }
+  >();
+  if (inventoryPaths.has('records/agent-environment-package-snapshots.jsonl')) {
+    const text = readCanonicalTextFile(
+      join(exportRoot, 'records', 'agent-environment-package-snapshots.jsonl')
+    );
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line) as Record<string, unknown>;
+      const rawSnapshot = record.snapshot as Record<string, unknown> | undefined;
+      if (
+        !rawSnapshot ||
+        typeof rawSnapshot !== 'object' ||
+        Array.isArray(rawSnapshot) ||
+        typeof record.snapshotId !== 'string' ||
+        typeof record.workspaceId !== 'string' ||
+        typeof record.turnId !== 'string' ||
+        typeof record.threadId !== 'string' ||
+        typeof record.launchId !== 'string' ||
+        typeof record.agentId !== 'string' ||
+        typeof record.packageId !== 'string' ||
+        typeof record.runtimeKind !== 'string' ||
+        typeof record.backendKind !== 'string' ||
+        typeof record.contentDigest !== 'string'
+      ) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Exported Agent Environment Package snapshot record is malformed.'
+        );
+      }
+      if (record.contentDigest !== sha256Hex(JSON.stringify(rawSnapshot))) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Exported Agent Environment Package snapshot digest mismatch: ${record.snapshotId}`
+        );
+      }
+      const parsedSnapshot = RetainedAgentEnvironmentPackageSchema.parse(rawSnapshot);
+      if (
+        !isDeepStrictEqual(
+          rawSnapshot,
+          redactAgentEnvironmentPackageSnapshot(rawSnapshot as AgentEnvironmentPackage)
+        )
+      ) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Exported Agent Environment Package snapshot is not redacted: ${record.snapshotId}`
+        );
+      }
+      if (
+        record.workspaceId !== workspaceId ||
+        record.snapshotId !== parsedSnapshot.snapshotId ||
+        record.workspaceId !== parsedSnapshot.scope.workspaceId ||
+        record.turnId !== parsedSnapshot.scope.turnId ||
+        record.threadId !== parsedSnapshot.scope.threadId ||
+        record.launchId !== parsedSnapshot.scope.launchId ||
+        record.agentId !== parsedSnapshot.agent.agentId ||
+        record.packageId !== parsedSnapshot.packageId ||
+        record.runtimeKind !== parsedSnapshot.agent.runtimeKind ||
+        record.backendKind !== parsedSnapshot.backend.preferred ||
+        !threadIds.has(record.threadId) ||
+        turnToThread.get(record.turnId) !== record.threadId
+      ) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Exported Agent Environment Package snapshot lineage mismatch: ${record.snapshotId}`
+        );
+      }
+      if (snapshotsById.has(record.snapshotId)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Duplicate exported Agent Environment Package snapshot: ${record.snapshotId}`
+        );
+      }
+      snapshotsById.set(record.snapshotId, {
+        turnId: record.turnId,
+        threadId: record.threadId,
+        launchId: record.launchId,
+      });
+      if (
+        parsedSnapshot.workspace.inputs.some((entry) => entry.materialization?.slotId === 'context')
+      ) {
+        const expectedTrace = posix.join(
+          'threads',
+          record.threadId,
+          'turns',
+          record.turnId,
+          'context-package.json'
+        );
+        if (!inventoryPaths.has(expectedTrace)) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            `Workspace export is missing Context Package trace: ${expectedTrace}`
+          );
+        }
+      }
+    }
+  }
+  for (const relPath of inventoryPaths) {
+    if (!relPath.startsWith('threads/') || !relPath.endsWith('/context-package.json')) continue;
+    const rawTrace = JSON.parse(readCanonicalTextFile(join(exportRoot, ...relPath.split('/'))));
+    const manifestRel = `${relPath.slice(0, -'.json'.length)}/package.json`;
+    const manifestBytes = inventoryPaths.has(manifestRel)
+      ? Buffer.from(readCanonicalTextFile(join(exportRoot, ...manifestRel.split('/'))), 'utf8')
+      : undefined;
+    const trace = parseExportContextPackageTrace(rawTrace, manifestBytes);
+    const expectedPath = posix.join(
+      'threads',
+      trace.threadId,
+      'turns',
+      trace.turnId,
+      'context-package.json'
+    );
+    const snap = snapshotsById.get(trace.packageSnapshotId);
+    if (
+      relPath !== expectedPath ||
+      trace.workspaceId !== workspaceId ||
+      !snap ||
+      snap.turnId !== trace.turnId ||
+      snap.threadId !== trace.threadId ||
+      snap.launchId !== trace.launchId
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Workspace export Context Package trace lineage mismatch: ${relPath}`
+      );
+    }
+    const pkgBase = posix.join('threads', trace.threadId, 'turns', trace.turnId, 'context-package');
+    for (const file of trace.fileInventory) {
+      const fileRel = posix.join(pkgBase, file.path);
+      if (!inventoryPaths.has(fileRel)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace export is missing Context Package file: ${fileRel}`
+        );
+      }
+    }
+  }
+}
+
+interface PlannedWorkspaceExportStreamCopy {
+  readonly sourcePath: string;
+  readonly destRel: string;
+  readonly expectedByteLength: number;
+  readonly expectedDigest: string;
+}
+
+interface PlannedWorkspaceExport {
+  readonly textFiles: readonly { readonly relPath: string; readonly bytes: Buffer }[];
+  readonly streamedCopies: readonly PlannedWorkspaceExportStreamCopy[];
+  readonly knowledgeNotebookRevision?: string | undefined;
+  readonly hasPolicyMediation: boolean;
+  readonly hasLightApps: boolean;
+  readonly hasGenerativePresentations: boolean;
+  readonly hasObservations: boolean;
+  readonly hasObservationTruncation: boolean;
+  readonly totalContentBytes: number;
+  readonly manifestEstimateBytes: number;
+  readonly maxFileBytes: number;
+}
+
+async function planWorkspaceKnowledgeExportAsync(input: {
   readonly workspaceId: string;
   readonly workspaceRoot: string;
-  readonly exportRoot: string;
   readonly knowledgeHead: WorkspaceExportSnapshotOutput['knowledgeHead'];
   readonly mounts: readonly {
     readonly name: string;
@@ -500,24 +831,11 @@ async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
     readonly default: boolean;
     readonly knowledgeBaseId: string;
   }[];
-  readonly ensureExportParent: (filePath: string) => void;
-  readonly writeExportText: (relPath: string, text: string) => void;
-  readonly writeExportJsonl: (
-    relPath: string,
-    rows: readonly unknown[],
-    allowEmpty?: boolean
-  ) => void;
+  readonly addText: (relPath: string, text: string) => void;
+  readonly addJsonl: (relPath: string, rows: readonly unknown[], allowEmpty?: boolean) => void;
+  readonly addCopy: (copy: PlannedWorkspaceExportStreamCopy) => void;
 }): Promise<string | undefined> {
-  const {
-    workspaceId,
-    workspaceRoot,
-    exportRoot,
-    knowledgeHead,
-    mounts,
-    ensureExportParent,
-    writeExportText,
-    writeExportJsonl,
-  } = input;
+  const { workspaceId, workspaceRoot, knowledgeHead, mounts, addText, addJsonl, addCopy } = input;
   const knowledgeRoot = join(workspaceRoot, 'knowledge');
   const repoPath = join(knowledgeRoot, 'notebook.git');
   if (knowledgeHead === null) {
@@ -568,12 +886,12 @@ async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
     notebook.readRevisionAsync(head.notebookCommit),
     notebook.readSourcePointersAsync(head.notebookCommit),
   ]);
-  writeExportText('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
+  addText('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
   const knowledgePageRecords: Array<Record<string, unknown>> = [];
   for (const pagePath of Object.keys(rev.files).sort(compareCodeUnits)) {
     const content = rev.files[pagePath]!;
     const bytes = Buffer.from(content, 'utf8');
-    writeExportText(posix.join('knowledge/pages', pagePath), content);
+    addText(posix.join('knowledge/pages', pagePath), content);
     knowledgePageRecords.push({
       path: pagePath,
       revision: head.notebookCommit,
@@ -584,7 +902,7 @@ async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
   const knowledgeSourceRecords: Array<Record<string, unknown>> = [];
   for (const sourceId of Object.keys(rawSources).sort(compareCodeUnits)) {
     const pointerRaw = rawSources[sourceId]!;
-    writeExportText(posix.join('knowledge/sources', `${sourceId}.md`), pointerRaw);
+    addText(posix.join('knowledge/sources', `${sourceId}.md`), pointerRaw);
     const pointer = decodeSourcePointer({
       ownerScope: { kind: 'workspace', workspaceId },
       knowledgeBaseId: head.knowledgeBaseId,
@@ -633,39 +951,42 @@ async function exportWorkspaceKnowledgeIntoTreeAsync(input: {
       dirCursor = join(dirCursor, segment);
       assertCanonicalDirectory(dirCursor);
     }
+    const rawStat = lstatSync(rawPath, { throwIfNoEntry: false });
+    if (!rawStat || !rawStat.isFile() || rawStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Knowledge Source "${sourceId}" raw original is missing.`
+      );
+    }
     const destRel = posix.join('workspace-files/knowledge/raw', ref.locator.path);
     assertWorkspaceArchiveFilePath(destRel);
-    const destPath = join(exportRoot, ...destRel.split('/'));
-    ensureExportParent(destPath);
-    await verifyPrivateFileCopy(
-      rawPath,
-      { byteLength: pointer.fields.byteLength, contentDigest: ref.contentDigest },
-      destPath
-    );
-    syncInstalledFile(destPath);
+    addCopy({
+      sourcePath: rawPath,
+      destRel,
+      expectedByteLength: pointer.fields.byteLength,
+      expectedDigest: ref.contentDigest,
+    });
     knowledgeSourceRecords.push({
       ...pointer.source,
       originalAvailability: 'available',
       locatorPath: ref.locator.path,
     });
   }
-  writeExportJsonl('records/knowledge-pages.jsonl', knowledgePageRecords);
-  writeExportJsonl('records/knowledge-sources.jsonl', knowledgeSourceRecords);
+  addJsonl('records/knowledge-pages.jsonl', knowledgePageRecords);
+  addJsonl('records/knowledge-sources.jsonl', knowledgeSourceRecords);
   return head.notebookCommit;
 }
 
-async function publishWorkspaceExportAsync(input: {
+async function prepareWorkspaceExportPlanAsync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
-  readonly exportId: string;
-  readonly createdAt: string;
+  readonly databasePath: string;
   readonly snapshot: WorkspaceExportSnapshotOutput;
   readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
-}): Promise<FileWorkerWorkspaceExportPublishResult> {
-  const { dataRoot, workspaceId, exportId, createdAt, snapshot, lightApps } = input;
-  const marker = readDataRootLayoutMarker(dataRoot);
+  readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+}): Promise<PlannedWorkspaceExport> {
+  const { dataRoot, workspaceId, databasePath, snapshot, lightApps, workerAdmissions } = input;
   const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
-  const exportsRoot = resolveDataRootPath(dataRoot, 'server', 'exports');
   const wsConfigPath = join(workspaceRoot, 'config', 'workspace.jsonc');
   if (!lstatSync(wsConfigPath, { throwIfNoEntry: false })) {
     throw new WorkerTaskError(
@@ -684,6 +1005,474 @@ async function publishWorkspaceExportAsync(input: {
     );
   }
 
+  const textFiles: Array<{ readonly relPath: string; readonly bytes: Buffer }> = [];
+  const streamedCopies: PlannedWorkspaceExportStreamCopy[] = [];
+  let totalContentBytes = 0;
+  let maxFileBytes = 0;
+
+  const addText = (relPath: string, text: string): void => {
+    assertWorkspaceArchiveFilePath(relPath);
+    const bytes = Buffer.from(text, 'utf8');
+    textFiles.push({ relPath, bytes });
+    totalContentBytes += bytes.byteLength;
+    if (bytes.byteLength > maxFileBytes) maxFileBytes = bytes.byteLength;
+  };
+  const addJson = (relPath: string, value: unknown): void => {
+    addText(relPath, `${JSON.stringify(value)}\n`);
+  };
+  const addJsonl = (relPath: string, rows: readonly unknown[], allowEmpty = false): void => {
+    if (rows.length === 0 && !allowEmpty) return;
+    addText(
+      relPath,
+      rows.length === 0 ? '' : `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`
+    );
+  };
+  const addCopy = (copy: PlannedWorkspaceExportStreamCopy): void => {
+    assertWorkspaceArchiveFilePath(copy.destRel);
+    streamedCopies.push(copy);
+    totalContentBytes += copy.expectedByteLength;
+    if (copy.expectedByteLength > maxFileBytes) maxFileBytes = copy.expectedByteLength;
+  };
+
+  // 1. Authored Workspace config files (non-secret only).
+  addText('workspace-files/config/workspace.jsonc', wsConfigText);
+  for (const optionalConfig of ['data-sources.jsonc', 'catalog.jsonc'] as const) {
+    const cfgPath = join(workspaceRoot, 'config', optionalConfig);
+    if (lstatSync(cfgPath, { throwIfNoEntry: false })) {
+      addText(`workspace-files/config/${optionalConfig}`, readCanonicalTextFile(cfgPath));
+    }
+  }
+
+  // 2. Portable Agent Resource Catalog + retained Skill payloads (canonical catalog/catalog.json owner).
+  const catalogExport = projectWorkspaceCatalogExport(dataRoot, workspaceId);
+  addJson(AGENT_RESOURCE_CATALOG_EXPORT_PATH, catalogExport.catalog);
+  for (const captured of catalogExport.payloads) {
+    addJson(captured.path, captured.payload);
+  }
+
+  // 3. System Workspace record (no moved name/defaultAgentId/defaults fields) + full History.
+  addJson('records/workspace-record.json', snapshot.workspace);
+  addJsonl('records/threads.jsonl', snapshot.threads);
+  addJsonl('records/turns.jsonl', snapshot.turns);
+
+  const owner: ContentOwner = { kind: 'workspace', workspaceId };
+  const mount = contentMount(dataRoot, owner);
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  const currentItems: unknown[] = [];
+  const itemRevisions: unknown[] = [];
+  const turnEvents: unknown[] = [];
+  for (const entry of snapshot.productEntries) {
+    if (entry.kind === 'item') {
+      const item =
+        'value' in entry
+          ? entry.value
+          : decodeItemBody(
+              owner,
+              utf8.decode(
+                readImmutableContentBytes(
+                  mount,
+                  owner,
+                  entry.file.content,
+                  CONTENT_BODY_LIMITS.fileBytes
+                )
+              ),
+              entry.file
+            );
+      itemRevisions.push({
+        turnId: entry.turnId,
+        threadId: entry.threadId,
+        sequence: entry.sequence,
+        id: entry.id,
+        revision: entry.revision,
+        isCurrent: entry.isCurrent,
+        item,
+      });
+      if (entry.isCurrent) currentItems.push(item);
+    } else {
+      const event =
+        'value' in entry
+          ? entry.value
+          : decodeEventBody(
+              owner,
+              utf8.decode(
+                readImmutableContentBytes(
+                  mount,
+                  owner,
+                  entry.file.content,
+                  CONTENT_BODY_LIMITS.fileBytes
+                )
+              ),
+              entry.file
+            );
+      turnEvents.push({
+        turnId: entry.turnId,
+        threadId: entry.threadId,
+        sequence: entry.sequence,
+        id: entry.id,
+        revision: entry.revision,
+        event,
+      });
+    }
+  }
+  addJsonl('records/items.jsonl', currentItems);
+  addJsonl('records/item-revisions.jsonl', itemRevisions);
+  addJsonl('records/turn-events.jsonl', turnEvents);
+
+  // 4. Turn observations (hydrating file-backed bodies off-Main) + truncation detection (B1).
+  const hydratedObservations: Array<Record<string, unknown>> = [];
+  let hasObservationTruncation = snapshot.truncatedTurnIds.length > 0;
+  for (const obs of snapshot.observations) {
+    if (isObservationTruncationRecord(obs)) {
+      hasObservationTruncation = true;
+    }
+    const { body, ...rest } = obs;
+    if (!body) {
+      hydratedObservations.push(rest);
+    } else if ('representation' in body.reference) {
+      hydratedObservations.push({ ...rest, bodyText: body.reference.body });
+    } else {
+      const bytes = readImmutableContentBytes(mount, owner, body, CONTENT_BODY_LIMITS.fileBytes);
+      hydratedObservations.push({ ...rest, bodyText: utf8.decode(bytes) });
+    }
+  }
+  addJsonl('records/turn-observations.jsonl', hydratedObservations);
+
+  // 5. Recurring portable history (all three canonical families).
+  addJsonl(RECURRING_PORTABLE_PATHS.schedules, snapshot.recurring.schedules, true);
+  addJsonl(RECURRING_PORTABLE_PATHS.occurrences, snapshot.recurring.occurrences, true);
+  addJsonl(RECURRING_PORTABLE_PATHS.expiredRanges, snapshot.recurring.expiredRanges, true);
+
+  // 6. Artifacts and streaming verified file-backed payloads.
+  addJsonl('records/artifact-versions.jsonl', snapshot.artifactVersions);
+  for (const versionRecord of snapshot.artifactVersions) {
+    const { artifact } = versionRecord;
+    if (artifact.content.format === 'file') {
+      const payloadPath = artifactFilePayloadPath(workspaceRoot, artifact.id, artifact.version);
+      const payloadStat = lstatSync(payloadPath, { throwIfNoEntry: false });
+      if (!payloadStat || !payloadStat.isFile() || payloadStat.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Artifact payload file is missing: ${artifact.id}@v${artifact.version}`
+        );
+      }
+      const destRel = posix.join(
+        'artifacts',
+        artifact.id,
+        'versions',
+        String(artifact.version),
+        'payload'
+      );
+      addCopy({
+        sourcePath: payloadPath,
+        destRel,
+        expectedByteLength: artifact.content.byteLength,
+        expectedDigest: artifact.contentDigest,
+      });
+    }
+  }
+
+  // 7. Knowledge Notebook pages, Sources, and verified raw originals (strict A5 fail-closed).
+  const knowledgeNotebookRevision = await planWorkspaceKnowledgeExportAsync({
+    workspaceId,
+    workspaceRoot,
+    knowledgeHead: snapshot.knowledgeHead,
+    mounts: parsedWsConfig.workspace.knowledgeMounts ?? [],
+    addText,
+    addJsonl,
+    addCopy,
+  });
+
+  // 8. Light Apps (metadata, snapshots, records, AND app-local audit_events).
+  const lightAppMetadata = lightApps.map((entry) => entry.app);
+  const lightAppSnapshots = lightApps.flatMap((entry) =>
+    entry.snapshots.map((snap) => ({ appId: entry.app.appId, ...snap }))
+  );
+  const lightAppRecords = lightApps.flatMap((entry) => entry.records);
+  const lightAppAuditEvents = lightApps.flatMap((entry) =>
+    entry.auditEvents.map((event) => ({ appId: entry.app.appId, ...event }))
+  );
+  addJsonl('records/light-apps.jsonl', lightAppMetadata);
+  addJsonl('records/light-app-snapshots.jsonl', lightAppSnapshots);
+  addJsonl('records/light-app-records.jsonl', lightAppRecords);
+  addJsonl('records/light-app-audit-events.jsonl', lightAppAuditEvents);
+
+  // 9. Portable redacted Worker AEP snapshots + admission & Context Package verification (A3).
+  const threadIds = new Set(snapshot.threads.map((thread) => thread.id));
+  const turnToThread = new Map(snapshot.turns.map((turn) => [turn.id, turn.threadId]));
+  const aepSnapshots = await listExportableAgentEnvironmentPackageSnapshotsOffMain({
+    workspaceId,
+    databasePath,
+  });
+  const aepById = new Map<string, (typeof aepSnapshots)[number]>();
+  const aepByLaunchTurn = new Map<string, (typeof aepSnapshots)[number]>();
+  const exportedAepRows: Array<Record<string, unknown>> = [];
+  for (const record of aepSnapshots) {
+    if (
+      record.workspaceId !== workspaceId ||
+      !threadIds.has(record.threadId) ||
+      turnToThread.get(record.turnId) !== record.threadId
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Agent Environment Package snapshot lineage is outside exported Workspace history: ${record.snapshotId}`
+      );
+    }
+    aepById.set(record.snapshotId, record);
+    aepByLaunchTurn.set(`${record.turnId}:${record.launchId}`, record);
+    exportedAepRows.push({
+      ...record,
+      snapshot: record.retainedSnapshot,
+    });
+  }
+  const admissionByTurnLaunch = new Map<string, WorkspaceExportWorkerAdmission>();
+  for (const admission of workerAdmissions) {
+    const expectedThread = turnToThread.get(admission.turnId);
+    if (!expectedThread || expectedThread !== admission.threadId) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker admission references non-exported Turn: ${admission.turnId}`
+      );
+    }
+    const existing = admissionByTurnLaunch.get(`${admission.turnId}:${admission.launchId}`);
+    if (existing && existing.packageSnapshotId !== admission.packageSnapshotId) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Conflicting Worker package admissions for Turn: ${admission.turnId}`
+      );
+    }
+    admissionByTurnLaunch.set(`${admission.turnId}:${admission.launchId}`, admission);
+    const snap = aepById.get(admission.packageSnapshotId);
+    if (
+      !snap ||
+      snap.workspaceId !== workspaceId ||
+      snap.turnId !== admission.turnId ||
+      snap.threadId !== admission.threadId ||
+      snap.launchId !== admission.launchId
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker package evidence is missing or mismatched for admitted Turn ${admission.turnId}.`
+      );
+    }
+  }
+  for (const checkpoint of snapshot.workerCheckpointLaunches) {
+    const expectedThread = turnToThread.get(checkpoint.turnId);
+    if (!expectedThread || expectedThread !== checkpoint.threadId) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker checkpoint references non-exported Turn: ${checkpoint.turnId}`
+      );
+    }
+    const snap = aepByLaunchTurn.get(`${checkpoint.turnId}:${checkpoint.launchId}`);
+    if (!snap || snap.threadId !== checkpoint.threadId) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker package evidence is missing for bound checkpoint Turn ${checkpoint.turnId}.`
+      );
+    }
+  }
+  if (exportedAepRows.length > 0) {
+    addJsonl('records/agent-environment-package-snapshots.jsonl', exportedAepRows);
+  }
+
+  // Verify and include any Worker Context Package traces & verified payload files.
+  const contextTurnsRequired = new Set<string>();
+  for (const snap of aepSnapshots) {
+    if (
+      snap.snapshot.workspace.inputs.some((entry) => entry.materialization?.slotId === 'context')
+    ) {
+      contextTurnsRequired.add(snap.turnId);
+    }
+  }
+  for (const turn of snapshot.turns) {
+    const tracePath = join(
+      workspaceRoot,
+      'threads',
+      turn.threadId,
+      'turns',
+      turn.id,
+      'context-package.json'
+    );
+    const traceStat = lstatSync(tracePath, { throwIfNoEntry: false });
+    if (!traceStat) {
+      if (contextTurnsRequired.has(turn.id)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Worker Context Package trace is missing for Turn ${turn.id}.`
+        );
+      }
+      continue;
+    }
+    if (!traceStat.isFile() || traceStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker Context Package trace is not a regular file for Turn ${turn.id}.`
+      );
+    }
+    const rawTraceText = readCanonicalTextFile(tracePath);
+    const pkgDir = join(
+      workspaceRoot,
+      'threads',
+      turn.threadId,
+      'turns',
+      turn.id,
+      'context-package'
+    );
+    const pkgManifestPath = join(pkgDir, 'package.json');
+    const pkgManifestStat = lstatSync(pkgManifestPath, { throwIfNoEntry: false });
+    const manifestBytes = pkgManifestStat
+      ? Buffer.from(readCanonicalTextFile(pkgManifestPath), 'utf8')
+      : undefined;
+    const trace = parseExportContextPackageTrace(JSON.parse(rawTraceText), manifestBytes);
+    const snap = aepById.get(trace.packageSnapshotId);
+    const admission = admissionByTurnLaunch.get(`${trace.turnId}:${trace.launchId}`);
+    if (
+      trace.workspaceId !== workspaceId ||
+      trace.threadId !== turn.threadId ||
+      trace.turnId !== turn.id ||
+      !snap ||
+      snap.turnId !== trace.turnId ||
+      snap.threadId !== trace.threadId ||
+      snap.launchId !== trace.launchId ||
+      (admission && admission.packageSnapshotId !== trace.packageSnapshotId)
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Worker Context Package trace lineage mismatch for Turn ${turn.id}.`
+      );
+    }
+    addText(
+      posix.join('threads', turn.threadId, 'turns', turn.id, 'context-package.json'),
+      rawTraceText
+    );
+    const canonicalPkgRoot = resolve(pkgDir);
+    for (const file of trace.fileInventory) {
+      const sourcePath = resolve(canonicalPkgRoot, ...file.path.split('/'));
+      const rel = relative(canonicalPkgRoot, sourcePath);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Worker Context Package file escapes package root: ${file.path}`
+        );
+      }
+      const fileStat = lstatSync(sourcePath, { throwIfNoEntry: false });
+      if (!fileStat || !fileStat.isFile() || fileStat.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Worker Context Package file is missing: ${file.path}`
+        );
+      }
+      addCopy({
+        sourcePath,
+        destRel: posix.join(
+          'threads',
+          turn.threadId,
+          'turns',
+          turn.id,
+          'context-package',
+          file.path
+        ),
+        expectedByteLength: file.byteLength,
+        expectedDigest: file.contentDigest,
+      });
+    }
+  }
+
+  // 10. Vault metadata (never secret material) and remaining raw Workspace tables.
+  addJsonl('records/vault-references.jsonl', snapshot.vaultReferences);
+  addJsonl('records/vault-grants.jsonl', snapshot.vaultGrants);
+  for (const dump of snapshot.tables) {
+    if (dump.table === 'recurring_schedules' || dump.table === 'recurring_occurrences') continue;
+    addJsonl(`records/tables/${dump.table}.jsonl`, dump.rows);
+  }
+
+  const totalFileCount = textFiles.length + streamedCopies.length;
+  // Conservative manifest upper bound: ~512 bytes per inventory entry + 32 KiB header/features.
+  const manifestEstimateBytes = totalFileCount * 512 + 32_768;
+  if (manifestEstimateBytes > maxFileBytes) maxFileBytes = manifestEstimateBytes;
+
+  return {
+    textFiles,
+    streamedCopies,
+    knowledgeNotebookRevision,
+    hasPolicyMediation: Boolean(parsedWsConfig.workspace.policy?.mediation?.statements.length),
+    hasLightApps: lightApps.length > 0,
+    hasGenerativePresentations: snapshot.tables.some(
+      (dump) => dump.table === 'generative_presentations' && dump.rows.length > 0
+    ),
+    hasObservations: hydratedObservations.length > 0,
+    hasObservationTruncation,
+    totalContentBytes,
+    manifestEstimateBytes,
+    maxFileBytes,
+  };
+}
+
+async function estimateWorkspaceExportAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly databasePath: string;
+  readonly snapshot: WorkspaceExportSnapshotOutput;
+  readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+  readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+}): Promise<FileWorkerWorkspaceExportEstimateResult> {
+  try {
+    const plan = await prepareWorkspaceExportPlanAsync(input);
+    return {
+      totalPublicationBytes: plan.totalContentBytes + plan.manifestEstimateBytes,
+      maxFileBytes: plan.maxFileBytes,
+    };
+  } catch (error) {
+    if (error instanceof WorkerTaskError) throw error;
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error ? error.message : 'Workspace export planning failed.'
+    );
+  }
+}
+
+async function publishWorkspaceExportAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly databasePath: string;
+  readonly exportId: string;
+  readonly createdAt: string;
+  readonly snapshot: WorkspaceExportSnapshotOutput;
+  readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
+  readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
+  readonly maxAllowedBytes?: number | undefined;
+}): Promise<FileWorkerWorkspaceExportPublishResult> {
+  const {
+    dataRoot,
+    workspaceId,
+    databasePath,
+    exportId,
+    createdAt,
+    snapshot,
+    lightApps,
+    workerAdmissions,
+    maxAllowedBytes,
+  } = input;
+  const marker = readDataRootLayoutMarker(dataRoot);
+  const plan = await prepareWorkspaceExportPlanAsync({
+    dataRoot,
+    workspaceId,
+    databasePath,
+    snapshot,
+    lightApps,
+    workerAdmissions,
+  });
+  if (
+    maxAllowedBytes !== undefined &&
+    plan.totalContentBytes + plan.manifestEstimateBytes > maxAllowedBytes
+  ) {
+    throw new WorkerTaskError(
+      'storage_capacity_unavailable',
+      'Workspace export exceeds admitted destination capacity.'
+    );
+  }
+
+  const exportsRoot = resolveDataRootPath(dataRoot, 'server', 'exports');
   ensureCanonicalDirectory(exportsRoot);
   ensureCanonicalDirectory(join(exportsRoot, 'workspaces'));
   const workspaceExportsDir = join(exportsRoot, 'workspaces', workspaceId);
@@ -704,200 +1493,25 @@ async function publishWorkspaceExportAsync(input: {
       cursor = next;
     }
   };
-  const writeExportText = (relPath: string, text: string): void => {
-    assertWorkspaceArchiveFilePath(relPath);
-    const dest = join(exportRoot, ...relPath.split('/'));
-    ensureExportParent(dest);
-    atomicWrite(dest, text);
-  };
-  const writeExportJson = (relPath: string, value: unknown): void => {
-    writeExportText(relPath, `${JSON.stringify(value)}\n`);
-  };
-  const writeExportJsonl = (
-    relPath: string,
-    rows: readonly unknown[],
-    allowEmpty = false
-  ): void => {
-    if (rows.length === 0 && !allowEmpty) return;
-    writeExportText(
-      relPath,
-      rows.length === 0 ? '' : `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`
-    );
-  };
 
   try {
-    // 1. Authored Workspace config files (non-secret only).
-    writeExportText('workspace-files/config/workspace.jsonc', wsConfigText);
-    for (const optionalConfig of ['data-sources.jsonc', 'catalog.jsonc'] as const) {
-      const cfgPath = join(workspaceRoot, 'config', optionalConfig);
-      if (lstatSync(cfgPath, { throwIfNoEntry: false })) {
-        writeExportText(`workspace-files/config/${optionalConfig}`, readCanonicalTextFile(cfgPath));
-      }
+    for (const file of plan.textFiles) {
+      const dest = join(exportRoot, ...file.relPath.split('/'));
+      ensureExportParent(dest);
+      atomicWrite(dest, file.bytes);
+    }
+    for (const copy of plan.streamedCopies) {
+      const dest = join(exportRoot, ...copy.destRel.split('/'));
+      ensureExportParent(dest);
+      await verifyPrivateFileCopy(
+        copy.sourcePath,
+        { byteLength: copy.expectedByteLength, contentDigest: copy.expectedDigest },
+        dest
+      );
+      syncInstalledFile(dest);
     }
 
-    // 2. Portable Agent Resource Catalog + retained Skill payloads.
-    const catalogFile = join(workspaceRoot, 'config', 'catalog.jsonc');
-    const catalogExport = lstatSync(catalogFile, { throwIfNoEntry: false })
-      ? projectWorkspaceCatalogExport(dataRoot, workspaceId)
-      : { catalog: emptyPortableAgentResourceCatalog(), payloads: [] };
-    writeExportJson(AGENT_RESOURCE_CATALOG_EXPORT_PATH, catalogExport.catalog);
-    for (const captured of catalogExport.payloads) {
-      writeExportJson(captured.path, captured.payload);
-    }
-
-    // 3. System Workspace record (no moved name/defaultAgentId/defaults fields) + full History.
-    writeExportJson('records/workspace-record.json', snapshot.workspace);
-    writeExportJsonl('records/threads.jsonl', snapshot.threads);
-    writeExportJsonl('records/turns.jsonl', snapshot.turns);
-
-    const owner: ContentOwner = { kind: 'workspace', workspaceId };
-    const mount = contentMount(dataRoot, owner);
-    const utf8 = new TextDecoder('utf-8', { fatal: true });
-    const currentItems: unknown[] = [];
-    const itemRevisions: unknown[] = [];
-    const turnEvents: unknown[] = [];
-    for (const entry of snapshot.productEntries) {
-      if (entry.kind === 'item') {
-        const item =
-          'value' in entry
-            ? entry.value
-            : decodeItemBody(
-                owner,
-                utf8.decode(
-                  readImmutableContentBytes(
-                    mount,
-                    owner,
-                    entry.file.content,
-                    CONTENT_BODY_LIMITS.fileBytes
-                  )
-                ),
-                entry.file
-              );
-        itemRevisions.push({
-          turnId: entry.turnId,
-          threadId: entry.threadId,
-          sequence: entry.sequence,
-          id: entry.id,
-          revision: entry.revision,
-          isCurrent: entry.isCurrent,
-          item,
-        });
-        if (entry.isCurrent) currentItems.push(item);
-      } else {
-        const event =
-          'value' in entry
-            ? entry.value
-            : decodeEventBody(
-                owner,
-                utf8.decode(
-                  readImmutableContentBytes(
-                    mount,
-                    owner,
-                    entry.file.content,
-                    CONTENT_BODY_LIMITS.fileBytes
-                  )
-                ),
-                entry.file
-              );
-        turnEvents.push({
-          turnId: entry.turnId,
-          threadId: entry.threadId,
-          sequence: entry.sequence,
-          id: entry.id,
-          revision: entry.revision,
-          event,
-        });
-      }
-    }
-    writeExportJsonl('records/items.jsonl', currentItems);
-    writeExportJsonl('records/item-revisions.jsonl', itemRevisions);
-    writeExportJsonl('records/turn-events.jsonl', turnEvents);
-
-    // 4. Turn observations (hydrating file-backed bodies off-Main).
-    const hydratedObservations: Array<Record<string, unknown>> = [];
-    for (const obs of snapshot.observations) {
-      const { body, ...rest } = obs;
-      if (!body) {
-        hydratedObservations.push(rest);
-      } else if ('representation' in body.reference) {
-        hydratedObservations.push({ ...rest, bodyText: body.reference.body });
-      } else {
-        const bytes = readImmutableContentBytes(mount, owner, body, CONTENT_BODY_LIMITS.fileBytes);
-        hydratedObservations.push({ ...rest, bodyText: utf8.decode(bytes) });
-      }
-    }
-    writeExportJsonl('records/turn-observations.jsonl', hydratedObservations);
-
-    // 5. Recurring portable history (all three canonical families).
-    writeExportJsonl(RECURRING_PORTABLE_PATHS.schedules, snapshot.recurring.schedules, true);
-    writeExportJsonl(RECURRING_PORTABLE_PATHS.occurrences, snapshot.recurring.occurrences, true);
-    writeExportJsonl(
-      RECURRING_PORTABLE_PATHS.expiredRanges,
-      snapshot.recurring.expiredRanges,
-      true
-    );
-
-    // 6. Artifacts and streaming verified file-backed payloads.
-    writeExportJsonl('records/artifact-versions.jsonl', snapshot.artifactVersions);
-    for (const versionRecord of snapshot.artifactVersions) {
-      const { artifact } = versionRecord;
-      if (artifact.content.format === 'file') {
-        const payloadPath = artifactFilePayloadPath(workspaceRoot, artifact.id, artifact.version);
-        const destRel = posix.join(
-          'artifacts',
-          artifact.id,
-          'versions',
-          String(artifact.version),
-          'payload'
-        );
-        assertWorkspaceArchiveFilePath(destRel);
-        const destPath = join(exportRoot, ...destRel.split('/'));
-        ensureExportParent(destPath);
-        await verifyPrivateFileCopy(
-          payloadPath,
-          { byteLength: artifact.content.byteLength, contentDigest: artifact.contentDigest },
-          destPath
-        );
-        syncInstalledFile(destPath);
-      }
-    }
-
-    // 7. Knowledge Notebook pages, Sources, and verified raw originals (strict A5 fail-closed).
-    const knowledgeNotebookRevision = await exportWorkspaceKnowledgeIntoTreeAsync({
-      dataRoot,
-      workspaceId,
-      workspaceRoot,
-      exportRoot,
-      knowledgeHead: snapshot.knowledgeHead,
-      mounts: parsedWsConfig.workspace.knowledgeMounts ?? [],
-      ensureExportParent,
-      writeExportText,
-      writeExportJsonl,
-    });
-
-    // 8. Light Apps (metadata, snapshots, records, AND app-local audit_events).
-    const lightAppMetadata = lightApps.map((entry) => entry.app);
-    const lightAppSnapshots = lightApps.flatMap((entry) =>
-      entry.snapshots.map((snap) => ({ appId: entry.app.appId, ...snap }))
-    );
-    const lightAppRecords = lightApps.flatMap((entry) => entry.records);
-    const lightAppAuditEvents = lightApps.flatMap((entry) =>
-      entry.auditEvents.map((event) => ({ appId: entry.app.appId, ...event }))
-    );
-    writeExportJsonl('records/light-apps.jsonl', lightAppMetadata);
-    writeExportJsonl('records/light-app-snapshots.jsonl', lightAppSnapshots);
-    writeExportJsonl('records/light-app-records.jsonl', lightAppRecords);
-    writeExportJsonl('records/light-app-audit-events.jsonl', lightAppAuditEvents);
-
-    // 9. Vault metadata (never secret material) and remaining raw Workspace tables.
-    writeExportJsonl('records/vault-references.jsonl', snapshot.vaultReferences);
-    writeExportJsonl('records/vault-grants.jsonl', snapshot.vaultGrants);
-    for (const dump of snapshot.tables) {
-      if (dump.table === 'recurring_schedules' || dump.table === 'recurring_occurrences') continue;
-      writeExportJsonl(`records/tables/${dump.table}.jsonl`, dump.rows);
-    }
-
-    // 10. Measure every file on disk, compute requiredFeatures, write manifest LAST, sync, and verify.
+    // Measure every file on disk, compute requiredFeatures, write manifest LAST, sync, and verify.
     const writtenFiles = listRegularExportFilesSync(exportRoot).filter(
       (relPath) => relPath !== WORKSPACE_EXPORT_MANIFEST_FILE
     );
@@ -915,21 +1529,20 @@ async function publishWorkspaceExportAsync(input: {
       RECURRING_PORTABLE_FEATURE,
       ...THREAD_REQUIRED_FEATURES,
     ];
-    if (parsedWsConfig.workspace.policy?.mediation?.statements.length) {
+    if (plan.hasPolicyMediation) {
       requiredFeatures.push(WORKSPACE_RESOURCE_POLICY_FEATURE);
     }
-    if (lightApps.length > 0) {
+    if (plan.hasLightApps) {
       requiredFeatures.push('workspace.generative-kernel.v1');
     }
-    if (
-      snapshot.tables.some(
-        (dump) => dump.table === 'generative_presentations' && dump.rows.length > 0
-      )
-    ) {
+    if (plan.hasGenerativePresentations) {
       requiredFeatures.push('workspace.generative-ui.native-v1');
     }
-    if (hydratedObservations.length > 0) {
+    if (plan.hasObservations) {
       requiredFeatures.push('openkit.work-observations.v1');
+      if (plan.hasObservationTruncation) {
+        requiredFeatures.push(WORK_OBSERVATION_TRUNCATION_FEATURE);
+      }
     }
     const manifest: WorkspaceExportManifest = WorkspaceExportManifestSchema.parse({
       schemaVersion: 1,
@@ -945,16 +1558,25 @@ async function publishWorkspaceExportAsync(input: {
       requiredFeatures,
       extensions: {},
       sourceDeploymentId: marker.deploymentId,
-      ...(knowledgeNotebookRevision ? { knowledgeNotebookRevision } : {}),
+      ...(plan.knowledgeNotebookRevision
+        ? { knowledgeNotebookRevision: plan.knowledgeNotebookRevision }
+        : {}),
       workspaceId,
       exportCreatedAt: createdAt,
       exportFormatVersion: WORKSPACE_EXPORT_FORMAT_VERSION,
       contentInventory,
     });
-    atomicWrite(
-      join(exportRoot, WORKSPACE_EXPORT_MANIFEST_FILE),
-      `${JSON.stringify(manifest, null, 2)}\n`
-    );
+    const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+    const manifestByteLength = Buffer.byteLength(manifestText, 'utf8');
+    const actualWrittenTotal =
+      contentInventory.reduce((sum, entry) => sum + entry.bytes, 0) + manifestByteLength;
+    if (maxAllowedBytes !== undefined && actualWrittenTotal > maxAllowedBytes) {
+      throw new WorkerTaskError(
+        'storage_capacity_unavailable',
+        'Workspace export exceeded admitted destination capacity.'
+      );
+    }
+    atomicWrite(join(exportRoot, WORKSPACE_EXPORT_MANIFEST_FILE), manifestText);
     const orderedDirs = [...syncedDirs].sort(
       (a, b) => b.length - a.length || compareCodeUnits(a, b)
     );
@@ -969,6 +1591,7 @@ async function publishWorkspaceExportAsync(input: {
     });
     return {
       manifest: verified.manifest,
+      manifestByteLength: verified.manifestByteLength,
       fileCount: verified.checkedFiles.length,
       totalBytes: verified.totalBytes,
       checkedFiles: verified.checkedFiles,
@@ -1565,6 +2188,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           error instanceof Error ? error.message : 'Invalid Knowledge package format.'
         );
       }
+    }
+
+    case 'estimate-workspace-export': {
+      return estimateWorkspaceExportAsync(request);
     }
 
     case 'publish-workspace-export': {
