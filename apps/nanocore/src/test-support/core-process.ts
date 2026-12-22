@@ -1,0 +1,341 @@
+// openkit-test-platform: posix
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  cp,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** The parsed reply of one public operation. */
+export interface Reply {
+  readonly status: number;
+  // biome-ignore lint/suspicious/noExplicitAny: Each case asserts the fields that its promise names.
+  readonly body: any;
+  /** The exact bytes that the caller received, with the response headers in front. */
+  readonly raw: string;
+}
+
+/** The credential headers of one caller; Local mode needs none. */
+export type Caller = Readonly<Record<string, string>>;
+
+export type Core = Awaited<ReturnType<typeof startCore>>;
+
+/** One signed-in person of a seeded deployment. */
+export interface Person {
+  readonly userId: string;
+  readonly email: string;
+  /** The Web session of this person. */
+  readonly session: Caller;
+}
+
+export const WEB_ORIGIN = 'https://web.example.invalid';
+/** The sign-in password of every seeded person; a case can search for it where no secret may appear. */
+export const PASSWORD = 'correct-horse-battery-staple-7';
+
+const running = new Set<Core>();
+const roots = new Set<string>();
+
+/** Creates one private directory that `disposeCores` removes. */
+export async function fixtureRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'openkit-core-process-'));
+  roots.add(root);
+  return root;
+}
+
+/** Ends every process and removes every directory that this file started or created. */
+export async function disposeCores(): Promise<void> {
+  await Promise.all([...running].map((core) => core.kill()));
+  await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
+  roots.clear();
+}
+
+/** Copies one stopped Data Root, so that each case starts from the same retained state. */
+export async function copyRoot(dataRoot: string): Promise<string> {
+  const copy = join(await fixtureRoot(), 'data');
+  await cp(dataRoot, copy, {
+    recursive: true,
+    preserveTimestamps: true,
+    verbatimSymlinks: true,
+  });
+  return copy;
+}
+
+let layout: Promise<string> | null = null;
+
+/**
+ * Places the build that the Vitest setup compiled into the layout of a repository checkout.
+ *
+ * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
+ */
+function compiledCore(): Promise<string> {
+  layout ??= (async () => {
+    const repository = fileURLToPath(new URL('../../../..', import.meta.url));
+    const root = await mkdtemp(join(tmpdir(), 'openkit-core-layout-'));
+    const app = join(root, 'apps', 'nanocore');
+    const build = join(tmpdir(), 'nanocore-worker', 'dist');
+    for (const entry of await readdir(build, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const source = join(entry.parentPath, entry.name);
+      const target = join(app, 'dist', source.slice(build.length));
+      await mkdir(dirname(target), { recursive: true });
+      await link(source, target);
+    }
+    await writeFile(join(app, 'package.json'), '{"type":"module"}\n');
+    for (const name of ['node_modules', 'drizzle', 'data-templates'])
+      await symlink(join(repository, 'apps', 'nanocore', name), join(app, name), 'dir');
+    await symlink(join(repository, 'target'), join(root, 'target'), 'dir');
+    return app;
+  })();
+  return layout;
+}
+
+async function freePort(): Promise<number> {
+  const reservation = createServer();
+  await new Promise<void>((resolve, reject) => {
+    reservation.once('error', reject);
+    reservation.listen(0, '127.0.0.1', resolve);
+  });
+  const address = reservation.address();
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  if (!address || typeof address === 'string') throw new Error('No loopback port is available.');
+  return address.port;
+}
+
+/** Reads one response completely, including its headers, because either can disclose something. */
+async function readReply(response: Response): Promise<Reply> {
+  const text = Buffer.from(await response.arrayBuffer()).toString('latin1');
+  const headers = [...response.headers].map(([name, value]) => `${name}: ${value}`).join('\n');
+  let body: unknown = text;
+  try {
+    body = JSON.parse(Buffer.from(text, 'latin1').toString('utf8'));
+  } catch {
+    // A reply that is not JSON stays text.
+  }
+  return { status: response.status, body, raw: `${headers}\n\n${text}` };
+}
+
+/**
+ * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
+ *
+ * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
+ */
+export async function startCore(options: {
+  readonly dataRoot: string;
+  readonly mode?: 'local' | 'server';
+  readonly env?: Readonly<Record<string, string>>;
+}) {
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await compiledCore();
+  const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
+    cwd: app,
+    env: {
+      PATH: process.env.PATH,
+      TMPDIR: tmpdir(),
+      HOME: options.dataRoot,
+      OPENKIT_DATA_ROOT: options.dataRoot,
+      OPENKIT_CORE_MODE: options.mode ?? 'local',
+      OPENKIT_BIND_HOST: '127.0.0.1',
+      PORT: String(port),
+      ...(options.mode === 'server'
+        ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
+        : {}),
+      ...options.env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (chunk) => {
+      output += String(chunk);
+    });
+  let ended = false;
+  const exited = new Promise<number | null>((resolve) => {
+    child.once('close', (code) => {
+      ended = true;
+      resolve(code);
+    });
+    child.once('error', (error) => {
+      ended = true;
+      output += error.message;
+      resolve(null);
+    });
+  });
+  const end = async (signal: NodeJS.Signals): Promise<number | null> => {
+    if (!ended) child.kill(signal);
+    const overdue = setTimeout(() => child.kill('SIGKILL'), 10_000);
+    try {
+      return await exited;
+    } finally {
+      clearTimeout(overdue);
+      running.delete(core);
+    }
+  };
+  const send = (path: string, init: RequestInit = {}, caller: Caller = {}): Promise<Response> => {
+    const headers = new Headers(init.headers);
+    for (const [name, value] of Object.entries(caller)) headers.set(name, value);
+    return fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(30_000),
+      ...init,
+      headers,
+    });
+  };
+  const core = {
+    baseUrl,
+    dataRoot: options.dataRoot,
+    exited,
+    /** Everything that the process wrote to its standard output and error so far. */
+    output: () => output,
+    /** Sends one raw request; the caller reads the response. */
+    send,
+    /** Sends one raw request and reads the complete reply. */
+    request: async (path: string, init?: RequestInit, caller?: Caller): Promise<Reply> =>
+      readReply(await send(path, init, caller)),
+    /** Ends the process without any shutdown work, as a power loss or a crash does. */
+    kill: () => end('SIGKILL'),
+    /** Ends the process through its ordinary shutdown. */
+    stop: () => end('SIGTERM'),
+    /** Calls one public JSON operation; every call is a new request unless the case names one. */
+    call: async (
+      operation: string,
+      input: Readonly<Record<string, unknown>> = {},
+      caller?: Caller,
+      requestId: string = randomUUID()
+    ): Promise<Reply> =>
+      readReply(
+        await send(
+          `/api/app/operations/${operation}`,
+          {
+            headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+            body: JSON.stringify(input),
+          },
+          caller
+        )
+      ),
+  };
+  running.add(core);
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const healthy =
+      !ended &&
+      (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) }).then(
+        (response) => response.ok,
+        () => false
+      ));
+    if (healthy) return core;
+    if (ended || Date.now() > deadline) {
+      await core.kill();
+      throw new Error(`Core did not become healthy. ${output.slice(-4000)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** Requires one successful reply and returns its body. */
+export function ok(reply: Reply) {
+  if (reply.status < 200 || reply.status > 299)
+    throw new Error(`Unexpected refusal ${reply.status}: ${JSON.stringify(reply.body)}`);
+  return reply.body;
+}
+
+/** Signs in through the Web entry; a new person first signs up with the same credentials. */
+export async function openSession(
+  core: Core,
+  name: string,
+  entry: 'sign-up' | 'sign-in' = 'sign-in'
+): Promise<Person> {
+  const email = `${name}@example.invalid`;
+  const response = await core.send(`/api/auth/${entry}/email`, {
+    headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+    body: JSON.stringify({ email, password: PASSWORD, ...(entry === 'sign-up' ? { name } : {}) }),
+  });
+  if (!response.ok) throw new Error(`${entry} ${response.status}: ${await response.text()}`);
+  const cookie = response.headers
+    .getSetCookie()
+    .map((value) => value.split(';')[0])
+    .join('; ');
+  const { user } = (await response.json()) as { user: { id: string } };
+  return { userId: user.id, email, session: { cookie } };
+}
+
+/** Invites one signed-in person to a Workspace and accepts the invitation as that person. */
+export async function joinWorkspace(
+  core: Core,
+  workspaceId: string,
+  owner: Person,
+  invitee: Person
+): Promise<void> {
+  ok(
+    await core.call(
+      'workspace.invitation-create',
+      { workspaceId, inviteeEmail: invitee.email },
+      owner.session
+    )
+  );
+  const pending = ok(await core.call('workspace.my-invitation-list', {}, invitee.session));
+  const [invitation] = pending.items ?? pending.invitations;
+  ok(
+    await core.call(
+      'workspace.my-invitation-accept',
+      {
+        invitationId: invitation.id ?? invitation.invitationId,
+        expectedRevision: invitation.revision,
+      },
+      invitee.session
+    )
+  );
+}
+
+/**
+ * Prepares one stopped Server-mode deployment with an administrator, a Workspace owner, one member and one outsider.
+ *
+ * Everything goes through the public Web entry and public operations.
+ */
+export async function seedTeam() {
+  const dataRoot = join(await fixtureRoot(), 'data');
+  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(dataRoot, 'config', 'server.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      server: { cors: { origins: [WEB_ORIGIN] } },
+      auth: { signup: { enabled: true } },
+    })
+  );
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const emission = await readFile(
+    join(dataRoot, 'server', 'files', 'auth', 'bootstrap-token.txt'),
+    'utf8'
+  );
+  const setup = ok(
+    await core.call('bootstrap.consume', {
+      displayName: 'Administrator',
+      email: 'administrator@example.invalid',
+      ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+      password: PASSWORD,
+      token: /^Token: (\S+)$/m.exec(emission)?.[1],
+      tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    })
+  );
+  const administrator = await openSession(core, 'administrator');
+  const owner = await openSession(core, 'owner', 'sign-up');
+  const member = await openSession(core, 'member', 'sign-up');
+  const outsider = await openSession(core, 'outsider', 'sign-up');
+  const workspaceId = ok(await core.call('workspace.create', { name: 'Shared' }, owner.session))
+    .id as string;
+  await joinWorkspace(core, workspaceId, owner, member);
+  await core.stop();
+  return { dataRoot, workspaceId, setup, administrator, owner, member, outsider };
+}

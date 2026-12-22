@@ -1,0 +1,251 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createServer, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { type Core, ok, type Person } from './core-process.js';
+
+/** What the stand-in model answers to one inference request. */
+export type ModelReply =
+  | { readonly text: string }
+  | {
+      readonly toolCalls: readonly { readonly name: string; readonly arguments: unknown }[];
+    }
+  /** Sends the text and then keeps the answer open, so that the inference never ends by itself. */
+  | { readonly text: string; readonly hold: true }
+  /** Sends the text and then loses the connection before the answer is complete. */
+  | { readonly text: string; readonly drop: true }
+  /** Refuses the request with one HTTP status. */
+  | { readonly status: number; readonly message: string };
+
+/** One inference request exactly as the provider received it. */
+export interface ModelRequest {
+  readonly authorization: string | undefined;
+  // biome-ignore lint/suspicious/noExplicitAny: The provider wire is an external format.
+  readonly body: any;
+  readonly raw: string;
+}
+
+/**
+ * Runs an OpenAI-compatible model provider on loopback, so that a real Core completes real inference without a network.
+ *
+ * `answer` decides each reply and can be replaced between the steps of a case.
+ */
+export async function startModelProvider(
+  answer: (request: ModelRequest) => ModelReply = () => ({ text: 'Understood.' })
+) {
+  const requests: ModelRequest[] = [];
+  const held = new Set<ServerResponse>();
+  const provider = {
+    baseUrl: '',
+    requests,
+    answer,
+    /** The number of answers that Core still waits for. */
+    waiting: () => held.size,
+    close: async () => {
+      for (const response of held) response.destroy();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+  const server = createServer((request, response) => {
+    let raw = '';
+    request.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    request.on('end', () => {
+      const received = {
+        authorization: request.headers.authorization,
+        body: raw ? JSON.parse(raw) : null,
+        raw,
+      };
+      requests.push(received);
+      const reply = provider.answer(received);
+      const id = `chatcmpl-${randomUUID()}`;
+      const send = (delta: unknown, finish: string | null, usage?: unknown) =>
+        response.write(
+          `data: ${JSON.stringify({
+            id,
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: received.body?.model,
+            choices: [{ index: 0, delta, finish_reason: finish }],
+            ...(usage ? { usage } : {}),
+          })}\n\n`
+        );
+      const usage = { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 };
+      if ('status' in reply) {
+        response.writeHead(reply.status, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: reply.message } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      if ('toolCalls' in reply) {
+        send(
+          {
+            role: 'assistant',
+            tool_calls: reply.toolCalls.map((call, index) => ({
+              index,
+              id: `call_${randomUUID()}`,
+              type: 'function',
+              function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+            })),
+          },
+          null
+        );
+        send({}, 'tool_calls', usage);
+      } else {
+        send({ role: 'assistant', content: reply.text }, null);
+        if ('hold' in reply) {
+          held.add(response);
+          response.once('close', () => held.delete(response));
+          return;
+        }
+        if ('drop' in reply) {
+          setTimeout(() => response.destroy(), 50);
+          return;
+        }
+        send({}, 'stop', usage);
+      }
+      response.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('The model provider has no port.');
+  provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  return provider;
+}
+
+export type ModelProvider = Awaited<ReturnType<typeof startModelProvider>>;
+
+/**
+ * Makes the shipped `smart` logical model use this provider, through the authored configuration of a stopped Core.
+ *
+ * @param credential Authored provider fields that name a credential, when the case needs one.
+ */
+export async function useModelProvider(
+  dataRoot: string,
+  provider: ModelProvider,
+  credential: Readonly<Record<string, unknown>> = {}
+): Promise<void> {
+  await writeFile(
+    join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: 'provider_stand_in',
+      displayName: 'Stand-in model provider',
+      kind: 'local',
+      baseUrl: provider.baseUrl,
+      models: ['stand-in-model'],
+      defaultModel: 'stand-in-model',
+      modelMetadata: { 'stand-in-model': { limit: { context: 200_000 }, tool_call: true } },
+      readiness: { status: 'ready' },
+      ...credential,
+    })
+  );
+  const path = join(dataRoot, 'config', 'gateway.jsonc');
+  const gateway = JSON.parse(await readFile(path, 'utf8')) as {
+    logicalModels: { id: string }[];
+  };
+  gateway.logicalModels = gateway.logicalModels.map((model) =>
+    model.id === 'smart'
+      ? {
+          ...model,
+          contextManagement: [{ type: 'compaction', compactThreshold: 150_000 }],
+          routes: [
+            {
+              id: 'smart-stand-in',
+              providerProfileId: 'provider_stand_in',
+              providerModel: 'stand-in-model',
+            },
+          ],
+        }
+      : model
+  );
+  await writeFile(path, JSON.stringify(gateway));
+}
+
+/** Reads the result that Core returned to the model for its last tool call. */
+export function lastToolResult(request: ModelRequest): unknown {
+  const last = request.body?.messages?.at(-1);
+  if (last?.role !== 'tool') return undefined;
+  const text =
+    typeof last.content === 'string'
+      ? last.content
+      : last.content.map((part: { text?: string }) => part.text ?? '').join('');
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Has the model prepare the shipped conversation defaults as a Policy candidate, and changes nothing. */
+export async function proposeConversationDefaults(
+  core: Core,
+  provider: ModelProvider,
+  administrator: Person
+) {
+  const before = provider.answer;
+  // biome-ignore lint/suspicious/noExplicitAny: The candidate is passed back unread.
+  let proposal: any;
+  provider.answer = (request) => {
+    // biome-ignore lint/suspicious/noExplicitAny: The tool result is read by its documented members.
+    const result = lastToolResult(request) as any;
+    if (!result)
+      return {
+        toolCalls: [
+          {
+            name: 'administration_configuration_read',
+            arguments: { targetFamily: 'policy', targetId: 'server' },
+          },
+        ],
+      };
+    if (result.candidate) {
+      proposal = result;
+      return { text: 'The candidate is ready for review.' };
+    }
+    return {
+      toolCalls: [
+        {
+          name: 'administration_configuration_propose',
+          arguments: {
+            targetFamily: 'policy',
+            targetId: 'server',
+            expectedRevision: result.expectedRevision,
+            changes: { proposed: result.configuration, rationale: 'Admit Assistant replies.' },
+          },
+        },
+      ],
+    };
+  };
+  try {
+    ok(
+      await core.call(
+        'administration.conversation-submit',
+        { input: 'Prepare the conversation defaults.' },
+        administrator.session
+      )
+    );
+  } finally {
+    provider.answer = before;
+  }
+  if (!proposal) throw new Error('The administration conversation prepared no candidate.');
+  return {
+    candidate: proposal.candidate,
+    confirmation: proposal.confirmation,
+  } as Readonly<Record<string, unknown>>;
+}
+
+/** Lets the Assistant answer in conversations: the administrator reviews and applies the shipped defaults. */
+export async function admitConversations(
+  core: Core,
+  provider: ModelProvider,
+  administrator: Person
+): Promise<void> {
+  const proposal = await proposeConversationDefaults(core, provider, administrator);
+  ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+}

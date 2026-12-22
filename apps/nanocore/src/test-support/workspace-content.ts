@@ -1,0 +1,197 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { type Caller, type Core, ok, type Person, type Reply } from './core-process.js';
+
+/** One way in which a person reads one piece of accepted content back. */
+export interface ContentRead {
+  /** What the content is to its author. */
+  readonly name: string;
+  readonly operation: string;
+  readonly input: Readonly<Record<string, unknown>>;
+  /** Text that only this content contains. */
+  readonly marker: string;
+}
+
+/** Computes the digest form that the public file and Material operations take. */
+export function contentDigest(content: string | Uint8Array): string {
+  return `sha256:${createHash('sha256').update(content).digest('hex')}`;
+}
+
+/** Imports one text file into a Workspace through the public file entry. */
+export async function importFile(
+  core: Core,
+  workspaceId: string,
+  file: { readonly title: string; readonly bytes: string },
+  caller: Caller,
+  requestId: string = randomUUID()
+): Promise<Reply> {
+  return core.request(
+    `/api/app/operations/artifact.import?${new URLSearchParams({
+      workspaceId,
+      title: file.title,
+      mediaType: 'text/plain',
+      contentDigest: contentDigest(file.bytes),
+      byteLength: String(Buffer.byteLength(file.bytes)),
+    })}`,
+    {
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-openkit-request-id': requestId,
+      },
+      body: file.bytes,
+    },
+    caller
+  );
+}
+
+/** Downloads one stored file version as its exact bytes. */
+export async function downloadFile(
+  core: Core,
+  file: {
+    readonly workspaceId: string;
+    readonly artifactId: string;
+    readonly artifactVersion: number;
+  },
+  caller: Caller
+): Promise<Reply> {
+  return core.request(
+    `/api/app/operations/artifact.download?${new URLSearchParams({
+      workspaceId: file.workspaceId,
+      artifactId: file.artifactId,
+      artifactVersion: String(file.artifactVersion),
+    })}`,
+    { method: 'GET' },
+    caller
+  );
+}
+
+/** Writes one complete Knowledge or Memory page with one body. */
+export function page(
+  title: string,
+  body: string,
+  owner:
+    | { readonly kind: 'workspace'; readonly workspaceId: string }
+    | { readonly kind: 'user'; readonly userId: string }
+): string {
+  const authored = '2026-12-01T00:00:00.000Z';
+  return [
+    '---',
+    'type: "KnowledgePage"',
+    `title: ${JSON.stringify(title)}`,
+    'schema_version: "openkit-scope-knowledge-schema-v1"',
+    'openkit_status: "active"',
+    'status: "stable"',
+    `scope: ${JSON.stringify(owner)}`,
+    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'source_refs: []',
+    'review_state: "user-authored"',
+    'sensitivity: "normal"',
+    'freshness: "current"',
+    `created_at: "${authored}"`,
+    `updated_at: "${authored}"`,
+    '---',
+    body,
+    '',
+  ].join('\n');
+}
+
+/**
+ * Creates one piece of every kind of Workspace content through its public operation.
+ *
+ * @returns How each piece is read back, in the order of acceptance.
+ */
+export async function writeWorkspaceContent(
+  core: Core,
+  workspaceId: string,
+  author: Person
+): Promise<readonly ContentRead[]> {
+  const workspace = { workspaceId };
+  const call = async (operation: string, input: Readonly<Record<string, unknown>>) =>
+    ok(await core.call(operation, { ...workspace, ...input }, author.session));
+  const reads: ContentRead[] = [];
+  const read = (name: string, operation: string, input: object, marker: string) =>
+    reads.push({ name, operation, input: { ...workspace, ...input }, marker });
+
+  const thread = await call('thread.create', {
+    name: 'Shared launch heron',
+    visibility: 'workspace',
+  });
+  read('a shared Thread', 'thread.read', { threadId: thread.id }, 'Shared launch heron');
+
+  const material = await call('material.create', {
+    title: 'Launch notes',
+    kind: 'markdown',
+    sensitivity: 'internal',
+  });
+  const revision = await call('material.revision-save', {
+    materialId: material.materialId,
+    expectedRevisionId: null,
+    content: 'Material ibis',
+    contentDigest: contentDigest('Material ibis'),
+  });
+  read(
+    'a Material revision',
+    'material.revision-read',
+    { materialId: material.materialId, revisionId: revision.revisionId },
+    'Material ibis'
+  );
+
+  const source = await call('knowledge.source.register', {
+    kind: 'document',
+    title: 'Interview kestrel',
+    content: 'The interview text.',
+  });
+  read(
+    'a Knowledge source',
+    'knowledge.source.read',
+    { sourceId: source.source.id },
+    'Interview kestrel'
+  );
+
+  const notebook = await call('knowledge.notebook.list', {});
+  await call('knowledge.notebook.create', {
+    baseRevision: notebook.notebookRevision,
+    path: 'launch.md',
+    summary: 'Record the launch decision',
+    content: page('Launch', 'Page lapwing', { kind: 'workspace', workspaceId }),
+  });
+  read('a Knowledge page', 'knowledge.notebook.list', {}, 'Page lapwing');
+
+  const app = await call('kernel.apps.create', {
+    format: 'openkit.light-app',
+    schemaVersion: 1,
+    title: 'Contacts',
+    purpose: 'Keep the launch contacts.',
+    collections: [
+      {
+        name: 'contacts',
+        type: 'base',
+        description: 'Contacts.',
+        fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+        indexes: [],
+      },
+    ],
+  });
+  await call('kernel.records.create', {
+    appId: app.appId,
+    collection: 'contacts',
+    schemaRevision: 1,
+    data: { note: 'Record merlin' },
+  });
+  read(
+    'a Light App record',
+    'kernel.records.list',
+    { appId: app.appId, collection: 'contacts', schemaRevision: 1 },
+    'Record merlin'
+  );
+
+  const file = ok(
+    await importFile(
+      core,
+      workspaceId,
+      { title: 'File nightjar', bytes: 'Bytes osprey' },
+      author.session
+    )
+  );
+  read('an imported file', 'artifact.read', { artifactId: file.artifactId }, 'File nightjar');
+  return reads;
+}
