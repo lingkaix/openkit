@@ -5,11 +5,18 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { ContentMount, ContentOwner } from './content-body.js';
+import type { ContentOwner } from './content-body.js';
+
+/** Mount descriptor accepted by immutable content readers (backend-evidence or knowledge-content). */
+export interface ImmutableContentMount {
+  readonly root: string;
+  readonly knowledgeBaseId: string | null;
+  readonly mount: string;
+}
 
 /** Reads exact immutable bytes through one trusted product mount and owner binding. */
 export function readImmutableContentBytes(
-  mount: ContentMount,
+  mount: ImmutableContentMount,
   owner: ContentOwner,
   content: { readonly reference: unknown; readonly byteLength: number },
   requiredByteCap: number
@@ -54,7 +61,7 @@ export function readImmutableContentBytes(
 
 /** Reads exact immutable bytes off-loop with whole-file EOF, stat, named-identity, and incremental SHA-256 verification. */
 export async function readImmutableContentBytesAsync(
-  mount: ContentMount,
+  mount: ImmutableContentMount,
   owner: ContentOwner,
   content: { readonly reference: unknown; readonly byteLength: number },
   requiredByteCap: number,

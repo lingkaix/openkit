@@ -22,21 +22,17 @@ import {
   type ScopeAdmissionFailure,
   scopeAdmissionFailures,
 } from '../bootstrap/readiness.js';
-import {
-  getWorkspaceProductReadHandle,
-  openControlStoreProductReadHandle,
-  readProductSelector,
-} from '../storage/control-store-product-records.js';
 import { openCoreReadDb } from '../storage/db.js';
 import { workspaceDbPath, workspaceProductStatus } from '../storage/fs-layout.js';
-import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import {
   listDirectoryNames,
   type NativeProductScope,
   nativeProductScope,
+  openScopedProductReader,
   readCanonicalTextFile,
   readNativeProduct,
   readNativeProductPages,
+  readNativeProductSelector,
   readNativeThreadTurnPages,
   readNativeTurnHistorySteps,
   refuseWorkspaceIdentityConflicts,
@@ -116,7 +112,7 @@ export function validateBorrowedNativeProductScope(
     throw createRecoveryRequiredError();
   }
   // The physical owner admitted the scope and retains its connection and transaction.
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   reader.close();
   return scope;
 }
@@ -145,14 +141,7 @@ export function readNativeWorkspaceMetadata(
     throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
   }
   const scope = context.resolveWorkspaceScope(workspaceId);
-  const native = readNativeProduct(
-    scope,
-    'workspace',
-    workspaceId,
-    scope.sqlite
-      ? undefined
-      : getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId })
-  );
+  const native = readNativeProduct(scope, 'workspace', workspaceId);
   if (!native) throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
   const system = WorkspaceSystemRecordSchema.parse(native.record);
   const config = WorkspaceConfigSchema.parse(
@@ -213,14 +202,7 @@ export function readNativeThreadRecord(
   let thread: Thread | undefined;
   try {
     const scope = context.resolveWorkspaceScope(workspaceId);
-    thread = readNativeProduct(
-      scope,
-      'thread',
-      threadId,
-      scope.sqlite
-        ? undefined
-        : getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId })
-    )?.record as Thread | undefined;
+    thread = readNativeProduct(scope, 'thread', threadId)?.record as Thread | undefined;
   } catch (error) {
     if (
       !lstatSync(join(context.dataRoot, 'workspaces', workspaceId), {
@@ -255,11 +237,14 @@ export function* getNativeTurnSteps(
   context.assertWorkspaceAdmitted(workspaceId);
   const owner = { kind: 'workspace', workspaceId } as const;
   const scope = context.resolveWorkspaceScope(workspaceId);
-  // Borrow only the existing connection; every native snapshot and immutable proof still ends normally.
-  const readScope = !scope.sqlite
-    ? { ...scope, sqlite: getWorkspaceProductReadHandle(scope.path, owner).sqlite }
-    : scope;
-  const turn = (yield* readNativeTurnHistorySteps(readScope, turnId))?.turn;
+  const ownedReader = scope.sqlite ? undefined : openScopedProductReader(scope.path, owner);
+  const readScope = ownedReader ? { ...scope, sqlite: ownedReader.sqlite } : scope;
+  let turn: Turn | undefined;
+  try {
+    turn = (yield* readNativeTurnHistorySteps(readScope, turnId))?.turn;
+  } finally {
+    ownedReader?.close();
+  }
   if (
     !turn ||
     turn.owner.kind !== 'workspace' ||
@@ -281,7 +266,7 @@ export function* findNativeProductOwnerSteps(
   id: string,
   excludedWorkspaceId?: string,
   creatingWorkspaceId?: string,
-  server?: ReturnType<typeof readProductSelector>
+  server?: ReturnType<typeof readNativeProductSelector>
 ): Generator<
   void,
   { owner: WorkOwner; threadId: string | null; turnId?: string } | undefined,
@@ -303,12 +288,12 @@ export function* findNativeProductOwnerSteps(
   for (const owner of owners) {
     const root = join(context.dataRoot, 'workspaces', owner.workspaceId);
     const path = workspaceDbPath(context.dataRoot, owner.workspaceId);
-    let reader: ReturnType<typeof getWorkspaceProductReadHandle>;
+    let reader: ReturnType<typeof openScopedProductReader> | undefined;
     try {
       assertCanonicalDirectory(root);
       assertCanonicalDirectory(dirname(path));
       assertCanonicalRegularFile(path);
-      reader = getWorkspaceProductReadHandle(
+      reader = openScopedProductReader(
         path,
         owner,
         context.borrowedProductScope && isDeepStrictEqual(owner, context.borrowedProductScope.owner)
@@ -319,7 +304,7 @@ export function* findNativeProductOwnerSteps(
         throw new Error('The native Workspace identity is unavailable.');
       }
     } catch {
-      closeWorkspaceProductReadHandles(path);
+      reader?.close();
       refuseScope(context.dataRoot, {
         scope: 'workspace',
         id: owner.workspaceId,
@@ -329,12 +314,11 @@ export function* findNativeProductOwnerSteps(
       continue;
     }
     try {
-      let selector: ReturnType<typeof readProductSelector>;
+      let selector: ReturnType<typeof readNativeProductSelector>;
       try {
-        selector = readProductSelector(reader.sqlite, kind, id);
+        selector = readNativeProductSelector(reader.sqlite, kind, id);
       } catch (error) {
         if (!creatingWorkspaceId) throw error;
-        closeWorkspaceProductReadHandles(path);
         refuseScope(context.dataRoot, {
           scope: 'workspace',
           id: owner.workspaceId,
@@ -357,11 +341,8 @@ export function* findNativeProductOwnerSteps(
         }
         result = { owner, ...selector };
       }
-    } catch (error) {
-      closeWorkspaceProductReadHandles(path);
-      throw error;
     } finally {
-      if (reader.sqlite === context.borrowedProductScope?.sqlite) reader.close();
+      reader.close();
     }
     yield;
   }
@@ -464,16 +445,21 @@ export function createNativeProductReads(
   const listKnowledgeSources = (workspaceId: string): KnowledgeSource[] => {
     getWorkspace(workspaceId);
     const scope = resolveWorkspaceScope(workspaceId);
-    const sqlite =
-      scope.sqlite ??
-      getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId }).sqlite;
-    return options.readWorkspaceKnowledgeSources({
-      dataRoot,
-      workspaceId,
-      workspaceRoot: join(dataRoot, 'workspaces', workspaceId),
-      scope,
-      sqlite,
-    });
+    const ownedReader = scope.sqlite
+      ? undefined
+      : openScopedProductReader(scope.path, { kind: 'workspace', workspaceId });
+    const sqlite = scope.sqlite ?? ownedReader!.sqlite;
+    try {
+      return options.readWorkspaceKnowledgeSources({
+        dataRoot,
+        workspaceId,
+        workspaceRoot: join(dataRoot, 'workspaces', workspaceId),
+        scope,
+        sqlite,
+      });
+    } finally {
+      ownedReader?.close();
+    }
   };
 
   const getKnowledgeSource = (workspaceId: string, sourceId: string): KnowledgeSource => {

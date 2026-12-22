@@ -295,7 +295,6 @@ storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | T
 storage/nanohost-desired-objects-native.ts 9cfcd3785178edf5 | Desired object storage reports a typed host protocol refusal.
 storage/nanohost-transport-owner.ts 48d2c11a1efd0053 | A stale host sequence maps to the transport refusal code.
 storage/workspace-backup-bundle.ts 99eaaefba2bf551b | Bundle creation translates file admission errors into backup failure categories.
-storage/workspace-file-records.ts b1fee17e4fd3932a d7c35e9e075298c5 | Workspace file reads translate inconsistent history into the timeline refusal.
 storage/workspace-file-records.ts 87c1851d1b8a4b0c | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.
 storage/workspace-file-records.ts 047414c2ad36b816 | File publication unwraps the canonical publication error to its original failure.
 storage/workspace-file-records.ts cc174cad567efbbb cc174cad567efbbb | The snapshot error constructor already accepts the original failure directly.

@@ -15,10 +15,7 @@ import type Database from 'better-sqlite3';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import {
-  assertControlProductWriter,
-  ControlProductPreconditionError,
-} from './control-product-writer.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   type DesiredAuthoritativeReadyContext,
   type DesiredBoundObligation,
@@ -1416,6 +1413,12 @@ export function readHostNativeHandoffOutboxRow<
 }
 
 /** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
+function assertDesiredObjectsWriteTransaction(sqlite: Database.Database): void {
+  if (!sqlite.inTransaction || sqlite.readonly) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+}
+
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput,
@@ -1424,7 +1427,7 @@ export function applyNanoHostDesiredObjectsMutation(
   observedAt: string,
   closingAttemptId: string | null = null
 ): ControlNanoHostDesiredObjectsResult {
-  assertControlProductWriter(sqlite);
+  assertDesiredObjectsWriteTransaction(sqlite);
   return withExactRowRefusal(() =>
     applyNanoHostDesiredObjectsMutationInner(
       sqlite,
@@ -1856,10 +1859,7 @@ export function reconcileNativeHandoffOutboxInTx(
   readonly revision: number;
   readonly record: StoredNanoHostDesiredObject;
 } | null {
-  assertControlProductWriter(sqlite);
-  if (!sqlite.inTransaction) {
-    throw new ControlProductPreconditionError();
-  }
+  assertDesiredObjectsWriteTransaction(sqlite);
   return withExactRowRefusal(() =>
     reconcileNativeHandoffOutboxInner(sqlite, rawInput, obligationHooks)
   );

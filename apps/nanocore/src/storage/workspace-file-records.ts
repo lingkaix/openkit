@@ -1,24 +1,20 @@
-import { performance } from 'node:perf_hooks';
-import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
 import {
+  KnowledgeManagerDraftedProposalSchema,
   KnowledgeProposalPageIdSchema,
   type KnowledgeProposalReview,
+  KnowledgeProposalReviewSchema,
   KnowledgeSourceSchema,
+  validKnowledgeProposalShape,
 } from '@openkit/protocol/retained';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
-import { OperationError } from '../operation-error-core.js';
-import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
 import { assertImmutableItemAttribution } from './control-store-input.js';
-import { readActiveThreadTurnSnapshot } from './control-store-product-records.js';
 import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
-import { reserveMainScopeReadAcquisition } from './main-read-handles.js';
 import {
   type CurrentThreadItems,
   readCurrentThreadItemPositions,
   readLastTurnEventTime,
   readNavigationMessageItemIds,
   readPendingItemAssociations,
-  readThreadNavigationPositions,
   readThreadTurnRanks,
 } from './thread-dashboard-records.js';
 import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
@@ -36,10 +32,11 @@ import {
   measureCanonicalFile,
   publishCanonicalPath,
   readCanonicalFile,
-  readCanonicalPathIdentity,
   readCanonicalTextFile,
   removePrivateTreeSync,
   removeUnkeptCanonicalDirectories as removeStaleDirectories,
+  STORAGE_LIMITS,
+  type StorageContent,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
   throwCanonicalLinkError,
@@ -65,25 +62,9 @@ import {
   readWorkspaceNotebookSelection,
   type WorkspaceNotebookSelection,
 } from '../knowledge/notebook-workspace-selection.js';
-import { readControlKnowledgeProposal } from './control-store-knowledge-heads.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
-import {
-  KnowledgeProposalRecordSchema,
-  KnowledgeProposalReviewFileSchema,
-  KnowledgeProposalReviewRecordSchema,
-  knowledgeProposalId,
-  retainedProposal,
-  serializeKnowledgeProposalRecord,
-} from './knowledge-proposal-codecs.js';
 
 export { syncCanonicalDirectoryAsync } from '@openkit/storage';
-export {
-  ActorRefReaderSchema,
-  KnowledgeProposalRecordSchema,
-  KnowledgeProposalReviewFileSchema,
-  KnowledgeProposalReviewRecordSchema,
-  serializeKnowledgeProposalRecord,
-} from './knowledge-proposal-codecs.js';
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -104,6 +85,7 @@ import {
 import { lstat as lstatAsync, readFile as readFileAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import type {
   AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord,
   KnowledgeManagerDraftProposalResponse,
@@ -115,15 +97,21 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import {
+  ActorRefSchema,
   type ArtifactSchema,
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
   compareCodeUnits,
+  deriveEntityId,
+  entityIdPattern,
   type ItemSchema,
   ItemTypeSchema,
   isRecoveryRewritableTurnStatus,
   isSealedTurnTerminal,
+  KnowledgeBaseIdSchema,
+  KnowledgeContentReferenceSchema,
   KnowledgeNotebookPageSchema,
+  type KnowledgeOwnerScope,
   LaunchIdSchema,
   PermissionDecisionIdSchema,
   PolicyDecisionV1Schema,
@@ -144,11 +132,12 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type CaptureCoverageBinding,
   CaptureCoverageBindingSchema,
 } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
 import { z } from 'zod';
 import { evaluateThreadVisibility } from '../auth/policy-port.js';
@@ -163,36 +152,18 @@ import {
 } from '../knowledge/okf.js';
 import { decodeSourcePointer, readSourcePointers } from '../knowledge/source-pointers.js';
 import {
-  publishWorkspaceArtifactVersion,
   readArtifactVersionRecord,
   stageArtifactVersionRecord,
 } from './artifacts/artifact-version-records.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import { reserveCanonicalFileWrite, writeFileAtomic } from './canonical-write-capacity.js';
-import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
-  type ControlProductContentMount,
-  type ControlProductKind,
-  type ControlProductOwner,
-  type ControlProductSnapshot,
-  type ControlStoreProductReadHandle,
-  type ControlThreadTurnSnapshot,
-  getWorkspaceProductReadHandle,
-  openControlStoreProductReadHandle,
-  readArtifactVersionCommits,
-  readItemLineage,
-  readThreadAdmissionHead,
-  readThreadCatchUpPosition,
-  readThreadItemPosition,
-  readThreadTurnSnapshot,
-  readThreadTurnWindow,
-  readTurnItemHead,
-  readTurnItemPositions,
-  type ThreadItemPosition,
-  type ThreadTurnWindow,
-} from './control-store-product-records.js';
-import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
+  type ContentBody,
+  ContentBodySchema,
+  type ContentMount,
+  type ContentOwner,
+} from './content-body.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { WorkspaceDb } from './db.js';
 import {
   assertWorkspaceWorkOwner,
@@ -206,9 +177,10 @@ import {
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
 import {
-  closeWorkspaceProductReadHandles,
-  hasActiveWorkspaceMainReadHandle,
-} from './main-read-handles.js';
+  NATIVE_THREAD_LOGIN_FEATURE,
+  NativeThreadRequiredFeaturesSchema,
+  StoredNativeThreadSnapshotV1Schema,
+} from './native-thread-login.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredArtifactSnapshotV1Schema,
@@ -220,11 +192,875 @@ import {
 } from './retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import {
+  projectTurnStatus,
   StoredArtifactV1Schema,
+  StoredTurnRowV1Schema,
   StoredTurnV1Schema,
+  StoredWorkOwnerV1Schema,
   StoredWorkspaceV1Schema,
+  type TurnState,
+  TurnStateSchema,
 } from './retained-work-metadata-v1.js';
 import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
+
+const PRODUCT_PAGE_ROWS = 200;
+const PRODUCT_METADATA_BYTES = 1_048_576;
+
+function productPreconditionError(): Error {
+  return new ControlStoreWorkerError('precondition', 'not-committed');
+}
+
+/** Retained attribution is descriptive; all actor branches and accountability fields remain closed. */
+export const ActorRefReaderSchema = z.union(ActorRefSchema.options.map((schema) => schema.strip()));
+
+const { status: _proposalStatus, ...knowledgeProposalRecordShape } =
+  KnowledgeManagerDraftedProposalSchema.shape;
+/** Retained immutable Proposal core, excluding mutable Review state. */
+export const KnowledgeProposalRecordSchema = z
+  .object(knowledgeProposalRecordShape)
+  .extend({
+    id: z.string().regex(/^kp_[a-f0-9]{64}$/),
+    producer: ActorRefReaderSchema,
+  })
+  .strip()
+  .refine(
+    validKnowledgeProposalShape,
+    'Knowledge Proposal must contain exactly one complete candidate shape.'
+  );
+
+/** Hidden original-byte binding shared by the parser and canonical serializer. */
+const retainedProposal = Symbol('retainedKnowledgeProposal');
+
+/** Serializes one immutable Knowledge Proposal owner without review state. */
+export function serializeKnowledgeProposalRecord(
+  proposal:
+    | z.infer<typeof KnowledgeProposalRecordSchema>
+    | Omit<z.infer<typeof KnowledgeProposalRecordSchema>, 'workspaceId'>
+): string {
+  const retained = (
+    proposal as z.infer<typeof KnowledgeProposalRecordSchema> & {
+      [retainedProposal]?: {
+        bytes: string;
+        core: z.infer<typeof KnowledgeProposalRecordSchema>;
+      };
+    }
+  )[retainedProposal];
+  if (
+    retained &&
+    'workspaceId' in proposal &&
+    isDeepStrictEqual(retained.core, KnowledgeProposalRecordSchema.parse(proposal))
+  ) {
+    return retained.bytes;
+  }
+  return [
+    '---',
+    'type: "proposal"',
+    'operation: "notebook-change"',
+    `owner_scope: ${JSON.stringify(proposal.ownerScope)}`,
+    `base_revision: ${JSON.stringify(proposal.baseRevision)}`,
+    `candidate_revision: ${JSON.stringify(proposal.candidateRevision)}`,
+    ...(proposal.changes
+      ? [
+          `changes: ${JSON.stringify(proposal.changes.map(({ path, content }) => ({ path, removed: content === null })))}`,
+        ]
+      : [`knowledge_page_id: ${JSON.stringify(proposal.knowledgePageId)}`]),
+    `content_digest: ${JSON.stringify(proposal.contentDigest)}`,
+    `source_references: ${JSON.stringify(proposal.sourceReferences)}`,
+    `rationale: ${JSON.stringify(proposal.rationale)}`,
+    ...(proposal.confidence === undefined
+      ? []
+      : [`confidence: ${JSON.stringify(proposal.confidence)}`]),
+    'review_required: true',
+    `producer: ${JSON.stringify(proposal.producer)}`,
+    `created_at: ${JSON.stringify(proposal.createdAt)}`,
+    '---',
+    proposal.rationale,
+  ].join('\n');
+}
+
+function knowledgeProposalId(ownerScope: KnowledgeOwnerScope, requestId: string): string {
+  return `kp_${sha256CanonicalJson({ ownerScope, requestId })}`;
+}
+
+/** Existing ordered Review codecs, below file and SQL selection consumers. */
+export const KnowledgeProposalReviewRecordSchema = KnowledgeProposalReviewSchema.safeExtend({
+  reviewId: z.string().regex(entityIdPattern('kr')),
+  actor: z.union(ActorRefSchema.options.map((schema) => schema.strip())),
+})
+  .strip()
+  .superRefine((review, context) => {
+    const accepted = review.decision === 'accepted';
+    if (
+      accepted
+        ? !review.changedPageIds && review.targetAbsentAtDecision === null
+        : review.targetAbsentAtDecision !== null
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Only an accepted review may record target absence.',
+        path: ['targetAbsentAtDecision'],
+      });
+    }
+  });
+
+/** Retained Review reader validates ordered decision core and identities without descriptive annotations. */
+export const KnowledgeProposalReviewFileSchema = z
+  .object({
+    proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
+    ownerScope: z.object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }).strict(),
+    decisions: z.array(KnowledgeProposalReviewRecordSchema).min(1),
+  })
+  .strip()
+  .superRefine((file, context) => {
+    const requestIds = new Set<string>();
+    const reviewIds = new Set<string>();
+    let terminal = false;
+
+    for (const [index, review] of file.decisions.entries()) {
+      const expectedReviewId = deriveEntityId('kr', {
+        ownerScope: file.ownerScope,
+        proposalId: file.proposalId,
+        requestId: review.requestId,
+      });
+      if (
+        review.proposalId !== file.proposalId ||
+        review.workspaceId !== file.ownerScope.workspaceId ||
+        !isDeepStrictEqual(review.ownerScope, file.ownerScope) ||
+        review.reviewId !== expectedReviewId ||
+        requestIds.has(review.requestId) ||
+        reviewIds.has(review.reviewId) ||
+        terminal
+      ) {
+        context.addIssue({
+          code: 'custom',
+          message: 'Knowledge Proposal review history is not append-only canonical history.',
+          path: ['decisions', index],
+        });
+      }
+      requestIds.add(review.requestId);
+      reviewIds.add(review.reviewId);
+      terminal ||= review.decision === 'accepted' || review.decision === 'rejected';
+    }
+  });
+
+const controlKnowledgeContentSchema = z.object({
+  reference: KnowledgeContentReferenceSchema,
+  byteLength: z.number().int().nonnegative().max(STORAGE_LIMITS.contentBytes),
+  mediaType: z.string().min(1),
+});
+
+const controlProposalRowSchema = z.object({
+  workspaceId: WorkspaceIdSchema,
+  knowledgeBaseId: KnowledgeBaseIdSchema,
+  proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
+  baseRevision: z.string().min(1),
+  candidateRevision: z.string().min(1),
+  contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  documentContent: controlKnowledgeContentSchema,
+  target: z
+    .object({
+      knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
+      changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
+    })
+    .refine(
+      (target) => (target.knowledgePageId !== undefined) !== (target.changedPageIds !== undefined),
+      'Knowledge Proposal must identify one complete candidate.'
+    )
+    .transform((target) =>
+      target.knowledgePageId !== undefined
+        ? { knowledgePageId: target.knowledgePageId }
+        : { changedPageIds: target.changedPageIds! }
+    ),
+  requiredFeatures: z.array(z.never()),
+});
+
+function readControlKnowledgeProposalRow(
+  db: Pick<WorkspaceDb, 'scope' | 'sqlite' | 'workspaceId'>,
+  proposalId: string
+): {
+  readonly proposal: Omit<z.infer<typeof controlProposalRowSchema>, 'requiredFeatures'> & {
+    readonly documentContent: StorageContent;
+  };
+  readonly reviews: z.infer<typeof KnowledgeProposalReviewRecordSchema>[];
+} | null {
+  WorkspaceIdSchema.parse(db.workspaceId);
+  if (db.scope !== 'workspace') {
+    throw new TypeError('Knowledge Proposal requires a Workspace owner.');
+  }
+  const row = db.sqlite
+    .prepare(
+      'SELECT workspace_id, knowledge_base_id, proposal_id, record_json, reviews_json FROM knowledge_notebook_proposals WHERE proposal_id = ?'
+    )
+    .get(proposalId) as
+    | {
+        workspace_id: string;
+        knowledge_base_id: string;
+        proposal_id: string;
+        record_json: string;
+        reviews_json: string;
+      }
+    | undefined;
+  if (!row) return null;
+  const parsed = readRetainedV1(JSON.parse(row.record_json), (value) =>
+    controlProposalRowSchema.parse(value)
+  );
+  const { requiredFeatures: _rf, ...proposal } = parsed;
+  const { reference } = proposal.documentContent;
+  if (
+    reference.knowledgeBaseId !== proposal.knowledgeBaseId ||
+    reference.locator.ownerScope.kind !== 'workspace' ||
+    reference.locator.ownerScope.workspaceId !== proposal.workspaceId ||
+    reference.range !== null ||
+    reference.availability !== 'available' ||
+    !reference.locator.path.endsWith(`sha256/${reference.contentDigest.slice(7)}`) ||
+    row.workspace_id !== db.workspaceId ||
+    proposal.workspaceId !== db.workspaceId ||
+    row.knowledge_base_id !== proposal.knowledgeBaseId ||
+    row.proposal_id !== proposalId ||
+    proposal.proposalId !== proposalId
+  ) {
+    throw new TypeError('Knowledge Proposal has inconsistent physical ownership.');
+  }
+  const rawReviews: unknown = JSON.parse(row.reviews_json);
+  if (!Array.isArray(rawReviews)) throw new TypeError('Knowledge Review history is not an array.');
+  const decisions = rawReviews.map((record) =>
+    readRetainedV1(record, (value) => {
+      z.array(z.never()).parse((value as { requiredFeatures?: unknown }).requiredFeatures);
+      return value;
+    })
+  );
+  if (decisions.length === 0) return { proposal, reviews: [] };
+  const { decisions: reviews } = KnowledgeProposalReviewFileSchema.parse({
+    ownerScope: { kind: 'workspace', workspaceId: proposal.workspaceId },
+    proposalId: proposal.proposalId,
+    decisions,
+  });
+  for (const review of reviews) {
+    const targetMatches =
+      'knowledgePageId' in proposal.target
+        ? review.knowledgePageId === proposal.target.knowledgePageId &&
+          review.changedPageIds === undefined
+        : review.knowledgePageId === undefined &&
+          JSON.stringify(review.changedPageIds) === JSON.stringify(proposal.target.changedPageIds);
+    if (
+      review.ownerScope.kind !== 'workspace' ||
+      review.ownerScope.workspaceId !== proposal.workspaceId ||
+      review.baseRevision !== proposal.baseRevision ||
+      review.candidateRevision !== proposal.candidateRevision ||
+      review.contentDigest !== proposal.contentDigest ||
+      review.proposalDigest !== proposal.documentContent.reference.contentDigest ||
+      !targetMatches
+    ) {
+      throw new TypeError('Knowledge Review does not match its immutable Proposal.');
+    }
+  }
+  return { proposal, reviews };
+}
+
+type ControlProductKind = 'workspace' | 'thread' | 'turn';
+type ControlProductOwner = ContentOwner;
+type ControlProductContentMount = ContentMount;
+
+const PRODUCT_TABLES: Record<ControlProductKind, string> = {
+  workspace: 'control_workspaces',
+  thread: 'control_threads',
+  turn: 'control_turns',
+};
+
+const PRODUCT_SCHEMAS = {
+  workspace: StoredWorkspaceV1Schema,
+  thread: StoredThreadSnapshotV1Schema,
+  turn: StoredTurnV1Schema,
+} as const;
+
+interface ProductMetadataRow {
+  readonly id: string;
+  readonly schema_version: number;
+  readonly revision: number;
+  readonly record_json: string;
+  readonly workspace_id?: string | null;
+  readonly thread_id?: string | null;
+  readonly status?: string;
+}
+
+interface ProductEntryRow {
+  readonly schema_version: number;
+  readonly sequence: number;
+  readonly id: string;
+  readonly revision: number;
+  readonly content_json: string;
+}
+
+export interface ControlProductSnapshot {
+  readonly revision: number;
+  readonly record: Record<string, unknown>;
+}
+
+export interface ControlThreadTurnSnapshot extends ControlProductSnapshot {
+  readonly admissionOrder: number;
+}
+
+export interface ControlProductEntryView {
+  readonly sequence: number;
+  readonly id: string;
+  readonly revision: number;
+  readonly content: ContentBody;
+}
+
+export interface ThreadItemPosition {
+  readonly itemId: string;
+  readonly turnId: string;
+  readonly sequence: number;
+  readonly admissionOrder: number;
+}
+
+export interface ThreadTurnWindow {
+  readonly upper: number;
+  readonly boundary?: number;
+  readonly direction: 'before' | 'after';
+  readonly limit: number;
+}
+
+export interface ScopedProductReadHandle {
+  readonly sqlite: Database.Database;
+  get(kind: ControlProductKind, id: string): ControlProductSnapshot | undefined;
+  getWithRawRecord(
+    kind: ControlProductKind,
+    id: string
+  ):
+    | {
+        readonly revision: number;
+        readonly record: Record<string, unknown>;
+        readonly rawRecord: Record<string, unknown>;
+      }
+    | undefined;
+  list(kind: ControlProductKind, afterId?: string, limit?: number): ControlProductSnapshot[];
+  threadTurns(
+    threadId: string,
+    afterAdmissionOrder?: number,
+    limit?: number
+  ): ControlThreadTurnSnapshot[];
+  threadItem(
+    threadId: string,
+    itemId: string
+  ): (ControlProductEntryView & { readonly turnId: string }) | undefined;
+  turnItemCounts(
+    threadId: string,
+    turnId: string
+  ): Partial<Record<z.infer<typeof ItemTypeSchema>, number>> | undefined;
+  entries(
+    turnId: string,
+    kind: 'item' | 'event',
+    after?: number,
+    limit?: number
+  ): ControlProductEntryView[];
+  close(): void;
+}
+
+function assertScopedProductOwner(owner: ControlProductOwner, actual: unknown): void {
+  const known = StoredWorkOwnerV1Schema.parse(actual);
+  if (isMainThread && owner.kind === 'workspace') {
+    assertWorkspaceWorkOwner({ owner: known }, owner.workspaceId);
+  }
+  if (!isDeepStrictEqual(owner, known)) throw productPreconditionError();
+}
+
+function decodeScopedProductRecord(
+  kind: ControlProductKind,
+  value: unknown,
+  owner: ControlProductOwner,
+  turnColumns?: { readonly state: TurnState }
+): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw productPreconditionError();
+  }
+  const raw = value as Record<string, unknown>;
+  const privateThread = kind === 'thread' && Object.hasOwn(raw, 'login');
+  if (
+    raw.requiredFeatures !== undefined &&
+    kind !== 'turn' &&
+    (kind === 'thread'
+      ? !NativeThreadRequiredFeaturesSchema.safeParse(raw.requiredFeatures).success
+      : !Array.isArray(raw.requiredFeatures) || raw.requiredFeatures.length > 0)
+  ) {
+    throw productPreconditionError();
+  }
+  if (
+    kind === 'thread' &&
+    privateThread !==
+      (Array.isArray(raw.requiredFeatures) &&
+        raw.requiredFeatures.includes(NATIVE_THREAD_LOGIN_FEATURE))
+  ) {
+    throw productPreconditionError();
+  }
+  const record = readRetainedV1(value, () => {
+    if (!turnColumns) {
+      return privateThread
+        ? StoredNativeThreadSnapshotV1Schema.parse(value)
+        : PRODUCT_SCHEMAS[kind].parse(value);
+    }
+    const {
+      agentScope: _scope,
+      runOccurrenceId: _run,
+      cancel_reason: _cancel,
+      abort_deadline_at: _deadline,
+      effectItemRef: _effect,
+      terminalReason,
+      ...metadata
+    } = StoredTurnRowV1Schema.parse(value);
+    return {
+      ...metadata,
+      status: projectTurnStatus(turnColumns.state, terminalReason),
+    };
+  }) as Record<string, unknown>;
+  if (kind === 'thread' || kind === 'turn') {
+    assertScopedProductOwner(owner, record.owner);
+  } else if (owner.kind !== 'workspace' || record.id !== owner.workspaceId) {
+    throw productPreconditionError();
+  }
+  if (Buffer.byteLength(JSON.stringify(value)) > PRODUCT_METADATA_BYTES && kind !== 'turn') {
+    throw productPreconditionError();
+  }
+  return record;
+}
+
+function decodeScopedProductRow(
+  kind: ControlProductKind,
+  row: ProductMetadataRow,
+  owner: ControlProductOwner
+) {
+  if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1) {
+    throw productPreconditionError();
+  }
+  const rawRecord = JSON.parse(row.record_json) as Record<string, unknown>;
+  const turnState = kind === 'turn' ? TurnStateSchema.parse(row.status) : undefined;
+  const record = decodeScopedProductRecord(
+    kind,
+    rawRecord,
+    owner,
+    turnState ? { state: turnState } : undefined
+  );
+  if (
+    record.id !== row.id ||
+    (kind === 'thread' && row.status !== record.status) ||
+    (kind === 'thread' &&
+      row.workspace_id !== (owner.kind === 'workspace' ? owner.workspaceId : null)) ||
+    (kind === 'turn' && row.thread_id !== record.threadId)
+  ) {
+    throw productPreconditionError();
+  }
+  return { revision: row.revision, record, rawRecord };
+}
+
+function decodeScopedProductEntry(
+  row: ProductEntryRow,
+  owner: ControlProductOwner
+): ControlProductEntryView {
+  if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1) {
+    throw productPreconditionError();
+  }
+  const { status: _status, ...descriptor } = JSON.parse(row.content_json) as Record<
+    string,
+    unknown
+  >;
+  const content = ContentBodySchema.parse(descriptor);
+  assertScopedProductOwner(
+    owner,
+    'representation' in content.reference
+      ? content.reference.ownerScope
+      : content.reference.locator.ownerScope
+  );
+  return { sequence: row.sequence, id: row.id, revision: row.revision, content };
+}
+
+function readScopedTurnSnapshot(
+  sqlite: Database.Database,
+  owner: ControlProductOwner,
+  threadId: string,
+  turnId: string
+): ControlThreadTurnSnapshot | undefined {
+  const row = sqlite
+    .prepare('SELECT * FROM control_turns WHERE id=? AND thread_id=?')
+    .get(turnId, threadId) as (ProductMetadataRow & { admission_order: number }) | undefined;
+  if (!row) return undefined;
+  const decoded = decodeScopedProductRow('turn', row, owner);
+  return {
+    revision: decoded.revision,
+    record: decoded.record,
+    admissionOrder: row.admission_order,
+  };
+}
+
+function readScopedActiveThreadTurnSnapshot(
+  sqlite: Database.Database,
+  owner: ControlProductOwner,
+  threadId: string
+): ControlThreadTurnSnapshot | undefined {
+  const row = sqlite
+    .prepare(
+      `SELECT id FROM control_turns WHERE thread_id=?
+       AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling') LIMIT 1`
+    )
+    .get(threadId) as { id: string } | undefined;
+  return row ? readScopedTurnSnapshot(sqlite, owner, threadId, row.id) : undefined;
+}
+
+function readScopedThreadTurnWindow(
+  sqlite: Database.Database,
+  owner: ControlProductOwner,
+  threadId: string,
+  window: ThreadTurnWindow
+): ControlThreadTurnSnapshot[] {
+  const threadRow = sqlite.prepare('SELECT * FROM control_threads WHERE id=?').get(threadId) as
+    | ProductMetadataRow
+    | undefined;
+  if (!threadRow) return [];
+  decodeScopedProductRow('thread', threadRow, owner);
+  if (
+    !Number.isSafeInteger(window.upper) ||
+    window.upper < 0 ||
+    !Number.isSafeInteger(window.limit) ||
+    window.limit < 1 ||
+    window.limit > 64 ||
+    (window.boundary !== undefined &&
+      (!Number.isSafeInteger(window.boundary) || window.boundary < 0))
+  ) {
+    throw productPreconditionError();
+  }
+  const before = window.direction === 'before';
+  const boundary = window.boundary ?? (before ? Number.MAX_SAFE_INTEGER : 0);
+  const rows = sqlite
+    .prepare(
+      `SELECT * FROM control_turns WHERE thread_id=? AND admission_order<=?
+       AND admission_order ${before ? '<' : '>'} ? ORDER BY admission_order ${before ? 'DESC' : 'ASC'} LIMIT ?`
+    )
+    .all(threadId, window.upper, boundary, window.limit) as (ProductMetadataRow & {
+    admission_order: number;
+  })[];
+  return rows.map((row) => {
+    const decoded = decodeScopedProductRow('turn', row, owner);
+    return {
+      revision: decoded.revision,
+      record: decoded.record,
+      admissionOrder: row.admission_order,
+    };
+  });
+}
+
+function readScopedThreadAdmissionHead(sqlite: Database.Database, threadId: string): number {
+  return (
+    sqlite
+      .prepare(
+        'SELECT coalesce(max(admission_order),0) AS head FROM control_turns WHERE thread_id=?'
+      )
+      .get(threadId) as { head: number }
+  ).head;
+}
+
+function readScopedThreadItemPosition(
+  sqlite: Database.Database,
+  threadId: string,
+  itemId: string
+): ThreadItemPosition | undefined {
+  return sqlite
+    .prepare(
+      `SELECT e.id AS itemId,e.turn_id AS turnId,e.sequence,t.admission_order AS admissionOrder
+       FROM control_product_entries e JOIN control_turns t ON t.id=e.turn_id
+       WHERE e.kind='item' AND e.id=? AND e.revision=1 AND t.thread_id=?`
+    )
+    .get(itemId, threadId) as ThreadItemPosition | undefined;
+}
+
+function readScopedTurnItemPositions(
+  sqlite: Database.Database,
+  threadId: string,
+  turnId: string,
+  input: {
+    readonly types: readonly string[];
+    readonly upper: number;
+    readonly boundary?: number;
+    readonly direction: 'before' | 'after';
+    readonly limit: number;
+  }
+): ThreadItemPosition[] {
+  if (input.types.length === 0) return [];
+  const types = input.types.map((type) => ItemTypeSchema.parse(type));
+  if (
+    !Number.isSafeInteger(input.limit) ||
+    input.limit < 1 ||
+    input.limit > 64 ||
+    !Number.isSafeInteger(input.upper) ||
+    input.upper < 0 ||
+    (input.boundary !== undefined && (!Number.isSafeInteger(input.boundary) || input.boundary < 0))
+  ) {
+    throw productPreconditionError();
+  }
+  const before = input.direction === 'before';
+  const statement = sqlite.prepare(
+    `SELECT e.id AS itemId,e.turn_id AS turnId,e.sequence,t.admission_order AS admissionOrder
+     FROM control_product_entries e INDEXED BY control_items_turn_type_idx JOIN control_turns t ON t.id=e.turn_id
+     WHERE e.kind='item' AND e.revision=1 AND e.turn_id=? AND t.thread_id=? AND e.sequence<=?
+     AND e.sequence ${before ? '<' : '>'} ? AND json_extract(e.identity_json,'$.type')=?
+     ORDER BY e.sequence ${before ? 'DESC' : 'ASC'} LIMIT ?`
+  );
+  const rows = types.flatMap(
+    (type) =>
+      statement.all(
+        turnId,
+        threadId,
+        input.upper,
+        input.boundary ?? (before ? Number.MAX_SAFE_INTEGER : 0),
+        type,
+        input.limit
+      ) as ThreadItemPosition[]
+  );
+  rows.sort((left, right) =>
+    before ? right.sequence - left.sequence : left.sequence - right.sequence
+  );
+  return rows.slice(0, input.limit);
+}
+
+function readScopedTurnItemHead(
+  sqlite: Database.Database,
+  threadId: string,
+  turnId: string
+): number {
+  return (
+    sqlite
+      .prepare(
+        `SELECT coalesce(max(e.sequence),0) AS head FROM control_product_entries e
+         JOIN control_turns t ON t.id=e.turn_id WHERE e.kind='item' AND e.revision=1 AND e.turn_id=? AND t.thread_id=?`
+      )
+      .get(turnId, threadId) as { head: number }
+  ).head;
+}
+
+function readScopedThreadCatchUpPosition(
+  sqlite: Database.Database,
+  threadId: string,
+  userId: string,
+  receiptItemIds: readonly string[]
+): ThreadItemPosition | undefined {
+  const select = `SELECT e.id AS itemId,e.turn_id AS turnId,e.sequence,t.admission_order AS admissionOrder
+    FROM control_product_entries e JOIN control_turns t ON t.id=e.turn_id`;
+  const own = sqlite
+    .prepare(
+      `${select} WHERE e.kind='item' AND e.revision=1
+       AND json_extract(e.identity_json,'$.threadId')=? AND json_extract(e.identity_json,'$.actor.id')=?
+       AND t.thread_id=? ORDER BY t.admission_order DESC,e.sequence DESC LIMIT 1`
+    )
+    .get(threadId, userId, threadId) as ThreadItemPosition | undefined;
+  const seen = receiptItemIds.length
+    ? (sqlite
+        .prepare(
+          `${select} WHERE e.kind='item' AND e.revision=1
+           AND e.id IN (SELECT value FROM json_each(?)) AND t.thread_id=?
+           AND json_extract(e.identity_json,'$.type') IN ('user-message','assistant-message')
+           ORDER BY t.admission_order DESC,e.sequence DESC LIMIT 1`
+        )
+        .get(JSON.stringify(receiptItemIds), threadId) as ThreadItemPosition | undefined)
+    : undefined;
+  if (!own) return seen;
+  if (!seen) return own;
+  return own.admissionOrder > seen.admissionOrder ||
+    (own.admissionOrder === seen.admissionOrder && own.sequence >= seen.sequence)
+    ? own
+    : seen;
+}
+
+/** Reads accepted Artifact version commits from `artifact_version_heads`. */
+function readScopedArtifactVersionCommits(sqlite: Database.Database): Array<{
+  readonly artifactId: string;
+  readonly version: number;
+  readonly previousVersion: number;
+  readonly contentDigest: string;
+  readonly commandKey: string;
+  readonly inputHash: string;
+  readonly threadId: string | null;
+  readonly turnId: string | null;
+  readonly referenceId: string | null;
+}> {
+  return sqlite
+    .prepare(
+      `SELECT artifact_id AS artifactId, accepted_version_id AS version,
+              previous_version_id AS previousVersion, content_digest AS contentDigest,
+              command_key AS commandKey, input_hash AS inputHash,
+              thread_id AS threadId, turn_id AS turnId, reference_id AS referenceId
+       FROM artifact_version_heads
+       ORDER BY artifact_id, accepted_version_id`
+    )
+    .all() as Array<{
+    readonly artifactId: string;
+    readonly version: number;
+    readonly previousVersion: number;
+    readonly contentDigest: string;
+    readonly commandKey: string;
+    readonly inputHash: string;
+    readonly threadId: string | null;
+    readonly turnId: string | null;
+    readonly referenceId: string | null;
+  }>;
+}
+
+/** Opens a short-lived read-only handle or wraps a caller-owned SQLite connection without closing it. */
+export function openScopedProductReader(
+  path: string,
+  owner: ControlProductOwner,
+  borrowed?: Database.Database
+): ScopedProductReadHandle {
+  const sqlite = borrowed ?? new Database(path, { readonly: true, fileMustExist: true });
+  const owned = !borrowed;
+  let closed = false;
+  if (owned) {
+    try {
+      sqlite.pragma('query_only = ON');
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+  }
+  const getWithRawRecord = (kind: ControlProductKind, id: string) => {
+    const row = sqlite.prepare(`SELECT * FROM ${PRODUCT_TABLES[kind]} WHERE id=?`).get(id) as
+      | ProductMetadataRow
+      | undefined;
+    return row ? decodeScopedProductRow(kind, row, owner) : undefined;
+  };
+  const get = (kind: ControlProductKind, id: string): ControlProductSnapshot | undefined => {
+    const decoded = getWithRawRecord(kind, id);
+    return decoded ? { revision: decoded.revision, record: decoded.record } : undefined;
+  };
+  return {
+    sqlite,
+    get,
+    getWithRawRecord,
+    list(kind, afterId = '', limit = PRODUCT_PAGE_ROWS) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > PRODUCT_PAGE_ROWS) {
+        throw productPreconditionError();
+      }
+      const rows = sqlite
+        .prepare(`SELECT * FROM ${PRODUCT_TABLES[kind]} WHERE id>? ORDER BY id LIMIT ?`)
+        .all(afterId, limit) as ProductMetadataRow[];
+      return rows.map((row) => {
+        const decoded = decodeScopedProductRow(kind, row, owner);
+        return { revision: decoded.revision, record: decoded.record };
+      });
+    },
+    threadTurns(threadId, afterAdmissionOrder = 0, limit = PRODUCT_PAGE_ROWS) {
+      if (
+        !Number.isSafeInteger(afterAdmissionOrder) ||
+        afterAdmissionOrder < 0 ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > PRODUCT_PAGE_ROWS
+      ) {
+        throw productPreconditionError();
+      }
+      if (!get('thread', threadId)) return [];
+      const rows = sqlite
+        .prepare(
+          'SELECT * FROM control_turns WHERE thread_id=? AND admission_order>? ORDER BY admission_order LIMIT ?'
+        )
+        .all(threadId, afterAdmissionOrder, limit) as (ProductMetadataRow & {
+        admission_order: number;
+      })[];
+      return rows.map((row) => {
+        if (!Number.isSafeInteger(row.admission_order) || row.admission_order <= 0) {
+          throw productPreconditionError();
+        }
+        const decoded = decodeScopedProductRow('turn', row, owner);
+        return {
+          revision: decoded.revision,
+          record: decoded.record,
+          admissionOrder: row.admission_order,
+        };
+      });
+    },
+    threadItem(threadId, itemId) {
+      if (!get('thread', threadId)) return undefined;
+      const row = sqlite
+        .prepare(
+          `SELECT e.* FROM control_product_entries e
+           JOIN control_turns t ON t.id=e.turn_id
+           WHERE e.kind='item' AND e.id=? AND t.thread_id=? ORDER BY e.revision DESC LIMIT 1`
+        )
+        .get(itemId, threadId) as (ProductEntryRow & { turn_id: string }) | undefined;
+      if (!row) return undefined;
+      const turn = get('turn', row.turn_id);
+      if (!turn || turn.record.threadId !== threadId) throw productPreconditionError();
+      return { ...decodeScopedProductEntry(row, owner), turnId: row.turn_id };
+    },
+    turnItemCounts(threadId, turnId) {
+      const turn = get('turn', turnId);
+      if (!turn || turn.record.threadId !== threadId) return undefined;
+      const rows = sqlite
+        .prepare(
+          `SELECT json_extract(identity_json, '$.type') AS type, count(*) AS count
+           FROM control_product_entries WHERE kind='item' AND turn_id=? AND revision=1
+           GROUP BY json_extract(identity_json, '$.type')`
+        )
+        .all(turnId) as Array<{ type: unknown; count: number }>;
+      const counts: Partial<Record<z.infer<typeof ItemTypeSchema>, number>> = {};
+      for (const row of rows) counts[ItemTypeSchema.parse(row.type)] = row.count;
+      return counts;
+    },
+    entries(turnId, kind, after = 0, limit = PRODUCT_PAGE_ROWS) {
+      if (
+        (kind !== 'item' && kind !== 'event') ||
+        !Number.isSafeInteger(after) ||
+        after < 0 ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > PRODUCT_PAGE_ROWS
+      ) {
+        throw productPreconditionError();
+      }
+      if (!get('turn', turnId)) return [];
+      const rows = sqlite
+        .prepare(
+          'SELECT schema_version,sequence,id,revision,content_json FROM control_product_entries WHERE kind=? AND turn_id=? AND sequence>? ORDER BY sequence LIMIT ?'
+        )
+        .all(kind, turnId, after, limit) as ProductEntryRow[];
+      return rows.map((row) => decodeScopedProductEntry(row, owner));
+    },
+    close() {
+      if (owned && !closed) {
+        closed = true;
+        sqlite.close();
+      }
+    },
+  };
+}
+
+/** Resolves an opaque Thread/Turn/Item selector without loading bodies. */
+export function readNativeProductSelector(
+  sqlite: Database.Database,
+  kind: 'thread' | 'turn' | 'item',
+  id: string
+): { threadId: string | null; turnId?: string } | undefined {
+  const row =
+    kind === 'item'
+      ? (sqlite
+          .prepare(
+            "SELECT schema_version,turn_id,identity_json FROM control_product_entries WHERE kind='item' AND id=? LIMIT 1"
+          )
+          .get(id) as
+          | { schema_version: number; identity_json: string; turn_id: string }
+          | undefined)
+      : (sqlite
+          .prepare(
+            kind === 'thread'
+              ? 'SELECT schema_version,id AS thread_id FROM control_threads WHERE id=?'
+              : 'SELECT schema_version,thread_id FROM control_turns WHERE id=?'
+          )
+          .get(id) as { schema_version: number; thread_id: string | null } | undefined);
+  if (!row) return undefined;
+  if (row.schema_version !== 1) throw new Error('Unsupported native product selector format.');
+  const threadId = 'identity_json' in row ? JSON.parse(row.identity_json).threadId : row.thread_id;
+  return {
+    threadId: threadId === null ? null : ThreadIdSchema.parse(threadId),
+    ...('turn_id' in row ? { turnId: row.turn_id } : {}),
+  };
+}
 
 type WorkspaceRecord = import('zod').infer<typeof WorkspaceRecordSchema>;
 type KnowledgeNotebookPage = import('zod').infer<typeof KnowledgeNotebookPageSchema>;
@@ -767,13 +1603,13 @@ export function writeWorkspaceMoveMarkerRevision(
   expectedRevision: number,
   movedOut: WorkspaceMoveMarker | null
 ): void {
-  if (!sqlite.inTransaction || sqlite.readonly) throw new ControlProductPreconditionError();
+  if (!sqlite.inTransaction || sqlite.readonly) throw productPreconditionError();
   const updated = sqlite
     .prepare(
       'UPDATE control_workspaces SET revision=revision+1,record_json=json_patch(record_json,?) WHERE id=? AND revision=?'
     )
     .run(JSON.stringify({ movedOut }), workspaceId, expectedRevision);
-  if (updated.changes !== 1) throw new ControlProductPreconditionError();
+  if (updated.changes !== 1) throw productPreconditionError();
 }
 
 /** Installs one Workspace product revision inside its original writer transaction. */
@@ -783,8 +1619,9 @@ export function writeWorkspaceProductRevision(
   expectedRevision: number,
   record: Record<string, unknown>
 ): void {
-  if (!sqlite.inTransaction || sqlite.readonly || record.id !== workspaceId)
-    throw new ControlProductPreconditionError();
+  if (!sqlite.inTransaction || sqlite.readonly || record.id !== workspaceId) {
+    throw productPreconditionError();
+  }
   const recordJson = JSON.stringify(record);
   if (expectedRevision === 0) {
     sqlite
@@ -799,7 +1636,7 @@ export function writeWorkspaceProductRevision(
       'UPDATE control_workspaces SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
     )
     .run(recordJson, workspaceId, expectedRevision);
-  if (updated.changes !== 1) throw new ControlProductPreconditionError();
+  if (updated.changes !== 1) throw productPreconditionError();
 }
 
 /** Resolves the existing native retained-work byte binding; canonical product retention does not depend on capture enablement or Knowledge authority. */
@@ -831,50 +1668,6 @@ export function nativeProductScope(
   };
 }
 
-/**
- * Revalidates an unchanged Workspace projection under its active recovery freeze without
- * reloading Thread, Turn, Item, or Artifact history on the Main thread.
- */
-export function revalidateRecoveredWorkspaceProjection(
-  projection: {
-    readonly dataRoot: string | null;
-    readonly workspaces: ReadonlyMap<string, Pick<WorkspaceRecord, 'id' | 'createdAt'>>;
-    readonly workspaceResources: ReadonlyMap<string, unknown>;
-    readonly unacknowledgedWorkspaces: ReadonlySet<string>;
-    readonly installedWorkspaceDbPaths: ReadonlyMap<string, string>;
-    readonly getClient: typeof getControlStoreWorkerClient;
-  },
-  workspaceId: string,
-  freeze: Parameters<ReturnType<typeof getControlStoreWorkerClient>['ownsWorkspaceFreeze']>[2],
-  expected: {
-    readonly generation: number;
-    readonly workspace: { readonly id: string; readonly createdAt: string };
-  }
-): void {
-  WorkspaceIdSchema.parse(workspaceId);
-  if (
-    !projection.dataRoot ||
-    !projection.getClient().ownsWorkspaceFreeze(projection.dataRoot, workspaceId, freeze)
-  )
-    throw new Error('Workspace recovery freeze is not current.');
-  const installed = projection.workspaces.get(workspaceId);
-  if (
-    !installed ||
-    !projection.workspaceResources.has(workspaceId) ||
-    projection.unacknowledgedWorkspaces.has(workspaceId)
-  )
-    throw new Error('Workspace projection is unavailable.');
-  const root = join(projection.dataRoot, 'workspaces', workspaceId);
-  const expectedPath = workspaceGenerationPath(root, workspaceId, expected.generation);
-  if (
-    projection.installedWorkspaceDbPaths.get(workspaceId) !== expectedPath ||
-    installed.id !== expected.workspace.id ||
-    installed.createdAt !== expected.workspace.createdAt
-  )
-    throw new Error('Workspace projection does not match current generation.');
-  closeWorkspaceProductReadHandles(root);
-}
-
 /** Verifies and synchronizes gen1 before the Core writer can select it. */
 export async function verifyInitialWorkspaceGeneration(
   dataRoot: string,
@@ -892,18 +1685,9 @@ export function readNativeProduct(
   scope: Pick<NativeProductScope, 'path' | 'owner' | 'sqlite'>,
   kind: ControlProductKind,
   id: string,
-  existingReader?: ControlStoreProductReadHandle
+  existingReader?: ScopedProductReadHandle
 ): ControlProductSnapshot | undefined {
-  const borrowedShared =
-    !existingReader &&
-    !scope.sqlite &&
-    scope.owner.kind === 'workspace' &&
-    hasActiveWorkspaceMainReadHandle(scope.path);
-  const reader =
-    existingReader ??
-    (borrowedShared
-      ? getWorkspaceProductReadHandle(scope.path, scope.owner)
-      : openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite));
+  const reader = existingReader ?? openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   const sqlite = reader.sqlite;
   try {
     const execute = () => {
@@ -925,7 +1709,7 @@ export function readNativeProduct(
     };
     return kind === 'turn' && !sqlite.inTransaction ? sqlite.transaction(execute)() : execute();
   } finally {
-    if (!existingReader && !borrowedShared) reader.close();
+    if (!existingReader) reader.close();
   }
 }
 
@@ -948,21 +1732,17 @@ export function* readNativeProductPages(
   scope: Pick<NativeProductScope, 'path' | 'owner' | 'sqlite'>,
   kind: ControlProductKind
 ): Generator<readonly ControlProductSnapshot[], void, void> {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   const sqlite = reader.sqlite;
   try {
     let after = '';
     for (;;) {
       const page = readSingleFileSnapshot(sqlite, () => {
         const known = reader.list(kind, after);
-        const table = {
-          workspace: 'control_workspaces',
-          thread: 'control_threads',
-          turn: 'control_turns',
-        }[kind];
+        const table = PRODUCT_TABLES[kind];
         const rows = sqlite
           .prepare(`SELECT id,record_json FROM ${table} WHERE id>? ORDER BY id LIMIT ?`)
-          .all(after, CONTROL_PRODUCT_LIMITS.pageRows) as { id: string; record_json: string }[];
+          .all(after, PRODUCT_PAGE_ROWS) as { id: string; record_json: string }[];
         const raw = new Map(rows.map((row) => [row.id, JSON.parse(row.record_json)]));
         return known.map((row) => ({
           revision: row.revision,
@@ -988,7 +1768,7 @@ export function* readNativeThreadTurnPages(
   threadId: string,
   afterAdmissionOrder = 0
 ): Generator<readonly ControlThreadTurnSnapshot[], void, void> {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   try {
     for (;;) {
       const page = reader.sqlite.transaction(() =>
@@ -1006,25 +1786,14 @@ export function* readNativeThreadTurnPages(
   }
 }
 
-/** Resolves only indexed Item source lineage; the caller must admit its Thread before reading bytes. */
-export function readNativeItemLineage(scope: NativeProductScope, itemId: string) {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
-  try {
-    return readItemLineage(reader.sqlite, scope.owner, itemId);
-  } finally {
-    reader.close();
-  }
-}
-
 /** Verifies one exact current Item's immutable bytes only after its indexed Thread selector matches. */
 export function readNativeThreadItem(
   scope: NativeProductScope,
   threadId: string,
   itemId: string,
-  existingReader?: ControlStoreProductReadHandle
+  existingReader?: ScopedProductReadHandle
 ): Item | undefined {
-  const reader =
-    existingReader ?? openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = existingReader ?? openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   try {
     const entry = reader.threadItem(threadId, itemId);
     if (!entry) return undefined;
@@ -1075,20 +1844,6 @@ function readTimelineRevision(
   return item;
 }
 
-/** Returns kind counts from one Turn's original Item identities, without reading body content. */
-export function readNativeTurnItemCounts(
-  scope: NativeProductScope,
-  threadId: string,
-  turnId: string
-) {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
-  try {
-    return reader.turnItemCounts(threadId, turnId);
-  } finally {
-    reader.close();
-  }
-}
-
 /** Bounded, version-checked observations; these values confer no execution authority. */
 export interface TimelinePolicyEvidence {
   callId: string;
@@ -1133,7 +1888,7 @@ export interface TimelinePolicyEvidence {
 /** Exact reciprocal MCP lineage, selected by call PK before bounded policy metadata reads. */
 function readTimelinePolicyEvidence(
   scope: NativeProductScope,
-  reader: ControlStoreProductReadHandle,
+  reader: ScopedProductReadHandle,
   threadId: string,
   item: Item
 ): TimelinePolicyEvidence | null {
@@ -1280,7 +2035,7 @@ export interface ThreadTimelineSnapshot {
   position(itemId: string): ThreadItemPosition | undefined;
   positions(
     turnId: string,
-    input: Parameters<typeof readTurnItemPositions>[3]
+    input: Parameters<typeof readScopedTurnItemPositions>[3]
   ): ThreadItemPosition[];
   item(itemId: string): Item | undefined;
   /** Budgeted current Item read under the original immutable authority; oversize/missing is unknown. */
@@ -1314,44 +2069,19 @@ export interface ThreadTimelineSnapshot {
     requestItemId: string
   ): ReturnType<typeof readPendingItemAssociations>;
   lastEventAt(turnId: string): string | null;
-  /** Exact original Pending record from this existing native read cut; never a display projection. */
-  pendingRequest(requestId: string): PendingRequestRecord | null;
-}
-
-/** Reads one navigation row's bounded metadata and indexed timestamp endpoints in a released cut. */
-export function readNativeThreadNavigationFacts(scope: NativeProductScope, threadId: string) {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
-  try {
-    return reader.sqlite.transaction(() => {
-      const positions = readThreadNavigationPositions(reader.sqlite, threadId);
-      const activeTurn = readActiveThreadTurnSnapshot(reader.sqlite, scope.owner, threadId);
-      const latestTurn =
-        activeTurn ??
-        (positions.latestTurnId
-          ? readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, positions.latestTurnId)
-          : undefined);
-      return {
-        activeTurn: activeTurn ?? null,
-        latestTurn: latestTurn ?? null,
-        lastActivityAt: positions.lastActivityAt,
-      };
-    })();
-  } finally {
-    reader.close();
-  }
 }
 
 /** Constructs only the existing bounded queries on the caller-owned read connection. */
 function threadTimelineSnapshot(
   scope: NativeProductScope,
   threadId: string,
-  reader: ReturnType<typeof openControlStoreProductReadHandle>
+  reader: ScopedProductReadHandle
 ): ThreadTimelineSnapshot {
   return {
-    upperOrder: readThreadAdmissionHead(reader.sqlite, threadId),
+    upperOrder: readScopedThreadAdmissionHead(reader.sqlite, threadId),
     policyEvidence: (item) => readTimelinePolicyEvidence(scope, reader, threadId, item),
     planRevisions: (turnId) => {
-      if (!readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return [];
+      if (!readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return [];
       const rows = reader.sqlite
         .prepare(`SELECT sequence,revision FROM control_product_entries
             WHERE kind='item' AND turn_id=? AND json_extract(identity_json,'$.type')='plan'
@@ -1368,7 +2098,7 @@ function threadTimelineSnapshot(
       });
     },
     segmentCounts: (turnId, after, before) => {
-      if (!readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return {};
+      if (!readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return {};
       const rows = reader.sqlite
         .prepare(`SELECT json_extract(identity_json,'$.type') AS type,count(*) AS count
             FROM control_product_entries WHERE kind='item' AND turn_id=? AND revision=1 AND sequence>?
@@ -1376,7 +2106,7 @@ function threadTimelineSnapshot(
         .all(turnId, after, before, before) as Array<{ type: Item['type']; count: number }>;
       return Object.fromEntries(rows.map((row) => [ItemTypeSchema.parse(row.type), row.count]));
     },
-    activeTurn: () => readActiveThreadTurnSnapshot(reader.sqlite, scope.owner, threadId),
+    activeTurn: () => readScopedActiveThreadTurnSnapshot(reader.sqlite, scope.owner, threadId),
     itemCreatedAt: (itemId) => {
       const row = reader.sqlite
         .prepare(`SELECT json_extract(e.read_metadata_json,'$.createdAt') AS createdAt
@@ -1391,21 +2121,11 @@ function threadTimelineSnapshot(
     pendingAssociations: (requestId, itemId) =>
       readPendingItemAssociations(reader.sqlite, requestId, itemId),
     lastEventAt: (turnId) => readLastTurnEventTime(reader.sqlite, turnId),
-    pendingRequest: (requestId) => {
-      const record = readPendingRequest(reader.sqlite, requestId);
-      if (
-        record &&
-        (scope.owner.kind !== 'workspace' ||
-          record.workspaceId !== scope.owner.workspaceId ||
-          record.threadId !== threadId)
-      )
-        throw new TypeError('Pending source does not belong to this native read cut.');
-      return record;
-    },
-    turns: (window) => readThreadTurnWindow(reader.sqlite, scope.owner, threadId, window),
-    turn: (turnId) => readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId),
-    position: (itemId) => readThreadItemPosition(reader.sqlite, threadId, itemId),
-    positions: (turnId, input) => readTurnItemPositions(reader.sqlite, threadId, turnId, input),
+    turns: (window) => readScopedThreadTurnWindow(reader.sqlite, scope.owner, threadId, window),
+    turn: (turnId) => readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId),
+    position: (itemId) => readScopedThreadItemPosition(reader.sqlite, threadId, itemId),
+    positions: (turnId, input) =>
+      readScopedTurnItemPositions(reader.sqlite, threadId, turnId, input),
     item: (itemId) => readNativeThreadItem(scope, threadId, itemId, reader),
     itemWithinBytes: (itemId, maximumBytes) => {
       if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0 || maximumBytes > 65_536)
@@ -1425,10 +2145,10 @@ function threadTimelineSnapshot(
       const item = readNativeThreadItem(scope, threadId, itemId, reader);
       return item ? { item, byteLength: row.bytes } : undefined;
     },
-    itemHead: (turnId) => readTurnItemHead(reader.sqlite, threadId, turnId),
+    itemHead: (turnId) => readScopedTurnItemHead(reader.sqlite, threadId, turnId),
     counts: (turnId) => reader.turnItemCounts(threadId, turnId) ?? {},
     failures: (turnId) => {
-      if (!readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return {};
+      if (!readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return {};
       const rows = reader.sqlite
         .prepare(`SELECT json_extract(identity_json,'$.type') AS type,count(*) AS count
             FROM control_product_entries WHERE kind='item' AND is_current=1 AND turn_id=?
@@ -1437,7 +2157,7 @@ function threadTimelineSnapshot(
       return Object.fromEntries(rows.map((row) => [ItemTypeSchema.parse(row.type), row.count]));
     },
     revisionHead: (turnId) => {
-      if (!readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return 0;
+      if (!readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return 0;
       return (
         reader.sqlite
           .prepare(`SELECT coalesce(max(sequence),0) AS head
@@ -1446,7 +2166,7 @@ function threadTimelineSnapshot(
       ).head;
     },
     revisions: (turnId, after, limit) => {
-      const turn = readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId);
+      const turn = readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId);
       if (!turn) return [];
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
         throw new TypeError('Invalid timeline revision window.');
@@ -1459,7 +2179,7 @@ function threadTimelineSnapshot(
     revision: (turnId, itemId, revision) => {
       if (!Number.isSafeInteger(revision) || revision < 1)
         throw new TypeError('Invalid timeline revision.');
-      if (!readThreadTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return undefined;
+      if (!readScopedTurnSnapshot(reader.sqlite, scope.owner, threadId, turnId)) return undefined;
       const row = reader.sqlite
         .prepare(`SELECT sequence FROM control_product_entries
             WHERE kind='item' AND id=? AND turn_id=? AND revision=?`)
@@ -1471,7 +2191,7 @@ function threadTimelineSnapshot(
       return readTimelineRevision(scope, threadId, turnId, entry);
     },
     catchUp: (userId, receipts) =>
-      readThreadCatchUpPosition(reader.sqlite, threadId, userId, receipts),
+      readScopedThreadCatchUpPosition(reader.sqlite, threadId, userId, receipts),
   };
 }
 
@@ -1481,126 +2201,11 @@ export function withNativeThreadTimelineSnapshot<T>(
   threadId: string,
   read: (snapshot: ThreadTimelineSnapshot) => T
 ): T {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   try {
     return reader.sqlite.transaction(() => read(threadTimelineSnapshot(scope, threadId, reader)))();
   } finally {
     reader.close();
-  }
-}
-
-let activeTimelineReadCuts = 0;
-const timelineReadCutWaiters: Array<() => void> = [];
-
-function timelineReadUnavailable() {
-  return new OperationError(
-    'operation_storage_unavailable',
-    'Storage is busy. Inspect the original request outcome before retrying.',
-    503
-  );
-}
-
-/** The scoped reader pool bounds private connections; it retains no read result. */
-async function acquireTimelineReadCut(signal: AbortSignal): Promise<() => void> {
-  if (signal.aborted) throw timelineReadUnavailable();
-  if (activeTimelineReadCuts >= 2) {
-    await new Promise<void>((resolve, reject) => {
-      const ready = () => {
-        signal.removeEventListener('abort', abort);
-        activeTimelineReadCuts++;
-        resolve();
-      };
-      const abort = () => {
-        signal.removeEventListener('abort', abort);
-        const index = timelineReadCutWaiters.indexOf(ready);
-        if (index >= 0) timelineReadCutWaiters.splice(index, 1);
-        reject(timelineReadUnavailable());
-      };
-      timelineReadCutWaiters.push(ready);
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-    });
-  } else activeTimelineReadCuts++;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeTimelineReadCuts--;
-    timelineReadCutWaiters.shift()?.();
-  };
-}
-
-/** A physical-close failure is retryable, never proof that the private permit is free. */
-function closeTimelineReader(
-  reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined
-): void {
-  try {
-    reader?.close();
-  } catch {
-    throw timelineReadUnavailable();
-  }
-}
-
-/**
- * Scoped COORD exception: one private query-only snapshot may cross cooperative releases.
- * At most two cuts exist, waiters share the same two-second wall cap, and no result is cached.
- */
-export async function withNativeThreadTimelineSnapshotCooperative<T>(
-  scope: NativeProductScope,
-  threadId: string,
-  read: (snapshot: ThreadTimelineSnapshot) => Generator<void, T, void>,
-  abort?: AbortSignal
-): Promise<T> {
-  const expires = performance.now() + 2000;
-  const timeout = AbortSignal.timeout(2000);
-  const signal = abort ? AbortSignal.any([abort, timeout]) : timeout;
-  // Retirement must drain an accepted queued acquisition before closing its original writer.
-  const releaseAcquisition = reserveMainScopeReadAcquisition(scope.path);
-  let release: (() => void) | undefined;
-  let reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
-  let steps: Generator<void, T, void> | undefined;
-  const check = () => {
-    if (signal.aborted || performance.now() >= expires) throw timelineReadUnavailable();
-  };
-  try {
-    release = await acquireTimelineReadCut(signal);
-    check();
-    // No borrowed/cached connection: no other request can touch this read transaction.
-    reader = openControlStoreProductReadHandle(scope.path, scope.owner);
-    reader.sqlite.exec('BEGIN DEFERRED');
-    steps = read(threadTimelineSnapshot({ ...scope, sqlite: reader.sqlite }, threadId, reader));
-    for (;;) {
-      check();
-      const step = steps.next();
-      check();
-      if (step.done) return step.value;
-      // Each producer step is bounded; release before starting the next one.
-      try {
-        await yieldTimelineMain(undefined, { signal });
-      } catch (error) {
-        if (signal.aborted) throw timelineReadUnavailable();
-        throw error;
-      }
-    }
-  } finally {
-    try {
-      steps?.return(undefined as T);
-    } finally {
-      try {
-        if (reader?.sqlite.inTransaction) reader.sqlite.exec('ROLLBACK');
-      } finally {
-        try {
-          closeTimelineReader(reader);
-        } finally {
-          try {
-            // An unknown physical close retains its original exclusion; never allocate reader three.
-            if (!reader || !reader.sqlite.open) release?.();
-          } finally {
-            releaseAcquisition();
-          }
-        }
-      }
-    }
   }
 }
 
@@ -1635,7 +2240,7 @@ export function* readNativeProductEntriesSteps(
   Array<{ sequence: number; id: string; revision: number; value: unknown }>,
   void
 > {
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   const entries: Array<{ sequence: number; id: string; revision: number; value: unknown }> = [];
   try {
     const turn = reader.get('turn', turnId);
@@ -1698,24 +2303,21 @@ export function* readNativeProductEntriesSteps(
 }
 
 const turnWriteHeadStatements = new WeakMap<
-  ControlStoreProductReadHandle,
+  ScopedProductReadHandle,
   { tail: Database.Statement; item: Database.Statement }
 >();
 
-/** Reads fresh addressed append heads on the retained Workspace reader; Server reads retain their owned lifetime. */
+/** Reads fresh addressed append heads on a scoped reader without retaining a global handle cache. */
 export function readNativeTurnWriteHead(
   scope: NativeProductScope,
   turnId: string,
   itemId?: string
 ) {
-  const reader =
-    scope.owner.kind === 'workspace'
-      ? getWorkspaceProductReadHandle(scope.path, scope.owner, scope.sqlite)
-      : openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+  const reader = openScopedProductReader(scope.path, scope.owner, scope.sqlite);
   let snapshot: ControlProductSnapshot | undefined;
   let sequence = 0;
   let eventSequence = 0;
-  let entry: ReturnType<ControlStoreProductReadHandle['entries']>[number] | undefined;
+  let entry: ControlProductEntryView | undefined;
   try {
     reader.sqlite.transaction(() => {
       snapshot = readNativeProduct(scope, 'turn', turnId, reader);
@@ -1746,7 +2348,7 @@ export function readNativeTurnWriteHead(
       }
     })();
   } finally {
-    if (scope.owner.kind === 'server' || scope.sqlite) reader.close();
+    reader.close();
   }
   if (!snapshot) return undefined;
   const metadata = StoredTurnV1Schema.parse(snapshot.record);
@@ -1917,207 +2519,6 @@ function nativeTurnWithVerifiedItems(
   const turn = { ...payload, items } as Turn;
   TurnReaderSchema.parse(turn);
   return turn;
-}
-
-/** Request-local verified history; its caller must keep the original borrowed connection open. */
-export interface PreparedNativeTurnHistoryRead {
-  /** Reads only current SQL metadata and descriptors; changed history or attribution refuses. */
-  readonly readCurrent: () => Turn;
-}
-
-/**
- * Prepares the complete existing history outside SQL, then binds it to its native descriptor vector.
- * Requires an open borrowed connection and no enclosing transaction during cooperative preparation.
- * An initially missing Turn returns undefined; a changed or missing prepared Turn throws.
- * The capability owns no connection, permission, durable state or filesystem read during readCurrent.
- */
-export async function prepareNativeTurnHistoryRead(
-  scope: NativeProductScope,
-  turnId: string
-): Promise<PreparedNativeTurnHistoryRead | undefined> {
-  const sqlite = scope.sqlite;
-  if (!sqlite?.open || sqlite.inTransaction)
-    throw new Error('Native Turn history preparation requires a borrowed connection outside SQL.');
-  const boundScope: NativeProductScope = {
-    path: scope.path,
-    owner: structuredClone(scope.owner),
-    contentMount: structuredClone(scope.contentMount),
-    sqlite,
-  };
-  const reader = openControlStoreProductReadHandle(boundScope.path, boundScope.owner, sqlite);
-  const readSet = sqlite.transaction(() => {
-    const snapshot = readNativeProduct(boundScope, 'turn', turnId, reader);
-    if (!snapshot) return undefined;
-    const descriptors: ReturnType<ControlStoreProductReadHandle['entries']> = [];
-    let after = 0;
-    for (;;) {
-      const page = reader.entries(turnId, 'item', after);
-      if (!page.length) return { snapshot, descriptors };
-      for (const row of page) {
-        if (row.sequence !== after + 1)
-          throw new Error('Native Turn history descriptor sequence is recovery_required.');
-        descriptors.push(row);
-        after = row.sequence;
-      }
-    }
-  });
-  const identity = (record: ControlProductSnapshot['record']) => {
-    const metadata = StoredTurnV1Schema.parse(record);
-    return {
-      id: metadata.id,
-      owner: metadata.owner,
-      threadId: metadata.threadId,
-      triggerActor: metadata.triggerActor,
-    };
-  };
-  try {
-    const before = readSet();
-    if (!before) {
-      reader.close();
-      return undefined;
-    }
-    const originalIdentity = identity(before.snapshot.record);
-    const steps = readNativeTurnHistorySteps(boundScope, turnId);
-    let history: ReturnType<typeof readNativeTurnHistory>;
-    try {
-      for (;;) {
-        if (!sqlite.open || sqlite.inTransaction)
-          throw new Error(
-            'Native Turn history preparation requires a borrowed connection outside SQL.'
-          );
-        const step = steps.next();
-        if (step.done) {
-          history = step.value;
-          break;
-        }
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
-    } finally {
-      steps.return(undefined);
-    }
-    const after = readSet();
-    if (
-      !history ||
-      !after ||
-      !isDeepStrictEqual(before.descriptors, after.descriptors) ||
-      !isDeepStrictEqual(originalIdentity, identity(history.metadata)) ||
-      !isDeepStrictEqual(originalIdentity, identity(after.snapshot.record))
-    )
-      throw new Error('Native Turn history changed during preparation.');
-    const items = structuredClone(history.turn.items);
-    return Object.freeze({
-      readCurrent(): Turn {
-        if (!sqlite.open) throw new Error('Native Turn history borrowed connection is closed.');
-        const current = readSet();
-        if (
-          !current ||
-          !isDeepStrictEqual(originalIdentity, identity(current.snapshot.record)) ||
-          !isDeepStrictEqual(before.descriptors, current.descriptors)
-        )
-          throw new Error('Native Turn history prepared read set changed.');
-        // Metadata revisions can advance without changing the verified immutable history.
-        return nativeTurnWithVerifiedItems(current.snapshot.record, structuredClone(items));
-      },
-    });
-  } catch (error) {
-    reader.close();
-    throw error;
-  }
-}
-
-/** Reads only the retained SSE suffix and its addressed lineage in one fresh native read cut. */
-export function readNativeTurnEventWindow(
-  scope: NativeProductScope,
-  turnId: string
-): { turn: Omit<Turn, 'items'>; events: SseEventEnvelope[] } | undefined {
-  const owner = scope.owner;
-  if (owner.kind !== 'workspace') throw new Error('Workspace Turn stream required.');
-  const reader = getWorkspaceProductReadHandle(scope.path, owner, scope.sqlite);
-  try {
-    return reader.sqlite.transaction(() => {
-      const snapshot = readNativeProduct(scope, 'turn', turnId, reader);
-      if (!snapshot) return undefined;
-      const { items: _items, ...turn } = TurnReaderSchema.parse({ ...snapshot.record, items: [] });
-      if (
-        turn.id !== turnId ||
-        turn.owner.kind !== 'workspace' ||
-        turn.owner.workspaceId !== owner.workspaceId
-      )
-        throw new Error('Native Turn stream lineage is recovery_required.');
-      const head = (
-        reader.sqlite
-          .prepare(
-            "SELECT coalesce(max(sequence),0) AS sequence FROM control_product_entries WHERE kind='event' AND turn_id=?"
-          )
-          .get(turnId) as { sequence: number }
-      ).sequence;
-      if (!Number.isSafeInteger(head) || head < 0)
-        throw new Error('Native Turn stream sequence is recovery_required.');
-      let after = Math.max(0, head - TURN_STREAM_EVENT_WINDOW_SIZE);
-      const events: SseEventEnvelope[] = [];
-      const itemIds = new Set<string>();
-      while (after < head) {
-        const page = reader.entries(
-          turnId,
-          'event',
-          after,
-          Math.min(CONTROL_PRODUCT_LIMITS.pageRows, head - after)
-        );
-        if (!page.length) throw new Error('Native Turn stream suffix is recovery_required.');
-        for (const row of page) {
-          if (
-            row.sequence !== after + 1 ||
-            row.revision !== 1 ||
-            row.id !== `${turnId}:${row.sequence}`
-          )
-            throw new Error('Native Turn stream sequence is recovery_required.');
-          const value = readImmutableProductJson(scope.contentMount, owner, row.content);
-          if (
-            value &&
-            typeof value === 'object' &&
-            'requiredFeatures' in value &&
-            (!Array.isArray(value.requiredFeatures) || value.requiredFeatures.length > 0)
-          )
-            throw new Error('Native product required semantics are unsupported.');
-          const event = readRetainedV1(value, StoredEventV1Schema.parse);
-          if (
-            event.sequence !== row.sequence ||
-            event.workspaceId !== owner.workspaceId ||
-            event.threadId !== turn.threadId ||
-            event.turnId !== turnId ||
-            event.event !== event.data.type.replaceAll('-', '.')
-          )
-            throw new Error('Native Turn stream lineage is recovery_required.');
-          const data = event.data;
-          const itemId =
-            data.type === 'item-created'
-              ? data.item.id
-              : data.type === 'item-completed' || data.type === 'item-delta'
-                ? data.itemId
-                : undefined;
-          if (itemId && !itemIds.has(itemId)) {
-            if (reader.threadItem(turn.threadId, itemId)?.turnId !== turnId)
-              throw new Error('Native Turn stream Item lineage is recovery_required.');
-            itemIds.add(itemId);
-          }
-          assertTurnEventPayloadLineage(
-            event as SseEventEnvelope,
-            owner.workspaceId,
-            turn.threadId,
-            turnId,
-            itemIds
-          );
-          const { schemaVersion: _header, ...payload } = value as Record<string, unknown>;
-          const { schemaVersion: _knownHeader, ...known } = event;
-          events.push(preserveDescriptiveRecord(payload, known, known) as SseEventEnvelope);
-          after = row.sequence;
-        }
-      }
-      return { turn, events };
-    })();
-  } finally {
-    if (scope.sqlite) reader.close();
-  }
 }
 
 /** Reads complete ordered native transcript history and validates retained lineage. */
@@ -2371,63 +2772,6 @@ export function writeWorkspaceFileRecords(
   writeArtifacts(workspaceRoot, records, initialArtifact);
 }
 
-/** Completes interrupted Files publication before the synchronous Workspace loader validates its projection. */
-export async function recoverArtifactVersions(
-  dataRoot: string,
-  target?: { workspaceId: string; workspaceRoot: string; databasePath: string }
-): Promise<void> {
-  const root = join(dataRoot, 'workspaces');
-  const scopes = target
-    ? [target]
-    : listDirectoryNames(root)
-        .filter(
-          (workspaceId) =>
-            workspaceId !== '.staging' && isScopeAdmitted(dataRoot, 'workspace', workspaceId)
-        )
-        .map((workspaceId) => ({
-          workspaceId,
-          workspaceRoot: join(root, workspaceId),
-          databasePath: workspaceDbPath(dataRoot, workspaceId),
-        }));
-  for (const { workspaceId, workspaceRoot, databasePath } of scopes) {
-    try {
-      assertExistingWorkspaceDirectoryParents(workspaceRoot);
-      const owner = { kind: 'workspace' as const, workspaceId };
-      const reader = getWorkspaceProductReadHandle(databasePath, owner);
-      const scope = { ...nativeProductScope(dataRoot, owner, workspaceRoot), path: databasePath };
-      for (const commit of readArtifactVersionCommits(reader.sqlite)) {
-        const path = join(workspaceRoot, 'artifacts', commit.artifactId, 'artifact.json');
-        const head = (await readCanonicalPathIdentity(path))
-          ? readRetainedV1(JSON.parse(readCanonicalTextFile(path)), (value) =>
-              StoredArtifactV1Schema.parse(value)
-            )
-          : undefined;
-        if (head && head.version >= commit.version) continue;
-        if (commit.turnId) {
-          const history = readNativeTurnHistory(scope, commit.turnId);
-          if (
-            !history?.itemRevisions.some(
-              (item) =>
-                item.id === commit.referenceId &&
-                item.threadId === commit.threadId &&
-                item.turnId === commit.turnId &&
-                item.type === 'artifact-reference' &&
-                item.status === 'completed' &&
-                item.artifactId === commit.artifactId &&
-                item.artifactVersion === commit.version
-            )
-          )
-            throw new Error('Accepted Artifact version has no producing Item.');
-        }
-        await publishWorkspaceArtifactVersion({ workspaceRoot, commit });
-      }
-    } catch (error) {
-      if (target) throw error;
-      refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records' });
-    }
-  }
-}
-
 /**
  * Loads one Workspace and every owned record family after the caller admits its root.
  *
@@ -2453,17 +2797,16 @@ export function loadWorkspace(
     );
   }
 
-  const productReader = openControlStoreProductReadHandle(databasePath, {
+  const productReader = openScopedProductReader(databasePath, {
     kind: 'workspace',
     workspaceId,
   });
-  let workspaceRecord: z.infer<typeof WorkspaceSystemRecordSchema>;
-  const threads: Thread[] = [];
   try {
     const native = productReader.get('workspace', workspaceId);
     if (!native)
       throw new Error(`Canonical Workspace metadata is missing from SQLite: ${workspaceId}.`);
-    workspaceRecord = WorkspaceSystemRecordSchema.parse(native.record);
+    const workspaceRecord = WorkspaceSystemRecordSchema.parse(native.record);
+    const threads: Thread[] = [];
     let afterId = '';
     for (;;) {
       const page = productReader.list('thread', afterId);
@@ -2478,120 +2821,117 @@ export function loadWorkspace(
         afterId = thread.id;
       }
     }
+    const workspaceConfig = readRetainedV1(
+      parseJsoncObject(readCanonicalTextFile(workspaceConfigPath), workspaceConfigPath),
+      WorkspaceConfigSchema.parse
+    );
+
+    if (workspaceRecord.id !== workspaceId) {
+      throw new Error(
+        `Workspace record ${workspaceRecord.id} does not match its directory ${workspaceId}.`
+      );
+    }
+
+    const scope = {
+      ...nativeProductScope(
+        dirname(dirname(workspaceRoot)),
+        { kind: 'workspace', workspaceId },
+        workspaceRoot
+      ),
+      path: databasePath,
+      sqlite: productReader.sqlite,
+    };
+    const turns: Turn[] = [];
+    const itemRevisions: Item[] = [];
+    const streamEvents: Array<readonly [string, readonly SseEventEnvelope[]]> = [];
+    const turnCaptureCoverage = new Map<string, CaptureCoverageBinding>();
+    for (const snapshot of listNativeProducts(scope, 'turn')) {
+      const history = readNativeTurnHistory(scope, snapshot.record.id as string)!;
+      verifyTurnFileInputs(workspaceRoot, history.turn);
+      turns.push(history.turn);
+      itemRevisions.push(...history.itemRevisions);
+      if (history.captureCoverage)
+        turnCaptureCoverage.set(history.turn.id, history.captureCoverage);
+      streamEvents.push([
+        history.turn.id,
+        readNativeTurnEvents(scope, history.turn) as SseEventEnvelope[],
+      ]);
+    }
+
+    const threadIds = new Set(threads.map((thread) => thread.id));
+    const turnsById = new Map(turns.map((turn) => [turn.id, turn]));
+    const artifacts = readWorkspaceArtifacts(workspaceRoot, workspaceId, threadIds, turnsById);
+    const acceptedVersions = readScopedArtifactVersionCommits(productReader.sqlite);
+    const latestAccepted = new Map(acceptedVersions.map((commit) => [commit.artifactId, commit]));
+    for (const [artifactId, commit] of latestAccepted) {
+      const artifact = artifacts.find(({ id }) => id === artifactId);
+      if (artifact?.version !== commit.version || artifact.contentDigest !== commit.contentDigest)
+        throw new Error('Artifact head does not match the accepted History version.');
+    }
+    // Published scopes select their current SQL authority. Missing heads never authorize a file fallback.
+    const knowledgeDb = {
+      scope: 'workspace' as const,
+      workspaceId,
+      sqlite: productReader.sqlite,
+    };
+    const selection = readAdmittedWorkspaceKnowledgeSelection(
+      workspaceRoot,
+      workspaceId,
+      knowledgeDb
+    );
+    const knowledge = readWorkspaceKnowledgePages(workspaceRoot, selection);
+    const { knowledgeProposals, knowledgeProposalReviews } =
+      readWorkspaceKnowledgeProposalInventory(workspaceRoot, workspaceId, knowledgeDb);
+    const knowledgeSources = loadKnowledgeSources(
+      workspaceRoot,
+      workspaceId,
+      threadIds,
+      turnsById,
+      selection
+    );
+    const workspace = WorkspaceRecordSchema.parse({
+      ...workspaceRecord,
+      status: workspaceProductStatus(workspaceRoot, workspaceId),
+      name: workspaceConfig.workspace.name,
+      counts: {
+        threadCount: threads.length,
+        artifactCount: artifacts.length,
+        knowledgeEntryCount: knowledge.length,
+      },
+    });
+    const history = parseCanonicalWorkspaceHistory({
+      workspace,
+      threads,
+      turns,
+      itemRevisions,
+      artifacts,
+      knowledgeProposals,
+      knowledgeProposalReviews,
+      knowledgeSources,
+      turnEvents: streamEvents,
+    });
+
+    return {
+      workspace: history.workspace,
+      knowledge,
+      threads: history.threads,
+      turns: history.turns.map((turn) => TurnReaderSchema.parse(turn)),
+      itemRevisions: history.itemRevisions.map((item) => ItemReaderSchema.parse(item)),
+      artifacts: history.artifacts,
+      knowledgeProposals: history.knowledgeProposals,
+      knowledgeProposalReviews: history.knowledgeProposalReviews,
+      knowledgeSources: history.knowledgeSources,
+      streamEvents: history.turnEvents.map(([turnId, events]) => [
+        turnId,
+        events
+          .slice(-TURN_STREAM_EVENT_WINDOW_SIZE)
+          .map((event) => SseEventReaderSchema.parse(event)),
+      ]),
+      turnCaptureCoverage,
+    };
   } finally {
     productReader.close();
   }
-  const workspaceConfig = readRetainedV1(
-    parseJsoncObject(readCanonicalTextFile(workspaceConfigPath), workspaceConfigPath),
-    WorkspaceConfigSchema.parse
-  );
-
-  if (workspaceRecord.id !== workspaceId) {
-    throw new Error(
-      `Workspace record ${workspaceRecord.id} does not match its directory ${workspaceId}.`
-    );
-  }
-
-  const scope = {
-    ...nativeProductScope(
-      dirname(dirname(workspaceRoot)),
-      { kind: 'workspace', workspaceId },
-      workspaceRoot
-    ),
-    path: databasePath,
-  };
-  const turns: Turn[] = [];
-  const itemRevisions: Item[] = [];
-  const streamEvents: Array<readonly [string, readonly SseEventEnvelope[]]> = [];
-  const turnCaptureCoverage = new Map<string, CaptureCoverageBinding>();
-  for (const snapshot of listNativeProducts(scope, 'turn')) {
-    const history = readNativeTurnHistory(scope, snapshot.record.id as string)!;
-    verifyTurnFileInputs(workspaceRoot, history.turn);
-    turns.push(history.turn);
-    itemRevisions.push(...history.itemRevisions);
-    if (history.captureCoverage) turnCaptureCoverage.set(history.turn.id, history.captureCoverage);
-    streamEvents.push([
-      history.turn.id,
-      readNativeTurnEvents(scope, history.turn) as SseEventEnvelope[],
-    ]);
-  }
-
-  const threadIds = new Set(threads.map((thread) => thread.id));
-  const turnsById = new Map(turns.map((turn) => [turn.id, turn]));
-  const artifacts = readWorkspaceArtifacts(workspaceRoot, workspaceId, threadIds, turnsById);
-  const acceptedVersions = readArtifactVersionCommits(
-    getWorkspaceProductReadHandle(databasePath, { kind: 'workspace', workspaceId }).sqlite
-  );
-  const latestAccepted = new Map(acceptedVersions.map((commit) => [commit.artifactId, commit]));
-  for (const [artifactId, commit] of latestAccepted) {
-    const artifact = artifacts.find(({ id }) => id === artifactId);
-    if (artifact?.version !== commit.version || artifact.contentDigest !== commit.contentDigest)
-      throw new Error('Artifact head does not match the accepted History version.');
-  }
-  // Published scopes select their current SQL authority. Missing heads never authorize a file fallback.
-  const knowledgeDb = {
-    scope: 'workspace' as const,
-    workspaceId,
-    sqlite: getWorkspaceProductReadHandle(databasePath, { kind: 'workspace', workspaceId }).sqlite,
-  };
-  const selection = readAdmittedWorkspaceKnowledgeSelection(
-    workspaceRoot,
-    workspaceId,
-    knowledgeDb
-  );
-  const knowledge = readWorkspaceKnowledgePages(workspaceRoot, selection);
-  const { knowledgeProposals, knowledgeProposalReviews } = readWorkspaceKnowledgeProposalInventory(
-    workspaceRoot,
-    workspaceId,
-    knowledgeDb
-  );
-  const knowledgeSources = loadKnowledgeSources(
-    workspaceRoot,
-    workspaceId,
-    threadIds,
-    turnsById,
-    selection
-  );
-  const workspace = WorkspaceRecordSchema.parse({
-    ...workspaceRecord,
-    status: workspaceProductStatus(workspaceRoot, workspaceId),
-    name: workspaceConfig.workspace.name,
-    counts: {
-      threadCount: threads.length,
-      artifactCount: artifacts.length,
-      knowledgeEntryCount: knowledge.length,
-    },
-  });
-  const history = parseCanonicalWorkspaceHistory({
-    workspace,
-    threads,
-    turns,
-    itemRevisions,
-    artifacts,
-    knowledgeProposals,
-    knowledgeProposalReviews,
-    knowledgeSources,
-    turnEvents: streamEvents,
-  });
-
-  return {
-    workspace: history.workspace,
-    knowledge,
-    threads: history.threads,
-    turns: history.turns.map((turn) => TurnReaderSchema.parse(turn)),
-    itemRevisions: history.itemRevisions.map((item) => ItemReaderSchema.parse(item)),
-    artifacts: history.artifacts,
-    knowledgeProposals: history.knowledgeProposals,
-    knowledgeProposalReviews: history.knowledgeProposalReviews,
-    knowledgeSources: history.knowledgeSources,
-    streamEvents: history.turnEvents.map(([turnId, events]) => [
-      turnId,
-      events
-        .slice(-TURN_STREAM_EVENT_WINDOW_SIZE)
-        .map((event) => SseEventReaderSchema.parse(event)),
-    ]),
-    turnCaptureCoverage,
-  };
 }
 
 /** Writes only authored Workspace configuration; native system metadata belongs to its separate SQL owner. */
@@ -2825,7 +3165,7 @@ export function readWorkspaceKnowledgePages(
     .map(([path, content]) => parseOwnedKnowledgePage(path, path.slice(0, -3), content));
 }
 
-/** Selects exact SQL Knowledge authority on the borrowed Workspace connection or retained read handle. */
+/** Selects exact SQL Knowledge authority on the borrowed Workspace connection or a short read handle. */
 export function readAdmittedWorkspaceKnowledgeSelection(
   workspaceRoot: string,
   workspaceId: string,
@@ -2833,24 +3173,29 @@ export function readAdmittedWorkspaceKnowledgeSelection(
   // Immutable content only; the physical handle, default KB and SQL head remain current reads.
   preparedSelection?: WorkspaceNotebookSelection
 ): WorkspaceNotebookSelection {
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const sqlite =
-    workspaceDb?.sqlite ??
-    getWorkspaceProductReadHandle(workspaceFileDbPath(workspaceRoot, workspaceId), owner).sqlite;
   if (workspaceDb && (workspaceDb.scope !== 'workspace' || workspaceDb.workspaceId !== workspaceId))
     throw new Error('Workspace Knowledge binding is recovery_required.');
-  const config = readRetainedV1(
-    parseJsoncObject(readCanonicalTextFile(join(workspaceRoot, 'config', 'workspace.jsonc'))),
-    WorkspaceConfigSchema.parse
-  );
-  const knowledgeBaseId = config.workspace.defaultKnowledgeBaseId;
-  if (!knowledgeBaseId) throw new Error('Workspace Knowledge binding is recovery_required.');
-  return readWorkspaceNotebookSelection({
-    workspaceRoot,
-    workspaceDb: { scope: 'workspace', workspaceId, sqlite },
-    knowledgeBaseId,
-    preparedSelection,
-  });
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const reader = workspaceDb?.sqlite
+    ? undefined
+    : openScopedProductReader(workspaceFileDbPath(workspaceRoot, workspaceId), owner);
+  const sqlite = workspaceDb?.sqlite ?? reader!.sqlite;
+  try {
+    const config = readRetainedV1(
+      parseJsoncObject(readCanonicalTextFile(join(workspaceRoot, 'config', 'workspace.jsonc'))),
+      WorkspaceConfigSchema.parse
+    );
+    const knowledgeBaseId = config.workspace.defaultKnowledgeBaseId;
+    if (!knowledgeBaseId) throw new Error('Workspace Knowledge binding is recovery_required.');
+    return readWorkspaceNotebookSelection({
+      workspaceRoot,
+      workspaceDb: { scope: 'workspace', workspaceId, sqlite },
+      knowledgeBaseId,
+      preparedSelection,
+    });
+  } finally {
+    reader?.close();
+  }
 }
 
 /** Reads original Proposal/Review rows on the borrowed Workspace connection or retained read handle. */
@@ -2908,70 +3253,75 @@ function* readWorkspaceKnowledgeProposalInventoryWithOwners(
 ): Generator<void, ReturnType<typeof readWorkspaceKnowledgeProposalInventory>, void> {
   if (workspaceDb && (workspaceDb.scope !== 'workspace' || workspaceDb.workspaceId !== workspaceId))
     throw new Error('Workspace Knowledge Proposal binding is recovery_required.');
-  const sqlite =
-    workspaceDb?.sqlite ??
-    getWorkspaceProductReadHandle(workspaceFileDbPath(workspaceRoot, workspaceId), {
-      kind: 'workspace',
-      workspaceId,
-    }).sqlite;
+  const reader = workspaceDb?.sqlite
+    ? undefined
+    : openScopedProductReader(workspaceFileDbPath(workspaceRoot, workspaceId), {
+        kind: 'workspace',
+        workspaceId,
+      });
+  const sqlite = workspaceDb?.sqlite ?? reader!.sqlite;
   const db = { scope: 'workspace' as const, workspaceId, sqlite };
   const knowledgeProposals: KnowledgeProposalRecord[] = [];
   const knowledgeProposalReviews: KnowledgeProposalReviewRecord[] = [];
-  const selectedIds = synchronousIdSelection
-    ? (sqlite
-        .prepare('SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id')
-        .all() as { proposal_id: string }[])
-    : undefined;
-  let after: string | undefined;
-  for (;;) {
-    const rows =
-      selectedIds ??
-      ((after === undefined
-        ? sqlite
-            .prepare(
-              'SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id LIMIT ?'
-            )
-            .all(CONTROL_PRODUCT_LIMITS.pageRows)
-        : sqlite
-            .prepare(
-              'SELECT proposal_id FROM knowledge_notebook_proposals WHERE proposal_id > ? ORDER BY proposal_id LIMIT ?'
-            )
-            .all(after, CONTROL_PRODUCT_LIMITS.pageRows)) as { proposal_id: string }[]);
-    if (!rows.length) return { knowledgeProposals, knowledgeProposalReviews };
-    yield;
-    for (const row of rows) {
-      const selected = readControlKnowledgeProposal(db, row.proposal_id);
-      if (!selected) throw new Error('Workspace Knowledge Proposal is recovery_required.');
+  try {
+    const selectedIds = synchronousIdSelection
+      ? (sqlite
+          .prepare('SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id')
+          .all() as { proposal_id: string }[])
+      : undefined;
+    let after: string | undefined;
+    for (;;) {
+      const rows =
+        selectedIds ??
+        ((after === undefined
+          ? sqlite
+              .prepare(
+                'SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id LIMIT ?'
+              )
+              .all(PRODUCT_PAGE_ROWS)
+          : sqlite
+              .prepare(
+                'SELECT proposal_id FROM knowledge_notebook_proposals WHERE proposal_id > ? ORDER BY proposal_id LIMIT ?'
+              )
+              .all(after, PRODUCT_PAGE_ROWS)) as { proposal_id: string }[]);
+      if (!rows.length) return { knowledgeProposals, knowledgeProposalReviews };
       yield;
-      const content = selected.proposal.documentContent;
-      const bytes = readImmutableContentBytes(
-        {
-          root: join(workspaceRoot, 'knowledge', 'content'),
-          knowledgeBaseId: selected.proposal.knowledgeBaseId,
-          mount: content.reference.locator.mount,
-        },
-        { kind: 'workspace', workspaceId },
-        content,
-        content.byteLength
-      );
-      const proposal = parseWorkspaceKnowledgeProposalDocument(
-        workspaceRoot,
-        workspaceId,
-        row.proposal_id,
-        new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      );
-      if (
-        proposal.baseRevision !== selected.proposal.baseRevision ||
-        proposal.candidateRevision !== selected.proposal.candidateRevision ||
-        proposal.contentDigest !== selected.proposal.contentDigest
-      )
-        throw new Error('Workspace Knowledge Proposal is recovery_required.');
-      knowledgeProposals.push(proposal);
-      knowledgeProposalReviews.push(...selected.reviews);
-      yield;
+      for (const row of rows) {
+        const selected = readControlKnowledgeProposalRow(db, row.proposal_id);
+        if (!selected) throw new Error('Workspace Knowledge Proposal is recovery_required.');
+        yield;
+        const content = selected.proposal.documentContent;
+        const bytes = readImmutableContentBytes(
+          {
+            root: join(workspaceRoot, 'knowledge', 'content'),
+            knowledgeBaseId: selected.proposal.knowledgeBaseId,
+            mount: content.reference.locator.mount,
+          },
+          { kind: 'workspace', workspaceId },
+          content,
+          content.byteLength
+        );
+        const proposal = parseWorkspaceKnowledgeProposalDocument(
+          workspaceRoot,
+          workspaceId,
+          row.proposal_id,
+          new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        );
+        if (
+          proposal.baseRevision !== selected.proposal.baseRevision ||
+          proposal.candidateRevision !== selected.proposal.candidateRevision ||
+          proposal.contentDigest !== selected.proposal.contentDigest
+        )
+          throw new Error('Workspace Knowledge Proposal is recovery_required.');
+        knowledgeProposals.push(proposal);
+        knowledgeProposalReviews.push(...selected.reviews);
+        yield;
+      }
+      if (selectedIds) return { knowledgeProposals, knowledgeProposalReviews };
+      after = rows.at(-1)!.proposal_id;
     }
-    if (selectedIds) return { knowledgeProposals, knowledgeProposalReviews };
-    after = rows.at(-1)!.proposal_id;
+  } finally {
+    reader?.close();
   }
 }
 
