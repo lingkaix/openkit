@@ -21,7 +21,7 @@ export interface AttentionRequest {
  * Reads what waits for a person in the records of one owner.
  *
  * An owner returns a row only when this caller may take part in the decision. A row that names a
- * Turn needs no check of its Thread: `attention.list` leaves out every Thread that the caller may
+ * Turn needs no check of its Thread: `presentAttention` leaves out every Thread that the caller may
  * not see. The list also adds who started the Turn, bounds the texts and sorts.
  */
 export type AttentionSource = (request: AttentionRequest) => Promise<readonly HumanAttentionRow[]>;
@@ -36,6 +36,33 @@ export function openThreadAction(threadId: string): HumanAttentionAction {
   };
 }
 
+/** Adds who started the Turn of each row, bounds the texts and sorts, oldest first. */
+export async function presentAttention(
+  dataRoot: string,
+  { workspaceId, context }: AttentionRequest,
+  rows: readonly HumanAttentionRow[]
+): Promise<HumanAttentionRow[]> {
+  const history = {
+    ...workspaceHistory(dataRoot, workspaceId, context.caller),
+    signal: context.signal,
+  };
+  const starts = await readTurnStarts(
+    history,
+    rows.flatMap(({ turnId }) => (turnId ? [turnId] : []))
+  );
+  const viewerId = context.caller.kind === 'user' ? context.caller.userId : null;
+  return rows
+    .flatMap((row) => {
+      const start = row.turnId ? starts.get(row.turnId) : undefined;
+      if (row.turnId && start?.threadId !== row.threadId) return [];
+      return [present(row, start, viewerId)];
+    })
+    .sort(
+      (left, right) =>
+        compareCodeUnits(left.createdAt, right.createdAt) || compareCodeUnits(left.id, right.id)
+    );
+}
+
 /** Joins the rows of every owner. A source that fails fails the list; a short list would mislead. */
 export function createAttentionOperations(
   dataRoot: string,
@@ -44,29 +71,7 @@ export function createAttentionOperations(
   return {
     'attention.list': async ({ workspaceId }, context) => {
       const found = await Promise.all(sources.map((read) => read({ workspaceId, context })));
-      const rows = found.flat();
-      const history = {
-        ...workspaceHistory(dataRoot, workspaceId, context.caller),
-        signal: context.signal,
-      };
-      const starts = await readTurnStarts(
-        history,
-        rows.flatMap(({ turnId }) => (turnId ? [turnId] : []))
-      );
-      const viewerId = context.caller.kind === 'user' ? context.caller.userId : null;
-      return {
-        items: rows
-          .flatMap((row) => {
-            const start = row.turnId ? starts.get(row.turnId) : undefined;
-            if (row.turnId && start?.threadId !== row.threadId) return [];
-            return [present(row, start, viewerId)];
-          })
-          .sort(
-            (left, right) =>
-              compareCodeUnits(left.createdAt, right.createdAt) ||
-              compareCodeUnits(left.id, right.id)
-          ),
-      };
+      return { items: await presentAttention(dataRoot, { workspaceId, context }, found.flat()) };
     },
   };
 }

@@ -9,7 +9,7 @@ import {
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { artifactReviewAttention, pendingRequestAttention } from '../history-attention.js';
 import { searchHistory } from '../history-search.js';
-import { publicOperationActor } from '../operation-contract.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import {
   createCommandIntentCheck,
   createPendingRequestOperationImplementations,
@@ -21,6 +21,7 @@ import { startGateExpirySweep } from '../runtime/gate.js';
 import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
 import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { createThreadDashboard } from '../thread-dashboard.js';
 import { createThreadOperations } from '../thread-operations.js';
 import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
 import { createTurnOperations, type ReadTurnExecutionFacts } from '../turn-operations.js';
@@ -75,6 +76,16 @@ export function createHistoryModule(
         : []),
     ];
   };
+  const permits = (
+    context: AdmittedOperationContext,
+    workspaceId: string,
+    policyOperation: NonNullable<Parameters<typeof authorizeWorkspace>[3]['policyOperation']>,
+    mutating: boolean
+  ) =>
+    authorizeWorkspace(admission, publicOperationActor(context), workspaceId, {
+      mutating,
+      policyOperation,
+    }) !== null;
   const expiry = { stop: () => {} };
   return {
     owner: 'History',
@@ -84,10 +95,16 @@ export function createHistoryModule(
         mayReadReference,
         attention,
         mayRead: (context, workspaceId, policyOperation) =>
-          authorizeWorkspace(admission, publicOperationActor(context), workspaceId, {
-            mutating: false,
-            policyOperation,
-          }) !== null,
+          permits(context, workspaceId, policyOperation, false),
+      }),
+      'thread.dashboard': createThreadDashboard({
+        dataRoot,
+        runtimeConfig: services.runtimeConfig,
+        attention,
+        may: (context, workspaceId, permission) =>
+          permits(context, workspaceId, permission, !permission.endsWith('.read')),
+        mayApprove: (context, gate) =>
+          passesCommandIntentCheck(() => checkCommandIntent(gate, publicOperationActor(context))),
       }),
       ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({

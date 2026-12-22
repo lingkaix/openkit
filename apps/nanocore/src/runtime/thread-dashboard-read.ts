@@ -1,0 +1,227 @@
+import type { TimelineItem } from '@openkit/app-api-schemas';
+import { type Item, type Thread, ThreadIdSchema } from '@openkit/protocol';
+import { isReviewBackingArtifact } from '../artifact-storage-operations.js';
+import { currentArtifactVersion } from '../storage/artifacts/artifact-version-records.js';
+import { contentMount } from '../storage/content-body.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+} from '../storage/core-write-operation-table.js';
+import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import { type GateRecord, rowToGateRecord } from './gate.js';
+import { SELECT_GATE_COLUMNS } from './gate-records.js';
+import {
+  authorizeHistoryCaller,
+  type HistoryRequest,
+  parseHistoryRequest,
+} from './history-operations.js';
+import {
+  listTurnRowsBefore,
+  readActiveTurnRow,
+  readThreadRow,
+  type TurnMetadata,
+} from './history-records.js';
+import { mayReadThreadItem } from './reference-audience.js';
+import { presentItem } from './thread-timeline-items.js';
+import {
+  END,
+  readItemPlace,
+  readItemPlaces,
+  readPlacedItem,
+  type TimelineReader,
+  type TimelineShape,
+  typesOf,
+} from './thread-timeline-windows.js';
+
+/** Most requests and Artifacts that one dashboard shows. */
+const LIMITS = { requests: 8, artifacts: 8, planBytes: 4608 } as const;
+
+interface DashboardRequest extends HistoryRequest {
+  readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+  readonly threadId: string;
+  readonly shape: TimelineShape;
+}
+
+/** What History knows about a Thread now. Everything comes from one read transaction. */
+export interface StoredDashboard {
+  readonly thread: Thread;
+  /** The run that is active, or the newest one. */
+  readonly run: {
+    readonly turn: TurnMetadata;
+    readonly active: boolean;
+    /** The model of a run that Core runs itself. */
+    readonly modelId: string | null;
+    readonly lastEventAt: string | null;
+    readonly step: {
+      readonly itemId: string;
+      readonly kind: Item['type'];
+      readonly title: string | null;
+      readonly startedAt: string;
+    } | null;
+  } | null;
+  readonly latestPlan: TimelineItem | null;
+  /** Outputs that the Thread named last, newest first. */
+  readonly artifacts: readonly { readonly artifactId: string; readonly version: number }[];
+  /** Open requests that this person may answer, and those of the current run. */
+  readonly requests: readonly GateRecord[];
+}
+
+function parseRequest(payload: unknown): DashboardRequest {
+  const { owner, caller } = parseHistoryRequest(payload);
+  const { threadId, shape } = payload as DashboardRequest;
+  if (owner.kind !== 'workspace') throw new StorageOperationRefusalError('invalid_request');
+  return { owner, caller, shape, threadId: ThreadIdSchema.parse(threadId) };
+}
+
+export const threadDashboardOperations = defineOwnerStorageOperations('History', {
+  read: {
+    kind: 'read',
+    op: 'history.thread.dashboard',
+    families: ['workspace'] as const,
+    validateInput: parseRequest,
+    bindSubject: ({ owner }: DashboardRequest) => `workspace:${owner.workspaceId}`,
+    authorize: authorizeHistoryCaller,
+    validateOutput: (value: unknown) => value as StoredDashboard,
+    handler: readDashboard,
+  },
+});
+
+function readDashboard(ctx: StorageReadContext, request: DashboardRequest): StoredDashboard {
+  const { tx } = ctx;
+  const { owner, caller, threadId, shape } = request;
+  const row = readThreadRow(tx, owner, threadId);
+  if (!row || !mayReadThreadRecord(row.thread, caller))
+    throw new StorageOperationRefusalError('not_found');
+  const history = {
+    tx,
+    owner,
+    contentRoot: ctx.dataRoot ? contentMount(ctx.dataRoot, owner).root : null,
+  };
+  const reader: TimelineReader = {
+    ...history,
+    threadId,
+    shape,
+    mayRead: (item) => mayReadThreadItem(history, caller, item),
+    mayReadAudit: false,
+  };
+  const activeRow = readActiveTurnRow(tx, owner, threadId);
+  const current = activeRow ?? listTurnRowsBefore(tx, owner, threadId, END, 1)[0];
+  return {
+    thread: row.thread,
+    run: current
+      ? {
+          turn: current.turn,
+          active: activeRow !== null,
+          modelId: current.stored.internalExecution?.logicalModelId ?? null,
+          lastEventAt: readLastEventAt(reader, current.turn.id),
+          step: activeRow ? readCurrentStep(reader, current.turn.id) : null,
+        }
+      : null,
+    latestPlan: readLatestPlan(reader),
+    artifacts: readNewestOutputs(reader),
+    requests: readRequests(reader, caller, current?.turn.id ?? null),
+  };
+}
+
+/** The newest step that is still open. */
+function readCurrentStep(reader: TimelineReader, turnId: string) {
+  const open = reader.tx.get<{ readonly id: string }>(
+    `SELECT id FROM control_product_entries
+     WHERE kind = 'item' AND turn_id = ? AND is_current = 1
+       AND json_extract(read_metadata_json, '$.status') = 'in_progress'
+       AND json_extract(identity_json, '$.type') IN (SELECT value FROM json_each(?))
+     ORDER BY sequence DESC LIMIT 1`,
+    turnId,
+    JSON.stringify(typesOf(reader, 'step'))
+  );
+  if (!open) return null;
+  const item = readPlacedItem(reader, open.id);
+  if (!reader.mayRead(item)) return null;
+  const { id: itemId, type: kind, createdAt: startedAt } = item;
+  const title =
+    item.type === 'command-execution'
+      ? item.command
+      : item.type === 'tool-call'
+        ? item.tool
+        : item.type === 'file-change'
+          ? item.path
+          : null;
+  return { itemId, kind, title, startedAt };
+}
+
+function readLastEventAt({ tx }: TimelineReader, turnId: string): string | null {
+  return (
+    tx.get<{ readonly at: string | null }>(
+      `SELECT json_extract(json_extract(content_json, '$.reference.body'), '$.timestamp') AS at
+       FROM control_product_entries WHERE kind = 'event' AND turn_id = ?
+       ORDER BY sequence DESC LIMIT 1`,
+      turnId
+    )?.at ?? null
+  );
+}
+
+/** Items of one type in the whole Thread, newest first. */
+function newestItems({ tx, threadId }: TimelineReader, type: Item['type'], limit: number) {
+  return tx
+    .all<{ readonly id: string }>(
+      `SELECT e.id AS id FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+       WHERE t.thread_id = ? AND e.kind = 'item' AND e.revision = 1
+         AND json_extract(e.identity_json, '$.type') = ?
+       ORDER BY t.admission_order DESC, e.sequence DESC LIMIT ?`,
+      threadId,
+      type,
+      limit
+    )
+    .map(({ id }) => id);
+}
+
+function readLatestPlan(reader: TimelineReader): TimelineItem | null {
+  const [id] = newestItems(reader, 'plan', 1);
+  if (!id) return null;
+  return presentItem(
+    reader,
+    readPlacedItem(reader, id),
+    LIMITS.planBytes,
+    readItemPlace(reader, id)
+  );
+}
+
+/** References to a version that is still the current one. The evidence of a Review is no output. */
+function readNewestOutputs(reader: TimelineReader) {
+  const outputs = new Map<string, number>();
+  for (const id of newestItems(reader, 'artifact-reference', LIMITS.artifacts)) {
+    const item = readPlacedItem(reader, id);
+    if (item.type !== 'artifact-reference' || !reader.mayRead(item)) continue;
+    const { artifactId, artifactVersion } = item;
+    if (
+      currentArtifactVersion(reader.tx, artifactId) === artifactVersion &&
+      !isReviewBackingArtifact(reader.tx, artifactId)
+    )
+      outputs.set(artifactId, artifactVersion);
+  }
+  return [...outputs].map(([artifactId, version]) => ({ artifactId, version }));
+}
+
+function readRequests(
+  { tx, owner, threadId }: TimelineReader,
+  caller: StorageCaller,
+  turnId: string | null
+): GateRecord[] {
+  if (caller.kind !== 'user') return [];
+  return tx
+    .all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE workspace_id = ? AND thread_id = ? AND (responsible_user_id = ? OR ?)
+         AND (state = 'pending' OR raising_turn_id = ?)
+       ORDER BY state = 'pending' DESC, created_at DESC, request_id LIMIT ?`,
+      owner.workspaceId,
+      threadId,
+      caller.userId,
+      caller.isDeploymentAdministrator ? 1 : 0,
+      turnId,
+      LIMITS.requests
+    )
+    .map(rowToGateRecord);
+}
