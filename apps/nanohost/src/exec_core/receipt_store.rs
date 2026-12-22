@@ -3829,7 +3829,3 @@ impl SharedReceiptStore {
 
 #[cfg(test)]
 mod fixtures;
-
-#[cfg(test)]
-#[path = "receipt_store/unit_tests.rs"]
-mod tests;

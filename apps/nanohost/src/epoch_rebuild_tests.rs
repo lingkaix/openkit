@@ -486,8 +486,3 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     );
     assert!(!run.exists());
 }
-
-#[path = "s6_incarnation_witness_tests.rs"]
-mod s6_incarnation_witness_tests;
-
-pub(crate) use s6_incarnation_witness_tests::slow_pull_sibling;

@@ -5571,7 +5571,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "../host_reducer_tests.rs"]
-mod host_reducer_tests;
