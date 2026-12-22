@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { canonicalIdentifierName } from '@openkit/protocol';
+import { AnswerUserInputRequestSchema, canonicalIdentifierName } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -55,26 +55,45 @@ export function createDiscordOwner(
     });
     const db = client();
     const externalAccountId = command.user.id;
+    const { name, options } = command.data.options[0]!;
+    const fields = new Map(options.map((o) => [o.name, o.value]));
+    const required =
+      name === 'pair'
+        ? 'challenge'
+        : name === 'answer'
+          ? 'answers,disclosure,request,thread,workspace'
+          : name === 'deny'
+            ? 'disclosure,request,thread,workspace'
+            : 'request,thread,workspace';
+    const valid =
+      fields.size === options.length && [...fields.keys()].sort().join(',') === required;
+    const source = {
+      workspaceId: fields.get('workspace') ?? '',
+      threadId: fields.get('thread') ?? '',
+      requestId: fields.get('request') ?? '',
+    };
     try {
+      const binding =
+        valid && name !== 'pair' ? await db.read(target, ops.resolve, externalAccountId) : null;
+      // Even an invalid or currently inaccessible selector consumes its signed occurrence.
+      const view = binding
+        ? await inspectPending(services, binding.userId, source).catch(() => null)
+        : null;
+      // Capture only references confirmed by the Gate. The account and signed fields never enter the receipt.
+      const origin =
+        binding && view?.status === 'available'
+          ? { ...source, userId: binding.userId, revision: binding.revision, turnId: view.turnId }
+          : null;
       const outcome = await db.write(target, ops.inbound, {
         requestId,
         eventId,
         applicationId,
         payloadDigest,
+        origin,
       });
       if (outcome.replayed) return reply(unknown);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'idempotency_key_conflict')
-        return reply('Interaction identity conflict.');
-      return reply(unknown);
-    }
-    const { name, options } = command.data.options[0]!;
-    const fields = new Map(options.map((o) => [o.name, o.value]));
-    const names = [...fields.keys()].sort().join(',');
-    if (fields.size !== options.length) return reply(unavailable);
-    try {
+      if (!valid) return reply(unavailable);
       if (name === 'pair') {
-        if (names !== 'challenge') return reply(unavailable);
         const { value } = await db.write(target, ops.pair, {
           requestId,
           externalAccountId,
@@ -86,23 +105,9 @@ export function createDiscordOwner(
             : 'The pairing is unavailable. Start a new pairing in OpenKit.'
         );
       }
-      const required =
-        name === 'answer'
-          ? 'answers,disclosure,request,thread,workspace'
-          : name === 'deny'
-            ? 'disclosure,request,thread,workspace'
-            : 'request,thread,workspace';
-      if (names !== required) return reply(unavailable);
-      const binding = await db.read(target, ops.resolve, externalAccountId);
-      if (!binding) return reply(unavailable);
+      if (!binding || !view) return reply(unavailable);
       const { userId, revision } = binding;
-      const source = {
-        workspaceId: fields.get('workspace')!,
-        threadId: fields.get('thread')!,
-        requestId: fields.get('request')!,
-      };
       const { workspaceId, threadId } = source;
-      const view = await inspectPending(services, userId, source);
       if (view.status === 'unavailable') return reply(unavailable);
       if (view.status === 'app-only' && view.automation)
         return reply(DISCORD_AUTOMATION_NOTICE + ' ' + appUrl);
@@ -133,7 +138,7 @@ export function createDiscordOwner(
       }
       if ((name === 'deny') !== (view.kind === 'approval') || !view.responseAllowed)
         return reply(unavailable);
-      const answers = name === 'answer' ? JSON.parse(fields.get('answers')!) : null;
+      const channelProof = { revision, tokenDigest: discordDigest(fields.get('disclosure')!) };
       const recheckEntry = async () => {
         const current = await inspectPending(services, userId, source);
         if (
@@ -141,7 +146,7 @@ export function createDiscordOwner(
           discordViewDigest(current) !== proof.contentDigest ||
           !(await db.read(target, ops.check, {
             ...proof,
-            tokenDigest: discordDigest(fields.get('disclosure')!),
+            tokenDigest: channelProof.tokenDigest,
           }))
         )
           throw new OperationError('channel_disclosure_changed', 'Disclosure unavailable.', 409);
@@ -151,6 +156,7 @@ export function createDiscordOwner(
         actor: { kind: 'session' as const, userId },
         publicRequestId: requestId,
         recheckEntry,
+        channelProof,
       };
       if (name === 'deny')
         await services.invoke(
@@ -168,11 +174,19 @@ export function createDiscordOwner(
       else
         await services.invoke(
           'question.answer',
-          { workspaceId, threadId, userInputRequestId: source.requestId, answers, requestId },
+          AnswerUserInputRequestSchema.parse({
+            workspaceId,
+            threadId,
+            userInputRequestId: source.requestId,
+            answers: JSON.parse(fields.get('answers')!),
+            requestId,
+          }),
           entry
         );
       return reply('Response recorded.');
     } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'idempotency_key_conflict')
+        return reply('Interaction identity conflict.');
       return reply(
         error instanceof OperationError || error instanceof SyntaxError ? unavailable : unknown
       );

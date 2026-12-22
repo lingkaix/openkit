@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
 import { createGate } from '../runtime/gate.js';
 import { openThread } from '../runtime/thread-commands.js';
@@ -36,7 +37,7 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
       actor,
       authentication: null,
       userId,
-      visibility: 'private',
+      visibility: 'workspace',
       requestId: randomUUID(),
       name: 'Choose',
     });
@@ -60,6 +61,13 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
     );
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
     const requestId = `pr_${randomUUID()}`;
+    const db = new Database(target.dbPath, { readonly: true });
+    const revision = db
+      .prepare('SELECT revision FROM control_turns WHERE id=?')
+      .pluck()
+      .get(raisingTurnId);
+    db.close();
+    if (typeof revision !== 'number') throw new Error('Missing parent Turn');
     await createGate(dataRoot, target, {
       requestId,
       workspaceId,
@@ -70,7 +78,7 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
       requesterKind: 'worker',
       responsibleUserId: userId,
       expectedGeneration: target.generation,
-      expectedTurnRevision: 1,
+      expectedTurnRevision: revision,
       questions: [
         {
           id: 'q1',
@@ -93,6 +101,20 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   const deliver = (name: string, fields: Record<string, string>) =>
     discord.deliver(core, discord.command('4801', name, fields));
   ok(await deliver('pair', { challenge }));
+  const list = async () => ok(await core.call('notification.list', {}, session));
+  const page = await list();
+  expect(page.items).toHaveLength(2);
+  expect(JSON.stringify(page)).not.toContain('Private question');
+  expect(JSON.stringify(page)).not.toContain('Proceed with the report?');
+  expect(
+    (
+      await core.call(
+        'notification.send',
+        { deliveryId: page.items[0].id, expectedAttemptId: null },
+        session
+      )
+    ).body.code
+  ).toBe('channel_unavailable');
   expect((await deliver('inspect', secret)).raw).not.toContain('Private question');
   const reply = ok(await deliver('inspect', question));
   expect(reply.data.content).toContain('Proceed with the report?');
@@ -102,4 +124,5 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   expect(ok(await discord.deliver(core, answer)).data.content).toBe('Response recorded.');
   expect(ok(await discord.deliver(core, answer)).data.content).not.toBe('Response recorded.');
   expect((await deliver('inspect', question)).raw).not.toContain('Proceed with the report?');
+  expect((await list()).items).toHaveLength(1);
 });

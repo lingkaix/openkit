@@ -23,6 +23,8 @@ export interface HarnessLoginReplacement {
 
 /** Request-local facts supplied only by trusted entry assembly. */
 export interface OperationRequestFacts {
+  /** From the verified Channel entry only, never from operation input. */
+  readonly channelProof?: import('./channels/discord-storage.js').ChannelProof | undefined;
   /** Trusted transport currentness repeated around admission waits; never operation JSON. */
   readonly recheckEntry?: () => void | Promise<void>;
   /** Exact previous access delivery selected by the private Login handler, never operation JSON. */

@@ -1,6 +1,8 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
+import { canonicalJsonText, UserInputQuestionSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
+import type { GateRecord } from '../runtime/gate.js';
 
 /** Discord inline response. Protected replies are private and disable mentions. */
 export type DiscordReply =
@@ -161,6 +163,27 @@ export function readVerifiedDiscordCommand(
   }
   if (envelope.type !== 2) return { state: 'unsupported' } as const;
   return { state: 'command', eventId: envelope.id, command: command.data } as const;
+}
+
+/** Inspection and the deciding transaction bind the same complete effect or non-secret questions. */
+export function discordView(gate: GateRecord): DiscordPendingView {
+  if (gate.requesterKind === 'automation') return { status: 'app-only', automation: true };
+  const effect = gate.governedIntent;
+  const questions = UserInputQuestionSchema.array().safeParse(gate.questions).data;
+  if (gate.kind === 'approval') {
+    if (effect?.operation !== 'workspace.resource-access-change' || !effect.change)
+      return { status: 'app-only' };
+  } else if (!questions?.length || questions.some((q) => q.isSecret)) return { status: 'app-only' };
+  return {
+    status: 'available',
+    kind: gate.kind,
+    workspaceId: gate.workspaceId,
+    threadId: gate.threadId,
+    pendingRequestId: gate.requestId,
+    turnId: gate.raisingTurnId,
+    content: canonicalJsonText(gate.kind === 'approval' ? effect?.change : questions),
+    responseAllowed: true,
+  };
 }
 
 /** Hashes boundary bytes without retaining their sensitive content. */

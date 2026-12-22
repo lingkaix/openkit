@@ -1,4 +1,3 @@
-import { canonicalJsonText } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { authorityOf } from '../composition/history.js';
 import { admitRequest } from '../operation-admission.js';
@@ -6,14 +5,42 @@ import {
   createCommandIntentCheck,
   passesCommandIntentCheck,
 } from '../pending-request-operations.js';
-import { getGate } from '../runtime/gate.js';
+import { getGate, listGates, workspaceIdFromTarget } from '../runtime/gate.js';
+import type { StorageDbTarget } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import type { DiscordPendingView } from './discord-interaction.js';
+import { type DiscordPendingView, discordView } from './discord-interaction.js';
 
 export interface PendingSource {
   workspaceId: string;
   threadId: string;
   requestId: string;
+}
+
+/** Discovery is per person. Each reference is checked again with its exact Thread before publication. */
+export async function pendingIn(
+  services: CoreServices,
+  userId: string,
+  target: StorageDbTarget<'workspace'>
+) {
+  const workspaceId = workspaceIdFromTarget(target);
+  const actor = { kind: 'session' as const, userId };
+  const policyOperation = 'approval.respond' as const;
+  return admitRequest(
+    services.admission,
+    actor,
+    { workspaceId, policyOperation, mutating: true },
+    async () => {
+      const actorAuthority = await authorityOf(services)({ actor, workspaceId, policyOperation });
+      if (!actorAuthority.policyPermits) return [];
+      return listGates(
+        services.dataRoot,
+        target,
+        workspaceId,
+        { actorId: userId, actorAuthority },
+        { state: 'pending' }
+      );
+    }
+  );
 }
 
 /** Binding proves account control only. The ordinary user's present policy and Gate decide whether the exact source is visible. */
@@ -64,25 +91,5 @@ export async function inspectPending(
 ): Promise<DiscordPendingView> {
   const gate = await pendingFor(services, userId, source);
   if (!gate) return { status: 'unavailable', code: 'not_found' };
-  if (gate.requesterKind === 'automation') return { status: 'app-only', automation: true };
-  const effect = gate.governedIntent;
-  const questions = gate.questions;
-  if (gate.kind === 'approval') {
-    if (effect?.operation !== 'workspace.resource-access-change' || !effect.change)
-      return { status: 'app-only' };
-  } else if (
-    !questions?.length ||
-    questions.some((q) => !q || typeof q !== 'object' || !('isSecret' in q) || q.isSecret !== false)
-  )
-    return { status: 'app-only' };
-  return {
-    status: 'available',
-    kind: gate.kind,
-    workspaceId: source.workspaceId,
-    threadId: source.threadId,
-    pendingRequestId: source.requestId,
-    turnId: gate.raisingTurnId,
-    content: canonicalJsonText(gate.kind === 'approval' ? effect?.change : questions),
-    responseAllowed: true,
-  };
+  return discordView(gate);
 }

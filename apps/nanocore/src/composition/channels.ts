@@ -11,26 +11,43 @@ import type { CoreModule, CoreServices } from './core-module.js';
 
 export function createChannelsModule(services: CoreServices): CoreModule {
   const { dataRoot, runtimeConfig } = services;
-  const { channels, server } = runtimeConfig.current().openKitConfig;
-  const config = channels?.discord;
-  const discord =
-    config && server?.publicBaseUrl
-      ? createDiscordOwner(services, config, server.publicBaseUrl)
-      : null;
-  const ref = config?.botTokenRef;
-  const transport =
-    ref && server?.publicBaseUrl
-      ? createDiscordRestTransport({
-          publicBaseUrl: server.publicBaseUrl,
-          resolveBotToken: async () => resolveEnvSecretRef(ref),
-        })
-      : null;
-  const delivery = createDelivery(services, transport);
+  function configure(snapshot: ReturnType<typeof runtimeConfig.current>) {
+    const { channels, server } = snapshot.openKitConfig;
+    const config = channels?.discord;
+    const discord =
+      config && server?.publicBaseUrl
+        ? createDiscordOwner(services, config, server.publicBaseUrl)
+        : null;
+    const ref = config?.botTokenRef;
+    const transport =
+      ref && server?.publicBaseUrl
+        ? createDiscordRestTransport({
+            publicBaseUrl: server.publicBaseUrl,
+            resolveBotToken: async () => resolveEnvSecretRef(ref),
+          })
+        : null;
+
+    return { snapshot, config, discord, transport, ref };
+  }
+  let latest = configure(runtimeConfig.current());
+  function active() {
+    const snapshot = runtimeConfig.current();
+    if (snapshot !== latest.snapshot) latest = configure(snapshot);
+    return latest;
+  }
+  const delivery = createDelivery(services, () => active().transport);
   return {
     owner: 'Channels',
     start: delivery.start,
+    stop: delivery.stop,
     selfAuthenticatedRoutes: (app) =>
-      registerDiscordInteractionRoutes({ app, config, services: () => ({ discord }) }),
+      registerDiscordInteractionRoutes({
+        app,
+        get config() {
+          return active().config;
+        },
+        services: () => ({ discord: active().discord, recoverAttention: delivery.wake }),
+      }),
     operations: {
       'notification.list': (input, { caller }) => delivery.list(input, caller),
       'notification.send': (input, { caller }) => delivery.send(input, caller),
@@ -40,6 +57,7 @@ export function createChannelsModule(services: CoreServices): CoreModule {
           discordStorage.ops.mine,
           { caller }
         );
+        const { discord, ref } = active();
         return {
           configured: !!discord,
           sendingAvailable: !!ref && !!resolveEnvSecretRef(ref),
@@ -47,6 +65,7 @@ export function createChannelsModule(services: CoreServices): CoreModule {
         };
       },
       'channel.discord.pair': async (_, { caller }) => {
+        const { discord } = active();
         if (!discord)
           throw new OperationError('channel_unavailable', 'Discord is unavailable.', 503);
         return discord.beginPairing(caller);

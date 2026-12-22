@@ -3,7 +3,9 @@ import {
   ApprovalRequestIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
+  TurnIdSchema,
   UserIdSchema,
+  UserInputQuestionSchema,
   UserInputRequestIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -11,6 +13,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { resolveSessionDeploymentAdminTokenIdInTx } from '../auth/identity-tx.js';
+import type { AnswerGateInput, GateRecord, RespondGateInput } from '../runtime/gate.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
@@ -20,7 +23,12 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
-import { discordFreshnessMs, discordTransportSnowflake } from './discord-interaction.js';
+import {
+  discordFreshnessMs,
+  discordTransportSnowflake,
+  discordView,
+  discordViewDigest,
+} from './discord-interaction.js';
 
 const person = z.strictObject({ caller: z.unknown().transform(parseStorageCaller) });
 const account = discordTransportSnowflake;
@@ -43,7 +51,11 @@ const disclosure = z.strictObject({
   tokenDigest: digest,
   contentDigest: digest,
 });
+const origin = disclosure
+  .pick({ userId: true, revision: true, workspaceId: true, threadId: true, requestId: true })
+  .extend({ turnId: TurnIdSchema });
 const envelope = z.strictObject({
+  origin: origin.nullable(),
   requestId: RequestIdSchema,
   eventId: account,
   applicationId: account,
@@ -112,13 +124,97 @@ function requireBinding(ctx: StorageReadContext, input: z.output<typeof disclosu
   return { allowed: true as const, grant: live };
 }
 
+const proofSchema = disclosure.pick({ revision: true, tokenDigest: true });
+export type ChannelProof = z.output<typeof proofSchema>;
+
+function disclosed(tx: StorageReadTx, input: z.output<typeof disclosure>) {
+  return Boolean(
+    tx.get(
+      "SELECT 1 FROM channel_disclosures WHERE token_digest=? AND channel_kind='discord' AND external_account_id=? AND binding_revision=? AND workspace_id=? AND thread_id=? AND pending_request_id=? AND kind=? AND content_digest=? AND expires_at>?",
+      input.tokenDigest,
+      input.externalAccountId,
+      input.revision,
+      input.workspaceId,
+      input.threadId,
+      input.requestId,
+      input.kind,
+      input.contentDigest,
+      Date.now()
+    )
+  );
+}
+
+/** The Workspace transaction sees a current Core view and the actual Gate, not a claim about either. */
+export function requireChannelProof(
+  tx: StorageReadTx | undefined,
+  gate: GateRecord | null,
+  input: RespondGateInput | AnswerGateInput
+) {
+  const proof = parse(proofSchema, input.channelProof);
+  const deny = () => new StorageOperationRefusalError('forbidden');
+  if (
+    !tx ||
+    !gate ||
+    gate.responsibleUserId !== input.actorId ||
+    gate.threadId !== input.threadId ||
+    gate.workspaceId !== input.workspaceId
+  )
+    throw deny();
+  const binding = selected(tx, 'user_id', input.actorId);
+  const view = discordView(gate);
+  if (
+    !binding ||
+    binding.revision !== proof.revision ||
+    view.status !== 'available' ||
+    !view.responseAllowed
+  )
+    throw deny();
+  if ('approvalRequestId' in input) {
+    if (
+      view.kind !== 'approval' ||
+      input.decision !== 'denied' ||
+      gate.raisingTurnId !== input.turnId ||
+      gate.requestId !== input.approvalRequestId
+    )
+      throw deny();
+  } else {
+    const questions = UserInputQuestionSchema.array().safeParse(gate.questions);
+    if (
+      view.kind !== 'user-input' ||
+      gate.requestId !== input.userInputRequestId ||
+      !questions.success ||
+      questions.data.length !== Object.keys(input.answers).length ||
+      questions.data.some((q) => !Object.hasOwn(input.answers, q.id))
+    )
+      throw deny();
+  }
+  if (
+    !disclosed(tx, {
+      ...proof,
+      externalAccountId: binding.externalAccountId,
+      userId: input.actorId,
+      workspaceId: gate.workspaceId,
+      threadId: gate.threadId,
+      kind: gate.kind,
+      requestId: gate.requestId,
+      contentDigest: discordViewDigest(view),
+    })
+  )
+    throw deny();
+}
+
 /** Only the authenticated Discord entry may reserve an occurrence. Neither secret nor answer bytes cross the wire. */
 export const discordStorage = defineOwnerStorageOperations('Channels', {
   inbound: {
     ...common,
     kind: 'write',
     op: 'channel.inbound',
-    authorize: verified,
+    authorize: ({ tx }, input: Envelope) => {
+      const source = input.origin;
+      if (source && selected(tx, 'user_id', source.userId)?.revision !== source.revision)
+        throw new StorageOperationRefusalError('forbidden');
+      return verified();
+    },
     validateInput: (input: unknown) => parse(envelope, input),
     validateOutput: (value: unknown) => RequestIdSchema.parse(value),
     receipt: {
@@ -127,7 +223,12 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
       ttlMs: null,
       keyFromInput: (input: Envelope) => ({
         requestId: input.requestId,
-        scope: { channel: 'discord' },
+        scope: {
+          channel: 'discord',
+          applicationId: input.applicationId,
+          eventId: input.eventId,
+          origin: input.origin,
+        },
         semanticInput: {
           eventId: input.eventId,
           applicationId: input.applicationId,
@@ -144,7 +245,7 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
             input.requestId
           )
         )
-          throw new StorageOperationRefusalError('recovery_required');
+          throw new StorageOperationRefusalError('idempotency_key_conflict');
       },
     },
     answer: {
@@ -156,6 +257,20 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
       },
     },
     handler: () => {},
+  },
+  paired: {
+    ...common,
+    kind: 'read',
+    op: 'channel.discord.paired-users',
+    authorize: verified,
+    validateInput: (v: unknown) => parse(z.null(), v),
+    validateOutput: (v: unknown) => UserIdSchema.array().parse(v),
+    handler: ({ tx }) =>
+      tx
+        .all<{ id: string }>(
+          "SELECT u.id FROM channel_account_bindings b JOIN users u ON b.user_id=u.id WHERE b.channel_kind='discord' AND b.revoked_at IS NULL AND u.status='active' ORDER BY u.id"
+        )
+        .map((row) => row.id),
   },
   mine: {
     ...common,
@@ -299,20 +414,6 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
     authorize: requireBinding,
     validateInput: (input: unknown) => parse(disclosure, input),
     validateOutput: (value: unknown) => z.boolean().parse(value),
-    handler: (ctx, input: z.output<typeof disclosure>) =>
-      Boolean(
-        ctx.tx.get(
-          "SELECT 1 FROM channel_disclosures WHERE token_digest=? AND channel_kind='discord' AND external_account_id=? AND binding_revision=? AND workspace_id=? AND thread_id=? AND pending_request_id=? AND kind=? AND content_digest=? AND expires_at>?",
-          input.tokenDigest,
-          input.externalAccountId,
-          input.revision,
-          input.workspaceId,
-          input.threadId,
-          input.requestId,
-          input.kind,
-          input.contentDigest,
-          Date.now()
-        )
-      ),
+    handler: (ctx, input: z.output<typeof disclosure>) => disclosed(ctx.tx, input),
   },
 });

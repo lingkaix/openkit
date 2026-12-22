@@ -9,6 +9,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { type ChannelProof, requireChannelProof } from '../channels/discord-storage.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -233,6 +234,7 @@ export interface CreateGateInput {
 }
 
 export interface RespondGateInput {
+  readonly channelProof?: ChannelProof | undefined;
   readonly approvalRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -249,6 +251,7 @@ export interface RespondGateInput {
 }
 
 export interface AnswerGateInput {
+  readonly channelProof?: ChannelProof | undefined;
   readonly userInputRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -926,6 +929,13 @@ function authorizeWorkspaceReadCaller(
       isDeploymentAdministrator: caller.actorAuthority.isDeploymentAdministrator,
     },
   };
+}
+
+function checkChannel(ctx: StorageReadContext, input: RespondGateInput | AnswerGateInput) {
+  if (input.channelProof === undefined) return;
+  const id = 'approvalRequestId' in input ? input.approvalRequestId : input.userInputRequestId;
+  const row = selectGateRow(ctx.tx, id);
+  requireChannelProof(ctx.coreTx, row ? rowToGateRecord(row) : null, input);
 }
 
 function authorizeGateDecisionRequest(
@@ -1718,6 +1728,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   respond: {
     kind: 'write',
     op: 'gate.respond',
+    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
@@ -1757,14 +1768,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       return payload as RespondGateInput;
     },
     bindSubject: (input: RespondGateInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> =>
-      authorizeGateDecisionRequest(
+    authorize: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
+      checkChannel(ctx, input);
+      return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
         input.approvalRequestId,
         input.actorId,
         input.actorAuthority
-      ),
+      );
+    },
     validateOutput: validateGateRecordOutput,
     answer: {
       requested: (_ctx, input: RespondGateInput) => input.approvalRequestId,
@@ -1834,6 +1847,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.approvalRequestId,
       }),
       authorizeReplay: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
+        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.approvalRequestId);
         if (
           !row ||
@@ -2072,6 +2086,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   answer: {
     kind: 'write',
     op: 'gate.answer',
+    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
     effects: (ctx, input: AnswerGateInput): LifecycleEffect[] =>
@@ -2100,14 +2115,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       return payload as AnswerGateInput;
     },
     bindSubject: (input: AnswerGateInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> =>
-      authorizeGateDecisionRequest(
+    authorize: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
+      checkChannel(ctx, input);
+      return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
         input.userInputRequestId,
         input.actorId,
         input.actorAuthority
-      ),
+      );
+    },
     validateOutput: validateGateRecordOutput,
     answer: {
       requested: (_ctx, input: AnswerGateInput) => input.userInputRequestId,
@@ -2188,6 +2205,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.userInputRequestId,
       }),
       authorizeReplay: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
+        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.userInputRequestId);
         if (
           !row ||
@@ -3121,6 +3139,19 @@ export function workspaceIdFromTarget(target: StorageDbTarget<'workspace'>): str
   return target.dbKey.slice('workspace:'.length);
 }
 
+const pendingWatches = new Map<string, Set<() => void>>();
+
+/** A signal to reread authorized requests. It conveys no request or authority. */
+export function watchPendingRequests(dataRoot: string, wake: () => void) {
+  const watches = pendingWatches.get(dataRoot) ?? new Set<() => void>();
+  pendingWatches.set(dataRoot, watches);
+  watches.add(wake);
+  return () => {
+    watches.delete(wake);
+    if (!watches.size && pendingWatches.get(dataRoot) === watches) pendingWatches.delete(dataRoot);
+  };
+}
+
 /** Creates a `Pending` Gate + request Item + blocking Turn `T4` atomically off-Main. */
 export async function createGate(
   dataRoot: string,
@@ -3130,6 +3161,13 @@ export async function createGate(
 ): Promise<GateRecord> {
   const client = getCoreStorageClient(dataRoot);
   const { value } = await client.write(target, gateStorageOps.create, input, options);
+  for (const wake of pendingWatches.get(dataRoot) ?? []) {
+    try {
+      wake();
+    } catch {
+      // A failed notification never changes an acknowledged command.
+    }
+  }
   return value;
 }
 

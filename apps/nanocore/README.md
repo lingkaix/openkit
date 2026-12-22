@@ -771,7 +771,7 @@ For a pending Vault grant, `attention.list` and `thread.dashboard` consult the V
 
 ## Discord And Notification Delivery
 
-`src/channel-services.ts` composes the Discord adapter and shared notification lifecycle with the existing Pending Request owners. The private signed entry is `/api/channels/discord/interactions`; account settings and delivery observations use the definition-driven channel family. Each new Discord interaction captures the published application ID, verifier and bound service before reading its body. Reload changes the signer, pairing and bot transport together for later activity. The boot migration phase awaits native Attention reconciliation before recovery enumeration and channel admission; App and channel constructors do not reconcile sends. Pairing retains no credential privilege, sends carry App links only, and grants return to the App. The Core baseline holds the deployment-local transport records. Focused checks cover `src/channels`, `src/notifications`, and the channel-to-Pending Request seam. No real vendor operation is part of deterministic tests.
+`src/composition/channels.ts` installs the signed Discord entry, pairing and notification operations. Identity uses `src/channel-services.ts` to list and revoke a pairing. The [Channels](src/channels/README.md) and [notification](src/notifications/README.md) guides describe the registered Core writes and their tests.
 
 ## Identifier Boundaries
 

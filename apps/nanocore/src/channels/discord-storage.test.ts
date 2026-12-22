@@ -2,13 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { attentionStorage } from '../notifications/attention.js';
+import { answerGate, createGate, readGateLineage, watchPendingRequests } from '../runtime/gate.js';
+import { openThread } from '../runtime/thread-commands.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createTurn } from '../runtime/work-history-writes.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import { coreTarget } from '../storage/workspace-target.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { discordDigest } from './discord-interaction.js';
+import { discordDigest, discordView, discordViewDigest } from './discord-interaction.js';
 import { discordStorage } from './discord-storage.js';
 
 const userId = allocateEntityId('usr');
@@ -30,6 +35,141 @@ beforeEach(() => {
 });
 afterEach(() => fixture.close());
 
+it('A-IDN-13: revocation after admission fences the Gate write and a previously admitted replay', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const actor = { kind: 'user' as const, id: userId };
+  const history = workspaceHistory(dataRoot, workspaceId, {
+    kind: 'user',
+    userId,
+    isDeploymentAdministrator: false,
+  });
+  const { id: threadId } = await openThread(history, {
+    actor,
+    authentication: null,
+    userId,
+    visibility: 'workspace',
+    requestId: randomUUID(),
+    name: 'Choose',
+  });
+  const { id: raisingTurnId } = await createTurn(
+    workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+    {
+      turn: {
+        id: allocateEntityId('tu'),
+        owner: { kind: 'workspace', workspaceId },
+        threadId,
+        triggerActor: actor,
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Question',
+      start: true,
+    }
+  );
+
+  const workspace = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const requestId = allocateEntityId('ar');
+  const revision = fixture.workspace
+    .prepare('SELECT revision FROM control_turns WHERE id=?')
+    .pluck()
+    .get(raisingTurnId);
+  if (typeof revision !== 'number') throw new Error('Missing Turn');
+  let signals = 0;
+  const unwatch = watchPendingRequests(dataRoot, () => {
+    signals++;
+    throw new Error('Test notification failure');
+  });
+  const gate = await createGate(dataRoot, workspace, {
+    requestId,
+    workspaceId,
+    threadId,
+    raisingTurnId,
+    requestItemId: allocateEntityId('it'),
+    kind: 'user-input',
+    requesterKind: 'worker',
+    responsibleUserId: userId,
+    expectedGeneration: workspace.generation,
+    expectedTurnRevision: revision,
+    questions: [
+      {
+        id: 'q1',
+        header: 'Confirm',
+        question: 'Proceed with the report?',
+        isSecret: false,
+        isOther: false,
+        options: null,
+      },
+    ],
+  });
+
+  unwatch();
+  expect(signals).toBe(1);
+  const actorAuthority = {
+    isDeploymentAdministrator: false,
+    policyPermits: true,
+    policyVersionId: 'pol_v1',
+  };
+  const lineage = await readGateLineage(dataRoot, workspace, requestId, {
+    actorId: userId,
+    actorAuthority,
+  });
+  const view = discordView(gate);
+  if (view.status !== 'available' || !lineage?.parentTurnRevision)
+    throw new Error('Question not visible');
+  const command = {
+    workspaceId,
+    threadId,
+    userInputRequestId: requestId,
+    actorId: userId,
+    actorAuthority,
+    expectedUpdatedAt: lineage.updatedAt,
+    expectedGeneration: workspace.generation,
+    expectedTurnRevision: lineage.parentTurnRevision,
+    requestId: randomUUID(),
+    answers: { q1: ['yes'] as const },
+  };
+  async function admit() {
+    const channelProof = { revision: await pair(), tokenDigest: discordDigest(randomUUID()) };
+    await client().write(target(), ops.disclose, {
+      ...channelProof,
+      userId,
+      externalAccountId,
+      workspaceId,
+      threadId,
+      requestId,
+      kind: 'user-input',
+      contentDigest: discordViewDigest(view),
+    });
+    return { ...command, channelProof };
+  }
+  const admitted = await admit();
+  const revoke = (revision: string) => client().write(target(), ops.revoke, { caller, revision });
+  await revoke(admitted.channelProof.revision);
+  await expect(answerGate(dataRoot, workspace, admitted)).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  expect(
+    fixture.workspace
+      .prepare('SELECT state FROM pending_requests WHERE request_id=?')
+      .pluck()
+      .get(requestId)
+  ).toBe('pending');
+  expect(
+    fixture.workspace
+      .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
+      .pluck()
+      .get(command.requestId)
+  ).toBe(0);
+  const valid = await admit();
+  expect((await answerGate(dataRoot, workspace, valid)).record.resolution).toBe('answered');
+  expect((await answerGate(dataRoot, workspace, valid)).replayed).toBe(true);
+  await revoke(valid.channelProof.revision);
+  await expect(answerGate(dataRoot, workspace, valid)).rejects.toMatchObject({ code: 'forbidden' });
+});
+
 async function pair() {
   const digest = discordDigest(randomUUID());
   await client().write(target(), ops.challenge, { caller, digest });
@@ -43,6 +183,7 @@ async function pair() {
 
 it('A-IDN-13: a signed occurrence is reserved once across restart, not once per principal', async () => {
   const input = {
+    origin: null,
     applicationId: '910',
     eventId: '11',
     payloadDigest: discordDigest('signed bytes'),
@@ -64,6 +205,45 @@ it('A-IDN-13: a signed occurrence is reserved once across restart, not once per 
       payloadDigest: discordDigest('changed principal'),
     })
   ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+});
+
+it('A-IDN-13: the permanent receipt keeps admitted origin IDs and a rebind cannot replace them', async () => {
+  const revision = await pair();
+  const origin = {
+    revision,
+    userId,
+    workspaceId: fixture.workspaceId,
+    threadId: allocateEntityId('th'),
+    requestId: allocateEntityId('ar'),
+    turnId: allocateEntityId('tu'),
+  };
+  const event = {
+    origin,
+    applicationId: '911',
+    eventId: '15',
+    payloadDigest: discordDigest('answer bytes'),
+    requestId: randomUUID(),
+  };
+  await client().write(target(), ops.inbound, event);
+  await client().write(target(), ops.revoke, { caller, revision });
+  await expect(
+    client().write(target(), ops.inbound, { ...event, eventId: '16', requestId: randomUUID() })
+  ).rejects.toMatchObject({ code: 'forbidden' });
+  const rebound = { ...origin, revision: await pair() };
+  await expect(
+    client().write(target(), ops.inbound, { ...event, origin: rebound })
+  ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  const rows = fixture.core
+    .prepare("SELECT scope_json FROM idempotency_requests WHERE command_name='channel.inbound'")
+    .pluck()
+    .all();
+  expect(rows).toHaveLength(1);
+  expect(JSON.parse(String(rows[0]))).toEqual({
+    channel: 'discord',
+    applicationId: '911',
+    eventId: '15',
+    origin,
+  });
 });
 
 it('A-IDN-13: a disclosure names the exact request, content, live binding and expiry', async () => {
