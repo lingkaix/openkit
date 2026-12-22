@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { MATERIAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { responsibleUserIdForActor } from '@openkit/protocol';
+import type {
+  EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS,
+  MATERIAL_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
+import { responsibleUserIdForActor, UserActorRefSchema } from '@openkit/protocol';
 import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
@@ -106,10 +109,15 @@ export function createMaterialOperationImplementations({
       | 'material.bind'
       | 'material.unbind'
       | 'material.exclude'
-      | 'material.restore',
+      | 'material.restore'
+      | 'material.range-correct',
     requestId: string,
     scope: Record<string, string>,
-    responseKind: 'material' | 'material_revision' | 'thread_material_binding'
+    responseKind:
+      | 'material'
+      | 'material_revision'
+      | 'thread_material_binding'
+      | 'evaluation_judgement'
   ) {
     const createdAt = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -335,7 +343,53 @@ export function createMaterialOperationImplementations({
         },
         'included'
       ),
-  } satisfies FamilyImplementations<typeof MATERIAL_OPERATION_DEFINITIONS>;
+    'material.range-correct': (input, context) =>
+      withMaterialBoundary(async () => {
+        const dataRoot = resolveDataRoot();
+        const caller = callerFromContext(authorityOwner, context);
+        if (context.delivery === 'model') {
+          const sensitivity = await readWorkspaceMaterialSensitivityAsync(
+            dataRoot,
+            input.workspaceId,
+            input.target.materialId,
+            caller
+          );
+          preflight(context, sensitivity);
+        }
+        const actor = UserActorRefSchema.parse(context.actorRef);
+        const receipt = makeReceiptMeta(
+          'material.range-correct',
+          input.requestId,
+          { workspaceId: input.workspaceId },
+          'evaluation_judgement'
+        );
+        const result = await executeControlMaterialCommand(
+          { dataRoot, workspaceId: input.workspaceId },
+          {
+            mode: 'range-correct',
+            input: {
+              ...input,
+              actor,
+              acceptedAt: receipt.createdAt,
+            },
+            receipt: {
+              ...receipt,
+              command: 'material.range-correct',
+              responseKind: 'evaluation_judgement',
+            },
+          },
+          caller
+        );
+        if (result.mode !== 'range-correct') {
+          throw new Error('Material range correction returned the wrong result.');
+        }
+        return result.value;
+      }),
+  } satisfies FamilyImplementations<typeof MATERIAL_OPERATION_DEFINITIONS> &
+    Pick<
+      FamilyImplementations<typeof EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS>,
+      'material.range-correct'
+    >;
 }
 
 /** Verifies exact Material bytes before posting off-Main. */

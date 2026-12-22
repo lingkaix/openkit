@@ -12,7 +12,13 @@ import {
   WorkspaceOwnershipMutationResponseSchema,
   WorkspaceReadResponseSchema,
 } from '@openkit/app-api-schemas';
-import { deriveEntityId, RequestIdSchema, WorkspaceRecordSchema } from '@openkit/protocol';
+import {
+  deriveEntityId,
+  RequestIdSchema,
+  WorkspaceRecordSchema,
+  WorkspaceResourcesResponseSchema,
+} from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   AcceptWorkspaceInvitationRequestSchema,
   AuthorizedWorkspaceSummarySchema,
@@ -26,6 +32,7 @@ import {
   TransferWorkspaceOwnershipRequestSchema,
   type WorkspaceInvitation,
 } from '@openkit/protocol/retained';
+import { projectAgentCatalogEntries } from './agents/catalog-projection.js';
 import { asOperationError } from './api-errors.js';
 import type { Actor } from './auth/identity.js';
 import {
@@ -45,6 +52,7 @@ import {
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from './composition/core-module.js';
 import { findWorkspaceConfig } from './config/workspace-config-lookup.js';
+import { loadNotebookForHead, readHeadOffMain } from './knowledge/workspace-knowledge-service.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { registerAppApiRoute } from './openapi.js';
 import { prepareOperation } from './operation-admission.js';
@@ -55,6 +63,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { resolveDataRootPath } from './storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import {
@@ -615,6 +624,52 @@ export function createWorkspaceOperations(
           membershipStatus,
           accessCause: finalRelation.accessCause,
           ...(repositoryView ? { repositorySupply: repositoryView } : {}),
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.resources': async ({ workspaceId }, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        const caller = userCaller(actor, context);
+        const relation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
+        const headRes = await readHeadOffMain(dataRoot, workspaceId, caller, {
+          signal: context.signal,
+        });
+        let knowledge: Array<{
+          readonly id: string;
+          readonly path: string;
+          readonly content: string;
+          readonly contentDigest: string;
+        }> = [];
+        if (headRes.head) {
+          const loaded = await loadNotebookForHead(
+            resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+            headRes.head
+          );
+          const snapshot = await loaded.notebook.readRevisionWithSourcesAsync(
+            loaded.head.notebookCommit,
+            { sources: false }
+          );
+          knowledge = Object.entries(snapshot.files)
+            .map(([path, content]) => ({
+              id: path.slice(0, -3),
+              path,
+              content,
+              contentDigest: `sha256:${sha256Hex(content)}`,
+            }))
+            .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        }
+        await context.recheckAdmission?.();
+        const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
+        if (relation.registryRevision !== finalRelation.registryRevision) throw accessDenied();
+        return WorkspaceResourcesResponseSchema.parse({
+          knowledge,
+          skills: [],
+          agents: projectAgentCatalogEntries(runtimeConfig.current().agentManifests),
+          models: [],
         });
       } catch (error) {
         throwWorkspaceError(error);

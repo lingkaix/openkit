@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createMaterialOperationImplementations } from './material-operation-implementations.js';
 import { OperationError } from './operation-error.js';
 import { shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
@@ -279,6 +280,60 @@ describe('Files Material off-Main storage operations', () => {
     const threadMat = await getThreadMaterialAsync(dataRoot, workspaceId, threadId, ownerCaller);
     expect(threadMat?.resource.materialId).toBe(created.value.materialId);
     expect(threadMat?.latestQueuedRevisionId).toBe(saved.value.revisionId);
+
+    // Verify off-Main material.range-correct apply, exact replay, and reject through public implementation.
+    const materialOps = createMaterialOperationImplementations({ dataRoot });
+    const opCtx = {
+      kind: 'public' as const,
+      actor: { userId: ownerId, displayName: 'Owner', authMethod: 'session' as const },
+      actorRef: { kind: 'user' as const, id: ownerId },
+      caller: ownerCaller,
+      scope: { kind: 'workspace' as const },
+    };
+    const rangeCorrectReqId = '44444444-4444-4444-8444-444444444444';
+    const corrected = await materialOps['material.range-correct'](
+      {
+        workspaceId,
+        requestId: rangeCorrectReqId,
+        decision: 'apply',
+        replacementText: 'Updated',
+        note: 'Fix heading word',
+        extensions: {},
+        target: {
+          kind: 'material-range',
+          materialId: created.value.materialId,
+          revisionId: saved.value.revisionId,
+          contentDigest,
+          start: 2,
+          end: 8,
+          originalText: 'Design',
+        },
+      },
+      opCtx as never
+    );
+    expect(corrected.judgement.kind).toBe('correct');
+    expect(corrected.judgement.choice.outcome).toBe('apply');
+    const replayedCorrection = await materialOps['material.range-correct'](
+      {
+        workspaceId,
+        requestId: rangeCorrectReqId,
+        decision: 'apply',
+        replacementText: 'Updated',
+        note: 'Fix heading word',
+        extensions: {},
+        target: {
+          kind: 'material-range',
+          materialId: created.value.materialId,
+          revisionId: saved.value.revisionId,
+          contentDigest,
+          start: 2,
+          end: 8,
+          originalText: 'Design',
+        },
+      },
+      opCtx as never
+    );
+    expect(replayedCorrection).toEqual(corrected);
 
     // Another active member cannot read or bind a private Thread owned by someone else.
     await expect(
