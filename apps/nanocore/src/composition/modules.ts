@@ -15,6 +15,7 @@ import { createIdentityModule } from './identity.js';
 import { createKnowledgeModule } from './knowledge.js';
 import { createLightAppsModule } from './light-apps.js';
 import { createPolicyModule } from './policy.js';
+import { createSupplyModule } from './supply.js';
 import { createTurnsModule } from './turns.js';
 import { createVaultModule } from './vault.js';
 import { createWorkspaceModule } from './workspace.js';
@@ -46,6 +47,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createLightAppsModule(services),
     createChannelsModule(services),
     createConfigModule(services),
+    createSupplyModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
     createConversationsModule(

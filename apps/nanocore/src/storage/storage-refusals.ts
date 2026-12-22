@@ -418,6 +418,28 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Worker inference is still settling.',
   },
+
+  // Supply
+  catalog_conflict: {
+    status: 409,
+    message: 'Resource catalog revision conflict.',
+  },
+  catalog_not_found: {
+    status: 404,
+    message: 'Resource catalog entry not found.',
+  },
+  catalog_forbidden: {
+    status: 403,
+    message: 'Resource catalog operation is not permitted.',
+  },
+  resource_retained: {
+    status: 409,
+    message: 'Skill version is still referenced by retained records.',
+  },
+  resource_unavailable: {
+    status: 503,
+    message: 'Skill content is unavailable.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */
