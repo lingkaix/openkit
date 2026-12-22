@@ -2,6 +2,7 @@ import {
   ApprovalRequestSchema,
   allocateEntityId,
   deriveEntityId,
+  type Item,
   LifecycleGateError,
   type PendingRequestOutcome,
   PendingRequestOutcomeSchema,
@@ -20,7 +21,12 @@ import {
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow, StoredTurnRow } from '../storage/lifecycle-bindings-history.js';
-import { runLifecycleTransition, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
+import {
+  type LifecycleEffect,
+  runLifecycleTransition,
+  runObjectFactWrite,
+} from '../storage/lifecycle-commit-p03.js';
+import { putItem } from './history-items.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 
 type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
@@ -978,52 +984,118 @@ function checkPriorGateEffectOnReceiptMiss(
 }
 
 /** Appends one instant-`Complete` control Item exclusively through the shared runner (no raw SQL). */
-function appendControlItemInTx(
-  tx: StorageWriteTx,
+/** Item that one step of a Gate leaves in its Turn. A Gate has at most one of each. */
+function gateItemId(requestId: string, step: 'decision' | 'answer' | 'withdrawn' | 'expired') {
+  return deriveEntityId('it', ['pending-request', requestId, step]);
+}
+
+/** Lifecycle subjects that ending one Gate changes: the Gate, its Item, and a Turn that waits for it. */
+function gateEndingEffects(
+  tx: StorageReadTx,
   input: {
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly turnId: string;
-    readonly itemId: string;
-    readonly type: string;
-    readonly actorId: string;
     readonly requestId: string;
-    readonly content: Readonly<Record<string, unknown>>;
-    readonly now: string;
+    readonly expectedUpdatedAt: string;
+    readonly expectedTurnRevision: number | undefined;
+  },
+  ending: {
+    readonly gate: 'Approved' | 'Denied';
+    readonly step: Parameters<typeof gateItemId>[1];
+    readonly turn: 'Queued' | 'Cancelled' | 'Failed';
   }
-): void {
-  runObjectFactWrite(tx, {
-    kind: 'create',
-    object: 'Item',
-    ownerModule: 'History',
-    subjectKey: { id: input.itemId },
-    initialState: 'Complete',
-    originalKey: `item-create:${input.itemId}`,
-    requestId: input.requestId,
-    recordOriginalCommit: false,
-    committedAt: input.now,
-    decide: () => ({
-      authorized: true,
-      data: {
-        turnId: input.turnId,
-        content: { ...input.content, type: input.type, status: 'completed' },
-        identity: {
-          id: input.itemId,
-          workspaceId: input.workspaceId,
-          threadId: input.threadId,
-          turnId: input.turnId,
-          type: input.type,
-          actor: { kind: 'user', id: input.actorId },
-        },
-        readMetadata: {
-          requestId: input.requestId,
-          status: 'completed',
-          createdAt: input.now,
-          completedAt: input.now,
-        },
-      },
-    }),
+): LifecycleEffect[] {
+  const gate = selectGateRow(tx, input.requestId);
+  if (!gate) return [];
+  const effects: LifecycleEffect[] = [
+    {
+      object: 'Gate',
+      subjectKey: { requestId: input.requestId },
+      expectedVersion: input.expectedUpdatedAt,
+      endsIn: [ending.gate],
+    },
+    {
+      object: 'Item',
+      subjectKey: { id: gateItemId(input.requestId, ending.step) },
+      endsIn: ['Complete'],
+    },
+  ];
+  const turn = tx.get<StoredTurnRow>(
+    `SELECT id, thread_id, status, schema_version, revision, record_json,
+            admission_order, thread_read_order
+     FROM control_turns WHERE id = ?`,
+    gate.raising_turn_id
+  );
+  if (!turn) return effects;
+  const subjectKey = { id: turn.id };
+  if (!isOwningWaitingGateOnTurn(turn, gate.request_id)) {
+    // Only its source mark may change: a person's answer can come from outside.
+    effects.push({ object: 'Turn', subjectKey, endsIn: [turn.status], optional: true });
+    return effects;
+  }
+  effects.push({
+    object: 'Turn',
+    subjectKey,
+    expectedVersion: input.expectedTurnRevision,
+    endsIn: [ending.turn],
   });
+  if (ending.turn !== 'Queued') {
+    effects.push(...pendingGateEffects(tx, turn.id, gate.request_id));
+  }
+  return effects;
+}
+
+/** Every pending Gate of a Turn that ends must end with it. */
+export function pendingGateEffects(
+  tx: StorageReadTx,
+  turnId: string,
+  exceptRequestId = ''
+): LifecycleEffect[] {
+  return tx
+    .all<{ readonly request_id: string }>(
+      `SELECT request_id FROM pending_requests
+       WHERE raising_turn_id = ? AND state = 'pending' AND request_id <> ?`,
+      turnId,
+      exceptRequestId
+    )
+    .map(({ request_id: requestId }) => ({
+      object: 'Gate',
+      subjectKey: { requestId },
+      endsIn: ['Denied'],
+    }));
+}
+
+/** One line for lists that show a user-input request without its questions. */
+function promptOfQuestions(questions: readonly unknown[] | undefined): string {
+  const first = questions?.[0] as { readonly question?: unknown } | undefined;
+  return typeof first?.question === 'string' ? first.question : '';
+}
+
+/** Item fields that a Gate step decides; the shared writer owns the rest. */
+type GateItemFields = { readonly type: Item['type'] } & Readonly<Record<string, unknown>>;
+
+/**
+ * Records one step of a Gate in its Turn's history, as a sealed Item that every reader knows.
+ *
+ * Execution facts (claim, disposition, policy version) stay on the Gate and in the audit.
+ */
+function appendGateItem(
+  tx: StorageWriteTx,
+  gate: Pick<StoredGateRow, 'workspace_id' | 'thread_id' | 'raising_turn_id'>,
+  now: string,
+  itemId: string,
+  fields: GateItemFields
+): void {
+  const owner = { kind: 'workspace' as const, workspaceId: gate.workspace_id };
+  putItem({ tx, owner, contentRoot: null, now }, {
+    ingress: 'core',
+    ...fields,
+    id: itemId,
+    owner,
+    threadId: gate.thread_id,
+    turnId: gate.raising_turn_id,
+    status: 'completed',
+    createdAt: now,
+    completedAt: now,
+  } as Item);
 }
 
 function assertScopedParentsAndAgentActiveForT5(
@@ -1256,6 +1328,67 @@ function writeGateAuditInTx(
   );
 }
 
+/**
+ * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
+ *
+ * A captured call behind such a Gate never runs.
+ */
+export function endPendingGatesOfTurn(
+  tx: StorageWriteTx,
+  input: {
+    readonly turnId: string;
+    readonly reason: 'cancelled' | 'expired';
+    readonly endingActorId: string;
+    readonly now: string;
+  }
+): void {
+  const pending = tx.all<{ readonly request_id: string }>(
+    `SELECT request_id FROM pending_requests WHERE raising_turn_id = ? AND state = 'pending'`,
+    input.turnId
+  );
+  for (const { request_id: requestId } of pending) {
+    const gate = selectGateRow(tx, requestId) as StoredGateRow;
+    const { after } = runLifecycleTransition(tx, {
+      object: 'Gate',
+      ownerModule: 'History',
+      edgeId: 'G_2',
+      subjectKey: { requestId },
+      expectedVersion: gate.updated_at,
+      originalKey: `gate:G_2:turn-ended:${requestId}`,
+      requestId,
+      committedAt: input.now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          outcome: 'invalidated',
+          invalidatingEvent: input.reason === 'expired' ? 'expired' : 'turn_ended',
+          endingActorKind: 'system',
+          endingActorId: input.endingActorId,
+          endedAt: input.now,
+          claim: 'finished',
+          disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
+          dispositionReason: input.reason,
+          updatedAt: input.now,
+        },
+      }),
+      intent: () => ({ requestId, ending: 'invalidated', reason: input.reason }),
+    });
+    writeGateAuditInTx(tx, {
+      workspaceId: after.workspace_id,
+      threadId: after.thread_id,
+      turnId: after.raising_turn_id,
+      itemId: after.request_item_id,
+      requestId,
+      actorKind: 'system',
+      actorId: input.endingActorId,
+      action: 'gate.invalidate',
+      outcome: 'denied',
+      summary: 'Pending request ended with its Turn.',
+      now: input.now,
+    });
+  }
+}
+
 function mapGateLifecycleError(error: unknown): never {
   if (error instanceof LifecycleGateError) {
     if (error.code === 'authority_denied') {
@@ -1374,6 +1507,20 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.create',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (_ctx, input: CreateGateInput): LifecycleEffect[] => [
+      { object: 'Gate', subjectKey: { requestId: input.requestId }, endsIn: ['Pending'] },
+      { object: 'Item', subjectKey: { id: input.requestItemId }, endsIn: ['Complete'] },
+      ...(input.blocking === false
+        ? []
+        : [
+            {
+              object: 'Turn' as const,
+              subjectKey: { id: input.raisingTurnId },
+              expectedVersion: input.expectedTurnRevision,
+              endsIn: ['Waiting'],
+            },
+          ]),
+    ],
     validateInput: (payload: unknown): CreateGateInput => {
       const obj = assertObjectRecord(payload, 'CreateGateInput');
       assertNonEmptyString(obj.requestId, 'requestId');
@@ -1551,36 +1698,31 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         });
 
         // Step 2 (A-PRT-55, T4): Append instant-Complete request Item via runner in same tx.
-        appendControlItemInTx(ctx.tx, {
-          workspaceId: input.workspaceId,
-          threadId: input.threadId,
-          turnId: input.raisingTurnId,
-          itemId: input.requestItemId,
-          type: input.kind === 'approval' ? 'approval-request' : 'user-input-request',
-          actorId: input.responsibleUserId,
-          requestId: input.requestId,
-          content: {
-            gateRequestId: input.requestId,
-            kind: input.kind,
-            expiresAt,
-            ...(input.call
-              ? {
-                  serverId: input.call.serverId,
-                  toolName: input.call.toolName,
-                  argumentsDigest: input.call.argumentsDigest,
-                }
-              : {}),
-            ...(input.approval
-              ? {
-                  approvalKind: input.approval.kind,
-                  title: input.approval.title,
-                  description: input.approval.description,
-                }
-              : {}),
-            ...(input.questions ? { questions: input.questions } : {}),
+        appendGateItem(
+          ctx.tx,
+          {
+            workspace_id: input.workspaceId,
+            thread_id: input.threadId,
+            raising_turn_id: input.raisingTurnId,
           },
           now,
-        });
+          input.requestItemId,
+          input.kind === 'approval'
+            ? {
+                type: 'approval-request',
+                approvalRequestId: input.requestId,
+                title: input.approval?.title ?? 'Approval required',
+                description: input.approval?.description ?? 'Approval required.',
+                kind: input.approval?.kind ?? 'permission',
+              }
+            : {
+                type: 'user-input-request',
+                responsibleUserId: input.responsibleUserId,
+                userInputRequestId: input.requestId,
+                prompt: promptOfQuestions(input.questions),
+                questions: input.questions ?? [],
+              }
+        );
 
         // Step 3 (T4): Transition blocking parent Turn Running -> Waiting via runner in same tx.
         if (blocking) {
@@ -1653,6 +1795,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.respond',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
+      gateEndingEffects(
+        ctx.tx,
+        { ...input, requestId: input.approvalRequestId },
+        {
+          gate: input.decision === 'granted' ? 'Approved' : 'Denied',
+          step: 'decision',
+          turn: 'Queued',
+        }
+      ),
     validateInput: (payload: unknown): RespondGateInput => {
       const obj = assertObjectRecord(payload, 'RespondGateInput');
       assertNonEmptyString(obj.approvalRequestId, 'approvalRequestId');
@@ -1945,34 +2097,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        // Step 2: Append decision Item via runner in same tx.
-        appendControlItemInTx(ctx.tx, {
-          workspaceId: updatedRow.workspace_id,
-          threadId: updatedRow.thread_id,
-          turnId: updatedRow.raising_turn_id,
-          itemId: allocateEntityId('it'),
-          type: 'approval-decision',
-          actorId: input.actorId,
-          requestId: input.requestId,
-          content: {
-            gateRequestId: updatedRow.request_id,
-            decision: input.decision,
-            claim: updatedRow.claim,
-            executionCallId: updatedRow.execution_call_id,
-            disposition: updatedRow.disposition,
-            decidingActorId: input.actorId,
-            policyVersionId: input.actorAuthority.policyVersionId,
-            ...(updatedRow.server_id !== null
-              ? {
-                  serverId: updatedRow.server_id,
-                  toolName: updatedRow.tool_name,
-                  argumentsDigest: updatedRow.arguments_digest,
-                }
-              : {}),
-          },
-          now,
-        });
-
         // Step 3 (G-A3, G-A5): Transition owning Waiting Turn via deduplicated T5 helper.
         if (owningWaitingTurnId !== null) {
           transitionOwningTurnT5(ctx.tx, {
@@ -1986,6 +2110,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             now,
           });
         }
+
+        // After the Turn moved: a received answer may also mark its source as external.
+        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'decision'), {
+          type: 'approval-decision',
+          ingress: 'api',
+          actor: { kind: 'user', id: input.actorId },
+          causationId: updatedRow.request_item_id,
+          approvalRequestId: updatedRow.request_id,
+          decision: input.decision,
+          decidedAt: now,
+        });
 
         // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
         const record = rowToGateRecord(updatedRow);
@@ -2014,6 +2149,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.answer',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx, input: AnswerGateInput): LifecycleEffect[] =>
+      gateEndingEffects(
+        ctx.tx,
+        { ...input, requestId: input.userInputRequestId },
+        { gate: 'Approved', step: 'answer', turn: 'Queued' }
+      ),
     validateInput: (payload: unknown): AnswerGateInput => {
       const obj = assertObjectRecord(payload, 'AnswerGateInput');
       assertNonEmptyString(obj.userInputRequestId, 'userInputRequestId');
@@ -2257,23 +2398,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        appendControlItemInTx(ctx.tx, {
-          workspaceId: updatedRow.workspace_id,
-          threadId: updatedRow.thread_id,
-          turnId: updatedRow.raising_turn_id,
-          itemId: allocateEntityId('it'),
-          type: 'user-input-answer',
-          actorId: input.actorId,
-          requestId: input.requestId,
-          content: {
-            gateRequestId: updatedRow.request_id,
-            answers: input.answers,
-            decidingActorId: input.actorId,
-            policyVersionId: input.actorAuthority.policyVersionId,
-          },
-          now,
-        });
-
         if (owningWaitingTurnId !== null) {
           transitionOwningTurnT5(ctx.tx, {
             workspaceId: updatedRow.workspace_id,
@@ -2286,6 +2410,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             now,
           });
         }
+
+        // After the Turn moved: a received answer may also mark its source as external.
+        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'answer'), {
+          type: 'user-input-response',
+          ingress: 'api',
+          actor: { kind: 'user', id: input.actorId },
+          causationId: updatedRow.request_item_id,
+          userInputRequestId: updatedRow.request_id,
+          answers: input.answers,
+          answeredAt: now,
+        });
 
         const record = rowToGateRecord(updatedRow);
         writeGateAuditInTx(ctx.tx, {
@@ -2313,6 +2448,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.withdraw',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx, input: WithdrawGateInput): LifecycleEffect[] =>
+      gateEndingEffects(
+        ctx.tx,
+        { ...input, requestId: input.pendingRequestId },
+        { gate: 'Denied', step: 'withdrawn', turn: 'Cancelled' }
+      ),
     validateInput: (payload: unknown): WithdrawGateInput => {
       const obj = assertObjectRecord(payload, 'WithdrawGateInput');
       assertNonEmptyString(obj.pendingRequestId, 'pendingRequestId');
@@ -2524,22 +2665,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        appendControlItemInTx(ctx.tx, {
-          workspaceId: updatedRow.workspace_id,
-          threadId: updatedRow.thread_id,
-          turnId: updatedRow.raising_turn_id,
-          itemId: allocateEntityId('it'),
-          type: 'pending-request-withdrawn',
-          actorId: input.actorId,
-          requestId: input.requestId,
-          content: {
-            gateRequestId: updatedRow.request_id,
-            ending: 'withdrawn',
-            disposition: updatedRow.disposition,
-            endingActorId: input.actorId,
-            policyVersionId: input.actorAuthority.policyVersionId,
-          },
-          now,
+        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'withdrawn'), {
+          type: 'status',
+          causationId: updatedRow.request_item_id,
+          level: 'info',
+          title: 'Request withdrawn',
+          summary: updatedRow.title,
         });
 
         // G-A3 + G-A5: ONLY the owning blocking Gate may cancel its Waiting Turn (T7),
@@ -2578,6 +2709,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               revision: after.revision,
             }),
           });
+          endPendingGatesOfTurn(ctx.tx, {
+            turnId: owningWaitingTurnId,
+            reason: 'cancelled',
+            endingActorId: 'system:turn-ending',
+            now,
+          });
         }
 
         const record = rowToGateRecord(updatedRow);
@@ -2606,6 +2743,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.expire',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx, input: ExpireGateInput): LifecycleEffect[] =>
+      gateEndingEffects(
+        ctx.tx,
+        { ...input, requestId: input.pendingRequestId },
+        { gate: 'Denied', step: 'expired', turn: 'Failed' }
+      ),
     validateInput: (payload: unknown): ExpireGateInput => {
       const obj = assertObjectRecord(payload, 'ExpireGateInput');
       assertNonEmptyString(obj.pendingRequestId, 'pendingRequestId');
@@ -2736,21 +2879,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           }),
         });
 
-        appendControlItemInTx(ctx.tx, {
-          workspaceId: updatedRow.workspace_id,
-          threadId: updatedRow.thread_id,
-          turnId: updatedRow.raising_turn_id,
-          itemId: allocateEntityId('it'),
-          type: 'pending-request-expired',
-          actorId: 'system:expiry-sweep',
-          requestId: updatedRow.request_id,
-          content: {
-            gateRequestId: updatedRow.request_id,
-            ending: 'invalidated',
-            reason: 'expired',
-            disposition: updatedRow.disposition,
-          },
-          now,
+        appendGateItem(ctx.tx, updatedRow, now, gateItemId(updatedRow.request_id, 'expired'), {
+          type: 'status',
+          causationId: updatedRow.request_item_id,
+          level: 'warning',
+          title: 'Request expired',
+          summary: updatedRow.title,
         });
 
         // G-A3 + G-A5: ONLY the owning blocking Gate fails its Waiting Turn (T6),
@@ -2788,6 +2922,12 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               failureKind: 'timeout',
               revision: after.revision,
             }),
+          });
+          endPendingGatesOfTurn(ctx.tx, {
+            turnId: owningWaitingTurnId,
+            reason: 'expired',
+            endingActorId: 'system:turn-ending',
+            now,
           });
         }
 

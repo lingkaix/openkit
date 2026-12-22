@@ -27,7 +27,12 @@ import {
 } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
-import { hasLifecycleObjectBinding } from './lifecycle-commit-p03.js';
+import {
+  assertLifecycleEffects,
+  declareLifecycleEffects,
+  hasLifecycleObjectBinding,
+  type LifecycleEffect,
+} from './lifecycle-commit-p03.js';
 import { APPROVED_STORAGE_REFUSALS, type ApprovedStorageRefusalCode } from './storage-refusals.js';
 
 export type { StorageReadTx, StorageWriteTx, SyncValue };
@@ -210,6 +215,16 @@ export interface StorageWriteSpec<
   readonly op: TOp;
   readonly families: readonly [TScope, ...TScope[]];
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  /**
+   * The exact lifecycle subjects that this write changes, from the admitted payload and current rows.
+   * Required with a stateful `lifecycleObjects`. It runs after authority and before the handler, so
+   * the handler can neither choose another subject nor succeed without a required change.
+   */
+  readonly effects?:
+    | RejectAsync<
+        (ctx: StorageReadContext, payload: TPayload) => SyncValue<readonly LifecycleEffect[]>
+      >
+    | undefined;
   readonly validateInput: (payload: unknown) => SyncValue<TPayload>;
   readonly bindSubject: (payload: TPayload) => SyncValue<string>;
   readonly authorize: RejectAsync<
@@ -247,6 +262,7 @@ export type AnyStorageOperationSpec =
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+      readonly effects?: ((ctx: StorageReadContext, payload: never) => unknown) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
       readonly authorize: (
@@ -350,6 +366,9 @@ interface RegisteredWriteEntry {
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  readonly effects?:
+    | ((ctx: StorageReadContext, payload: unknown) => readonly LifecycleEffect[])
+    | undefined;
   readonly validateInput: (payload: unknown) => unknown;
   readonly bindSubject: (payload: unknown) => string;
   readonly authorize: (
@@ -497,6 +516,9 @@ export function defineOwnerStorageOperations<
               `Storage write "${spec.op}" cannot declare lifecycle object "${object}" without an enforceable subject binding.`
             );
           }
+          if (contract.states.length > 0) {
+            assertSyncFunction(spec.effects, `"${spec.op}" effects`);
+          }
         }
       }
       if (spec.receipt.mode === 'required') {
@@ -519,6 +541,7 @@ export function defineOwnerStorageOperations<
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
+        ...(spec.effects ? { effects: spec.effects as RegisteredWriteEntry['effects'] } : {}),
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
         authorize: spec.authorize as (
@@ -923,6 +946,25 @@ function classifyStoredReceipt(
   return expiresAtMs > nowMs ? 'live' : 'expired';
 }
 
+/** Runs one admitted handler between fixing its lifecycle effects and proving them. */
+function runWriteHandler(
+  entry: RegisteredWriteEntry,
+  ctx: StorageWriteContext,
+  readCtx: StorageReadContext,
+  payload: unknown,
+  grant: unknown
+): unknown {
+  if (entry.effects) {
+    const effects = entry.effects(readCtx, payload);
+    assertSynchronousValue(effects);
+    declareLifecycleEffects(ctx.tx, effects);
+  }
+  const value = entry.handler(ctx, payload, grant);
+  assertSynchronousValue(value);
+  assertLifecycleEffects(ctx.tx);
+  return value;
+}
+
 /**
  * Executes one registered write transaction inside `ControlStore.write`, enforcing all six
  * CR-STORAGE-INV-1222 invariants inside the single transaction owner:
@@ -1030,8 +1072,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         );
         assertSynchronousValue(missCheck);
 
-        const rawValue = entry.handler(ctx, ready.payload, writeGrant);
-        assertSynchronousValue(rawValue);
+        const rawValue = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
         const validated = entry.validateOutput(rawValue, writeGrant);
         assertSynchronousValue(validated);
         const cloned = assertStructuredCloneable(validated);
@@ -1095,8 +1136,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         entry.owner,
         'authorize'
       );
-      const rawValue = entry.handler(ctx, ready.payload, writeGrant);
-      assertSynchronousValue(rawValue);
+      const rawValue = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
       const validated = entry.validateOutput(rawValue, writeGrant);
       assertSynchronousValue(validated);
       const cloned = assertStructuredCloneable(validated);

@@ -224,11 +224,11 @@ export async function getTurnEvents(
     );
     if (!page) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
     for (const entry of page.events) {
-      events.push(
+      const event =
         'value' in entry
           ? entry.value
-          : decodeEventBody(scope.owner, await readEntryFile(scope, entry.file), entry.file)
-      );
+          : decodeEventBody(scope.owner, await readEntryFile(scope, entry.file), entry.file);
+      events.push(await joinTurnItems(scope, event));
     }
     after = page.next;
     last = null;
@@ -251,4 +251,15 @@ async function readEntryFile(scope: HistoryScope, file: FileBackedEntry): Promis
     scope.signal
   );
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+/** Fills the Turn of a closing event with its Items, which are stored only as their own records. */
+export async function joinTurnItems(
+  scope: HistoryScope,
+  event: RetainedTurnEvent
+): Promise<RetainedTurnEvent> {
+  const { data } = event;
+  if (data.type !== 'turn-completed' || data.turn.items.length > 0) return event;
+  const items = await listTurnItems(scope, data.turn.id);
+  return { ...event, data: { ...data, turn: { ...data.turn, items } } } as RetainedTurnEvent;
 }

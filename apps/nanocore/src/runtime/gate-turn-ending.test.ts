@@ -1,0 +1,255 @@
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import {
+  createStorageOperationRegistry,
+  defineOwnerStorageOperations,
+  executeRegisteredStorageWrite,
+  type SealedStorageOperationBundle,
+} from '../storage/core-write-operation-table.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import {
+  createGate,
+  expireGate,
+  type GateRecord,
+  gateStorageOperations,
+  withdrawGate,
+} from './gate.js';
+import { getTurn, workspaceHistory } from './work-history.js';
+import { createThread, createTurn } from './work-history-writes.js';
+
+const TIME = '2026-12-22T00:00:00.000Z';
+const USER_ID = 'usr_00000000-0000-7000-8000-000000000001';
+const AUTHORITY = {
+  isDeploymentAdministrator: false,
+  policyPermits: true,
+  policyVersionId: 'pol_v1',
+};
+
+let fixture: StorageFixture;
+let threadId: string;
+let turnId: string;
+
+beforeEach(async () => {
+  fixture = createStorageFixture([USER_ID]);
+  const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
+  threadId = allocateEntityId('th');
+  turnId = allocateEntityId('tu');
+  await createThread(history(), {
+    id: threadId,
+    owner,
+    name: 'A Thread',
+    preview: 'A Thread',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: TIME,
+    updatedAt: TIME,
+  } as never);
+  await createTurn(history(), {
+    turn: {
+      id: turnId,
+      owner,
+      threadId,
+      triggerActor: { kind: 'user', id: USER_ID },
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Do it',
+    start: true,
+  });
+});
+afterEach(() => fixture.close());
+
+const history = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+const target = () =>
+  workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' as const });
+
+function turnRow() {
+  return fixture.workspace
+    .prepare('SELECT status, revision FROM control_turns WHERE id = ?')
+    .get(turnId) as { status: string; revision: number };
+}
+
+async function approval(options: { blocking?: boolean; expiresAt?: string } = {}) {
+  return createGate(fixture.dataRoot, await target(), {
+    requestId: allocateEntityId('ar'),
+    workspaceId: fixture.workspaceId,
+    threadId,
+    raisingTurnId: turnId,
+    requestItemId: allocateEntityId('it'),
+    kind: 'approval',
+    requesterKind: 'worker',
+    responsibleUserId: USER_ID,
+    expectedGeneration: 1,
+    expectedTurnRevision: turnRow().revision,
+    policyVersionId: AUTHORITY.policyVersionId,
+    approval: { kind: 'permission', title: 'Publish?', description: 'Publish the page.' },
+    ...options,
+  });
+}
+
+const ending = (gate: GateRecord) => ({
+  pendingRequestId: gate.requestId,
+  workspaceId: fixture.workspaceId,
+  threadId,
+  expectedUpdatedAt: gate.updatedAt,
+  expectedGeneration: 1,
+  expectedTurnRevision: turnRow().revision,
+});
+
+function storedGates() {
+  return Object.fromEntries(
+    (
+      fixture.workspace.prepare('SELECT request_id, state FROM pending_requests').all() as Array<{
+        request_id: string;
+        state: string;
+      }>
+    ).map((row) => [row.request_id, row.state])
+  );
+}
+
+it('ends every other pending request when expiry or withdrawal ends the waiting Turn', async () => {
+  const other = await approval({ blocking: false });
+  const owning = await approval();
+  await withdrawGate(fixture.dataRoot, await target(), {
+    ...ending(owning),
+    actorId: USER_ID,
+    actorAuthority: AUTHORITY,
+    requestId: allocateEntityId('cap'),
+  });
+  expect(turnRow().status).toBe('Cancelled');
+  expect(storedGates()).toEqual({ [other.requestId]: 'ended', [owning.requestId]: 'ended' });
+  expect((await getTurn(history(), turnId)).status).toBe('cancelled');
+});
+
+it('ends a request that expires later when an earlier expiry fails the waiting Turn', async () => {
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  const owning = await approval({ expiresAt: soon });
+  const later = await approval({ blocking: false });
+  await expireGate(fixture.dataRoot, await target(), {
+    ...ending(owning),
+    now: new Date(Date.now() + 90_000).toISOString(),
+  });
+  expect(turnRow().status).toBe('Failed');
+  expect(storedGates()).toEqual({ [later.requestId]: 'ended', [owning.requestId]: 'ended' });
+});
+
+interface RespondInput {
+  readonly approvalRequestId: string;
+  readonly decision: 'granted' | 'denied';
+  readonly expectedUpdatedAt: string;
+}
+type Handler = (ctx: unknown, input: RespondInput, grant: unknown) => unknown;
+
+/** Runs the real `gate.respond` registration with only its handler replaced. */
+async function respondWith(input: RespondInput, replace: (original: Handler) => Handler) {
+  const [entries] = Object.getOwnPropertySymbols(gateStorageOperations).map(
+    (symbol) => (gateStorageOperations as unknown as Record<symbol, unknown>)[symbol]
+  ) as [Array<{ op: string; families: Set<string>; handler: Handler }>];
+  const entry = entries.find((candidate) => candidate.op === 'gate.respond');
+  if (!entry) throw new Error('gate.respond is not registered.');
+  const bundle = defineOwnerStorageOperations('History', {
+    respond: {
+      ...entry,
+      families: [...entry.families],
+      handler: replace(entry.handler),
+    },
+  } as never) as unknown as SealedStorageOperationBundle;
+  const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' });
+  const sqlite = new Database(target.dbPath);
+  try {
+    return executeRegisteredStorageWrite(
+      createStorageOperationRegistry([bundle]),
+      sqlite,
+      target.dbKey,
+      'workspace',
+      1,
+      'gate.respond',
+      {
+        ...input,
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        actorId: USER_ID,
+        actorAuthority: AUTHORITY,
+        requestId: 'req-1',
+        expectedGeneration: 1,
+        expectedTurnRevision: turnRow().revision,
+      }
+    );
+  } finally {
+    sqlite.close();
+  }
+}
+
+function footprint() {
+  const count = (table: string) =>
+    (fixture.workspace.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+  return {
+    gates: storedGates(),
+    turn: turnRow(),
+    items: count('control_product_entries'),
+    commits: count('lifecycle_original_commits'),
+    receipts: count('idempotency_requests'),
+    audits: count('audit_events'),
+  };
+}
+
+it.each([
+  [
+    'decides another request than the admitted one',
+    (other: GateRecord) =>
+      (original: Handler): Handler =>
+      (ctx, input, grant) =>
+        original(
+          ctx,
+          { ...input, approvalRequestId: other.requestId, expectedUpdatedAt: other.updatedAt },
+          grant
+        ),
+  ],
+  [
+    'decides the opposite of the admitted decision',
+    () =>
+      (original: Handler): Handler =>
+      (ctx, input, grant) =>
+        original(ctx, { ...input, decision: 'denied' }, grant),
+  ],
+  [
+    'reports a decision that it never stored',
+    (_other: GateRecord, owning: GateRecord) => (): Handler => () => ({
+      ...owning,
+      state: 'resolved',
+      resolution: 'granted',
+      decidingActor: { kind: 'user', id: USER_ID },
+      decidedAt: owning.updatedAt,
+    }),
+  ],
+])('commits nothing when the handler %s', async (_name, replacement) => {
+  const other = await approval({ blocking: false });
+  const owning = await approval();
+  const before = footprint();
+  const input = {
+    approvalRequestId: owning.requestId,
+    decision: 'granted' as const,
+    expectedUpdatedAt: owning.updatedAt,
+  };
+  await expect(respondWith(input, replacement(other, owning))).rejects.toMatchObject({
+    code: 'integrity',
+  });
+  expect(footprint()).toEqual(before);
+
+  // The admitted decision is still open, and the unchanged handler completes it.
+  await respondWith(input, (original) => original);
+  expect(footprint()).toMatchObject({
+    gates: { [other.requestId]: 'pending', [owning.requestId]: 'resolved' },
+    turn: { status: 'Queued' },
+    items: before.items + 1,
+    receipts: before.receipts + 1,
+  });
+});

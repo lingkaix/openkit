@@ -113,11 +113,23 @@ export function readInlineContentBody(
   return reference.body;
 }
 
-/** Stores the exact bytes of one body, inline when they fit and otherwise as one immutable file. */
-export function storeContentBody(root: string, owner: ContentOwner, body: string): ContentBody {
+/**
+ * Stores the exact bytes of one body, inline when they fit and otherwise as one immutable file.
+ *
+ * Pass a null root when the body must fit inline.
+ */
+export function storeContentBody(
+  root: string | null,
+  owner: ContentOwner,
+  body: string
+): ContentBody {
   const bytes = Buffer.from(body, 'utf8');
   if (bytes.length <= CONTENT_BODY_LIMITS.inlineBytes) return inlineContentBody(owner, body);
-  if (bytes.length > CONTENT_BODY_LIMITS.fileBytes || bytes.toString('utf8') !== body) {
+  if (
+    root === null ||
+    bytes.length > CONTENT_BODY_LIMITS.fileBytes ||
+    bytes.toString('utf8') !== body
+  ) {
     throw new Error('Content body cannot be stored.');
   }
   const digest = sha256Hex(bytes);

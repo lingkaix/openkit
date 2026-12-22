@@ -1,16 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { type ContentOwner, contentMount, inlineContentBody } from '../storage/content-body.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   getActiveTurn,
   getItem,
@@ -24,7 +20,6 @@ import {
 } from './work-history.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
-const WORKSPACE_ID = allocateEntityId('ws');
 const MEMBER = user('usr_00000000-0000-7000-8000-000000000001');
 const OTHER_MEMBER = user('usr_00000000-0000-7000-8000-000000000002');
 const OUTSIDER = user('usr_00000000-0000-7000-8000-000000000003');
@@ -34,63 +29,20 @@ function user(userId: string) {
   return { kind: 'user' as const, userId, isDeploymentAdministrator: false };
 }
 
-function baseline(family: string): string {
-  return readFileSync(
-    fileURLToPath(new URL(`../../drizzle/${family}/0000_baseline.sql`, import.meta.url)),
-    'utf8'
-  );
-}
-
+let fixture: StorageFixture;
 let dataRoot: string;
-let workspace: Database.Database;
-let core: Database.Database;
+let workspace: StorageFixture['workspace'];
+let core: StorageFixture['core'];
+let WORKSPACE_ID: string;
+let OWNER: ContentOwner;
 
 beforeEach(() => {
-  dataRoot = mkdtempSync(join(tmpdir(), 'openkit-history-'));
-  const open = (path: string, family: string) => {
-    mkdirSync(dirname(path), { recursive: true });
-    const sqlite = new Database(path);
-    sqlite.pragma('journal_mode = WAL');
-    sqlite.exec(baseline(family));
-    sqlite.pragma('foreign_keys = OFF');
-    return sqlite;
-  };
-  core = open(coreDbPath(dataRoot), 'core');
-  core
-    .prepare(
-      `INSERT INTO workspace_registry
-         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', 'active', 1, 1, ?, ?)`
-    )
-    .run(WORKSPACE_ID, MEMBER.userId, TIME, TIME);
-  workspace = open(
-    workspaceGenerationPath(join(dataRoot, 'workspaces', WORKSPACE_ID), WORKSPACE_ID, 1),
-    'workspace'
-  );
-  workspace
-    .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{}')`
-    )
-    .run(WORKSPACE_ID);
-  for (const { userId } of [MEMBER, OTHER_MEMBER]) {
-    workspace
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', ?, 1, ?, ?)`
-      )
-      .run(WORKSPACE_ID, userId, TIME, TIME, TIME);
-  }
+  fixture = createStorageFixture([MEMBER.userId, OTHER_MEMBER.userId]);
+  ({ dataRoot, workspace, core, workspaceId: WORKSPACE_ID } = fixture);
+  OWNER = { kind: 'workspace', workspaceId: WORKSPACE_ID };
 });
 
-afterEach(async () => {
-  // Another open connection would keep the WAL file and make the worker's clean close fail.
-  workspace.close();
-  core.close();
-  await shutdownAllCoreStorageClients();
-  rmSync(dataRoot, { recursive: true, force: true });
-});
-
-const OWNER: ContentOwner = { kind: 'workspace', workspaceId: WORKSPACE_ID };
+afterEach(() => fixture.close());
 
 function addThread(audience: Record<string, unknown>, owner: ContentOwner = OWNER): string {
   const id = allocateEntityId('th');

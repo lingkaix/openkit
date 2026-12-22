@@ -79,6 +79,7 @@ import {
 import { coreDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
 import {
   appendControlProductEvent,
+  type LifecycleEffect,
   runLifecycleTransition,
   runObjectFactWrite,
 } from './storage/lifecycle-commit-p03.js';
@@ -181,7 +182,7 @@ function readPersistedParentTurn(
     if (!turn) return null;
     const itemRows = db
       .prepare(
-        `SELECT id, sequence, revision, content_json
+        `SELECT id, sequence, revision, content_json, json_extract(identity_json, '$.type') AS type
          FROM control_product_entries
          WHERE kind = 'item' AND turn_id = ? AND is_current = 1
          ORDER BY sequence ASC`
@@ -191,6 +192,7 @@ function readPersistedParentTurn(
       sequence: number;
       revision: number;
       content_json: string;
+      type: string | null;
     }>;
     return {
       turnId: turn.id,
@@ -205,7 +207,7 @@ function readPersistedParentTurn(
           id: item.id,
           sequence: item.sequence,
           revision: item.revision,
-          type: typeof content.type === 'string' ? content.type : null,
+          type: item.type,
           content,
         };
       }),
@@ -213,6 +215,71 @@ function readPersistedParentTurn(
   } finally {
     db.close();
   }
+}
+
+/** Declares one Gate or Item with any end state, so that a probe reaches the runner's own checks. */
+function anyEnd(object: 'Gate' | 'Item', id: string): LifecycleEffect[] {
+  return object === 'Gate'
+    ? [
+        {
+          object,
+          subjectKey: { requestId: id },
+          endsIn: ['Pending', 'Approved', 'Denied'],
+          optional: true,
+        },
+      ]
+    : [
+        {
+          object,
+          subjectKey: { id },
+          endsIn: ['Open', 'Complete', 'Incomplete'],
+          optional: true,
+        },
+      ];
+}
+
+/** Stored Thread record as its real writer leaves it. */
+function threadRecord(
+  id: string,
+  workspaceId: string,
+  extra: Record<string, unknown> = {}
+): string {
+  const now = relativeIso(0);
+  return JSON.stringify({
+    schemaVersion: 1,
+    id,
+    owner: { kind: 'workspace', workspaceId },
+    name: 'A Thread',
+    preview: 'A Thread',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: now,
+    updatedAt: now,
+    ...extra,
+  });
+}
+
+/** Stored Turn record as its real writer leaves it. */
+function turnRecord(
+  id: string,
+  threadId: string,
+  workspaceId: string,
+  extra: Record<string, unknown> = {}
+): string {
+  return JSON.stringify({
+    schemaVersion: 1,
+    id,
+    owner: { kind: 'workspace', workspaceId },
+    threadId,
+    triggerActor: { kind: 'user', id: OWNER_USER_ID },
+    error: null,
+    configVersion: null,
+    startedAt: relativeIso(0),
+    completedAt: null,
+    durationMs: null,
+    ...extra,
+  });
 }
 
 function initializeCoreSqlite(
@@ -275,7 +342,7 @@ function initializeWorkspaceSqlite(
         `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
          VALUES (?, ?, 'active', 1, 1, ?)`
       )
-      .run(THREAD_ID, workspaceId, JSON.stringify({ id: THREAD_ID, workspaceId, createdAt: now }));
+      .run(THREAD_ID, workspaceId, threadRecord(THREAD_ID, workspaceId));
     for (const turnId of initialTurnIds) {
       setupDb
         .prepare(
@@ -285,12 +352,7 @@ function initializeWorkspaceSqlite(
         .run(
           turnId,
           THREAD_ID,
-          JSON.stringify({
-            id: turnId,
-            threadId: THREAD_ID,
-            startedAt: now,
-            deadlineAt: turnDeadline,
-          })
+          turnRecord(turnId, THREAD_ID, workspaceId, { deadlineAt: turnDeadline })
         );
     }
     const insertMember = setupDb.prepare(
@@ -473,10 +535,7 @@ function createPublicGateFixture(
           .run(
             newTurnId,
             THREAD_ID,
-            JSON.stringify({
-              id: newTurnId,
-              threadId: THREAD_ID,
-              startedAt: relativeIso(0, nowMs),
+            turnRecord(newTurnId, THREAD_ID, WORKSPACE_ID, {
               deadlineAt: relativeIso(24 * 60 * 60 * 1000, nowMs),
             })
           );
@@ -707,7 +766,16 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       responsibleUserId: OWNER_USER_ID,
       expectedGeneration: fixture.generation,
       expectedTurnRevision: 1,
-      questions: [{ id: 'q1', prompt: 'Proceed?' }],
+      questions: [
+        {
+          id: 'q1',
+          header: 'Go',
+          question: 'Proceed?',
+          options: null,
+          isOther: false,
+          isSecret: false,
+        },
+      ],
     });
     const answerRes = await fixture.postOperation('question.answer', {
       actor: makeActor(OWNER_USER_ID),
@@ -1245,6 +1313,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         op: 'probe.deferred-audit',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
@@ -1792,6 +1861,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         op: 'probe.missing-row-edge',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
@@ -1818,6 +1888,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         op: 'probe.illegal-create-state',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
@@ -1855,6 +1926,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         op: 'probe.fact-state-change',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p) =>
           p as {
             readonly workspaceId: string;
@@ -2260,7 +2332,6 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
     const seedDb = new Database(fixture.dbPath);
     try {
       const nowMs = Date.now();
-      const now = relativeIso(0, nowMs);
       const deadlineAt = relativeIso(24 * 60 * 60 * 1000, nowMs);
       const insertThread = seedDb.prepare(
         `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
@@ -2274,15 +2345,11 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
         for (let i = 0; i < cycles; i += 1) {
           const threadId = allocateEntityId('th');
           const turnId = allocateEntityId('tu');
-          insertThread.run(
-            threadId,
-            WORKSPACE_ID,
-            JSON.stringify({ id: threadId, workspaceId: WORKSPACE_ID, createdAt: now })
-          );
+          insertThread.run(threadId, WORKSPACE_ID, threadRecord(threadId, WORKSPACE_ID));
           insertTurn.run(
             turnId,
             threadId,
-            JSON.stringify({ id: turnId, threadId, startedAt: now, deadlineAt })
+            turnRecord(turnId, threadId, WORKSPACE_ID, { deadlineAt })
           );
           workloadPairs.push({ threadId, turnId });
         }
@@ -2468,7 +2535,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     const privateTurnId = allocateEntityId('tu');
     const seedPrivate = new Database(fixture.dbPath);
     try {
-      const now = relativeIso(0);
       const deadlineAt = relativeIso(24 * 60 * 60 * 1000);
       seedPrivate
         .prepare(
@@ -2478,12 +2544,9 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         .run(
           privateThreadId,
           WORKSPACE_ID,
-          JSON.stringify({
-            id: privateThreadId,
-            workspaceId: WORKSPACE_ID,
+          threadRecord(privateThreadId, WORKSPACE_ID, {
             visibility: 'private',
             privateOwnerUserId: OWNER_USER_ID,
-            createdAt: now,
           })
         );
       seedPrivate
@@ -2494,12 +2557,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         .run(
           privateTurnId,
           privateThreadId,
-          JSON.stringify({
-            id: privateTurnId,
-            threadId: privateThreadId,
-            startedAt: now,
-            deadlineAt,
-          })
+          turnRecord(privateTurnId, privateThreadId, WORKSPACE_ID, { deadlineAt })
         );
     } finally {
       seedPrivate.close();
@@ -2780,6 +2838,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         op: 'probe.mismatched-version-edge',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateA: string }) => anyEnd('Gate', input.gateA),
         validateInput: (p: unknown) =>
           p as {
             readonly workspaceId: string;
@@ -3284,6 +3343,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         op: 'probe.item.create-open',
         families: ['workspace'],
         lifecycleObjects: ['Item'],
+        effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
         validateInput: (payload) =>
           payload as {
             readonly workspaceId: string;
@@ -3323,6 +3383,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         op: 'probe.item.append-fact',
         families: ['workspace'],
         lifecycleObjects: ['Item'],
+        effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
         validateInput: (payload) =>
           payload as {
             readonly workspaceId: string;
@@ -3367,6 +3428,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         op: 'probe.item.transition',
         families: ['workspace'],
         lifecycleObjects: ['Item'],
+        effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
         validateInput: (payload) =>
           payload as {
             readonly workspaceId: string;
@@ -3431,6 +3493,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         op: 'probe.item.mutate-sql',
         families: ['workspace'],
         lifecycleObjects: ['Item'],
+        effects: () => [],
         validateInput: (payload) =>
           payload as {
             readonly workspaceId: string;
@@ -3826,6 +3889,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         op: 'stop1.audit-attack',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p: unknown) =>
           p as {
             readonly workspaceId: string;
@@ -4166,6 +4230,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         op: 'stop2.throw-after-write',
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
+        effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p: unknown) =>
           p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
@@ -4638,20 +4703,19 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
 
       const seedT2 = new Database(dbPath);
       try {
-        const now = relativeIso(0);
         const thread2 = allocateEntityId('th');
         seedT2
           .prepare(
             `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
              VALUES (?, ?, 'active', 1, 1, ?)`
           )
-          .run(thread2, WORKSPACE_ID, JSON.stringify({ id: thread2, workspaceId: WORKSPACE_ID }));
+          .run(thread2, WORKSPACE_ID, threadRecord(thread2, WORKSPACE_ID));
         seedT2
           .prepare(
             `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
              VALUES (?, ?, 'Running', 1, 1, ?)`
           )
-          .run(turn2, thread2, JSON.stringify({ id: turn2, threadId: thread2, startedAt: now }));
+          .run(turn2, thread2, turnRecord(turn2, thread2, WORKSPACE_ID));
       } finally {
         seedT2.close();
       }
@@ -4666,6 +4730,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           op: 'stop3.create-item',
           families: ['workspace'],
           lifecycleObjects: ['Item'],
+          effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
           validateInput: (p: unknown) =>
             p as {
               readonly workspaceId: string;
@@ -4706,6 +4771,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           op: 'stop3.raw-replace-collision',
           families: ['workspace'],
           lifecycleObjects: ['Item'],
+          effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
           validateInput: (p: unknown) =>
             p as { readonly workspaceId: string; readonly turnId: string; readonly itemId: string },
           bindSubject: (p) => `workspace:${p.workspaceId}`,
@@ -4732,6 +4798,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           op: 'stop3.wrong-turn',
           families: ['workspace'],
           lifecycleObjects: ['Item'],
+          effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
           validateInput: (p: unknown) =>
             p as {
               readonly workspaceId: string;

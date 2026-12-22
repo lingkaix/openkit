@@ -196,7 +196,8 @@
             "ContentMount",
             "contentMount",
             "inlineContentBody",
-            "readInlineContentBody"
+            "readInlineContentBody",
+            "storeContentBody"
           ]
         }
       ]
@@ -263,6 +264,8 @@
         "apps/nanocore/src/storage/storage-refusals.ts",
         "apps/nanocore/src/storage/index-rebuild.ts",
         "apps/nanocore/src/storage/layout-report.ts",
+        "apps/nanocore/src/storage/lifecycle-binding.ts",
+        "apps/nanocore/src/storage/lifecycle-bindings-history.ts",
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/migrate.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-codecs.ts",
@@ -1119,8 +1122,11 @@
         "apps/nanocore/src/runtime/goal-owner.ts",
         "apps/nanocore/src/runtime/goal-retained-v1.ts",
         "apps/nanocore/src/runtime/goal-task-policy-context.ts",
+        "apps/nanocore/src/runtime/history-items.ts",
         "apps/nanocore/src/runtime/history-operations.ts",
         "apps/nanocore/src/runtime/history-records.ts",
+        "apps/nanocore/src/runtime/history-turns.ts",
+        "apps/nanocore/src/runtime/history-write-operations.ts",
         "apps/nanocore/src/runtime/pending-request-codecs.ts",
         "apps/nanocore/src/runtime/pending-request-disclosure.ts",
         "apps/nanocore/src/runtime/pending-request-error.ts",
@@ -1129,6 +1135,7 @@
         "apps/nanocore/src/runtime/runtime-evidence-v1.ts",
         "apps/nanocore/src/runtime/runtime-evidence.ts",
         "apps/nanocore/src/runtime/task-terminal-fact.ts",
+        "apps/nanocore/src/runtime/work-history-writes.ts",
         "apps/nanocore/src/runtime/work-history.ts",
         "apps/nanocore/src/runtime/worker-transcript.ts",
         "apps/nanocore/src/security/**",
@@ -1431,6 +1438,44 @@
             "readItemEntry",
             "listTurnRows",
             "listTurnItems"
+          ]
+        },
+        {
+          "id": "P210",
+          "path": "apps/nanocore/src/runtime/work-history-writes.ts",
+          "exports": [
+            "createThread",
+            "updateThread",
+            "NewTurn",
+            "createTurn",
+            "TurnStep",
+            "recordTurn",
+            "cancelTurn",
+            "endTurn",
+            "TurnListener",
+            "addTurnListener"
+          ]
+        },
+        {
+          "id": "P211",
+          "path": "apps/nanocore/src/runtime/history-turns.ts",
+          "exports": [
+            "TurnEventInput",
+            "TurnFacts",
+            "ThreadFacts",
+            "TurnEnding",
+            "isEndedTurn",
+            "createThread",
+            "updateThread",
+            "createTurn",
+            "startTurn",
+            "updateTurnFacts",
+            "cancelTurn",
+            "itemEffects",
+            "cancelTurnEffects",
+            "endTurnEffects",
+            "endTurn",
+            "appendTurnEvents"
           ]
         }
       ]

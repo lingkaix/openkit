@@ -449,6 +449,95 @@ function getBindingOrThrow(
   return LIFECYCLE_OBJECT_BINDINGS[object] as DeclarativeLifecycleBinding<BoundLifecycleObject>;
 }
 
+/**
+ * One lifecycle subject that a registered write must change, decided before its handler runs.
+ *
+ * The operation derives it from the admitted request and from current rows in the same transaction.
+ * The runner then refuses every other subject, and the write commits only when each declared subject
+ * is stored in one of its end states.
+ */
+export type LifecycleEffect = {
+  [TObject in BoundLifecycleObject]: {
+    readonly object: TObject;
+    readonly subjectKey: LifecycleSubjectKeyMap[TObject];
+    readonly endsIn: readonly string[];
+    /** Version that the request was decided on. The first write to the subject must name it. */
+    readonly expectedVersion?: LifecycleExpectedVersionMap[TObject] | undefined;
+    /** The subject may also stay as it is, for example when the request repeats an earlier one. */
+    readonly optional?: boolean | undefined;
+  };
+}[BoundLifecycleObject];
+
+interface TrackedEffect {
+  readonly effect: LifecycleEffect;
+  readonly subjectId: string;
+  /** State after the last runner write to this subject, or null before the first one. */
+  writtenState: string | null;
+}
+
+const trackedEffects = new WeakMap<StorageWriteTx, Map<string, TrackedEffect>>();
+
+/** Fixes the lifecycle subjects of one registered write. Called once, before its handler. */
+export function declareLifecycleEffects(
+  tx: StorageWriteTx,
+  effects: readonly LifecycleEffect[]
+): void {
+  if (trackedEffects.has(tx)) throw new ControlStoreWorkerError('integrity', 'not-committed');
+  const tracked = new Map<string, TrackedEffect>();
+  for (const effect of effects) {
+    const subjectId = getBindingOrThrow(effect.object).subjectIdOf(effect.subjectKey as never);
+    const id = `${effect.object}\n${subjectId}`;
+    if (tracked.has(id)) throw new ControlStoreWorkerError('integrity', 'not-committed');
+    tracked.set(id, { effect, subjectId, writtenState: null });
+  }
+  trackedEffects.set(tx, tracked);
+}
+
+/** Refuses success unless each declared subject is stored in one of its end states. */
+export function assertLifecycleEffects(tx: StorageWriteTx): void {
+  const readTx = asReadOnlyTx(tx);
+  for (const { effect, writtenState } of trackedEffects.get(tx)?.values() ?? []) {
+    const binding = getBindingOrThrow(effect.object);
+    const row = binding.loadCurrent(readTx, effect.subjectKey as never);
+    const state = row ? binding.decodeState(row) : null;
+    const settled =
+      writtenState === null
+        ? effect.optional === true && (state === null || effect.endsIn.includes(state))
+        : // Later writes may change rows that the state derives from, so compare the stored result.
+          state === writtenState && effect.endsIn.includes(state);
+    if (!settled) {
+      markStorageTxAborted(tx);
+      throw new ControlStoreWorkerError('integrity', 'not-committed');
+    }
+  }
+}
+
+/**
+ * Resolves the declared effect that a runner write belongs to, or null outside registered writes.
+ *
+ * A write to another subject, or on another version than the request named, is a fault in Core and
+ * not in the request.
+ */
+function requireDeclaredEffect(
+  tx: StorageWriteTx,
+  object: BoundLifecycleObject,
+  subjectId: string,
+  expectedVersion: unknown
+): TrackedEffect | null {
+  const effects = trackedEffects.get(tx);
+  if (!effects) return null;
+  const tracked = effects.get(`${object}\n${subjectId}`);
+  if (
+    !tracked ||
+    (tracked.writtenState === null &&
+      tracked.effect.expectedVersion !== undefined &&
+      tracked.effect.expectedVersion !== expectedVersion)
+  ) {
+    throw new ControlStoreWorkerError('integrity', 'not-committed');
+  }
+  return tracked;
+}
+
 /** Refuses a bound object on a database that does not hold it. */
 function assertObjectScope(
   contract: CoreObjectContract,
@@ -753,6 +842,7 @@ export function runLifecycleTransition<TObject extends BoundLifecycleObject, TAu
     const subjectId = binding.subjectIdOf(spec.subjectKey);
     assertTxBindingAllowsObject(tx, spec.ownerModule, spec.object, spec.edgeId);
     requireProtectedTable(tx, binding.table, contract, spec.edgeId);
+    const tracked = requireDeclaredEffect(tx, spec.object, subjectId, spec.expectedVersion);
 
     const edge = getLifecycleEdgeContract(spec.edgeId);
     if (!edge) {
@@ -853,6 +943,7 @@ export function runLifecycleTransition<TObject extends BoundLifecycleObject, TAu
       decision.patch,
       spec.edgeId
     );
+    if (tracked) tracked.writtenState = nextState;
 
     if (spec.recordOriginalCommit !== false) {
       const intent = spec.intent
@@ -1037,6 +1128,12 @@ export function runObjectFactWrite<
     const subjectId = binding.subjectIdOf(spec.subjectKey);
     assertTxBindingAllowsObject(tx, spec.ownerModule, spec.object);
     requireProtectedTable(tx, binding.table, contract);
+    const tracked = requireDeclaredEffect(
+      tx,
+      spec.object,
+      subjectId,
+      spec.kind === 'create' ? undefined : spec.expectedVersion
+    );
 
     if (spec.kind === 'create') {
       if (!binding.initialStates.includes(spec.initialState)) {
@@ -1095,6 +1192,7 @@ export function runObjectFactWrite<
         spec.initialState,
         decision.data
       );
+      if (tracked) tracked.writtenState = spec.initialState;
 
       if (spec.recordOriginalCommit !== false) {
         const intent = spec.intent
@@ -1201,6 +1299,7 @@ export function runObjectFactWrite<
       currentState,
       decision.patch
     );
+    if (tracked) tracked.writtenState = currentState;
 
     if (spec.recordOriginalCommit !== false) {
       const intent = spec.intent

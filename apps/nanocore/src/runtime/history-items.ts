@@ -18,6 +18,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import { projectTurnEventRequestId } from '../storage/retained-work-events-v1.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import {
   decodeEventBody,
@@ -28,18 +29,36 @@ import {
   readTurnRow,
 } from './history-records.js';
 
-/** Where one owner's History writes go. Built from the operation, never from a caller's path. */
-export interface HistoryWriter {
-  readonly tx: StorageWriteTx;
+/** One owner's History inside one storage transaction. */
+export interface HistoryReader {
+  readonly tx: StorageReadTx;
   readonly owner: ContentOwner;
-  /** Directory of the owner's immutable work bytes. */
-  readonly contentRoot: string;
+  /** Directory of the owner's immutable work bytes, or null when every body fits in its row. */
+  readonly contentRoot: string | null;
+}
+
+/** The same History, open for changes. */
+export interface HistoryWriter extends HistoryReader {
+  readonly tx: StorageWriteTx;
   readonly now: string;
 }
 
 /** Refuses a History write that contradicts the current records. */
 export function refuseHistoryConflict(check: string): never {
   throw new StorageOperationRefusalError('conflict', { owner: 'History', check, stage: 'apply' });
+}
+
+/** Reads back the exact bytes that will be stored. What cannot be read again is never stored. */
+function requireReadable<T>(check: string, decode: () => T): T {
+  try {
+    return decode();
+  } catch {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'History',
+      check,
+      stage: 'validate',
+    });
+  }
 }
 
 interface CurrentItemColumns {
@@ -102,8 +121,7 @@ function readCurrentItem(tx: StorageReadTx, itemId: string): CurrentItemColumns 
 function writeItemRevision(writer: HistoryWriter, item: Item): void {
   const { tx, owner, now } = writer;
   const body = itemBodyText(item);
-  // Decode the exact bytes that will be stored: an unknown Item type or a foreign owner stops here.
-  decodeItemBody(owner, body, { ...item, sequence: 0 });
+  requireReadable('item', () => decodeItemBody(owner, body, { ...item, sequence: 0 }));
   const content = storeContentBody(writer.contentRoot, owner, body);
   const identity = itemIdentity(item);
   const readMetadata = itemReadMetadata(item);
@@ -221,8 +239,8 @@ const EFFECT_ITEM_TYPES: ReadonlySet<Item['type']> = new Set([
 ]);
 
 /** Reads a Turn's Items that are still open, with their content. */
-export function readOpenItems(writer: HistoryWriter, turnId: string): Item[] {
-  const rows = writer.tx.all<{ id: string; thread_id: string; content_json: string }>(
+export function readOpenItems(reader: HistoryReader, turnId: string): Item[] {
+  const rows = reader.tx.all<{ id: string; thread_id: string; content_json: string }>(
     `SELECT e.id, t.thread_id, e.content_json
      FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
      WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id = ?
@@ -237,17 +255,21 @@ export function readOpenItems(writer: HistoryWriter, turnId: string): Item[] {
     >;
     const content = ContentBodySchema.safeParse(descriptor);
     if (!content.success) throw historyIntegrityError('open-item-body');
+    const inline = readInlineContentBody(reader.owner, content.data);
+    if (inline === undefined && reader.contentRoot === null) {
+      throw historyIntegrityError('open-item-root');
+    }
     const body =
-      readInlineContentBody(writer.owner, content.data) ??
+      inline ??
       new TextDecoder('utf-8', { fatal: true }).decode(
         readImmutableContentBytes(
-          { root: writer.contentRoot, knowledgeBaseId: null, mount: 'backend-evidence' },
-          writer.owner,
+          { root: reader.contentRoot as string, knowledgeBaseId: null, mount: 'backend-evidence' },
+          reader.owner,
           content.data,
           CONTENT_BODY_LIMITS.fileBytes
         )
       );
-    return decodeItemBody(writer.owner, body, {
+    return decodeItemBody(reader.owner, body, {
       id: row.id,
       turnId,
       threadId: row.thread_id,
@@ -293,7 +315,10 @@ export function appendTurnEvent(writer: HistoryWriter, draft: TurnEventDraft): R
       protocolVersion: PROTOCOL_VERSION,
       event: draft.data.type.replaceAll('-', '.'),
       sequence,
-      requestId: draft.requestId,
+      requestId:
+        owner.kind === 'workspace'
+          ? projectTurnEventRequestId(draft.requestId, owner.workspaceId, draft.threadId)
+          : draft.requestId,
       timestamp,
       ...(owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : { owner }),
       threadId: draft.threadId,
@@ -301,12 +326,8 @@ export function appendTurnEvent(writer: HistoryWriter, draft: TurnEventDraft): R
       data: draft.data,
     })
   );
-  const event = decodeEventBody(owner, body, {
-    id,
-    turnId: draft.turnId,
-    threadId: draft.threadId,
-    sequence,
-  });
+  const position = { id, turnId: draft.turnId, threadId: draft.threadId, sequence };
+  const event = requireReadable('event', () => decodeEventBody(owner, body, position));
   appendControlProductEvent(tx, {
     turnId: draft.turnId,
     eventId: id,
