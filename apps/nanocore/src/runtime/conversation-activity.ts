@@ -1,4 +1,4 @@
-import type { Item, Thread } from '@openkit/protocol';
+import type { Thread } from '@openkit/protocol';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -29,11 +29,13 @@ export interface ConversationActivity {
   readonly working: boolean;
   /** The Goal of the Thread, when it is what the Thread was about last. */
   readonly goal: boolean;
-  /** Agent of the latest Turn, or null when no Turn has run. */
-  readonly latestAgentId: string | null;
+  /** Agent of the unfinished Turn, or else of the latest one. Null when no record names an Agent. */
+  readonly agentId: string | null;
   readonly lastActivityAt: string;
   /** Threads whose waiting decisions belong to this one: itself, and the Tasks of its Goal. */
   readonly decisionThreadIds: readonly string[];
+  /** Whether the Goal of the Thread is open, so that a Review of its results decides about it. */
+  readonly goalOpen: boolean;
 }
 
 interface ActivityPage {
@@ -41,12 +43,23 @@ interface ActivityPage {
   readonly next: string | null;
 }
 
-/** The messages of a Thread that its reader did not write, or null when there are too many to count. */
-interface ConversationMessages {
-  readonly threadId: string;
-  readonly messageIds: readonly string[] | null;
+/** The messages of one Thread that its reader did not write. */
+export interface CountedMessages {
+  readonly messageIds: readonly string[];
+  /** Stored size of every message that was looked at. It counts against UNREAD_PROOF_BYTES. */
+  readonly bytes: number;
 }
 
+/** `counted` is null when the messages are more than one unread count may look at. */
+interface ConversationMessages {
+  readonly threadId: string;
+  readonly counted: CountedMessages | null;
+}
+
+/** Stored bytes of messages and read receipts that the unread count of one Thread may look at. */
+export const UNREAD_PROOF_BYTES = 65_536;
+
+const UNFINISHED = "'Queued', 'Running', 'Waiting', 'Cancelling'";
 const PAGE_THREADS = 64;
 /** More messages than this in one Thread are not counted. */
 const COUNTED_MESSAGES = 64;
@@ -89,19 +102,21 @@ function readActivity(
   const facts = tx.get<{
     readonly working: number;
     readonly agentId: string | null;
-    readonly startedAt: string | null;
+    readonly turnAt: string | null;
     readonly times: string;
   }>(
-    `WITH latest AS (
-       SELECT record_json AS record FROM control_turns WHERE thread_id = :thread
-       ORDER BY coalesce(json_extract(record_json, '$.startedAt'), '') DESC, thread_read_order DESC
+    `WITH selected AS (
+       SELECT record_json AS record, status IN (${UNFINISHED}) AS unfinished
+       FROM control_turns WHERE thread_id = :thread
+       ORDER BY status IN (${UNFINISHED}) DESC,
+         coalesce(json_extract(record_json, '$.startedAt'), '') DESC, thread_read_order DESC
        LIMIT 1
      )
      SELECT
-       EXISTS (SELECT 1 FROM control_turns WHERE thread_id = :thread
-         AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling')) AS working,
-       (SELECT json_extract(record, '$.agentId') FROM latest) AS agentId,
-       (SELECT json_extract(record, '$.startedAt') FROM latest) AS startedAt,
+       coalesce((SELECT unfinished FROM selected), 0) AS working,
+       (SELECT json_extract(record, '$.agentId') FROM selected) AS agentId,
+       (SELECT coalesce(json_extract(record, '$.startedAt'), json_extract(record, '$.completedAt'))
+        FROM selected) AS turnAt,
        json_array(
          (SELECT max(json_extract(record_json, '$.startedAt')) FROM control_turns
           WHERE thread_id = :thread),
@@ -114,7 +129,7 @@ function readActivity(
           WHERE kind = 'item' AND is_current = 1
             AND json_extract(identity_json, '$.threadId') = :thread)
        ) AS times`.replaceAll(':thread', '?'),
-    ...Array.from({ length: 6 }, () => thread.id)
+    ...Array.from({ length: 5 }, () => thread.id)
   )!;
   const goalId = tx.get<{ id: string }>(
     'SELECT goal_id AS id FROM goals WHERE thread_id = ?',
@@ -124,12 +139,15 @@ function readActivity(
     ? (readGoal(tx, { workspaceId: workspaceIdOf(request), goalId })?.goal ?? null)
     : null;
   const open = goal !== null && goal.disposition === null;
+  // A Turn that waits in the queue has no time yet. It is newer than a Goal that has ended.
+  const turnIsNewer =
+    facts.turnAt === null ? facts.working === 1 : (goal?.updatedAt ?? '') < facts.turnAt;
   const times = [...(JSON.parse(facts.times) as (string | null)[]), goal?.updatedAt ?? null];
   return {
     thread,
     working: facts.working === 1 || open,
-    goal: goal !== null && (open || goal.updatedAt >= (facts.startedAt ?? '')),
-    latestAgentId: facts.agentId,
+    goal: goal !== null && (open || !turnIsNewer),
+    agentId: facts.agentId,
     lastActivityAt:
       times
         .filter((time) => time !== null)
@@ -146,6 +164,7 @@ function readActivity(
             .map(({ id }) => id)
         : []),
     ],
+    goalOpen: open,
   };
 }
 
@@ -158,9 +177,9 @@ function readMessages(
   const found = tx.all<{
     readonly id: string;
     readonly identity: string;
-    readonly status: Item['status'];
+    readonly bytes: number;
   }>(
-    `SELECT id, identity_json AS identity, json_extract(read_metadata_json, '$.status') AS status
+    `SELECT id, octet_length(content_json) AS bytes
      FROM control_product_entries INDEXED BY control_items_thread_read_idx
      WHERE kind = 'item' AND is_current = 1 AND json_extract(identity_json, '$.threadId') = ?
        AND json_extract(identity_json, '$.type') IN ('assistant-message', 'user-message')
@@ -168,16 +187,19 @@ function readMessages(
     threadId,
     COUNTED_MESSAGES + 1
   );
-  if (found.length > COUNTED_MESSAGES) return { threadId, messageIds: null };
-  const readable = ({ id, identity, status }: (typeof found)[number]): boolean => {
+  const bytes = found.reduce((sum, row) => sum + row.bytes, 0);
+  // The sizes decide before any body is read.
+  if (found.length > COUNTED_MESSAGES || bytes > UNREAD_PROOF_BYTES)
+    return { threadId, counted: null };
+  const messageIds: string[] = [];
+  for (const { id } of found) {
     const entry = readItemEntry(tx, owner, id)?.entry;
     if (!entry) throw historyIntegrityError('message-entry');
-    // Only a long body is in a file, so its text is known not to be empty.
-    const item =
-      'file' in entry ? ({ ...JSON.parse(identity), status, text: '…' } as Item) : entry.value;
-    return isReadableMessage(item, reader);
-  };
-  return { threadId, messageIds: found.filter(readable).map(({ id }) => id) };
+    // A body is in a file because it alone is larger than one count may look at.
+    if ('file' in entry) return { threadId, counted: null };
+    if (isReadableMessage(entry.value, reader)) messageIds.push(id);
+  }
+  return { threadId, counted: { messageIds, bytes } };
 }
 
 export const conversationActivityOperations = defineOwnerStorageOperations('History', {
@@ -256,19 +278,19 @@ export async function listConversationActivity(
 export async function listConversationMessages(
   scope: WorkspaceHistoryScope,
   threadIds: readonly string[]
-): Promise<ReadonlyMap<string, readonly string[] | null>> {
+): Promise<ReadonlyMap<string, CountedMessages | null>> {
   const { client, target, request, options } = await reader(scope);
-  const found = new Map<string, readonly string[] | null>();
+  const found = new Map<string, CountedMessages | null>();
   for (let start = 0; start < threadIds.length; start += COUNTED_THREADS) {
     const part = threadIds.slice(start, start + COUNTED_THREADS);
     const input = { ...request, threadIds: part };
-    for (const { threadId, messageIds } of await client.read(
+    for (const { threadId, counted } of await client.read(
       target,
       conversationActivityOperations.ops.messages,
       input,
       options
     ))
-      found.set(threadId, messageIds);
+      found.set(threadId, counted);
   }
   return found;
 }

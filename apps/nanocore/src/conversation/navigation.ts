@@ -10,8 +10,10 @@ import { OperationError } from '../operation-error.js';
 import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import {
   type ConversationActivity,
+  type CountedMessages,
   listConversationActivity,
   listConversationMessages,
+  UNREAD_PROOF_BYTES,
 } from '../runtime/conversation-activity.js';
 import { readSeenAcross } from '../runtime/thread-read-receipts.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
@@ -34,10 +36,7 @@ const CursorSchema = z.tuple([
   ThreadIdSchema,
 ]);
 
-const INTERNAL_AGENTS: ReadonlySet<string | null> = new Set([
-  QUICK_CHAT_AGENT_ID,
-  'knowledge-manager',
-]);
+const INTERNAL_AGENTS: ReadonlySet<string> = new Set([QUICK_CHAT_AGENT_ID, 'knowledge-manager']);
 
 /**
  * Lists the conversations that a person may see, those that work or need this person first.
@@ -62,21 +61,30 @@ export async function readConversationNavigation(
     listConversationActivity(history),
     current.attention(),
   ]);
-  const waiting = new Set(attention.filter(needsDecision).map(({ threadId }) => threadId));
+  const threadsOf = (rows: readonly HumanAttentionRow[]) =>
+    new Set(rows.map(({ threadId }) => threadId));
+  const waiting = threadsOf(attention.filter(needsDecision));
+  const inReview = threadsOf(attention.filter(({ kind }) => kind === 'artifact_review'));
+  // A Review of another Artifact has its own list. Here it counts when it is about an open Goal.
+  const needsPerson = ({ decisionThreadIds, goalOpen }: ConversationActivity): boolean =>
+    decisionThreadIds.some((id) => waiting.has(id) || (goalOpen && inReview.has(id)));
 
-  const activityOf = ({ goal, latestAgentId }: ConversationActivity): NavigationItem['activity'] =>
+  // No record of an Agent is no evidence of a chat.
+  const activityOf = ({ goal, agentId }: ConversationActivity): NavigationItem['activity'] =>
     goal
       ? 'goal'
-      : latestAgentId === null || INTERNAL_AGENTS.has(latestAgentId)
-        ? 'chat'
-        : current.isWorker(latestAgentId)
-          ? 'task'
-          : 'unknown';
+      : agentId === null
+        ? 'unknown'
+        : INTERNAL_AGENTS.has(agentId)
+          ? 'chat'
+          : current.isWorker(agentId)
+            ? 'task'
+            : 'unknown';
   const rows = activities
     .map((activity) => ({
       thread: activity.thread,
       activity: activityOf(activity),
-      state: activity.decisionThreadIds.some((id) => waiting.has(id))
+      state: needsPerson(activity)
         ? ('needs-you' as const)
         : activity.working
           ? ('working' as const)
@@ -93,27 +101,35 @@ export async function readConversationNavigation(
   );
   const seen = await readSeenAcross(history.dataRoot, caller, {
     workspaceId,
-    messages: [...messages].flatMap(([threadId, ids]) =>
-      (ids ?? []).map((id) => [threadId, id] as const)
+    messages: [...messages].flatMap(([threadId, counted]) =>
+      (counted?.messageIds ?? []).map((id) => [threadId, id] as const)
     ),
   });
   const last = page.at(-1);
   return {
     items: page.flatMap((row) => {
-      const ids = messages.get(row.thread.id);
-      if (ids === undefined) return [];
-      return [{ ...row, unreadCount: ids?.filter((id) => !seen.has(id)).length ?? null }];
+      const counted = messages.get(row.thread.id);
+      if (counted === undefined) return [];
+      return [{ ...row, unreadCount: counted && countUnread(counted, seen) }];
     }),
     nextCursor: last && page.length < rows.length ? encodeCursor(workspaceId, last) : null,
   };
 }
 
-/** Whether a row waits for something that this person can decide now. */
-function needsDecision({ kind, actions }: HumanAttentionRow): boolean {
-  return (
-    kind === 'artifact_review' ||
-    actions.some((action) => !action.disabled && DECIDING_ACTIONS.has(action.kind))
-  );
+/** Counts what is not seen, or answers null when messages and receipts are too large to prove it. */
+function countUnread(
+  { messageIds, bytes }: CountedMessages,
+  seen: ReadonlyMap<string, number>
+): number | null {
+  const receiptBytes = messageIds.reduce((sum, id) => sum + (seen.get(id) ?? 0), 0);
+  return bytes + receiptBytes > UNREAD_PROOF_BYTES
+    ? null
+    : messageIds.filter((id) => !seen.has(id)).length;
+}
+
+/** Whether a row waits for an approval or an answer that this person can give now. */
+function needsDecision({ actions }: HumanAttentionRow): boolean {
+  return actions.some((action) => !action.disabled && DECIDING_ACTIONS.has(action.kind));
 }
 
 /** Working and waiting rows come before idle ones, then the latest activity comes first. */

@@ -1,16 +1,19 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { allocateEntityId } from '@openkit/protocol';
+import type { HumanAttentionRow } from '@openkit/app-api-schemas';
+import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { pendingRequestAttention } from '../history-attention.js';
+import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import { createGate } from '../runtime/gate.js';
 import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn } from '../runtime/work-history-writes.js';
+import { markItemsSeen } from '../runtime/thread-read-receipts.js';
+import { getTurn, workspaceHistory } from '../runtime/work-history.js';
+import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { createStorageFixture } from '../test-support/storage-fixture.js';
+import { addUserDatabase, createStorageFixture } from '../test-support/storage-fixture.js';
 import { readConversationNavigation } from './navigation.js';
 
 let core: Core;
@@ -41,7 +44,8 @@ it('lists what works first, counts unread messages, and shows no private Thread 
     { id: goal.threadId, activity: 'goal', state: 'working', unreadCount: 0 },
     // The origin got the message that the Goal exists.
     { id: origin.id, state: 'idle', unreadCount: 1 },
-    { id: mine.id, activity: 'chat', state: 'idle', unreadCount: 0 },
+    // Nothing has run here, so nothing tells what kind of work it is.
+    { id: mine.id, activity: 'unknown', state: 'idle', unreadCount: 0 },
   ]);
   expect(brief(await list({}, team.member)).map(({ id }) => id)).toEqual([
     goal.threadId,
@@ -81,44 +85,138 @@ it('lists what works first, counts unread messages, and shows no private Thread 
   expect(brief(await list()).map(({ id }) => id)).not.toContain(mine.id);
 });
 
-it('shows a Thread as needing the person who can decide, and only that person', async () => {
-  const [OWNER, MEMBER] = [1, 2].map((n) => `usr_00000000-0000-7000-8000-00000000000${n}`) as [
-    string,
-    string,
-  ];
+const [OWNER, MEMBER] = [1, 2].map((n) => `usr_00000000-0000-7000-8000-00000000000${n}`) as [
+  string,
+  string,
+];
+const TIME = '2026-12-22T00:00:00.000Z';
+
+/** One Workspace without a running Core, so that a case can arrange Turns that no command makes. */
+function arrange() {
   const fixture = createStorageFixture([OWNER, MEMBER]);
+  const { dataRoot, workspaceId } = fixture;
+  for (const userId of [OWNER, MEMBER]) addUserDatabase(fixture, userId);
+  const as = (userId: string) =>
+    workspaceHistory(dataRoot, workspaceId, {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: false,
+    });
+  const core = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  return {
+    fixture,
+    as,
+    core,
+    openThread: async () =>
+      (
+        await openThread(as(OWNER), {
+          actor: { kind: 'user', id: OWNER },
+          authentication: null,
+          userId: OWNER,
+          visibility: 'workspace',
+          requestId: randomUUID(),
+          name: 'Plan',
+        })
+      ).id,
+    addTurn: async (threadId: string, agentId: string | null, start = true) =>
+      (
+        await createTurn(core, {
+          turn: {
+            id: allocateEntityId('tu'),
+            owner: { kind: 'workspace', workspaceId },
+            threadId,
+            triggerActor: { kind: 'user', id: OWNER },
+            agentId,
+            error: null,
+            configVersion: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: 'Do it',
+          start,
+        })
+      ).id,
+    end: (threadId: string, turnId: string, texts: readonly string[] = []) =>
+      endTurn(core, turnId, {
+        outcome: 'completed',
+        items: texts.map(
+          (text) =>
+            ({
+              id: allocateEntityId('it'),
+              type: 'assistant-message',
+              owner: core.owner,
+              threadId,
+              turnId,
+              text,
+              status: 'completed',
+              createdAt: TIME,
+              completedAt: TIME,
+            }) as Item
+        ),
+      }),
+    list: async (
+      userId = OWNER,
+      attention: () => Promise<readonly HumanAttentionRow[]> = async () => []
+    ) =>
+      (
+        await readConversationNavigation(
+          as(userId),
+          {},
+          { isWorker: (agentId) => agentId === 'builder', attention }
+        )
+      ).items,
+  };
+}
+
+it('names the kind of work from the current Turn, and only when an Agent is recorded', async () => {
+  const { fixture, openThread, addTurn, end, list } = arrange();
+  try {
+    const threadId = await openThread();
+    const unassigned = await addTurn(threadId, null);
+    expect(await list()).toMatchObject([{ activity: 'unknown', state: 'working' }]);
+    await end(threadId, unassigned);
+    expect(await list()).toMatchObject([{ activity: 'unknown', state: 'idle' }]);
+    await end(threadId, await addTurn(threadId, QUICK_CHAT_AGENT_ID));
+    expect(await list()).toMatchObject([{ activity: 'chat', state: 'idle' }]);
+    // It has not started yet, so it has no time that is later than the chat before it.
+    await addTurn(threadId, 'builder', false);
+    expect(await list()).toMatchObject([{ activity: 'task', state: 'working' }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each([
+  { what: 'few short messages', texts: ['One.', ' ', 'Two.'], unread: 2 },
+  { what: 'one long message', texts: ['x'.repeat(70_000)], unread: null },
+  { what: 'long messages together', texts: Array(30).fill('x'.repeat(2_400)), unread: null },
+  { what: 'too many messages', texts: Array(65).fill('x'), unread: null },
+])('counts unread messages only while the count can be proved: $what', async (sample) => {
+  const { fixture, as, openThread, addTurn, end, list } = arrange();
+  try {
+    const threadId = await openThread();
+    const turnId = await addTurn(threadId, 'builder');
+    await end(threadId, turnId, sample.texts);
+    expect(await list()).toMatchObject([{ unreadCount: sample.unread }]);
+    const { items } = await getTurn(as(OWNER), turnId);
+    await markItemsSeen(
+      fixture.dataRoot,
+      { kind: 'user', userId: OWNER, isDeploymentAdministrator: false },
+      { workspaceId: fixture.workspaceId, threadId, itemIds: items.map(({ id }) => id) }
+    );
+    expect(await list()).toMatchObject([{ unreadCount: sample.unread === null ? null : 0 }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('shows a Thread as needing the person who can decide, and only that person', async () => {
+  const { fixture, openThread, addTurn, end, list } = arrange();
   try {
     const { dataRoot, workspaceId } = fixture;
-    const as = (userId: string) =>
-      workspaceHistory(dataRoot, workspaceId, {
-        kind: 'user',
-        userId,
-        isDeploymentAdministrator: false,
-      });
-    const thread = await openThread(as(OWNER), {
-      actor: { kind: 'user', id: OWNER },
-      authentication: null,
-      userId: OWNER,
-      visibility: 'workspace',
-      requestId: randomUUID(),
-      name: 'Plan',
-    });
-    const { id: turnId } = await createTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
-      turn: {
-        id: allocateEntityId('tu'),
-        owner: { kind: 'workspace', workspaceId },
-        threadId: thread.id,
-        triggerActor: { kind: 'user', id: OWNER },
-        agentId: 'builder',
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Do it',
-      start: true,
-    });
+    const threadId = await openThread();
+    const turnId = await addTurn(threadId, 'builder');
     const { revision } = fixture.workspace
       .prepare('SELECT revision FROM control_turns WHERE id = ?')
       .get(turnId) as { revision: number };
@@ -126,7 +224,7 @@ it('shows a Thread as needing the person who can decide, and only that person', 
     await createGate(dataRoot, target, {
       requestId: allocateEntityId('ar'),
       workspaceId,
-      threadId: thread.id,
+      threadId,
       raisingTurnId: turnId,
       requestItemId: allocateEntityId('it'),
       kind: 'approval',
@@ -138,32 +236,31 @@ it('shows a Thread as needing the person who can decide, and only that person', 
       approval: { kind: 'permission', title: 'Publish?', description: 'Publish the page.' },
       blocking: true,
     });
-    const rowFor = async (userId: string) => {
-      const { items } = await readConversationNavigation(
-        as(userId),
-        {},
-        {
-          isWorker: (agentId) => agentId === 'builder',
-          attention: () =>
-            pendingRequestAttention(
-              dataRoot,
-              { workspaceId, context: {} } as Parameters<typeof pendingRequestAttention>[1],
-              {
-                actorId: userId,
-                actorAuthority: {
-                  isDeploymentAdministrator: false,
-                  policyPermits: true,
-                  policyVersionId: 'pol_v1',
-                },
-              },
-              async () => true
-            ),
-        }
+    const waitingFor = (userId: string) =>
+      list(userId, () =>
+        pendingRequestAttention(
+          dataRoot,
+          { workspaceId, context: {} } as Parameters<typeof pendingRequestAttention>[1],
+          {
+            actorId: userId,
+            actorAuthority: {
+              isDeploymentAdministrator: false,
+              policyPermits: true,
+              policyVersionId: 'pol_v1',
+            },
+          },
+          async () => true
+        )
       );
-      return items;
-    };
-    expect(await rowFor(OWNER)).toMatchObject([{ activity: 'task', state: 'needs-you' }]);
-    expect(await rowFor(MEMBER)).toMatchObject([{ activity: 'task', state: 'working' }]);
+    expect(await waitingFor(OWNER)).toMatchObject([{ activity: 'task', state: 'needs-you' }]);
+    expect(await waitingFor(MEMBER)).toMatchObject([{ activity: 'task', state: 'working' }]);
+
+    // An Artifact Review that is not about an open Goal waits in its own list.
+    const other = await openThread();
+    await end(other, await addTurn(other, 'builder'));
+    const review = { threadId: other, kind: 'artifact_review', actions: [] };
+    const items = await list(MEMBER, async () => [review as unknown as HumanAttentionRow]);
+    expect(items.find(({ thread }) => thread.id === other)).toMatchObject({ state: 'idle' });
   } finally {
     await fixture.close();
   }

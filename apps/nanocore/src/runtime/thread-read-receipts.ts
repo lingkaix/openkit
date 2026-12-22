@@ -23,6 +23,12 @@ interface ReceiptItems extends ReceiptScope {
   readonly itemIds: readonly string[];
 }
 
+/** A message that was seen, and the stored size of the receipt that says so. */
+interface SeenMessage {
+  readonly id: string;
+  readonly bytes: number;
+}
+
 /** Messages of several Threads of one Workspace, each as its Thread and its Item. */
 interface MessagesOfThreads extends Omit<ReceiptScope, 'threadId'> {
   readonly messages: readonly (readonly [threadId: string, itemId: string])[];
@@ -114,18 +120,21 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
       if (typeof workspaceId !== 'string' || !Array.isArray(messages)) refuseInvalid();
       return { workspaceId, caller: parseStorageCaller(caller), messages };
     },
-    validateOutput: (value: unknown) => value as string[],
-    handler: ({ tx }: StorageReadContext, { workspaceId, messages }: MessagesOfThreads): string[] =>
-      tx
-        .all<{ readonly id: string }>(
-          `SELECT receipt.item_id AS id FROM json_each(?) AS message
+    validateOutput: (value: unknown) => value as SeenMessage[],
+    handler: (
+      { tx }: StorageReadContext,
+      { workspaceId, messages }: MessagesOfThreads
+    ): SeenMessage[] =>
+      tx.all<SeenMessage>(
+        `SELECT receipt.item_id AS id, octet_length(receipt.workspace_id)
+             + octet_length(receipt.thread_id) + octet_length(receipt.item_id) AS bytes
+           FROM json_each(?) AS message
            JOIN thread_read_receipts receipt ON receipt.workspace_id = ?
              AND receipt.thread_id = json_extract(message.value, '$[0]')
              AND receipt.item_id = json_extract(message.value, '$[1]')`,
-          JSON.stringify(messages),
-          workspaceId
-        )
-        .map(({ id }) => id),
+        JSON.stringify(messages),
+        workspaceId
+      ),
   },
   mark: {
     ...shared,
@@ -178,20 +187,19 @@ export function readAllSeenItemIds(
   );
 }
 
-/** Tells which of these messages, in several Threads, this person has seen. */
+/** Tells which of these messages this person has seen, each with the size of its receipt. */
 export async function readSeenAcross(
   dataRoot: string,
   caller: PersonCaller,
   input: Omit<MessagesOfThreads, 'caller'>
-): Promise<ReadonlySet<string>> {
-  if (input.messages.length === 0) return new Set();
-  return new Set(
-    await getCoreStorageClient(dataRoot).read(
-      userTarget(dataRoot, caller.userId),
-      threadReceiptOperations.ops.seenAcross,
-      { ...input, caller }
-    )
+): Promise<ReadonlyMap<string, number>> {
+  if (input.messages.length === 0) return new Map();
+  const seen = await getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, caller.userId),
+    threadReceiptOperations.ops.seenAcross,
+    { ...input, caller }
   );
+  return new Map(seen.map(({ id, bytes }) => [id, bytes]));
 }
 
 /** Records that this person has seen the given messages. */
