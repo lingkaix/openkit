@@ -32,7 +32,13 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
-import { SELECT_GATE_COLUMNS, selectGateRow, writeGateAuditInTx } from './gate-records.js';
+import {
+  type GateItemStep,
+  gateItemId,
+  SELECT_GATE_COLUMNS,
+  selectGateRow,
+  writeGateAuditInTx,
+} from './gate-records.js';
 import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
@@ -1012,11 +1018,6 @@ function checkPriorGateEffectOnReceiptMiss(
 }
 
 /** Appends one instant-`Complete` control Item exclusively through the shared runner (no raw SQL). */
-/** Item that one step of a Gate leaves in its Turn. A Gate has at most one of each. */
-function gateItemId(requestId: string, step: 'decision' | 'answer' | 'withdrawn' | 'expired') {
-  return deriveEntityId('it', ['pending-request', requestId, step]);
-}
-
 /** Lifecycle subjects that ending one Gate changes: the Gate, its Item, and a Turn that waits for it. */
 function gateEndingEffects(
   tx: StorageReadTx,
@@ -1027,7 +1028,7 @@ function gateEndingEffects(
   },
   ending: {
     readonly gate: 'Approved' | 'Denied';
-    readonly step: Parameters<typeof gateItemId>[1];
+    readonly step: GateItemStep;
     readonly turn: 'Queued' | 'Cancelled' | 'Failed';
   }
 ): LifecycleEffect[] {

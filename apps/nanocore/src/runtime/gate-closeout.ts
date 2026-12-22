@@ -3,7 +3,12 @@ import { deriveEntityId } from '@openkit/protocol';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
-import { endPendingGatesOfTurn, gateItemId, SELECT_GATE_COLUMNS } from './gate-records.js';
+import {
+  endPendingGatesOfTurn,
+  type GateItemStep,
+  gateItemId,
+  SELECT_GATE_COLUMNS,
+} from './gate-records.js';
 import type { HistoryWriter } from './history-events.js';
 import type { ThreadRow } from './history-records.js';
 import { createTurn, endTurn } from './history-turns.js';
@@ -167,7 +172,7 @@ function closeoutItems(writer: HistoryWriter, turnId: string, request: ClosedReq
     createdAt: writer.now,
     completedAt: writer.now,
   };
-  const status = (step: Parameters<typeof gateItemId>[1], title: string, summary: string) =>
+  const status = (step: GateItemStep, title: string, summary: string) =>
     ({
       ...base,
       id: gateItemId(gate.request_id, step),
