@@ -21,9 +21,9 @@ import { readTurnRow, type ThreadRow, type TurnMetadata, type TurnRow } from './
 import { cancelTurn, cancelTurnEffects, createTurn, isEndedTurn } from './history-turns.js';
 import {
   audit,
+  isCommandRecorded,
   parseCommand,
   refuse,
-  refuseRepeatedCommand,
   type ThreadCommandRequest,
   text,
   visibleThread,
@@ -236,8 +236,8 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
       }),
       authorizeReplay: authorizeHistoryCaller,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: StartTurnInput) => {
-        if (readTurnRow(tx, input.owner, startedTurnId(input)))
-          refuse('recovery_required', 'expired-receipt');
+        // The Turn keeps what admission decided, not every choice of the person.
+        if (readTurnRow(tx, input.owner, startedTurnId(input))) return 'key-used';
       },
     },
     handler: (ctx: StorageWriteContext, input: StartTurnInput): void => {
@@ -299,8 +299,11 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         responseId: turnId,
       }),
       authorizeReplay: authorizeHistoryCaller,
+      // The Turn is the whole input, and the record names it.
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: InterruptTurnInput) =>
-        refuseRepeatedCommand(tx, 'turn.interrupt', input, input.threadId, input.turnId),
+        isCommandRecorded(tx, 'turn.interrupt', input, input.threadId, input.turnId)
+          ? { repeats: input.turnId }
+          : undefined,
     },
     handler: (ctx: StorageWriteContext, input: InterruptTurnInput): void => {
       const row = stoppableTurn(ctx.tx, input);

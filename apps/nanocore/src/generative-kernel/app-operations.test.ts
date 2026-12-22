@@ -473,7 +473,7 @@ it('A-PRT-106: concurrent creation publishes one app, one app receipt and one Au
       operations['kernel.apps.create']({ ...proposal, title: 'Foreign request' }, caller)
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
     live.prepare('DELETE FROM idempotency_requests WHERE request_id=?').run(proposal.requestId);
-    await expect(log()).rejects.toMatchObject({ code: 'recovery_required' });
+    await expect(log()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
     expect(live.prepare(count).pluck().get(proposal.requestId)).toBe(0);
   } finally {
     live.close();

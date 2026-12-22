@@ -40,7 +40,10 @@ import type {
   StorageWriteContext,
   StorageWriteTx,
 } from './storage/core-write-operation-table.js';
-import { defineOwnerStorageOperations } from './storage/core-write-operation-table.js';
+import {
+  compareWithEarlier,
+  defineOwnerStorageOperations,
+} from './storage/core-write-operation-table.js';
 import { authorizeWorkspaceCaller } from './storage/storage-caller.js';
 import {
   assertWorkspaceMaterialRange,
@@ -318,11 +321,6 @@ function deciderOf(actor: ActorRef): { readonly kind: 'user'; readonly id: strin
   return id ? { kind: 'user', id } : refuseArtifact('forbidden', 'review-actor');
 }
 
-/** A receipt that expired cannot be answered again from a Review that already has its effect. */
-function refuseRepeated(repeated: boolean): void {
-  if (repeated) refuseArtifact('recovery_required', 'expired-receipt');
-}
-
 function receiptScope(input: Select | Decide) {
   return {
     actor: input.actor,
@@ -474,12 +472,23 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
         responseId: reviewIdOf(input.workspaceId, input),
       }),
       authorizeReplay: shared.authorize,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Select) =>
-        refuseRepeated(
-          readArtifactReview(tx, input.artifactId, input.artifactVersion)?.judgements.some(
-            ({ requestId }) => requestId === input.requestId
-          ) === true
-        ),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Select) => {
+        const review = readArtifactReview(tx, input.artifactId, input.artifactVersion);
+        const earlier = review?.judgements.find(
+          ({ requestId, actor }) =>
+            requestId === input.requestId && actor.id === deciderOf(input.actor).id
+        );
+        if (!review || !earlier) return;
+        const { contentDigest, reason } = input;
+        return compareWithEarlier(
+          review.reviewId,
+          {
+            contentDigest: earlier.kind === 'select' ? earlier.choice.contentDigest : null,
+            reason: earlier.note,
+          },
+          { contentDigest, reason }
+        );
+      },
     },
     handler: (ctx: StorageWriteContext, input: Select): void => {
       requireOpenTarget(ctx.tx, input);
@@ -537,11 +546,26 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
         responseId: reviewIdOf(input.workspaceId, input),
       }),
       authorizeReplay: shared.authorize,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Decide) =>
-        refuseRepeated(
-          readArtifactReview(tx, input.artifactId, input.artifactVersion)?.decisionRequestId ===
-            input.requestId
-        ),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Decide) => {
+        const review = readArtifactReview(tx, input.artifactId, input.artifactVersion);
+        // Another person can use the same request id. A decision of theirs is not this request.
+        if (
+          !review ||
+          review.decisionRequestId !== input.requestId ||
+          review.decisionActorId !== deciderOf(input.actor).id
+        )
+          return;
+        const { decision, feedback, rangeFeedback } = review;
+        return compareWithEarlier(
+          review.reviewId,
+          { decision, feedback, rangeFeedback },
+          {
+            decision: input.decision,
+            feedback: input.feedback,
+            rangeFeedback: input.rangeFeedback,
+          }
+        );
+      },
     },
     handler: (ctx: StorageWriteContext, input: Decide): void => {
       const { artifact, review } = requireOpenTarget(ctx.tx, input);

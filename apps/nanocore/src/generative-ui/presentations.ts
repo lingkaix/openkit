@@ -444,6 +444,7 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
         return decision;
       },
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Publication) => {
+        // One transaction publishes the presentation with everything that proves it.
         if (
           tx.get(
             'SELECT 1 FROM generative_presentations WHERE workspace_id=? AND request_id=?',
@@ -451,7 +452,7 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
             input.requestId
           )
         )
-          throw new StorageOperationRefusalError('recovery_required');
+          return 'key-used';
       },
     },
     handler: (

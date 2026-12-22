@@ -4,6 +4,7 @@ import { createStorageFixture, type StorageFixture } from '../test-support/stora
 import {
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   executeRegisteredStorageWrite,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -98,7 +99,7 @@ it('finds a delivery that is kept forever, however old it is', () => {
 function note(
   requestId: string,
   text: string,
-  checkPriorEffectOnMiss: () => undefined = () => undefined,
+  checkPriorEffectOnMiss: () => EarlierRequest | undefined = () => undefined,
   options: { replayOnly?: true } = {}
 ) {
   const auditEventId = allocateEntityId('aud');
@@ -161,7 +162,6 @@ function note(
     1,
     'note',
     { requestId, text, auditEventId },
-    undefined,
     options
   );
 }
@@ -229,6 +229,17 @@ describe('an allocated id after its receipt has expired', () => {
     };
     expect(() => note('request-1', 'words', refuse)).toThrow(
       expect.objectContaining({ code: 'recovery_required' })
+    );
+    expect(fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get()).toEqual({ n: 1 });
+  });
+
+  it('A-PRT-105: answers with the first record when the owner proves the same request', () => {
+    const first = afterExpiry();
+    const again = note('request-1', 'words', () => ({ repeats: first }));
+    expect(again).toMatchObject({ replayed: true, value: { id: first, text: 'words' } });
+    // The expired receipt is not made valid again: the next repeat asks the owner too.
+    expect(() => note('request-1', 'words', () => 'key-used')).toThrow(
+      expect.objectContaining({ code: 'idempotency_key_conflict' })
     );
     expect(fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get()).toEqual({ n: 1 });
   });

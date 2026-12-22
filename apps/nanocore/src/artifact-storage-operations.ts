@@ -19,7 +19,12 @@ import { projectArtifactVersion } from './artifact-authority.js';
 import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
 import type { HistoryWriter } from './runtime/history-events.js';
 import { putItems } from './runtime/history-items.js';
-import { readThreadRow, readTurnRow, type ThreadRow } from './runtime/history-records.js';
+import {
+  readItemEntry,
+  readThreadRow,
+  readTurnRow,
+  type ThreadRow,
+} from './runtime/history-records.js';
 import { createTurn, endTurn } from './runtime/history-turns.js';
 import {
   type ArtifactStore,
@@ -40,6 +45,7 @@ import type {
   StorageWriteTx,
 } from './storage/core-write-operation-table.js';
 import {
+  compareWithEarlier,
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
 } from './storage/core-write-operation-table.js';
@@ -229,10 +235,6 @@ const shared = {
 };
 
 /** Without a live receipt, an effect that is already stored must not be made or reported again. */
-function refuseRepeated(found: unknown): void {
-  if (found) refuseArtifact('recovery_required', 'expired-receipt');
-}
-
 function importedArtifactId(input: Import): string {
   return deriveEntityId('ar', [input.actor, input.workspaceId, 'artifact.import', input.requestId]);
 }
@@ -478,8 +480,22 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         responseId: importedArtifactId(input),
       }),
       authorizeReplay: shared.authorize,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Import) =>
-        refuseRepeated(currentArtifactVersion(tx, importedArtifactId(input))),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Import) => {
+        const id = importedArtifactId(input);
+        if (currentArtifactVersion(tx, id) === null) return;
+        // The first version never changes, so it still tells what was imported.
+        const { title, content, contentDigest } = requireArtifactVersion(tx, input, id, 1).artifact;
+        const { mediaType, byteLength } = input;
+        return compareWithEarlier(
+          id,
+          { title, content, contentDigest },
+          {
+            title: input.title,
+            content: { format: 'file', mediaType, byteLength },
+            contentDigest: input.contentDigest,
+          }
+        );
+      },
     },
     handler: (ctx: StorageWriteContext, input: Import): void => {
       const { requestId, actor, contentDigest } = input;
@@ -594,10 +610,32 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         responseId: input.artifactId,
       }),
       authorizeReplay: shared.authorize,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Commit) =>
-        refuseRepeated(
-          readTurnRow(tx, ownerOf(input), commandTurnId('artifact.version-commit', input))
-        ),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Commit) => {
+        const { artifactId, title, summary, content, requestId, expectedArtifactVersion } = input;
+        if (!readTurnRow(tx, ownerOf(input), commandTurnId('artifact.version-commit', input)))
+          return;
+        if ((currentArtifactVersion(tx, artifactId) ?? 0) <= expectedArtifactVersion)
+          return 'key-used';
+        const made = requireArtifactVersion(tx, input, artifactId, expectedArtifactVersion + 1);
+        const { artifact } = made;
+        return compareWithEarlier(
+          artifactId,
+          {
+            title: artifact.title,
+            summary: artifact.summary,
+            content: artifact.content,
+            contentDigest: artifact.contentDigest,
+            requestId: artifact.lastMutationRequestId,
+          },
+          {
+            title,
+            summary,
+            content,
+            contentDigest: input.contentDigest ?? artifact.contentDigest,
+            requestId,
+          }
+        );
+      },
     },
     handler: (ctx: StorageWriteContext, input: Commit): void => {
       requireThread(ctx.tx, input);
@@ -674,8 +712,18 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         responseId: commandTurnId('artifact.introduce', input),
       }),
       authorizeReplay: shared.authorize,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Introduce) =>
-        refuseRepeated(readTurnRow(tx, ownerOf(input), commandTurnId('artifact.introduce', input))),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Introduce) => {
+        const turnId = commandTurnId('artifact.introduce', input);
+        if (!readTurnRow(tx, ownerOf(input), turnId)) return;
+        const id = artifactReferenceItemId(input.artifactId, turnId);
+        const shown = readItemEntry(tx, ownerOf(input), id)?.entry;
+        return shown &&
+          'value' in shown &&
+          shown.value.type === 'artifact-reference' &&
+          shown.value.artifactVersion === input.expectedArtifactVersion
+          ? { repeats: turnId }
+          : 'key-used';
+      },
     },
     handler: (ctx: StorageWriteContext, input: Introduce): void => {
       const { artifact } = requireArtifactVersion(ctx.tx, input, input.artifactId);

@@ -66,16 +66,6 @@ export interface ReceiptDescriptor {
   readonly responseId: string;
 }
 
-/** Optional caller-supplied idempotency metadata (verified against the registered descriptor). */
-export interface StorageWriteIdempotency {
-  readonly commandName: string;
-  readonly requestId: string;
-  readonly scope: Readonly<Record<string, unknown>>;
-  readonly inputHash: string;
-  readonly responseKind: string;
-  readonly responseId?: string | undefined;
-}
-
 /** Closed non-secret diagnostic tuple permitted across the worker boundary (CR-STORAGE-INV-1222 #2). */
 export interface StorageErrorDiagnostic {
   readonly owner?: CoreOwnerModuleId | undefined;
@@ -188,7 +178,8 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
         (
           ctx: StorageReadContext,
           payload: TPayload,
-          receipt: StoredIdempotencyReceipt
+          /** Null when the owner's records, not a receipt, prove the earlier request. */
+          receipt: StoredIdempotencyReceipt | null
         ) => SyncValue<StorageAuthorityDecision<TReplayGrant>>
       >;
       /**
@@ -198,17 +189,40 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
        */
       readonly allocatedIdField?: (keyof TPayload & string) | undefined;
       /**
-       * Checks on a receipt miss or expiry whether a prior effect already exists without live
-       * receipt proof; must throw `recovery_required` when proof is missing (A-PRT-105/106).
+       * Looks in the owner's own records for an earlier request with this key, when no valid receipt
+       * tells about one. The time that has passed proves nothing (A-PRT-104/105/106).
+       *
+       * Answer nothing only when the records were complete and hold no such request, and a stale
+       * resend then can neither undo a later change nor repeat an effect. Throw `recovery_required`
+       * when the outcome of an earlier request is not known.
        */
       readonly checkPriorEffectOnMiss: RejectAsync<
         (
           tx: StorageReadTx,
           payload: TPayload,
           expiredReceipt: StoredIdempotencyReceipt | null
-        ) => SyncValue<void>
+        ) => SyncValue<EarlierRequest | void>
       >;
     };
+
+/** What the records of an owner prove about a completed request whose receipt is gone. */
+export type EarlierRequest =
+  /** It asked for the same. The answer is the record that it names, as it is now. */
+  | { readonly repeats: string }
+  /** It asked for something else, or nothing tells what it asked. The key is spent. */
+  | 'key-used';
+
+/**
+ * Compares what an earlier request asked with what this one asks. Give it immutable facts of the
+ * earlier request only, because a record can have changed since.
+ */
+export function compareWithEarlier(
+  repeats: string,
+  earlier: unknown,
+  now: unknown
+): EarlierRequest {
+  return sha256CanonicalJson(earlier) === sha256CanonicalJson(now) ? { repeats } : 'key-used';
+}
 
 /** Where a write's answer comes from. `receipt` is the stored receipt of a receipted write. */
 export interface StorageAnswerSource<TWritten = unknown> {
@@ -406,7 +420,7 @@ export type AnyStorageOperationSpec =
             readonly authorizeReplay: (
               ctx: StorageReadContext,
               payload: never,
-              receipt: StoredIdempotencyReceipt
+              receipt: StoredIdempotencyReceipt | null
             ) => StorageAuthorityDecision<unknown>;
             readonly checkPriorEffectOnMiss: (
               tx: StorageReadTx,
@@ -896,15 +910,9 @@ export interface PreparedStorageReadRequest {
 
 function validateAndDeriveReceipt(
   entry: RegisteredWriteEntry,
-  validatedPayload: unknown,
-  callerIdempotency: StorageWriteIdempotency | undefined
+  validatedPayload: unknown
 ): DerivedReceiptMetadata | undefined {
-  if (entry.receipt.mode === 'none') {
-    if (callerIdempotency !== undefined) {
-      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    }
-    return undefined;
-  }
+  if (entry.receipt.mode === 'none') return undefined;
   const descriptor = entry.receipt.keyFromInput(validatedPayload);
   assertSynchronousValue(descriptor);
   if (
@@ -927,24 +935,6 @@ function validateAndDeriveReceipt(
   const inputHash = sha256CanonicalJson(descriptor.semanticInput);
   const scopeJson = JSON.stringify(descriptor.scope);
   const { ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS } = entry.receipt;
-
-  if (callerIdempotency !== undefined) {
-    const callerKey = storageIdempotencyKey(
-      callerIdempotency.commandName,
-      callerIdempotency.requestId,
-      callerIdempotency.scope
-    );
-    if (
-      callerIdempotency.commandName !== commandName ||
-      callerKey !== requestKey ||
-      callerIdempotency.inputHash !== inputHash ||
-      callerIdempotency.responseKind !== descriptor.responseKind ||
-      (callerIdempotency.responseId !== undefined &&
-        callerIdempotency.responseId !== descriptor.responseId)
-    ) {
-      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    }
-  }
 
   return {
     commandName,
@@ -969,8 +959,7 @@ export function prepareRegisteredStorageRequest(
   op: string,
   scope: StorageScope,
   dbKey: string,
-  payload: unknown,
-  idempotency?: StorageWriteIdempotency
+  payload: unknown
 ): PreparedStorageWriteRequest;
 export function prepareRegisteredStorageRequest(
   registry: StorageOperationRegistry,
@@ -986,8 +975,7 @@ export function prepareRegisteredStorageRequest(
   op: string,
   scope: StorageScope,
   dbKey: string,
-  payload: unknown,
-  idempotency?: StorageWriteIdempotency
+  payload: unknown
 ): PreparedStorageWriteRequest | PreparedStorageReadRequest {
   if (kind === 'write') {
     const entry = registry[REGISTRY_WRITES].get(op);
@@ -1001,7 +989,7 @@ export function prepareRegisteredStorageRequest(
     if (typeof expectedDbKey !== 'string' || expectedDbKey !== dbKey) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const receipt = validateAndDeriveReceipt(entry, validatedPayload, idempotency);
+    const receipt = validateAndDeriveReceipt(entry, validatedPayload);
     return { kind: 'write', entry, payload: validatedPayload, receipt };
   }
 
@@ -1069,9 +1057,10 @@ function enforceAuthorityDecision<TGrant>(
  * Validates retained receipt identity, locator, and expiry metadata against the derived receipt
  * contract before treating a row as live or expired (CR-STORAGE-INV-1222 #5, A6).
  *
- * Refuses an expiry that the operation does not declare: a missing or too distant one for a receipt
- * that ends, and any at all for a receipt that is kept forever. Refuses any stored `command_name`, `request_id`, `scope_json`, `response_kind`, or `response_id`
- * mismatch against the derived receipt.
+ * Refuses an expiry that the operation does not declare: a missing one or another period for a
+ * receipt that ends, and any at all for a receipt that is kept forever. Refuses any stored `command_name`, `request_id`, `scope_json` or `response_kind`
+ * mismatch against the derived receipt. The record that it names is compared after the input, because
+ * a changed input can name another one.
  */
 function classifyStoredReceipt(
   existing: StoredIdempotencyReceipt,
@@ -1103,8 +1092,7 @@ function classifyStoredReceipt(
     existing.commandName !== derived.commandName ||
     existing.requestId !== derived.requestId ||
     storedScopeHash !== derivedScopeHash ||
-    existing.responseKind !== derived.responseKind ||
-    existing.responseId !== derived.responseId
+    existing.responseKind !== derived.responseKind
   ) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner,
@@ -1133,8 +1121,7 @@ function classifyStoredReceipt(
   if (
     !Number.isFinite(createdAtMs) ||
     !Number.isFinite(expiresAtMs) ||
-    expiresAtMs <= createdAtMs ||
-    expiresAtMs - createdAtMs > derived.ttlMs
+    expiresAtMs - createdAtMs !== derived.ttlMs
   ) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner,
@@ -1208,6 +1195,32 @@ function readStoredReceipt(
   );
 }
 
+/**
+ * Asks the owner about an earlier request with the same key. A refusal is held back, because the
+ * caller's authority has to be decided before anybody learns about it.
+ */
+function findEarlierRequest(
+  entry: RegisteredWriteEntry,
+  readTx: StorageReadTx,
+  input: unknown,
+  expired: StoredIdempotencyReceipt | null
+): { readonly none: true } | { readonly found: EarlierRequest } | { readonly refusal: unknown } {
+  if (entry.receipt.mode !== 'required') return { none: true };
+  let found: unknown;
+  try {
+    found = entry.receipt.checkPriorEffectOnMiss(readTx, input, expired);
+  } catch (refusal) {
+    return { refusal };
+  }
+  assertSynchronousValue(found);
+  if (found === undefined) return { none: true };
+  const known =
+    found === 'key-used' ||
+    (typeof found === 'object' && typeof (found as { repeats?: unknown }).repeats === 'string');
+  if (!known) throw new ControlStoreWorkerError('integrity', 'not-committed');
+  return { found: found as EarlierRequest };
+}
+
 /** Runs one admitted handler between fixing its lifecycle effects and proving them. */
 function runWriteHandler(
   entry: RegisteredWriteEntry,
@@ -1247,7 +1260,6 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   generation: number | undefined,
   op: string,
   payload: unknown,
-  idempotency?: StorageWriteIdempotency,
   options?: ControlStoreWriteOptions &
     Pick<StorageWriteContext, 'workspaceTx' | 'coreTx' | 'ownerTx' | 'dataRoot' | 'appStage'> & {
       /** Decides everything up to the handler, and answers only a repeat. */
@@ -1261,8 +1273,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   readonly grownTurnStreams?: readonly string[];
 } {
   const ready =
-    prepared ??
-    prepareRegisteredStorageRequest(registry, 'write', op, scope, dbKey, payload, idempotency);
+    prepared ?? prepareRegisteredStorageRequest(registry, 'write', op, scope, dbKey, payload);
   const { entry } = ready;
   let input = ready.payload;
 
@@ -1308,13 +1319,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           // is a new one and keeps the id that it allocated itself.
           const { allocatedIdField } = entry.receipt;
           const responseId = allocatedIdField ? existing.responseId : derived.responseId;
-          const receiptState = classifyStoredReceipt(
-            existing,
-            { ...derived, responseId },
-            nowMs,
-            entry.owner
-          );
-          if (receiptState === 'live') {
+          if (classifyStoredReceipt(existing, derived, nowMs, entry.owner) === 'live') {
             if (allocatedIdField) input = { ...(input as object), [allocatedIdField]: responseId };
             // Decide current replay read authority BEFORE revealing conflict or projecting data (A2).
             const replayGrant = enforceAuthorityDecision(
@@ -1326,6 +1331,13 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
               throw new StorageOperationRefusalError('idempotency_key_conflict', {
                 owner: entry.owner,
                 check: 'receipt-input-hash',
+                stage: 'replay',
+              });
+            }
+            if (existing.responseId !== responseId) {
+              throw new StorageOperationRefusalError('recovery_required', {
+                owner: entry.owner,
+                check: 'receipt-identity',
                 stage: 'replay',
               });
             }
@@ -1341,7 +1353,38 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           }
         }
 
-        // Fresh or expired receipt: enforce current mutation authority BEFORE miss check or handler (A2).
+        // Without a valid receipt, the records of the owner decide whether this request ran before.
+        const earlier = findEarlierRequest(entry, readTx, input, existing ?? null);
+        if ('found' in earlier) {
+          // Current read authority decides first here too, before anything about the earlier one shows.
+          const { found } = earlier;
+          const { allocatedIdField } = entry.receipt;
+          if (allocatedIdField && found !== 'key-used')
+            input = { ...(input as object), [allocatedIdField]: found.repeats };
+          const replayGrant = enforceAuthorityDecision(
+            entry.receipt.authorizeReplay(readCtx, input, null),
+            entry.owner,
+            'authorize-replay'
+          );
+          if (found === 'key-used') {
+            throw new StorageOperationRefusalError('idempotency_key_conflict', {
+              owner: entry.owner,
+              check: 'earlier-request',
+              stage: 'replay',
+            });
+          }
+          const value = buildAnswer(
+            entry,
+            readTx,
+            input,
+            readRequestedKey(entry, readCtx, input, found.repeats),
+            { written: undefined, receipt: null },
+            replayGrant
+          );
+          return { replayed: true, value: value as TResult };
+        }
+
+        // Fresh or expired receipt: enforce current mutation authority BEFORE the handler (A2).
         const writeGrant = enforceAuthorityDecision(
           entry.authorize(readCtx, input),
           entry.owner,
@@ -1352,13 +1395,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         if (entry.createsApp && !ctx.appStage)
           throw new StorageOperationRefusalError('recovery_required');
 
-        // Receipt miss or expired receipt: require owner check for existing prior effects before mutating.
-        const missCheck: unknown = entry.receipt.checkPriorEffectOnMiss(
-          readTx,
-          input,
-          existing ?? null
-        );
-        assertSynchronousValue(missCheck);
+        // An unknown outcome is told only to a caller who may make the change.
+        if ('refusal' in earlier) throw earlier.refusal;
         if (options?.replayOnly) return { replayed: false, value: undefined as TResult };
 
         const requested = readRequestedKey(entry, readCtx, input, derived.responseId);

@@ -143,7 +143,8 @@ function mutation<I extends Command>(
       }),
       authorizeReplay: authorizeSupply,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
-        if (event(tx, input)) throw new StorageOperationRefusalError('recovery_required');
+        // The event proves the change. It keeps a digest of the result, not what was asked.
+        if (event(tx, input)) return 'key-used';
       },
     },
     answer: {

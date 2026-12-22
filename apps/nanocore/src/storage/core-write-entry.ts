@@ -15,7 +15,6 @@ import {
   type SerializedStorageError,
   type StorageReadOperationToken,
   type StorageScope,
-  type StorageWriteIdempotency,
   type StorageWriteOperationToken,
   type SyncValue,
   workspaceIdOf,
@@ -71,7 +70,6 @@ export type StorageDbTarget<TScope extends StorageScope = StorageScope> = TScope
 
 /** Per-call options for `CoreStorageClient.write`. */
 export interface CoreStorageWriteOptions {
-  readonly idempotency?: StorageWriteIdempotency | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -241,7 +239,6 @@ export class CoreStorageClient {
         kind: 'write',
         op: operation.op,
         payload,
-        ...(options.idempotency ? { idempotency: options.idempotency } : {}),
       },
       options
     );
@@ -278,7 +275,6 @@ export class CoreStorageClient {
         op: operation.op,
         payload,
         replayOnly: true,
-        ...(options.idempotency ? { idempotency: options.idempotency } : {}),
       },
       options
     );
@@ -502,7 +498,6 @@ export class CoreStorageClient {
           readonly kind: 'write';
           readonly op: string;
           readonly payload: unknown;
-          readonly idempotency?: StorageWriteIdempotency | undefined;
           readonly replayOnly?: true | undefined;
         },
     options: CoreStorageReadOptions

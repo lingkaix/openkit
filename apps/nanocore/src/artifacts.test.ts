@@ -183,6 +183,36 @@ it('answers a repeated request with the first result, and refuses it with anothe
   expect(await listArtifacts(as(OWNER))).toHaveLength(1);
 });
 
+it('A-PRT-105: tells an exact repeat from a changed one after the receipts are gone', async () => {
+  const [importId, commitId, introduceId] = [randomUUID(), randomUUID(), randomUUID()];
+  const { artifactId } = await importFile('First', { requestId: importId });
+  const introduce = (expectedArtifactVersion: number) =>
+    introduceArtifact(as(OWNER), {
+      actor: actor(OWNER),
+      requestId: introduceId,
+      threadId,
+      artifactId,
+      expectedArtifactVersion,
+    });
+  const introduced = await introduce(1);
+  const second = await commit(artifactId, 1, 'Second', { requestId: commitId });
+  await commit(artifactId, 2, 'Third');
+  fixture.workspace.prepare('DELETE FROM idempotency_requests').run();
+
+  expect(await importFile('First', { requestId: importId })).toMatchObject({ artifactId });
+  expect(await commit(artifactId, 1, 'Second', { requestId: commitId })).toEqual(second);
+  expect(await introduce(1)).toEqual(introduced);
+  for (const changed of [
+    () => importFile('First', { requestId: importId, title: 'Other' }),
+    () => commit(artifactId, 1, 'Changed', { requestId: commitId }),
+    () => commit(artifactId, 3, 'Second', { requestId: commitId }),
+    () => introduce(3),
+  ])
+    await expect(changed()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  expect(await contents(artifactId)).toEqual(['First', 'Second', 'Third']);
+  expect(await listArtifacts(as(OWNER))).toHaveLength(1);
+});
+
 it('lets one of two writers follow a version, and nobody follow an older one', async () => {
   // A-FLT-58
   const { artifactId } = await importFile('First');

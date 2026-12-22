@@ -183,6 +183,10 @@ it('keeps the first decision, answers it again, and refuses every other one', as
   expect(first).toMatchObject({ artifactId, artifactVersion: 2, decision: 'rejected' });
   expect(await decide('rejected', { feedback: 'Too short' })).toEqual(first);
   await expect(decide('accepted')).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  // A-PRT-105: the Review itself tells both when the receipt is gone.
+  fixture.workspace.prepare('DELETE FROM idempotency_requests').run();
+  expect(await decide('rejected', { feedback: 'Too short' })).toEqual(first);
+  await expect(decide('rejected')).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
   await expect(decide('accepted', { requestId: 'decision-2' }, MEMBER)).rejects.toMatchObject({
     code: 'stale',
     status: 409,

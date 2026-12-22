@@ -217,11 +217,15 @@ function authorizeApp(ctx: StorageReadContext, request: Read<AppInput>) {
   );
   return { allowed: true as const, grant };
 }
-function priorEffect(tx: StorageReadTx, action: string, requestId: string) {
-  if (
-    tx.get('SELECT 1 FROM audit_events WHERE action=? AND request_id=? LIMIT 1', action, requestId)
+/** The event proves the command. It does not keep what the command asked for. */
+function earlierCommand(tx: StorageReadTx, action: string, requestId: string) {
+  return tx.get(
+    'SELECT 1 FROM audit_events WHERE action=? AND request_id=? LIMIT 1',
+    action,
+    requestId
   )
-    throw new StorageOperationRefusalError('recovery_required');
+    ? 'key-used'
+    : undefined;
 }
 function inventory(dataRoot: string, workspaceId: string) {
   const root = lightAppsRoot(dataRoot, workspaceId);
@@ -281,7 +285,7 @@ function creation<I extends { workspaceId: string; requestId: string }>(
           input: { workspaceId: request.input.workspaceId, appId: createdId(request) },
         }),
       checkPriorEffectOnMiss: (tx: StorageReadTx, request: Creation) =>
-        priorEffect(tx, commandName, request.input.requestId),
+        earlierCommand(tx, commandName, request.input.requestId),
     },
     answer: {
       requested: (_ctx: StorageReadContext, request: Creation) => createdId(request),
@@ -452,7 +456,7 @@ export function appWrite<I extends CommandInput, O>(
       }),
       authorizeReplay: admitted,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) =>
-        priorEffect(tx, commandName, input.requestId),
+        earlierCommand(tx, commandName, input.requestId),
     },
     answer: {
       requested: (_ctx: StorageReadContext, { input }: Write<I>) => spec.id(input),

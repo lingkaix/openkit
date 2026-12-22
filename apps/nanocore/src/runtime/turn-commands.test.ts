@@ -254,27 +254,39 @@ it('stops the Worker once for a request, and answers its repeat without a Worker
 it.each([
   ['a Turn that ended', false],
   ['a Turn that still runs', true],
-])('A-PRT-41: does not repeat an expired request to stop %s', async (_what, running) => {
+])('A-PRT-105: answers a request to stop %s after its receipt is gone', async (_what, running) => {
   const threadId = await open();
-  const { turn } = await start(threadId);
+  const startId = randomUUID();
+  const { turn } = await start(threadId, { requestId: startId });
   if (running) await recordTurn(core(), turn.id, { start: true });
   const requestId = randomUUID();
-  await interrupt(threadId, turn.id, OWNER, requestId);
-  fixture.workspace
-    .prepare(
-      `UPDATE idempotency_requests SET created_at = '2026-01-01T00:00:00.000Z',
-         expires_at = '2026-01-08T00:00:00.000Z' WHERE request_id = ?`
-    )
-    .run(requestId);
-  await expect(interrupt(threadId, turn.id, OWNER, requestId)).rejects.toMatchObject({
-    code: 'recovery_required',
-  });
+  const stopped = await interrupt(threadId, turn.id, OWNER, requestId);
+  fixture.workspace.prepare('DELETE FROM idempotency_requests').run();
+
+  expect(await interrupt(threadId, turn.id, OWNER, requestId)).toEqual(stopped);
   expect(audits('turn.interrupt')).toHaveLength(1);
+  // The Turn does not keep every choice of the person, so nothing proves that this asks for the same.
+  await expect(start(threadId, { requestId: startId })).rejects.toMatchObject({
+    code: 'idempotency_key_conflict',
+  });
   // The same request id of another person is another request.
   if (running)
     expect(await interrupt(threadId, turn.id, MEMBER, requestId)).toMatchObject({
       status: 'running',
     });
+});
+
+it('A-PRT-106: refuses a receipt whose dates contradict each other', async () => {
+  const threadId = await open();
+  const { turn } = await start(threadId);
+  const requestId = randomUUID();
+  await interrupt(threadId, turn.id, OWNER, requestId);
+  fixture.workspace
+    .prepare(`UPDATE idempotency_requests SET expires_at = '2026-01-08T00:00:00.000Z'`)
+    .run();
+  await expect(interrupt(threadId, turn.id, OWNER, requestId)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
 });
 
 it('hides a private Turn from a member who tries to stop it', async () => {

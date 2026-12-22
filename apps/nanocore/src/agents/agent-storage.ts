@@ -4,6 +4,7 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
+  compareWithEarlier,
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -119,10 +120,16 @@ export const agentOperations = defineOwnerStorageOperations('History', {
       }),
       authorizeReplay: authorize,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: Start) => {
-        if (
-          tx.get('SELECT 1 FROM lifecycle_original_commits WHERE original_key=?', original(input))
-        )
-          throw new StorageOperationRefusalError('recovery_required');
+        const earlier = tx.get<{ intent: string }>(
+          'SELECT intent_json AS intent FROM lifecycle_original_commits WHERE original_key=?',
+          original(input)
+        );
+        if (!earlier) return;
+        const { scopeKey, expectedRevision } = input;
+        return compareWithEarlier(scopeKey, JSON.parse(earlier.intent), {
+          scopeKey,
+          expectedRevision,
+        });
       },
     },
     handler: (ctx: StorageWriteContext, input: Start) => {

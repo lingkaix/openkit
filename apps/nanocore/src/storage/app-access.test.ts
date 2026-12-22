@@ -211,7 +211,7 @@ it('writes a record of an app once per request, and again only after its receipt
   const app = new Database(lightAppDbPath(fixture.dataRoot, fixture.workspaceId, APP));
   app.exec(
     `UPDATE idempotency_requests
-     SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'`
+     SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-02T00:00:00.000Z'`
   );
   app.close();
   expect(await run('once', MEMBER, request)).toEqual({ id: 'request-1', count: 2 });

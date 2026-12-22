@@ -16,7 +16,6 @@ import {
   type StorageOperationRegistry,
   type StorageReadContext,
   type StorageScope,
-  type StorageWriteIdempotency,
   serializeStorageError,
   workspaceIdOf,
 } from './core-write-operation-table.js';
@@ -86,7 +85,6 @@ export type StorageWorkerRequest =
       readonly generation?: number | undefined;
       readonly op: string;
       readonly payload: unknown;
-      readonly idempotency?: StorageWriteIdempotency | undefined;
       readonly replayOnly?: true | undefined;
       readonly deadlineAtMs?: number | undefined;
       readonly originBudgetMs?: number | undefined;
@@ -815,8 +813,7 @@ export function wireStorageWorker(
             message.op,
             message.scope,
             message.dbKey,
-            message.payload,
-            message.idempotency
+            message.payload
           );
           const needed = prepared.entry.whileFrozen?.(prepared.payload);
           if (needed !== undefined && frozen.get(needed) !== 'held')
@@ -840,7 +837,6 @@ export function wireStorageWorker(
                 message.generation,
                 message.op,
                 message.payload,
-                message.idempotency,
                 {
                   ...(deadline ? { deadline } : {}),
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),

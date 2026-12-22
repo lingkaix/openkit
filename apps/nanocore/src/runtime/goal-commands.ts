@@ -413,7 +413,8 @@ function write<K extends GoalCommand>(operation: K) {
         if (
           tx.get('SELECT 1 FROM lifecycle_original_commits WHERE original_key=?', original(input))
         )
-          throw new StorageOperationRefusalError('recovery_required');
+          // The commit proves the command. Nothing keeps every field that it asked for.
+          return 'key-used';
       },
     },
     handler: (ctx: StorageWriteContext, input: Change) => {

@@ -351,19 +351,17 @@ it('refuses to archive while an approved call has no result', async () => {
   await expect(change(id, 'archived')).rejects.toMatchObject({ code: 'request_executing' });
 });
 
-it('does not repeat a change whose receipt expired', async () => {
+it('A-PRT-104: does not repeat a change whose receipt is gone', async () => {
   const { id } = await open(OWNER, 'workspace');
-  const requestId = randomUUID();
-  await change(id, 'archived', requestId);
-  await change(id, 'active');
-  fixture.workspace
-    .prepare(
-      `UPDATE idempotency_requests SET created_at = '2026-01-01T00:00:00.000Z',
-         expires_at = '2026-01-08T00:00:00.000Z' WHERE request_id = ?`
-    )
-    .run(requestId);
-  await expect(change(id, 'archived', requestId)).rejects.toMatchObject({
-    code: 'recovery_required',
+  const [archive, reopen] = [randomUUID(), randomUUID()];
+  await change(id, 'archived', archive);
+  await change(id, 'active', reopen);
+  fixture.workspace.prepare('DELETE FROM idempotency_requests').run();
+  // The answer is the Thread as it is now. The later change stays.
+  expect(await change(id, 'archived', archive)).toMatchObject({ id, status: 'active' });
+  // Nothing keeps what an update asked for, so its key is spent.
+  await expect(change(id, 'active', reopen)).rejects.toMatchObject({
+    code: 'idempotency_key_conflict',
   });
   expect((await getThread(core(), id)).status).toBe('active');
 });

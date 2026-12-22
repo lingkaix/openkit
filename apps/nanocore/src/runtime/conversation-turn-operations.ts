@@ -226,9 +226,8 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       }),
       authorizeReplay: authorizeHistoryCaller,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: SubmitConversationInput) => {
-        if (readTurnRow(tx, input.owner, conversationTurnId(input))) {
-          refuse('recovery_required', 'expired-receipt');
-        }
+        // The Turn shows the message, not every condition that the person set for it.
+        if (readTurnRow(tx, input.owner, conversationTurnId(input))) return 'key-used';
       },
     },
     handler: (ctx: StorageWriteContext, input: SubmitConversationInput): void => {

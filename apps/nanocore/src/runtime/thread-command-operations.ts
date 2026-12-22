@@ -155,17 +155,17 @@ export function audit(
 }
 
 /**
- * Without a live receipt, an Audit record of the same request proves that the change was made
- * before. Making it again could undo a later change of another person. A command on a Turn belongs to
- * its Turn and its person, because two people can use the same request id.
+ * Whether the Audit record of a request proves that its command was carried out. Making the change
+ * again could undo a later change of another person. A command on a Turn belongs to its Turn and its
+ * person, because two people can use the same request id.
  */
-export function refuseRepeatedCommand(
+export function isCommandRecorded(
   tx: StorageReadTx,
   command: Command,
   input: ThreadCommandRequest,
   threadId: string,
   turnId?: string
-): void {
+): boolean {
   const earlier = tx.get(
     `SELECT 1 FROM audit_events WHERE request_id = ? AND action = ? AND thread_id = ?
      ${turnId ? "AND turn_id = ? AND json_extract(actor_json, '$.id') = ?" : ''} LIMIT 1`,
@@ -174,7 +174,7 @@ export function refuseRepeatedCommand(
     threadId,
     ...(turnId ? [turnId, input.actor.id] : [])
   );
-  if (earlier) refuse('recovery_required', 'expired-receipt');
+  return earlier !== undefined;
 }
 
 /** What the archive of a Thread closes out, or why it cannot be archived now (`A-PRT-70`). */
@@ -246,8 +246,13 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
         responseId: threadId,
       }),
       authorizeReplay: authorizeHistoryCaller,
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: ChangeThreadInput) =>
-        refuseRepeatedCommand(tx, command, input, input.threadId),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: ChangeThreadInput) => {
+        if (!isCommandRecorded(tx, command, input, input.threadId)) return;
+        // An archive has no other input. The record of an update does not tell what it changed.
+        return command === 'thread.archive' && input.name === undefined
+          ? { repeats: input.threadId }
+          : 'key-used';
+      },
     },
     handler: (ctx: StorageWriteContext, input: ChangeThreadInput): void => {
       const writer = writerOf(ctx, input);
@@ -321,7 +326,8 @@ export const threadCommandOperations = defineOwnerStorageOperations('History', {
           input.visibility === 'workspace' &&
           readThreadRow(tx, input.owner, openedThreadId(input))
         )
-          refuse('recovery_required', 'expired-receipt');
+          // The Thread can have another name by now, so nothing tells what the request asked for.
+          return 'key-used';
       },
     },
     handler: (ctx: StorageWriteContext, input: OpenThreadInput): void => {
