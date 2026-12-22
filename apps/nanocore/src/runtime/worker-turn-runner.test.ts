@@ -199,6 +199,10 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
 
+    let markStarted!: () => void;
+    const workerStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
     let finishFirst!: () => void;
     const firstReady = new Promise<void>((resolve) => {
       finishFirst = resolve;
@@ -206,12 +210,14 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     host.worker = async (turn) => {
       await turn.start();
       turn.say('Survived reconnect.');
+      markStarted();
       await firstReady;
       accepted(await turn.finish());
     };
 
     const task = await startWorkerTask(core, workspaceId, owner);
     await workerTurn(host, task);
+    await workerStarted;
 
     // Drop Host connection mid-Turn; Turn must stay running/open.
     await host.disconnect();
