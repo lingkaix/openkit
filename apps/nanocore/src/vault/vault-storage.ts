@@ -2166,6 +2166,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         ) {
           refuse('recovery_required', 'grant-create-command-prior-decision');
         }
+
+        return 'never-happened';
       },
     },
     handler: (
@@ -2333,6 +2335,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         ) {
           refuse('recovery_required', 'grant-narrow-command-prior-audit');
         }
+
+        return 'never-happened';
       },
     },
     handler: (

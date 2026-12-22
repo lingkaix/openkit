@@ -254,7 +254,7 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
       }),
       authorizeReplay: authorizeHistoryCaller,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: ChangeThreadInput) => {
-        if (!isCommandRecorded(tx, command, input, input.threadId)) return;
+        if (!isCommandRecorded(tx, command, input, input.threadId)) return 'never-happened';
         // An archive has no other input. The record of an update does not tell what it changed.
         return command === 'thread.archive' && input.name === undefined
           ? { repeats: input.threadId }
@@ -335,6 +335,8 @@ export const threadCommandOperations = defineOwnerStorageOperations('History', {
         )
           // The Thread can have another name by now, so nothing tells what the request asked for.
           return 'key-used';
+
+        return 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: OpenThreadInput): void => {

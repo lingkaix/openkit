@@ -13,6 +13,7 @@ import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-writ
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -1215,12 +1216,14 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
         }
         return { allowed: true as const, grant: { actorId: actor.userId } };
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: UserDisableOpInput): void => {
+      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: UserDisableOpInput): EarlierRequest => {
         checkPriorUserDisableAuditInTx(tx, {
           actorId: payload.actor.userId,
           requestId: payload.requestId,
           targetUserId: payload.targetUserId,
         });
+
+        return 'never-happened';
       },
     },
     handler: (

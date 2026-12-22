@@ -81,6 +81,8 @@ import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
   defineOwnerStorageOperations,
+  type EarlierRequest,
+  onlyReceiptTells,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -1494,7 +1496,11 @@ function createOwnershipTransferSpec<TOp extends string>(
         }
         return { allowed: true as const, grant: { caller: input.caller } };
       },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx: StorageWriteContext,
@@ -1631,7 +1637,7 @@ function archiveReceipt({ command, actorId, workspaceId, requestId, deleteAfter 
 function archiveResultKey(attempt: ArchiveAttempt) {
   return storageIdempotencyKey(attempt.command, attempt.requestId, archiveReceipt(attempt).scope);
 }
-function assertArchiveMiss(tx: StorageReadTx, attempt: ArchiveAttempt) {
+function assertArchiveMiss(tx: StorageReadTx, attempt: ArchiveAttempt): EarlierRequest {
   if (
     tx.get(
       'SELECT 1 FROM lifecycle_original_commits WHERE original_key=?',
@@ -1639,6 +1645,7 @@ function assertArchiveMiss(tx: StorageReadTx, attempt: ArchiveAttempt) {
     )
   )
     throw refusal('recovery_required', 'archive-result-without-receipt', 'read');
+  return 'never-happened';
 }
 function verifyArchiveOriginal(tx: StorageReadTx, attempt: ArchiveAttempt) {
   const { command, workspaceId, requestId, actorId } = attempt;
@@ -2314,7 +2321,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: DeleteInput) => {
         if (chain) {
           assertArchiveMiss(tx, chainedAttempt(input));
-          return;
+          return 'never-happened';
         }
         const priorW8 = tx.get<{ readonly ok: number }>(
           `SELECT 1 AS ok
@@ -2328,6 +2335,8 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         if (priorW8) {
           throw refusal('recovery_required', 'workspace-delete-prior', 'receipt');
         }
+
+        return 'never-happened';
       },
     },
     handler: (ctx, input: DeleteInput): void => {
@@ -2868,6 +2877,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (readInvitationRow(tx, input.create.workspaceId, input.create.invitationId)) {
           throw refusal('recovery_required', 'invitation-create-prior', 'receipt');
         }
+
+        return 'never-happened';
       },
     },
     handler: (
@@ -3021,7 +3032,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema>;
         }
       ) => ({ allowed: true as const, grant: { userId: input.caller.userId } }),
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3170,7 +3185,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { allowed: true as const, grant: { userId: input.caller.userId } }
           : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3317,7 +3336,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { allowed: true as const, grant: { userId: input.caller.userId } }
           : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3439,7 +3462,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
         }
       ) => authorizeWorkspaceCaller(ctx, input.transition.workspaceId, input.caller),
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3609,7 +3636,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
         return authorizeWorkspaceCaller(ctx, input.remove.workspaceId, input.caller);
       },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3755,7 +3786,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         input.caller.isDeploymentAdministrator
           ? { allowed: true as const, grant: { userId: input.caller.userId } }
           : { allowed: false as const, refusal: 'deployment_admin_required' as const },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -3879,7 +3914,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
         }
       ) => authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller),
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,
@@ -4236,6 +4275,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (readRegistryRow(tx, workspaceId)) {
           throw refusal('recovery_required', 'workspace-create-prior', 'receipt');
         }
+
+        return 'never-happened';
       },
     },
     handler: (
@@ -6213,6 +6254,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (prior) {
           throw refusal('recovery_required', 'workspace-restore-prior', 'receipt');
         }
+
+        return 'never-happened';
       },
     },
     handler: (
@@ -6941,14 +6984,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly requestId: string;
         }
       ) => {
-        if (input.caller.kind !== 'user') return undefined;
+        if (input.caller.kind !== 'user') return 'never-happened';
         const prior = findPriorExportAuditInTx(
           tx,
           input.workspaceId,
           input.caller.userId,
           input.requestId
         );
-        return prior ? { repeats: prior } : undefined;
+        return prior ? { repeats: prior } : 'never-happened';
       },
     },
     handler: (
@@ -7309,7 +7352,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly requestId: string;
         }
       ) => {
-        if (input.caller.kind !== 'user') return undefined;
+        if (input.caller.kind !== 'user') return 'never-happened';
         const prior = tx.get<{ readonly ok: number }>(
           `SELECT 1 AS ok FROM audit_events
            WHERE workspace_id = ?
@@ -7326,7 +7369,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (prior) {
           throw refusal('recovery_required', 'workspace-backup-capture-prior-effect', 'replay');
         }
-        return undefined;
+        return 'never-happened';
       },
     },
     handler: (

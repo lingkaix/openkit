@@ -6,6 +6,7 @@ import {
   type OperationDefinition,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
+import { RequestIdSchema } from '@openkit/protocol';
 import type { Context, Hono } from 'hono';
 import { asOperationError } from './api-errors.js';
 import { captureRetryContext } from './auth/capture-retry-context.js';
@@ -56,7 +57,7 @@ export function registerOperationJsonRoutes(input: {
             );
           return await handler(c);
         }
-        const requestId = c.req.header('x-openkit-request-id');
+        const requestId = readRequestId(definition, c.req.header('x-openkit-request-id'));
         const args = bindRequestId(id, definition, await readOperationBody(c, id), requestId);
         const entry: OperationInvocationContext = bootstrap
           ? { kind: 'bootstrap', delivery: 'human', signal: c.req.raw.signal }
@@ -92,6 +93,19 @@ function requireSameRetryIdentity(c: RouteContext): void {
   if (presented === undefined || presented === captureRetryContext(c.get('actor'))) return;
   const { code, message, status } = WORKSPACE_ACCESS_DENIED;
   throw new OperationError(code, message, status);
+}
+
+/** Admits the identity of a request once for every operation, before an owner stores or compares it. */
+function readRequestId(
+  definition: OperationDefinition,
+  presented: string | undefined
+): string | undefined {
+  if (presented === undefined || RequestIdSchema.safeParse(presented).success) return presented;
+  throw new OperationError(
+    definition.invalidInputCode ?? 'invalid_request',
+    'The header x-openkit-request-id does not hold a UUID.',
+    400
+  );
 }
 
 /** Takes the request identity of a mutation from its header, and refuses a different one in the body. */

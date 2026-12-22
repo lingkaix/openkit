@@ -145,6 +145,8 @@ function mutation<I extends Command>(
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
         // The event proves the change. It keeps a digest of the result, not what was asked.
         if (event(tx, input)) return 'key-used';
+
+        return 'never-happened';
       },
     },
     answer: {

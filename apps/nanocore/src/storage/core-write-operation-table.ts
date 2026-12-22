@@ -192,22 +192,31 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
        * Looks in the owner's own records for an earlier request with this key, when no valid receipt
        * tells about one. The time that has passed proves nothing (A-PRT-104/105/106).
        *
-       * Answer nothing only when the records were complete and hold no such request, and a stale
-       * resend then can neither undo a later change nor repeat an effect. Throw `recovery_required`
-       * when the outcome of an earlier request is not known.
+       * Every path names its outcome, so a check that was not made never counts as a request that
+       * never ran. A refusal that it throws is told only to a caller who may make the change.
        */
       readonly checkPriorEffectOnMiss: RejectAsync<
         (
           tx: StorageReadTx,
           payload: TPayload,
           expiredReceipt: StoredIdempotencyReceipt | null
-        ) => SyncValue<EarlierRequest | void>
+        ) => SyncValue<EarlierRequest>
       >;
     };
 
-/** What the records of an owner prove about a completed request whose receipt is gone. */
+/** What the records of an owner prove about an earlier request with this key that has no receipt. */
 export type EarlierRequest =
-  /** It asked for the same. The answer is the record that it names, as it is now. */
+  /**
+   * The records are complete and hold no such request, and a stale resend can neither undo a later
+   * change nor repeat an effect. The request runs as a new one.
+   */
+  | 'never-happened'
+  /** It may have had an effect that the records do not prove. Nobody runs it again. */
+  | 'unknown'
+  /**
+   * It asked for the same, and it is done or accepted. The answer is the record that it names, as it
+   * is now.
+   */
   | { readonly repeats: string }
   /** It asked for something else, or nothing tells what it asked. The key is spent. */
   | 'key-used';
@@ -223,6 +232,13 @@ export function compareWithEarlier(
 ): EarlierRequest {
   return sha256CanonicalJson(earlier) === sha256CanonicalJson(now) ? { repeats } : 'key-used';
 }
+
+/**
+ * The outcome for a command that leaves nothing behind but its receipt. An expired receipt shows
+ * that the request was here once, and nothing shows what became of it.
+ */
+export const onlyReceiptTells = (expired: StoredIdempotencyReceipt | null): EarlierRequest =>
+  expired ? 'unknown' : 'never-happened';
 
 /** Where a write's answer comes from. `receipt` is the stored receipt of a receipted write. */
 export interface StorageAnswerSource<TWritten = unknown> {
@@ -426,7 +442,7 @@ export type AnyStorageOperationSpec =
               tx: StorageReadTx,
               payload: never,
               expiredReceipt: StoredIdempotencyReceipt | null
-            ) => unknown;
+            ) => EarlierRequest;
           };
       readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => unknown;
     }
@@ -1225,7 +1241,10 @@ function findEarlierRequest(
   readTx: StorageReadTx,
   input: unknown,
   expired: StoredIdempotencyReceipt | null
-): { readonly none: true } | { readonly found: EarlierRequest } | { readonly refusal: unknown } {
+):
+  | { readonly none: true }
+  | { readonly found: Exclude<EarlierRequest, 'never-happened' | 'unknown'> }
+  | { readonly refusal: unknown } {
   if (entry.receipt.mode !== 'required') return { none: true };
   let found: unknown;
   try {
@@ -1234,12 +1253,20 @@ function findEarlierRequest(
     return { refusal };
   }
   assertSynchronousValue(found);
-  if (found === undefined) return { none: true };
+  if (found === 'never-happened') return { none: true };
+  if (found === 'unknown' || found === undefined)
+    return {
+      refusal: new StorageOperationRefusalError('recovery_required', {
+        owner: entry.owner,
+        check: 'earlier-request',
+        stage: 'replay',
+      }),
+    };
   const known =
     found === 'key-used' ||
     (typeof found === 'object' && typeof (found as { repeats?: unknown }).repeats === 'string');
   if (!known) throw new ControlStoreWorkerError('integrity', 'not-committed');
-  return { found: found as EarlierRequest };
+  return { found: found as Exclude<EarlierRequest, 'never-happened' | 'unknown'> };
 }
 
 /** Runs one admitted handler between fixing its lifecycle effects and proving them. */

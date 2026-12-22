@@ -318,6 +318,8 @@ function startCommand(command: StartCommand) {
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: StartTurnInput) => {
         // The Turn keeps what admission decided, not every choice of the person.
         if (readTurnRow(tx, input.owner, startedTurnId(command, input))) return 'key-used';
+
+        return 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: StartTurnInput): void => {
@@ -531,7 +533,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: InterruptTurnInput) =>
         isCommandRecorded(tx, 'turn.interrupt', input, input.threadId, input.turnId)
           ? { repeats: input.turnId }
-          : undefined,
+          : 'never-happened',
     },
     handler: (ctx: StorageWriteContext, input: InterruptTurnInput): void => {
       const row = stoppableTurn(ctx.tx, input);

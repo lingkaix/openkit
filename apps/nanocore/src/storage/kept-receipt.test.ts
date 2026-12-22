@@ -6,10 +6,12 @@ import {
   defineOwnerStorageOperations,
   type EarlierRequest,
   executeRegisteredStorageWrite,
+  onlyReceiptTells,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StoredIdempotencyReceipt,
 } from './core-write-operation-table.js';
 
 interface Delivery {
@@ -57,7 +59,11 @@ function receive(payload: Delivery) {
           responseId: eventId,
         }),
         authorizeReplay: allowed,
-        checkPriorEffectOnMiss: () => undefined,
+        checkPriorEffectOnMiss: (
+          _tx: unknown,
+          _input: unknown,
+          expired: StoredIdempotencyReceipt | null
+        ) => onlyReceiptTells(expired),
       },
       handler: (ctx: StorageWriteContext) => {
         handled += 1;
@@ -99,7 +105,7 @@ it('finds a delivery that is kept forever, however old it is', () => {
 function note(
   requestId: string,
   text: string,
-  checkPriorEffectOnMiss: () => EarlierRequest | undefined = () => undefined,
+  checkPriorEffectOnMiss: () => EarlierRequest = () => 'never-happened',
   options: { replayOnly?: true } = {}
 ) {
   const auditEventId = allocateEntityId('aud');
@@ -182,7 +188,7 @@ it('A-PRT-2: answers a repeat with the record of the first attempt, whose id was
 });
 
 it('A-PRT-2: asks for a repeat under the rules of the write, and stores nothing', () => {
-  const ask = (text: string, prior?: () => undefined) =>
+  const ask = (text: string, prior?: () => EarlierRequest) =>
     note('request-1', text, prior, { replayOnly: true });
   const stored = () => fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get();
 
@@ -220,6 +226,15 @@ describe('an allocated id after its receipt has expired', () => {
     expect(idOf(second)).not.toBe(first);
     // The new receipt names the new record.
     expect(idOf(note('request-1', 'words'))).toBe(idOf(second));
+  });
+
+  it('A-PRT-106: writes nothing when the owner names no outcome, or cannot tell one', () => {
+    afterExpiry();
+    for (const outcome of ['unknown', undefined] as EarlierRequest[])
+      expect(() => note('request-1', 'words', () => outcome)).toThrow(
+        expect.objectContaining({ code: 'recovery_required' })
+      );
+    expect(fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get()).toEqual({ n: 1 });
   });
 
   it('writes nothing when the owner still finds the first effect', () => {

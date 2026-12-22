@@ -233,6 +233,8 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: SubmitConversationInput) => {
         // The Turn shows the message, not every condition that the person set for it.
         if (readTurnRow(tx, input.owner, conversationTurnId(input))) return 'key-used';
+
+        return 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: SubmitConversationInput): void => {

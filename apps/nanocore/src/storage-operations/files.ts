@@ -48,6 +48,7 @@ import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
   defineOwnerStorageOperations,
+  onlyReceiptTells,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -855,7 +856,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         ctx,
         input: { readonly workspaceId: string; readonly caller: StorageCaller }
       ) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
     },
     handler: (
       ctx,

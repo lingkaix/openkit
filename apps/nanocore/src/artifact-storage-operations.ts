@@ -486,7 +486,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       authorizeReplay: shared.authorize,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: Import) => {
         const id = importedArtifactId(input);
-        if (currentArtifactVersion(tx, id) === null) return;
+        if (currentArtifactVersion(tx, id) === null) return 'never-happened';
         // The first version never changes, so it still tells what was imported.
         const { title, content, contentDigest } = requireArtifactVersion(tx, input, id, 1).artifact;
         const { mediaType, byteLength } = input;
@@ -617,7 +617,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: Commit) => {
         const { artifactId, title, summary, content, requestId, expectedArtifactVersion } = input;
         if (!readTurnRow(tx, ownerOf(input), commandTurnId('artifact.version-commit', input)))
-          return;
+          return 'never-happened';
         if ((currentArtifactVersion(tx, artifactId) ?? 0) <= expectedArtifactVersion)
           return 'key-used';
         const made = requireArtifactVersion(tx, input, artifactId, expectedArtifactVersion + 1);
@@ -718,7 +718,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       authorizeReplay: shared.authorize,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: Introduce) => {
         const turnId = commandTurnId('artifact.introduce', input);
-        if (!readTurnRow(tx, ownerOf(input), turnId)) return;
+        if (!readTurnRow(tx, ownerOf(input), turnId)) return 'never-happened';
         const id = artifactReferenceItemId(input.artifactId, turnId);
         const shown = readItemEntry(tx, ownerOf(input), id)?.entry;
         return shown &&

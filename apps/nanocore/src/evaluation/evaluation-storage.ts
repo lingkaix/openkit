@@ -41,6 +41,7 @@ import {
   type ApprovedStorageRefusalCode,
   compareWithEarlier,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
@@ -503,9 +504,9 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
         }
         return decision;
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: CreateSetInput) => {
+      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: CreateSetInput): EarlierRequest => {
         const existing = readCandidateSetRow(tx, payload.workspaceId, payload.requestId);
-        if (!existing) return;
+        if (!existing) return 'never-happened';
         return compareWithEarlier(
           existing.record.candidateSetId,
           { createdBy: existing.record.createdBy, candidates: existing.record.candidates },
@@ -609,12 +610,12 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
         }
         return decision;
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: SelectSetInput) => {
+      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: SelectSetInput): EarlierRequest => {
         const existing = readCandidateSetRow(tx, payload.workspaceId, payload.candidateSetId);
         const earlier = existing?.record.judgements.find(
           (entry) => entry.requestId === payload.requestId
         );
-        if (!existing || !earlier) return;
+        if (!existing || !earlier) return 'never-happened';
         return compareWithEarlier(
           existing.record.candidateSetId,
           {
@@ -791,9 +792,12 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
         admitJudgementTarget(ctx.tx, payload);
         return decision;
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: EvaluationJudgementInput) => {
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: EvaluationJudgementInput
+      ): EarlierRequest => {
         const { target } = payload.judgement;
-        let earlier: JudgementRecord | undefined;
+        let earlier: JudgementRecord | null | undefined;
         if (target.kind === 'candidate-set') {
           const existing = readCandidateSetRow(tx, payload.workspaceId, target.candidateSetId);
           earlier = existing?.record.judgements.find(
@@ -803,18 +807,17 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
           const review = readArtifactReview(tx, target.artifactId, target.artifactVersion);
           earlier = review?.judgements.find((entry) => entry.requestId === payload.requestId);
         } else {
-          try {
-            earlier =
-              readMaterialJudgement(
-                { workspaceId: payload.workspaceId, tx },
-                target,
-                payload.requestId
-              ) ?? undefined;
-          } catch {
-            earlier = undefined;
-          }
+          // A Material that cannot be read refuses here: a failed lookup is not a request that never happened.
+          assertMaterialRangeAdmitted(tx, payload.workspaceId, payload.delivery, target);
+          earlier = withMaterialBoundary('replay', () =>
+            readMaterialJudgement(
+              { workspaceId: payload.workspaceId, tx },
+              target,
+              payload.requestId
+            )
+          );
         }
-        if (!earlier) return;
+        if (!earlier) return 'never-happened';
         const body = normalizeAssessmentBody(payload.judgement);
         return compareWithEarlier(
           payload.requestId,

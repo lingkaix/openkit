@@ -1187,9 +1187,9 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ConfigApplyOutcomeStoreInput
-      ): EarlierRequest | undefined => {
+      ): EarlierRequest => {
         const id = configApplyOutcomeArtifactId(payload);
-        if (currentArtifactVersion(tx, id) === null) return undefined;
+        if (currentArtifactVersion(tx, id) === null) return 'never-happened';
         const { title, content, contentDigest } = requireArtifactVersion(
           tx,
           payload,
@@ -1338,7 +1338,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
         tx: StorageReadTx,
         payload: ConfigApplyFinishInput,
         expired
-      ): EarlierRequest | undefined => {
+      ): EarlierRequest => {
         const finish = readConfigApplyFinishAudit(tx, payload.requestId, payload.scope);
         if (finish) {
           return compareWithEarlier(
@@ -1365,7 +1365,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
             stage: 'load',
           });
         }
-        return undefined;
+        return 'never-happened';
       },
     },
     answer: {

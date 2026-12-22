@@ -1074,7 +1074,7 @@ function checkSupplyPriorEffectOnMiss(
     readonly admissionAuditEventId: string | null;
     readonly expiredReceipt: StoredIdempotencyReceipt | null;
   }
-): EarlierRequest | undefined {
+): EarlierRequest {
   const auditActor = input.workspaceId === null ? input.actor : undefined;
   const completion = findSupplyAuditEvent(
     tx,
@@ -1129,7 +1129,7 @@ function checkSupplyPriorEffectOnMiss(
       admission.auditEventId === input.admissionAuditEventId &&
       recordedHash === input.expectedInputHash
     ) {
-      return undefined;
+      return 'never-happened';
     }
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Supply',
@@ -1137,7 +1137,7 @@ function checkSupplyPriorEffectOnMiss(
       stage: 'load',
     });
   }
-  return undefined;
+  return 'never-happened';
 }
 
 /** Requires a durably committed Commit 1 admission Audit before any Commit 2 file effect runs. */

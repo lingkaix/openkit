@@ -780,8 +780,8 @@ function evaluateInterruptedWorkerRetryInTx(
 function findEarlierRetryReleaseInTx(
   tx: StorageReadTx,
   p: RetryWorkerCheckpointPayload
-): EarlierRequest | undefined {
-  if (p.caller.kind !== 'user') return undefined;
+): EarlierRequest {
+  if (p.caller.kind !== 'user') return 'never-happened';
   const userId = p.caller.userId;
   const row = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
   const released = row ? readRetryReleasedRecord(row.diagnostics_summary) : null;
@@ -804,7 +804,7 @@ function findEarlierRetryReleaseInTx(
       p.requestId,
       userId
     ) !== undefined;
-  if (!checkpointMatch && !auditMatch) return undefined;
+  if (!checkpointMatch && !auditMatch) return 'never-happened';
   const turnRow = readTurnRow(tx, { kind: 'workspace', workspaceId: p.workspaceId }, p.turnId);
   if (!turnRow || turnRow.turn.threadId !== p.threadId || turnRow.turn.status !== 'interrupted') {
     return 'key-used';

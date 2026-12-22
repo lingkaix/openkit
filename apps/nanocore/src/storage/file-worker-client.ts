@@ -131,6 +131,7 @@ type WorkerOutcome =
 
 interface PendingTask {
   readonly settle: (outcome: WorkerOutcome) => void;
+  readonly mutating: boolean;
 }
 
 interface WorkerSlot {
@@ -213,7 +214,14 @@ class SharedFileWorkerClient {
       for (const entry of entries) {
         entry.settle({
           ok: false,
-          error: new FileWorkerError('io_error', 'File worker exited unexpectedly.', { cause }),
+          // Nobody knows how far a change got, so it is not a failure that the owner may repeat.
+          error: entry.mutating
+            ? new FileWorkerError(
+                'recovery_required',
+                'The file worker ended before it reported the result of a change.',
+                { cause }
+              )
+            : new FileWorkerError('io_error', 'File worker exited unexpectedly.', { cause }),
         });
       }
     };
@@ -240,7 +248,7 @@ class SharedFileWorkerClient {
       settleWorker = resolve;
     });
 
-    slot.pending.set(id, { settle: settleWorker });
+    slot.pending.set(id, { settle: settleWorker, mutating });
     slot.worker.ref();
 
     try {

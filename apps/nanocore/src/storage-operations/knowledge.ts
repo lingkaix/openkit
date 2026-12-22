@@ -804,7 +804,7 @@ function findPriorDirectWorkspaceAdmission(
     readonly resourceKind: 'notebook' | 'source';
     readonly expectedSourceId?: string | undefined;
   }
-): EarlierRequest | undefined {
+): EarlierRequest {
   const authority: ExpectedAdmissionAuthority = {
     kind: 'direct',
     instructionReference: `${input.commandName}:${input.requestId}`,
@@ -826,7 +826,7 @@ function findPriorDirectWorkspaceAdmission(
         stage: 'replay',
       });
     }
-    return undefined;
+    return 'never-happened';
   }
   if (input.expiredReceipt === null) {
     throw new StorageOperationRefusalError('recovery_required', {
@@ -1026,7 +1026,7 @@ function defineNotebookHeadPublishOp(op: string, commandName: string) {
         tx: StorageReadTx,
         input: NotebookHeadPublishInput,
         expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest | undefined =>
+      ): EarlierRequest =>
         findPriorDirectWorkspaceAdmission(tx, {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -1301,7 +1301,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         tx: StorageReadTx,
         input: SourceRegisterInput,
         expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest | undefined =>
+      ): EarlierRequest =>
         findPriorDirectWorkspaceAdmission(tx, {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -1507,7 +1507,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         tx: StorageReadTx,
         input: ProposalDraftInput,
         expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest | undefined => {
+      ): EarlierRequest => {
         const expectedResource = `knowledge-proposal:${input.proposalId}`;
         const { completionRows } = collectScopedWorkspaceAuditRows(tx, {
           workspaceId: input.workspaceId,
@@ -1531,7 +1531,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
                 !isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
             )
           ) {
-            return undefined;
+            return 'never-happened';
           }
         }
         if (completionRows.length === 0 && !stored) {
@@ -1542,7 +1542,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
               stage: 'replay',
             });
           }
-          return undefined;
+          return 'never-happened';
         }
         if (expiredReceipt === null) {
           throw new StorageOperationRefusalError('recovery_required', {
@@ -1839,7 +1839,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         tx: StorageReadTx,
         input: ProposalReviewInput,
         expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest | undefined => {
+      ): EarlierRequest => {
         const decisionResource = `knowledge-proposal:${input.proposalId}`;
         const authority: ExpectedAdmissionAuthority = {
           kind: 'proposal',
@@ -1868,7 +1868,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
               stage: 'replay',
             });
           }
-          return undefined;
+          return 'never-happened';
         }
         if (expiredReceipt === null) {
           throw new StorageOperationRefusalError('recovery_required', {
@@ -2396,7 +2396,7 @@ function checkPriorUserAuditOnReceiptMiss(
   commandName: string,
   responseKind: string,
   expiredReceipt: StoredIdempotencyReceipt | null
-): EarlierRequest | undefined {
+): EarlierRequest {
   const authority: ExpectedAdmissionAuthority = input.proposalId
     ? { kind: 'proposal', proposalId: input.proposalId }
     : { kind: 'direct', instructionReference: `${commandName}:${input.requestId}` };
@@ -2422,7 +2422,7 @@ function checkPriorUserAuditOnReceiptMiss(
         stage: 'replay',
       });
     }
-    return undefined;
+    return 'never-happened';
   }
   if (expiredReceipt === null) {
     throw new StorageOperationRefusalError('recovery_required', {
@@ -2684,7 +2684,7 @@ function defineUserMemoryCommitOp(op: string, commandName: string, responseKind:
         tx: StorageReadTx,
         input: UserMemoryCommitInput,
         expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest | undefined =>
+      ): EarlierRequest =>
         checkPriorUserAuditOnReceiptMiss(tx, input, commandName, responseKind, expiredReceipt),
     },
     handler: (ctx: StorageWriteContext, input: UserMemoryCommitInput): { readonly ok: true } => {

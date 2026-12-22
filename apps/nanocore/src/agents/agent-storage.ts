@@ -124,7 +124,7 @@ export const agentOperations = defineOwnerStorageOperations('History', {
           'SELECT intent_json AS intent FROM lifecycle_original_commits WHERE original_key=?',
           original(input)
         );
-        if (!earlier) return;
+        if (!earlier) return 'never-happened';
         const { scopeKey, expectedRevision } = input;
         return compareWithEarlier(scopeKey, JSON.parse(earlier.intent), {
           scopeKey,

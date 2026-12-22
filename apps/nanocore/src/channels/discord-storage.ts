@@ -313,6 +313,8 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
           )
         )
           throw new StorageOperationRefusalError('idempotency_key_conflict');
+
+        return 'never-happened';
       },
     },
     answer: {

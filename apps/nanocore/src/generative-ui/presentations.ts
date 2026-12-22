@@ -458,6 +458,8 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
           )
         )
           return 'key-used';
+
+        return 'never-happened';
       },
     },
     handler: (

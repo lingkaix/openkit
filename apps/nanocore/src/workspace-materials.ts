@@ -770,13 +770,13 @@ function findEarlierMaterialCommand(
   tx: StorageReadTx,
   workspaceId: string,
   command: IdempotentMaterialCommand
-): EarlierRequest | undefined {
+): EarlierRequest {
   const db: MaterialReadDb = { workspaceId, tx };
   const { responseId } = describeMaterialCommandReceipt(workspaceId, command);
   switch (command.mode) {
     case 'create': {
       const material = findMaterial(db, responseId);
-      if (!material) return undefined;
+      if (!material) return 'never-happened';
       const { title, kind, sensitivity } = command.input;
       return compareWithEarlier(
         responseId,
@@ -786,7 +786,7 @@ function findEarlierMaterialCommand(
     }
     case 'save': {
       const revision = findRevision(db, command.input.materialId, responseId);
-      if (!revision) return undefined;
+      if (!revision) return 'never-happened';
       const { expectedRevisionId, contentDigest } = command.input;
       return compareWithEarlier(
         responseId,
@@ -812,15 +812,15 @@ function findEarlierMaterialCommand(
       );
       return earlier
         ? compareWithEarlier(responseId, earlier.resource, change.resource)
-        : undefined;
+        : 'never-happened';
     }
     case 'range-judgement':
     case 'range-correct': {
       const { target } = command.input;
-      if (target.kind !== 'material-range') return undefined;
+      if (target.kind !== 'material-range') return 'never-happened';
       try {
         const earlier = readMaterialJudgement(db, target, command.receipt.requestId);
-        if (!earlier) return undefined;
+        if (!earlier) return 'never-happened';
         // A correction keeps its result, not the text that the person sent.
         if (command.mode === 'range-correct') return 'key-used';
         const asked = ({ kind, choice, note, extensions, actor }: typeof command.input) => ({

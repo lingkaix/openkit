@@ -77,7 +77,9 @@ import {
   defineOwnerStorageOperations,
   executeRegisteredStorageRead,
   executeRegisteredStorageWrite,
+  onlyReceiptTells,
   prepareRegisteredStorageRequest,
+  type StoredIdempotencyReceipt,
   serializeStorageError,
 } from './storage/core-write-operation-table.js';
 import { coreDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
@@ -3794,7 +3796,11 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             responseId: p.workspaceId,
           }),
           authorizeReplay: () => ({ allowed: true, grant: 'ok' }),
-          checkPriorEffectOnMiss: () => undefined,
+          checkPriorEffectOnMiss: (
+            _tx: unknown,
+            _input: unknown,
+            expired: StoredIdempotencyReceipt | null
+          ) => onlyReceiptTells(expired),
         },
         handler: (ctx, input) => {
           ctx.tx.run(
@@ -4185,7 +4191,11 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             responseId: p.gateId,
           }),
           authorizeReplay: () => ({ allowed: true, grant: 'ok' }),
-          checkPriorEffectOnMiss: () => undefined,
+          checkPriorEffectOnMiss: (
+            _tx: unknown,
+            _input: unknown,
+            expired: StoredIdempotencyReceipt | null
+          ) => onlyReceiptTells(expired),
         },
         handler: (ctx, input) => {
           runLifecycleTransition(ctx.tx, {

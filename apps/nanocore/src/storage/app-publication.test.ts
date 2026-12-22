@@ -1,5 +1,10 @@
 import { expect, it } from 'vitest';
-import { ANSWERS_NO_RECORD, defineOwnerStorageOperations } from './core-write-operation-table.js';
+import {
+  ANSWERS_NO_RECORD,
+  defineOwnerStorageOperations,
+  onlyReceiptTells,
+  type StoredIdempotencyReceipt,
+} from './core-write-operation-table.js';
 
 const base = {
   op: 'test.create-app',
@@ -27,7 +32,11 @@ it('registration refuses app creation on reads, writes without receipts and othe
       mode: 'required' as const,
       commandName: base.op,
       authorizeReplay: base.authorize,
-      checkPriorEffectOnMiss: () => {},
+      checkPriorEffectOnMiss: (
+        _tx: unknown,
+        _input: unknown,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
       keyFromInput: () => ({
         requestId: 'id',
         scope: {},

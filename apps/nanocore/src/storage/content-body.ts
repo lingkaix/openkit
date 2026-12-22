@@ -17,6 +17,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import { resolveDataRootPath } from './fs-layout.js';
 import { StoredWorkOwnerV1Schema } from './retained-work-metadata-v1.js';
 
@@ -147,15 +148,23 @@ export function storeContentBody(
   };
 }
 
-/** Reads one private staged file and proves that it holds the bytes that its transfer described. */
+/**
+ * Reads one file that a record or a transfer describes, and proves that it holds exactly those bytes.
+ *
+ * Whether a file was ever made is told by the record that names it. A file that a record names and
+ * that is missing or different is damage, so it never reads as empty.
+ */
 export function readVerifiedFile(
   path: string,
   { contentDigest, byteLength }: { readonly contentDigest: string; readonly byteLength: number }
 ): Buffer {
-  const { size } = lstatSync(path);
-  const bytes = size === byteLength ? readFileSync(path) : null;
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  const bytes = stat?.isFile() && stat.size === byteLength ? readFileSync(path) : null;
   if (!bytes || `sha256:${sha256Hex(bytes)}` !== contentDigest)
-    throw new Error('A staged file does not match its description.');
+    throw new StorageOperationRefusalError('recovery_required', {
+      check: 'described-file',
+      stage: 'load',
+    });
   return bytes;
 }
 

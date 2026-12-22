@@ -478,7 +478,7 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
           ({ requestId, actor }) =>
             requestId === input.requestId && actor.id === deciderOf(input.actor).id
         );
-        if (!review || !earlier) return;
+        if (!review || !earlier) return 'never-happened';
         const { contentDigest, reason } = input;
         return compareWithEarlier(
           review.reviewId,
@@ -554,7 +554,7 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
           review.decisionRequestId !== input.requestId ||
           review.decisionActorId !== deciderOf(input.actor).id
         )
-          return;
+          return 'never-happened';
         const { decision, feedback, rangeFeedback } = review;
         return compareWithEarlier(
           review.reviewId,

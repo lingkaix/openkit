@@ -508,6 +508,8 @@ function write<K extends GoalCommand>(operation: K) {
         )
           // The commit proves the command. Nothing keeps every field that it asked for.
           return 'key-used';
+
+        return 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: Change) => {

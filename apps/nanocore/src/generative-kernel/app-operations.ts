@@ -228,7 +228,7 @@ function earlierCommand(tx: StorageReadTx, action: string, requestId: string) {
     requestId
   )
     ? 'key-used'
-    : undefined;
+    : 'never-happened';
 }
 function inventory(dataRoot: string, workspaceId: string) {
   const root = lightAppsRoot(dataRoot, workspaceId);

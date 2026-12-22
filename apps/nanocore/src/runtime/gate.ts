@@ -1052,14 +1052,14 @@ function findEarlierDecision(
   requestId: string,
   earlier: (row: StoredGateRow) => unknown,
   now: unknown
-): EarlierRequest | undefined {
+): EarlierRequest {
   const commit = tx.get(
     `SELECT 1 FROM lifecycle_original_commits
      WHERE object_name = 'Gate' AND original_key IN (?, ?)`,
     `gate:G_1:${gateId}:${requestId}`,
     `gate:G_2:${gateId}:${requestId}`
   );
-  if (!commit) return undefined;
+  if (!commit) return 'never-happened';
   const row = selectGateRow(tx, gateId);
   if (!row || row.state === 'pending')
     throw new StorageOperationRefusalError('recovery_required', {

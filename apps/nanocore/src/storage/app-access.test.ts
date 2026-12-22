@@ -96,7 +96,8 @@ const registry = createStorageOperationRegistry([
           responseId: requestId,
         }),
         authorizeReplay: probe.authorize,
-        checkPriorEffectOnMiss: () => {},
+        // Another note is harmless, so a late request is a new one.
+        checkPriorEffectOnMiss: () => 'never-happened' as const,
       },
       handler: (ctx) => {
         ctx.tx.run('INSERT INTO notes VALUES (NULL)');
