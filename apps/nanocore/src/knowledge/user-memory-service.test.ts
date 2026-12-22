@@ -288,6 +288,9 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
         policyVersionId: 'test',
       }),
       checkCommandIntent: checkMemoryForgetCommandIntent({ dataRoot, runtimeConfig }),
+      capturedCall: async () => {
+        throw new Error('A person asked for this command, so no Agent has a call to run.');
+      },
     });
     await pendingOps['approval.respond'](
       {

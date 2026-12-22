@@ -445,6 +445,8 @@ function createPublicGateFixture(
     checkCommandIntent: createCommandIntentCheck({
       'workspace.resource-access-change': async () => {},
     }),
+    // The owner of the Tool runs the call; its own cases prove that it does.
+    capturedCall: async () => ({ disposition: 'approved-executed', reason: null, result: null }),
   });
 
   type RouteVars = { Variables: { actor: Actor } };
@@ -639,9 +641,9 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     const decidedGate = await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER);
     expect(decidedGate?.state).toBe('resolved');
     expect(decidedGate?.resolution).toBe('granted');
-    expect(decidedGate?.claim).toBe('claimed');
+    expect(decidedGate?.claim).toBe('finished');
     expect(decidedGate?.executionCallId).toBe(executionCallIdForGate(approvalId));
-    expect(decidedGate?.disposition).toBeNull();
+    expect(decidedGate?.disposition).toBe('approved-executed');
 
     const resumedTurn = readPersistedParentTurn(
       fixture.dbPath,
