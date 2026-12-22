@@ -1,4 +1,5 @@
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
+import { searchWorkspaceName } from '../workspace/workspace-search.js';
 import { recoverWorkspaceLifecyclesOffMain } from '../workspace-lifecycle-service.js';
 import { createWorkspaceOperations, registerWorkspaceRoutes } from '../workspace-operations.js';
 import { ensurePersonalWorkspace, recoverRestoringWorkspaces } from '../workspace-provisioning.js';
@@ -12,6 +13,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
   return {
     owner: 'Workspace',
+    search: searchWorkspaceName(dataRoot),
     readers: {
       personalWorkspace: (userId) =>
         ensurePersonalWorkspace(dataRoot, userId, { publishWorkspaceConfiguration }),

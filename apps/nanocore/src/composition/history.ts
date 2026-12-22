@@ -8,6 +8,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { artifactReviewAttention, pendingRequestAttention } from '../history-attention.js';
+import { searchHistory } from '../history-search.js';
 import { publicOperationActor } from '../operation-contract.js';
 import {
   createCommandIntentCheck,
@@ -96,6 +97,7 @@ export function createHistoryModule(
       }),
     },
     attention,
+    search: searchHistory(dataRoot),
     routes: (app) => {
       registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
       registerTurnEventRoutes({ app, owner: admission, mayReadReference });

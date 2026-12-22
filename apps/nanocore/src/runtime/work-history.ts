@@ -64,7 +64,8 @@ export function historyTarget(
 
 const operations = historyReadOperations.ops;
 
-async function reader(scope: HistoryScope) {
+/** Connects one caller to the database of an owner's History, for reads. */
+export async function connectHistory(scope: HistoryScope) {
   const target = await historyTarget(scope, 'read');
   const client = getCoreStorageClient(scope.dataRoot);
   const request = { owner: scope.owner, caller: scope.caller };
@@ -73,7 +74,7 @@ async function reader(scope: HistoryScope) {
 
 /** Reads one Thread. Throws `StoreRecordNotFoundError` when it is missing or not visible. */
 export async function getThread(scope: HistoryScope, threadId: string): Promise<Thread> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const thread = await client.read(target, operations.threadGet, { ...request, threadId }, options);
   if (!thread) throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`);
   return thread;
@@ -84,7 +85,7 @@ export async function getThreadAudience(
   scope: HistoryScope,
   threadId: string
 ): Promise<ThreadAudience | null> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   return client.read(target, operations.threadAudience, { ...request, threadId }, options);
 }
 
@@ -93,14 +94,14 @@ export async function listThreadFamilyAudiences(
   scope: HistoryScope,
   threadIds: readonly string[]
 ): Promise<readonly ThreadAudience[]> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const input = { ...request, threadIds };
   return client.read(target, operations.threadFamilyAudiences, input, options);
 }
 
 /** Lists the Threads that the caller may see. */
 export async function listThreads(scope: HistoryScope): Promise<Thread[]> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const threads: Thread[] = [];
   let after: string | null = '';
   while (after !== null) {
@@ -133,7 +134,7 @@ export async function readTurnStarts(
   turnIds: readonly string[]
 ): Promise<ReadonlyMap<string, TurnStart>> {
   if (turnIds.length === 0) return new Map();
-  const { target, client, request, options } = await reader(scope);
+  const { target, client, request, options } = await connectHistory(scope);
   const starts = await client.read(target, operations.turnStarts, { ...request, turnIds }, options);
   return new Map(starts.map((start) => [start.turnId, start]));
 }
@@ -151,7 +152,7 @@ async function readTurn(
   turnId: string,
   withItems: boolean
 ): Promise<TurnRead> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const read = await client.read(
     target,
     operations.turnGet,
@@ -167,7 +168,7 @@ export async function getActiveTurn(
   scope: HistoryScope,
   threadId: string
 ): Promise<TurnMetadata | null> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   return client.read(target, operations.activeTurn, { ...request, threadId }, options);
 }
 
@@ -176,7 +177,7 @@ export async function listThreadTurnMetadata(
   scope: HistoryScope,
   threadId: string
 ): Promise<TurnMetadata[]> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const turns: TurnMetadata[] = [];
   let after: number | null = 0;
   while (after !== null) {
@@ -222,7 +223,7 @@ async function collectItems(
   for (;;) {
     for (const entry of page.items) items.push(await loadItem(scope, entry));
     if (page.next === null) return items;
-    const { client, target, request, options } = await reader(scope);
+    const { client, target, request, options } = await connectHistory(scope);
     const next = await client.read(
       target,
       operations.itemList,
@@ -236,7 +237,7 @@ async function collectItems(
 
 /** Reads the current revision of one Item. */
 export async function getItem(scope: HistoryScope, itemId: string): Promise<Item> {
-  const { client, target, request, options } = await reader(scope);
+  const { client, target, request, options } = await connectHistory(scope);
   const entry = await client.read(target, operations.itemGet, { ...request, itemId }, options);
   if (!entry) throw new StoreRecordNotFoundError(`Item not found: ${itemId}`);
   return loadItem(scope, entry);
@@ -267,7 +268,7 @@ export async function getTurnEvents(
     readonly withoutTurnItems?: boolean | undefined;
   } = {}
 ): Promise<RetainedTurnEvent[]> {
-  const read = await reader(scope);
+  const read = await connectHistory(scope);
   const events: RetainedTurnEvent[] = [];
   let after: number | null = options.after ?? 0;
   let last: number | null = options.last ?? null;
@@ -295,7 +296,8 @@ export async function getTurnEvents(
   return events;
 }
 
-async function loadItem(scope: HistoryScope, entry: HistoryEntry<Item>): Promise<Item> {
+/** Reads the body of an Item from its file, when the row does not hold it. */
+export async function loadItem(scope: HistoryScope, entry: HistoryEntry<Item>): Promise<Item> {
   return 'value' in entry
     ? entry.value
     : decodeItemBody(scope.owner, await readEntryFile(scope, entry.file), entry.file);

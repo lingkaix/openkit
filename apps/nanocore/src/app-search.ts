@@ -1,0 +1,44 @@
+import type { APP_SEARCH_OPERATION_DEFINITIONS, AppSearchResult } from '@openkit/app-api-schemas';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
+import { OperationError } from './operation-error.js';
+
+/** What a person looks for in one Workspace. */
+export interface SearchRequest {
+  readonly workspaceId: string;
+  /** The words in lower case. They are never empty. */
+  readonly query: string;
+  readonly context: AdmittedOperationContext;
+}
+
+/** Finds matches in the records of one owner. It returns only what this caller may read. */
+export type SearchSource = (request: SearchRequest) => Promise<readonly AppSearchResult[]>;
+
+/** Searches every Workspace that the caller may read, one after the other. */
+export function createAppSearchOperation(
+  sources: readonly SearchSource[]
+): FamilyImplementations<typeof APP_SEARCH_OPERATION_DEFINITIONS> {
+  return {
+    'app.search': async (input, context) => {
+      const query = input.query.trim().toLowerCase();
+      if (!query) return { items: [] };
+      if (context.scope.kind !== 'authorized-workspace-set')
+        throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+      const items: AppSearchResult[] = [];
+      for (const workspaceId of context.scope.workspaceIds) {
+        try {
+          const found = await Promise.all(
+            sources.map((search) => search({ workspaceId, query, context }))
+          );
+          items.push(...found.flat());
+        } catch (error) {
+          context.signal?.throwIfAborted();
+          // A damaged Workspace does not hide what the healthy ones hold (A-FLT-62).
+          logRedactedErrorCause('workspace_search_failed', error);
+        }
+      }
+      await context.recheckAdmission?.();
+      return { items };
+    },
+  };
+}

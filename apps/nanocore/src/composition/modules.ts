@@ -59,7 +59,8 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     ...owners,
     createEntryModule(
       services,
-      owners.flatMap(({ attention }) => attention ?? [])
+      owners.flatMap(({ attention }) => attention ?? []),
+      owners.flatMap(({ search }) => search ?? [])
     ),
   ];
 }

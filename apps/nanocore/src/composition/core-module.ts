@@ -1,5 +1,6 @@
 import type { BootReadinessSnapshot, JsonOperationId } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
+import type { SearchSource } from '../app-search.js';
 import type { AttentionSource } from '../attention.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreMode } from '../config/mode.js';
@@ -80,6 +81,8 @@ export interface CoreModule {
   readonly commandIntentChecks?: Readonly<Record<string, CommandIntentCheck>>;
   /** Reads what waits for a person in the records of this owner. */
   readonly attention?: AttentionSource;
+  /** Finds what a person looks for in the records of this owner. */
+  readonly search?: SearchSource;
   /** Handles the operations whose request body is a stream of files. */
   readonly fileBodies?: Partial<Record<JsonOperationId, FileBodyHandler>>;
   /**
