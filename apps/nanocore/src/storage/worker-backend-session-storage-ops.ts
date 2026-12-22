@@ -1014,7 +1014,7 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
         readonly environmentPackageSnapshotId: string | null;
       }>(
         `SELECT
-           p.launch_id AS id,
+           p.original_launch_ref AS id,
            p.agent_id AS agentId,
            p.thread_id AS threadId,
            p.turn_id AS turnId,
@@ -1023,22 +1023,22 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
            p.turn_occupied AS occupied,
            w.package_snapshot_id AS environmentPackageSnapshotId,
            coalesce(h.updated_at, w.updated_at, c.committed_at) AS updatedAt
-         FROM participant_launches p
+         FROM sandbox_participants p
          LEFT JOIN worker_backend_sessions w
            ON w.attempt_id = p.run_occurrence_id
-          AND w.launch_id = p.launch_id
+          AND w.launch_id = p.original_launch_ref
           AND w.workspace_id = p.workspace_id
           AND w.thread_id = p.thread_id
           AND w.turn_id = p.turn_id
          LEFT JOIN harness_handles h
            ON h.harness_handle_id = p.harness_handle_id
-          AND h.launch_id = p.launch_id
+          AND h.launch_id = p.original_launch_ref
          LEFT JOIN lifecycle_original_commits c
-           ON c.original_key = 'participant-join:' || p.original_launch_ref
+           ON c.original_key = 'sp-join:' || p.sandbox_incarnation || ':' || p.participant_id
          WHERE p.workspace_id = ?
            AND p.db_generation = ?
            AND p.state IN ('claimed', 'closing')
-         ORDER BY p.thread_id ASC, p.launch_id ASC`,
+         ORDER BY p.thread_id ASC, p.original_launch_ref ASC`,
         p.workspaceId,
         p.generation
       );

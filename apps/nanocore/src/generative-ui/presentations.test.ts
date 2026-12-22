@@ -196,3 +196,22 @@ it('A-STO-12: failure after the Items are written rolls back both Items, publica
       .get(next.requestId)
   ).toBeUndefined();
 });
+
+it('A-GEN-25: the person that the Turn works for publishes on it, and no other member does', async () => {
+  const as = (id: string) => ({
+    kind: 'user' as const,
+    actor: { kind: 'user' as const, id },
+    actorRef: { kind: 'user' as const, id },
+    caller: { ...caller, userId: id },
+    scope: context.scope,
+    requestId: input.requestId,
+    bindings: {},
+  });
+  const publish = operations['generative-ui.publish'] as (
+    request: typeof input,
+    who: ReturnType<typeof as>
+  ) => Promise<unknown>;
+  await expect(publish(input, as(otherMember))).rejects.toMatchObject({ code: 'forbidden' });
+  expect(await listThreadItems(history(), input.threadId)).toEqual([]);
+  await expect(publish(input, as(userId))).resolves.toMatchObject({ publication: 'published' });
+});

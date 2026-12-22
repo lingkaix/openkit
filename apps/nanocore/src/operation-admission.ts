@@ -377,9 +377,14 @@ async function resolveWorkspace(
     }
     case 'authorized-workspace-set':
       return entry.kind === 'coordinator' ? { workspaceId: entry.workspaceId } : {};
-    default:
+    default: {
       // User and server operations can still name the Workspace that they change.
-      return typeof input.workspaceId === 'string' ? { workspaceId: input.workspaceId } : {};
+      const { workspaceId } = { ...(input.catalogScope as object | undefined), ...input } as Record<
+        string,
+        unknown
+      >;
+      return typeof workspaceId === 'string' ? { workspaceId } : {};
+    }
   }
 }
 

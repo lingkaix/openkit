@@ -14,7 +14,11 @@ import {
   WorkspaceMaterializationRecordReaderSchema,
   WorkspaceMaterializationRecordSchema,
 } from '@openkit/protocol/retained';
-import { StoredRuntimeEvidenceV1Schema } from '../runtime/runtime-evidence-v1.js';
+import {
+  type RuntimeEvidenceRow,
+  runtimeEvidenceFromRow,
+  StoredRuntimeEvidenceV1Schema,
+} from '../runtime/runtime-evidence-v1.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 
 const HANDOFF_REFUSAL_PREFIXES = {
@@ -304,46 +308,6 @@ export function updateBackendWorkspaceHandleCleanupStatus(
   return resolved.map(({ handle }) => handle);
 }
 
-interface MaterializationRuntimeEvidenceRow {
-  readonly schemaVersion: unknown;
-  readonly runtime_evidence_id: string;
-  readonly workspace_id: string;
-  readonly thread_id: string | null;
-  readonly turn_id: string | null;
-  readonly goal_id: string | null;
-  readonly task_id: string | null;
-  readonly launch_id: string | null;
-  readonly backend_type: string | null;
-  readonly backend_version: string | null;
-  readonly placement: RuntimeEvidenceRecord['placement'];
-  readonly phase: RuntimeEvidenceRecord['phase'];
-  readonly summary: string;
-  readonly policy_digest: string | null;
-  readonly worker_image: string | null;
-  readonly sandbox_summary: string | null;
-  readonly capability_summary: string | null;
-  readonly upload_manifest_json: string;
-  readonly download_manifest_json: string;
-  readonly transcript_summary: string | null;
-  readonly workspace_change_summary: string | null;
-  readonly control_summary: string | null;
-  readonly outcome: RuntimeEvidenceRecord['outcome'];
-  readonly exit_code: number | null;
-  readonly signal: string | null;
-  readonly stop_reason: string | null;
-  readonly error_code: string | null;
-  readonly error_message: string | null;
-  readonly redacted_stdout_summary: string | null;
-  readonly redacted_stderr_summary: string | null;
-  readonly evidence_bundle_ids_json: string;
-  readonly content_digests_json: string;
-  readonly required_features_json: string;
-  readonly created_at: string;
-  readonly started_at: string | null;
-  readonly completed_at: string | null;
-  readonly collected_at: string | null;
-}
-
 function recordMaterializationRuntimeEvidence(
   tx: StorageWriteTx,
   record: WorkspaceMaterializationRecord
@@ -393,50 +357,12 @@ function recordMaterializationRuntimeEvidence(
       collectedAt: record.createdAt,
     })
   );
-  const existingRow = tx.get<MaterializationRuntimeEvidenceRow>(
+  const existingRow = tx.get<RuntimeEvidenceRow>(
     'SELECT schema_version AS schemaVersion, * FROM runtime_evidence WHERE runtime_evidence_id = ?',
     runtimeEvidence.id
   );
   if (existingRow) {
-    readRetainedV1(existingRow, () => undefined);
-    const existing = StoredRuntimeEvidenceV1Schema.parse({
-      id: existingRow.runtime_evidence_id,
-      workspaceId: existingRow.workspace_id,
-      threadId: existingRow.thread_id,
-      turnId: existingRow.turn_id,
-      goalId: existingRow.goal_id,
-      taskId: existingRow.task_id,
-      launchId: existingRow.launch_id,
-      backendType: existingRow.backend_type,
-      backendVersion: existingRow.backend_version,
-      placement: existingRow.placement,
-      phase: existingRow.phase,
-      summary: existingRow.summary,
-      policyDigest: existingRow.policy_digest,
-      workerImage: existingRow.worker_image,
-      sandboxSummary: existingRow.sandbox_summary,
-      capabilitySummary: existingRow.capability_summary,
-      uploadManifest: JSON.parse(existingRow.upload_manifest_json) as unknown,
-      downloadManifest: JSON.parse(existingRow.download_manifest_json) as unknown,
-      transcriptSummary: existingRow.transcript_summary,
-      workspaceChangeSummary: existingRow.workspace_change_summary,
-      controlSummary: existingRow.control_summary,
-      outcome: existingRow.outcome,
-      exitCode: existingRow.exit_code,
-      signal: existingRow.signal,
-      stopReason: existingRow.stop_reason,
-      errorCode: existingRow.error_code,
-      errorMessage: existingRow.error_message,
-      redactedStdoutSummary: existingRow.redacted_stdout_summary,
-      redactedStderrSummary: existingRow.redacted_stderr_summary,
-      evidenceBundleIds: JSON.parse(existingRow.evidence_bundle_ids_json) as unknown,
-      contentDigests: JSON.parse(existingRow.content_digests_json) as unknown,
-      requiredFeatures: JSON.parse(existingRow.required_features_json) as unknown,
-      createdAt: existingRow.created_at,
-      startedAt: existingRow.started_at,
-      completedAt: existingRow.completed_at,
-      collectedAt: existingRow.collected_at,
-    });
+    const existing = runtimeEvidenceFromRow(existingRow);
     if (JSON.stringify(existing) !== JSON.stringify(runtimeEvidence)) {
       throw new Error(`Runtime evidence replay conflict: ${runtimeEvidence.id}`);
     }

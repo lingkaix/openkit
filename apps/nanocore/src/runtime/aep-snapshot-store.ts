@@ -286,6 +286,21 @@ export async function recordAgentEnvironmentPackageSnapshotOffMain(
   return readSnapshotFile(scope.workspaceId, path, record.launchId, record.snapshotId, signal);
 }
 
+/** Reads the snapshot of one launch, or answers null when that launch has none with this id. */
+export async function findAgentEnvironmentPackageSnapshotOffMain(
+  scope: { readonly workspaceId: string; readonly databasePath: string },
+  { launchId, snapshotId }: { readonly launchId: string; readonly snapshotId: string },
+  signal?: AbortSignal
+): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
+  assertSafeWorkspacePathSegment(launchId, 'launch ID');
+  assertSafeWorkspacePathSegment(snapshotId, 'snapshot id');
+  const root = launchesRootAtDatabasePath(scope.databasePath);
+  const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
+  if (!(await lstatOrNull(path))) return null;
+  await ensureCanonicalParents(root, launchId, false);
+  return readSnapshotFile(scope.workspaceId, path, launchId, snapshotId, signal);
+}
+
 /** Lists redacted AEP snapshots asynchronously from the selected Workspace tree in stable order. */
 export async function listExportableAgentEnvironmentPackageSnapshotsOffMain(
   scope: { readonly workspaceId: string; readonly databasePath: string },

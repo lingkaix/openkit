@@ -241,6 +241,14 @@ function ids({ input }: Publication) {
     answerId: deriveEntityId('it', [...key, 'answer-source']),
   };
 }
+/** The person that a Turn works for may publish on it, and of all agents only the one that it runs. */
+function maySend({ actor, agentId }: Publication['sender'], turnAgentId: string | null): boolean {
+  return (
+    actor.kind === 'user' ||
+    (actor.kind === 'agent' && [actor.id, agentId].every((id) => id === turnAgentId))
+  );
+}
+
 function admit(ctx: StorageReadContext, request: Publication) {
   const { input, caller } = request;
   const decision = authorizeWorkspaceCaller(ctx, input.workspaceId, caller);
@@ -255,9 +263,7 @@ function admit(ctx: StorageReadContext, request: Publication) {
     caller.kind !== 'user' ||
     responsibleUserIdForActor(turn.turn.triggerActor) !== caller.userId ||
     turn.turn.threadId !== input.threadId ||
-    request.sender.actor.kind !== 'agent' ||
-    request.sender.actor.id !== turn.turn.agentId ||
-    request.sender.agentId !== turn.turn.agentId
+    !maySend(request.sender, turn.turn.agentId)
   )
     throw new StorageOperationRefusalError('forbidden');
   return { allowed: true as const, grant: turn };
@@ -276,8 +282,7 @@ function publish(
   if (
     thread.status !== 'active' ||
     turn.state !== 'Running' ||
-    sender.threadId !== threadId ||
-    sender.turnId !== turnId
+    (sender.actor.kind === 'agent' && (sender.threadId !== threadId || sender.turnId !== turnId))
   )
     throw new StorageOperationRefusalError('forbidden');
   const now = ctx.now;

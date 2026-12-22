@@ -1,4 +1,10 @@
-import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  LaunchIdSchema,
+  readRetainedV1,
+  ThreadIdSchema,
+  TurnIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Product-safe file manifest summary attached to runtime evidence. */
@@ -63,3 +69,90 @@ export const StoredRuntimeEvidenceV1Schema = z
     collectedAt: z.string().datetime().nullable(),
   })
   .strip();
+
+/** One record of what a Worker environment did, as readers get it. */
+export type RuntimeEvidence = z.output<typeof StoredRuntimeEvidenceV1Schema>;
+
+/** One stored record, with its columns as they are. */
+export interface RuntimeEvidenceRow {
+  readonly schemaVersion: unknown;
+  readonly runtime_evidence_id: string;
+  readonly workspace_id: string;
+  readonly thread_id: string | null;
+  readonly turn_id: string | null;
+  readonly goal_id: string | null;
+  readonly task_id: string | null;
+  readonly launch_id: string | null;
+  readonly backend_type: string | null;
+  readonly backend_version: string | null;
+  readonly placement: string;
+  readonly phase: string;
+  readonly summary: string;
+  readonly policy_digest: string | null;
+  readonly worker_image: string | null;
+  readonly sandbox_summary: string | null;
+  readonly capability_summary: string | null;
+  readonly upload_manifest_json: string;
+  readonly download_manifest_json: string;
+  readonly transcript_summary: string | null;
+  readonly workspace_change_summary: string | null;
+  readonly control_summary: string | null;
+  readonly outcome: string;
+  readonly exit_code: number | null;
+  readonly signal: string | null;
+  readonly stop_reason: string | null;
+  readonly error_code: string | null;
+  readonly error_message: string | null;
+  readonly redacted_stdout_summary: string | null;
+  readonly redacted_stderr_summary: string | null;
+  readonly evidence_bundle_ids_json: string;
+  readonly content_digests_json: string;
+  readonly required_features_json: string;
+  readonly created_at: string;
+  readonly started_at: string | null;
+  readonly completed_at: string | null;
+  readonly collected_at: string | null;
+}
+
+/** Decodes one stored record. */
+export function runtimeEvidenceFromRow(row: RuntimeEvidenceRow): RuntimeEvidence {
+  readRetainedV1(row, () => undefined);
+  return StoredRuntimeEvidenceV1Schema.parse({
+    id: row.runtime_evidence_id,
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    goalId: row.goal_id,
+    taskId: row.task_id,
+    launchId: row.launch_id,
+    backendType: row.backend_type,
+    backendVersion: row.backend_version,
+    placement: row.placement,
+    phase: row.phase,
+    summary: row.summary,
+    policyDigest: row.policy_digest,
+    workerImage: row.worker_image,
+    sandboxSummary: row.sandbox_summary,
+    capabilitySummary: row.capability_summary,
+    uploadManifest: JSON.parse(row.upload_manifest_json) as unknown,
+    downloadManifest: JSON.parse(row.download_manifest_json) as unknown,
+    transcriptSummary: row.transcript_summary,
+    workspaceChangeSummary: row.workspace_change_summary,
+    controlSummary: row.control_summary,
+    outcome: row.outcome,
+    exitCode: row.exit_code,
+    signal: row.signal,
+    stopReason: row.stop_reason,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    redactedStdoutSummary: row.redacted_stdout_summary,
+    redactedStderrSummary: row.redacted_stderr_summary,
+    evidenceBundleIds: JSON.parse(row.evidence_bundle_ids_json) as unknown,
+    contentDigests: JSON.parse(row.content_digests_json) as unknown,
+    requiredFeatures: JSON.parse(row.required_features_json) as unknown,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    collectedAt: row.collected_at,
+  });
+}

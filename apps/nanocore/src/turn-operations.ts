@@ -7,7 +7,7 @@ import type {
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
-import { listEvidenceBundles } from './runtime/evidence-bundle-reads.js';
+import { listEvidenceBundles, listRuntimeEvidence } from './runtime/evidence-bundle-reads.js';
 import { submitTurnFeedback } from './runtime/feedback.js';
 import { getTurn, type WorkspaceHistoryScope, workspaceHistory } from './runtime/work-history.js';
 import { projectProductTurn } from './turn-error-presentation.js';
@@ -27,7 +27,7 @@ type TurnFamily = Pick<
   FamilyImplementations<
     typeof TURN_OPERATION_DEFINITIONS & typeof GOVERNANCE_OPERATION_DEFINITIONS
   >,
-  'turn.read' | 'turn.feedback' | 'evidence.bundle-list'
+  'turn.read' | 'turn.feedback' | 'evidence.bundle-list' | 'evidence.runtime-list'
 >;
 
 /** Reports a missing record and one that this caller may not see in the same way. */
@@ -74,6 +74,10 @@ export function createTurnOperations(
     'evidence.bundle-list': async ({ workspaceId }, context) => ({
       workspaceId,
       evidenceBundles: await listEvidenceBundles(historyOf(workspaceId, context)),
+    }),
+    'evidence.runtime-list': async ({ workspaceId }, context) => ({
+      workspaceId,
+      runtimeEvidence: await listRuntimeEvidence(historyOf(workspaceId, context)),
     }),
   };
 }
