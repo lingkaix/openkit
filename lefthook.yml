@@ -7,3 +7,8 @@ commit-msg:
   commands:
     conventional-commits:
       run: pnpm run commitmsg:check -- {1}
+
+pre-push:
+  commands:
+    storage-path:
+      run: node scripts/check-storage-path.mjs

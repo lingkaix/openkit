@@ -1,0 +1,918 @@
+{
+  "action-center.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "administration/mcp-discovery-preview.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "administration/server-mcp-operations.ts": {
+    "retired-path": 1
+  },
+  "administrator-cleanup-operations.ts": {
+    "native-database": 9,
+    "transaction": 1
+  },
+  "agents/setup-ledger-records.ts": {
+    "native-database": 3
+  },
+  "agents/workspace-workers.ts": {
+    "native-database": 3
+  },
+  "app-dashboard.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "app-update/app-update-operations.ts": {
+    "retired-path": 1
+  },
+  "app-update/preflight.ts": {
+    "retired-path": 1
+  },
+  "app.ts": {
+    "native-database": 9,
+    "retired-path": 2
+  },
+  "artifact-catalog.ts": {
+    "native-database": 1
+  },
+  "artifact-file-routes.ts": {
+    "native-database": 2
+  },
+  "artifact-operations.ts": {
+    "native-database": 7
+  },
+  "artifact-reviews.ts": {
+    "native-database": 25,
+    "transaction": 3,
+    "retired-path": 1
+  },
+  "auth/access-token-lifecycle-native.ts": {
+    "native-database": 1
+  },
+  "auth/access-token-store.ts": {
+    "native-database": 15,
+    "transaction": 1
+  },
+  "auth/admin-recovery-native.ts": {
+    "native-database": 4
+  },
+  "auth/admin-recovery.ts": {
+    "native-database": 4
+  },
+  "auth/better-auth-native.ts": {
+    "native-database": 3
+  },
+  "auth/bootstrap-ensure-native.ts": {
+    "native-database": 4
+  },
+  "auth/bootstrap-token.ts": {
+    "native-database": 7
+  },
+  "auth/canonical-user-records.ts": {
+    "native-database": 3
+  },
+  "auth/identity-tx.ts": {
+    "native-database": 3
+  },
+  "auth/identity.ts": {
+    "native-database": 4
+  },
+  "auth/nanohost-operations.ts": {
+    "retired-path": 1
+  },
+  "auth/nanohost-transport-admission.ts": {
+    "retired-path": 2
+  },
+  "auth/nanohost-transport-helpers.ts": {
+    "retired-path": 2
+  },
+  "auth/nanohost-transport-lifecycle.ts": {
+    "retired-path": 2
+  },
+  "auth/nanohost-transport-session.ts": {
+    "retired-path": 1
+  },
+  "auth/nanohost-transport-token-store.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "auth/operation-authorizer.ts": {
+    "native-database": 6
+  },
+  "auth/user-disable-native.ts": {
+    "native-database": 6,
+    "receipt-write": 1
+  },
+  "auth/user-lifecycle.ts": {
+    "native-database": 4
+  },
+  "auth/workspace-membership-native.ts": {
+    "native-database": 13,
+    "transaction": 3,
+    "receipt-write": 3
+  },
+  "bootstrap/audit.ts": {
+    "retired-path": 1
+  },
+  "bootstrap/boot-workspace-walk.ts": {
+    "native-database": 1
+  },
+  "capability/usage-ledger.ts": {
+    "native-database": 11,
+    "transaction": 1,
+    "retired-path": 2
+  },
+  "catalog/catalog-operations.ts": {
+    "native-database": 9,
+    "retired-path": 1
+  },
+  "catalog/skill-management-commands.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "channel-services.ts": {
+    "native-database": 5
+  },
+  "channels/discord-publication-pending.ts": {
+    "native-database": 1
+  },
+  "composer-transcribe-operations.ts": {
+    "native-database": 1
+  },
+  "config/administration-configuration.ts": {
+    "retired-path": 1
+  },
+  "config/runtime-config.ts": {
+    "retired-path": 1
+  },
+  "config/worker-git-read-correction.ts": {
+    "native-database": 2
+  },
+  "context/worker-context-projection.ts": {
+    "native-database": 2
+  },
+  "context/worker-source-read.ts": {
+    "native-database": 1
+  },
+  "evaluation-candidates.ts": {
+    "native-database": 2,
+    "retired-path": 1
+  },
+  "evaluation-judgement-operations.ts": {
+    "native-database": 1
+  },
+  "evaluation-operations.ts": {
+    "native-database": 1
+  },
+  "evidence-bundles.ts": {
+    "native-database": 9
+  },
+  "generative-kernel/app-model.ts": {
+    "native-database": 3
+  },
+  "generative-kernel/commands.ts": {
+    "native-database": 15,
+    "transaction": 1,
+    "retired-path": 1
+  },
+  "generative-kernel/native-command-worker.ts": {
+    "native-database": 18
+  },
+  "generative-kernel/rollback-preparation.ts": {
+    "native-database": 3
+  },
+  "generative-kernel/snapshots.ts": {
+    "native-database": 7
+  },
+  "generative-operations.ts": {
+    "native-database": 3
+  },
+  "generative-ui/commands.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "generative-ui/native-publication.ts": {
+    "native-database": 11
+  },
+  "goal-operation-implementations.ts": {
+    "native-database": 2,
+    "retired-path": 1
+  },
+  "governance-operation-implementations.ts": {
+    "native-database": 3
+  },
+  "index.ts": {
+    "native-database": 4,
+    "retired-path": 1
+  },
+  "internal-agents/assistant-handoff-source.ts": {
+    "native-database": 5
+  },
+  "internal-agents/gateway-provider.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "knowledge-operations.ts": {
+    "native-database": 7,
+    "retired-path": 1
+  },
+  "knowledge/knowledge-agent-maintenance.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "knowledge/knowledge-agent-operations.ts": {
+    "native-database": 1
+  },
+  "knowledge/knowledge-agent.ts": {
+    "native-database": 1
+  },
+  "knowledge/knowledge-maintenance-command.ts": {
+    "native-database": 1
+  },
+  "knowledge/knowledge-meaning-reference.ts": {
+    "native-database": 1
+  },
+  "knowledge/memory-forget.ts": {
+    "native-database": 14
+  },
+  "knowledge/memory-maintenance.ts": {
+    "retired-path": 1
+  },
+  "knowledge/notebook-history.ts": {
+    "native-database": 3
+  },
+  "knowledge/notebook-proposal-preview.ts": {
+    "native-database": 1
+  },
+  "knowledge/notebook-publication.ts": {
+    "native-database": 4
+  },
+  "knowledge/notebook-workspace-owner.ts": {
+    "retired-path": 1
+  },
+  "knowledge/schema-application.ts": {
+    "native-database": 16,
+    "transaction": 1
+  },
+  "knowledge/schema-dependency-preview.ts": {
+    "native-database": 2
+  },
+  "knowledge/server-knowledge-maintenance.ts": {
+    "retired-path": 1
+  },
+  "knowledge/source-publication.ts": {
+    "native-database": 4
+  },
+  "knowledge/user-memory-agent-maintenance.ts": {
+    "native-database": 1
+  },
+  "knowledge/user-memory-schedule.ts": {
+    "retired-path": 1
+  },
+  "lib/native-product-reads.ts": {
+    "native-database": 10
+  },
+  "lib/simulator.ts": {
+    "native-database": 5,
+    "retired-path": 1
+  },
+  "light-app-definition-operations.ts": {
+    "native-database": 2,
+    "retired-path": 1
+  },
+  "llm/gateway-decision.ts": {
+    "native-database": 1
+  },
+  "llm/gateway-repair.ts": {
+    "retired-path": 1
+  },
+  "llm/gateway-routes.ts": {
+    "native-database": 4,
+    "retired-path": 1
+  },
+  "llm/kernel-repair-composition.ts": {
+    "retired-path": 1
+  },
+  "llm/model-capture.ts": {
+    "native-database": 1
+  },
+  "llm/provider-subscription-accounts.ts": {
+    "native-database": 4
+  },
+  "llm/system-prompt-digest.ts": {
+    "retired-path": 1
+  },
+  "llm/title-generation.ts": {
+    "native-database": 1
+  },
+  "material-range-corrections.ts": {
+    "native-database": 2
+  },
+  "memory-operations.ts": {
+    "native-database": 2,
+    "retired-path": 1
+  },
+  "mode-entry-routes.ts": {
+    "native-database": 48,
+    "retired-path": 1
+  },
+  "notifications/attention.ts": {
+    "native-database": 9,
+    "transaction": 3
+  },
+  "operation-composition.ts": {
+    "retired-path": 1
+  },
+  "operation-invocation.ts": {
+    "native-database": 1
+  },
+  "operation-json-routes.ts": {
+    "retired-path": 1
+  },
+  "operation-resolvers.ts": {
+    "native-database": 5,
+    "retired-path": 1
+  },
+  "policy/configuration.ts": {
+    "native-database": 1
+  },
+  "policy/goal-domains.ts": {
+    "native-database": 2
+  },
+  "policy/permission-decisions.ts": {
+    "native-database": 17,
+    "transaction": 2
+  },
+  "policy/resource-policy-operations.ts": {
+    "native-database": 4
+  },
+  "policy/resource-policy-requests.ts": {
+    "native-database": 2
+  },
+  "policy/test-support/e10-agent-fixture.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "remote-mcp-audit.ts": {
+    "retired-path": 1
+  },
+  "retrieval-knowledge-adapter.ts": {
+    "native-database": 5,
+    "retired-path": 1
+  },
+  "retrieval-sources.ts": {
+    "native-database": 1
+  },
+  "runtime/agent-environment.ts": {
+    "native-database": 7
+  },
+  "runtime/captured-pending-call.ts": {
+    "native-database": 10,
+    "retired-path": 1
+  },
+  "runtime/core-journal-owner.ts": {
+    "retired-path": 1
+  },
+  "runtime/core-journal-records.ts": {
+    "native-database": 10
+  },
+  "runtime/credential-helper-exchange.ts": {
+    "native-database": 1
+  },
+  "runtime/environment-operation-implementations.ts": {
+    "native-database": 1
+  },
+  "runtime/execution-attempt-records.ts": {
+    "native-database": 28,
+    "transaction": 11
+  },
+  "runtime/execution-attempts.ts": {
+    "retired-path": 1
+  },
+  "runtime/execution-journal.ts": {
+    "native-database": 55
+  },
+  "runtime/goal-coordinator.ts": {
+    "native-database": 12,
+    "retired-path": 1
+  },
+  "runtime/goal-owner.ts": {
+    "native-database": 61,
+    "transaction": 1,
+    "retired-path": 1
+  },
+  "runtime/goal-task-policy-context.ts": {
+    "native-database": 10
+  },
+  "runtime/harness-login-authority.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "runtime/harness-login-exchange.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "runtime/harness-login-selection.ts": {
+    "native-database": 8
+  },
+  "runtime/idle-cleanup-records.ts": {
+    "native-database": 3
+  },
+  "runtime/mcp-tool-schema-snapshots.ts": {
+    "native-database": 21,
+    "retired-path": 1
+  },
+  "runtime/nanohost-attempt-records.ts": {
+    "native-database": 4,
+    "transaction": 1
+  },
+  "runtime/nanohost-harness-records.ts": {
+    "native-database": 119,
+    "transaction": 1
+  },
+  "runtime/nanohost-harness.ts": {
+    "retired-path": 1
+  },
+  "runtime/nanohost-object-exchange.ts": {
+    "retired-path": 2
+  },
+  "runtime/nanohost-runtime-target-records.ts": {
+    "native-database": 2
+  },
+  "runtime/nanohost-session-dispatch.ts": {
+    "retired-path": 2
+  },
+  "runtime/native-environment.ts": {
+    "retired-path": 1
+  },
+  "runtime/native-resume-selection.ts": {
+    "native-database": 4
+  },
+  "runtime/openkit-work-mcp.ts": {
+    "native-database": 4
+  },
+  "runtime/orchestrator.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "runtime/pending-request-disclosure.ts": {
+    "native-database": 2
+  },
+  "runtime/product-turn-start.ts": {
+    "native-database": 3,
+    "transaction": 1,
+    "retired-path": 1
+  },
+  "runtime/runtime-evidence.ts": {
+    "native-database": 8
+  },
+  "runtime/scheduler-admission-operations.ts": {
+    "native-database": 4,
+    "retired-path": 1
+  },
+  "runtime/scheduler-dispatch-input.ts": {
+    "native-database": 6
+  },
+  "runtime/scheduler-dispatch-loop.ts": {
+    "native-database": 9,
+    "retired-path": 1
+  },
+  "runtime/scheduler-input-staging.ts": {
+    "retired-path": 1
+  },
+  "runtime/task-admission.ts": {
+    "native-database": 3
+  },
+  "runtime/task-terminal-fact.ts": {
+    "native-database": 7
+  },
+  "runtime/turn-executor-factory.ts": {
+    "native-database": 9,
+    "retired-path": 2
+  },
+  "runtime/turn-nanohost-target-read.ts": {
+    "retired-path": 2
+  },
+  "runtime/worker-backend-session-records.ts": {
+    "native-database": 26
+  },
+  "runtime/worker-backend-sessions.ts": {
+    "retired-path": 1
+  },
+  "runtime/worker-checkpoints.ts": {
+    "native-database": 11,
+    "retired-path": 1
+  },
+  "runtime/worker-control-final-receipt.ts": {
+    "native-database": 2
+  },
+  "runtime/worker-control-final-status.ts": {
+    "native-database": 2
+  },
+  "runtime/worker-control-records.ts": {
+    "native-database": 8,
+    "retired-path": 1
+  },
+  "runtime/worker-control-sequences.ts": {
+    "native-database": 9
+  },
+  "runtime/worker-governance-turn-executor.ts": {
+    "native-database": 26,
+    "retired-path": 1
+  },
+  "runtime/worker-mcp-decision.ts": {
+    "native-database": 1
+  },
+  "runtime/worker-mcp-gateway.ts": {
+    "native-database": 2,
+    "retired-path": 1
+  },
+  "runtime/worker-raw-output.ts": {
+    "native-database": 10,
+    "transaction": 4
+  },
+  "runtime/worker-runtime-provenance.ts": {
+    "native-database": 8,
+    "retired-path": 1
+  },
+  "runtime/worker-storage-binding-records.ts": {
+    "native-database": 30,
+    "transaction": 1
+  },
+  "runtime/worker-storage-bindings.ts": {
+    "retired-path": 1
+  },
+  "runtime/worker-transcript.ts": {
+    "native-database": 1
+  },
+  "runtime/worker-turn-failure.ts": {
+    "retired-path": 1
+  },
+  "runtime/worker-turn-journal.ts": {
+    "retired-path": 1
+  },
+  "runtime/worker-turn-loop.ts": {
+    "native-database": 6,
+    "retired-path": 1
+  },
+  "runtime/workspace-apply-plans.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-backend-handoff.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-baseline-publication.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-capture-publication.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-filesystem-staging.ts": {
+    "native-database": 2
+  },
+  "runtime/workspace-reconciliation-read.ts": {
+    "native-database": 2
+  },
+  "runtime/workspace-reconciliation-records.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-source-admission.ts": {
+    "native-database": 2
+  },
+  "runtime/workspace-stage-review.ts": {
+    "retired-path": 1
+  },
+  "runtime/workspace-sync-operations.ts": {
+    "native-database": 19,
+    "retired-path": 1
+  },
+  "runtime/workspace-sync-records.ts": {
+    "native-database": 1,
+    "transaction": 1
+  },
+  "scheduler-records.ts": {
+    "native-database": 22,
+    "transaction": 3
+  },
+  "storage/access-token-revocation-records.ts": {
+    "native-database": 1
+  },
+  "storage/app-db.ts": {
+    "native-database": 6
+  },
+  "storage/context-handoff-snapshots.ts": {
+    "retired-path": 1
+  },
+  "storage/control-store-config.ts": {
+    "native-database": 2
+  },
+  "storage/control-store-input.ts": {
+    "native-database": 1
+  },
+  "storage/core-journal-codecs.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "storage/core-journal-native.ts": {
+    "native-database": 1
+  },
+  "storage/core-write-ports.ts": {
+    "native-database": 1
+  },
+  "storage/core-write-reads.ts": {
+    "retired-path": 1
+  },
+  "storage/core-write-witness-host.fixture.ts": {
+    "native-database": 4,
+    "retired-path": 1
+  },
+  "storage/core-write-witness-journal.fixture.ts": {
+    "native-database": 4,
+    "transaction": 1,
+    "retired-path": 2
+  },
+  "storage/data-root-admin-operations.ts": {
+    "retired-path": 1
+  },
+  "storage/data-root-backup.ts": {
+    "native-database": 21
+  },
+  "storage/evidence-bundle-records.ts": {
+    "native-database": 2
+  },
+  "storage/external-trigger-fault.test-support.ts": {
+    "native-database": 4
+  },
+  "storage/fs-layout.ts": {
+    "native-database": 18
+  },
+  "storage/generative-portability.ts": {
+    "native-database": 6
+  },
+  "storage/host-desired-obligations.ts": {
+    "native-database": 11,
+    "retired-path": 1
+  },
+  "storage/knowledge-package/routes.ts": {
+    "native-database": 6,
+    "retired-path": 1
+  },
+  "storage/layout-report.ts": {
+    "native-database": 2
+  },
+  "storage/lifecycle-commit-p03.ts": {
+    "native-database": 2,
+    "transaction": 1
+  },
+  "storage/nanohost-desired-objects-native.ts": {
+    "native-database": 2
+  },
+  "storage/nanohost-observation-reader.ts": {
+    "retired-path": 2
+  },
+  "storage/nanohost-observation.ts": {
+    "retired-path": 2
+  },
+  "storage/nanohost-transport-owner.ts": {
+    "retired-path": 2
+  },
+  "storage/nanohost-transport-storage-ops.ts": {
+    "native-database": 1
+  },
+  "storage/nanohost-worker-binding.ts": {
+    "native-database": 1,
+    "transaction": 1
+  },
+  "storage/native-thread-login.ts": {
+    "native-database": 1
+  },
+  "storage/recurring-portable-history.ts": {
+    "native-database": 2
+  },
+  "storage/recurring-records.ts": {
+    "native-database": 3
+  },
+  "storage/server-owner-bindings.ts": {
+    "native-database": 1
+  },
+  "storage/server-thread-records.ts": {
+    "native-database": 4
+  },
+  "storage/test-support/better-auth-native.ts": {
+    "native-database": 5,
+    "retired-path": 1
+  },
+  "storage/test-support/control-store-pool.fixture.ts": {
+    "native-database": 1,
+    "receipt-write": 1,
+    "retired-path": 2
+  },
+  "storage/test-support/credential-carrier.fixture.ts": {
+    "native-database": 2
+  },
+  "storage/test-support/data-root-admission.ts": {
+    "native-database": 4
+  },
+  "storage/test-support/nanohost-worker-client.fixture.ts": {
+    "retired-path": 1
+  },
+  "storage/test-support/native-environment.fixture.ts": {
+    "native-database": 2
+  },
+  "storage/test-support/vault-owner-files.ts": {
+    "native-database": 4
+  },
+  "storage/test-support/vault-retained-fixtures.ts": {
+    "native-database": 5
+  },
+  "storage/test-support/workspace-deletion-routes.fixture.ts": {
+    "native-database": 2
+  },
+  "storage/test-support/workspace-retirement.fixture.ts": {
+    "native-database": 2
+  },
+  "storage/thread-dashboard-records.ts": {
+    "native-database": 4
+  },
+  "storage/thread-read-receipts.ts": {
+    "retired-path": 1
+  },
+  "storage/thread-segmentation.ts": {
+    "native-database": 1
+  },
+  "storage/turn-launch-records.ts": {
+    "native-database": 2
+  },
+  "storage/user-memory-records.ts": {
+    "native-database": 6
+  },
+  "storage/vault-derived-native.ts": {
+    "native-database": 5
+  },
+  "storage/vault-home-readers.ts": {
+    "native-database": 4
+  },
+  "storage/vault-home-transaction.ts": {
+    "native-database": 5,
+    "transaction": 1
+  },
+  "storage/vault-home-writer.ts": {
+    "native-database": 1
+  },
+  "storage/vault-homes.ts": {
+    "native-database": 6
+  },
+  "storage/vault-native-codecs.ts": {
+    "native-database": 8
+  },
+  "storage/vault-native.ts": {
+    "native-database": 20,
+    "transaction": 1
+  },
+  "storage/vault-portable.ts": {
+    "native-database": 1
+  },
+  "storage/vault-supply.ts": {
+    "native-database": 1
+  },
+  "storage/work-observations.ts": {
+    "native-database": 17,
+    "transaction": 6,
+    "retired-path": 2
+  },
+  "storage/workspace-apply-plan-records.ts": {
+    "native-database": 4
+  },
+  "storage/workspace-apply-result-records.ts": {
+    "native-database": 5
+  },
+  "storage/workspace-backup-worker.ts": {
+    "transaction": 1
+  },
+  "storage/workspace-backup.ts": {
+    "native-database": 58,
+    "retired-path": 1
+  },
+  "storage/workspace-capture-protection.ts": {
+    "native-database": 10,
+    "transaction": 2
+  },
+  "storage/workspace-file-records.ts": {
+    "native-database": 60,
+    "transaction": 4
+  },
+  "storage/workspace-lifecycle.ts": {
+    "native-database": 20,
+    "retired-path": 1
+  },
+  "storage/workspace-materialization-records.ts": {
+    "native-database": 8
+  },
+  "storage/workspace-owner-records.ts": {
+    "native-database": 6,
+    "transaction": 1
+  },
+  "storage/workspace-reconciliation-records.ts": {
+    "native-database": 4,
+    "transaction": 2
+  },
+  "storage/workspace-restore-inventory.ts": {
+    "native-database": 1
+  },
+  "storage/workspace-review-publication.ts": {
+    "retired-path": 1
+  },
+  "storage/workspace-review-records.ts": {
+    "native-database": 7
+  },
+  "storage/workspace-stage-review-records.ts": {
+    "native-database": 9
+  },
+  "storage/workspace-transfer-routes.ts": {
+    "native-database": 12,
+    "transaction": 1
+  },
+  "thread-dashboard.ts": {
+    "native-database": 4
+  },
+  "thread-read-state.ts": {
+    "retired-path": 1
+  },
+  "thread-timeline-attributes.ts": {
+    "native-database": 3,
+    "transaction": 1
+  },
+  "thread-timeline-digest.ts": {
+    "native-database": 1
+  },
+  "thread-timeline.ts": {
+    "native-database": 7,
+    "retired-path": 1
+  },
+  "turn-routes.ts": {
+    "native-database": 1
+  },
+  "vault-injection-plans.ts": {
+    "retired-path": 1
+  },
+  "vault-injection-receipts.ts": {
+    "retired-path": 1
+  },
+  "vault/credential-helper-use.ts": {
+    "retired-path": 1
+  },
+  "vault/vault-admin-audit-events.ts": {
+    "native-database": 1,
+    "retired-path": 1
+  },
+  "vault/vault-grant-requests.ts": {
+    "native-database": 19,
+    "retired-path": 1
+  },
+  "vault/vault-grants.ts": {
+    "retired-path": 1
+  },
+  "vault/vault-operation-implementations.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "vault/vault-references.ts": {
+    "retired-path": 1
+  },
+  "vault/vault-use-audited-backend.ts": {
+    "native-database": 1
+  },
+  "vault/vault-use-records.ts": {
+    "retired-path": 1
+  },
+  "worker-environments/worker-environment-activation.ts": {
+    "retired-path": 1
+  },
+  "worker-mcp-routes.ts": {
+    "native-database": 24,
+    "transaction": 7,
+    "retired-path": 1
+  },
+  "workspace-deletion-evidence.ts": {
+    "native-database": 8
+  },
+  "workspace-materials.ts": {
+    "native-database": 5,
+    "transaction": 1
+  },
+  "workspace-membership.ts": {
+    "native-database": 2
+  },
+  "workspace-operation-implementations.ts": {
+    "retired-path": 1
+  },
+  "workspace-sharing-operations.ts": {
+    "native-database": 3,
+    "retired-path": 1
+  },
+  "workspace-sharing.ts": {
+    "native-database": 17
+  }
+}

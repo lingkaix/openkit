@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+/**
+ * Keeps database work on the one storage path of NanoCore.
+ *
+ * Main asks the storage worker through registered operations. Production code outside the storage
+ * mechanism therefore opens no database, starts no transaction, and writes no receipt or audit row of
+ * its own. Code that still does is listed with its count in `storage-path-baseline.json`; a file may
+ * only lose entries. `--update` records lower counts and never higher ones.
+ */
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { parseArgs } from 'node:util';
+
+const { values: options } = parseArgs({
+  options: {
+    root: { type: 'string', default: join(import.meta.dirname, '..') },
+    baseline: { type: 'string', default: join(import.meta.dirname, 'storage-path-baseline.json') },
+    update: { type: 'boolean', default: false },
+    create: { type: 'boolean', default: false },
+  },
+});
+const source = join(options.root, 'apps/nanocore/src');
+
+/** What each rule finds, and the only files that may do it. */
+const RULES = {
+  'native-database': {
+    find: /\bfrom 'better-sqlite3'|\bfrom 'drizzle-orm\/better-sqlite3'|\.sqlite\b|\bnew Database\(/g,
+    say: 'use a registered read or write through getCoreStorageClient; no database handle on Main',
+    owners: [
+      'storage/control-store.ts',
+      'storage/core-write-operation-table.ts',
+      'storage/db.ts',
+      'storage/migrate.ts',
+      'storage/storage-worker.ts',
+    ],
+  },
+  transaction: {
+    find: /\.transaction\(|['"`]\s*BEGIN\b/g,
+    say: 'the storage worker owns every transaction; put the decision in a registered write',
+    owners: ['storage/control-store.ts', 'storage/migrate.ts'],
+  },
+  'receipt-write': {
+    find: /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+idempotency_requests\b/gi,
+    say: 'declare `receipt` on the registered write; the operation table stores and replays it',
+    owners: ['storage/core-write-operation-table.ts'],
+  },
+  'audit-write': {
+    find: /\bINSERT(?:\s+OR\s+\w+)?\s+INTO\s+audit_events\b/gi,
+    say: 'use appendAuditEvent inside the write, or recordServerAuditEvent and its siblings',
+    owners: ['audit-events.ts'],
+  },
+  'retired-path': {
+    find: /\/(?:control-store-worker(?:-client)?|core-write-ports|control-store-admission\w*)\.js'/g,
+    say: 'this module is deleted; use the registered operation of the owner',
+    owners: [],
+  },
+};
+
+function withoutComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, (comment) =>
+    comment.replace(/[^\n]/g, ' ')
+  );
+}
+
+const found = {};
+const places = {};
+for (const entry of readdirSync(source, { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile() || !entry.name.endsWith('.ts') || /\.(?:test|bench)\.ts$/.test(entry.name)) {
+    continue;
+  }
+  const path = join(entry.parentPath, entry.name);
+  const file = relative(source, path);
+  if (file.startsWith('test-support/')) continue;
+  const text = withoutComments(readFileSync(path, 'utf8'));
+  for (const [rule, { find, owners }] of Object.entries(RULES)) {
+    if (owners.includes(file)) continue;
+    const lines = [...text.matchAll(find)].map(
+      (match) => text.slice(0, match.index).split('\n').length
+    );
+    if (lines.length === 0) continue;
+    found[file] ??= {};
+    found[file][rule] = lines.length;
+    places[`${file} ${rule}`] = lines;
+  }
+}
+
+const sorted = (counts) =>
+  `${JSON.stringify(Object.fromEntries(Object.entries(counts).sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`;
+if (options.create) {
+  writeFileSync(options.baseline, sorted(found));
+}
+const baseline = JSON.parse(readFileSync(options.baseline, 'utf8'));
+let grown = 0;
+for (const [file, rules] of Object.entries(found)) {
+  for (const [rule, count] of Object.entries(rules)) {
+    const allowed = baseline[file]?.[rule] ?? 0;
+    if (count <= allowed) continue;
+    grown += 1;
+    const lines = places[`${file} ${rule}`].join(', ');
+    console.error(
+      `apps/nanocore/src/${file}: ${rule} ${count} (at most ${allowed}), lines ${lines}: ${RULES[rule].say}`
+    );
+  }
+}
+if (options.update && grown === 0) writeFileSync(options.baseline, sorted(found));
+
+const total = (counts) =>
+  Object.values(counts).reduce(
+    (sum, rules) => sum + Object.values(rules).reduce((a, b) => a + b, 0),
+    0
+  );
+console.log(
+  `storage path: ${grown} grown, ${total(found)} left in ${Object.keys(found).length} files (baseline ${total(baseline)})`
+);
+process.exitCode = grown === 0 ? 0 : 1;
