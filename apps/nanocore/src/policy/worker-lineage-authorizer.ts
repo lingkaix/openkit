@@ -73,6 +73,7 @@ export function selectorForSchedulerAdmission(
     workspaceId: admission.workspaceId,
     memberUserIds: userId ? [userId] : [],
     ...(actor ? { actor } : {}),
+    ...(userId ? { extraUserIds: [userId] } : {}),
     ...(extraTokenIds.length > 0 ? { extraTokenIds } : {}),
   };
 }
