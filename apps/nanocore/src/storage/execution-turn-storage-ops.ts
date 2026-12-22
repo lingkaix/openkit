@@ -12,7 +12,6 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
@@ -21,7 +20,6 @@ import {
   SchedulerCredentialRefSchema,
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -40,6 +38,7 @@ import {
 } from './lifecycle-commit-p03.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
+import { withNanoHostStore } from './worker-backend-session-storage-ops.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const sha256Schema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -1468,18 +1467,20 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
   listOpenSandboxes: {
     kind: 'read',
     op: 'execution.sandbox.list-open',
-    families: ['nanohost'],
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
     validateInput: (payload: unknown): { readonly caller: StorageCaller } =>
       parseInput(
         z.strictObject({ caller: z.unknown().transform(parseStorageCaller) }),
         payload,
         'execution.sandbox.list-open'
       ),
-    bindSubject: () => 'nanohost',
+    bindSubject: () => 'core',
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown) => value as readonly OpenExecutionSandboxSummary[],
     handler: (ctx): readonly OpenExecutionSandboxSummary[] =>
-      ctx.tx.all<OpenExecutionSandboxSummary>(
+      // Without this view no NanoHost store was ever created, so no Sandbox exists.
+      ctx.ownerTx?.all<OpenExecutionSandboxSummary>(
         `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
                 s.runtime_target_id AS runtimeTargetId,
                 s.origin_physical_epoch AS originPhysicalEpoch,
@@ -1503,7 +1504,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          LEFT JOIN worker_backend_sessions b ON b.sandbox_binding_ref = s.sandbox_binding_ref
          WHERE s.lifecycle_state <> 'stopped'
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
-      ),
+      ) ?? [],
   },
 
   listUnfinishedWorkerTurns: {
@@ -1695,31 +1696,19 @@ export async function mutateExecutionSandboxLifecycleOffMain(
   return value;
 }
 
-/**
- * Lists all non-Stopped Sandbox rows in `nanohost.sqlite`, returning `[]` only when NanoHost is
- * unconfigured and failing closed on damaged or held NanoHost storage.
- */
+/** Lists all Sandboxes that are not stopped. A lost or held NanoHost store is refused. */
 export async function listOpenExecutionSandboxesOffMain(
   dataRoot: string,
   signal?: AbortSignal
 ): Promise<readonly OpenExecutionSandboxSummary[]> {
-  try {
-    return await getCoreStorageClient(dataRoot).read(
-      nanohostTarget(dataRoot),
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
       ops.listOpenSandboxes,
       { caller: CORE_CALLER },
       { signal }
-    );
-  } catch (error) {
-    if (
-      error instanceof ControlStoreWorkerError &&
-      error.code === 'not-open' &&
-      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
-    ) {
-      return [];
-    }
-    throw error;
-  }
+    )
+  );
 }
 
 /** Lists all unfinished Worker Turns (identified by their input) in one Workspace. */

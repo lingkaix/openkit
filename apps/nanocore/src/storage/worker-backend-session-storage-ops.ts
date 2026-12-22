@@ -8,7 +8,6 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
@@ -26,7 +25,7 @@ import type {
   WorkerBackendWorkspaceHandoffState,
 } from './schema/index.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
-import { nanohostTarget, workspaceTarget } from './workspace-target.js';
+import { coreTarget, nanohostTarget } from './workspace-target.js';
 
 const BackendSessionStateSchema = z.enum([
   'materializing',
@@ -972,16 +971,10 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
   listWorkspaceResidents: {
     kind: 'read',
     op: 'execution.residents.list-for-workspace',
-    families: ['nanohost'],
-    validateInput: (
-      payload: unknown
-    ): { readonly workspaceId: string; readonly generation: number } => {
-      const parsed = z
-        .strictObject({
-          workspaceId: z.string().min(1),
-          generation: PositiveGenerationSchema,
-        })
-        .safeParse(payload);
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown): { readonly workspaceId: string } => {
+      const parsed = z.strictObject({ workspaceId: z.string().min(1) }).safeParse(payload);
       if (!parsed.success) {
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'Execution',
@@ -991,18 +984,28 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
       }
       return parsed.data;
     },
-    bindSubject: () => 'nanohost',
+    bindSubject: () => 'core',
     authorize: (): StorageAuthorityDecision<StorageCaller> => ({
       allowed: true,
       grant: CORE_CALLER,
     }),
     validateOutput: (value: unknown): WorkspaceResidentWorker[] =>
       z.array(WorkspaceResidentWorkerSchema).parse(value),
-    handler: (
-      ctx,
-      p: { readonly workspaceId: string; readonly generation: number }
-    ): WorkspaceResidentWorker[] => {
-      const rows = ctx.tx.all<{
+    handler: (ctx, p: { readonly workspaceId: string }): WorkspaceResidentWorker[] => {
+      // Core selects the generation in the same view, so no Worker of another one is reported.
+      const selected = ctx.tx.get<{ readonly generation: number | null }>(
+        'SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?',
+        p.workspaceId
+      );
+      if (!selected?.generation)
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Execution',
+          check: 'execution.residents.list-for-workspace.generation',
+          stage: 'handler',
+        });
+      // Without this view no NanoHost store was ever created, so no Worker exists.
+      if (!ctx.ownerTx) return [];
+      const rows = ctx.ownerTx.all<{
         readonly id: string | null;
         readonly agentId: string | null;
         readonly threadId: string | null;
@@ -1040,7 +1043,7 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
            AND p.state IN ('claimed', 'closing')
          ORDER BY p.thread_id ASC, p.original_launch_ref ASC`,
         p.workspaceId,
-        p.generation
+        selected.generation
       );
       const seenThreads = new Set<string>();
       const residents: WorkspaceResidentWorker[] = [];
@@ -1063,8 +1066,8 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
   readRecoveryCloseout: {
     kind: 'read',
     op: 'execution.backend-session.read-recovery-closeout',
-    families: ['nanohost'],
-    readsCore: true,
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
     validateInput: (
       payload: unknown
     ): {
@@ -1093,7 +1096,7 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
       }
       return parsed.data;
     },
-    bindSubject: () => 'nanohost',
+    bindSubject: () => 'core',
     authorize: (): StorageAuthorityDecision<StorageCaller> => ({
       allowed: true,
       grant: CORE_CALLER,
@@ -1108,21 +1111,17 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
         readonly now: string;
       }
     ): Record<string, WorkerRecoveryCloseoutProof> => {
-      if (!ctx.coreTx) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Execution',
-          check: 'recovery-closeout-core-view',
-          stage: 'read',
-        });
-      }
       const results: Record<string, WorkerRecoveryCloseoutProof> = {};
       for (const candidate of p.candidates) {
-        results[candidate.turnId] = evaluateWorkerRecoveryCloseoutInTx(ctx.tx, ctx.coreTx, {
-          workspaceId: p.workspaceId,
-          threadId: candidate.threadId,
-          turnId: candidate.turnId,
-          now: p.now,
-        });
+        // Without this view no NanoHost store was ever created, so nothing proves the end of a Turn.
+        results[candidate.turnId] = ctx.ownerTx
+          ? evaluateWorkerRecoveryCloseoutInTx(ctx.ownerTx, ctx.tx, {
+              workspaceId: p.workspaceId,
+              threadId: candidate.threadId,
+              turnId: candidate.turnId,
+              now: p.now,
+            })
+          : { status: 'recovery-required' };
       }
       return results;
     },
@@ -1241,44 +1240,24 @@ export async function readHarnessAdapterIdOffMain(
 }
 
 /**
- * Lists active or closing resident Workers for one Workspace's current database generation off-Main.
- * Returns an empty list when NanoHost is unconfigured on the deployment, fails closed when NanoHost
- * storage is held or damaged, and refuses ambiguous or incomplete resident inventory as recovery_required.
+ * Lists the Workers that exist now for the selected database of one Workspace.
+ *
+ * The list is empty when no NanoHost store was ever created. A lost or damaged store and an ambiguous
+ * inventory are refused.
  */
 export async function listWorkspaceResidentWorkersOffMain(
   dataRoot: string,
   workspaceId: string,
   options?: { readonly signal?: AbortSignal | undefined }
 ): Promise<readonly WorkspaceResidentWorker[]> {
-  const target = await workspaceTarget(dataRoot, workspaceId, {
-    access: 'read',
-    ...(options?.signal ? { signal: options.signal } : {}),
-  });
-  if (target.generation === undefined) {
-    throw new OperationError('recovery_required', 'Worker generation is unavailable.', 409);
-  }
-  try {
-    return await getCoreStorageClient(dataRoot).read(
-      nanohostTarget(dataRoot),
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
       workerBackendSessionStorageOps.listWorkspaceResidents,
-      { workspaceId, generation: target.generation },
+      { workspaceId },
       options
-    );
-  } catch (error) {
-    if (
-      error instanceof ControlStoreWorkerError &&
-      error.code === 'not-open' &&
-      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
-    ) {
-      return [];
-    }
-    if (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') {
-      throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409, {
-        cause: error,
-      });
-    }
-    throw error;
-  }
+    )
+  );
 }
 
 /** Evaluates authoritative NanoHost + Core backend closeout proofs for candidate Turns off-Main. */
@@ -1291,30 +1270,27 @@ export async function readWorkerRecoveryCloseoutOffMain(
   },
   options?: { readonly signal?: AbortSignal | undefined }
 ): Promise<Readonly<Record<string, WorkerRecoveryCloseoutProof>>> {
-  if (input.candidates.length === 0) return {};
-  try {
-    return await getCoreStorageClient(dataRoot).read(
-      nanohostTarget(dataRoot),
+  const { workspaceId, candidates, now = new Date().toISOString() } = input;
+  if (candidates.length === 0) return {};
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
       workerBackendSessionStorageOps.readRecoveryCloseout,
-      {
-        workspaceId: input.workspaceId,
-        candidates: input.candidates,
-        now: input.now ?? new Date().toISOString(),
-      },
+      { workspaceId, candidates, now },
       options
-    );
+    )
+  );
+}
+
+/** Runs a Core read that also sees the NanoHost store. A lost or held store is unavailable. */
+export async function withNanoHostStore<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
   } catch (error) {
-    if (
-      error instanceof ControlStoreWorkerError &&
-      error.code === 'not-open' &&
-      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
-    ) {
-      const missing: Record<string, WorkerRecoveryCloseoutProof> = {};
-      for (const candidate of input.candidates) {
-        missing[candidate.turnId] = { status: 'recovery-required' };
-      }
-      return missing;
-    }
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open')
+      throw new OperationError('operation_storage_unavailable', 'Storage is unavailable.', 503, {
+        cause: error,
+      });
     throw error;
   }
 }

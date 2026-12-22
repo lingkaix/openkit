@@ -26,6 +26,7 @@ import {
   listWorkspaceResidentWorkersOffMain,
   type WorkspaceResidentWorker,
 } from '../storage/worker-backend-session-storage-ops.js';
+import { getWorkerCheckpointOffMain } from '../storage/worker-checkpoint-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 
 /**
@@ -96,15 +97,22 @@ async function found<T>(record: Promise<T>): Promise<T | null> {
   }
 }
 
+/** What this Worker works on. The checkpoint of its Turn has to name exactly this launch. */
 async function workOf(
   history: WorkspaceHistoryScope,
-  { occupied, threadId, turnId }: WorkspaceResidentWorker
+  { id: launchId, occupied, threadId, turnId }: WorkspaceResidentWorker
 ): Promise<WorkspaceWorkerWork> {
   if (occupied === 0) return { kind: 'none' };
-  const turn = await found(getTurnMetadata(history, turnId));
-  return turn?.threadId === threadId && turn.status === 'running'
-    ? { kind: 'task', turnId }
-    : { kind: 'unavailable' };
+  const { workspaceId } = history.owner;
+  const [turn, checkpoint] = await Promise.all([
+    found(getTurnMetadata(history, turnId)),
+    getWorkerCheckpointOffMain(history.dataRoot, workspaceId, threadId, turnId),
+  ]);
+  const { goalId, taskId, workerSessionId } = checkpoint ?? {};
+  if (turn?.threadId !== threadId || turn.status !== 'running' || workerSessionId !== launchId)
+    return { kind: 'unavailable' };
+  if (goalId && taskId) return { kind: 'goal', turnId, goalId, taskId };
+  return goalId || taskId ? { kind: 'unavailable' } : { kind: 'task', turnId };
 }
 
 type Snapshot = AgentEnvironmentPackageSnapshotRecord['snapshot'];

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +52,7 @@ import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p
 import { applyServerOwnerJournal } from './migrate.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { recordNanoHostDatabase } from './user-database.js';
 import {
   getWorkerBackendSessionByPackageOffMain,
   listWorkerBackendSessionsOffMain,
@@ -3725,6 +3726,35 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           environmentPackageSnapshotId: null,
         },
       ]);
+
+      // A lost store is not the same as one that never existed, also before the next boot holds it.
+      await shutdownAllCoreStorageClients();
+      const lost = `${nhPath}.lost`;
+      const known = new Database(coreDbPath(dataRoot));
+      recordNanoHostDatabase(known);
+      known.close();
+      renameSync(nhPath, lost);
+      const unavailable = { code: 'operation_storage_unavailable', status: 503 };
+      await expect(
+        listWorkspaceResidentWorkersOffMain(dataRoot, workspaceId)
+      ).rejects.toMatchObject(unavailable);
+      await expect(listOpenExecutionSandboxesOffMain(dataRoot)).rejects.toMatchObject(unavailable);
+      renameSync(lost, nhPath);
+
+      // The list follows the selection of Core.
+      const select = async (generation: number) => {
+        await shutdownAllCoreStorageClients();
+        const core = new Database(coreDbPath(dataRoot));
+        core
+          .prepare('UPDATE workspace_registry SET active_db_generation = ? WHERE workspace_id = ?')
+          .run(generation, workspaceId);
+        core.close();
+      };
+      await select(2);
+      expect(await listWorkspaceResidentWorkersOffMain(dataRoot, workspaceId)).toMatchObject([
+        { id: 'lnch_old_gen' },
+      ]);
+      await select(1);
 
       // 3. Duplicate active resident on the same threadId refuses as recovery_required (409).
       await shutdownAllCoreStorageClients();
