@@ -177,20 +177,6 @@ export interface MarkWorkerBackendWorkspaceHandoffCompleteInput {
   readonly now?: () => string;
 }
 
-/** Checks the physical scope already pinned by earlier materialization under this binding. */
-export function matchesNanoHostSandboxBindingIncarnation(
-  owner: WorkerBackendSessionDb,
-  sandboxBindingRef: string,
-  backendSessionId: string
-): boolean {
-  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
-  return !drizzle(owner.sqlite).get(sql`SELECT 1 FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref=${sandboxBindingRef} AND sandbox_runtime_id<>${incarnationId}
-    UNION ALL SELECT 1 FROM worker_backend_sessions
-    WHERE sandbox_binding_ref=${sandboxBindingRef} AND backend_session_id<>${incarnationId}
-    LIMIT 1`);
-}
-
 type NanoHostSubmitGrant = ExecutionGrant & {
   readonly deadline: string;
   readonly inputRef: string;
@@ -314,16 +300,6 @@ export function getWorkerBackendSessionByPackage(
     .prepare(`${workerBackendSessionSelectSql()} WHERE package_snapshot_id = ?`)
     .get(packageSnapshotId) as WorkerBackendSessionRow | undefined;
   return row ? mapWorkerBackendSessionRow(row) : null;
-}
-
-/** Lists all durable backend sessions in stable lease order. */
-export function listWorkerBackendSessions(
-  owner: WorkerBackendSessionDb
-): WorkerBackendSessionRecord[] {
-  const rows = owner.sqlite
-    .prepare(`${workerBackendSessionSelectSql()} ORDER BY attempt_id ASC`)
-    .all() as WorkerBackendSessionRow[];
-  return rows.map(mapWorkerBackendSessionRow);
 }
 
 /** Resolves the Compute-owned placement from the original creator, never from the current target. */

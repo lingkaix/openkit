@@ -255,34 +255,6 @@ export function getWorkerCheckpoint(
   return row ? mapJoinedWorkerCheckpointRow(row) : null;
 }
 
-/** Reads uncleared checkpoints for one authorized Thread (legacy cross-lane read seam; prefer `listThreadWorkerCheckpointsOffMain`). */
-export function listThreadWorkerCheckpoints(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
-  workspaceId: string,
-  threadId: string
-): WorkerCheckpointRecord[] {
-  const rows = workspaceDb.sqlite
-    .prepare(`${workerCheckpointSelectSql()} WHERE c.workspace_id = ? AND c.thread_id = ?`)
-    .all(workspaceId, threadId) as JoinedWorkerCheckpointRow[];
-  return rows.map(mapJoinedWorkerCheckpointRow);
-}
-
-/** Lists all worker checkpoints for one workspace in export order (legacy cross-lane read seam; prefer `listExportableWorkerCheckpointsOffMain`). */
-export function listExportableWorkerCheckpoints(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
-  workspaceId: string
-): WorkerCheckpointRecord[] {
-  return (
-    workspaceDb.sqlite
-      .prepare(
-        `${workerCheckpointSelectSql()}
-        WHERE c.workspace_id = ?
-        ORDER BY c.updated_at ASC, c.checkpoint_id ASC`
-      )
-      .all(workspaceId) as JoinedWorkerCheckpointRow[]
-  ).map(mapJoinedWorkerCheckpointRow);
-}
-
 function workerCheckpointSelectSql(): string {
   return `SELECT
     c.checkpoint_id,

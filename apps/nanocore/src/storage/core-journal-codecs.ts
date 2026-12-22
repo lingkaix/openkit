@@ -12,15 +12,12 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
   ControlCoreSharingActorSchema,
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,
-  type CoreIdleDeleteReceipt,
   CoreIdleDeleteReceiptSchema,
-  type ExecutionStepRef,
   KernelExecutionGrantSchema,
   KernelExecutionProofIntentSchema,
   type NanoHostRetirementProof,
@@ -29,19 +26,7 @@ import {
   WorkerImageSettlementSchema,
 } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from './control-store-input.js';
-import type { CoreDb } from './db.js';
-import type { DesiredStepTransition } from './desired-object-decide.js';
-import {
-  type ControlNanoHostDesiredObjectsInput,
-  ControlNanoHostDesiredObjectsInputSchema,
-  type ControlNanoHostDesiredObjectsResult,
-  type StoredNanoHostDesiredObject,
-} from './nanohost-desired-objects-codecs.js';
-import type { HostDesiredSyncObligationHooks } from './nanohost-desired-objects-native.js';
-import type { HostTenureBinding } from './nanohost-transport-utils.js';
-
-/** Transitional structural placeholder for NanoHost core read projections. */
-type NanoHostCoreReads = Readonly<Record<string, unknown>>;
+import { ControlNanoHostDesiredObjectsInputSchema } from './nanohost-desired-objects-codecs.js';
 
 const text = z.string().min(1);
 const stepRef = z
@@ -712,136 +697,6 @@ export function matchesIdleDeleteScopeRefs(
     return tagged.length === 1 && tagged[0] === `${IDLE_DELETE_SCOPE_REF_PREFIX}${expectedHash}`;
   }
   return inputRefs.length === 0 || inputRefs.includes(expectedHash);
-}
-
-/** Out-of-band worker runtime hooks for Core journal execution (never placed inside frozen commands, D1-W11-3). */
-export interface CoreJournalWorkerHooks {
-  readonly beforeWithdrawDecision: () => void;
-  readonly withFreshReadOnlyNative: <Value>(
-    path: string,
-    read: (freshNative: Database.Database) => Value
-  ) => Value;
-  readonly verifyPhysicalEpochReplacementFence: (
-    dataRoot: string,
-    input: Parameters<HostDesiredSyncObligationHooks['verifyPhysicalEpochReplacementFence']>[0]
-  ) => boolean;
-  readonly readAuthoritativeReadyFacts: (
-    dataRoot: string,
-    targetId: string
-  ) => HostTenureBinding | null;
-  readonly verifyNativeHandoffReceipt: (
-    dataRoot: string,
-    input: {
-      readonly targetId: string;
-      readonly objectId: string;
-      readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-      readonly originalKey: string;
-      readonly resultDigest: string;
-      readonly meta: Record<string, unknown>;
-    }
-  ) => boolean;
-}
-
-/**
- * Worker-only desired-object and obligation bridge passed by `control-store-worker.ts` into
- * Core journal transaction handlers so Main-reachable `core-journal-native.ts` never imports
- * worker-only desired-object SQL owners (W1 Rule b2).
- */
-export interface CoreJournalDesiredBridge {
-  readonly applyDesiredObjectsMutation: (
-    sqlite: Database.Database,
-    rawInput: ControlNanoHostDesiredObjectsInput,
-    obligationHooks: HostDesiredSyncObligationHooks,
-    observedAt: string
-  ) => ControlNanoHostDesiredObjectsResult;
-  readonly readDesiredObject: (
-    sqlite: Database.Database,
-    targetId: string,
-    objectId: string
-  ) => StoredNanoHostDesiredObject | null;
-  readonly reconcileOutbox: (
-    sqlite: Database.Database,
-    input: {
-      readonly targetId: string;
-      readonly objectId: string;
-      readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-    },
-    obligationHooks: HostDesiredSyncObligationHooks
-  ) => unknown;
-  readonly buildObligationHooks: (
-    db: CoreDb,
-    writers: {
-      readonly settleIdleDelete: (...args: never[]) => unknown;
-      readonly writeInspectionStep: (...args: never[]) => unknown;
-      readonly settleInspectionResult: (...args: never[]) => unknown;
-    },
-    hooks: CoreJournalWorkerHooks,
-    nanoHost?: NanoHostCoreReads
-  ) => HostDesiredSyncObligationHooks;
-  readonly applyCoreImageResult: (
-    db: CoreDb,
-    input: ControlCoreImageResult,
-    nanoHost: NanoHostCoreReads | undefined,
-    expectedTarget?: unknown,
-    decision?: DesiredStepTransition
-  ) => string;
-  readonly abandonCoreImage: (db: CoreDb, ref: ExecutionStepRef, accepted: boolean) => void;
-
-  readonly verifyFreshNativeIdleResident: (input: {
-    readonly db: CoreDb;
-    readonly nativePath: string;
-    readonly hooks: CoreJournalWorkerHooks;
-    readonly backendId: string;
-    readonly packageScope: {
-      readonly scope: {
-        readonly workspaceId: string;
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly launchId: string;
-      };
-      readonly snapshotId: string;
-    };
-    readonly sandboxBindingRef: string;
-    readonly targetId: string;
-    readonly originPhysicalEpoch: string;
-    readonly sandboxId: string;
-    readonly cleanup: boolean;
-    readonly mountedWithdrawal: boolean;
-    readonly hasOriginalPlacement: boolean;
-    readonly refusal: boolean;
-    readonly attemptId: string;
-    readonly warmClose: string | null;
-  }) => boolean;
-  readonly evaluateRetainedExactStopForIdleDelete: (
-    existingDesired: StoredNanoHostDesiredObject,
-    input: {
-      readonly deleteRequestId: string;
-      readonly sandboxId: string;
-      readonly originPhysicalEpoch: string;
-      readonly observer: {
-        readonly targetId: string;
-        readonly identityId: string;
-        readonly deploymentId: string;
-        readonly physicalEpoch: string;
-        readonly connectionGeneration: number;
-      };
-    }
-  ) => CoreIdleDeleteReceipt | null;
-  readonly isImageDesiredObjectAlreadyObservable: (db: CoreDb, ref: ExecutionStepRef) => boolean;
-  readonly withdrawCancelledImageDesiredObject: (
-    db: CoreDb,
-    ref: ExecutionStepRef,
-    obligationHooks: HostDesiredSyncObligationHooks
-  ) => void;
-  readonly commitRetirementInspectionSettlement: (
-    core: CoreDb,
-    original: unknown,
-    receipt: unknown,
-    writers: {
-      readonly writeInspectionStep: (...args: never[]) => unknown;
-      readonly settleInspectionResult: (...args: never[]) => unknown;
-    }
-  ) => void;
 }
 
 /** Replays positive receipts and permits failure replay only on a later generation. */

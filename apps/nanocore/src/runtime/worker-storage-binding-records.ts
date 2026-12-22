@@ -192,36 +192,6 @@ export function getWorkerStorageBindingForSandbox(
   return row ? bindingFromDbRow(owner, row) : null;
 }
 
-/** Lists only Workspace associations whose complete contributor audience remains current. */
-export function listWorkerStorageBindings(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly authorizeContributor: AuthorizeWorkerStorageContributor;
-    readonly workspaceId: string;
-  }
-): WorkerStorageBinding[] {
-  const workspaceId = requireWorkerStorageIdentity(input.workspaceId, 'Workspace');
-  return (
-    owner.sqlite
-      .prepare(
-        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
-         WHERE workspace_id = ? AND state <> 'purged'
-         ORDER BY created_at, storage_ref`
-      )
-      .all(workspaceId) as WorkerStorageBindingRow[]
-  )
-    .map((row) => bindingFromDbRow(owner, row))
-    .filter((binding) => binding.contributors.every(input.authorizeContributor));
-}
-
-/** Proves Workspace storage absence from the complete storage ledger, without audience filtering or Host discovery. */
-export function isWorkspaceWorkerStorageProvedAbsent(
-  owner: WorkerStorageBindingDb,
-  workspaceId: string
-): boolean {
-  return readWorkspaceStorageCleanupCensus(owner, workspaceId)?.length === 0;
-}
-
 /** Reads the exact detached Volume scope W8 may retain for post-commit cleanup. */
 export function readWorkspaceStorageCleanupCensus(
   owner: WorkerStorageBindingDb,
@@ -271,49 +241,6 @@ export function readWorkspaceStorageCleanupCensus(
     )
     .get(workspaceId, workspaceId);
   return orphan ? undefined : retained.sort();
-}
-
-/** Rechecks and returns one explicitly selected idle association. */
-export function selectWorkerStorageBinding(
-  owner: WorkerStorageBindingDb,
-  input: WorkerStorageSelectionInput
-): WorkerStorageBinding {
-  const binding = requireWorkerStorageBinding(owner, input.storageRef);
-  assertSelectable(binding, input);
-  return binding;
-}
-
-/** Authorizes one selected association before its exact attached Sandbox is replaced. */
-export function authorizeAttachedWorkerStorageReplacement(
-  owner: WorkerStorageBindingDb,
-  input: Omit<WorkerStorageSelectionInput, 'layout'> & {
-    readonly reuseWorkSlotRef?: string;
-    readonly sandboxBindingRef: string;
-  }
-): WorkerStorageBinding {
-  return authorizeReplacementSnapshot(requireWorkerStorageBinding(owner, input.storageRef), input);
-}
-
-/** Use only a verified selection snapshot. Contributor authorization stays in the calling process. */
-export function authorizeReplacementSnapshot(
-  binding: WorkerStorageBinding,
-  input: Parameters<typeof authorizeAttachedWorkerStorageReplacement>[1]
-): WorkerStorageBinding {
-  if (binding.storageRef !== input.storageRef) throw workerStorageRevisionConflict();
-  assertWorkerStorageAdmission(binding, { ...input, layout: binding.layout });
-  if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
-  if (
-    binding.state !== 'attached' ||
-    binding.currentSandboxBindingRef !==
-      requireWorkerStorageIdentity(input.sandboxBindingRef, 'Sandbox binding')
-  ) {
-    throw new WorkerStorageBindingError(
-      'occupied',
-      'Worker storage is not attached to the Sandbox being replaced.'
-    );
-  }
-  resolveWorkerStorageWorkSlotRef(binding, input);
-  return binding;
 }
 
 /** Applies exact active initialization proof while preserving all inactive retained targets. */
@@ -372,17 +299,6 @@ export function workerStorageDefaultWorkSlotRef(workspaceId: string, threadId: s
     'wsl',
     `${requireWorkerStorageIdentity(workspaceId, 'Workspace')}\0${requireWorkerStorageIdentity(threadId, 'Thread')}`
   );
-}
-
-function requireWorkerStorageBinding(
-  owner: WorkerStorageBindingDb,
-  storageRef: string
-): WorkerStorageBinding {
-  const binding = getWorkerStorageBinding(owner, { storageRef });
-  if (!binding) {
-    throw new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
-  }
-  return binding;
 }
 
 /** Applies all current deterministic reuse gates to one explicit choice. */

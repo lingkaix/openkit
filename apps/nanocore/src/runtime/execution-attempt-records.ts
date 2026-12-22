@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentCredentialDeclaration } from '@openkit/config-schema';
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -164,52 +163,6 @@ export function requireSchedulerExecutionAttempt(
   return attempt;
 }
 
-/** Reads at most the requested attempt-ID prefix inside the caller's Core snapshot. */
-export function* readSchedulerExecutionAttemptPrefix(
-  coreDb: CoreDb,
-  limit: number
-): Generator<() => SchedulerExecutionAttemptRecord, void, undefined> {
-  if (!Number.isSafeInteger(limit) || limit < 0)
-    throw new RangeError('Attempt prefix requires a finite nonnegative row limit.');
-  if (!coreDb.sqlite.inTransaction)
-    throw new ExecutionAttemptRefusal('Attempt prefix requires its Core snapshot.');
-  const rows = coreDb.sqlite
-    .prepare(`${attemptSelect} ORDER BY attempt.attempt_id LIMIT ?`)
-    .iterate(limit);
-  for (const row of rows) yield () => decodeAttempt(coreDb, row);
-}
-
-/** Reads the exact released predecessor of the sole next attempt for this admission. */
-export function readReleasedSandboxRefusalPredecessor(
-  db: CoreDb,
-  entry: Pick<CoreSchedulerQueueEntry, 'queueEntryId' | 'workspaceId' | 'threadId' | 'turnId'>,
-  successorAttemptId?: string
-): SchedulerExecutionAttemptRecord | null {
-  const attempts = listSchedulerExecutionAttemptsForTurn(db, entry);
-  const predecessor = attempts.find(
-    (attempt) =>
-      attempt.queueEntryId === entry.queueEntryId &&
-      attempt.phase === 'closed' &&
-      attempt.terminalCause === 'sandbox-release-refusal' &&
-      attempt.deadline === null &&
-      attempt.fenceRef?.startsWith('sandbox-release-refusal:') &&
-      attempt.inputRef !== null &&
-      attempt.bindingRef !== null &&
-      attempt.launchId !== null
-  );
-  if (!predecessor) return null;
-  const later = attempts.slice(attempts.indexOf(predecessor) + 1);
-  if (
-    successorAttemptId === undefined
-      ? later.length !== 0
-      : later.length !== 1 ||
-        later[0]?.attemptId !== successorAttemptId ||
-        later[0].queueEntryId !== entry.queueEntryId
-  )
-    return null;
-  return predecessor;
-}
-
 /** Lists exact Turn attempts in creation order; closed history cannot grant new authority. */
 export function listSchedulerExecutionAttemptsForTurn(
   coreDb: CoreDb,
@@ -252,17 +205,6 @@ export function* readSchedulerExecutionAttemptPagesForTurn(
   }
 }
 
-/** Lists every retained owner of one Turn id so exclusion checks cannot hide conflicting scope. */
-export function listSchedulerExecutionAttemptsByTurnId(
-  coreDb: CoreDb,
-  turnId: string
-): SchedulerExecutionAttemptRecord[] {
-  return coreDb.sqlite
-    .prepare(`${attemptSelect} WHERE attempt.turn_id = ? ORDER BY attempt.rowid`)
-    .all(turnId)
-    .map((row) => decodeAttempt(coreDb, row));
-}
-
 /** Closed busy refusals contain no execution and cannot compete with the later original-Turn attempt. */
 export function isSchedulerExecutionBusyRefusal(attempt: SchedulerExecutionAttemptRecord): boolean {
   return (
@@ -271,16 +213,6 @@ export function isSchedulerExecutionBusyRefusal(attempt: SchedulerExecutionAttem
     attempt.operationId === null &&
     attempt.terminalCause === 'backend-busy'
   );
-}
-
-/** Enumerates held exclusion for the existing restart and maintenance owner. */
-export function listOpenSchedulerExecutionAttempts(
-  coreDb: CoreDb
-): SchedulerExecutionAttemptRecord[] {
-  return coreDb.sqlite
-    .prepare(`${attemptSelect} WHERE attempt.phase <> 'closed' ORDER BY attempt.rowid`)
-    .all()
-    .map((row) => decodeAttempt(coreDb, row));
 }
 
 /** Secret-free preview or launch package facts bound into a B09 retirement selection. */
@@ -371,51 +303,6 @@ export function readSchedulerRetirementSelectionContext(coreDb: CoreDb, attemptI
   const entry = requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
   const selection = readSchedulerRetirementSelection(coreDb, attemptId);
   return { attempt, entry, selection };
-}
-
-/** Compares the actual launch package once against the retained B09 selection before materialization. */
-export function assertLaunchPackageMatchesRetirementSelection(
-  coreDb: CoreDb,
-  attemptId: string,
-  pkg: RetirementSelectionPackageInput,
-  storageChoice: SchedulerRetirementSelection['storageChoice'] = null,
-  harnessLoginReferenceId: string | null = null
-): void {
-  const selection = readSchedulerRetirementSelection(coreDb, attemptId);
-  if (!selection) return;
-  const workSlotRef = (
-    pkg.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
-  )?.workerStorage?.workSlotRef;
-  const storageMatches =
-    selection.storageChoice === null
-      ? storageChoice === null
-      : storageChoice !== null &&
-        selection.storageChoice.kind === storageChoice.kind &&
-        (selection.storageChoice.kind === 'fresh' ||
-          (storageChoice.kind === 'selected' &&
-            selection.storageChoice.storageRef === storageChoice.storageRef &&
-            selection.storageChoice.reuseWorkSlotRef === storageChoice.reuseWorkSlotRef &&
-            (storageChoice.expectedRevision === selection.storageChoice.expectedRevision ||
-              storageChoice.expectedRevision === selection.storageChoice.expectedRevision + 1)));
-  if (
-    selection.workspaceId !== pkg.scope.workspaceId ||
-    selection.threadId !== pkg.scope.threadId ||
-    selection.turnId !== pkg.scope.turnId ||
-    selection.launchId !== pkg.scope.launchId ||
-    selection.packageSnapshotId !== pkg.snapshotId ||
-    selection.agentId !== pkg.agent.agentId ||
-    selection.workSlotRef !== workSlotRef ||
-    !storageMatches ||
-    !isDeepStrictEqual(selection.credentialDeclarations, [...pkg.credentials.declarations]) ||
-    (selection.capabilityIds !== undefined &&
-      !isDeepStrictEqual(selection.capabilityIds, [...pkg.backend.requiredCapabilities])) ||
-    (selection.harnessLoginReferenceId !== undefined &&
-      selection.harnessLoginReferenceId !== harnessLoginReferenceId)
-  ) {
-    throw new ExecutionAttemptRefusal(
-      'Launch package contradicts its retained B09 retirement selection.'
-    );
-  }
 }
 
 /** Returns the original operation identity for inspection, cancellation, or release without replay. */

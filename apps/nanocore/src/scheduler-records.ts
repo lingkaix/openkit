@@ -79,24 +79,6 @@ const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', 
     .strip(),
 ]);
 
-/** Compares the addressed admission state inside the attempt owner's existing Core transaction. */
-export function transitionClaimedSchedulerAdmission(
-  db: CoreDb,
-  queueEntryId: string,
-  transition: 'claim' | 'requeue'
-): boolean {
-  if (!db.sqlite.inTransaction)
-    throw new Error('Scheduler claim transition requires its Core transaction.');
-  const [prior, next] = transition === 'claim' ? ['queued', 'admitted'] : ['admitted', 'queued'];
-  return (
-    db.sqlite
-      .prepare(
-        'UPDATE scheduler_admission_entries SET status=? WHERE queue_entry_id=? AND status=?'
-      )
-      .run(next, queueEntryId, prior).changes === 1
-  );
-}
-
 /** Explicit retained-storage choice captured with one scheduler admission request. */
 export type SchedulerWorkerStorageChoice =
   | {
@@ -329,86 +311,6 @@ function workspaceQueueInputRef(workspaceId: string, ref: WorkInputRef): WorkInp
 }
 
 /**
- * Lists queued admission entries in scheduler dispatch order for the baseline profile.
- *
- * @param coreDb Open Core database handle.
- * @returns Queued admission entries.
- */
-export function listQueuedSchedulerAdmissionEntries(coreDb: CoreDb): CoreSchedulerQueueEntry[] {
-  return (
-    coreDb.sqlite
-      .prepare(
-        `${schedulerAdmissionSelectSql()}
-        WHERE status = 'queued'
-        ORDER BY rowid ASC`
-      )
-      .all() as SchedulerAdmissionEntryRow[]
-  ).map(mapSchedulerAdmissionEntryRow);
-}
-
-/**
- * Lists scheduler admission entries for one workspace read model.
- *
- * @param coreDb Open Core database handle.
- * @param input Workspace and status filter.
- * @returns Matching admission entries in deterministic enqueue order.
- */
-export function listSchedulerAdmissionEntriesForWorkspace(
-  coreDb: CoreDb,
-  input: ListSchedulerAdmissionEntriesForWorkspaceInput
-): CoreSchedulerQueueEntry[] {
-  const result: CoreSchedulerQueueEntry[] = [];
-  for (const page of readSchedulerAdmissionPagesForWorkspace(coreDb, input)) result.push(...page);
-  return result;
-}
-
-/**
- * Reads every matching admission through bounded enqueue/id keyset pages and the original decoder.
- * Each SELECT and page decode ends before yielding. Cooperative callers must not hold an enclosing
- * transaction; the supplied Core connection keeps its original owner and lifetime.
- */
-export function* readSchedulerAdmissionPagesForWorkspace(
-  coreDb: CoreDb,
-  input: ListSchedulerAdmissionEntriesForWorkspaceInput
-): Generator<readonly CoreSchedulerQueueEntry[], void, void> {
-  if (input.statuses.length === 0) return;
-  const placeholders = input.statuses.map(() => '?').join(', ');
-  let after: { enqueuedAt: string; queueEntryId: string } | undefined;
-  for (;;) {
-    const rows = coreDb.sqlite
-      .prepare(
-        `${schedulerAdmissionSelectSql()}
-        WHERE workspace_id = ? AND status IN (${placeholders})
-          ${after ? 'AND (enqueued_at > ? OR (enqueued_at = ? AND queue_entry_id > ?))' : ''}
-        ORDER BY enqueued_at ASC, queue_entry_id ASC LIMIT 128`
-      )
-      .all(
-        input.workspaceId,
-        ...input.statuses,
-        ...(after ? [after.enqueuedAt, after.enqueuedAt, after.queueEntryId] : [])
-      ) as SchedulerAdmissionEntryRow[];
-    if (!rows.length) return;
-    const page = rows.map(mapSchedulerAdmissionEntryRow);
-    const last = rows.at(-1)!;
-    after = { enqueuedAt: last.enqueued_at, queueEntryId: last.queue_entry_id };
-    yield page;
-  }
-}
-
-/** Finds either retained identity that would prevent first input selection. */
-export function findSchedulerAdmissionForStart(
-  coreDb: CoreDb,
-  input: { readonly queueEntryId?: string; readonly turnId: string }
-): CoreSchedulerQueueEntry | null {
-  const row = coreDb.sqlite
-    .prepare(`${schedulerAdmissionSelectSql()}
-      WHERE queue_entry_id = ? OR turn_id = ?
-      ORDER BY rowid LIMIT 1`)
-    .get(input.queueEntryId ?? null, input.turnId) as SchedulerAdmissionEntryRow | undefined;
-  return row ? mapSchedulerAdmissionEntryRow(row) : null;
-}
-
-/**
  * Reads one admission entry or throws.
  *
  * @param coreDb Open Core database handle.
@@ -433,28 +335,6 @@ export function requireSchedulerAdmissionEntry(
   }
 
   return mapSchedulerAdmissionEntryRow(row);
-}
-
-/** Reads every retained admission that could claim either original Task identity. */
-export function listSchedulerAdmissionLineage(
-  coreDb: CoreDb,
-  input: { readonly turnId: string; readonly requestId: string }
-): Pick<
-  CoreSchedulerQueueEntry,
-  'queueEntryId' | 'requestId' | 'status' | 'threadId' | 'turnId' | 'workspaceId'
->[] {
-  return coreDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, queue_entry_id AS queueEntryId, request_id AS requestId, status,
-              workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId
-       FROM scheduler_admission_entries
-       WHERE turn_id = ? OR request_id = ?
-       ORDER BY queue_entry_id ASC`
-    )
-    .all(input.turnId, input.requestId)
-    .map((row) => readRetainedV1(row, () => row)) as ReturnType<
-    typeof listSchedulerAdmissionLineage
-  >;
 }
 
 /**
@@ -640,24 +520,6 @@ export interface SchedulerExecutionLineage {
   readonly packageSnapshotId: string;
 }
 
-/** Selects the oldest eligible queued entry without imposing a global backend fence. */
-export function findNextDispatchableSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  unpublishedQueueEntryIds: ReadonlySet<string> = new Set()
-): CoreSchedulerQueueEntry | null {
-  return (
-    listQueuedSchedulerAdmissionEntries(coreDb).find(
-      (entry) =>
-        !unpublishedQueueEntryIds.has(entry.queueEntryId) &&
-        !coreDb.sqlite
-          .prepare(
-            "SELECT 1 FROM scheduler_execution_attempts WHERE phase <> 'closed' AND (turn_id = ? OR (workspace_id = ? AND thread_id = ?)) LIMIT 1"
-          )
-          .get(entry.turnId, entry.workspaceId, entry.threadId)
-    ) ?? null
-  );
-}
-
 /** Resolves the unique admitted scheduler entry for one exact Turn using the partial Turn index. */
 export function findAdmittedSchedulerEntryForTurn(
   coreDb: CoreDb,
@@ -668,35 +530,6 @@ export function findAdmittedSchedulerEntryForTurn(
       `${schedulerAdmissionSelectSql()} WHERE turn_id = ? AND workspace_id = ? AND thread_id = ? AND status = 'admitted'`
     )
     .get(lineage.turnId, lineage.workspaceId, lineage.threadId) as
-    | SchedulerAdmissionEntryRow
-    | undefined;
-  return row ? mapSchedulerAdmissionEntryRow(row) : null;
-}
-
-/** Lists scheduler admission entries across all statuses for one exact Turn without scanning the Workspace. */
-export function listSchedulerAdmissionEntriesForTurn(
-  coreDb: CoreDb,
-  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): CoreSchedulerQueueEntry[] {
-  return (
-    coreDb.sqlite
-      .prepare(
-        `${schedulerAdmissionSelectSql()} WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? ORDER BY enqueued_at ASC, queue_entry_id ASC`
-      )
-      .all(lineage.workspaceId, lineage.threadId, lineage.turnId) as SchedulerAdmissionEntryRow[]
-  ).map(mapSchedulerAdmissionEntryRow);
-}
-
-/** Resolves exactly one accepted product request for current authority checks. */
-export function findSchedulerAdmissionForTurn(
-  coreDb: CoreDb,
-  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): CoreSchedulerQueueEntry | null {
-  const row = coreDb.sqlite
-    .prepare(
-      `${schedulerAdmissionSelectSql()} WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND status IN ('queued', 'admitted')`
-    )
-    .get(lineage.workspaceId, lineage.threadId, lineage.turnId) as
     | SchedulerAdmissionEntryRow
     | undefined;
   return row ? mapSchedulerAdmissionEntryRow(row) : null;

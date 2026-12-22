@@ -54,6 +54,7 @@ import {
   findSchedulerAdmissionForStartOffMain,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
 import {
   listWorkerStorageBindingsOffMain,
   readWorkerStorageBindingsByRefsOffMain,
@@ -79,7 +80,6 @@ import { readWorkerInput } from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, recordTurn } from './work-history-writes.js';
-import { mutateWorkerBackendSessionOffMain } from './worker-backend-sessions.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';

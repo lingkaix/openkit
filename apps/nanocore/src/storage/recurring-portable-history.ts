@@ -179,14 +179,6 @@ export function exportRecurringPortableHistory(
   return readRecurringPortableHistory({ schedules, occurrences, expiredRanges }, references);
 }
 
-/** W1 cannot carry the source deployment's enable authorization into the new generation. */
-export function pauseRestoredSchedules(db: WorkspaceDb) {
-  if (!db.sqlite.inTransaction)
-    throw new Error('W1 schedule reset requires the candidate transaction.');
-  db.db.run(sql`UPDATE recurring_schedules SET status='paused',revision=revision+1,next_scheduled_at=NULL,
- record_json=json_set(record_json,'$.authorization',NULL,'$.status','paused','$.revision',revision+1,'$.nextScheduledAt',NULL) WHERE status='active'`);
-}
-
 export function readRecurringPortableFiles(
   files: ReadonlyMap<string, string>,
   references: RecurringPortableReferences
