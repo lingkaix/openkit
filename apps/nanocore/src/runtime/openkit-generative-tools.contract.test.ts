@@ -11,7 +11,12 @@ import {
 } from '../test-support/outside-host.js';
 import { restrictTool, runWorker } from '../test-support/worker-tools.js';
 
-/* What a Worker can do with the Tools for Light Apps and pages. */
+/*
+ * What a Worker can do with the Tools for Light Apps and pages. "Kernel Tools" are the clauses in
+ * `Public And Agent Projections` of the archived 20260908-generative_kernel_data_operations.md, and
+ * "UI Tools" those in `Standard Messages And Transport Projection` of the archived
+ * 20260908-generative_ui_interaction.md.
+ */
 
 const SERVER = 'openkit-generative';
 
@@ -68,7 +73,7 @@ const page = (text: string) => {
   };
 };
 
-it('offers the Tools that work, without the fields that Core fills in itself', async () => {
+it('Kernel Tools, UI Tools: offers the Tools that work, without the fields that Core fills in itself', async () => {
   const { worker } = await runWorker(seed);
   const reply = await worker.tools(SERVER);
   accepted(reply);
@@ -84,7 +89,7 @@ it('offers the Tools that work, without the fields that Core fills in itself', a
       expect(Object.keys(inputSchema.properties)).not.toContain(field);
 });
 
-it('builds a Light App in the Workspace of the Worker, once for each call', async () => {
+it('A-PRT-104: builds a Light App in the Workspace of the Worker, once for each call', async () => {
   const { worker, read } = await runWorker(seed);
   const { structuredContent: app, isError } = await call(worker, 'kernel_apps_create', NOTES, 1);
   expect(isError, JSON.stringify(app)).toBeUndefined();
@@ -112,7 +117,7 @@ it('builds a Light App in the Workspace of the Worker, once for each call', asyn
   ).toMatchObject({ isError: true });
 });
 
-it('publishes a page in the Thread of the Worker, and gives a client its content', async () => {
+it('UI Tools: publishes a page in the Thread of the Worker, and gives a client its content', async () => {
   const { worker, read, task } = await runWorker(seed);
   const result = await call(worker, 'generative-ui_publish', page('teal'));
   const { id } = result.structuredContent;
@@ -129,7 +134,7 @@ it('publishes a page in the Thread of the Worker, and gives a client its content
   });
 });
 
-it('refuses a place that the model names, and a Workspace that is not its own', async () => {
+it('Kernel Tools, UI Tools: refuses a place that the model names, and a Workspace that is not its own', async () => {
   const { worker, read } = await runWorker(seed);
   for (const place of [
     { workspaceId: `ws_${randomUUID()}` },
@@ -142,7 +147,7 @@ it('refuses a place that the model names, and a Workspace that is not its own', 
   expect((await read('kernel.apps.list')).items).toEqual([]);
 });
 
-it('asks for the use of a credential in the name of the Worker, and gets no grant', async () => {
+it('A-POL-118: asks for the use of a credential in the name of the Worker, and gets no grant', async () => {
   const { core, worker, workspaceId, read } = await runWorker(seed);
   const { administrator } = seed.team;
   const secret = { workspaceId, secretKind: 'api-key', material: `fixture-secret-${randomUUID()}` };
@@ -163,7 +168,7 @@ it('asks for the use of a credential in the name of the Worker, and gets no gran
   expect(items).toEqual([]);
 });
 
-it('waits for the approval of a person, and then runs exactly the call that they saw', async () => {
+it('A-PRT-73, A-PRT-74: waits for the approval of a person, and then runs exactly the call that they saw', async () => {
   const { core, worker, owner, task, workspaceId, read } = await runWorker(
     await restrictTool(seed, 'kernel_apps_create', 'require_approval', SERVER)
   );
@@ -182,4 +187,20 @@ it('waits for the approval of a person, and then runs exactly the call that they
     )
   );
   expect((await read('kernel.apps.list')).items).toMatchObject([{ title: 'Notes' }]);
+});
+
+it('A-PRT-73: a call that its operation would refuse asks nobody for an approval', async () => {
+  const { worker, read } = await runWorker(
+    await restrictTool(seed, 'kernel_apps_create', 'require_approval', SERVER)
+  );
+  const place = { ...NOTES, requestId: randomUUID() };
+  expect(await call(worker, 'kernel_apps_create', place)).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'bound_input_conflict' },
+  });
+  expect(await call(worker, 'kernel_apps_create', { ...NOTES, collections: 3 })).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'invalid_request' },
+  });
+  expect((await read('attention.list')).items).toEqual([]);
 });

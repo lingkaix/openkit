@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
@@ -7,6 +8,7 @@ import {
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { CoreServices } from '../composition/core-module.js';
 import { presentationResource } from '../generative-ui/commands.js';
+import { parseOperationInput } from '../operation-admission.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -146,7 +148,12 @@ export function createOpenkitGenerativeTools({
         };
         return {
           schemaSnapshotId: null,
-          check: (_worker, input) => ({ run: (callId) => run(callId, input) }),
+          check: (_worker, input) => {
+            // Nobody may be asked to approve a call that its operation would refuse. The request of the
+            // call has no name yet, and the model cannot know one.
+            parseOperationInput(definition, input, entryFor(definition, randomUUID(), use));
+            return { run: (callId) => run(callId, input) };
+          },
         };
       },
     };
