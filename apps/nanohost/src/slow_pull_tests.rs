@@ -131,7 +131,7 @@ async fn exercise_pull() {
         .persistent_volumes_handle()
         .set_fixture_prepared_layout(crate::durable_store::tests::prepared_layout(&digest));
     let (run, unused_id, _gateway) =
-        super::epoch_rebuild_tests::slow_pull_sibling(&mut coordinator, &host_root).await;
+        crate::boundary_tests::test_support::session_fixture::slow_pull_sibling(&mut coordinator, &host_root).await;
     let sibling_id = run["id"].as_str().unwrap().to_owned();
     let setup = serde_json::json!({"digest":digest,"spec":run["spec"]}).to_string();
 

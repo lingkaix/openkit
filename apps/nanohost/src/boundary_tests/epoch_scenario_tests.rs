@@ -101,7 +101,7 @@ async fn native_trace_context_bounds_execution_and_survives_result_redelivery() 
         );
         return;
     }
-    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, exchange, status};
+    use crate::boundary_tests::test_support::session_fixture::{CorePeer, exchange, status};
     use opentelemetry::trace::TraceContextExt;
     use opentelemetry::{Context, global};
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};

@@ -8,6 +8,7 @@ pub(crate) mod credential_carrier_acceptance_tests;
 pub(crate) mod environment_provider_tests;
 #[path = "../epoch_rebuild_tests.rs"]
 pub(crate) mod epoch_rebuild_tests;
+mod credential_slot_custody_tests;
 mod epoch_scenario_tests;
 #[path = "../filesystem_capacity_tests.rs"]
 pub(crate) mod filesystem_capacity_tests;
@@ -36,6 +37,6 @@ pub(crate) mod session_test_peer;
 pub(crate) mod slow_pull_tests;
 #[path = "../startup_tls_tests.rs"]
 pub(crate) mod startup_tls_tests;
-mod test_support;
+pub(crate) mod test_support;
 #[path = "../transfer_export_tests.rs"]
 pub(crate) mod transfer_export_tests;

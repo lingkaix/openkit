@@ -167,7 +167,7 @@ fn native_session(
 // Round 2: read the same binding both directly and through the real local
 // inspection server while the physical end detector is still parked.
 async fn inspect_at_physical_end(step: Option<u8>) {
-    use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+    use crate::boundary_tests::test_support::session_fixture::run_in_child;
     use crate::exec_core::test_points as points;
 
     if run_in_child() {

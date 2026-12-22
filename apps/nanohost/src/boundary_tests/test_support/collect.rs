@@ -1,4 +1,4 @@
-use crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body;
+use crate::boundary_tests::test_support::session_fixture::read_session_fixture_body;
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 

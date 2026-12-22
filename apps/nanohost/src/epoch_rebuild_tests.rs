@@ -43,7 +43,7 @@ async fn ready_peer(
         let (request, mut respond) = request.unwrap();
         let path = request.uri().path().to_owned();
         let mut body = request.into_body();
-        let bytes = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+        let bytes = crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
             &mut connection,
             &mut body,
             false,

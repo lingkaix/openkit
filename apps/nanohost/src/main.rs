@@ -3579,10 +3579,10 @@ mod tests {
         mut input: serde_json::Value,
         epoch: &str,
     ) -> (
-        crate::boundary_tests::create_receipt_witness_tests::CorePeer,
+        crate::boundary_tests::test_support::session_fixture::CorePeer,
         tokio::sync::oneshot::Receiver<serde_json::Value>,
     ) {
-        use crate::boundary_tests::create_receipt_witness_tests::{
+        use crate::boundary_tests::test_support::session_fixture::{
             CorePeer, exchange, sandbox_object, status,
         };
         let q = stamp_fixture_create(&mut input);
@@ -3719,7 +3719,7 @@ mod tests {
                             .unwrap_err();
                 if !clean {
                     assert!(peer.seen().iter().all(|s| {
-                        crate::boundary_tests::create_receipt_witness_tests::status(s, INCARNATION)
+                        crate::boundary_tests::test_support::session_fixture::status(s, INCARNATION)
                             .is_none_or(|entry| entry["phase"] != "failed")
                     }), "{case}: uncertain Create cannot report definite failure");
                 }
@@ -4033,7 +4033,7 @@ mod tests {
                 let mut body = request.into_body();
                 let trailing = ready_reported && path == "/api/nanohost/transport/objects/exchange";
                 let Some(bytes) =
-                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
                         &mut connection,
                         &mut body,
                         trailing,
@@ -4248,7 +4248,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let bytes =
-                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
                         &mut connection,
                         &mut body,
                         false,
@@ -4375,7 +4375,7 @@ mod tests {
     /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
     async fn run_sessions_worker_stream_progresses_during_unacknowledged_inventory() {
-        use crate::boundary_tests::create_receipt_witness_tests::{
+        use crate::boundary_tests::test_support::session_fixture::{
             CorePeer, Reply, exchange, status,
         };
         let root = b3_root("inventory-ack");
@@ -4473,7 +4473,7 @@ mod tests {
             let first = log
                 .iter()
                 .position(|s| {
-                    crate::boundary_tests::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
+                    crate::boundary_tests::test_support::session_fixture::status(s, B3_REQUEST_ID)
                         .is_some_and(|e| e["phase"] == "failed")
                 })
                 .unwrap();
@@ -4483,7 +4483,7 @@ mod tests {
                     .all(|s| s.path == "/worker-control/heartbeat" && s.connection == 0)
             );
             assert_eq!(
-                crate::boundary_tests::create_receipt_witness_tests::status(
+                crate::boundary_tests::test_support::session_fixture::status(
                     &log[first],
                     B3_REQUEST_ID
                 )
@@ -4520,7 +4520,7 @@ mod tests {
     /// and two refusals must not cause a second attempt or lose status.
     #[tokio::test]
     async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
-        use crate::boundary_tests::create_receipt_witness_tests::{
+        use crate::boundary_tests::test_support::session_fixture::{
             CorePeer, Reply, exchange, status,
         };
         let root = b3_root("successor-inventory");
@@ -5242,7 +5242,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let Some(bytes) =
-                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
                         &mut connection,
                         &mut body,
                         false,
@@ -6094,7 +6094,7 @@ mod tests {
         .expect("open receipt store");
         let shared = crate::exec_core::SharedReceiptStore::try_new(receipts).expect("shared");
         let mut session =
-            crate::boundary_tests::create_receipt_witness_tests::session_with_store(&host, shared);
+            crate::boundary_tests::test_support::session_fixture::session_with_store(&host, shared);
 
         let total = crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM * 2 + 13;
         for token in 0..total {
@@ -6177,7 +6177,7 @@ mod tests {
         .expect("open receipt store");
         let shared = crate::exec_core::SharedReceiptStore::try_new(receipts).expect("shared");
         let mut session =
-            crate::boundary_tests::create_receipt_witness_tests::session_with_store(&host, shared);
+            crate::boundary_tests::test_support::session_fixture::session_with_store(&host, shared);
         let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
         session.owner_rx = owner_rx;
         let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6195,11 +6195,11 @@ mod tests {
             },
             revision: 1,
             objects: vec![
-                crate::boundary_tests::release_recut_tests::sandbox(
+                crate::boundary_tests::test_support::session_fixture::sandbox(
                     obj1_id,
                     crate::contract::HostObjectWant::Run,
                 ),
-                crate::boundary_tests::release_recut_tests::sandbox(
+                crate::boundary_tests::test_support::session_fixture::sandbox(
                     obj2_id,
                     crate::contract::HostObjectWant::Run,
                 ),
