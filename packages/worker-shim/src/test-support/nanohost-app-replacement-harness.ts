@@ -12,7 +12,14 @@ const listeners = redirectSandboxIntegrationListeners(({ integrationTarget, nati
 });
 try {
   await runWorkerHarness({
-    releaseIdentity: { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' },
+    report: {
+      contract: 'openkit-worker-v2',
+      adapters: [
+        { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+        { kind: 'opencode', nativeVersion: '2.3.0', features: [] },
+        { kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] },
+      ],
+    },
   });
 } finally {
   listeners.restore();

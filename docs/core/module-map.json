@@ -2582,7 +2582,7 @@
         "packages/worker-shim/src/neutral-worker-identity.ts",
         "packages/worker-shim/src/neutral-worker-identity.txt",
         "packages/worker-shim/src/reasoning-effort.ts",
-        "packages/worker-shim/src/release-identity.ts",
+        "packages/worker-shim/src/live-report.ts",
         "packages/worker-shim/src/runtime-capture.ts",
         "packages/worker-shim/src/transcript.ts",
         "packages/worker-shim/src/turn-timeline.ts",

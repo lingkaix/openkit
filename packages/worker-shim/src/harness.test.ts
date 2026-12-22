@@ -1,4 +1,11 @@
-const TEST_WORKER_RELEASE_IDENTITY = { sourceCommit: 'a'.repeat(40), releaseTag: null };
+const TEST_WORKER_LIVE_REPORT = {
+  contract: 'openkit-worker-v2',
+  adapters: [
+    { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+    { kind: 'opencode', nativeVersion: '2.3.0', features: [] },
+    { kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] },
+  ],
+};
 
 // openkit-test-platform: posix
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -3232,12 +3239,12 @@ describe('Worker Harness loop', () => {
     } as unknown as SandboxIntegrationClient;
 
     await expect(
-      runWorkerHarness({ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, signal: controller.signal })
+      runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow('fixture-complete');
     expect(loopFixture.events).toEqual(['listener', 'marker', 'poll', 'close']);
     expect(pollBody).toEqual({
       schemaVersion: 2,
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      report: TEST_WORKER_LIVE_REPORT,
       harnesses: [],
     });
   });
@@ -3257,7 +3264,7 @@ describe('Worker Harness loop', () => {
       ready: Promise.resolve(),
     } as unknown as SandboxIntegrationClient;
     const run = runWorkerHarness({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      report: TEST_WORKER_LIVE_REPORT,
       signal: controller.signal,
     });
     try {
@@ -3313,7 +3320,7 @@ describe('Worker Harness loop', () => {
     } as unknown as SandboxIntegrationClient;
 
     await expect(
-      runWorkerHarness({ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, signal: controller.signal })
+      runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow('fixture-complete');
     expect(results).toEqual([
       {
@@ -3372,9 +3379,9 @@ describe('Worker Harness loop', () => {
       },
     } as unknown as SandboxIntegrationClient;
 
-    await expect(
-      runWorkerHarness({ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY })
-    ).rejects.toThrow('Harness poll failed with HTTP 409.');
+    await expect(runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT })).rejects.toThrow(
+      'Harness poll failed with HTTP 409.'
+    );
     expect(handle.mock.calls).toEqual([[held], [allowed]]);
     expect(
       results.map(({ harnessInstanceId, operationId, sequence }) => ({
@@ -3437,7 +3444,7 @@ describe('Worker Harness loop', () => {
         },
       } as SandboxIntegrationClient;
       const run = runWorkerHarness({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        report: TEST_WORKER_LIVE_REPORT,
         signal: controller.signal,
       }).catch((error: unknown) => error);
       try {
@@ -3456,7 +3463,7 @@ describe('Worker Harness loop', () => {
         path: '/worker-control/harness/poll',
         body: JSON.stringify({
           schemaVersion: 2,
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          report: TEST_WORKER_LIVE_REPORT,
           harnesses: [],
         }),
         method: 'POST',
@@ -3500,7 +3507,7 @@ describe('Worker Harness loop', () => {
 
     // Aborting during the second result response abandons that acknowledgment as well.
     await expect(
-      runWorkerHarness({ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, signal: controller.signal })
+      runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow('fixture-complete');
     expect(polls).toHaveLength(3);
     expect(results).toHaveLength(2);
@@ -3556,7 +3563,7 @@ describe('Worker Harness loop', () => {
         },
       } as SandboxIntegrationClient;
       const run = runWorkerHarness({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        report: TEST_WORKER_LIVE_REPORT,
         signal: controller.signal,
       }).catch((error: unknown) => error);
       try {
@@ -3631,7 +3638,7 @@ describe('Worker Harness loop', () => {
       },
     } as SandboxIntegrationClient;
     const run = runWorkerHarness({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      report: TEST_WORKER_LIVE_REPORT,
       signal: controller.signal,
     }).catch((error: unknown) => error);
     try {
@@ -3651,10 +3658,10 @@ describe('Worker Harness loop', () => {
       await finalPoll.promise;
       expect(await run).toBeInstanceOf(Error);
       expect(polls).toEqual([
-        { schemaVersion: 2, releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, harnesses: [] },
+        { schemaVersion: 2, report: TEST_WORKER_LIVE_REPORT, harnesses: [] },
         {
           schemaVersion: 2,
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          report: TEST_WORKER_LIVE_REPORT,
           harnesses: [{ harnessInstanceId: 'harness-one', nextSequence: 1 }],
         },
       ]);
@@ -3736,7 +3743,7 @@ describe('Worker Harness loop', () => {
           },
         } as SandboxIntegrationClient;
         const run = runWorkerHarness({
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          report: TEST_WORKER_LIVE_REPORT,
           signal: controller.signal,
         }).catch((error: unknown) => error);
         try {
@@ -3758,10 +3765,10 @@ describe('Worker Harness loop', () => {
           releaseAcknowledgement.resolve();
           expect(await run).toEqual(new Error('Harness poll failed with HTTP 404.'));
           expect(polls).toEqual([
-            { schemaVersion: 2, releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, harnesses: [] },
+            { schemaVersion: 2, report: TEST_WORKER_LIVE_REPORT, harnesses: [] },
             {
               schemaVersion: 2,
-              releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+              report: TEST_WORKER_LIVE_REPORT,
               harnesses: [{ harnessInstanceId: 'harness-one', nextSequence: 1 }],
             },
           ]);
@@ -3818,7 +3825,7 @@ describe('Worker Harness loop', () => {
         },
       } as SandboxIntegrationClient;
       const run = runWorkerHarness({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        report: TEST_WORKER_LIVE_REPORT,
         signal: controller.signal,
       }).catch((error: unknown) => error);
       try {
@@ -3892,7 +3899,7 @@ describe('Worker Harness loop', () => {
           },
         } as SandboxIntegrationClient;
         const run = runWorkerHarness({
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          report: TEST_WORKER_LIVE_REPORT,
           signal: controller.signal,
         })
           .catch((error: unknown) => error)
@@ -3970,7 +3977,7 @@ describe('Worker Harness loop', () => {
       ready: Promise.resolve(),
     } as unknown as SandboxIntegrationClient;
     await expect(
-      runWorkerHarness({ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY, signal: controller.signal })
+      runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow(/stale or future sequence/u);
   });
 });
@@ -8238,7 +8245,7 @@ describe('shared lifecycle evidence and deadlines', () => {
     } as unknown as SandboxIntegrationClient;
     let finished = false;
     const run = runWorkerHarness({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      report: TEST_WORKER_LIVE_REPORT,
       signal: controller.signal,
     });
     const outcome = run

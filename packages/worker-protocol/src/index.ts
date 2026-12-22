@@ -14,6 +14,7 @@ export * from './harness-control.js';
 export * from './nanohost-objects.js';
 export * from './native-environment.js';
 export * from './release-adapter-kinds.js';
+export * from './worker-contract.js';
 
 import { z } from 'zod';
 import { HarnessSha256HexSchema } from './harness-control.js';

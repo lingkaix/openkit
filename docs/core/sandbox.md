@@ -111,7 +111,7 @@ Draining is the visible, explicitly accepted degraded mode of a Sandbox incarnat
 
 ### Version Mismatch
 
-- Core MUST refuse a Worker Shim or environment provider whose release differs from Core before any effect. For a mismatched Sandbox, Core MUST order one recycle attempt onto the current image. If a replacement cannot be admitted or is also refused, Core MUST stop retries and show a maintenance hold. (`A-SBX-48`; tier 3; enforced by: review)
+- Core MUST refuse an environment provider whose release differs from Core, or a Worker image or Worker Shim whose published contract ID (`openkit-worker-v2`), selected adapter pair, required features or live report is absent, malformed, changed across polls or incompatible with Core, before any credentials, imports or work commands are delivered. Core MUST close admission to an incompatible Sandbox incarnation and retire it under the Sandbox stop and release rules. Core MUST NOT create a replacement solely because of a refusal. Subsequent authorized work MAY use a newly admitted incarnation on the current authorized image after the applicable release proofs. (`A-SBX-48`; tier 3; enforced by: review)
 - A refused execution host MUST receive a compatible payload through authorized replacement before it renews its Runtime Epoch. If replacement is unavailable or the mismatch remains, Core MUST stop retries and show a maintenance hold. [Contract Evolution](contract-evolution.md#version-and-capability-discovery) owns release identity and refusal. (`A-SBX-49`; tier 3; enforced by: review)
 
 ### Observable Conformance

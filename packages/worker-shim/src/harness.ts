@@ -25,6 +25,7 @@ import {
   HarnessTurnSteerBodySchema,
   isHarnessResultBodyValid,
   isProtectedNativeEnvironmentName,
+  type WorkerLiveReport,
   type WorkerStartupFailure,
   WorkerStartupFailureSchema,
   workerSessionInputPaths,
@@ -55,18 +56,13 @@ import {
   SYSTEM_WORKER_CLOCK,
   type WorkerClock,
 } from './lifecycle-deadline.js';
+import { discoverWorkerLiveReport } from './live-report.js';
 import {
   createNativeOpenControl,
   type NativeOpenControl,
   raceNativeOpenWait,
   throwIfNativeOpenInterrupted,
 } from './native-open-control.js';
-
-type WorkerBuildIdentity = {
-  readonly sourceCommit: string;
-  readonly releaseTag: string | null;
-};
-
 import {
   describeWorkerStartupFailure,
   initializeSessionWorkspace,
@@ -1716,13 +1712,12 @@ export async function runWorkerHarness(
   options: {
     readonly environment?: WorkerShimEnvironment | undefined;
     readonly signal?: AbortSignal | undefined;
-    /** Explicit immutable identity for an embedding owner; the binary always reads its image file. */
-    readonly releaseIdentity?: WorkerBuildIdentity | null | undefined;
+    /** Explicit live report for tests; the binary discovers installed adapters once at startup. */
+    readonly report?: WorkerLiveReport | undefined;
   } = {}
 ): Promise<void> {
-  const releaseIdentity = Object.hasOwn(options, 'releaseIdentity')
-    ? options.releaseIdentity
-    : null;
+  const report =
+    options.report ?? (await discoverWorkerLiveReport({ environment: options.environment }));
   const integration = await openSandboxIntegration(
     options.signal ? { signal: options.signal } : undefined
   );
@@ -1740,7 +1735,7 @@ export async function runWorkerHarness(
         // This is one serial loop: a poll cannot overlap command execution or result acknowledgement.
         JSON.stringify({
           schemaVersion: 2,
-          releaseIdentity,
+          report,
           // Advertising the held sequence would invite redelivery of an already executed command.
           harnesses: [...harnesses]
             .filter(([, owner]) => !owner.resultRefused)
