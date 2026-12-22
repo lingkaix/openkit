@@ -60,6 +60,7 @@ export type HostReport =
     }
   | {
       readonly kind: 'volume-erased';
+      readonly proofKind: 'storage_purge_ack' | 'erasure_tombstone';
       readonly storageRef: string;
       readonly physicalEpoch: string;
       readonly receiptStoreId: string;
@@ -714,13 +715,14 @@ const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
     return 'an original committed delete request id on the Deleting Volume';
   }
   return evidence?.kind === 'volume-erased' &&
+    (evidence.proofKind === 'storage_purge_ack' || evidence.proofKind === 'erasure_tombstone') &&
     evidence.storageRef === current.storage_ref &&
     evidence.physicalEpoch === host.physicalEpoch &&
     evidence.receiptStoreId === current.host_store_id &&
     evidence.attachmentGeneration === current.attachment_generation &&
     evidence.deleteRequestId === current.delete_request_id
     ? null
-    : 'an authenticated erasure report matching the pinned Host store, Epoch, Volume, generation, and delete request';
+    : 'an authenticated erasure acknowledgement or verified tombstone matching the pinned Host store, Epoch, Volume, generation, and delete request';
 };
 
 const volumeDeleteLost: EdgeGuard<'Volume'> = ({ tx, current, evidence, at }) => {

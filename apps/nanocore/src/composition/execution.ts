@@ -463,12 +463,13 @@ export function createExecutionModule(
     if (!('id' in selectedAgent) || !isAgentLaunchable(computeReadiness(selectedAgent))) {
       throw new Error('Target Agent is not ready for replacement.');
     }
+    const supply = await gateway.observeSupply(snapshot);
     const { setup, diagnostics } = resolveAgentSetup(selectedAgent, {
       supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured: gateway.providerCredentialConfigured,
-      subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+      providerCredentialConfigured: supply.providerCredentialConfigured,
+      subscriptionAccounts: supply.subscriptionAccounts,
       selectedProfileId: null,
       requestedLogicalModelId: null,
       workspaceId: replaceNow.workspaceId,
@@ -660,12 +661,13 @@ export function createExecutionModule(
     if (!('id' in agent) || !isAgentLaunchable(computeReadiness(agent))) {
       return { kind: 'refused', reason: 'selection_unavailable' };
     }
+    const supply = await gateway.observeSupply(snapshot);
     const { setup, diagnostics } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: turnRunner.turnExecution.supportedFeatures,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured: gateway.providerCredentialConfigured,
-      subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+      providerCredentialConfigured: supply.providerCredentialConfigured,
+      subscriptionAccounts: supply.subscriptionAccounts,
       selectedProfileId: targetProfileId ?? null,
       requestedLogicalModelId: targetModelId ?? null,
       workspaceId: occurrence.workspaceId,

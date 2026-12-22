@@ -1155,12 +1155,19 @@ export function createWorkerTurnRunner(deps: {
     const userConfig = responsibleUserId
       ? snapshot.userConfigs.find(({ userId }) => userId === responsibleUserId)?.config
       : undefined;
+    const supply =
+      typeof gateway.observeSupply === 'function'
+        ? await gateway.observeSupply(snapshot)
+        : {
+            providerCredentialConfigured: gateway.providerCredentialConfigured,
+            subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+          };
     const { setup, diagnostics } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured: gateway.providerCredentialConfigured,
-      subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+      providerCredentialConfigured: supply.providerCredentialConfigured,
+      subscriptionAccounts: supply.subscriptionAccounts,
       selectedProfileId: storedTurn.agentProfileId ?? null,
       requestedLogicalModelId: start.modelId ?? null,
       workspaceId,

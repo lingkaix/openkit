@@ -443,7 +443,8 @@ export function projectWorkerStorageBindingRow(
     ...(row.delete_deadline_at && row.state === 'purge-pending'
       ? { deleteDeadlineAt: row.delete_deadline_at }
       : {}),
-    ...(row.delete_request_id && row.state === 'purge-pending'
+    ...(row.delete_request_id &&
+    (row.state === 'purge-pending' || row.state === 'purged' || row.state === 'unknown')
       ? { deleteRequestId: row.delete_request_id }
       : {}),
     ...(row.delete_loss_reason ? { deleteLossReason: row.delete_loss_reason } : {}),

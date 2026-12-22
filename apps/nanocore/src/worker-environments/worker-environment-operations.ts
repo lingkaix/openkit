@@ -24,7 +24,10 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import type {
+  VolumeErasureProof,
+  WorkerEnvironmentRuntimeEffects,
+} from '../runtime/worker-environment-runtime-effects.js';
 import {
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -34,6 +37,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { listWorkspaceSchedulerAdmissionsOffMain } from '../storage/scheduler-storage-ops.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
+  findWorkerStoragePurgeCommitOffMain,
   listWorkerStorageBindingsOffMain,
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
@@ -407,6 +411,40 @@ export function createWorkerEnvironmentOperations(
         return purgeResponse(input.requestId, binding, outcome);
       }
 
+      // A-PRT-106: If this requestId already mutated Volume state (V5/V6/V7/V8) in nanohost.sqlite
+      // before its Workspace receipt was recorded, fail closed with recovery_required instead of
+      // inferring ordinary not_found or issuing a second Host mutation / replacement receipt.
+      const priorVolumeCommit = await findWorkerStoragePurgeCommitOffMain(dataRoot, {
+        storageRef: input.storageRef,
+        requestId: input.requestId,
+      });
+      if (
+        priorVolumeCommit.binding &&
+        priorVolumeCommit.binding.workspaceId === context.workspaceId &&
+        (priorVolumeCommit.matchedByBindingDeleteRequest ||
+          priorVolumeCommit.matchedCommit !== null)
+      ) {
+        await requireOperationAuthority(context, true);
+        if (priorVolumeCommit.binding.contributors.length > 0) {
+          const { visible } = await visibleThreadsFor(
+            context,
+            priorVolumeCommit.binding.contributors.map((contributor) => contributor.threadId)
+          );
+          if (
+            !priorVolumeCommit.binding.contributors.every(contributorIsAuthorized(context, visible))
+          ) {
+            throw new WorkerEnvironmentOperationError(
+              'not_found',
+              'Worker environment was not found.'
+            );
+          }
+        }
+        throw new WorkerEnvironmentOperationError(
+          'recovery_required',
+          'Worker environment purge mutated Volume state before recording its Workspace receipt.'
+        );
+      }
+
       const { storageRef } = input;
       if (activePurges.has(storageRef)) {
         throw new WorkerEnvironmentOperationError(
@@ -595,7 +633,11 @@ export function createWorkerEnvironmentOperations(
           }
         };
 
+        const deleteDeadlineMs = pending.deleteDeadlineAt
+          ? Date.parse(pending.deleteDeadlineAt)
+          : Number.NaN;
         let outcome: 'purged' | 'retained' | 'unknown';
+        let verifiedErasureProof: VolumeErasureProof | null = null;
         if (!pinnedTarget) {
           outcome = 'unknown';
         } else {
@@ -611,48 +653,112 @@ export function createWorkerEnvironmentOperations(
                   ? input.requestId
                   : (pending.deleteRequestId ?? input.requestId),
                 volumeTarget: pinnedTarget.volumeTarget,
+                ...(Number.isFinite(deleteDeadlineMs) ? { deadline: deleteDeadlineMs } : {}),
+                ...(context.signal ? { signal: context.signal } : {}),
               };
               if (inspectOnly) {
-                const inspection = await runtimeEffects.inspectStorage(effect);
-                outcome = classifyPendingPurgeInspection(pending, inspection);
+                const priorPurge =
+                  pending.deleteRequestId && runtimeEffects.lookupPurgeReceipt
+                    ? await runtimeEffects.lookupPurgeReceipt({
+                        binding: pending,
+                        deleteRequestId: pending.deleteRequestId,
+                        volumeTarget: pinnedTarget.volumeTarget,
+                      })
+                    : null;
+                if (
+                  priorPurge &&
+                  priorPurge.state === 'purged' &&
+                  priorPurge.storageRef === storageRef &&
+                  matchesVolumeErasureProof(pending, pinnedTarget, priorPurge.erasureProof)
+                ) {
+                  outcome = 'purged';
+                  verifiedErasureProof = priorPurge.erasureProof;
+                } else {
+                  const inspection = await runtimeEffects.inspectStorage(effect);
+                  const classified = classifyPendingPurgeInspection(
+                    pending,
+                    inspection,
+                    pinnedTarget
+                  );
+                  outcome = classified.outcome;
+                  verifiedErasureProof = classified.erasureProof;
+                }
               } else {
                 const result = await runtimeEffects.purgeStorage(effect);
-                outcome =
-                  result.storageRef !== storageRef
-                    ? 'unknown'
-                    : result.state === 'purged'
-                      ? 'purged'
-                      : result.state === 'retained'
-                        ? 'retained'
-                        : 'unknown';
+                if (result.storageRef !== storageRef) {
+                  outcome = 'unknown';
+                } else if (
+                  result.state === 'purged' &&
+                  matchesVolumeErasureProof(pending, pinnedTarget, result.erasureProof)
+                ) {
+                  outcome = 'purged';
+                  verifiedErasureProof = result.erasureProof;
+                } else if (result.state === 'retained') {
+                  outcome = 'retained';
+                } else {
+                  outcome = 'unknown';
+                }
               }
             } catch {
               outcome = 'unknown';
+              verifiedErasureProof = null;
             }
           }
         }
-        if (!(await authorizeCallerAndBinding())) throw refusal;
+        const commitContext: WorkerEnvironmentOperationContext = context.signal?.aborted
+          ? { actor: context.actor, caller: context.caller, workspaceId: context.workspaceId }
+          : context;
+        const readCurrentForCommit = async () => {
+          try {
+            return await readAuthorizedBinding(commitContext, storageRef, true);
+          } catch (error) {
+            throw purgeDecisionError(error);
+          }
+        };
+        if (context.signal?.aborted) {
+          const current = await readCurrentForCommit();
+          if (
+            current.state !== 'purge-pending' ||
+            current.revision !== pending.revision ||
+            current.attachmentGeneration !== pending.attachmentGeneration ||
+            current.runtimeTargetId !== pending.runtimeTargetId ||
+            current.deploymentId !== pending.deploymentId ||
+            current.hostStoreId !== pending.hostStoreId ||
+            current.scopeDigest !== pending.scopeDigest ||
+            current.layoutDigest !== pending.layoutDigest
+          ) {
+            throw purgeRevisionConflict();
+          }
+        } else if (!(await authorizeCallerAndBinding())) {
+          throw refusal;
+        }
 
-        const deleteDeadlineMs = pending.deleteDeadlineAt
-          ? Date.parse(pending.deleteDeadlineAt)
-          : Number.NaN;
         const v8DeadlineExpired =
           Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
         let settled: WorkerStorageBinding;
         let responseOutcome: 'purged' | 'retained' | 'unknown';
-        if ((outcome === 'purged' && pinnedTarget) || v8DeadlineExpired || hostFenced) {
-          responseOutcome = outcome === 'purged' && pinnedTarget ? 'purged' : 'unknown';
+        if (
+          (outcome === 'purged' && verifiedErasureProof !== null && pinnedTarget) ||
+          v8DeadlineExpired ||
+          hostFenced
+        ) {
+          responseOutcome =
+            outcome === 'purged' && verifiedErasureProof !== null && pinnedTarget
+              ? 'purged'
+              : 'unknown';
           try {
             settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
               kind: 'purge-settle',
               storageRef,
               expectedRevision: pending.revision,
               outcome: responseOutcome,
+              settlementRequestId: input.requestId,
               deleteRequestId: pending.deleteRequestId ?? input.requestId,
-              ...(responseOutcome === 'purged' && pinnedTarget
+              ...(responseOutcome === 'purged' && verifiedErasureProof
                 ? {
-                    physicalEpoch: pinnedTarget.physicalEpoch,
-                    receiptStoreId: pinnedTarget.receiptStoreId,
+                    erasureProof: verifiedErasureProof,
+                    physicalEpoch: verifiedErasureProof.physicalEpoch,
+                    receiptStoreId: verifiedErasureProof.receiptStoreId,
                   }
                 : {}),
             });
@@ -679,17 +785,17 @@ export function createWorkerEnvironmentOperations(
 
         const response = purgeResponse(input.requestId, settled, responseOutcome);
         await recordWorkerEnvironmentPurgeReceiptOffMain(dataRoot, {
-          workspaceId: context.workspaceId,
-          caller: context.caller,
+          workspaceId: commitContext.workspaceId,
+          caller: commitContext.caller,
           storageRef,
           requestId: input.requestId,
           outcome: responseOutcome,
           semanticInput,
-          signal: context.signal,
+          signal: commitContext.signal,
         });
-        await requireOperationAuthority(context, true);
+        await requireOperationAuthority(commitContext, true);
         if (response.environment !== null) {
-          await readAuthorizedBinding(context, response.storageRef, true);
+          await readAuthorizedBinding(commitContext, response.storageRef, true);
         }
         return response;
       } finally {
@@ -722,18 +828,49 @@ function purgeRevisionConflict(): WorkerEnvironmentOperationError {
   );
 }
 
+function matchesVolumeErasureProof(
+  pending: WorkerStorageBinding,
+  pinnedTarget: { readonly physicalEpoch: string; readonly receiptStoreId: string },
+  proof: VolumeErasureProof | null | undefined
+): proof is VolumeErasureProof {
+  return Boolean(
+    proof &&
+      (proof.kind === 'storage_purge_ack' || proof.kind === 'erasure_tombstone') &&
+      proof.storageRef === pending.storageRef &&
+      proof.attachmentGeneration === pending.attachmentGeneration &&
+      pending.deleteRequestId !== null &&
+      proof.deleteRequestId === pending.deleteRequestId &&
+      proof.physicalEpoch === pinnedTarget.physicalEpoch &&
+      pending.hostStoreId !== null &&
+      proof.receiptStoreId === pending.hostStoreId &&
+      proof.receiptStoreId === pinnedTarget.receiptStoreId
+  );
+}
+
 function classifyPendingPurgeInspection(
   pending: WorkerStorageBinding,
-  inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>
-): 'purged' | 'retained' | 'unknown' {
-  if (inspection.storageRef !== pending.storageRef) return 'unknown';
+  inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>,
+  pinnedTarget: { readonly physicalEpoch: string; readonly receiptStoreId: string }
+): {
+  readonly outcome: 'purged' | 'retained' | 'unknown';
+  readonly erasureProof: VolumeErasureProof | null;
+} {
+  if (inspection.storageRef !== pending.storageRef) {
+    return { outcome: 'unknown', erasureProof: null };
+  }
   if (
     inspection.state === 'missing' &&
     inspection.attachment === null &&
     (inspection.scopeDigest === null || inspection.scopeDigest === pending.scopeDigest) &&
     (inspection.layoutDigest === null || inspection.layoutDigest === pending.layoutDigest)
   ) {
-    return 'purged';
+    // V7 requires an original authenticated erasure acknowledgement or verified tombstone matched
+    // to exact Volume, generation, delete intent, Epoch, and pinned Host store. Ordinary `missing`
+    // without proof preserves a pending `unknown` outcome (V8 applies only on its own trigger).
+    if (matchesVolumeErasureProof(pending, pinnedTarget, inspection.erasureProof)) {
+      return { outcome: 'purged', erasureProof: inspection.erasureProof };
+    }
+    return { outcome: 'unknown', erasureProof: null };
   }
   if (
     inspection.state !== 'available' ||
@@ -741,28 +878,34 @@ function classifyPendingPurgeInspection(
     inspection.scopeDigest !== pending.scopeDigest ||
     inspection.layoutDigest !== pending.layoutDigest
   ) {
-    return 'unknown';
+    return { outcome: 'unknown', erasureProof: null };
   }
-  if (inspection.targets.length !== pending.targets.length) return 'unknown';
+  if (inspection.targets.length !== pending.targets.length) {
+    return { outcome: 'unknown', erasureProof: null };
+  }
   const expectedTargets = new Map(
     pending.targets.map((target) => [target.target, target] as const)
   );
   const seenTargets = new Set<string>();
   const seenVolumes = new Set<string>();
   for (const actual of inspection.targets) {
-    if (seenTargets.has(actual.target) || seenVolumes.has(actual.volumeRef)) return 'unknown';
+    if (seenTargets.has(actual.target) || seenVolumes.has(actual.volumeRef)) {
+      return { outcome: 'unknown', erasureProof: null };
+    }
     const expected = expectedTargets.get(actual.target);
     if (
       !expected ||
       expected.volumeRef !== actual.volumeRef ||
       expected.initialized !== actual.initialized
     ) {
-      return 'unknown';
+      return { outcome: 'unknown', erasureProof: null };
     }
     seenTargets.add(actual.target);
     seenVolumes.add(actual.volumeRef);
   }
-  return seenTargets.size === expectedTargets.size ? 'retained' : 'unknown';
+  return seenTargets.size === expectedTargets.size
+    ? { outcome: 'retained', erasureProof: null }
+    : { outcome: 'unknown', erasureProof: null };
 }
 
 function purgeResponse(

@@ -58,6 +58,18 @@ export interface PreparedWorkerEnvironmentImage {
   readonly layoutDigest: string;
 }
 
+/** Authenticated erasure acknowledgement or verified tombstone bound to the exact Volume and intent. */
+export interface VolumeErasureProof {
+  readonly kind: 'storage_purge_ack' | 'erasure_tombstone';
+  readonly storageRef: string;
+  readonly attachmentGeneration: number;
+  readonly deleteRequestId: string;
+  readonly physicalEpoch: string;
+  readonly receiptStoreId: string;
+  readonly objectId?: string | undefined;
+  readonly attempt?: number | undefined;
+}
+
 /** Internal host-observed retained-storage status used for Core verification and projection. */
 export interface WorkerEnvironmentStorageInspection {
   readonly attachment: {
@@ -84,6 +96,8 @@ export interface WorkerEnvironmentStorageInspection {
     readonly target: string;
     readonly volumeRef: string;
   }[];
+  /** Optional authenticated erasure acknowledgement or verified tombstone; mere absence carries none. */
+  readonly erasureProof?: VolumeErasureProof | null | undefined;
 }
 
 /** Admitted read-only inspection of one exact Core storage association. */
@@ -124,6 +138,16 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly operation: 'image.acquire' | 'image.build';
   }): Promise<unknown>;
   readonly inspectStorage: WorkerStorageInspector;
+  /** Reads an already-committed original `storage.purge` acknowledgement without dispatching a second purge. */
+  lookupPurgeReceipt?(input: {
+    readonly binding: WorkerStorageBinding;
+    readonly deleteRequestId: string;
+    readonly volumeTarget: NonNullable<HostStorageRunRequest['volumeTarget']>;
+  }): Promise<{
+    readonly state: 'purged';
+    readonly storageRef: string;
+    readonly erasureProof: VolumeErasureProof;
+  } | null>;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
     readonly authorize: () => boolean | Promise<boolean>;
@@ -131,7 +155,12 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly commandRequestId: string;
     readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
     readonly deadline?: number;
-  }): Promise<{ readonly state: 'purged' | 'retained' | 'unknown'; readonly storageRef: string }>;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly state: 'purged' | 'retained' | 'unknown';
+    readonly storageRef: string;
+    readonly erasureProof?: VolumeErasureProof | null | undefined;
+  }>;
 }
 
 /** Creates the narrow environment-operation adapter over the existing NanoHost object exchange. */
@@ -327,6 +356,39 @@ export function createWorkerEnvironmentRuntimeEffects(
       return result;
     },
 
+    async lookupPurgeReceipt(input) {
+      if (!dispatch.objectExchange) return null;
+      const objectId = effectRequestId(input.deleteRequestId, 'storage.purge');
+      const proof = await dispatch.objectExchange.readStoragePurgeProof(
+        objectId,
+        input.volumeTarget.targetId
+      );
+      if (
+        !proof ||
+        proof.objectId !== objectId ||
+        proof.storageRef !== input.binding.storageRef ||
+        proof.attachmentGeneration !== input.binding.attachmentGeneration ||
+        proof.physicalEpoch !== input.volumeTarget.physicalEpoch ||
+        proof.receiptStoreId !== input.volumeTarget.hostStoreId
+      ) {
+        return null;
+      }
+      return {
+        state: 'purged',
+        storageRef: proof.storageRef,
+        erasureProof: {
+          kind: proof.kind,
+          storageRef: proof.storageRef,
+          attachmentGeneration: proof.attachmentGeneration,
+          deleteRequestId: input.deleteRequestId,
+          physicalEpoch: proof.physicalEpoch,
+          receiptStoreId: proof.receiptStoreId,
+          objectId: proof.objectId,
+          attempt: proof.attempt,
+        },
+      };
+    },
+
     async purgeStorage(input) {
       const assertPurge = deliveryAuthority(input.authorize);
       const check = assertPurge();
@@ -355,12 +417,8 @@ export function createWorkerEnvironmentRuntimeEffects(
             storageRef: input.binding.storageRef,
           },
           ...(input.volumeTarget ? { volumeTarget: input.volumeTarget } : {}),
-          ...(input.deadline === undefined
-            ? {}
-            : {
-                deliveryDeadlineUnixMs: input.deadline,
-                signal: AbortSignal.timeout(Math.max(0, input.deadline - Date.now())),
-              }),
+          ...(input.deadline === undefined ? {} : { deliveryDeadlineUnixMs: input.deadline }),
+          ...(input.signal ? { signal: input.signal } : {}),
         });
       } catch (error) {
         if (
@@ -374,7 +432,10 @@ export function createWorkerEnvironmentRuntimeEffects(
         }
         throw error;
       }
-      const result = requirePurgeResult(reply);
+      const result = requirePurgeResult(reply, {
+        commandRequestId: input.commandRequestId,
+        objectId: requestId,
+      });
       if (result.storageRef !== input.binding.storageRef) {
         throw new Error('NanoHost storage purge returned a different association.');
       }
@@ -405,6 +466,7 @@ type VolumeEraseTarget = Omit<
 type VolumeErasure =
   | {
       readonly outcome: 'purged';
+      readonly erasureProof: VolumeErasureProof;
       readonly hostProof: {
         readonly hostStoreId: string;
         readonly attachmentGeneration: number;
@@ -506,10 +568,22 @@ async function settleDeletedWorkspaceVolume(input: {
     throw error;
   }
   if (!(await authorize())) return false;
-  if (result.storageRef !== binding.storageRef || result.state !== 'purged')
+  if (
+    result.storageRef !== binding.storageRef ||
+    result.state !== 'purged' ||
+    !result.erasureProof ||
+    (result.erasureProof.kind !== 'storage_purge_ack' &&
+      result.erasureProof.kind !== 'erasure_tombstone') ||
+    result.erasureProof.storageRef !== binding.storageRef ||
+    result.erasureProof.attachmentGeneration !== binding.attachmentGeneration ||
+    result.erasureProof.deleteRequestId !== binding.deleteRequestId ||
+    result.erasureProof.physicalEpoch !== volumeTarget.physicalEpoch ||
+    result.erasureProof.receiptStoreId !== binding.hostStoreId
+  )
     return lose('unresolved-cleanup');
   await input.settle(binding, {
     outcome: 'purged',
+    erasureProof: result.erasureProof,
     hostProof: {
       hostStoreId: binding.hostStoreId,
       attachmentGeneration: binding.attachmentGeneration,
@@ -626,17 +700,63 @@ export function requireStorageInspection(value: unknown): WorkerEnvironmentStora
   };
 }
 
-/** Reads the known whole-association purge result. */
-function requirePurgeResult(value: unknown): {
+/** Reads the known whole-association purge result and any attached authenticated erasure proof. */
+function requirePurgeResult(
+  value: unknown,
+  expected?: { readonly commandRequestId: string; readonly objectId: string }
+): {
   readonly state: 'purged' | 'retained' | 'unknown';
   readonly storageRef: string;
+  readonly erasureProof?: VolumeErasureProof | null | undefined;
 } {
   const record = requireRecord(value, 'storage purge');
 
   if (record.state !== 'purged' && record.state !== 'retained' && record.state !== 'unknown') {
     throw new Error('NanoHost storage purge state is invalid.');
   }
-  return { state: record.state, storageRef: requiredString(record.storageRef, 'storage') };
+  const storageRef = requiredString(record.storageRef, 'storage');
+  const rawProof = record.erasureProof;
+  let erasureProof: VolumeErasureProof | null = null;
+  if (rawProof && typeof rawProof === 'object' && !Array.isArray(rawProof)) {
+    const p = rawProof as Record<string, unknown>;
+    if (
+      (p.kind === 'storage_purge_ack' || p.kind === 'erasure_tombstone') &&
+      typeof p.storageRef === 'string' &&
+      p.storageRef === storageRef &&
+      typeof p.physicalEpoch === 'string' &&
+      p.physicalEpoch.length > 0 &&
+      typeof p.receiptStoreId === 'string' &&
+      p.receiptStoreId.length > 0 &&
+      typeof p.attachmentGeneration === 'number' &&
+      Number.isSafeInteger(p.attachmentGeneration) &&
+      p.attachmentGeneration >= 0 &&
+      (expected === undefined || p.objectId === expected.objectId)
+    ) {
+      const deleteRequestId =
+        typeof p.deleteRequestId === 'string' && p.deleteRequestId.length > 0
+          ? p.deleteRequestId
+          : (expected?.commandRequestId ?? '');
+      if (deleteRequestId.length > 0) {
+        erasureProof = {
+          kind: p.kind,
+          storageRef: p.storageRef,
+          attachmentGeneration: p.attachmentGeneration,
+          deleteRequestId,
+          physicalEpoch: p.physicalEpoch,
+          receiptStoreId: p.receiptStoreId,
+          ...(typeof p.objectId === 'string' ? { objectId: p.objectId } : {}),
+          ...(typeof p.attempt === 'number' && Number.isSafeInteger(p.attempt)
+            ? { attempt: p.attempt }
+            : {}),
+        };
+      }
+    }
+  }
+  return {
+    state: record.state,
+    storageRef,
+    ...(erasureProof ? { erasureProof } : {}),
+  };
 }
 
 /** Reads one exact digest from an acquire/build result. */

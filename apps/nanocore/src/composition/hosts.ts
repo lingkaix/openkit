@@ -17,7 +17,10 @@ import {
 import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token-store.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
-import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
+import {
+  NanoHostEffectNotEnqueuedError,
+  workerEnvironmentEffectRequestId,
+} from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
@@ -41,6 +44,7 @@ import {
 } from '../runtime/nanohost-transport-readiness.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
+  readNanoHostDesiredObjectOffMain,
   readWorkerImageSettlementOffMain,
   recordWorkerImageSettlementOffMain,
 } from '../storage/nanohost-desired-objects-storage-ops.js';
@@ -51,6 +55,7 @@ import {
   type TargetPublicationBarrierController,
 } from '../storage/nanohost-transport-owner.js';
 import type { StorageResult } from '../storage/storage-owner.js';
+import { readWorkerStorageBindingOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Live Hosts authority exported to later owner modules (for example Execution). */
@@ -301,6 +306,157 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     },
     stageTransferExport: transferStagers.stageTransferExport,
     stageTransferCollectCandidate: transferStagers.stageTransferCollectCandidate,
+    verifyStorageAdmission: async ({
+      readiness,
+      operation,
+      objectId,
+      spec,
+      retirementInspection,
+      volumeTarget,
+    }) => {
+      const live = readinessController?.readCurrentReadiness();
+      if (
+        !live ||
+        live.targetId !== readiness.targetId ||
+        live.identityId !== readiness.identityId ||
+        live.deploymentId !== readiness.deploymentId ||
+        live.physicalEpoch !== readiness.physicalEpoch ||
+        live.connectionGeneration !== readiness.connectionGeneration ||
+        live.receiptStoreId !== readiness.receiptStoreId
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          operation,
+          objectId,
+          'NanoHost physical readiness changed before storage admission.'
+        );
+      }
+      const durableTarget = await readNanoHostRuntimeTargetOffMain(dataRoot, live.targetId);
+      if (
+        !durableTarget ||
+        durableTarget.fenced ||
+        !durableTarget.ready ||
+        !durableTarget.predecessorFenced ||
+        durableTarget.targetId !== live.targetId ||
+        durableTarget.identityId !== live.identityId ||
+        durableTarget.deploymentId !== live.deploymentId ||
+        durableTarget.connectionGeneration !== live.connectionGeneration ||
+        durableTarget.physicalEpoch !== live.physicalEpoch ||
+        durableTarget.receiptStoreId !== live.receiptStoreId
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          operation,
+          objectId,
+          'NanoHost durable RuntimeTarget does not match current authenticated readiness.'
+        );
+      }
+      if (volumeTarget) {
+        if (
+          volumeTarget.targetId !== live.targetId ||
+          volumeTarget.identityId !== live.identityId ||
+          volumeTarget.deploymentId !== live.deploymentId ||
+          volumeTarget.connectionGeneration !== live.connectionGeneration ||
+          volumeTarget.physicalEpoch !== live.physicalEpoch ||
+          volumeTarget.hostStoreId !== live.receiptStoreId
+        ) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost volume target pin does not match current authenticated readiness.'
+          );
+        }
+      }
+      if (operation === 'storage.purge') {
+        if (!volumeTarget) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'Destructive storage purge requires an authenticated volume target pin.'
+          );
+        }
+        const binding = await readWorkerStorageBindingOffMain(dataRoot, spec.storageRef);
+        if (
+          !binding ||
+          binding.state !== 'purge-pending' ||
+          binding.runtimeTargetId !== live.targetId ||
+          binding.deploymentId !== live.deploymentId ||
+          binding.hostStoreId !== live.receiptStoreId ||
+          binding.attachmentGeneration !== spec.attachmentGeneration ||
+          !binding.deleteRequestId ||
+          workerEnvironmentEffectRequestId(binding.deleteRequestId, 'storage.purge') !== objectId
+        ) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost storage purge does not match the committed Deleting Volume pin and intent.'
+          );
+        }
+        return {};
+      }
+      if (retirementInspection) {
+        if (
+          operation !== 'storage.inspect' ||
+          retirementInspection.requestId !== objectId ||
+          retirementInspection.storageRef !== spec.storageRef ||
+          retirementInspection.attachmentGeneration !== spec.attachmentGeneration ||
+          retirementInspection.target.targetId !== live.targetId ||
+          retirementInspection.target.identityId !== live.identityId ||
+          retirementInspection.target.deploymentId !== live.deploymentId ||
+          retirementInspection.target.connectionGeneration !== live.connectionGeneration ||
+          retirementInspection.target.physicalEpoch !== live.physicalEpoch ||
+          retirementInspection.target.receiptStoreId !== live.receiptStoreId
+        ) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost retirement inspection pin does not match current authenticated readiness.'
+          );
+        }
+        const durableInspection = await readNanoHostDesiredObjectOffMain(
+          dataRoot,
+          live.targetId,
+          retirementInspection.requestId
+        );
+        if (
+          !durableInspection ||
+          durableInspection.kind !== 'storage' ||
+          durableInspection.settlementMeta?.retirementInspection !== true ||
+          durableInspection.spec.operation !== 'inspect' ||
+          durableInspection.spec.storageRef !== retirementInspection.storageRef ||
+          durableInspection.spec.attachmentGeneration !==
+            retirementInspection.attachmentGeneration ||
+          durableInspection.originEpochId !== live.physicalEpoch
+        ) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost retirement inspection is not durably admitted in Core.'
+          );
+        }
+        return {};
+      }
+      const binding = await readWorkerStorageBindingOffMain(dataRoot, spec.storageRef);
+      const writerHold =
+        binding?.writerHold &&
+        binding.currentSandboxBindingRef &&
+        binding.attachmentGeneration === spec.attachmentGeneration &&
+        binding.runtimeTargetId === live.targetId &&
+        binding.deploymentId === live.deploymentId
+          ? {
+              storageRef: spec.storageRef,
+              revision: binding.revision,
+              attachmentGeneration: binding.attachmentGeneration,
+              sandboxBindingRef: binding.currentSandboxBindingRef,
+              targetId: live.targetId,
+              deploymentId: live.deploymentId,
+              physicalEpoch: live.physicalEpoch,
+              connectionGeneration: live.connectionGeneration,
+              scopeDigest: binding.scopeDigest,
+              layoutDigest: binding.layoutDigest,
+              targets: binding.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
+            }
+          : undefined;
+      return { writerHold };
+    },
     createNotEnqueuedError: (operation, objectId, message) =>
       new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });

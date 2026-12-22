@@ -409,7 +409,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     expect(deleting.state).toBe('purge-pending');
     expect(deleting.revision).toBe(5);
 
-    // V7 requires the live online physical Epoch (missing or wrong Epoch refuses).
+    // V7 requires an explicit erasureProof matching exact Volume, generation, deleteRequestId, Epoch, and store.
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'purge-settle',
@@ -426,8 +426,33 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         storageRef: ref1,
         expectedRevision: 5,
         outcome: 'purged',
-        physicalEpoch: allocateEntityId('hepoch'),
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: ref1,
+          attachmentGeneration: deleting.attachmentGeneration,
+          deleteRequestId: deleting.deleteRequestId!,
+          physicalEpoch: allocateEntityId('hepoch'),
+          receiptStoreId: 'a'.repeat(64),
+        },
         now: '2026-12-22T01:04:40.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-settle',
+        storageRef: ref1,
+        expectedRevision: 5,
+        outcome: 'purged',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: ref1,
+          attachmentGeneration: deleting.attachmentGeneration + 1,
+          deleteRequestId: deleting.deleteRequestId!,
+          physicalEpoch: epoch,
+          receiptStoreId: 'a'.repeat(64),
+        },
+        now: '2026-12-22T01:04:45.000Z',
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });
 
@@ -436,7 +461,14 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       storageRef: ref1,
       expectedRevision: 5,
       outcome: 'purged',
-      physicalEpoch: epoch,
+      erasureProof: {
+        kind: 'storage_purge_ack',
+        storageRef: ref1,
+        attachmentGeneration: deleting.attachmentGeneration,
+        deleteRequestId: deleting.deleteRequestId!,
+        physicalEpoch: epoch,
+        receiptStoreId: 'a'.repeat(64),
+      },
       now: '2026-12-22T01:05:00.000Z',
     });
     expect(deleted.state).toBe('purged');
@@ -1144,6 +1176,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             originalKey: `guard-v7:${p.physicalEpoch ?? 'none'}`,
             evidence: {
               kind: 'volume-erased',
+              proofKind: 'storage_purge_ack',
               storageRef: 'vol_mat_guard',
               physicalEpoch: p.physicalEpoch ?? '',
               receiptStoreId: 'f'.repeat(64),
@@ -2909,9 +2942,14 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         storageRef: 'vol_pinned_b',
         expectedRevision: 2,
         outcome: 'purged',
-        physicalEpoch: epoch1,
-        receiptStoreId: storeA,
-        deleteRequestId: 'del_req_b',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: 'vol_pinned_b',
+          attachmentGeneration: 0,
+          deleteRequestId: 'del_req_b',
+          physicalEpoch: epoch1,
+          receiptStoreId: storeA,
+        },
         now: '2026-12-22T06:00:06.000Z',
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });

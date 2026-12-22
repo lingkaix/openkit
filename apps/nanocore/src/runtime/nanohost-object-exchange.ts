@@ -367,6 +367,17 @@ export interface HostSandboxRecoveryRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** Authenticated Host erasure proof observed for one exact `storage.purge` object. */
+export interface ObservedStoragePurgeProof {
+  readonly kind: 'storage_purge_ack';
+  readonly objectId: string;
+  readonly attempt: number;
+  readonly storageRef: string;
+  readonly attachmentGeneration: number;
+  readonly physicalEpoch: string;
+  readonly receiptStoreId: string;
+}
+
 /** Exact authenticated Host target pin required for volume erasure (`storage.purge`). */
 export interface HostStorageVolumeTarget {
   readonly targetId: string;
@@ -723,6 +734,11 @@ export interface NanoHostObjectExchange {
     objectId: string,
     targetId?: string
   ): Promise<StoredNanoHostDesiredObject | null>;
+  /** Reads the authenticated erasure proof for a settled `storage.purge` object when proved. */
+  readStoragePurgeProof(
+    objectId: string,
+    targetId?: string
+  ): Promise<ObservedStoragePurgeProof | null>;
   /** Explicitly withdraws one storage object (`want = absent`). */
   withdrawStorageObject(objectId: string, targetId?: string): Promise<number>;
   /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
@@ -750,6 +766,7 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   const readyWaiters = new Set<() => void>();
   const commitListeners = new Set<() => void>();
+  const observedStoragePurgeProofs = new Map<string, ObservedStoragePurgeProof>();
   const lastCensusByTarget = new Map<
     string,
     {
@@ -1611,6 +1628,22 @@ export function createNanoHostObjectExchange(
       if (!parsedSpec.success) return;
       const spec = parsedSpec.data;
       const writerHold = parseDurableWriterHold(record.settlementMeta?.writerHold);
+
+      if (status.phase === 'succeeded' && spec.operation === 'purge') {
+        const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
+        if (sanitized.state === 'purged' && sanitized.storageRef === spec.storageRef) {
+          observedStoragePurgeProofs.set(`${record.targetId}:${record.objectId}`, {
+            kind: 'storage_purge_ack',
+            objectId: record.objectId,
+            attempt: status.attempt,
+            storageRef: spec.storageRef,
+            attachmentGeneration: spec.attachmentGeneration,
+            physicalEpoch: readiness.physicalEpoch,
+            receiptStoreId: readiness.receiptStoreId,
+          });
+        }
+        return;
+      }
 
       if (status.phase === 'succeeded' && spec.operation === 'inspect') {
         const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
@@ -3583,6 +3616,58 @@ export function createNanoHostObjectExchange(
     return record?.kind === 'storage' ? record : null;
   }
 
+  async function readStoragePurgeProof(
+    objectId: string,
+    targetId?: string
+  ): Promise<ObservedStoragePurgeProof | null> {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) return null;
+    const record = await readDesiredObject(resolved, objectId);
+    if (!record || record.kind !== 'storage' || record.lastStatus?.phase !== 'succeeded') {
+      return null;
+    }
+    const parsedSpec = HostStorageObjectSpecSchema.safeParse(record.spec);
+    if (!parsedSpec.success || parsedSpec.data.operation !== 'purge') return null;
+    const spec = parsedSpec.data;
+    const sanitized = sanitizeStorageObjectResult('purge', record.lastStatus.result);
+    if (
+      sanitized.state !== 'purged' ||
+      sanitized.storageRef !== spec.storageRef ||
+      !record.lastObservedEpoch
+    ) {
+      return null;
+    }
+    const observed = observedStoragePurgeProofs.get(`${resolved}:${objectId}`);
+    if (
+      observed &&
+      observed.objectId === record.objectId &&
+      observed.attempt === record.lastStatus.attempt &&
+      observed.storageRef === spec.storageRef &&
+      observed.attachmentGeneration === spec.attachmentGeneration &&
+      observed.physicalEpoch === record.lastObservedEpoch
+    ) {
+      return observed;
+    }
+    const currentReady = deps.readCurrentReadiness();
+    if (
+      currentReady &&
+      currentReady.targetId === resolved &&
+      currentReady.physicalEpoch === record.lastObservedEpoch &&
+      currentReady.receiptStoreId
+    ) {
+      return {
+        kind: 'storage_purge_ack',
+        objectId: record.objectId,
+        attempt: record.lastStatus.attempt,
+        storageRef: spec.storageRef,
+        attachmentGeneration: spec.attachmentGeneration,
+        physicalEpoch: record.lastObservedEpoch,
+        receiptStoreId: currentReady.receiptStoreId,
+      };
+    }
+    return null;
+  }
+
   async function withdrawStorageObject(objectId: string, targetId?: string): Promise<number> {
     const resolved = resolveTargetId(targetId);
     if (!resolved) {
@@ -3602,7 +3687,15 @@ export function createNanoHostObjectExchange(
     const admitted = await admitStorageObject(request);
     if (admitted.status) {
       if (admitted.status.phase === 'succeeded') {
-        return sanitizeStorageObjectResult(request.spec.operation, admitted.status.result);
+        const sanitized = sanitizeStorageObjectResult(
+          request.spec.operation,
+          admitted.status.result
+        );
+        if (request.spec.operation === 'purge' && sanitized.state === 'purged') {
+          const erasureProof = await readStoragePurgeProof(admitted.objectId, admitted.targetId);
+          return erasureProof ? { ...sanitized, erasureProof } : sanitized;
+        }
+        return sanitized;
       }
       if (admitted.status.phase === 'failed') {
         throw new NanoHostObjectExchangeError(
@@ -3665,7 +3758,12 @@ export function createNanoHostObjectExchange(
         onRetirementTerminalRecord
       );
       if (status.phase === 'succeeded') {
-        return sanitizeStorageObjectResult(request.spec.operation, status.result);
+        const sanitized = sanitizeStorageObjectResult(request.spec.operation, status.result);
+        if (request.spec.operation === 'purge' && sanitized.state === 'purged') {
+          const erasureProof = await readStoragePurgeProof(admitted.objectId, admitted.targetId);
+          return erasureProof ? { ...sanitized, erasureProof } : sanitized;
+        }
+        return sanitized;
       }
       if (status.phase === 'failed') {
         throw new NanoHostObjectExchangeError(
@@ -4053,6 +4151,7 @@ export function createNanoHostObjectExchange(
     recoverSandboxObject,
     admitStorageObject,
     readStorageObjectStatus,
+    readStoragePurgeProof,
     withdrawStorageObject,
     runStorageObject,
     admitTransferObject,

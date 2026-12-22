@@ -69,6 +69,16 @@ export interface VolumeSchedulerRowRef {
   readonly choice: string | null;
 }
 
+/** Authenticated erasure proof required to commit V7 (Deleting -> Deleted). */
+export interface VolumeErasureProofInput {
+  readonly kind: 'storage_purge_ack' | 'erasure_tombstone';
+  readonly storageRef: string;
+  readonly attachmentGeneration: number;
+  readonly deleteRequestId: string;
+  readonly physicalEpoch: string;
+  readonly receiptStoreId: string;
+}
+
 /** Closed command union accepted by the Execution Volume storage owner. */
 export type WorkerStorageBindingCommand =
   | {
@@ -198,6 +208,8 @@ export type WorkerStorageBindingCommand =
       readonly storageRef: string;
       readonly expectedRevision: number;
       readonly outcome: 'purged' | 'retained' | 'unknown';
+      readonly erasureProof?: VolumeErasureProofInput | undefined;
+      readonly settlementRequestId?: string | undefined;
       readonly physicalEpoch?: string | undefined;
       readonly receiptStoreId?: string | undefined;
       readonly deleteRequestId?: string | undefined;
@@ -1321,12 +1333,13 @@ function mutateVolumeInTx(
         edgeId: 'V6',
         subjectKey: { storageRef: binding.storageRef },
         expectedVersion: input.expectedRevision,
-        originalKey: `vol-v6:${binding.storageRef}:${input.expectedRevision}`,
+        originalKey: `vol-v6:${binding.storageRef}:${input.expectedRevision}:${deleteRequestId}`,
+        requestId: deleteRequestId,
         committedAt: now,
         decide: () => ({
           authorized: true,
           patch: {
-            deleteRequestId: null,
+            deleteRequestId,
             deleteDeadlineAt: null,
             purgedAt: now,
             updatedAt: now,
@@ -1363,19 +1376,39 @@ function mutateVolumeInTx(
     throw workerStorageRevisionConflict();
   }
   if (input.outcome === 'purged') {
-    const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
-    const reportedStoreId = input.receiptStoreId ?? liveHost.receiptStoreId;
-    const reportedDeleteRequestId = input.deleteRequestId ?? binding.deleteRequestId ?? '';
+    const proof = input.erasureProof;
     if (
-      !binding.hostStoreId ||
-      binding.hostStoreId !== liveHost.receiptStoreId ||
-      reportedStoreId !== binding.hostStoreId ||
-      !binding.deleteRequestId ||
-      reportedDeleteRequestId !== binding.deleteRequestId
+      !proof ||
+      (proof.kind !== 'storage_purge_ack' && proof.kind !== 'erasure_tombstone') ||
+      typeof proof.storageRef !== 'string' ||
+      proof.storageRef.length === 0 ||
+      typeof proof.physicalEpoch !== 'string' ||
+      proof.physicalEpoch.length === 0 ||
+      typeof proof.receiptStoreId !== 'string' ||
+      proof.receiptStoreId.length === 0 ||
+      typeof proof.deleteRequestId !== 'string' ||
+      proof.deleteRequestId.length === 0 ||
+      !Number.isSafeInteger(proof.attachmentGeneration) ||
+      proof.attachmentGeneration < 0
     ) {
       throw new WorkerStorageBindingError(
         'storage_fenced',
-        'Volume erasure requires matching pinned Host store, Epoch, and original delete request.'
+        'Volume erasure requires an authenticated erasure acknowledgement or verified tombstone.'
+      );
+    }
+    const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, proof.physicalEpoch);
+    if (
+      !binding.hostStoreId ||
+      binding.hostStoreId !== liveHost.receiptStoreId ||
+      proof.storageRef !== binding.storageRef ||
+      proof.receiptStoreId !== binding.hostStoreId ||
+      proof.attachmentGeneration !== binding.attachmentGeneration ||
+      !binding.deleteRequestId ||
+      proof.deleteRequestId !== binding.deleteRequestId
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Volume erasure requires matching pinned Host store, Epoch, generation, and original delete request.'
       );
     }
     runLifecycleTransition(tx, {
@@ -1384,14 +1417,16 @@ function mutateVolumeInTx(
       edgeId: 'V7',
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
-      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}:${binding.deleteRequestId}`,
+      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}:${proof.deleteRequestId}`,
+      requestId: input.settlementRequestId ?? proof.deleteRequestId,
       evidence: {
         kind: 'volume-erased',
-        storageRef: binding.storageRef,
-        physicalEpoch: liveHost.physicalEpoch,
-        receiptStoreId: reportedStoreId,
-        attachmentGeneration: binding.attachmentGeneration,
-        deleteRequestId: reportedDeleteRequestId,
+        proofKind: proof.kind,
+        storageRef: proof.storageRef,
+        physicalEpoch: proof.physicalEpoch,
+        receiptStoreId: proof.receiptStoreId,
+        attachmentGeneration: proof.attachmentGeneration,
+        deleteRequestId: proof.deleteRequestId,
       },
       committedAt: now,
       decide: () => ({
@@ -1404,13 +1439,15 @@ function mutateVolumeInTx(
     });
   } else if (input.outcome === 'retained') {
     const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
+    const v8RequestId = input.settlementRequestId ?? binding.deleteRequestId ?? undefined;
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
       edgeId: 'V8',
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
-      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}`,
+      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}:${v8RequestId ?? 'v8'}`,
+      ...(v8RequestId ? { requestId: v8RequestId } : {}),
       evidence: {
         kind: 'volume-delete-loss',
         cause: 'permanent-error-or-mismatch',
@@ -1441,13 +1478,15 @@ function mutateVolumeInTx(
       // Transient uncertainty within delete bound keeps Deleting unchanged (no write).
       return;
     }
+    const v8RequestId = input.settlementRequestId ?? binding.deleteRequestId ?? undefined;
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
       edgeId: 'V8',
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
-      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}`,
+      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}:${v8RequestId ?? 'v8'}`,
+      ...(v8RequestId ? { requestId: v8RequestId } : {}),
       evidence: hostIsFenced
         ? {
             kind: 'volume-delete-loss',
@@ -1598,6 +1637,89 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
       p: { readonly storageRefs: readonly string[] }
     ): (WorkerStorageBinding | null)[] =>
       p.storageRefs.map((storageRef) => readVolumeBindingInTx(ctx.tx, storageRef)),
+  },
+
+  findPurgeCommitByRequest: {
+    kind: 'read',
+    op: 'execution.volume.find-purge-commit-by-request',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): { readonly storageRef: string; readonly requestId: string } => {
+      const obj = assertObject(payload, 'execution.volume.find-purge-commit-by-request');
+      return {
+        storageRef: assertNonEmptyString(obj.storageRef, 'storageRef'),
+        requestId: assertNonEmptyString(obj.requestId, 'requestId'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly binding: WorkerStorageBinding | null;
+        readonly matchedByBindingDeleteRequest: boolean;
+        readonly matchedCommit: {
+          readonly edgeId: string;
+          readonly originalKey: string;
+          readonly committedState: string;
+          readonly committedAt: string;
+        } | null;
+      },
+    handler: (
+      ctx,
+      p: { readonly storageRef: string; readonly requestId: string }
+    ): {
+      readonly binding: WorkerStorageBinding | null;
+      readonly matchedByBindingDeleteRequest: boolean;
+      readonly matchedCommit: {
+        readonly edgeId: string;
+        readonly originalKey: string;
+        readonly committedState: string;
+        readonly committedAt: string;
+      } | null;
+    } => {
+      const binding = readVolumeBindingInTx(ctx.tx, p.storageRef);
+      const commits = ctx.tx.all<{
+        readonly edge_id: string | null;
+        readonly original_key: string;
+        readonly committed_state: string;
+        readonly committed_at: string;
+      }>(
+        `SELECT edge_id, original_key, committed_state, committed_at
+         FROM lifecycle_original_commits
+         WHERE owner_module = 'Execution'
+           AND object_name = 'Volume'
+           AND edge_id IN ('V5', 'V6', 'V7', 'V8')
+           AND request_id = ?`,
+        p.requestId
+      );
+      const prefixes = [
+        `vol-v5:${p.storageRef}:`,
+        `vol-v6:${p.storageRef}:`,
+        `vol-v7:${p.storageRef}:`,
+        `vol-v8:${p.storageRef}:`,
+      ];
+      const match = commits.find(
+        (row) =>
+          row.edge_id !== null && prefixes.some((prefix) => row.original_key.startsWith(prefix))
+      );
+      return {
+        binding,
+        matchedByBindingDeleteRequest: binding !== null && binding.deleteRequestId === p.requestId,
+        matchedCommit:
+          match && match.edge_id !== null
+            ? {
+                edgeId: match.edge_id,
+                originalKey: match.original_key,
+                committedState: match.committed_state,
+                committedAt: match.committed_at,
+              }
+            : null,
+      };
+    },
   },
 
   select: {
@@ -1991,6 +2113,27 @@ export async function readWorkerEnvironmentGroupOffMain(
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.residentGroup,
+    input
+  );
+}
+
+/** Checks whether a Volume purge request already mutated `nanohost.sqlite` (V5–V8) off-Main. */
+export async function findWorkerStoragePurgeCommitOffMain(
+  dataRoot: string,
+  input: { readonly storageRef: string; readonly requestId: string }
+): Promise<{
+  readonly binding: WorkerStorageBinding | null;
+  readonly matchedByBindingDeleteRequest: boolean;
+  readonly matchedCommit: {
+    readonly edgeId: string;
+    readonly originalKey: string;
+    readonly committedState: string;
+    readonly committedAt: string;
+  } | null;
+}> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.findPurgeCommitByRequest,
     input
   );
 }

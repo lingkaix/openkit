@@ -587,6 +587,15 @@ export async function settleWorkerStoragePurge(
     readonly expectedRevision: number;
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
+    readonly erasureProof?: {
+      readonly kind: 'storage_purge_ack' | 'erasure_tombstone';
+      readonly storageRef: string;
+      readonly attachmentGeneration: number;
+      readonly deleteRequestId: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+    };
+    readonly settlementRequestId?: string;
     readonly physicalEpoch?: string;
     readonly receiptStoreId?: string;
     readonly deleteRequestId?: string;
