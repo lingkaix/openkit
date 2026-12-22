@@ -1,0 +1,90 @@
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { dirname } from 'node:path';
+import Database from 'better-sqlite3';
+import { userDbPath } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
+
+/**
+ * Tells a User database that was never created from one that was lost.
+ *
+ * A person gets their database on first use, so an absent file alone proves nothing. Core therefore
+ * records every User database once it exists. A recorded database that is absent or empty is lost:
+ * nothing creates a new one in its place. Only boot preparation and the storage worker call this.
+ */
+const recordKey = (userId: string) => `storage.user-database:${userId}`;
+
+/** `lost` also covers an empty file: this module never leaves one behind. */
+export function userDatabaseState(
+  core: Database.Database,
+  dataRoot: string,
+  userId: string
+): 'present' | 'lost' | 'never-created' {
+  const path = userDbPath(dataRoot, userId);
+  if (existsSync(path)) return statSync(path).size > 0 ? 'present' : 'lost';
+  return isRecorded(core, userId) ? 'lost' : 'never-created';
+}
+
+/** Records that this person's database exists, so that its later absence is a loss. */
+export function recordUserDatabase(core: Database.Database, userId: string): void {
+  if (isRecorded(core, userId)) return;
+  core
+    .prepare(
+      `INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, '{}', ?, 1)`
+    )
+    .run(recordKey(userId), new Date().toISOString());
+}
+
+/**
+ * Creates the database of a known person who has none, and records it.
+ *
+ * The file appears under its final name only when it is complete. A crash before the record leaves a
+ * complete file, which the next open records.
+ */
+export function createUserDatabase(
+  core: Database.Database,
+  dataRoot: string,
+  userId: string
+): boolean {
+  if (!core.prepare('SELECT 1 FROM users WHERE id = ?').get(userId)) return false;
+  const path = userDbPath(dataRoot, userId);
+  const unfinished = `${path}.creating`;
+  mkdirSync(dirname(path), { recursive: true });
+  for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`])
+    rmSync(file, { force: true });
+  const sqlite = new Database(unfinished);
+  try {
+    applyScopedMigrations({ scope: 'user', sqlite, dataRoot, userId });
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    sqlite.close();
+  }
+  sync(unfinished);
+  renameSync(unfinished, path);
+  sync(dirname(path));
+  recordUserDatabase(core, userId);
+  return true;
+}
+
+function isRecorded(core: Database.Database, userId: string): boolean {
+  return Boolean(
+    core.prepare('SELECT 1 FROM server_settings WHERE key = ?').get(recordKey(userId))
+  );
+}
+
+function sync(path: string): void {
+  const descriptor = openSync(path, 'r');
+  try {
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+}

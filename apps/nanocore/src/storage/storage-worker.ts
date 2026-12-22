@@ -27,6 +27,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
+import { createUserDatabase, recordUserDatabase, userDatabaseState } from './user-database.js';
 
 /**
  * The single generic off-Main storage wire envelope (CLEAN-BASE-1222 one shape).
@@ -516,6 +517,17 @@ export function wireStorageWorker(
     }
   };
 
+  /** Creates a person's database on first use, and refuses one that Core knows and that is gone. */
+  const admitUserDatabase = (userId: string): void => {
+    const corePath = coreDbPath(configuredRoot!);
+    if (!existsSync(corePath)) return;
+    const core = ensureOpen('core', corePath, 'core', undefined, 'write').sqlite;
+    const state = userDatabaseState(core, configuredRoot!, userId);
+    if (state === 'present') recordUserDatabase(core, userId);
+    else if (state === 'lost' || !createUserDatabase(core, configuredRoot!, userId))
+      throw new ControlStoreWorkerError('not-open', 'not-committed');
+  };
+
   const ensureOpen = (
     dbKey: string,
     dbPath: string,
@@ -573,6 +585,8 @@ export function wireStorageWorker(
     if (existing && !existing.sqlite.open) {
       openDbs.delete(dbKey);
     }
+
+    if (scope === 'user') admitUserDatabase(subjectId);
 
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {

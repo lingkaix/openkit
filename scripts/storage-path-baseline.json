@@ -666,9 +666,6 @@
   "storage/thread-dashboard-records.ts": {
     "native-database": 4
   },
-  "storage/thread-read-receipts.ts": {
-    "retired-path": 1
-  },
   "storage/thread-segmentation.ts": {
     "native-database": 1
   },

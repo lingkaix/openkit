@@ -34,6 +34,7 @@ const RULES = {
       'storage/db.ts',
       'storage/migrate.ts',
       'storage/storage-worker.ts',
+      'storage/user-database.ts',
     ],
   },
   transaction: {
@@ -53,7 +54,7 @@ const RULES = {
   },
   'second-writer': {
     say: 'a registered write owns this table; delete this statement or move it into that write',
-    owners: ['storage/migrate.ts'],
+    owners: ['storage/migrate.ts', 'storage/user-database.ts'],
   },
   'retired-path': {
     find: /\/(?:control-store-worker(?:-client)?|core-write-ports|control-store-admission\w*)\.js'/g,

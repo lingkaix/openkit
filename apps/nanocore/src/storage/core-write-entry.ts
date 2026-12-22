@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { CoreOwnerModuleId } from '@openkit/protocol';
+import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -118,6 +119,16 @@ function assertValidTarget(target: StorageDbTarget): void {
 }
 
 /**
+ * Refuses every use of a database that the start or a later check holds. A held file can still pass
+ * the checks of an open, so the hold itself decides, for a direct target as for a list of targets.
+ */
+function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
+  const [kind, id] = target.dbKey.split(':') as [string, string | undefined];
+  if (id === undefined) return;
+  assertScopeAdmitted(dataRoot, kind === 'user' ? 'user' : 'workspace', id);
+}
+
+/**
  * Single Main-thread client for the generic off-Main SQLite worker transport.
  *
  * Guarantees (CR-STORAGE-INV-1222 #1–#6):
@@ -156,6 +167,7 @@ export class CoreStorageClient {
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
     this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
+    assertTargetNotHeld(this.dataRoot, target);
     this.assertPreSendAvailable(options.signal, deadline);
     await this.send(
       {
@@ -226,6 +238,7 @@ export class CoreStorageClient {
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
     this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
+    assertTargetNotHeld(this.dataRoot, target);
     this.assertPreSendAvailable(options.signal, deadline);
 
     const reply = await this.send(
@@ -275,6 +288,7 @@ export class CoreStorageClient {
     this.assertPreSendAvailable(options.signal, deadline);
     await this.waitForHoldBounded(target.dbKey, deadline, options.signal);
     this.assertSelectionEpochUnchanged(target.dbKey, startEpoch);
+    assertTargetNotHeld(this.dataRoot, target);
     this.assertPreSendAvailable(options.signal, deadline);
 
     const reply = await this.send(

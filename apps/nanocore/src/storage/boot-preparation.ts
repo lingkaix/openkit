@@ -1,10 +1,8 @@
 import { existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
-  listChildDirectories,
   openBootVerifiedWorkspaceDb,
   openCoreDbWithIntegrityCheck,
   openUserDb,
@@ -12,6 +10,7 @@ import {
 } from './db.js';
 import { userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations, listAppliedMigrationIds } from './migrate.js';
+import { recordUserDatabase, userDatabaseState } from './user-database.js';
 
 /**
  * Checks and migrates every database of the data root.
@@ -29,8 +28,13 @@ export async function prepareDatabases(
   try {
     applyMigrations(core);
     holdUnusableWorkspaces(core);
-    for (const userId of listChildDirectories(join(dataRoot, 'users')))
+    for (const userId of knownUsers(core)) {
+      const state = userDatabaseState(core.sqlite, dataRoot, userId);
+      if (state === 'lost') refuseScope(dataRoot, { scope: 'user', id: userId, check: 'database' });
+      if (state !== 'present') continue;
+      recordUserDatabase(core.sqlite, userId);
       prepareScope(dataRoot, 'user', userId, () => openUserDb(dataRoot, userId));
+    }
     for (const { workspaceId } of registeredWorkspaces(core))
       prepareScope(dataRoot, 'workspace', workspaceId, () =>
         openBootVerifiedWorkspaceDb(dataRoot, workspaceId)
@@ -39,6 +43,10 @@ export async function prepareDatabases(
   } finally {
     core.sqlite.close();
   }
+}
+
+function knownUsers(core: CoreDb): string[] {
+  return core.sqlite.prepare('SELECT id FROM users ORDER BY id').pluck().all() as string[];
 }
 
 /** Active Workspaces with a selected database. An archived one is read as it was stored. */
