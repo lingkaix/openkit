@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { once } from 'node:events';
 import {
   closeSync,
   existsSync,
@@ -9,8 +10,10 @@ import {
   writeSync,
 } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { type ClientHttp2Session, connect } from 'node:http2';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { serverStoragePath } from '../storage/fs-layout.js';
@@ -46,7 +49,9 @@ function damageTablePage(path: string, table: string): void {
   closeSync(file);
 }
 
-async function writeNanoHostConfig(dataRoot: string): Promise<void> {
+async function writeNanoHostConfig(
+  dataRoot: string
+): Promise<{ readonly port: number; readonly slots: string }> {
   const port = await freePort();
   const slots = join(dirname(dataRoot), 'host-credentials');
   await mkdir(slots, { recursive: true });
@@ -72,6 +77,31 @@ async function writeNanoHostConfig(dataRoot: string): Promise<void> {
       },
     })
   );
+  return { port, slots };
+}
+
+async function h2Post(
+  client: ClientHttp2Session,
+  path: string,
+  body: unknown,
+  headers: Readonly<Record<string, string>> = {}
+): Promise<{ readonly status: number; readonly text: string }> {
+  const stream = client.request({
+    ':method': 'POST',
+    ':path': path,
+    'content-type': 'application/json',
+    ...headers,
+  });
+  const statusPromise = new Promise<number>((resolve, reject) => {
+    stream.once('response', (head) => resolve(Number(head[':status'])));
+    stream.once('error', reject);
+    stream.once('close', () => reject(new Error(`Core closed ${path} without a reply.`)));
+  });
+  stream.end(JSON.stringify(body));
+  const status = await statusPromise;
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return { status, text: Buffer.concat(chunks).toString('utf8') };
 }
 
 describe('Core prepares the NanoHost extension database at boot', () => {
@@ -204,5 +234,95 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     expect(target.body.message).toContain('corrupt');
     expect(await degraded.stop()).toBe(0);
     expect(readFileSync(nhPath).equals(before)).toBe(true);
+  });
+
+  it('admits a real HTTP/2 NanoHost transport connection, accepts readiness, and closes cleanly on disconnect', async () => {
+    const { core: initial, setupToken } = await startEmptyDeployment(false);
+    ok(await setUpAdministrator(initial, setupToken));
+    const dataRoot = initial.dataRoot;
+    expect(await initial.stop()).toBe(0);
+
+    const { port, slots } = await writeNanoHostConfig(dataRoot);
+    const running = await startCore({ dataRoot, mode: 'server' });
+    const admin = await openSession(running, 'administrator');
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+    ok(await running.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, admin.session));
+
+    const secret = (await readFile(join(slots, 'A.token'), 'utf8')).trim();
+    const client = connect(`http://127.0.0.1:${port}`);
+    client.on('error', () => {});
+    await once(client, 'connect');
+    try {
+      const admitted = await h2Post(
+        client,
+        '/api/nanohost/transport/session/admit',
+        {},
+        {
+          authorization: `Bearer ${secret}`,
+          'x-openkit-nanohost-transport-revision': '5',
+        }
+      );
+      expect(admitted.status).toBe(200);
+      const admittedBody = JSON.parse(admitted.text) as {
+        identityId: string;
+        connectionGeneration: number;
+        role: string;
+        mayCarryWork: boolean;
+      };
+      expect(admittedBody).toMatchObject({
+        identityId: 'stand-in-host',
+        connectionGeneration: 1,
+        role: 'authoritative',
+        mayCarryWork: true,
+      });
+
+      const epoch = allocateEntityId('hepoch');
+      const receiptStoreId = 'a'.repeat(64);
+      const ready = await h2Post(client, '/api/nanohost/transport/session/readiness', {
+        physicalEpoch: epoch,
+        receiptStoreId,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
+      });
+      expect(ready.status).toBe(204);
+
+      // Duplicate Ready claim on the same physical connection refuses 409.
+      const duplicateReady = await h2Post(client, '/api/nanohost/transport/session/readiness', {
+        physicalEpoch: epoch,
+        receiptStoreId,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        hostSequence: 2,
+        liveSandboxes: [],
+        liveMounts: [],
+      });
+      expect(duplicateReady.status).toBe(409);
+
+      const targetReady = await running.call('nanohost.runtime-target', {}, admin.session);
+      expect(targetReady.status).toBe(200);
+      expect(targetReady.body).toMatchObject({
+        identityId: 'stand-in-host',
+        connectionGeneration: 1,
+        physicalEpoch: epoch,
+        ready: true,
+      });
+    } finally {
+      client.destroy();
+    }
+
+    // Disconnecting the physical H2 session clears durable readiness off-Main.
+    await expect
+      .poll(async () => {
+        const res = await running.call('nanohost.runtime-target', {}, admin.session);
+        return res.status === 200 ? (res.body as { ready?: boolean }).ready : null;
+      })
+      .toBe(false);
+
+    expect(await running.stop()).toBe(0);
   });
 });

@@ -11,6 +11,7 @@ import {
 } from '../auth/nanohost-transport-native.js';
 import {
   createNanoHostTransportSessionAuthority,
+  hasConsumedNanoHostPhysicalAdmission,
   type NanoHostTransportSessionAuthority,
 } from '../auth/nanohost-transport-session.js';
 import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token-store.js';
@@ -21,6 +22,11 @@ import {
   readNanoHostRuntimeTargetOffMain,
 } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostRuntimeTargetReadResult } from '../runtime/nanohost-runtime-target-status.js';
+import {
+  type NanoHostLiveReadiness,
+  type NanoHostTransportReadinessController,
+  registerNanoHostTransportReadinessRoute,
+} from '../runtime/nanohost-transport-readiness.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -36,6 +42,8 @@ export interface HostsCoreModule extends CoreModule {
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly publicationBarrier: TargetPublicationBarrierController;
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
+  readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
+  readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
 }
 
 /** Hosts: NanoHost enrollment, transport credentials, session admission, and RuntimeTarget status. */
@@ -47,6 +55,33 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
+    allocateTransportConnection: async (_kernel, request, connection, _allocationId) => {
+      const closed = () => connection.destroyed || connection.closed;
+      if (!hasConsumedNanoHostPhysicalAdmission(connection) || closed()) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      const target = await mutateNanoHostRuntimeTargetOffMain(dataRoot, request);
+      if (!target) {
+        throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
+      }
+      let consumed = false;
+      return {
+        target,
+        closeDisconnected: async (authoritativeGeneration) => {
+          if (consumed || !closed()) {
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          }
+          consumed = true;
+          await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+            kind: 'close',
+            targetId: target.targetId,
+            closedGeneration: target.connectionGeneration,
+            authoritativeGeneration,
+            observedAt: new Date().toISOString(),
+          });
+        },
+      };
+    },
     readSnapshot: async () => ({
       state: 'unavailable',
       owner: 'nanohost',
@@ -173,11 +208,17 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     },
   };
 
+  let readinessController: NanoHostTransportReadinessController | null = null;
+
   return {
     owner: 'Hosts',
     sessionAuthority,
     publicationBarrier,
     nativeStorage,
+    readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
+    renewHostLease: (targetId, physicalEpoch) => {
+      readinessController?.renewHostLease(targetId, physicalEpoch);
+    },
     operations: createNanoHostOperationImplementations({
       coreDb: { dataRoot },
       mode,
@@ -190,14 +231,39 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       },
       administratorTransport,
     }),
-    selfAuthenticatedRoutes: (app) =>
+    selfAuthenticatedRoutes: (app) => {
       registerNanoHostTransportAdmissionRoutes({
         app,
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
         sessionAuthority,
-      }),
+      });
+      readinessController = registerNanoHostTransportReadinessRoute({
+        app,
+        dataRoot,
+        nativeStorage,
+        ...(nanoHostConfig ? { nanoHostConfig } : {}),
+        sessionAuthority,
+      });
+    },
+    start: async () => {
+      if (!nanoHostConfig || !readinessController) return;
+      try {
+        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, nanoHostConfig.identityId);
+        if (target?.ready && target.physicalEpoch) {
+          readinessController.armBootLease({
+            targetId: target.targetId,
+            deploymentId: target.deploymentId,
+            identityId: target.identityId,
+            physicalEpoch: target.physicalEpoch,
+          });
+        }
+      } catch {
+        // Held or absent NanoHost storage stays closed; no boot lease can be armed.
+      }
+    },
     stop: async () => {
+      readinessController?.stop();
       await sessionAuthority.closeAllPhysicalConnections();
     },
   };
