@@ -1,6 +1,7 @@
 import {
   type CoreObjectName,
   type CoreOwnerModuleId,
+  getCoreObjectContract,
   type LifecycleEdgeId,
   LifecycleGateError,
   type LifecycleGateErrorCode,
@@ -17,6 +18,7 @@ import {
   type ControlStoreWriteOptions,
   controlStoreDriverFailure,
   controlStoreFor,
+  hasEnforceableLifecycleGuard,
   markStorageTxAborted,
   type RejectAsync,
   type StorageReadTx,
@@ -519,6 +521,21 @@ export function defineOwnerStorageOperations<
     const familySet = new Set<StorageScope>(familiesFrozen);
 
     if (spec.kind === 'write') {
+      if (spec.lifecycleObjects) {
+        for (const object of spec.lifecycleObjects) {
+          const contract = getCoreObjectContract(object);
+          if (contract.ownerModule !== owner) {
+            throw new Error(
+              `Storage write "${spec.op}" owned by ${owner} cannot declare lifecycle object "${object}" (owned by ${contract.ownerModule}).`
+            );
+          }
+          if (contract.states.length > 0 && !hasEnforceableLifecycleGuard(object)) {
+            throw new Error(
+              `Storage write "${spec.op}" cannot declare lifecycle object "${object}" without an enforceable subject guard.`
+            );
+          }
+        }
+      }
       if (spec.receipt.mode === 'required') {
         if (!spec.receipt.commandName || spec.receipt.commandName.trim().length === 0) {
           throw new Error(`Storage write "${spec.op}" receipt requires a commandName.`);

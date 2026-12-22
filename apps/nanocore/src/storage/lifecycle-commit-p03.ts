@@ -24,7 +24,9 @@ import {
   exitLifecycleGuard,
   getStorageTxBinding,
   getStorageTxMutationCount,
+  hasEnforceableLifecycleGuard,
   isActiveStorageWriteTx,
+  isLifecycleObjectGuardedOnTx,
   markStorageTxAborted,
   type StorageReadTx,
   type StorageWriteTx,
@@ -432,6 +434,26 @@ function assertStoreMatchesScope(
   }
 }
 
+function assertEnforceableLifecycleGuard(
+  tx: StorageWriteTx,
+  contract: CoreObjectContract,
+  edgeId?: LifecycleEdgeId
+): void {
+  if (contract.states.length === 0) return;
+  if (
+    !hasEnforceableLifecycleGuard(contract.name) ||
+    !isLifecycleObjectGuardedOnTx(tx, contract.name)
+  ) {
+    throw new LifecycleGateError(
+      contract.ownerModule,
+      contract.name,
+      'object_mismatch',
+      `Lifecycle object ${contract.name} has no enforceable subject guard on this database.`,
+      edgeId
+    );
+  }
+}
+
 function assertTxBindingAllowsObject(
   tx: StorageWriteTx,
   ownerModule: CoreOwnerModuleId,
@@ -660,9 +682,10 @@ export function runLifecycleTransition<TRow, TOutput, TAuditResult = void>(
       versionEvidence: loaded.versionEvidence,
       liveAuthority,
     });
+    assertEnforceableLifecycleGuard(tx, gate.objectContract, spec.edgeId);
 
     const beforeMutations = getStorageTxMutationCount(tx);
-    const { guardId, guardedTable } = enterLifecycleGuard(tx, {
+    const { guardId } = enterLifecycleGuard(tx, {
       object: spec.object,
       subjectId: spec.subjectId,
       expectedFrom: loaded.currentState,
@@ -707,7 +730,7 @@ export function runLifecycleTransition<TRow, TOutput, TAuditResult = void>(
         spec.edgeId
       );
     }
-    if (guardedTable && touched !== 1) {
+    if (touched !== 1) {
       throw new LifecycleGateError(
         spec.ownerModule,
         spec.object,
@@ -811,6 +834,7 @@ export function runObjectFactWrite<TOutput, TAuditResult = void>(
       versionEvidence: loaded.versionEvidence,
       liveAuthority: loaded.liveAuthority,
     });
+    assertEnforceableLifecycleGuard(tx, contract);
 
     if (spec.kind === 'create') {
       if (loaded.versionEvidence.kind !== 'initial') {
@@ -845,18 +869,74 @@ export function runObjectFactWrite<TOutput, TAuditResult = void>(
             `Fact write on ${spec.object} cannot change lifecycle state (${String(loaded.currentState)} -> ${spec.committedState}).`
           );
         }
+        if (spec.object === 'Item' && loaded.currentState === 'Complete') {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'terminal_state_immutable',
+            'Completed Item is immutable and cannot accept further revisions.'
+          );
+        }
       }
     }
 
     const beforeMutations = getStorageTxMutationCount(tx);
     let output: SyncValue<TOutput>;
     if (spec.kind === 'create') {
-      const { guardId, guardedTable } = enterLifecycleGuard(tx, {
+      if (contract.states.length > 0) {
+        const { guardId } = enterLifecycleGuard(tx, {
+          object: spec.object,
+          subjectId: spec.subjectId,
+          expectedFrom: null,
+          expectedTo: spec.committedState,
+          mode: 'create',
+        });
+        let touched = 0;
+        try {
+          output = (
+            spec.apply as (tx: StorageWriteTx, contract: CoreObjectContract) => SyncValue<TOutput>
+          )(tx, contract);
+          assertSynchronousValue(output);
+        } finally {
+          touched = exitLifecycleGuard(tx, guardId);
+        }
+        if (getStorageTxMutationCount(tx) <= beforeMutations) {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'state_mismatch',
+            `Object creation for ${spec.object} executed zero row mutations.`
+          );
+        }
+        if (touched !== 1) {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'state_mismatch',
+            `Object creation for ${spec.object} did not create its declared subject row.`
+          );
+        }
+      } else {
+        output = (
+          spec.apply as (tx: StorageWriteTx, contract: CoreObjectContract) => SyncValue<TOutput>
+        )(tx, contract);
+        assertSynchronousValue(output);
+        if (getStorageTxMutationCount(tx) <= beforeMutations) {
+          throw new LifecycleGateError(
+            contract.ownerModule,
+            spec.object,
+            'state_mismatch',
+            `Object creation for ${spec.object} executed zero row mutations.`
+          );
+        }
+      }
+    } else if (contract.states.length > 0 && spec.object === 'Item') {
+      const { guardId } = enterLifecycleGuard(tx, {
         object: spec.object,
         subjectId: spec.subjectId,
-        expectedFrom: null,
+        expectedFrom: loaded.currentState!,
         expectedTo: spec.committedState,
-        mode: 'create',
+        mode: 'fact',
       });
       let touched = 0;
       try {
@@ -867,20 +947,12 @@ export function runObjectFactWrite<TOutput, TAuditResult = void>(
       } finally {
         touched = exitLifecycleGuard(tx, guardId);
       }
-      if (getStorageTxMutationCount(tx) <= beforeMutations) {
+      if (touched !== 1) {
         throw new LifecycleGateError(
           contract.ownerModule,
           spec.object,
           'state_mismatch',
-          `Object creation for ${spec.object} executed zero row mutations.`
-        );
-      }
-      if (guardedTable && touched !== 1) {
-        throw new LifecycleGateError(
-          contract.ownerModule,
-          spec.object,
-          'state_mismatch',
-          `Object creation for ${spec.object} did not create its declared subject row.`
+          `Fact write on ${spec.object} did not append a revision for its declared subject.`
         );
       }
     } else {

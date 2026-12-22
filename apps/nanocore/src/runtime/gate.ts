@@ -829,37 +829,64 @@ function appendControlItemInTx(
     readonly now: string;
   }
 ): void {
-  const seqRow = tx.get<{ readonly maxSeq: number }>(
-    `SELECT COALESCE(MAX(sequence), 0) AS maxSeq
-     FROM control_product_entries
-     WHERE kind = 'item' AND turn_id = ?`,
-    input.turnId
-  );
-  const sequence = (seqRow?.maxSeq ?? 0) + 1;
-  tx.run(
-    `INSERT INTO control_product_entries (
-       kind, turn_id, sequence, id, revision, schema_version,
-       content_json, identity_json, read_metadata_json
-     ) VALUES ('item', ?, ?, ?, 1, 1, ?, ?, ?)`,
-    input.turnId,
-    sequence,
-    input.itemId,
-    JSON.stringify({ ...input.content, type: input.type, status: 'completed' }),
-    JSON.stringify({
-      id: input.itemId,
-      workspaceId: input.workspaceId,
-      threadId: input.threadId,
-      turnId: input.turnId,
-      type: input.type,
-      actor: { kind: 'user', id: input.actorId },
-    }),
-    JSON.stringify({
-      requestId: input.requestId,
-      status: 'completed',
-      createdAt: input.now,
-      completedAt: input.now,
-    })
-  );
+  runObjectFactWrite(tx, {
+    kind: 'create',
+    object: 'Item',
+    ownerModule: 'History',
+    subjectId: input.itemId,
+    originalKey: `item-create:${input.itemId}`,
+    requestId: input.requestId,
+    committedState: 'Complete',
+    recordOriginalCommit: false,
+    committedAt: input.now,
+    load: (readTx) => {
+      const existing = readTx.get<{ readonly one: number }>(
+        `SELECT 1 AS one FROM control_product_entries WHERE kind = 'item' AND id = ? LIMIT 1`,
+        input.itemId
+      );
+      return {
+        versionEvidence: {
+          kind: 'initial',
+          existingRowPresent: existing !== undefined,
+        },
+        liveAuthority: true,
+      };
+    },
+    apply: (writeTx) => {
+      const seqRow = writeTx.get<{ readonly maxSeq: number }>(
+        `SELECT COALESCE(MAX(sequence), 0) AS maxSeq
+         FROM control_product_entries
+         WHERE kind = 'item' AND turn_id = ?`,
+        input.turnId
+      );
+      const sequence = (seqRow?.maxSeq ?? 0) + 1;
+      writeTx.run(
+        `INSERT INTO control_product_entries (
+           kind, turn_id, sequence, id, revision, schema_version,
+           content_json, identity_json, read_metadata_json
+         ) VALUES ('item', ?, ?, ?, 1, 1, ?, ?, ?)`,
+        input.turnId,
+        sequence,
+        input.itemId,
+        JSON.stringify({ ...input.content, type: input.type, status: 'completed' }),
+        JSON.stringify({
+          id: input.itemId,
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          turnId: input.turnId,
+          type: input.type,
+          actor: { kind: 'user', id: input.actorId },
+        }),
+        JSON.stringify({
+          requestId: input.requestId,
+          status: 'completed',
+          createdAt: input.now,
+          completedAt: input.now,
+        })
+      );
+      return input.itemId;
+    },
+  });
 }
 
 function countRemainingPendingGatesOnTurn(tx: StorageReadTx, turnId: string): number {
@@ -1014,7 +1041,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.create',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
     validateInput: (payload: unknown): CreateGateInput => {
       const obj = assertObjectRecord(payload, 'CreateGateInput');
       assertNonEmptyString(obj.requestId, 'requestId');
@@ -1277,7 +1304,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.respond',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
     validateInput: (payload: unknown): RespondGateInput => {
       const obj = assertObjectRecord(payload, 'RespondGateInput');
       assertNonEmptyString(obj.approvalRequestId, 'approvalRequestId');
@@ -1650,7 +1677,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.answer',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
     validateInput: (payload: unknown): AnswerGateInput => {
       const obj = assertObjectRecord(payload, 'AnswerGateInput');
       assertNonEmptyString(obj.userInputRequestId, 'userInputRequestId');
@@ -1969,7 +1996,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.withdraw',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
     validateInput: (payload: unknown): WithdrawGateInput => {
       const obj = assertObjectRecord(payload, 'WithdrawGateInput');
       assertNonEmptyString(obj.pendingRequestId, 'pendingRequestId');
@@ -2280,7 +2307,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.expire',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
     validateInput: (payload: unknown): ExpireGateInput => {
       const obj = assertObjectRecord(payload, 'ExpireGateInput');
       assertNonEmptyString(obj.pendingRequestId, 'pendingRequestId');
