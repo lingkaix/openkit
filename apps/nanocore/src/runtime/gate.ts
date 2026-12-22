@@ -177,6 +177,13 @@ interface GetGateInput {
   readonly caller: GateReadCaller;
 }
 
+interface GateSettlementInput extends GetGateInput {
+  readonly operation: 'approval.respond' | 'question.answer';
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly commandId: string;
+}
+
 interface ListGatesInput {
   readonly workspaceId: string;
   readonly threadId?: string | undefined;
@@ -2855,6 +2862,63 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     },
   },
 
+  /** A resolved request alone does not identify the command that resolved it. */
+  settlement: {
+    kind: 'read',
+    op: 'gate.settlement',
+    families: ['workspace'],
+    validateInput: (payload: unknown): GateSettlementInput => {
+      const obj = assertObjectRecord(payload, 'gate.settlement');
+      if (obj.operation !== 'approval.respond' && obj.operation !== 'question.answer')
+        throw new StorageOperationRefusalError('invalid_request');
+      return {
+        caller: assertReadCaller(obj.caller),
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        threadId: assertNonEmptyString(obj.threadId, 'threadId'),
+        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
+        requestId: assertNonEmptyString(obj.requestId, 'requestId'),
+        commandId: assertNonEmptyString(obj.commandId, 'commandId'),
+        operation: obj.operation,
+      };
+    },
+    bindSubject: (input: GateSettlementInput) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: GateSettlementInput): StorageAuthorityDecision<GateReadGrant> =>
+      authorizeWorkspaceReadCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => {
+      if (typeof value !== 'boolean') throw new StorageOperationRefusalError('recovery_required');
+      return value;
+    },
+    handler: ({ tx }, input: GateSettlementInput, grant: GateReadGrant) => {
+      const row = selectGateRow(tx, input.requestId);
+      if (
+        !row ||
+        row.workspace_id !== input.workspaceId ||
+        row.thread_id !== input.threadId ||
+        row.raising_turn_id !== input.turnId ||
+        row.responsible_user_id !== grant.actorId ||
+        row.deciding_actor_id !== grant.actorId ||
+        row.deciding_actor_kind !== 'user' ||
+        row.state !== 'resolved' ||
+        !isThreadVisibleToCaller(tx, row.workspace_id, row.thread_id, grant)
+      )
+        return false;
+      const approval = input.operation === 'approval.respond';
+      if (
+        approval
+          ? row.kind !== 'approval' || row.resolution !== 'denied'
+          : row.kind !== 'user-input' || row.resolution !== 'answered'
+      )
+        return false;
+      return !!tx.get(
+        `SELECT 1 FROM idempotency_requests WHERE command_name=? AND request_id=? AND response_id=? AND response_kind=?`,
+        approval ? 'approval.respond' : 'user_input.answer',
+        input.commandId,
+        input.requestId,
+        approval ? 'approval' : 'pending_request'
+      );
+    },
+  },
+
   get: {
     kind: 'read',
     op: 'gate.get',
@@ -3232,6 +3296,15 @@ export async function getGate(
     requestId,
     caller,
   });
+}
+
+/** Checks the original decision receipt without reading any answer content onto Main. */
+export function gateDecisionRecorded(
+  dataRoot: string,
+  target: StorageDbTarget<'workspace'>,
+  input: GateSettlementInput
+): Promise<boolean> {
+  return getCoreStorageClient(dataRoot).read(target, gateStorageOps.settlement, input);
 }
 
 /** Lists caller-authorized Gate projections for a Workspace (optionally filtered to one Thread) off the Main loop (A2). */

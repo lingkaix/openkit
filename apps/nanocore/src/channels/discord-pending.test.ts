@@ -133,6 +133,12 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   expect(reply.data.content).toContain('Proceed with the report?');
   const disclosure = /Disclosure: (\S+)/.exec(reply.data.content)![1]!;
   const answers = JSON.stringify({ q1: ['yes'] });
+  const notSettled = discord.command('4801', 'answer', {
+    ...question,
+    disclosure: 'unrecognized',
+    answers,
+  });
+  expect(ok(await discord.deliver(core, notSettled)).data.content).not.toBe('Response recorded.');
   const answer = discord.command('4801', 'answer', { ...question, disclosure, answers });
   expect(ok(await discord.deliver(core, answer)).data.content).toBe('Response recorded.');
   expect(ok(await discord.deliver(core, answer)).data.content).not.toBe('Response recorded.');
@@ -143,6 +149,10 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   await core.kill();
   const restarted = await startCore({ dataRoot, mode: 'server' });
   expect.soft(ok(await discord.deliver(restarted, answer)).data.content).toBe(repeat);
+  // A different invocation resolved this same Gate. That does not prove success for the earlier submission.
+  expect(ok(await discord.deliver(restarted, notSettled)).data.content).toBe(
+    'Inspect the original request in OpenKit. This delivery will not be repeated.'
+  );
   await restarted.stop();
   const stored = new Database(coreDbPath(dataRoot), { readonly: true });
   try {

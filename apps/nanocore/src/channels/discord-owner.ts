@@ -15,7 +15,7 @@ import {
   discordPrivateReply as reply,
   type VerifiedDiscordInteraction,
 } from './discord-interaction.js';
-import { inspectPending } from './discord-pending.js';
+import { inspectPending, requestPath, responseRecorded } from './discord-pending.js';
 import { DISCORD_AUTOMATION_NOTICE } from './discord-rest.js';
 import { discordStorage } from './discord-storage.js';
 
@@ -57,41 +57,77 @@ export function createDiscordOwner(
     const externalAccountId = command.user.id;
     const { name, options } = command.data.options[0]!;
     const fields = new Map(options.map((o) => [o.name, o.value]));
+    const occurrence = { requestId, eventId, applicationId, payloadDigest, externalAccountId };
+    async function acknowledgement(): Promise<DiscordReply | null> {
+      const kept = await db.read(target, ops.prior, occurrence);
+      if (!kept) return null;
+      if (name === 'inspect')
+        return reply(
+          'This inspection was already received. Inspect the request again for a new disclosure.'
+        );
+      if (kept.origin) {
+        const current = await db.read(target, ops.resolve, externalAccountId);
+        if (
+          current?.userId === kept.origin.userId &&
+          current.revision === kept.origin.revision &&
+          (await responseRecorded(services, kept.origin, requestId).catch(() => false))
+        )
+          return reply('This response was already recorded. Check the request in OpenKit.');
+      }
+      return reply(unknown);
+    }
     const required =
       name === 'pair'
-        ? 'challenge'
+        ? ['challenge']
         : name === 'answer'
-          ? 'answers,disclosure,request,thread,workspace'
+          ? ['answers', 'disclosure', 'request', 'thread', 'workspace']
           : name === 'deny'
-            ? 'disclosure,request,thread,workspace'
-            : 'request,thread,workspace';
-    const valid =
-      fields.size === options.length && [...fields.keys()].sort().join(',') === required;
+            ? ['disclosure', 'request', 'thread', 'workspace']
+            : ['request', 'thread', 'workspace'];
+    const valid = options.length === required.length && required.every((key) => fields.has(key));
     const source = {
       workspaceId: fields.get('workspace') ?? '',
       threadId: fields.get('thread') ?? '',
       requestId: fields.get('request') ?? '',
     };
     try {
+      const previous = await acknowledgement();
+      if (previous) return previous;
       const binding =
         valid && name !== 'pair' ? await db.read(target, ops.resolve, externalAccountId) : null;
       // Even an invalid or currently inaccessible selector consumes its signed occurrence.
       const view = binding
         ? await inspectPending(services, binding.userId, source).catch(() => null)
         : null;
-      // Capture only references confirmed by the Gate. The account and signed fields never enter the receipt.
+      // Only a native response can claim a responder. Inspection is not a decision.
+      const operation =
+        name === 'deny'
+          ? ('approval.respond' as const)
+          : name === 'answer'
+            ? ('question.answer' as const)
+            : null;
       const origin =
-        binding && view?.status === 'available'
-          ? { ...source, userId: binding.userId, revision: binding.revision, turnId: view.turnId }
+        operation &&
+        binding &&
+        view?.status === 'available' &&
+        (name === 'deny') === (view.kind === 'approval')
+          ? {
+              ...source,
+              userId: binding.userId,
+              revision: binding.revision,
+              turnId: view.turnId,
+              operation,
+            }
           : null;
-      const outcome = await db.write(target, ops.inbound, {
-        requestId,
-        eventId,
-        applicationId,
-        payloadDigest,
-        origin,
-      });
-      if (outcome.replayed) return reply(unknown);
+      try {
+        const outcome = await db.write(target, ops.inbound, { ...occurrence, origin });
+        if (outcome.replayed) return (await acknowledgement()) ?? reply(unknown);
+      } catch (error) {
+        // Another request may have reserved the occurrence between our read and write.
+        if (error instanceof OperationError && error.code === 'idempotency_key_conflict')
+          return (await acknowledgement()) ?? reply(unknown);
+        throw error;
+      }
       if (!valid) return reply(unavailable);
       if (name === 'pair') {
         const { value } = await db.write(target, ops.pair, {
@@ -105,16 +141,18 @@ export function createDiscordOwner(
             : 'The pairing is unavailable. Start a new pairing in OpenKit.'
         );
       }
-      if (!binding || !view) return reply(unavailable);
+      if (!binding || !view || view.status === 'unavailable')
+        return reply(
+          name === 'approve' ? `Open OpenKit to check this request: ${appUrl}` : unavailable
+        );
       const { userId, revision } = binding;
       const { workspaceId, threadId } = source;
-      if (view.status === 'unavailable') return reply(unavailable);
+      const destination = new URL(requestPath(source), appUrl).href;
       if (view.status === 'app-only' && view.automation)
-        return reply(DISCORD_AUTOMATION_NOTICE + ' ' + appUrl);
-      if (view.status === 'app-only' || name === 'approve')
-        return reply(
-          'Open this request in the App. Approval grants require App confirmation. ' + appUrl
-        );
+        return reply(`${DISCORD_AUTOMATION_NOTICE} ${destination}`);
+      if (name === 'approve')
+        return reply(`Approval grants require App confirmation. ${destination}`);
+      if (view.status === 'app-only') return reply(`Open this request in the App: ${destination}`);
       const proof = {
         ...source,
         userId,
@@ -125,14 +163,9 @@ export function createDiscordOwner(
       };
       if (name === 'inspect') {
         const token = randomBytes(32).toString('base64url');
-        const text =
-          view.content +
-          '\nDigest: ' +
-          proof.contentDigest +
-          '\nDisclosure: ' +
-          token +
-          '\nThis disclosure expires in five minutes.';
-        if (text.length > 2000) return reply('Inspect the complete request in OpenKit. ' + appUrl);
+        const text = `${view.content}\nDigest: ${proof.contentDigest}\nDisclosure: ${token}\nThis disclosure expires in five minutes.`;
+        if (text.length > 2000)
+          return reply(`Inspect the complete request in OpenKit. ${destination}`);
         await db.write(target, ops.disclose, { ...proof, tokenDigest: discordDigest(token) });
         return reply(text);
       }

@@ -5,15 +5,27 @@ import {
   createCommandIntentCheck,
   passesCommandIntentCheck,
 } from '../pending-request-operations.js';
-import { getGate, listGates, workspaceIdFromTarget } from '../runtime/gate.js';
+import {
+  type GateReadCaller,
+  gateDecisionRecorded,
+  getGate,
+  listGates,
+  workspaceIdFromTarget,
+} from '../runtime/gate.js';
 import type { StorageDbTarget } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type DiscordPendingView, discordView } from './discord-interaction.js';
+import type { DiscordResponseOrigin } from './discord-storage.js';
 
 export interface PendingSource {
   workspaceId: string;
   threadId: string;
   requestId: string;
+}
+
+/** The same checked destination for an interaction or an attention link. */
+export function requestPath({ workspaceId, threadId, requestId }: PendingSource) {
+  return `/tasks/${encodeURIComponent(workspaceId)}/${encodeURIComponent(threadId)}?${new URLSearchParams({ requestId })}`;
 }
 
 /** Discovery is per person. Each reference is checked again with its exact Thread before publication. */
@@ -43,9 +55,13 @@ export async function pendingIn(
   );
 }
 
-/** Binding proves account control only. The ordinary user's present policy and Gate decide whether the exact source is visible. */
-export async function pendingFor(services: CoreServices, userId: string, source: PendingSource) {
-  const { workspaceId, threadId, requestId } = source;
+/** Binding proves account control only. Current access applies to inspection and retained acknowledgements. */
+async function withAccess<T>(
+  services: CoreServices,
+  userId: string,
+  { workspaceId, threadId }: PendingSource,
+  read: (target: StorageDbTarget<'workspace'>, caller: GateReadCaller) => Promise<T>
+) {
   const actor = { kind: 'session' as const, userId };
   const access = {
     workspaceId,
@@ -61,10 +77,33 @@ export async function pendingFor(services: CoreServices, userId: string, source:
     });
     if (!actorAuthority.policyPermits) return null;
     const target = await workspaceTarget(services.dataRoot, workspaceId, { access: 'read' });
-    const record = await getGate(services.dataRoot, target, requestId, {
-      actorId: userId,
-      actorAuthority,
-    });
+    return read(target, { actorId: userId, actorAuthority });
+  });
+}
+
+export async function responseRecorded(
+  services: CoreServices,
+  source: DiscordResponseOrigin,
+  commandId: string
+) {
+  const { userId, operation, threadId, workspaceId, turnId, requestId } = source;
+  return withAccess(services, userId, source, (target, caller) =>
+    gateDecisionRecorded(services.dataRoot, target, {
+      caller,
+      operation,
+      workspaceId,
+      threadId,
+      turnId,
+      requestId,
+      commandId,
+    })
+  );
+}
+
+export async function pendingFor(services: CoreServices, userId: string, source: PendingSource) {
+  const { threadId, requestId } = source;
+  return withAccess(services, userId, source, async (target, caller) => {
+    const record = await getGate(services.dataRoot, target, requestId, caller);
     if (
       !record ||
       record.state !== 'pending' ||
@@ -75,7 +114,7 @@ export async function pendingFor(services: CoreServices, userId: string, source:
       return null;
     if (
       !(await passesCommandIntentCheck(() =>
-        createCommandIntentCheck(services.commandIntentChecks)(record, actor)
+        createCommandIntentCheck(services.commandIntentChecks)(record, { kind: 'session', userId })
       ))
     )
       return null;

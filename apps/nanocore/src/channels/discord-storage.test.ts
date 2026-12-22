@@ -184,6 +184,7 @@ async function pair() {
 it('A-IDN-13: a signed occurrence is reserved once across restart, not once per principal', async () => {
   const input = {
     origin: null,
+    externalAccountId,
     applicationId: '910',
     eventId: '11',
     payloadDigest: discordDigest('signed bytes'),
@@ -210,6 +211,7 @@ it('A-IDN-13: a signed occurrence is reserved once across restart, not once per 
 it('A-IDN-13: the permanent receipt keeps admitted origin IDs and a rebind cannot replace them', async () => {
   const revision = await pair();
   const origin = {
+    operation: 'question.answer' as const,
     revision,
     userId,
     workspaceId: fixture.workspaceId,
@@ -218,6 +220,7 @@ it('A-IDN-13: the permanent receipt keeps admitted origin IDs and a rebind canno
     turnId: allocateEntityId('tu'),
   };
   const event = {
+    externalAccountId,
     origin,
     applicationId: '911',
     eventId: '15',
@@ -233,6 +236,14 @@ it('A-IDN-13: the permanent receipt keeps admitted origin IDs and a rebind canno
   await expect(
     client().write(target(), ops.inbound, { ...event, origin: rebound })
   ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  const { origin: original, ...occurrence } = event;
+  expect(await client().read(target(), ops.prior, occurrence)).toEqual({ origin: original });
+  await expect(
+    client().read(target(), ops.prior, {
+      ...occurrence,
+      payloadDigest: discordDigest('changed answer'),
+    })
+  ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
   const rows = fixture.core
     .prepare("SELECT scope_json FROM idempotency_requests WHERE command_name='channel.inbound'")
     .pluck()
@@ -240,6 +251,7 @@ it('A-IDN-13: the permanent receipt keeps admitted origin IDs and a rebind canno
   expect(rows).toHaveLength(1);
   expect(JSON.parse(String(rows[0]))).toEqual({
     channel: 'discord',
+    externalAccountId,
     applicationId: '911',
     eventId: '15',
     origin,

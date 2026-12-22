@@ -9,6 +9,7 @@ import {
   UserInputRequestIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
@@ -21,6 +22,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
 import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import {
@@ -53,15 +55,73 @@ const disclosure = z.strictObject({
 });
 const origin = disclosure
   .pick({ userId: true, revision: true, workspaceId: true, threadId: true, requestId: true })
-  .extend({ turnId: TurnIdSchema });
+  .extend({ turnId: TurnIdSchema, operation: z.enum(['approval.respond', 'question.answer']) });
 const envelope = z.strictObject({
   origin: origin.nullable(),
+  externalAccountId: account,
   requestId: RequestIdSchema,
   eventId: account,
   applicationId: account,
   payloadDigest: digest,
 });
 type Envelope = z.output<typeof envelope>;
+export type DiscordResponseOrigin = z.output<typeof origin>;
+const occurrence = envelope.omit({ origin: true });
+type Occurrence = z.output<typeof occurrence>;
+const semanticInput = ({ applicationId, eventId, payloadDigest }: Occurrence) => ({
+  applicationId,
+  eventId,
+  payloadDigest,
+});
+const kept = z.strictObject({ origin: origin.nullable() });
+const recordedScope = z.object({
+  channel: z.literal('discord'),
+  applicationId: account,
+  eventId: account,
+  externalAccountId: account.optional(),
+  origin: z.unknown(),
+});
+
+/** The original occurrence is independent of the current binding and whether the Gate is still pending. */
+function prior(tx: StorageReadTx, input: Occurrence) {
+  const row = tx.get<{
+    key: string;
+    scope: string;
+    hash: string;
+    kind: string;
+    responseId: string;
+    expiresAt: string | null;
+  }>(
+    `SELECT request_key AS key,scope_json AS scope,input_hash AS hash,response_kind AS kind,response_id AS responseId,expires_at AS expiresAt
+       FROM idempotency_requests WHERE command_name='channel.inbound' AND request_id=?`,
+    input.requestId
+  );
+  if (!row) return null;
+  const raw: unknown = JSON.parse(row.scope);
+  const parsed = recordedScope.safeParse(raw);
+  if (
+    !parsed.success ||
+    row.kind !== 'storage-receipt' ||
+    row.responseId !== input.requestId ||
+    row.expiresAt !== null ||
+    row.key !== storageIdempotencyKey('channel.inbound', input.requestId, parsed.data)
+  )
+    throw new StorageOperationRefusalError('recovery_required');
+  const scope = parsed.data;
+  if (
+    scope.applicationId !== input.applicationId ||
+    scope.eventId !== input.eventId ||
+    row.hash !== sha256CanonicalJson(semanticInput(input)) ||
+    (scope.externalAccountId !== undefined && scope.externalAccountId !== input.externalAccountId)
+  )
+    throw new StorageOperationRefusalError('idempotency_key_conflict');
+  // Historical attribution that was not recorded is unknown, never filled in from today's binding.
+  if (!scope.externalAccountId) return { origin: null };
+  const response = origin.nullable().safeParse(scope.origin);
+  if (!response.success) throw new StorageOperationRefusalError('recovery_required');
+  return { origin: response.data };
+}
+
 const common = { families: ['core'] as const, bindSubject: () => 'core' };
 const write = {
   ...common,
@@ -205,13 +265,23 @@ export function requireChannelProof(
 
 /** Only the authenticated Discord entry may reserve an occurrence. Neither secret nor answer bytes cross the wire. */
 export const discordStorage = defineOwnerStorageOperations('Channels', {
+  prior: {
+    ...common,
+    kind: 'read',
+    op: 'channel.discord.prior',
+    authorize: verified,
+    validateInput: (v: unknown) => parse(occurrence, v),
+    validateOutput: (v: unknown) => kept.nullable().parse(v),
+    handler: ({ tx }, input: Occurrence) => prior(tx, input),
+  },
   inbound: {
     ...common,
     kind: 'write',
     op: 'channel.inbound',
     authorize: ({ tx }, input: Envelope) => {
       const source = input.origin;
-      if (source && selected(tx, 'user_id', source.userId)?.revision !== source.revision)
+      const live = source ? selected(tx, 'external_account_id', input.externalAccountId) : null;
+      if (source && (!live || live.userId !== source.userId || live.revision !== source.revision))
         throw new StorageOperationRefusalError('forbidden');
       return verified();
     },
@@ -227,13 +297,10 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
           channel: 'discord',
           applicationId: input.applicationId,
           eventId: input.eventId,
+          externalAccountId: input.externalAccountId,
           origin: input.origin,
         },
-        semanticInput: {
-          eventId: input.eventId,
-          applicationId: input.applicationId,
-          payloadDigest: input.payloadDigest,
-        },
+        semanticInput: semanticInput(input),
         responseKind: 'storage-receipt',
         responseId: input.requestId,
       }),

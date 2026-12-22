@@ -1,5 +1,5 @@
 import type { OperationInput } from '@openkit/app-api-schemas';
-import { pendingFor, pendingIn } from '../channels/discord-pending.js';
+import { pendingFor, pendingIn, requestPath } from '../channels/discord-pending.js';
 import type { createDiscordRestTransport } from '../channels/discord-rest.js';
 import { discordStorage } from '../channels/discord-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -13,11 +13,7 @@ import { type AttentionDelivery, attentionStorage } from './attention.js';
 const ops = attentionStorage.ops;
 const missing = () => new OperationError('not_found', 'Notification not found.', 404);
 function project(delivery: AttentionDelivery) {
-  const { workspaceId, threadId, requestId } = delivery.source;
-  return {
-    ...delivery,
-    appPath: `/tasks/${encodeURIComponent(workspaceId)}/${encodeURIComponent(threadId)}?${new URLSearchParams({ requestId })}`,
-  };
+  return { ...delivery, appPath: requestPath(delivery.source) };
 }
 
 /** A notification is only a reference. Visibility and eligibility come from the current request. */
