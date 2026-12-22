@@ -61,6 +61,10 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import {
+  exportWorkspaceOffMain,
+  streamWorkspaceExportArchiveOffMain,
+} from './workspace/export-service.js';
 import { createWorkspaceRepositoryOperations } from './workspace/repository-supply.js';
 import {
   archiveWorkspaceOffMain,
@@ -289,13 +293,44 @@ export function registerWorkspaceRoutes(
       return asOperationError(error, projectOperationError(error), c.get('actor'));
     }
   });
+
+  registerAppApiRoute(app, 'workspace.archive-download', async (c) => {
+    c.res.headers.set('Cache-Control', 'no-store');
+    try {
+      const definition = OPERATION_DEFINITIONS['workspace.archive-download'];
+      const rawInput = {
+        workspaceId: c.req.param('workspaceId'),
+        exportId: c.req.param('exportId'),
+      };
+      const call = await prepareOperation(admission, definition, rawInput, {
+        kind: 'public',
+        actor: c.get('actor'),
+        signal: c.req.raw.signal,
+      });
+      return await call.run(async ({ input, context }) => {
+        if (context.kind !== 'public') {
+          throw accessDenied();
+        }
+        const parsed = definition.inputSchema.parse(input);
+        const actor = publicOperationActor(context);
+        return streamWorkspaceExportArchiveOffMain({
+          dataRoot,
+          workspaceId: parsed.workspaceId,
+          exportId: parsed.exportId,
+          caller: makeUserCaller(owner, actor, context),
+        });
+      });
+    } catch (error) {
+      return asOperationError(error, projectOperationError(error), c.get('actor'));
+    }
+  });
 }
 
-/** Workspace App API operation implementations (lifecycle, projections, membership, sharing, backup/restore). */
+/** Workspace App API operation implementations (lifecycle, projections, membership, sharing, backup/restore, export). */
 export function createWorkspaceOperations(
-  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig'>
+  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'fileAdmission'>
 ): NonNullable<CoreModule['operations']> {
-  const { dataRoot, runtimeConfig } = services;
+  const { dataRoot, runtimeConfig, fileAdmission } = services;
   const owner = { dataRoot };
 
   const publishConfig = (workspaceId: string, name: string) =>
@@ -1451,6 +1486,22 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           backupId: value.backupId,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.export': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await exportWorkspaceOffMain({
+          dataRoot,
+          fileAdmission,
+          workspaceId: value.workspaceId,
+          caller: userCaller(actor, context),
+          signal: context.signal,
         });
       } catch (error) {
         throwWorkspaceError(error);

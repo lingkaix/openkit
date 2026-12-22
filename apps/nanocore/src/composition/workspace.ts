@@ -29,7 +29,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
         fileAdmission,
         pauseDataRootWorkspacePublishers
       ),
-      ...createWorkspaceOperations({ dataRoot, runtimeConfig }),
+      ...createWorkspaceOperations({ dataRoot, runtimeConfig, fileAdmission }),
     },
   };
 }

@@ -4,6 +4,7 @@ import { join, relative, sep } from 'node:path';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
+  type ArtifactVersionRecord,
   compareCodeUnits,
   DeploymentIdSchema,
   deriveEntityId,
@@ -58,6 +59,10 @@ import {
   settleRestoredWork,
   settleWorkspaceWork,
 } from '../runtime/workspace-drain.js';
+import {
+  listArtifactVersions,
+  listCurrentArtifacts,
+} from '../storage/artifacts/artifact-version-records.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -5904,6 +5909,157 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  exportSnapshot: {
+    kind: 'read',
+    op: 'workspace.export.snapshot',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceExportSnapshotPayloadSchema.safeParse({
+        workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
+        workspaceRoot: (payload as { workspaceRoot?: unknown } | null)?.workspaceRoot,
+      });
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-export-snapshot', 'validate');
+      }
+      return { caller, ...parsed.data };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) => {
+      if (input.caller.kind !== 'core' && !input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!ctx.coreTx) {
+        return { allowed: false as const, refusal: 'recovery_required' as const };
+      }
+      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
+      if (
+        !registry ||
+        (registry.lifecycle_state !== 'active' && registry.lifecycle_state !== 'archived')
+      ) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) => value as WorkspaceExportSnapshotOutput,
+    handler: (
+      ctx,
+      input: { readonly workspaceId: string; readonly workspaceRoot: string }
+    ): WorkspaceExportSnapshotOutput => {
+      if (!ctx.coreTx) {
+        throw refusal('recovery_required', 'workspace-export-core-view', 'read');
+      }
+      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
+      if (!registry) {
+        throw refusal('not_found', 'workspace-export-registry', 'read');
+      }
+      const wsRow = ctx.tx.get<{
+        readonly id: string;
+        readonly revision: number;
+        readonly record_json: string;
+      }>(
+        'SELECT id, revision, record_json FROM control_workspaces WHERE id = ?',
+        input.workspaceId
+      );
+      if (!wsRow) {
+        throw refusal('recovery_required', 'workspace-export-record', 'read');
+      }
+      const store = {
+        tx: ctx.tx,
+        workspaceId: input.workspaceId,
+        workspaceRoot: input.workspaceRoot,
+      };
+      const artifactVersions: ArtifactVersionRecord[] = [];
+      for (const current of listCurrentArtifacts(ctx.tx)) {
+        artifactVersions.push(...listArtifactVersions(store, current.artifactId));
+      }
+
+      const headRow = ctx.tx.get<{
+        readonly knowledge_base_id: string;
+        readonly record_json: string;
+      }>(
+        `SELECT knowledge_base_id, record_json FROM knowledge_notebook_heads
+         WHERE workspace_id = ? ORDER BY knowledge_base_id LIMIT 1`,
+        input.workspaceId
+      );
+      const proposalRows = ctx.tx.all<{
+        readonly knowledge_base_id: string;
+        readonly proposal_id: string;
+        readonly record_json: string;
+        readonly reviews_json: string;
+      }>(
+        `SELECT knowledge_base_id, proposal_id, record_json, reviews_json
+         FROM knowledge_notebook_proposals
+         WHERE workspace_id = ? ORDER BY proposal_id`,
+        input.workspaceId
+      );
+
+      const tables: WorkspaceExportTableDump[] = WORKSPACE_EXPORT_RAW_TABLES.map((table) => ({
+        table,
+        rows: readOptionalExportTableRows(ctx.tx, table),
+      }));
+
+      const vaultRefRows = ctx.tx.all<{
+        readonly reference_id: string;
+        readonly display_name: string;
+        readonly secret_kind: string;
+        readonly backend_kind: string;
+        readonly status: string;
+        readonly current_version: number;
+        readonly created_at: string;
+        readonly updated_at: string;
+      }>(
+        `SELECT reference_id, display_name, secret_kind, backend_kind, status,
+                current_version, created_at, updated_at
+         FROM vault_references ORDER BY reference_id`
+      );
+      const vaultGrantRows = ctx.tx.all<Record<string, unknown>>(
+        `SELECT grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
+                reference_generation, subject_summary, target_agent_id, target_launch_id,
+                target_capability_id, allowed_injection_paths, lifetime, policy_decision_id,
+                approval_id, status, created_at, expires_at, schema_version
+         FROM vault_grants ORDER BY grant_id`
+      );
+
+      return {
+        workspaceId: input.workspaceId,
+        workspace: {
+          id: wsRow.id,
+          revision: wsRow.revision,
+          lifecycleState: registry.lifecycle_state,
+          ownerUserId: registry.owner_user_id,
+          record: JSON.parse(wsRow.record_json) as Record<string, unknown>,
+        },
+        artifactVersions,
+        knowledgeHead: headRow
+          ? {
+              knowledgeBaseId: headRow.knowledge_base_id,
+              record: JSON.parse(headRow.record_json) as Record<string, unknown>,
+            }
+          : null,
+        knowledgeProposals: proposalRows.map((row) => ({
+          knowledgeBaseId: row.knowledge_base_id,
+          proposalId: row.proposal_id,
+          record: JSON.parse(row.record_json),
+          reviews: JSON.parse(row.reviews_json),
+        })),
+        tables,
+        vaultReferences: vaultRefRows.map((row) => ({
+          referenceId: row.reference_id,
+          displayName: row.display_name,
+          secretKind: row.secret_kind,
+          backendKind: row.backend_kind,
+          status: row.status,
+          currentVersion: row.current_version,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+        vaultGrants: vaultGrantRows,
+      };
+    },
+  },
+
   backupSnapshotWorkerStage: {
     kind: 'write',
     op: 'workspace.backup.snapshot-stage',
@@ -5994,6 +6150,99 @@ export async function readCoreWorkspaceRegistryOffMain(
     workspaceStorageOperations.ops.coreRegistryRead,
     { caller, query }
   );
+}
+
+const WorkspaceExportSnapshotPayloadSchema = z.strictObject({
+  workspaceId: z.string().min(1),
+  workspaceRoot: z.string().min(1),
+});
+
+/** One table's deterministically ordered raw rows projected inside a single export read tx. */
+export interface WorkspaceExportTableDump {
+  readonly table: string;
+  readonly rows: readonly Record<string, unknown>[];
+}
+
+/** Off-Main Workspace export snapshot collected inside one read transaction. */
+export interface WorkspaceExportSnapshotOutput {
+  readonly workspaceId: string;
+  readonly workspace: {
+    readonly id: string;
+    readonly revision: number;
+    readonly lifecycleState: string;
+    readonly ownerUserId: string;
+    readonly record: Record<string, unknown>;
+  };
+  readonly artifactVersions: readonly ArtifactVersionRecord[];
+  readonly knowledgeHead: {
+    readonly knowledgeBaseId: string;
+    readonly record: Record<string, unknown>;
+  } | null;
+  readonly knowledgeProposals: readonly {
+    readonly knowledgeBaseId: string;
+    readonly proposalId: string;
+    readonly record: unknown;
+    readonly reviews: unknown;
+  }[];
+  readonly tables: readonly WorkspaceExportTableDump[];
+  readonly vaultReferences: readonly {
+    readonly referenceId: string;
+    readonly displayName: string;
+    readonly secretKind: string;
+    readonly backendKind: string;
+    readonly status: string;
+    readonly currentVersion: number;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  }[];
+  readonly vaultGrants: readonly Record<string, unknown>[];
+}
+
+const WORKSPACE_EXPORT_RAW_TABLES: readonly string[] = [
+  'workspace_materials',
+  'workspace_material_revisions',
+  'thread_material_bindings',
+  'goals',
+  'goal_cards',
+  'goal_plan_versions',
+  'goal_card_tasks',
+  'recurring_schedules',
+  'recurring_occurrences',
+  'artifact_reviews',
+  'staged_workspace_reviews',
+  'workspace_change_sets',
+  'workspace_input_snapshots',
+  'workspace_materialization_records',
+  'backend_workspace_handles',
+  'worker_output_manifests',
+  'workspace_apply_plans',
+  'workspace_apply_results',
+  'workspace_reconciliation_records',
+  'workspace_quarantine_records',
+  'evidence_bundles',
+  'runtime_evidence',
+  'resolved_agent_setups',
+  'mcp_tool_schema_snapshots',
+  'worker_turn_checkpoints',
+  'generative_presentations',
+  'evaluation_candidate_sets',
+  'audit_events',
+  'permission_decisions',
+  'capability_calls',
+  'usage_records',
+  'vault_use_records',
+];
+
+function readOptionalExportTableRows(
+  tx: StorageReadTx,
+  table: string
+): readonly Record<string, unknown>[] {
+  const exists = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
+    table
+  );
+  if (!exists) return [];
+  return tx.all<Record<string, unknown>>(`SELECT * FROM "${table}" ORDER BY rowid`);
 }
 
 /** Storage operation bundles that Workspace registers in the storage worker. */
