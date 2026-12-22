@@ -135,6 +135,7 @@ import type {
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
+  FileWorkerSyncWorkspaceConfigNameResult,
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
@@ -3671,6 +3672,49 @@ function readWorkspaceConfigFilesSync(input: {
   };
 }
 
+/**
+ * Projects a committed `workspace.update` rename into `config/workspace.jsonc` strictly AFTER
+ * SQLite commits the Workspace row and receipt (review2-primary-509540216 A1, S-5). Uses a
+ * compare-and-swap check on `expectedBaseDigest` so a stale caller can never overwrite a later
+ * rename or direct authored configuration edit.
+ */
+function syncWorkspaceConfigNameSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly expectedBaseDigest: string;
+}): FileWorkerSyncWorkspaceConfigNameResult {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const wsRoot = workspaceLiveDir(input.dataRoot, workspaceId);
+  assertCanonicalDirectory(wsRoot);
+  const configDir = join(wsRoot, 'config');
+  assertCanonicalDirectory(configDir);
+  const configPath = join(configDir, 'workspace.jsonc');
+  const currentText = readCanonicalTextFile(configPath);
+  const currentConfig = WorkspaceConfigSchema.parse(parseJsoncObject(currentText, configPath));
+  if (currentConfig.workspace.name === input.name) {
+    return { synced: true, changed: false };
+  }
+  if (sha256Hex(currentText) !== input.expectedBaseDigest) {
+    return { synced: false, reason: 'base-changed' };
+  }
+  const updated = WorkspaceConfigSchema.parse({
+    ...currentConfig,
+    workspace: { ...currentConfig.workspace, name: input.name },
+  });
+  const nextText = `${JSON.stringify(updated, null, 2)}\n`;
+  writeCanonicalFileAtomic(
+    configPath,
+    nextText,
+    Buffer.byteLength(nextText),
+    undefined,
+    undefined,
+    'replace'
+  );
+  syncCanonicalDirectory(configDir);
+  return { synced: true, changed: true };
+}
+
 function inspectWorkspaceRootGenerationSync(
   dirPath: string,
   workspaceId: string,
@@ -4782,6 +4826,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         }
         throw error;
       }
+    }
+
+    case 'sync-workspace-config-name': {
+      return syncWorkspaceConfigNameSync(request);
     }
   }
 }

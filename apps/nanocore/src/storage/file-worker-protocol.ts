@@ -377,6 +377,14 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly databasePath: string;
       readonly snapshotId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'sync-workspace-config-name';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly name: string;
+      readonly expectedBaseDigest: string;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -488,6 +496,11 @@ export interface FileWorkerBackupDownloadChunkResult {
   readonly chunk: Uint8Array;
   readonly done: boolean;
 }
+
+/** Result of post-commit CAS projection of a Workspace rename into `workspace.jsonc`. */
+export type FileWorkerSyncWorkspaceConfigNameResult =
+  | { readonly synced: true; readonly changed: boolean }
+  | { readonly synced: false; readonly reason: 'base-changed' };
 
 export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
 

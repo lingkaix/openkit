@@ -24,7 +24,7 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   WorkspaceBackupIdSchema,
   type WorkspaceInvitation,
@@ -640,6 +640,58 @@ function insertBoundedTop<T>(
   if (list.length > limit) list.length = limit;
 }
 
+interface WorkspaceNameConfigProjection {
+  readonly name: string;
+  readonly revision: number;
+  readonly baseConfigDigest: string;
+}
+
+function readNameConfigProjection(
+  rawRecord: Record<string, unknown>
+): WorkspaceNameConfigProjection | null {
+  const candidate = rawRecord.nameConfigProjection;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const { name, revision, baseConfigDigest } = candidate as Record<string, unknown>;
+  if (
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    typeof revision !== 'number' ||
+    !Number.isInteger(revision) ||
+    revision <= 0 ||
+    typeof baseConfigDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(baseConfigDigest)
+  ) {
+    return null;
+  }
+  return { name, revision, baseConfigDigest };
+}
+
+function readPendingWorkspaceConfigNameSync(
+  dataRoot: string | undefined,
+  workspaceId: string,
+  rawRecord: Record<string, unknown>
+): { readonly name: string; readonly baseConfigDigest: string } | null {
+  if (!dataRoot) return null;
+  const projection = readNameConfigProjection(rawRecord);
+  if (!projection) return null;
+  const configPath = resolveDataRootPath(
+    dataRoot,
+    'workspaces',
+    workspaceId,
+    'config',
+    'workspace.jsonc'
+  );
+  const rawConfigText = readCanonicalTextFile(configPath);
+  const parsedConfig = WorkspaceConfigSchema.parse(parseJsoncObject(rawConfigText, configPath));
+  if (
+    parsedConfig.workspace.name !== projection.name &&
+    sha256Hex(rawConfigText) === projection.baseConfigDigest
+  ) {
+    return { name: projection.name, baseConfigDigest: projection.baseConfigDigest };
+  }
+  return null;
+}
+
 /** Evaluates Workspace metadata, list counts, or viewer-filtered read/dashboard projections strictly inside `ctx.tx`. */
 function projectWorkspaceInTx(
   tx: StorageReadTx,
@@ -653,15 +705,21 @@ function projectWorkspaceInTx(
     workspaceId
   );
   if (!wsRow) return { kind: 'missing' };
-  const parsedSystem = StoredWorkspaceV1Schema.parse(
-    readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
+  const rawRecord = readRetainedV1(
+    wsRow,
+    () => JSON.parse(wsRow.record_json) as Record<string, unknown>
   );
+  const parsedSystem = StoredWorkspaceV1Schema.parse(rawRecord);
   const { schemaVersion: _schemaVersion, ...system } = parsedSystem;
   const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
   const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-  const config = WorkspaceConfigSchema.parse(
-    parseJsoncObject(readCanonicalTextFile(configPath), configPath)
-  );
+  const rawConfigText = readCanonicalTextFile(configPath);
+  const config = WorkspaceConfigSchema.parse(parseJsoncObject(rawConfigText, configPath));
+  const pendingProjection = readNameConfigProjection(rawRecord);
+  const effectiveName =
+    pendingProjection && sha256Hex(rawConfigText) === pendingProjection.baseConfigDigest
+      ? pendingProjection.name
+      : config.workspace.name;
   const metadata = {
     ...system,
     status:
@@ -670,7 +728,7 @@ function projectWorkspaceInTx(
           ? ('archived' as const)
           : ('active' as const)
         : workspaceProductStatus(workspaceRoot, workspaceId),
-    name: config.workspace.name,
+    name: effectiveName,
   };
   if (mode === 'metadata') {
     return { kind: 'ready', metadata };
@@ -4023,6 +4081,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly workspaceId: string;
         readonly revision: number;
         readonly updatedAt: string;
+        readonly pendingConfigSync: {
+          readonly name: string;
+          readonly baseConfigDigest: string;
+        } | null;
       },
     answer: {
       requested: (
@@ -4057,6 +4119,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           revision: row.revision,
           updatedAt:
             typeof parsed.updatedAt === 'string' ? parsed.updatedAt : input.update.updatedAt,
+          pendingConfigSync: readPendingWorkspaceConfigNameSync(
+            input.update.dataRoot,
+            row.id,
+            parsed
+          ),
         };
       },
     },
@@ -4083,14 +4150,34 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
       ) => authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller),
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) => {
+        const priorAudit = tx.get<{ readonly ok: number }>(
+          `SELECT 1 AS ok
+           FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace.update'
+             AND request_id = ?
+             AND resource = ?
+           LIMIT 1`,
+          input.update.workspaceId,
+          input.update.requestId,
+          `workspace:${input.update.workspaceId}`
+        );
+        if (priorAudit) {
+          throw refusal('recovery_required', 'workspace-update-prior', 'receipt');
+        }
+        return onlyReceiptTells(expired);
+      },
     },
     handler: (
       ctx,
-      input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> }
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
+      }
     ): void => {
       const row = ctx.tx.get<{
         readonly schemaVersion: unknown;
@@ -4116,6 +4203,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           throw refusal('invalid_request', 'workspace-kind-immutable', 'execute');
         }
       }
+      // Never replace workspace.jsonc before SQLite commits the row and receipt (review2-primary-509540216 A1, S-5).
+      // Validate workspace.jsonc read-only and record the pre-commit file digest so post-commit projection
+      // updates workspace.jsonc strictly after SQLite commits via CAS.
+      let nameConfigProjection: WorkspaceNameConfigProjection | undefined;
       if (input.update.name !== undefined) {
         const dataRoot = ctx.dataRoot ?? input.update.dataRoot;
         if (!dataRoot) {
@@ -4128,18 +4219,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'config',
           'workspace.jsonc'
         );
-        const currentConfig = WorkspaceConfigSchema.parse(
-          parseJsoncObject(readCanonicalTextFile(configPath), configPath)
-        );
-        writeWorkspaceConfigFile(configPath, {
-          ...currentConfig,
-          workspace: { ...currentConfig.workspace, name: input.update.name },
-        });
+        const currentText = readCanonicalTextFile(configPath);
+        WorkspaceConfigSchema.parse(parseJsoncObject(currentText, configPath));
+        nameConfigProjection = {
+          name: input.update.name,
+          revision: row.revision + 1,
+          baseConfigDigest: sha256Hex(currentText),
+        };
       }
       const { status: _droppedStatus, ...rest } = retained;
       const next = writeRetainedV1({
         ...rest,
         ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
+        ...(nameConfigProjection !== undefined ? { nameConfigProjection } : {}),
         updatedAt: input.update.updatedAt,
       });
       ctx.tx.run(
@@ -4149,6 +4241,21 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         JSON.stringify(next),
         input.update.workspaceId,
         row.revision
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.update.workspaceId,
+          action: 'workspace.update',
+          category: 'command',
+          actor: { kind: 'user', id: input.caller.userId },
+          requestId: input.update.requestId,
+          outcome: 'succeeded',
+          resource: `workspace:${input.update.workspaceId}`,
+          resourceRevision: row.revision + 1,
+          severity: 'info',
+          summary: 'Workspace metadata updated.',
+        })
       );
     },
   },

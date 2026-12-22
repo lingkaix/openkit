@@ -34,6 +34,7 @@ import type {
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
+  FileWorkerSyncWorkspaceConfigNameResult,
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
@@ -113,7 +114,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'record-aep-snapshot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-aep-snapshot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config-name' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -136,7 +138,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'swap-workspace-restore-roots' ||
     request.kind === 'inspect-and-reverse-workspace-restore' ||
     request.kind === 'retire-workspace-restore-slot' ||
-    request.kind === 'record-aep-snapshot'
+    request.kind === 'record-aep-snapshot' ||
+    request.kind === 'sync-workspace-config-name'
   );
 }
 
@@ -1006,4 +1009,19 @@ export function fileWorkerCloseBackupDownloadStream(
   return sharedFileWorker
     .call<{ readonly ok: true }>({ kind: 'close-backup-download-stream', ...input }, signal)
     .then(() => undefined);
+}
+
+export function fileWorkerSyncWorkspaceConfigName(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly name: string;
+    readonly expectedBaseDigest: string;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerSyncWorkspaceConfigNameResult> {
+  return sharedFileWorker.call<FileWorkerSyncWorkspaceConfigNameResult>(
+    { kind: 'sync-workspace-config-name', ...input },
+    signal
+  );
 }

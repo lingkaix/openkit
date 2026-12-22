@@ -63,6 +63,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { fileWorkerSyncWorkspaceConfigName } from './storage/file-worker-client.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
@@ -344,6 +345,29 @@ export function createWorkspaceOperations(
 ): NonNullable<CoreModule['operations']> {
   const { dataRoot, runtimeConfig, fileAdmission } = services;
   const owner = { dataRoot };
+
+  const workspaceUpdateGates = new Map<string, Promise<void>>();
+  const withWorkspaceUpdateGate = async <T>(
+    workspaceId: string,
+    fn: () => Promise<T>
+  ): Promise<T> => {
+    const previous = workspaceUpdateGates.get(workspaceId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => next);
+    workspaceUpdateGates.set(workspaceId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (workspaceUpdateGates.get(workspaceId) === tail) {
+        workspaceUpdateGates.delete(workspaceId);
+      }
+    }
+  };
 
   const publishConfig = (workspaceId: string, name: string) =>
     runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
@@ -685,55 +709,81 @@ export function createWorkspaceOperations(
         const caller = userCaller(actor, context);
         const { workspaceId, requestId, name, kind } = input;
         await context.recheckAdmission?.();
-        const target = await workspaceTarget(dataRoot, workspaceId, {
-          access: 'write',
-          signal: context.signal,
-        });
-        await getCoreStorageClient(dataRoot).write(
-          target,
-          workspaceStorageOperations.ops.recordUpdate,
-          {
-            caller,
-            update: {
+        return await withWorkspaceUpdateGate(workspaceId, async () => {
+          const target = await workspaceTarget(dataRoot, workspaceId, {
+            access: 'write',
+            signal: context.signal,
+          });
+          const committed = await getCoreStorageClient(dataRoot).write(
+            target,
+            workspaceStorageOperations.ops.recordUpdate,
+            {
+              caller,
+              update: {
+                dataRoot,
+                workspaceId,
+                requestId,
+                updatedAt: new Date().toISOString(),
+                ...(name !== undefined ? { name } : {}),
+                ...(kind !== undefined ? { kind } : {}),
+              },
+            },
+            { signal: context.signal }
+          );
+          // Project committed rename into workspace.jsonc strictly AFTER SQLite commits its row,
+          // audit, and receipt (review2-primary-509540216 A1, S-5). Never overwrite newer state on replay.
+          if (committed.value.pendingConfigSync !== null) {
+            const syncTarget = committed.value.pendingConfigSync;
+            let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfigName>>;
+            try {
+              synced = await fileWorkerSyncWorkspaceConfigName(
+                {
+                  dataRoot,
+                  workspaceId,
+                  name: syncTarget.name,
+                  expectedBaseDigest: syncTarget.baseConfigDigest,
+                },
+                context.signal
+              );
+            } catch (syncError) {
+              throw new OperationError(
+                'recovery_required',
+                'Workspace update committed, but workspace configuration file synchronization failed.',
+                409,
+                { cause: syncError }
+              );
+            }
+            if (synced.synced) {
+              await publishConfig(workspaceId, syncTarget.name).catch(() => undefined);
+            }
+          }
+          const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
+          const projection = await getCoreStorageClient(dataRoot).read(
+            target,
+            workspaceStorageOperations.ops.productProjection,
+            {
               dataRoot,
-              workspaceId,
-              requestId,
-              updatedAt: new Date().toISOString(),
-              ...(name !== undefined ? { name } : {}),
-              ...(kind !== undefined ? { kind } : {}),
+              caller,
+              projection: {
+                workspaceId,
+                mode: 'read',
+                lifecycleState: 'active',
+                viewer: buildViewerProjection(workspaceId, actor, administratorEligible, 'read'),
+              },
             },
-          },
-          { signal: context.signal }
-        );
-        if (name !== undefined) {
-          await publishConfig(workspaceId, name).catch(() => undefined);
-        }
-        const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
-        const projection = await getCoreStorageClient(dataRoot).read(
-          target,
-          workspaceStorageOperations.ops.productProjection,
-          {
-            dataRoot,
-            caller,
-            projection: {
-              workspaceId,
-              mode: 'read',
-              lifecycleState: 'active',
-              viewer: buildViewerProjection(workspaceId, actor, administratorEligible, 'read'),
+            { signal: context.signal }
+          );
+          if (projection.kind !== 'ready') {
+            throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
+          }
+          return WorkspaceRecordSchema.parse({
+            ...projection.metadata,
+            counts: {
+              knowledgeEntryCount: 0,
+              threadCount: projection.visibleThreadCount ?? 0,
+              artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
             },
-          },
-          { signal: context.signal }
-        );
-        if (projection.kind !== 'ready') {
-          throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
-        }
-        return WorkspaceRecordSchema.parse({
-          ...projection.metadata,
-          counts: {
-            knowledgeEntryCount: 0,
-            threadCount: projection.visibleThreadCount ?? 0,
-            artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
-          },
+          });
         });
       } catch (error) {
         throwWorkspaceError(error);
