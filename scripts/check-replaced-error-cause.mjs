@@ -276,12 +276,10 @@ runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a
 server-thread-operations.ts 2143ee27fc97fd88 6a59d1b8ea4c5028 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 skill-candidate-artifact.ts 5a70b7b9b3cec906 24707c526e899ed4 24707c526e899ed4 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/host-desired-obligations.ts 72b9cf5cca3f3e95 760c0cc2ce08194f 057aded190ada5c4 | Host obligation checks translate invalid journal facts to an integrity refusal.
 storage/index-rebuild.ts a9b39e852f949dbb a9b39e852f949dbb c582c784389d2b16 | Retrieval returns an unavailable trace without exposing source evidence.
 storage/knowledge-package/operations.ts 4b824f2377fc989d 53193f1e45135db7 | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 storage/migrate.ts 200ce508a7a2c6a1 ec7580217c69edb5 ec7580217c69edb5 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
 storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
-storage/nanohost-desired-objects-native.ts 9cfcd3785178edf5 | Desired object storage reports a typed host protocol refusal.
 storage/nanohost-transport-owner.ts 48d2c11a1efd0053 | A stale host sequence maps to the transport refusal code.
 storage/workspace-backup-bundle.ts 99eaaefba2bf551b | Bundle creation translates file admission errors into backup failure categories.
 storage/workspace-file-records.ts 87c1851d1b8a4b0c | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.

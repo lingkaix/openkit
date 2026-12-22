@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage, GatewayConfig } from '@openkit/config-schema';
 import { isEntityId } from '@openkit/protocol';
 import { z } from 'zod';
-import { WorkerSandboxPolicyIntentSchema } from './worker-governance-backend.js';
+import { WorkerSandboxPolicyIntentSchema } from './worker-sandbox-policy-schema.js';
 
 /** Bounded opaque correlation; none of these strings can supply credential material. */
 const identity = z

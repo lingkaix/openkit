@@ -167,6 +167,34 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'NanoHost RuntimeTarget transition refused.',
   },
+  nanohost_object_protocol_fault: {
+    status: 409,
+    message: 'NanoHost desired-object protocol validation refused the request.',
+  },
+  nanohost_object_set_bound_exceeded: {
+    status: 409,
+    message: 'NanoHost desired-object set bound was exceeded.',
+  },
+  nanohost_object_spec_conflict: {
+    status: 409,
+    message: 'NanoHost desired-object specification conflicts with stored state.',
+  },
+  nanohost_object_sync_rejected: {
+    status: 409,
+    message: 'NanoHost object exchange snapshot was rejected.',
+  },
+  nanohost_object_session_mismatch: {
+    status: 409,
+    message: 'NanoHost session tenure does not match the active Host authority.',
+  },
+  nanohost_object_payload_too_large: {
+    status: 413,
+    message: 'NanoHost desired-object body exceeds the permitted size limit.',
+  },
+  nanohost_image_settlement_conflict: {
+    status: 409,
+    message: 'Prepared Worker image settlement conflicts with stored state.',
+  },
 
   // Execution
   automation_not_found: {

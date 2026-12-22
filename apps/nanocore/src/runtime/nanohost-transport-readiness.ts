@@ -51,6 +51,9 @@ export interface NanoHostTransportReadinessController {
   }): void;
   readCurrentReadiness(): NanoHostLiveReadiness | null;
   readConnectionReadiness(physicalConnection: object): NanoHostLiveReadiness | null;
+  readHostLease(
+    targetId: string
+  ): { readonly physicalEpoch: string; readonly loss: AbortSignal } | undefined;
   renewHostLease(targetId: string, physicalEpoch: string): void;
   stop(): void;
 }
@@ -495,6 +498,10 @@ export function registerNanoHostTransportReadinessRoute(input: {
       if (!readiness) return null;
       if (!input.sessionAuthority.mayCarryWork(physicalConnection)) return null;
       return readiness;
+    },
+    readHostLease: (targetId) => {
+      if (!hostLease || hostLease.targetId !== targetId) return undefined;
+      return { physicalEpoch: hostLease.physicalEpoch, loss: hostLease.loss.signal };
     },
     renewHostLease: (targetId, physicalEpoch) => {
       if (

@@ -14,6 +14,7 @@ import { type ClientHttp2Session, connect } from 'node:http2';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { serverStoragePath } from '../storage/fs-layout.js';
@@ -311,6 +312,62 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         physicalEpoch: epoch,
         ready: true,
       });
+
+      // Authoritative HTTP/2 object exchange: seq 1 succeeds, exact replay succeeds, conflicting repeat & regression refuse 409.
+      const sync1Body = {
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: epoch,
+          connectionGeneration: 1,
+          receiptStoreId,
+        },
+        seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      };
+      const sync1 = await h2Post(client, '/api/nanohost/transport/objects/exchange', sync1Body);
+      expect(sync1.status).toBe(200);
+      const parsedSync1 = HostDesiredSetSchema.parse(JSON.parse(sync1.text));
+      expect(parsedSync1).toEqual({
+        schemaVersion: 1,
+        session: { physicalEpoch: epoch, connectionGeneration: 1 },
+        revision: 0,
+        objects: [],
+      });
+
+      // Exact cursor replay returns 200 idempotently.
+      const replay1 = await h2Post(client, '/api/nanohost/transport/objects/exchange', sync1Body);
+      expect(replay1.status).toBe(200);
+      expect(HostDesiredSetSchema.parse(JSON.parse(replay1.text))).toEqual(parsedSync1);
+
+      // Conflicting repeat at seq 1 with different body refuses 409.
+      const conflict1 = await h2Post(client, '/api/nanohost/transport/objects/exchange', {
+        ...sync1Body,
+        health: { status: 'healthy', ownerReviewLagMs: 5 },
+      });
+      expect(conflict1.status).toBe(409);
+
+      // Advancing to seq 2 succeeds; regressing back to seq 1 refuses 409.
+      const sync2 = await h2Post(client, '/api/nanohost/transport/objects/exchange', {
+        ...sync1Body,
+        seq: 2,
+      });
+      expect(sync2.status).toBe(200);
+      const regressed = await h2Post(client, '/api/nanohost/transport/objects/exchange', sync1Body);
+      expect(regressed.status).toBe(409);
+
+      // Wrong physicalEpoch on the active session refuses 409.
+      const wrongEpoch = await h2Post(client, '/api/nanohost/transport/objects/exchange', {
+        ...sync1Body,
+        session: {
+          physicalEpoch: allocateEntityId('hepoch'),
+          connectionGeneration: 1,
+          receiptStoreId,
+        },
+        seq: 3,
+      });
+      expect(wrongEpoch.status).toBe(409);
     } finally {
       client.destroy();
     }

@@ -18,16 +18,31 @@ import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
 import {
+  createNanoHostObjectExchange,
+  type NanoHostExchangeReadiness,
+  type NanoHostObjectExchange,
+  NanoHostObjectExchangeError,
+  validatePreparedImageAdmission,
+} from '../runtime/nanohost-object-exchange.js';
+import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostRuntimeTargetReadResult } from '../runtime/nanohost-runtime-target-status.js';
+import {
+  createNanoHostTransferStagers,
+  registerNanoHostTransportObjectRoutes,
+} from '../runtime/nanohost-transport-objects.js';
 import {
   type NanoHostLiveReadiness,
   type NanoHostTransportReadinessController,
   registerNanoHostTransportReadinessRoute,
 } from '../runtime/nanohost-transport-readiness.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  readWorkerImageSettlementOffMain,
+  recordWorkerImageSettlementOffMain,
+} from '../storage/nanohost-desired-objects-storage-ops.js';
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
@@ -42,13 +57,14 @@ export interface HostsCoreModule extends CoreModule {
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly publicationBarrier: TargetPublicationBarrierController;
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
+  readonly objectExchange: NanoHostObjectExchange;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
   readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
 }
 
 /** Hosts: NanoHost enrollment, transport credentials, session admission, and RuntimeTarget status. */
 export function createHostsModule(services: CoreServices): HostsCoreModule {
-  const { dataRoot, mode, runtimeConfig } = services;
+  const { dataRoot, fileAdmission, mode, runtimeConfig } = services;
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const publicationBarrier = createTargetPublicationBarrier();
   const nanoHostConfig = runtimeConfig.current().openKitConfig.nanohost;
@@ -210,11 +226,86 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
 
   let readinessController: NanoHostTransportReadinessController | null = null;
 
+  const toExchangeReadiness = (live: NanoHostLiveReadiness): NanoHostExchangeReadiness => ({
+    targetId: live.targetId,
+    identityId: live.identityId,
+    deploymentId: live.deploymentId,
+    connectionGeneration: live.connectionGeneration,
+    ...(live.connectionId !== undefined ? { connectionId: live.connectionId } : {}),
+    physicalEpoch: live.physicalEpoch,
+    receiptStoreId: live.receiptStoreId,
+    ...(nativeStorage.state === 'ready' ? { nativeStorage: nativeStorage.value } : {}),
+  });
+
+  const transferStagers = createNanoHostTransferStagers({
+    dataRoot,
+    fileAdmission,
+  });
+
+  const objectExchange = createNanoHostObjectExchange({
+    requireExchangeReadiness: (physicalConnection) => {
+      const live = readinessController?.readConnectionReadiness(physicalConnection);
+      if (!live) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_session_mismatch',
+          'NanoHost physical connection has not established current readiness.'
+        );
+      }
+      return toExchangeReadiness(live);
+    },
+    readCurrentReadiness: () => {
+      const live = readinessController?.readCurrentReadiness();
+      return live ? toExchangeReadiness(live) : null;
+    },
+    readFallbackTargetId: () => nanoHostConfig?.identityId ?? null,
+    readHostLease: (targetId) => readinessController?.readHostLease(targetId),
+    readNativeStorage: () => (nativeStorage.state === 'ready' ? nativeStorage.value : undefined),
+    readCoreDb: () => ({ dataRoot }),
+    onHealthySync: (readiness) => {
+      readinessController?.renewHostLease(readiness.targetId, readiness.physicalEpoch);
+    },
+    validatePreparedImage: validatePreparedImageAdmission,
+    readSettledPreparedImage: async (requestId, meta) => {
+      const stored = await readWorkerImageSettlementOffMain(dataRoot, requestId);
+      if (!stored) return null;
+      if (
+        stored.operation !== meta.operation ||
+        stored.authoredArtifactId !== meta.authoredArtifactId ||
+        stored.authoredArtifactVersion !== meta.authoredArtifactVersion ||
+        stored.authoredContentDigest !== meta.authoredContentDigest ||
+        stored.inputDigest !== meta.inputDigest
+      ) {
+        return null;
+      }
+      return stored.outcome.kind === 'success' ? { digest: stored.outcome.imageDigest } : null;
+    },
+    settlePreparedImage: async ({ objectId, meta, outcome, readiness }) => {
+      await recordWorkerImageSettlementOffMain(dataRoot, {
+        targetId: readiness.targetId,
+        settlement: {
+          requestId: objectId,
+          operation: meta.operation,
+          authoredArtifactId: meta.authoredArtifactId,
+          authoredArtifactVersion: meta.authoredArtifactVersion,
+          authoredContentDigest: meta.authoredContentDigest,
+          inputDigest: meta.inputDigest,
+          outcome,
+        },
+      });
+    },
+    stageTransferExport: transferStagers.stageTransferExport,
+    stageTransferCollectCandidate: transferStagers.stageTransferCollectCandidate,
+    createNotEnqueuedError: (_operation, _objectId, message) =>
+      new NanoHostObjectExchangeError(409, 'nanohost_object_write_cancelled', message),
+  });
+
   return {
     owner: 'Hosts',
     sessionAuthority,
     publicationBarrier,
     nativeStorage,
+    objectExchange,
     readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
     renewHostLease: (targetId, physicalEpoch) => {
       readinessController?.renewHostLease(targetId, physicalEpoch);
@@ -244,6 +335,11 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
         sessionAuthority,
+      });
+      registerNanoHostTransportObjectRoutes({
+        app,
+        sessionAuthority,
+        objectExchange,
       });
     },
     start: async () => {

@@ -1,5 +1,4 @@
 import { addAbortListener } from 'node:events';
-import { join } from 'node:path';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -19,8 +18,9 @@ import {
   HostTransferObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
-import { z } from 'zod';
-import type { CoreWriteClassifiedOutcome } from '../storage/core-write-outcomes.js';
+import { OperationError } from '../operation-error.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
@@ -29,7 +29,6 @@ import {
 import {
   type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,
-  ControlNanoHostDesiredObjectsResultSchema,
   doesRetainedExactStopCoverSandboxRequest,
   type HostExternalDesiredWant,
   NanoHostDesiredObjectsRefusal,
@@ -37,21 +36,29 @@ import {
   type StoredNanoHostDesiredObject,
 } from '../storage/nanohost-desired-objects-codecs.js';
 import {
+  mutateNanoHostDesiredObjectsOffMain,
+  readNanoHostDesiredObjectOffMain,
+  readNanoHostDesiredSetOffMain,
+  readNanoHostObjectBlobOffMain,
+  readWorkerImageSettlementOffMain,
+  reconcileNanoHostHandoffOutboxOffMain,
+} from '../storage/nanohost-desired-objects-storage-ops.js';
+import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
   type RetirementInspectionIntent,
 } from '../storage/nanohost-transport-owner.js';
 import {
-  attachClassifiedWriteInputDigest,
   freezeEntry,
   freezePlainEntryValue,
   type HostTenureBinding,
   readClassifiedWriteInputDigest,
 } from '../storage/nanohost-transport-utils.js';
-import type { CoreDb } from '../storage/vault-homes.js';
+
+/** Minimal Core data-root handle required by off-Main desired-object operations. */
+type CoreDataRoot = { readonly dataRoot: string };
 
 import {
-  type WorkerImageSettlement,
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from './execution-step-journal.js';
@@ -462,7 +469,7 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly readFallbackTargetId: () => string | null;
   readonly readHostLease?: (targetId: string) => HostLeaseObservation | undefined;
   readonly readNativeStorage: () => AdmittedNanoHostTransportStorage | undefined;
-  readonly readCoreDb: () => CoreDb | undefined;
+  readonly readCoreDb: () => CoreDataRoot | undefined;
   /** Sole H1 lease renewal callback, invoked ONLY on accepted healthy Sync snapshots (R2). */
   readonly onHealthySync: (readiness: NanoHostExchangeReadiness, observedAt: string) => void;
   /** Verifies deciding storage is configured before admitting prepared image work. */
@@ -742,7 +749,34 @@ export function createNanoHostObjectExchange(
   const now = deps.now ?? (() => new Date().toISOString());
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   const readyWaiters = new Set<() => void>();
+  const commitListeners = new Set<() => void>();
+  const lastCensusByTarget = new Map<
+    string,
+    {
+      readonly targetId: string;
+      readonly lastSync: {
+        readonly epoch: string;
+        readonly generation: number;
+        readonly seq: number;
+        readonly digest: string;
+      };
+      readonly untrackedObjects: readonly HostObjectStatus[];
+    }
+  >();
   let lastAcceptedSyncSessionKey: string | null = null;
+
+  function notifyDesiredCommit(): void {
+    for (const listener of [...commitListeners]) {
+      listener();
+    }
+  }
+
+  function subscribeDesiredCommits(listener: () => void): () => void {
+    commitListeners.add(listener);
+    return () => {
+      commitListeners.delete(listener);
+    };
+  }
 
   function sessionSyncKey(readiness: NanoHostExchangeReadiness | null): string | null {
     if (!readiness) return null;
@@ -846,7 +880,7 @@ export function createNanoHostObjectExchange(
     };
   }
 
-  function requireCoreDb(): CoreDb {
+  function requireCoreDb(): CoreDataRoot {
     const coreDb = deps.readCoreDb();
     if (!coreDb) {
       throw new NanoHostObjectExchangeError(
@@ -856,6 +890,19 @@ export function createNanoHostObjectExchange(
       );
     }
     return coreDb;
+  }
+
+  function resolveDataRoot(storage?: AdmittedNanoHostTransportStorage | undefined): string {
+    const dataRoot =
+      storage?.dataRoot ?? deps.readNativeStorage()?.dataRoot ?? deps.readCoreDb()?.dataRoot;
+    if (!dataRoot) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'Core durable desired-object storage is unavailable.'
+      );
+    }
+    return dataRoot;
   }
 
   interface FrozenExchangeEntry {
@@ -934,7 +981,7 @@ export function createNanoHostObjectExchange(
   }
 
   async function mutateHostDesiredObjects(
-    coreDb: CoreDb,
+    coreDb: CoreDataRoot,
     mutation: ControlNanoHostDesiredObjectsInput,
     options?: {
       readonly readiness?: NanoHostExchangeReadiness | null | undefined;
@@ -961,52 +1008,45 @@ export function createNanoHostObjectExchange(
       );
     }
     const storage = effectiveReadiness?.nativeStorage ?? deps.readNativeStorage();
-    const v2 = storage?.v2;
+    const dataRoot = storage?.dataRoot ?? coreDb.dataRoot;
     const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
     const tenure = buildHostTenureBinding(effectiveReadiness);
-    if (v2) {
-      let lastTemporaryOutcome:
-        | Extract<CoreWriteClassifiedOutcome, { readonly outcomeClass: 'temporary' }>
-        | undefined;
-      for (;;) {
-        if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_write_cancelled',
-            'Desired-object write was cancelled or expired before commit.'
-          );
-        }
-        const { result: submitted, inputDigest } = await v2.client.coreJournalClassified(
-          v2.coreOpening.databaseKey,
-          { kind: 'host-desired-objects' as const, mutation },
-          {
-            expectedTenure: tenure,
-            deadline,
-            ...(options?.signal ? { signal: options.signal } : {}),
-          },
-          options?.observedAt ? { observedAt: options.observedAt } : undefined
+    for (;;) {
+      if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_write_cancelled',
+          'Desired-object write was cancelled or expired before commit.'
         );
-        if (submitted.ok) {
-          const rawValue = submitted.value.result;
-          if (rawValue === null) {
-            if (submitted.ack?.replyNotRetained === true) {
-              return { kind: 'committed-reply-not-retained' };
-            }
-            throw new NanoHostObjectExchangeError(
-              500,
-              'nanohost_object_protocol_fault',
-              'Host desired-object mutation returned no result.'
-            );
+      }
+      try {
+        const result = await mutateNanoHostDesiredObjectsOffMain(
+          dataRoot,
+          {
+            mutation,
+            pinnedReady: tenure,
+            ...(options?.observedAt ? { observedAt: options.observedAt } : {}),
+          },
+          {
+            timeoutMs: Math.max(1, remainingTimeMs(deadline)),
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
-          const parsed = ControlNanoHostDesiredObjectsResultSchema.parse(JSON.parse(rawValue));
-          const resultWithReplay =
-            parsed.kind === 'apply-sync' && submitted.ack?.exactReplay === true
-              ? { ...parsed, exactCursorReplay: true }
-              : parsed;
-          return resultWithReplay;
+        );
+        if (result.kind === 'apply-sync') {
+          lastCensusByTarget.set(mutation.targetId, {
+            targetId: mutation.targetId,
+            lastSync: result.lastSync,
+            untrackedObjects: structuredClone(result.untrackedObjects),
+          });
         }
-        if (submitted.outcome.outcomeClass === 'temporary') {
-          lastTemporaryOutcome = submitted.outcome;
+        notifyDesiredCommit();
+        return result;
+      } catch (error) {
+        if (
+          error instanceof ControlStoreWorkerError &&
+          (error.code === 'busy' || error.code === 'unavailable') &&
+          error.commit === 'not-committed'
+        ) {
           const left = remainingTimeMs(deadline);
           if (left > EXCHANGE_TEMPORARY_RETRY_DELAY_MS && !options?.signal?.aborted) {
             await new Promise<void>((resolve) => {
@@ -1019,34 +1059,34 @@ export function createNanoHostObjectExchange(
             continue;
           }
         }
-        if (
-          lastTemporaryOutcome &&
-          submitted.outcome.outcomeClass === 'refused' &&
-          submitted.outcome.provedNotCommitted &&
-          (submitted.outcome.domainCode === 'expired' ||
-            submitted.outcome.domainCode === 'busy' ||
-            submitted.outcome.domainCode === 'revoked')
-        ) {
-          const classified = new NanoHostClassifiedWriteError(lastTemporaryOutcome);
-          attachClassifiedWriteInputDigest(classified, inputDigest);
-          throw classified;
+        if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+          throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+            cause: error,
+          });
         }
-        const classified = new NanoHostClassifiedWriteError(submitted.outcome);
-        attachClassifiedWriteInputDigest(classified, inputDigest);
-        throw classified;
+        if (error instanceof ControlStoreWorkerError) {
+          throw new NanoHostObjectExchangeError(
+            503,
+            'nanohost_object_storage_unavailable',
+            'Core durable desired-object storage is unavailable.',
+            { cause: error }
+          );
+        }
+        throw error;
       }
     }
-
-    throw new NanoHostObjectExchangeError(
-      503,
-      'nanohost_object_storage_unavailable',
-      'NanoHost Core V2 storage entry is unavailable.'
-    );
   }
 
   function translateRefusal(error: unknown): never {
     if (error instanceof NanoHostDesiredObjectsRefusal) {
-      throw new NanoHostObjectExchangeError(error.status, error.code, error.message);
+      throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        cause: error,
+      });
+    }
+    if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+      throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        cause: error,
+      });
     }
     if (error instanceof NanoHostClassifiedWriteError && error.outcome.outcomeClass === 'refused') {
       const code = error.outcome.domainCode;
@@ -1057,7 +1097,7 @@ export function createNanoHostObjectExchange(
           : code.includes('invalid') || code.includes('bad')
             ? 400
             : 409);
-      throw new NanoHostObjectExchangeError(status, code, error.outcome.message);
+      throw new NanoHostObjectExchangeError(status, code, error.outcome.message, { cause: error });
     }
     throw error;
   }
@@ -1067,29 +1107,26 @@ export function createNanoHostObjectExchange(
     objectId: string,
     signal?: AbortSignal
   ): Promise<StoredNanoHostDesiredObject | null> {
-    const v2 = deps.readNativeStorage()?.v2;
-    if (!v2) {
+    const dataRoot = resolveDataRoot();
+    try {
+      const value = await readNanoHostDesiredObjectOffMain(dataRoot, targetId, objectId, {
+        timeoutMs: EXCHANGE_WRITE_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      });
+      return value ? structuredClone(value) : null;
+    } catch (error) {
+      if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+        throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+          cause: error,
+        });
+      }
       throw new NanoHostObjectExchangeError(
         503,
         'nanohost_object_storage_unavailable',
-        'Off-Main Core desired-object reader is unavailable.'
+        'Core desired-object snapshot is unavailable.',
+        { cause: error }
       );
     }
-    const observed = await v2.readCoreSnapshot(
-      'nanohost.desired-object',
-      { targetId, objectKey: objectId },
-      deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS),
-      signal
-    );
-    if (observed.state === 'proved-absent') return null;
-    if (observed.state === 'value') {
-      return observed.value ? structuredClone(observed.value) : null;
-    }
-    throw new NanoHostObjectExchangeError(
-      503,
-      'nanohost_object_storage_unavailable',
-      `Core desired-object snapshot unavailable (${observed.state}).`
-    );
   }
 
   async function readObjectBlobAsync(
@@ -1100,27 +1137,25 @@ export function createNanoHostObjectExchange(
     readonly byteLength: number;
     readonly body: Buffer;
   } | null> {
-    const v2 = deps.readNativeStorage()?.v2;
-    if (!v2) {
+    const dataRoot = resolveDataRoot();
+    try {
+      return await readNanoHostObjectBlobOffMain(dataRoot, digest, {
+        timeoutMs: EXCHANGE_WRITE_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+        throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+          cause: error,
+        });
+      }
       throw new NanoHostObjectExchangeError(
         503,
         'nanohost_object_storage_unavailable',
-        'Off-Main Core blob reader is unavailable.'
+        'Core object-blob snapshot is unavailable.',
+        { cause: error }
       );
     }
-    const observed = await v2.readCoreSnapshot(
-      'nanohost.object-blob',
-      { digest },
-      deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS),
-      signal
-    );
-    if (observed.state === 'proved-absent') return null;
-    if (observed.state === 'value') return observed.value;
-    throw new NanoHostObjectExchangeError(
-      503,
-      'nanohost_object_storage_unavailable',
-      `Core object-blob snapshot unavailable (${observed.state}).`
-    );
   }
 
   async function readDesiredSet(
@@ -1132,53 +1167,36 @@ export function createNanoHostObjectExchange(
     readonly records: readonly StoredNanoHostDesiredObject[];
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
   }> {
-    const v2 = deps.readNativeStorage()?.v2;
-    if (!v2) {
+    const dataRoot = resolveDataRoot();
+    try {
+      return await readNanoHostDesiredSetOffMain(dataRoot, targetId, {
+        timeoutMs: EXCHANGE_WRITE_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+        throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+          cause: error,
+        });
+      }
       throw new NanoHostObjectExchangeError(
         503,
         'nanohost_object_storage_unavailable',
-        'Off-Main Core desired-set reader is unavailable.'
+        'Core desired-set snapshot is unavailable.',
+        { cause: error }
       );
     }
-    const observed = await v2.readCoreSnapshot(
-      'nanohost.desired-set',
-      { targetId },
-      deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS),
-      signal
-    );
-    if (observed.state === 'proved-absent') {
-      return { revision: 0, objects: [], records: [], lastSync: null };
-    }
-    if (observed.state === 'value') {
-      return {
-        revision: observed.value.revision,
-        objects: observed.value.objects,
-        records: observed.value.records,
-        lastSync: observed.value.lastSync,
-      };
-    }
-    throw new NanoHostObjectExchangeError(
-      503,
-      'nanohost_object_storage_unavailable',
-      `Core desired-set snapshot unavailable (${observed.state}).`
-    );
   }
 
   async function readHostCensus(
     targetId: string,
-    signal?: AbortSignal
+    _signal?: AbortSignal
   ): Promise<{
     readonly targetId: string;
     readonly lastSync: StoredHostDesiredSyncCoordinates | null;
     readonly untrackedObjects: readonly HostObjectStatus[];
   } | null> {
-    const v2 = deps.readNativeStorage()?.v2;
-    if (!v2) return null;
-    const census = await v2.client.readHostCensus({
-      databaseKey: v2.coreOpening.databaseKey,
-      targetId,
-      signal,
-    });
+    const census = lastCensusByTarget.get(targetId);
     if (!census) return null;
     const current = deps.readCurrentReadiness();
     if (
@@ -1189,7 +1207,7 @@ export function createNanoHostObjectExchange(
     ) {
       return null;
     }
-    return census;
+    return structuredClone(census);
   }
 
   function resolveTargetId(explicitTargetId?: string): string | null {
@@ -1481,7 +1499,7 @@ export function createNanoHostObjectExchange(
             : new Error('NanoHost object wait aborted.')
         );
       };
-      sharedUnsubscribe = deps.readNativeStorage()?.v2?.subscribeCoreCommits?.(reloadFromCore);
+      sharedUnsubscribe = subscribeDesiredCommits(reloadFromCore);
       if (waitSignal) {
         abortCleanup = addAbortListener(waitSignal, onAbort);
         if (waitSignal.aborted) {
@@ -1687,7 +1705,7 @@ export function createNanoHostObjectExchange(
   }
 
   async function exchangeSerialized(
-    coreDb: CoreDb,
+    coreDb: CoreDataRoot,
     physicalConnection: object,
     body: Uint8Array,
     readiness: NanoHostExchangeReadiness,
@@ -1734,9 +1752,7 @@ export function createNanoHostObjectExchange(
 
     const observedAt = now();
     const tenure = buildHostTenureBinding(readiness);
-    const barrier =
-      readiness.nativeStorage?.v2?.publicationBarrier ??
-      readiness.nativeStorage?.publicationBarrier;
+    const barrier = readiness.nativeStorage?.publicationBarrier;
 
     // The writer checks the durable Sync coordinate, receipt and Ready in that order.
 
@@ -1814,14 +1830,7 @@ export function createNanoHostObjectExchange(
 
     const deliverOutboxHandoff = async (handoff: (typeof handoffs)[number]) => {
       const storage = readiness.nativeStorage ?? deps.readNativeStorage();
-      const v2 = storage?.v2;
-      if (!v2) {
-        throw new NanoHostObjectExchangeError(
-          503,
-          'nanohost_object_storage_unavailable',
-          'NanoHost Core V2 storage entry is unavailable for outbox reconciliation.'
-        );
-      }
+      const dataRoot = resolveDataRoot(storage);
       const record =
         recordById.get(handoff.objectId) ??
         (await readDesiredObject(readiness.targetId, handoff.objectId));
@@ -1831,15 +1840,18 @@ export function createNanoHostObjectExchange(
           const meta = parseImageSettlementMeta(record.settlementMeta);
           // Replay retains the original pending list. A later Sync can also pick up a row
           // whose Native receipt committed before the Core pump ran.
-          const receipt = await v2.readNanoHostSnapshot(
-            'nanohost.image-settlement',
-            { requestId: record.objectId },
-            exchangeDeadline
-          );
-          if (receipt.state !== 'value' && receipt.state !== 'proved-absent') {
-            throw new WorkerImageSettlementDeferred();
+          let receipt: Awaited<ReturnType<typeof readWorkerImageSettlementOffMain>>;
+          try {
+            receipt = await readWorkerImageSettlementOffMain(dataRoot, record.objectId, {
+              timeoutMs: Math.max(1, remainingTimeMs(exchangeDeadline)),
+            });
+          } catch (cause) {
+            throw new WorkerImageSettlementDeferred(
+              'Worker image settlement storage is unavailable.',
+              { cause }
+            );
           }
-          if (meta && (receipt.state === 'proved-absent' || receipt.value === null)) {
+          if (meta && receipt === null) {
             const outcome =
               handoff.resultDigest === 'failure:effect_failed'
                 ? { kind: 'failure' as const, failureCode: 'effect_failed' as const }
@@ -1875,22 +1887,23 @@ export function createNanoHostObjectExchange(
       }
 
       // The Core pump takes only the key and verifies Native evidence before completing a row.
-      const rawValue = await v2.client
-        .pumpNativeHandoffOutbox({
-          databaseKey: v2.coreOpening.databaseKey,
+      const completed = await reconcileNanoHostHandoffOutboxOffMain(
+        dataRoot,
+        {
           targetId: readiness.targetId,
           objectId: handoff.objectId,
           handoffKind: handoff.handoffKind,
-        })
-        .catch(translateRefusal);
-      if (rawValue === null) {
+          pinnedReady: tenure,
+        },
+        {
+          timeoutMs: Math.max(1, remainingTimeMs(exchangeDeadline)),
+        }
+      ).catch(translateRefusal);
+      if (completed === null) {
         return;
       }
-      const completed = JSON.parse(rawValue) as {
-        readonly revision: number;
-        readonly record: StoredNanoHostDesiredObject;
-      };
       recordById.set(completed.record.objectId, completed.record);
+      notifyDesiredCommit();
     };
 
     // Each pending row gets an attempt, even if an earlier delivery failed.
@@ -2179,9 +2192,7 @@ export function createNanoHostObjectExchange(
     }
     const spec = parsedSpec.data;
     const exportTenure = buildHostTenureBinding(readiness);
-    const exportBarrier =
-      readiness.nativeStorage?.v2?.publicationBarrier ??
-      readiness.nativeStorage?.publicationBarrier;
+    const exportBarrier = readiness.nativeStorage?.publicationBarrier;
     const assertCurrent = () => {
       const current = deps.requireExchangeReadiness(physicalConnection);
       if (
@@ -2314,9 +2325,7 @@ export function createNanoHostObjectExchange(
     }
     const spec = parsedSpec.data;
     const collectTenure = buildHostTenureBinding(readiness);
-    const collectBarrier =
-      readiness.nativeStorage?.v2?.publicationBarrier ??
-      readiness.nativeStorage?.publicationBarrier;
+    const collectBarrier = readiness.nativeStorage?.publicationBarrier;
     const assertCurrent = () => {
       const current = deps.requireExchangeReadiness(physicalConnection);
       if (

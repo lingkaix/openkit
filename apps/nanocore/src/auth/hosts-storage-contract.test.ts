@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalWorkerLiveReport,
   WORKER_CONTRACT_V2,
@@ -26,6 +27,15 @@ import {
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
+import {
+  mutateNanoHostDesiredObjectsOffMain,
+  readNanoHostDesiredObjectOffMain,
+  readNanoHostDesiredSetOffMain,
+  readNanoHostObjectBlobOffMain,
+  readWorkerImageSettlementOffMain,
+  reconcileNanoHostHandoffOutboxOffMain,
+  recordWorkerImageSettlementOffMain,
+} from '../storage/nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   getNanoHostTransportDeliveryOffMain,
@@ -1088,5 +1098,236 @@ describe('Hosts shared off-Main storage contract', () => {
         observedAt: '2026-12-22T05:00:12.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+  });
+
+  it('commits desired image objects, blobs, apply-sync, S8 handoff, and outbox reconciliation off-Main across Core and NanoHost', async () => {
+    const { dataRoot } = createHostsFixture();
+    const targetId = 'nh_obj_1';
+    const deploymentId = allocateEntityId('dep');
+    const epoch = allocateEntityId('hepoch');
+    const receiptStoreId = 'b'.repeat(64);
+    const connectionId = 'conn_obj_1';
+    const pinnedReady = {
+      deploymentId,
+      identityId: targetId,
+      targetId,
+      physicalEpoch: epoch,
+      connectionGeneration: 1,
+      connectionId,
+      receiptStoreId,
+    };
+
+    const dockerfile = Buffer.from('FROM node:22-slim\nRUN echo ok\n', 'utf8');
+    const dockerfileDigest = `sha256:${sha256Hex(dockerfile)}`;
+    const objectId = sha256Hex('prepared-image-build-1');
+    const authoredArtifactId = allocateEntityId('ar');
+    const authoredContentDigest = `sha256:${'1'.repeat(64)}`;
+    const inputDigest = `sha256:${'2'.repeat(64)}`;
+    const imageDigest = `sha256:${'d'.repeat(64)}`;
+
+    const buildObject = {
+      id: objectId,
+      kind: 'image' as const,
+      want: 'run' as const,
+      spec: {
+        operation: 'build' as const,
+        contextRef: 'ctx_1',
+        contextDigest: `sha256:${'3'.repeat(64)}`,
+        dockerfileDigest,
+        dockerfileByteLength: dockerfile.byteLength,
+        arguments: {},
+        argumentsDigest: `sha256:${'4'.repeat(64)}`,
+        egress: [],
+        layerLimit: 64,
+        outputLimitBytes: 1_000_000_000,
+        timeLimitSeconds: 300,
+      },
+    };
+    const settlementMeta = {
+      operation: 'image.build' as const,
+      authoredArtifactId,
+      authoredArtifactVersion: 1 as const,
+      authoredContentDigest,
+      inputDigest,
+    };
+
+    // 1. Before Host is durably Online in nanohost.sqlite, upsert refuses via readsOwnerOf: { scope: 'nanohost' }.
+    await expect(
+      mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+        mutation: {
+          kind: 'upsert',
+          targetId,
+          object: buildObject,
+          settlementMeta,
+          blob: {
+            digest: dockerfileDigest,
+            byteLength: dockerfile.byteLength,
+            contentBase64: dockerfile.toString('base64'),
+          },
+        },
+        pinnedReady,
+        observedAt: '2026-12-22T08:00:00.000Z',
+      })
+    ).rejects.toMatchObject({ status: 409 });
+
+    // 2. Bring Host Online in nanohost.sqlite (allocate + ready).
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      observedAt: '2026-12-22T08:00:01.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-22T08:00:02.000Z',
+    });
+
+    // 3. Upsert image.build object + Dockerfile blob atomically in core.sqlite.
+    const upserted = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+      mutation: {
+        kind: 'upsert',
+        targetId,
+        object: buildObject,
+        settlementMeta,
+        blob: {
+          digest: dockerfileDigest,
+          byteLength: dockerfile.byteLength,
+          contentBase64: dockerfile.toString('base64'),
+        },
+      },
+      pinnedReady,
+      observedAt: '2026-12-22T08:00:03.000Z',
+    });
+    expect(upserted.kind).toBe('upsert');
+    if (upserted.kind !== 'upsert') throw new Error('expected upsert');
+    expect(upserted.revision).toBe(1);
+    expect(upserted.record.contactLevel).toBe(0);
+
+    const blob = await readNanoHostObjectBlobOffMain(dataRoot, dockerfileDigest);
+    expect(blob?.body.equals(dockerfile)).toBe(true);
+
+    // 4. First apply-sync emits the desired object to Host (contactLevel advances 0 -> 1).
+    const sync1 = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+      mutation: {
+        kind: 'apply-sync',
+        targetId,
+        inventory: {
+          schemaVersion: 1,
+          session: { physicalEpoch: epoch, connectionGeneration: 1, receiptStoreId },
+          seq: 1,
+          appliedRevision: 0,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [],
+        },
+        observer: { identityId: targetId, deploymentId, receiptStoreId },
+      },
+      pinnedReady,
+      observedAt: '2026-12-22T08:00:04.000Z',
+    });
+    expect(sync1.kind).toBe('apply-sync');
+    if (sync1.kind !== 'apply-sync') throw new Error('expected apply-sync');
+    expect(sync1.objects).toHaveLength(1);
+    expect(sync1.objects[0]?.id).toBe(objectId);
+    expect(
+      (await readNanoHostDesiredObjectOffMain(dataRoot, targetId, objectId))?.contactLevel
+    ).toBe(1);
+
+    // 5. Second apply-sync reports Host succeeded -> commits pending image-prepared outbox handoff.
+    const sync2 = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+      mutation: {
+        kind: 'apply-sync',
+        targetId,
+        inventory: {
+          schemaVersion: 1,
+          session: { physicalEpoch: epoch, connectionGeneration: 1, receiptStoreId },
+          seq: 2,
+          appliedRevision: 1,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            {
+              id: objectId,
+              kind: 'image',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { requestId: objectId, digest: imageDigest },
+            },
+          ],
+        },
+        observer: { identityId: targetId, deploymentId, receiptStoreId },
+      },
+      pinnedReady,
+      observedAt: '2026-12-22T08:00:05.000Z',
+    });
+    expect(sync2.kind).toBe('apply-sync');
+    if (sync2.kind !== 'apply-sync') throw new Error('expected apply-sync');
+    expect(sync2.pendingNativeHandoffs).toEqual([
+      {
+        objectId,
+        handoffKind: 'image-prepared',
+        originalKey: objectId,
+        resultDigest: imageDigest,
+      },
+    ]);
+
+    // 6. Outbox reconciliation BEFORE NanoHost records the settlement leaves the handoff pending (null).
+    expect(
+      await reconcileNanoHostHandoffOutboxOffMain(dataRoot, {
+        targetId,
+        objectId,
+        handoffKind: 'image-prepared',
+        pinnedReady,
+      })
+    ).toBeNull();
+
+    // 7. Recording a conflicting settlement digest in nanohost.sqlite refuses via readsCore: true.
+    await expect(
+      recordWorkerImageSettlementOffMain(dataRoot, {
+        targetId,
+        settlement: {
+          requestId: objectId,
+          ...settlementMeta,
+          outcome: { kind: 'success', imageDigest: `sha256:${'f'.repeat(64)}` },
+        },
+      })
+    ).rejects.toThrow(/conflicted/);
+
+    // 8. Recording the matching settlement succeeds and replays idempotently.
+    const settled = await recordWorkerImageSettlementOffMain(dataRoot, {
+      targetId,
+      settlement: {
+        requestId: objectId,
+        ...settlementMeta,
+        outcome: { kind: 'success', imageDigest },
+      },
+    });
+    expect(settled.outcome).toEqual({ kind: 'success', imageDigest });
+    expect(await readWorkerImageSettlementOffMain(dataRoot, objectId)).toMatchObject({
+      requestId: objectId,
+      outcome: { kind: 'success', imageDigest },
+    });
+
+    // 9. Outbox reconciliation NOW verifies NanoHost's settlement via readsOwnerOf and completes handoff!
+    const reconciled = await reconcileNanoHostHandoffOutboxOffMain(dataRoot, {
+      targetId,
+      objectId,
+      handoffKind: 'image-prepared',
+      pinnedReady,
+    });
+    expect(reconciled).not.toBeNull();
+    expect(reconciled?.record.want).toBe('forget');
+
+    const desiredSetAfter = await readNanoHostDesiredSetOffMain(dataRoot, targetId);
+    expect(desiredSetAfter.objects.find((obj) => obj.id === objectId)?.want).toBe('forget');
   });
 });

@@ -1,6 +1,7 @@
 import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
+  ArtifactIdSchema,
   type AuditEvent,
   ExecutionAttemptIdSchema,
   LaunchIdSchema,
@@ -365,10 +366,10 @@ export function refuseWorkerFinalEvidence(): never {
 /** Strict prepared-image settlement identity validated at admission and settlement (RG-A8). */
 export const WorkerImageSettlementIdentitySchema = z
   .object({
-    authoredArtifactId: z.string().min(1),
+    authoredArtifactId: ArtifactIdSchema,
     authoredArtifactVersion: z.literal(1),
-    authoredContentDigest: z.string().regex(/^[0-9a-f]{64}$/),
-    inputDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    authoredContentDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    inputDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   })
   .strict();
 
@@ -398,16 +399,25 @@ export type WorkerImageSettlement = z.infer<typeof WorkerImageSettlementSchema>;
 
 /** Emitted when prepared-image settlement cannot yet be durably confirmed (retried on later sync). */
 export class WorkerImageSettlementDeferred extends Error {
-  constructor(message = 'Worker image settlement is deferred pending durable confirmation.') {
-    super(message);
+  readonly status = 503;
+  readonly code = 'recovery_required';
+  constructor(
+    message = 'Worker image settlement is deferred pending durable confirmation.',
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = 'WorkerImageSettlementDeferred';
   }
 }
 
 /** Emitted when a settled prepared-image outcome contradicts an already committed settlement. */
 export class WorkerImageSettlementConflict extends Error {
-  constructor(message = 'Worker image settlement contradicts the committed settlement.') {
-    super(message);
+  readonly status = 409;
+  constructor(
+    message = 'Worker image settlement contradicts the committed settlement.',
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = 'WorkerImageSettlementConflict';
   }
 }

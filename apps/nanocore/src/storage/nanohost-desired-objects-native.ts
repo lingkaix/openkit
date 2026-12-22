@@ -11,11 +11,8 @@ import type {
   HostSandboxObjectSpec,
   HostTransferObjectSpec,
 } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
-import { and, eq, isNull, sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
 import {
   type DesiredAuthoritativeReadyContext,
   type DesiredBoundObligation,
@@ -27,13 +24,6 @@ import {
   type DesiredStepOutcome,
   decideDesiredObjectTransition,
 } from './desired-object-decide.js';
-import { ExactRowCountError, runExactChanges } from './exact-changes.js';
-import type {
-  DesiredFactQuery,
-  DesiredJournalWrite,
-  DesiredObjectFacts,
-  DesiredReportJournal,
-} from './host-desired-obligations.js';
 import {
   type CallerSettlementMeta,
   type ControlHostObjectBlobSchema,
@@ -42,6 +32,7 @@ import {
   HOST_OBJECT_BLOB_MAX_BYTES,
   NanoHostDesiredObjectsRefusal,
   type ParsedHostDesiredRevisionRow,
+  type ParsedOutboxImagePreparedProjection,
   type ParsedOutboxProjection,
   type ParsedStoredDesiredObjectRow,
   type ParsedStoredOutboxRow,
@@ -60,12 +51,145 @@ import {
   serializeStoredSettlementMetaForDb,
   transferStageConflict,
 } from './nanohost-desired-objects-codecs.js';
-import {
+import type {
   hostDesiredObjects,
   hostDesiredRevisions,
   hostNativeHandoffOutbox,
   hostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
+
+/** Prepared Core journal write planned before decide and executed through the write-only port. */
+export type DesiredJournalWrite = { readonly kind: string } & Readonly<Record<string, unknown>>;
+
+/** Prepared settlements of one open obligation for outcomes that do not depend on a Host report. */
+export interface DesiredObligationJournal {
+  readonly cancelled: DesiredJournalWrite | null;
+  readonly unknown: DesiredJournalWrite | null;
+}
+
+/** Prepared settlements of one open Sandbox allocation, by its closing state. */
+export type DesiredAllocationJournal = Readonly<
+  Record<'completed' | 'failed' | 'cancelled' | 'unknown', DesiredJournalWrite>
+>;
+
+/** Query for resolving Core fact-table obligations for one desired object. */
+export interface DesiredFactQuery {
+  readonly mode: 'admit' | 'reload';
+  readonly imageHandoff: ParsedOutboxImagePreparedProjection | null;
+  readonly targetId: string;
+  readonly object: HostDesiredObject;
+  readonly meta: CallerSettlementMeta;
+  readonly desiredRowExists: boolean;
+  readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
+  readonly observedAt: string;
+}
+
+/** Facts resolved from Core fact tables for one desired object. */
+export interface DesiredObjectFacts {
+  readonly obligations: readonly DesiredBoundObligation[];
+  readonly obligationJournal: ReadonlyMap<string, DesiredObligationJournal>;
+  readonly allocationOpen: boolean;
+  readonly allocationJournal: DesiredAllocationJournal | null;
+  readonly admission: {
+    readonly executionId: string;
+    readonly stepId: string;
+    readonly intentWrite: DesiredJournalWrite | null;
+  } | null;
+  readonly acquireStep: { readonly executionId: string; readonly stepId: string } | null;
+}
+
+/** Report-specific prepared settlements of one reported object during apply-sync. */
+export interface DesiredReportJournal {
+  readonly acquisitionDecisionDigest: string | null;
+  readonly imageResult: DesiredJournalWrite | null;
+  readonly retirementResult: DesiredJournalWrite | null;
+  readonly retirementRefusedReason: string | null;
+}
+
+type StoredRevisionRow = typeof hostDesiredRevisions.$inferSelect;
+type StoredDesiredObjectRow = typeof hostDesiredObjects.$inferSelect;
+type StoredObjectBlobRow = typeof hostObjectBlobs.$inferSelect;
+type StoredOutboxRow = typeof hostNativeHandoffOutbox.$inferSelect;
+
+const SELECT_REVISION_SQL = `
+  SELECT
+    target_id AS targetId,
+    revision,
+    last_sync_epoch AS lastSyncEpoch,
+    last_sync_generation AS lastSyncGeneration,
+    last_sync_seq AS lastSyncSeq,
+    last_sync_digest AS lastSyncDigest,
+    last_sent_revision AS lastSentRevision,
+    updated_at AS updatedAt,
+    schema_version AS schemaVersion
+  FROM host_desired_revisions
+`;
+
+const SELECT_DESIRED_OBJECT_SQL = `
+  SELECT
+    target_id AS targetId,
+    object_id AS objectId,
+    kind,
+    want,
+    spec_json AS specJson,
+    spec_digest AS specDigest,
+    desired_revision AS desiredRevision,
+    ever_contacted AS everContacted,
+    origin_epoch_id AS originEpochId,
+    settlement_meta_json AS settlementMetaJson,
+    created_at AS createdAt,
+    updated_at AS updatedAt,
+    last_observed_epoch AS lastObservedEpoch,
+    last_observed_seq AS lastObservedSeq,
+    last_observed_attempt AS lastObservedAttempt,
+    last_status_json AS lastStatusJson,
+    settled_at AS settledAt,
+    forgotten_at AS forgottenAt,
+    schema_version AS schemaVersion
+  FROM host_desired_objects
+`;
+
+const SELECT_BLOB_SQL = `
+  SELECT
+    digest,
+    byte_length AS byteLength,
+    content_base64 AS contentBase64,
+    created_at AS createdAt,
+    schema_version AS schemaVersion
+  FROM host_object_blobs
+`;
+
+const SELECT_OUTBOX_SQL = `
+  SELECT
+    handoff_id AS handoffId,
+    target_id AS targetId,
+    object_id AS objectId,
+    handoff_kind AS handoffKind,
+    original_key AS originalKey,
+    result_digest AS resultDigest,
+    projection_json AS projectionJson,
+    state,
+    created_at AS createdAt,
+    completed_at AS completedAt,
+    schema_version AS schemaVersion
+  FROM host_native_handoff_outbox
+`;
+
+function runExactTxChanges(
+  tx: StorageWriteTx,
+  expected: number,
+  label: string,
+  statement: string,
+  ...params: unknown[]
+): void {
+  const result = tx.run(statement, ...params);
+  if (result.changes !== expected) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `${label} changed ${result.changes} rows; expected ${expected}.`
+    );
+  }
+}
 
 /** Authenticated Host observer context forwarded into in-transaction Core obligation checks. */
 export interface HostDesiredSyncObserver {
@@ -270,17 +394,6 @@ function trySanitizeStorageInspectResult(
   }
 }
 
-function withExactRowRefusal<T>(fn: () => T): T {
-  try {
-    return fn();
-  } catch (error) {
-    if (error instanceof ExactRowCountError) {
-      throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
-    }
-    throw error;
-  }
-}
-
 function deriveStepOutcomeFromRealState(
   record: StoredNanoHostDesiredObject,
   outboxRows: readonly ParsedStoredOutboxRow[]
@@ -435,7 +548,7 @@ function hydrateRecordState(input: {
 }
 
 function loadTargetDecisionState(input: {
-  readonly orm: ReturnType<typeof drizzle>;
+  readonly readTx: StorageReadTx;
   readonly targetId: string;
   readonly subjectObjectId: string | null;
   readonly checkHistoricalIds: readonly string[];
@@ -444,7 +557,7 @@ function loadTargetDecisionState(input: {
   readonly observedAt: string;
 }): { readonly state: DesiredObjectDecisionState; readonly prep: DesiredJournalPrep } {
   const {
-    orm,
+    readTx,
     targetId,
     subjectObjectId,
     checkHistoricalIds,
@@ -452,18 +565,16 @@ function loadTargetDecisionState(input: {
     obligationHooks,
     observedAt,
   } = input;
-  const rawRevRow = orm
-    .select()
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, targetId))
-    .get();
+  const rawRevRow = readTx.get<StoredRevisionRow>(
+    `${SELECT_REVISION_SQL} WHERE target_id = ?`,
+    targetId
+  );
   const targetRevision = parseStoredHostDesiredRevisionRow(rawRevRow);
 
-  const rawOutboxRows = orm
-    .select()
-    .from(hostNativeHandoffOutbox)
-    .where(eq(hostNativeHandoffOutbox.targetId, targetId))
-    .all();
+  const rawOutboxRows = readTx.all<StoredOutboxRow>(
+    `${SELECT_OUTBOX_SQL} WHERE target_id = ?`,
+    targetId
+  );
   const parsedOutboxRows = rawOutboxRows.map(parseStoredOutboxRow);
   const outboxByObjectId = new Map<string, ParsedStoredOutboxRow[]>();
   const pendingOutbox: ParsedStoredOutboxRow[] = [];
@@ -492,11 +603,10 @@ function loadTargetDecisionState(input: {
     });
   };
   const facts = new Map<string, DesiredObjectFacts>();
-  const rawActiveRows = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(and(eq(hostDesiredObjects.targetId, targetId), isNull(hostDesiredObjects.forgottenAt)))
-    .all();
+  const rawActiveRows = readTx.all<StoredDesiredObjectRow>(
+    `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND forgotten_at IS NULL`,
+    targetId
+  );
   const activeObjects = rawActiveRows
     .map((row) => {
       const hydrated = hydrateRecordState({
@@ -515,16 +625,11 @@ function loadTargetDecisionState(input: {
     if (activeMatch !== undefined) {
       subject = activeMatch;
     } else {
-      const historicalRow = orm
-        .select()
-        .from(hostDesiredObjects)
-        .where(
-          and(
-            eq(hostDesiredObjects.targetId, targetId),
-            eq(hostDesiredObjects.objectId, subjectObjectId)
-          )
-        )
-        .get();
+      const historicalRow = readTx.get<StoredDesiredObjectRow>(
+        `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND object_id = ?`,
+        targetId,
+        subjectObjectId
+      );
       if (historicalRow !== undefined) {
         const hydrated = hydrateRecordState({
           row: historicalRow,
@@ -541,11 +646,11 @@ function loadTargetDecisionState(input: {
   const historicalObjectIds: string[] = [];
   for (const id of checkHistoricalIds) {
     if (activeIdSet.has(id)) continue;
-    const historicalRow = orm
-      .select()
-      .from(hostDesiredObjects)
-      .where(and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, id)))
-      .get();
+    const historicalRow = readTx.get<StoredDesiredObjectRow>(
+      `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND object_id = ?`,
+      targetId,
+      id
+    );
     if (historicalRow !== undefined) {
       // B-R1: a closed (history) row decodes as strictly as an active row before it counts.
       parseStoredDesiredObjectRow(historicalRow);
@@ -555,7 +660,7 @@ function loadTargetDecisionState(input: {
 
   assertTargetRowsAgree(targetId, targetRevision, activeObjects, subject);
   assertOutboxRowsAgree(
-    orm,
+    readTx,
     targetId,
     parsedOutboxRows,
     activeObjects,
@@ -572,14 +677,15 @@ function loadTargetDecisionState(input: {
       historicalObjectIds,
       pendingOutbox,
       authoritativeReady,
-      blobDigestsReferencedElsewhere: orm
-        .all<{ digest: string }>(
-          sql`SELECT DISTINCT json_extract(spec_json, '$.dockerfileDigest') AS digest
-              FROM host_desired_objects
-              WHERE target_id <> ${targetId}
-                AND forgotten_at IS NULL
-                AND kind = 'image'
-                AND json_extract(spec_json, '$.operation') = 'build'`
+      blobDigestsReferencedElsewhere: readTx
+        .all<{ readonly digest: string | null }>(
+          `SELECT DISTINCT json_extract(spec_json, '$.dockerfileDigest') AS digest
+           FROM host_desired_objects
+           WHERE target_id <> ?
+             AND forgotten_at IS NULL
+             AND kind = 'image'
+             AND json_extract(spec_json, '$.operation') = 'build'`,
+          targetId
         )
         .map((row) => row.digest)
         .filter((digest): digest is string => typeof digest === 'string'),
@@ -633,17 +739,15 @@ function assertTargetRowsAgree(
 }
 
 function loadDecodedDesiredRow(
-  orm: ReturnType<typeof drizzle>,
+  readTx: StorageReadTx,
   targetId: string,
   objectId: string
 ): ParsedStoredDesiredObjectRow | null {
-  const row = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(
-      and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
-    )
-    .get();
+  const row = readTx.get<StoredDesiredObjectRow>(
+    `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND object_id = ?`,
+    targetId,
+    objectId
+  );
   return row !== undefined ? parseStoredDesiredObjectRow(row) : null;
 }
 
@@ -652,7 +756,7 @@ function loadDecodedDesiredRow(
  * projection of the original action, and a stored status that the handoff digest can come from.
  */
 function assertOutboxRowsAgree(
-  orm: ReturnType<typeof drizzle>,
+  readTx: StorageReadTx,
   targetId: string,
   outboxRows: readonly ParsedStoredOutboxRow[],
   activeObjects: readonly DesiredObjectRecordState[],
@@ -668,7 +772,7 @@ function assertOutboxRowsAgree(
     const loaded =
       activeObjects.find((row) => row.objectId === ob.objectId) ??
       (subject !== null && subject.objectId === ob.objectId ? subject : null);
-    const decoded = loaded === null ? loadDecodedDesiredRow(orm, targetId, ob.objectId) : null;
+    const decoded = loaded === null ? loadDecodedDesiredRow(readTx, targetId, ob.objectId) : null;
     const kind = loaded !== null ? loaded.kind : decoded !== null ? decoded.record.kind : null;
     const meta = loaded !== null ? loaded.meta : decoded !== null ? decoded.meta : null;
     const spec = loaded !== null ? loaded.spec : decoded !== null ? decoded.record.spec : null;
@@ -733,28 +837,28 @@ function assertOutboxRowsAgree(
 
 /**
  * B-R2 / B-1 / B-3: SOLE module-private SQLite writer for desired-object tables.
- * Takes ONLY `(sqlite, decision)` and executes every write via `runExactChanges`.
+ * Takes ONLY `(tx, decision)` and asserts exact row counts on every mutation.
  */
 function applyDesiredObjectDecisionInTx(
-  sqlite: Database.Database,
+  tx: StorageWriteTx,
   decision: DesiredObjectDecideOutput
 ): void {
   if (decision.disposition !== 'mutated') {
     return;
   }
-  const orm = drizzle(sqlite);
 
   if (decision.blobOp.kind === 'insert') {
-    runExactChanges(
+    runExactTxChanges(
+      tx,
       1,
       `insert host_object_blobs ${decision.blobOp.digest}`,
-      orm.insert(hostObjectBlobs).values({
-        digest: decision.blobOp.digest,
-        byteLength: decision.blobOp.byteLength,
-        contentBase64: decision.blobOp.contentBase64,
-        createdAt: decision.blobOp.createdAt,
-        schemaVersion: 1,
-      })
+      `INSERT INTO host_object_blobs (
+        digest, byte_length, content_base64, created_at, schema_version
+      ) VALUES (?, ?, ?, ?, 1)`,
+      decision.blobOp.digest,
+      decision.blobOp.byteLength,
+      decision.blobOp.contentBase64,
+      decision.blobOp.createdAt
     );
   }
 
@@ -764,139 +868,153 @@ function applyDesiredObjectDecisionInTx(
     const settlementMetaJson = canonicalJsonText(serializedMeta);
     const lastStatusJson = rec.lastStatus !== null ? canonicalJsonText(rec.lastStatus) : null;
     if (op.kind === 'insert') {
-      runExactChanges(
+      runExactTxChanges(
+        tx,
         1,
         `insert host_desired_objects ${rec.objectId}`,
-        orm.insert(hostDesiredObjects).values({
-          targetId: rec.targetId,
-          objectId: rec.objectId,
-          kind: rec.kind,
-          want: rec.want,
-          specJson: canonicalJsonText(rec.spec),
-          specDigest: rec.specDigest,
-          desiredRevision: rec.desiredRevision,
-          everContacted: rec.contactLevel,
-          originEpochId: rec.originEpochId,
-          settlementMetaJson,
-          createdAt: rec.createdAt,
-          updatedAt: rec.updatedAt,
-          lastObservedEpoch: rec.lastObservedEpoch,
-          lastObservedSeq: rec.lastObservedSeq,
-          lastObservedAttempt: rec.lastObservedAttempt,
-          lastStatusJson,
-          settledAt: rec.settledAt,
-          forgottenAt: rec.forgottenAt,
-          schemaVersion: 1,
-        })
+        `INSERT INTO host_desired_objects (
+          target_id, object_id, kind, want, spec_json, spec_digest,
+          desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
+          created_at, updated_at, last_observed_epoch, last_observed_seq,
+          last_observed_attempt, last_status_json, settled_at, forgotten_at, schema_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        rec.targetId,
+        rec.objectId,
+        rec.kind,
+        rec.want,
+        canonicalJsonText(rec.spec),
+        rec.specDigest,
+        rec.desiredRevision,
+        rec.contactLevel,
+        rec.originEpochId,
+        settlementMetaJson,
+        rec.createdAt,
+        rec.updatedAt,
+        rec.lastObservedEpoch,
+        rec.lastObservedSeq,
+        rec.lastObservedAttempt,
+        lastStatusJson,
+        rec.settledAt,
+        rec.forgottenAt
       );
     } else {
-      runExactChanges(
+      runExactTxChanges(
+        tx,
         1,
         `update host_desired_objects ${rec.objectId}`,
-        orm
-          .update(hostDesiredObjects)
-          .set({
-            want: rec.want,
-            desiredRevision: rec.desiredRevision,
-            everContacted: rec.contactLevel,
-            settlementMetaJson,
-            lastObservedEpoch: rec.lastObservedEpoch,
-            lastObservedSeq: rec.lastObservedSeq,
-            lastObservedAttempt: rec.lastObservedAttempt,
-            lastStatusJson,
-            settledAt: rec.settledAt,
-            forgottenAt: rec.forgottenAt,
-            updatedAt: rec.updatedAt,
-          })
-          .where(
-            and(
-              eq(hostDesiredObjects.targetId, rec.targetId),
-              eq(hostDesiredObjects.objectId, rec.objectId)
-            )
-          )
+        `UPDATE host_desired_objects
+         SET want = ?,
+             desired_revision = ?,
+             ever_contacted = ?,
+             settlement_meta_json = ?,
+             last_observed_epoch = ?,
+             last_observed_seq = ?,
+             last_observed_attempt = ?,
+             last_status_json = ?,
+             settled_at = ?,
+             forgotten_at = ?,
+             updated_at = ?
+         WHERE target_id = ? AND object_id = ?`,
+        rec.want,
+        rec.desiredRevision,
+        rec.contactLevel,
+        settlementMetaJson,
+        rec.lastObservedEpoch,
+        rec.lastObservedSeq,
+        rec.lastObservedAttempt,
+        lastStatusJson,
+        rec.settledAt,
+        rec.forgottenAt,
+        rec.updatedAt,
+        rec.targetId,
+        rec.objectId
       );
     }
   }
 
   for (const ob of decision.outboxOps) {
     if (ob.kind === 'insert') {
-      runExactChanges(
+      runExactTxChanges(
+        tx,
         1,
         `insert host_native_handoff_outbox ${ob.handoffId}`,
-        orm.insert(hostNativeHandoffOutbox).values({
-          handoffId: ob.handoffId,
-          targetId: ob.targetId,
-          objectId: ob.objectId,
-          handoffKind: ob.handoffKind,
-          originalKey: ob.originalKey,
-          resultDigest: ob.resultDigest,
-          projectionJson: canonicalJsonText(ob.projection),
-          state: 'pending',
-          createdAt: ob.createdAt,
-          completedAt: null,
-          schemaVersion: 1,
-        })
+        `INSERT INTO host_native_handoff_outbox (
+          handoff_id, target_id, object_id, handoff_kind, original_key,
+          result_digest, projection_json, state, created_at, completed_at, schema_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, 1)`,
+        ob.handoffId,
+        ob.targetId,
+        ob.objectId,
+        ob.handoffKind,
+        ob.originalKey,
+        ob.resultDigest,
+        canonicalJsonText(ob.projection),
+        ob.createdAt
       );
     } else {
-      runExactChanges(
+      runExactTxChanges(
+        tx,
         1,
         `complete host_native_handoff_outbox ${ob.handoffId}`,
-        orm
-          .update(hostNativeHandoffOutbox)
-          .set({
-            state: 'completed',
-            completedAt: ob.completedAt,
-          })
-          .where(
-            and(
-              eq(hostNativeHandoffOutbox.handoffId, ob.handoffId),
-              eq(hostNativeHandoffOutbox.state, 'pending')
-            )
-          )
+        `UPDATE host_native_handoff_outbox
+         SET state = 'completed', completed_at = ?
+         WHERE handoff_id = ? AND state = 'pending'`,
+        ob.completedAt,
+        ob.handoffId
       );
     }
   }
 
   if (decision.revisionOp.kind === 'insert') {
-    runExactChanges(
+    runExactTxChanges(
+      tx,
       1,
       `insert host_desired_revisions ${decision.revisionOp.targetId}`,
-      orm.insert(hostDesiredRevisions).values({
-        targetId: decision.revisionOp.targetId,
-        revision: decision.revisionOp.revision,
-        lastSyncEpoch: decision.revisionOp.lastSyncEpoch,
-        lastSyncGeneration: decision.revisionOp.lastSyncGeneration,
-        lastSyncSeq: decision.revisionOp.lastSyncSeq,
-        lastSyncDigest: decision.revisionOp.lastSyncDigest,
-        lastSentRevision: decision.revisionOp.lastSentRevision,
-        updatedAt: decision.revisionOp.updatedAt,
-        schemaVersion: 1,
-      })
+      `INSERT INTO host_desired_revisions (
+        target_id, revision, last_sync_epoch, last_sync_generation,
+        last_sync_seq, last_sync_digest, last_sent_revision, updated_at, schema_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      decision.revisionOp.targetId,
+      decision.revisionOp.revision,
+      decision.revisionOp.lastSyncEpoch,
+      decision.revisionOp.lastSyncGeneration,
+      decision.revisionOp.lastSyncSeq,
+      decision.revisionOp.lastSyncDigest,
+      decision.revisionOp.lastSentRevision,
+      decision.revisionOp.updatedAt
     );
   } else if (decision.revisionOp.kind === 'update') {
-    runExactChanges(
+    runExactTxChanges(
+      tx,
       1,
       `update host_desired_revisions ${decision.revisionOp.targetId}`,
-      orm
-        .update(hostDesiredRevisions)
-        .set({
-          revision: decision.revisionOp.revision,
-          lastSyncEpoch: decision.revisionOp.lastSyncEpoch,
-          lastSyncGeneration: decision.revisionOp.lastSyncGeneration,
-          lastSyncSeq: decision.revisionOp.lastSyncSeq,
-          lastSyncDigest: decision.revisionOp.lastSyncDigest,
-          lastSentRevision: decision.revisionOp.lastSentRevision,
-          updatedAt: decision.revisionOp.updatedAt,
-        })
-        .where(eq(hostDesiredRevisions.targetId, decision.revisionOp.targetId))
+      `UPDATE host_desired_revisions
+       SET revision = ?,
+           last_sync_epoch = ?,
+           last_sync_generation = ?,
+           last_sync_seq = ?,
+           last_sync_digest = ?,
+           last_sent_revision = ?,
+           updated_at = ?
+       WHERE target_id = ?`,
+      decision.revisionOp.revision,
+      decision.revisionOp.lastSyncEpoch,
+      decision.revisionOp.lastSyncGeneration,
+      decision.revisionOp.lastSyncSeq,
+      decision.revisionOp.lastSyncDigest,
+      decision.revisionOp.lastSentRevision,
+      decision.revisionOp.updatedAt,
+      decision.revisionOp.targetId
     );
   }
 
   for (const digest of decision.blobPruneDigests) {
-    runExactChanges(
+    runExactTxChanges(
+      tx,
       1,
       `delete host_object_blobs ${digest}`,
-      orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest))
+      `DELETE FROM host_object_blobs WHERE digest = ?`,
+      digest
     );
   }
 }
@@ -980,7 +1098,7 @@ function planJournalWrites(
  * No write happens before decide, and nothing after apply decides.
  */
 function runDesiredTransaction(
-  sqlite: Database.Database,
+  tx: StorageWriteTx,
   state: DesiredObjectDecisionState,
   event: DesiredObjectDecideEvent,
   obligationHooks: HostDesiredSyncObligationHooks,
@@ -996,7 +1114,7 @@ function runDesiredTransaction(
     );
   }
   const journalWrites = planJournalWrites(decision, prep);
-  applyDesiredObjectDecisionInTx(sqlite, decision);
+  applyDesiredObjectDecisionInTx(tx, decision);
   for (const write of journalWrites) {
     obligationHooks.writeJournal(write);
   }
@@ -1004,7 +1122,7 @@ function runDesiredTransaction(
 }
 
 function validateAndPrepareBlob(
-  orm: ReturnType<typeof drizzle>,
+  readTx: StorageReadTx,
   blob: z.infer<typeof ControlHostObjectBlobSchema> | null
 ): {
   readonly digest: string;
@@ -1028,11 +1146,10 @@ function validateAndPrepareBlob(
       400
     );
   }
-  const existing = orm
-    .select()
-    .from(hostObjectBlobs)
-    .where(eq(hostObjectBlobs.digest, blob.digest))
-    .get();
+  const existing = readTx.get<StoredObjectBlobRow>(
+    `${SELECT_BLOB_SQL} WHERE digest = ?`,
+    blob.digest
+  );
   if (existing !== undefined) {
     const parsedExisting = parseStoredObjectBlobRow(existing);
     if (!parsedExisting.body.equals(bytes)) {
@@ -1056,7 +1173,7 @@ function validateAndPrepareBlob(
  * caller's.
  */
 function validateHostDesiredObjectAdmission(input: {
-  readonly orm: ReturnType<typeof drizzle>;
+  readonly readTx: StorageReadTx;
   readonly targetId: string;
   readonly object: HostDesiredObject;
   readonly callerMeta: CallerSettlementMeta;
@@ -1065,17 +1182,15 @@ function validateHostDesiredObjectAdmission(input: {
   readonly obligationHooks: HostDesiredSyncObligationHooks;
   readonly observedAt: string;
 }): ValidatedDesiredAdmission {
-  const { orm, targetId, object, originEpochId, blob, obligationHooks, observedAt } = input;
+  const { readTx, targetId, object, originEpochId, blob, obligationHooks, observedAt } = input;
   const authoritativeReady = obligationHooks.readAuthoritativeReadyFacts(targetId);
   const specDigest = sha256CanonicalJson(object.spec);
   const desiredRowExists =
-    orm
-      .select({ objectId: hostDesiredObjects.objectId })
-      .from(hostDesiredObjects)
-      .where(
-        and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, object.id))
-      )
-      .get() !== undefined;
+    readTx.get<{ readonly objectId: string }>(
+      `SELECT object_id AS objectId FROM host_desired_objects WHERE target_id = ? AND object_id = ?`,
+      targetId,
+      object.id
+    ) !== undefined;
   let callerMeta = input.callerMeta;
 
   if (object.kind === 'sandbox') {
@@ -1176,13 +1291,12 @@ function validateHostDesiredObjectAdmission(input: {
             400
           );
         }
-        blobInsert = validateAndPrepareBlob(orm, blob);
+        blobInsert = validateAndPrepareBlob(readTx, blob);
       } else {
-        const storedBlob = orm
-          .select()
-          .from(hostObjectBlobs)
-          .where(eq(hostObjectBlobs.digest, object.spec.dockerfileDigest))
-          .get();
+        const storedBlob = readTx.get<StoredObjectBlobRow>(
+          `${SELECT_BLOB_SQL} WHERE digest = ?`,
+          object.spec.dockerfileDigest
+        );
         if (storedBlob === undefined) {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_protocol_fault',
@@ -1274,15 +1388,13 @@ function validateHostDesiredObjectAdmission(input: {
 
 /** A-1: Strictly reads ONLY the last accepted Host Sync coordinates from `host_desired_revisions` (all-or-none 5-tuple, zero object decode). */
 export function readNanoHostLastSync(
-  sqlite: Database.Database,
+  readTx: StorageReadTx,
   targetId: string
 ): StoredHostDesiredSyncCoordinates | null {
-  const orm = drizzle(sqlite);
-  const revRow = orm
-    .select()
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, targetId))
-    .get();
+  const revRow = readTx.get<StoredRevisionRow>(
+    `${SELECT_REVISION_SQL} WHERE target_id = ?`,
+    targetId
+  );
   const parsed = parseStoredHostDesiredRevisionRow(revRow);
   if (parsed.lastSync === null) return null;
   return {
@@ -1295,7 +1407,7 @@ export function readNanoHostLastSync(
 
 /** Reads the durable active desired set for one target from `core.sqlite`. */
 export function readNanoHostDesiredSet(
-  sqlite: Database.Database,
+  readTx: StorageReadTx,
   targetId: string
 ): {
   readonly revision: number;
@@ -1303,12 +1415,10 @@ export function readNanoHostDesiredSet(
   readonly records: readonly StoredNanoHostDesiredObject[];
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
 } {
-  const orm = drizzle(sqlite);
-  const revRow = orm
-    .select()
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, targetId))
-    .get();
+  const revRow = readTx.get<StoredRevisionRow>(
+    `${SELECT_REVISION_SQL} WHERE target_id = ?`,
+    targetId
+  );
   const parsedRev = parseStoredHostDesiredRevisionRow(revRow);
   const lastSync: StoredHostDesiredSyncCoordinates | null = parsedRev.exists
     ? parsedRev.lastSync !== null
@@ -1320,11 +1430,10 @@ export function readNanoHostDesiredSet(
         }
       : { epoch: null, generation: null, seq: null, digest: null }
     : null;
-  const rawObjects = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(and(eq(hostDesiredObjects.targetId, targetId), isNull(hostDesiredObjects.forgottenAt)))
-    .all();
+  const rawObjects = readTx.all<StoredDesiredObjectRow>(
+    `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND forgotten_at IS NULL`,
+    targetId
+  );
   const parsedRows = rawObjects
     .map(parseStoredDesiredObjectRow)
     .sort((left, right) => compareCodeUnits(left.record.objectId, right.record.objectId));
@@ -1338,28 +1447,24 @@ export function readNanoHostDesiredSet(
 
 /** Reads one durable desired object record by exact primary key from `core.sqlite`, including forgotten history. */
 export function readNanoHostDesiredObject(
-  sqlite: Database.Database,
+  readTx: StorageReadTx,
   targetId: string,
   objectId: string
 ): StoredNanoHostDesiredObject | null {
-  const orm = drizzle(sqlite);
-  const row = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(
-      and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
-    )
-    .get();
+  const row = readTx.get<StoredDesiredObjectRow>(
+    `${SELECT_DESIRED_OBJECT_SQL} WHERE target_id = ? AND object_id = ?`,
+    targetId,
+    objectId
+  );
   return row !== undefined ? parseStoredDesiredObjectRow(row).record : null;
 }
 
 /** Reads and verifies one durable content-addressed build-input blob from `core.sqlite` (FORMAT-03). */
 export function readNanoHostObjectBlob(
-  sqlite: Database.Database,
+  readTx: StorageReadTx,
   digest: string
 ): { readonly digest: string; readonly byteLength: number; readonly body: Buffer } | null {
-  const orm = drizzle(sqlite);
-  const row = orm.select().from(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).get();
+  const row = readTx.get<StoredObjectBlobRow>(`${SELECT_BLOB_SQL} WHERE digest = ?`, digest);
   return row !== undefined ? parseStoredObjectBlobRow(row) : null;
 }
 
@@ -1367,7 +1472,7 @@ export function readNanoHostObjectBlob(
 export function readHostNativeHandoffOutboxRow<
   K extends 'image-prepared' | 'sandbox-runtime' | 'storage-binding',
 >(
-  sqlite: Database.Database,
+  readTx: StorageReadTx,
   targetId: string,
   objectId: string,
   handoffKind: K
@@ -1383,13 +1488,8 @@ export function readHostNativeHandoffOutboxRow<
   readonly createdAt: string;
   readonly completedAt: string | null;
 } | null {
-  const orm = drizzle(sqlite);
   const handoffId = `${targetId}:${objectId}:${handoffKind}`;
-  const row = orm
-    .select()
-    .from(hostNativeHandoffOutbox)
-    .where(eq(hostNativeHandoffOutbox.handoffId, handoffId))
-    .get();
+  const row = readTx.get<StoredOutboxRow>(`${SELECT_OUTBOX_SQL} WHERE handoff_id = ?`, handoffId);
   if (row === undefined) return null;
   const parsed = parseStoredOutboxRow(row);
   if (parsed.handoffKind !== handoffKind || parsed.projection.handoffKind !== handoffKind) {
@@ -1412,53 +1512,26 @@ export function readHostNativeHandoffOutboxRow<
   };
 }
 
-/** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
-function assertDesiredObjectsWriteTransaction(sqlite: Database.Database): void {
-  if (!sqlite.inTransaction || sqlite.readonly) {
-    throw new ControlStoreWorkerError('precondition', 'not-committed');
-  }
-}
-
+/** Applies one atomic durable mutation to Core's desired-object set inside the registered Core write transaction. */
 export function applyNanoHostDesiredObjectsMutation(
-  sqlite: Database.Database,
-  rawInput: ControlNanoHostDesiredObjectsInput,
-  obligationHooks: HostDesiredSyncObligationHooks,
-  pinnedReady: DesiredAuthoritativeReadyContext | null,
-  observedAt: string,
-  closingAttemptId: string | null = null
-): ControlNanoHostDesiredObjectsResult {
-  assertDesiredObjectsWriteTransaction(sqlite);
-  return withExactRowRefusal(() =>
-    applyNanoHostDesiredObjectsMutationInner(
-      sqlite,
-      rawInput,
-      obligationHooks,
-      pinnedReady,
-      observedAt,
-      closingAttemptId
-    )
-  );
-}
-
-function applyNanoHostDesiredObjectsMutationInner(
-  sqlite: Database.Database,
+  tx: StorageWriteTx,
+  readTx: StorageReadTx,
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   rawPinnedReady: DesiredAuthoritativeReadyContext | null,
   rawObservedAt: string,
-  closingAttemptId: string | null
+  closingAttemptId: string | null = null
 ): ControlNanoHostDesiredObjectsResult {
   const input = parseRawDesiredObjectsCommand(rawInput);
   const pinnedReady = parseAuthoritativeReadyPin(rawPinnedReady);
   const observedAt = parseObservedAt(rawObservedAt);
-  const orm = drizzle(sqlite);
 
   if (input.kind === 'admit-sandbox-allocation' || input.kind === 'upsert') {
     const isAllocation = input.kind === 'admit-sandbox-allocation';
     const targetId = input.targetId;
     const object: HostDesiredObject = input.object;
     const validated = validateHostDesiredObjectAdmission({
-      orm,
+      readTx,
       targetId,
       object,
       callerMeta: input.callerMeta,
@@ -1477,7 +1550,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       );
     }
     const { state, prep } = loadTargetDecisionState({
-      orm,
+      readTx,
       targetId,
       subjectObjectId: object.id,
       checkHistoricalIds: [],
@@ -1487,7 +1560,7 @@ function applyNanoHostDesiredObjectsMutationInner(
     });
     if (!prep.facts.has(object.id)) prep.facts.set(object.id, validated.facts);
     const reply = runDesiredTransaction(
-      sqlite,
+      tx,
       state,
       {
         kind: 'admit',
@@ -1512,7 +1585,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   if (input.kind === 'withdraw' || input.kind === 'stage-transfer') {
     const authoritativeReady = obligationHooks.readAuthoritativeReadyFacts(input.targetId);
     const { state, prep } = loadTargetDecisionState({
-      orm,
+      readTx,
       targetId: input.targetId,
       subjectObjectId: input.objectId,
       checkHistoricalIds: [],
@@ -1542,7 +1615,7 @@ function applyNanoHostDesiredObjectsMutationInner(
         explicitObligation = openIdle;
       }
       const reply = runDesiredTransaction(
-        sqlite,
+        tx,
         state,
         {
           kind: 'withdraw',
@@ -1575,7 +1648,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       }
     }
     const reply = runDesiredTransaction(
-      sqlite,
+      tx,
       state,
       {
         kind: 'stage-transfer',
@@ -1604,7 +1677,7 @@ function applyNanoHostDesiredObjectsMutationInner(
     const objectId = located !== null ? located.incarnationId : input.createRequestId;
     const authoritativeReady = obligationHooks.readAuthoritativeReadyFacts(input.targetId);
     const { state, prep } = loadTargetDecisionState({
-      orm,
+      readTx,
       targetId: input.targetId,
       subjectObjectId: located !== null ? located.incarnationId : null,
       checkHistoricalIds: [],
@@ -1623,7 +1696,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       );
     }
     const reply = runDesiredTransaction(
-      sqlite,
+      tx,
       state,
       closingAttemptId !== null
         ? {
@@ -1662,7 +1735,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   const { inventory } = input;
   const authoritativeReady = obligationHooks.readAuthoritativeReadyFacts(input.targetId);
   const { state, prep } = loadTargetDecisionState({
-    orm,
+    readTx,
     targetId: input.targetId,
     subjectObjectId: null,
     checkHistoricalIds: inventory.objects.map((o) => o.id),
@@ -1825,7 +1898,7 @@ function applyNanoHostDesiredObjectsMutationInner(
   }
 
   const reply = runDesiredTransaction(
-    sqlite,
+    tx,
     state,
     {
       kind: 'apply-sync',
@@ -1848,40 +1921,22 @@ function applyNanoHostDesiredObjectsMutationInner(
  * Caller supplies ONLY `(targetId, objectId, handoffKind)`.
  */
 export function reconcileNativeHandoffOutboxInTx(
-  sqlite: Database.Database,
+  tx: StorageWriteTx,
+  readTx: StorageReadTx,
   rawInput: {
     readonly targetId: string;
     readonly objectId: string;
     readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
   },
-  obligationHooks: HostDesiredSyncObligationHooks
-): {
-  readonly revision: number;
-  readonly record: StoredNanoHostDesiredObject;
-} | null {
-  assertDesiredObjectsWriteTransaction(sqlite);
-  return withExactRowRefusal(() =>
-    reconcileNativeHandoffOutboxInner(sqlite, rawInput, obligationHooks)
-  );
-}
-
-function reconcileNativeHandoffOutboxInner(
-  sqlite: Database.Database,
-  rawInput: {
-    readonly targetId: string;
-    readonly objectId: string;
-    readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-  },
-  obligationHooks: HostDesiredSyncObligationHooks
+  obligationHooks: HostDesiredSyncObligationHooks,
+  observedAt: string = new Date().toISOString()
 ): {
   readonly revision: number;
   readonly record: StoredNanoHostDesiredObject;
 } | null {
   const input = parseReconcileOutboxCommand(rawInput);
-  const orm = drizzle(sqlite);
-  const observedAt = new Date().toISOString();
   const { state, prep } = loadTargetDecisionState({
-    orm,
+    readTx,
     targetId: input.targetId,
     subjectObjectId: input.objectId,
     checkHistoricalIds: [],
@@ -1952,7 +2007,7 @@ function reconcileNativeHandoffOutboxInner(
   }
 
   const reply = runDesiredTransaction(
-    sqlite,
+    tx,
     state,
     {
       kind: 'complete-handoff',

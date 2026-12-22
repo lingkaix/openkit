@@ -1,0 +1,1056 @@
+import { isDeepStrictEqual } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { HostDesiredObject } from '@openkit/worker-protocol';
+import { z } from 'zod';
+import { OperationError } from '../operation-error.js';
+import {
+  type WorkerImageSettlement,
+  WorkerImageSettlementConflict,
+  WorkerImageSettlementSchema,
+} from '../runtime/execution-step-journal.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import {
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+} from './core-write-operation-table.js';
+import type { DesiredAuthoritativeReadyContext } from './desired-object-decide.js';
+import {
+  type ControlNanoHostDesiredObjectsInput,
+  ControlNanoHostDesiredObjectsInputSchema,
+  type ControlNanoHostDesiredObjectsResult,
+  ControlNanoHostDesiredObjectsResultSchema,
+  NanoHostDesiredObjectsRefusal,
+  type StoredHostDesiredSyncCoordinates,
+  type StoredNanoHostDesiredObject,
+} from './nanohost-desired-objects-codecs.js';
+import {
+  applyNanoHostDesiredObjectsMutation,
+  type DesiredObjectFacts,
+  type HostDesiredSyncObligationHooks,
+  readHostNativeHandoffOutboxRow,
+  readNanoHostDesiredObject,
+  readNanoHostDesiredSet,
+  readNanoHostLastSync,
+  readNanoHostObjectBlob,
+  reconcileNativeHandoffOutboxInTx,
+} from './nanohost-desired-objects-native.js';
+import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
+import { coreTarget, nanohostTarget } from './workspace-target.js';
+
+const PinnedReadySchema = z
+  .strictObject({
+    deploymentId: z.string().min(1),
+    identityId: z.string().min(1),
+    targetId: z.string().min(1),
+    physicalEpoch: z.string().min(1),
+    connectionGeneration: z.number().int().positive().safe(),
+    connectionId: z.string().min(1),
+    receiptStoreId: z.string().min(1),
+  })
+  .nullable();
+
+const MutateDesiredObjectsPayloadSchema = z.strictObject({
+  mutation: ControlNanoHostDesiredObjectsInputSchema,
+  pinnedReady: PinnedReadySchema,
+  observedAt: z.string().min(1).optional(),
+});
+
+const ReconcileOutboxPayloadSchema = z.strictObject({
+  targetId: z.string().min(1),
+  objectId: z.string().min(1),
+  handoffKind: z.enum(['image-prepared', 'sandbox-runtime', 'storage-binding']),
+  pinnedReady: PinnedReadySchema.optional(),
+});
+
+const RecordImageSettlementPayloadSchema = z.strictObject({
+  targetId: z.string().min(1),
+  settlement: WorkerImageSettlementSchema,
+  nativeEnvironmentJson: z.string().nullable().optional(),
+});
+
+const EMPTY_DESIRED_FACTS: DesiredObjectFacts = {
+  obligations: [],
+  obligationJournal: new Map(),
+  allocationOpen: false,
+  allocationJournal: null,
+  admission: null,
+  acquireStep: null,
+};
+
+const KNOWN_DESIRED_OBJECT_REFUSALS = new Set<ApprovedStorageRefusalCode>([
+  'nanohost_object_protocol_fault',
+  'nanohost_object_set_bound_exceeded',
+  'nanohost_object_spec_conflict',
+  'nanohost_object_sync_rejected',
+  'nanohost_object_session_mismatch',
+  'nanohost_object_payload_too_large',
+]);
+
+function mapDesiredObjectsRefusal(error: unknown, check: string): never {
+  if (error instanceof StorageOperationRefusalError) throw error;
+  if (error instanceof NanoHostDesiredObjectsRefusal) {
+    const code: ApprovedStorageRefusalCode = KNOWN_DESIRED_OBJECT_REFUSALS.has(
+      error.code as ApprovedStorageRefusalCode
+    )
+      ? (error.code as ApprovedStorageRefusalCode)
+      : 'nanohost_object_protocol_fault';
+    throw new StorageOperationRefusalError(
+      code,
+      {
+        owner: 'Hosts',
+        check,
+        stage: 'handler',
+      },
+      { cause: error }
+    );
+  }
+  throw error;
+}
+
+interface StoredWorkerImageSettlementRow {
+  readonly requestId: string;
+  readonly operation: 'image.acquire' | 'image.build';
+  readonly authoredArtifactId: string;
+  readonly authoredArtifactVersion: number;
+  readonly authoredContentDigest: string;
+  readonly inputDigest: string;
+  readonly outcome: string;
+  readonly imageDigest: string | null;
+  readonly failureCode: string | null;
+  readonly nativeEnvironmentJson: string | null;
+}
+
+function readImageSettlementInTx(
+  readTx: StorageReadTx,
+  requestId: string
+): (WorkerImageSettlement & { readonly nativeEnvironmentJson: string | null }) | null {
+  const row = readTx.get<StoredWorkerImageSettlementRow>(
+    `SELECT
+       request_id AS requestId,
+       operation,
+       authored_artifact_id AS authoredArtifactId,
+       authored_artifact_version AS authoredArtifactVersion,
+       authored_content_digest AS authoredContentDigest,
+       input_digest AS inputDigest,
+       outcome,
+       image_digest AS imageDigest,
+       failure_code AS failureCode,
+       native_environment_json AS nativeEnvironmentJson
+     FROM worker_image_settlements
+     WHERE request_id = ?`,
+    requestId
+  );
+  if (!row) return null;
+  const parsed = WorkerImageSettlementSchema.parse({
+    requestId: row.requestId,
+    operation: row.operation,
+    authoredArtifactId: row.authoredArtifactId,
+    authoredArtifactVersion: row.authoredArtifactVersion,
+    authoredContentDigest: row.authoredContentDigest,
+    inputDigest: row.inputDigest,
+    outcome:
+      row.outcome === 'success'
+        ? { kind: 'success', imageDigest: row.imageDigest }
+        : { kind: 'failure', failureCode: row.failureCode },
+  });
+  return { ...parsed, nativeEnvironmentJson: row.nativeEnvironmentJson };
+}
+
+function readAuthoritativeReadyFromNanoHost(
+  ownerTx: StorageReadTx | undefined,
+  targetId: string,
+  pinnedReady: DesiredAuthoritativeReadyContext | null
+): DesiredAuthoritativeReadyContext | null {
+  if (!ownerTx) return null;
+  const row = ownerTx.get<{
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly ready: number;
+    readonly physicalEpoch: string | null;
+    readonly receiptStoreId: string | null;
+    readonly lifecycleState: string | null;
+  }>(
+    `SELECT
+       target_id AS targetId,
+       identity_id AS identityId,
+       deployment_id AS deploymentId,
+       connection_generation AS connectionGeneration,
+       ready,
+       physical_epoch AS physicalEpoch,
+       receipt_store_id AS receiptStoreId,
+       lifecycle_state AS lifecycleState
+     FROM nanohost_runtime_targets
+     WHERE target_id = ?`,
+    targetId
+  );
+  if (
+    !row ||
+    row.lifecycleState !== 'Online' ||
+    row.ready !== 1 ||
+    !row.physicalEpoch ||
+    !row.receiptStoreId ||
+    row.connectionGeneration < 1
+  ) {
+    return null;
+  }
+  // connectionGeneration is monotonically allocated per physical H2 connection in nanohost.sqlite,
+  // so matching generation binds the exact physical session; durable identity/epoch/store are checked below.
+  const connectionId =
+    pinnedReady &&
+    pinnedReady.targetId === row.targetId &&
+    pinnedReady.connectionGeneration === row.connectionGeneration
+      ? pinnedReady.connectionId
+      : `gen:${row.connectionGeneration}`;
+  return {
+    targetId: row.targetId,
+    identityId: row.identityId,
+    deploymentId: row.deploymentId,
+    physicalEpoch: row.physicalEpoch,
+    connectionGeneration: row.connectionGeneration,
+    receiptStoreId: row.receiptStoreId,
+    connectionId,
+  };
+}
+
+function verifyEpochReplacementFenceInNanoHost(
+  ownerTx: StorageReadTx | undefined,
+  input: Parameters<HostDesiredSyncObligationHooks['verifyPhysicalEpochReplacementFence']>[0]
+): boolean {
+  if (!ownerTx) return false;
+  const history = ownerTx.get<{
+    readonly closedUpToGeneration: number;
+    readonly fencedByEpoch: string | null;
+    readonly fenceProofRef: string | null;
+  }>(
+    `SELECT
+       closed_up_to_generation AS closedUpToGeneration,
+       fenced_by_epoch AS fencedByEpoch,
+       fence_proof_ref AS fenceProofRef
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?`,
+    input.deploymentId,
+    input.targetId,
+    input.originPhysicalEpoch
+  );
+  if ('fenceRef' in input) {
+    return (
+      history?.fencedByEpoch === input.observingPhysicalEpoch &&
+      history.fenceProofRef === input.fenceRef
+    );
+  }
+  if (
+    !history?.fencedByEpoch ||
+    !history.fenceProofRef ||
+    history.closedUpToGeneration < 1 ||
+    history.closedUpToGeneration >= input.observingGeneration
+  ) {
+    return false;
+  }
+  const stop = ownerTx.get<{
+    readonly ownerModule: string;
+    readonly objectName: string;
+    readonly edgeId: string | null;
+    readonly requestId: string | null;
+    readonly committedState: string;
+    readonly intentJson: string;
+  }>(
+    `SELECT
+       owner_module AS ownerModule,
+       object_name AS objectName,
+       edge_id AS edgeId,
+       request_id AS requestId,
+       committed_state AS committedState,
+       intent_json AS intentJson
+     FROM lifecycle_original_commits
+     WHERE original_key = ?`,
+    `sandbox-stop:${input.incarnationId}`
+  );
+  if (
+    !stop ||
+    stop.ownerModule !== 'Execution' ||
+    stop.objectName !== 'Sandbox' ||
+    stop.committedState !== 'Stopped' ||
+    stop.requestId !== null ||
+    (stop.edgeId !== 'S12' && stop.edgeId !== 'S13')
+  ) {
+    return false;
+  }
+  let intent: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(stop.intentJson) as unknown;
+    intent =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+  } catch {
+    return false;
+  }
+  return (
+    intent?.sandboxRuntimeId === input.incarnationId &&
+    intent.sandboxBindingRef === input.sandboxBindingRef &&
+    intent.originPhysicalEpoch === input.originPhysicalEpoch &&
+    intent.proofKind === 'host_fence_or_watermark'
+  );
+}
+
+function verifyNativeHandoffReceiptInNanoHost(
+  ownerTx: StorageReadTx | undefined,
+  input: Parameters<HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt']>[0]
+): boolean {
+  if (!ownerTx) return false;
+  if (input.handoffKind === 'image-prepared') {
+    const row = readImageSettlementInTx(ownerTx, input.originalKey);
+    if (!row) return false;
+    if (
+      typeof input.meta.operation !== 'string' ||
+      row.operation !== input.meta.operation ||
+      typeof input.meta.authoredArtifactId !== 'string' ||
+      row.authoredArtifactId !== input.meta.authoredArtifactId ||
+      typeof input.meta.authoredArtifactVersion !== 'number' ||
+      row.authoredArtifactVersion !== input.meta.authoredArtifactVersion ||
+      typeof input.meta.authoredContentDigest !== 'string' ||
+      row.authoredContentDigest !== input.meta.authoredContentDigest ||
+      typeof input.meta.inputDigest !== 'string' ||
+      row.inputDigest !== input.meta.inputDigest
+    ) {
+      return false;
+    }
+    if (input.resultDigest === 'failure:effect_failed') {
+      return row.outcome.kind === 'failure';
+    }
+    return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+  }
+  if (input.handoffKind === 'sandbox-runtime') {
+    const row = ownerTx.get<{
+      readonly lifecycleState: string;
+      readonly sandboxBindingRef: string | null;
+      readonly stopRequestId: string | null;
+    }>(
+      `SELECT
+         lifecycle_state AS lifecycleState,
+         sandbox_binding_ref AS sandboxBindingRef,
+         stop_request_id AS stopRequestId
+       FROM sandbox_runtime_records
+       WHERE sandbox_runtime_id = ?`,
+      input.objectId
+    );
+    if (row?.lifecycleState !== 'stopped') return false;
+    if (
+      typeof input.meta.sandboxBindingRef !== 'string' ||
+      input.meta.sandboxBindingRef.length === 0 ||
+      typeof input.meta.deleteRequestId !== 'string' ||
+      input.meta.deleteRequestId.length === 0
+    ) {
+      return false;
+    }
+    return (
+      row.sandboxBindingRef === input.meta.sandboxBindingRef &&
+      row.stopRequestId === input.meta.deleteRequestId
+    );
+  }
+  return false;
+}
+
+function createOffMainObligationHooks(
+  ownerTx: StorageReadTx | undefined,
+  pinnedReady: DesiredAuthoritativeReadyContext | null
+): HostDesiredSyncObligationHooks {
+  return {
+    readAuthoritativeReadyFacts: (targetId) =>
+      readAuthoritativeReadyFromNanoHost(ownerTx, targetId, pinnedReady),
+    verifyPhysicalEpochReplacementFence: (input) =>
+      verifyEpochReplacementFenceInNanoHost(ownerTx, input),
+    // There is no durable operator attestation owner; an asserted reference proves nothing.
+    verifyOperatorFenceAttestation: () => false,
+    verifyNativeHandoffReceipt: (input) => verifyNativeHandoffReceiptInNanoHost(ownerTx, input),
+    resolveDesiredObjectFacts: (query) => {
+      if (
+        (query.meta.metaKind === 'image-prepared' || query.meta.metaKind === 'sandbox') &&
+        query.meta.originalExecutionRef !== null
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${query.object.id} references an unsupported Core execution journal step.`
+        );
+      }
+      return EMPTY_DESIRED_FACTS;
+    },
+    locateSandboxAllocation: () => null,
+    prepareReportJournal: () => ({
+      acquisitionDecisionDigest: null,
+      imageResult: null,
+      retirementResult: null,
+      retirementRefusedReason: null,
+    }),
+    prepareIdleDeleteReceipt: () => ({ kind: 'none' }),
+    writeJournal: (write) => {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Unsupported Core journal write kind ${write.kind}.`
+      );
+    },
+  };
+}
+
+function verifyCommittedCoreImageHandoffInTx(
+  coreTx: StorageReadTx | undefined,
+  targetId: string,
+  settlement: WorkerImageSettlement
+): boolean {
+  if (!coreTx) return false;
+  const expectedDigest =
+    settlement.outcome.kind === 'success'
+      ? settlement.outcome.imageDigest
+      : 'failure:effect_failed';
+  const outbox = readHostNativeHandoffOutboxRow(
+    coreTx,
+    targetId,
+    settlement.requestId,
+    'image-prepared'
+  );
+  if (!outbox || outbox.state !== 'pending') return false;
+  const desired = readNanoHostDesiredObject(coreTx, targetId, settlement.requestId);
+  if (desired?.kind !== 'image' || !desired.settlementMeta) return false;
+  const meta = desired.settlementMeta;
+  if (
+    meta.operation !== settlement.operation ||
+    meta.authoredArtifactId !== settlement.authoredArtifactId ||
+    meta.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+    meta.authoredContentDigest !== settlement.authoredContentDigest ||
+    meta.inputDigest !== settlement.inputDigest ||
+    !isDeepStrictEqual(
+      meta.originalExecutionRef ?? null,
+      outbox.projection.originalExecutionRef ?? null
+    )
+  ) {
+    return false;
+  }
+  if (outbox.originalKey !== settlement.requestId || outbox.resultDigest !== expectedDigest) {
+    return false;
+  }
+  const proj = outbox.projection;
+  return (
+    proj.requestId === settlement.requestId &&
+    proj.resultDigest === expectedDigest &&
+    proj.operation === settlement.operation &&
+    proj.authoredArtifactId === settlement.authoredArtifactId &&
+    proj.authoredArtifactVersion === settlement.authoredArtifactVersion &&
+    proj.authoredContentDigest === settlement.authoredContentDigest &&
+    proj.inputDigest === settlement.inputDigest &&
+    proj.originalExecutionRef === null &&
+    proj.acquisitionDecisionDigest === null
+  );
+}
+
+/** Sealed Hosts operations for `host_desired_*` on `core.sqlite` and `worker_image_settlements` on `nanohost.sqlite`. */
+export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations('Hosts', {
+  getDesiredObject: {
+    kind: 'read',
+    op: 'hosts.desired-objects.get',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly targetId: string; readonly objectId: string } => {
+      const parsed = z
+        .strictObject({ targetId: z.string().min(1), objectId: z.string().min(1) })
+        .safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.get',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) => value as StoredNanoHostDesiredObject | null,
+    handler: (ctx, input: { readonly targetId: string; readonly objectId: string }) => {
+      try {
+        return readNanoHostDesiredObject(ctx.tx, input.targetId, input.objectId);
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.get');
+      }
+    },
+  },
+
+  getDesiredSet: {
+    kind: 'read',
+    op: 'hosts.desired-objects.set',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly targetId: string } => {
+      const parsed = z.strictObject({ targetId: z.string().min(1) }).safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.set',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly revision: number;
+        readonly objects: readonly HostDesiredObject[];
+        readonly records: readonly StoredNanoHostDesiredObject[];
+        readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+      },
+    handler: (ctx, input: { readonly targetId: string }) => {
+      try {
+        return readNanoHostDesiredSet(ctx.tx, input.targetId);
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.set');
+      }
+    },
+  },
+
+  getLastSync: {
+    kind: 'read',
+    op: 'hosts.desired-objects.last-sync',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly targetId: string } => {
+      const parsed = z.strictObject({ targetId: z.string().min(1) }).safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.last-sync',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) => value as StoredHostDesiredSyncCoordinates | null,
+    handler: (ctx, input: { readonly targetId: string }) => {
+      try {
+        return readNanoHostLastSync(ctx.tx, input.targetId);
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.last-sync');
+      }
+    },
+  },
+
+  getBlob: {
+    kind: 'read',
+    op: 'hosts.desired-objects.blob',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly digest: string } => {
+      const parsed = z.strictObject({ digest: z.string().min(1) }).safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.blob',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly digest: string;
+        readonly byteLength: number;
+        readonly contentBase64: string;
+      } | null,
+    handler: (ctx, input: { readonly digest: string }) => {
+      try {
+        const blob = readNanoHostObjectBlob(ctx.tx, input.digest);
+        if (!blob) return null;
+        return {
+          digest: blob.digest,
+          byteLength: blob.byteLength,
+          contentBase64: blob.body.toString('base64'),
+        };
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.blob');
+      }
+    },
+  },
+
+  mutate: {
+    kind: 'write',
+    op: 'hosts.desired-objects.mutate',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown) => {
+      const parsed = MutateDesiredObjectsPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.mutate',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): ControlNanoHostDesiredObjectsResult =>
+      ControlNanoHostDesiredObjectsResultSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: z.infer<typeof MutateDesiredObjectsPayloadSchema>) =>
+        input.mutation.targetId,
+      key: (
+        _value: ControlNanoHostDesiredObjectsResult,
+        input: z.infer<typeof MutateDesiredObjectsPayloadSchema>
+      ) => input.mutation.targetId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: z.infer<typeof MutateDesiredObjectsPayloadSchema>
+    ): ControlNanoHostDesiredObjectsResult => {
+      try {
+        const hooks = createOffMainObligationHooks(ctx.ownerTx, input.pinnedReady);
+        if (input.mutation.kind === 'apply-sync') {
+          const { targetId, inventory } = input.mutation;
+          const lastSync = readNanoHostLastSync(ctx.readTx, targetId);
+          const inventoryDigest = sha256CanonicalJson(inventory);
+          if (
+            lastSync &&
+            lastSync.epoch === inventory.session.physicalEpoch &&
+            lastSync.generation === inventory.session.connectionGeneration &&
+            lastSync.seq === inventory.seq &&
+            lastSync.digest === inventoryDigest
+          ) {
+            const authoritative = hooks.readAuthoritativeReadyFacts(targetId);
+            if (
+              !authoritative ||
+              !input.pinnedReady ||
+              authoritative.targetId !== input.pinnedReady.targetId ||
+              authoritative.identityId !== input.pinnedReady.identityId ||
+              authoritative.deploymentId !== input.pinnedReady.deploymentId ||
+              authoritative.physicalEpoch !== input.pinnedReady.physicalEpoch ||
+              authoritative.connectionGeneration !== input.pinnedReady.connectionGeneration ||
+              authoritative.receiptStoreId !== input.pinnedReady.receiptStoreId
+            ) {
+              throw new NanoHostDesiredObjectsRefusal(
+                'nanohost_object_sync_rejected',
+                'Pinned Ready context does not match the current authoritative Ready session.'
+              );
+            }
+            const currentSet = readNanoHostDesiredSet(ctx.readTx, targetId);
+            const activeIds = new Set(currentSet.records.map((record) => record.objectId));
+            const pendingRows = ctx.readTx.all<{
+              readonly objectId: string;
+              readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+              readonly originalKey: string;
+              readonly resultDigest: string;
+              readonly projectionJson: string;
+            }>(
+              `SELECT
+                 object_id AS objectId,
+                 handoff_kind AS handoffKind,
+                 original_key AS originalKey,
+                 result_digest AS resultDigest,
+                 projection_json AS projectionJson
+               FROM host_native_handoff_outbox
+               WHERE target_id = ? AND state = 'pending'
+               ORDER BY created_at ASC, handoff_id ASC`,
+              targetId
+            );
+            const pendingNativeHandoffs = pendingRows.map((row) => {
+              let acquisitionDecisionDigest: string | undefined;
+              try {
+                const proj = JSON.parse(row.projectionJson) as Record<string, unknown>;
+                if (
+                  typeof proj.acquisitionDecisionDigest === 'string' &&
+                  proj.acquisitionDecisionDigest.length > 0
+                ) {
+                  acquisitionDecisionDigest = proj.acquisitionDecisionDigest;
+                }
+              } catch {
+                // Unreadable projection stays omitted on replay.
+              }
+              return {
+                objectId: row.objectId,
+                handoffKind: row.handoffKind,
+                originalKey: row.originalKey,
+                resultDigest: row.resultDigest,
+                ...(acquisitionDecisionDigest ? { acquisitionDecisionDigest } : {}),
+              };
+            });
+            return {
+              kind: 'apply-sync',
+              revision: currentSet.revision,
+              objects: [...currentSet.objects],
+              records: [...currentSet.records],
+              observedUpdates: [],
+              untrackedObjects: inventory.objects.filter((obj) => !activeIds.has(obj.id)),
+              lastSync: {
+                epoch: lastSync.epoch,
+                generation: lastSync.generation,
+                seq: lastSync.seq,
+                digest: lastSync.digest,
+              },
+              coreSettledObjectIds: [],
+              exactCursorReplay: true,
+              pendingNativeHandoffs,
+            };
+          }
+        }
+        return applyNanoHostDesiredObjectsMutation(
+          ctx.tx,
+          ctx.readTx,
+          input.mutation,
+          hooks,
+          input.pinnedReady,
+          input.observedAt ?? ctx.now
+        );
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.mutate');
+      }
+    },
+  },
+
+  reconcileOutbox: {
+    kind: 'write',
+    op: 'hosts.desired-objects.reconcile-outbox',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown) => {
+      const parsed = ReconcileOutboxPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.reconcile-outbox',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as { readonly revision: number; readonly record: StoredNanoHostDesiredObject } | null,
+    answer: {
+      requested: (_ctx, input: z.infer<typeof ReconcileOutboxPayloadSchema>) => input.objectId,
+      key: (
+        value: { readonly revision: number; readonly record: StoredNanoHostDesiredObject } | null,
+        input: z.infer<typeof ReconcileOutboxPayloadSchema>
+      ) => value?.record.objectId ?? input.objectId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: z.infer<typeof ReconcileOutboxPayloadSchema>) => {
+      try {
+        const hooks = createOffMainObligationHooks(ctx.ownerTx, input.pinnedReady ?? null);
+        return reconcileNativeHandoffOutboxInTx(
+          ctx.tx,
+          ctx.readTx,
+          {
+            targetId: input.targetId,
+            objectId: input.objectId,
+            handoffKind: input.handoffKind,
+          },
+          hooks,
+          ctx.now
+        );
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.reconcile-outbox');
+      }
+    },
+  },
+
+  getImageSettlement: {
+    kind: 'read',
+    op: 'hosts.image-settlement.get',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly requestId: string } => {
+      const parsed = z.strictObject({ requestId: z.string().min(1) }).safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.get',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as (WorkerImageSettlement & { readonly nativeEnvironmentJson: string | null }) | null,
+    handler: (ctx, input: { readonly requestId: string }) =>
+      readImageSettlementInTx(ctx.tx, input.requestId),
+  },
+
+  recordImageSettlement: {
+    kind: 'write',
+    op: 'hosts.image-settlement.record',
+    families: ['nanohost'],
+    readsCore: true,
+    validateInput: (payload: unknown) => {
+      const parsed = RecordImageSettlementPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.record',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerImageSettlement =>
+      WorkerImageSettlementSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: z.infer<typeof RecordImageSettlementPayloadSchema>) =>
+        input.settlement.requestId,
+      key: (value: WorkerImageSettlement) => value.requestId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: z.infer<typeof RecordImageSettlementPayloadSchema>
+    ): WorkerImageSettlement => {
+      const { targetId, settlement } = input;
+      const existing = readImageSettlementInTx(ctx.readTx, settlement.requestId);
+      if (existing) {
+        const { nativeEnvironmentJson: _env, ...existingSettlement } = existing;
+        if (!isDeepStrictEqual(existingSettlement, settlement)) {
+          throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+            owner: 'Hosts',
+            check: 'hosts.image-settlement.record.replay',
+            stage: 'handler',
+          });
+        }
+        return existingSettlement;
+      }
+      if (!verifyCommittedCoreImageHandoffInTx(ctx.coreTx, targetId, settlement)) {
+        throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.record.core-handoff',
+          stage: 'handler',
+        });
+      }
+      ctx.tx.run(
+        `INSERT INTO worker_image_settlements (
+           request_id, operation, authored_artifact_id, authored_artifact_version,
+           authored_content_digest, input_digest, outcome, image_digest,
+           failure_code, native_environment_json, created_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        settlement.requestId,
+        settlement.operation,
+        settlement.authoredArtifactId,
+        settlement.authoredArtifactVersion,
+        settlement.authoredContentDigest,
+        settlement.inputDigest,
+        settlement.outcome.kind,
+        settlement.outcome.kind === 'success' ? settlement.outcome.imageDigest : null,
+        settlement.outcome.kind === 'failure' ? settlement.outcome.failureCode : null,
+        input.nativeEnvironmentJson ?? null,
+        ctx.now
+      );
+      return settlement;
+    },
+  },
+});
+
+/** Sealed operation tokens for Hosts desired objects and prepared-image settlements. */
+export const hostsDesiredObjectsStorageOps = hostsDesiredObjectsStorageOperations.ops;
+
+// ---------------------------------------------------------------------------
+// Main-thread off-Main async helpers
+// ---------------------------------------------------------------------------
+
+/** Reads one durable desired object by exact primary key off-Main. */
+export async function readNanoHostDesiredObjectOffMain(
+  dataRoot: string,
+  targetId: string,
+  objectId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<StoredNanoHostDesiredObject | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.getDesiredObject,
+    { targetId, objectId },
+    options
+  );
+}
+
+/** Reads the durable active desired set for one Host target off-Main. */
+export async function readNanoHostDesiredSetOffMain(
+  dataRoot: string,
+  targetId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<{
+  readonly revision: number;
+  readonly objects: readonly HostDesiredObject[];
+  readonly records: readonly StoredNanoHostDesiredObject[];
+  readonly lastSync: StoredHostDesiredSyncCoordinates | null;
+}> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.getDesiredSet,
+    { targetId },
+    options
+  );
+}
+
+/** Reads the last accepted Host Sync coordinates for one Host target off-Main. */
+export async function readNanoHostLastSyncOffMain(
+  dataRoot: string,
+  targetId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<StoredHostDesiredSyncCoordinates | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.getLastSync,
+    { targetId },
+    options
+  );
+}
+
+/** Reads and verifies one durable content-addressed build-input blob off-Main. */
+export async function readNanoHostObjectBlobOffMain(
+  dataRoot: string,
+  digest: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<{ readonly digest: string; readonly byteLength: number; readonly body: Buffer } | null> {
+  const stored = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.getBlob,
+    { digest },
+    options
+  );
+  if (!stored) return null;
+  return {
+    digest: stored.digest,
+    byteLength: stored.byteLength,
+    body: Buffer.from(stored.contentBase64, 'base64'),
+  };
+}
+
+/** Executes one atomic desired-object mutation off-Main with read-only NanoHost verification. */
+export async function mutateNanoHostDesiredObjectsOffMain(
+  dataRoot: string,
+  input: {
+    readonly mutation: ControlNanoHostDesiredObjectsInput;
+    readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
+    readonly observedAt?: string | undefined;
+  },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<ControlNanoHostDesiredObjectsResult> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.mutate,
+    {
+      mutation: input.mutation,
+      pinnedReady: input.pinnedReady,
+      ...(input.observedAt ? { observedAt: input.observedAt } : {}),
+    },
+    options
+  );
+  return value;
+}
+
+/** Reconciles one pending Core-to-NanoHost handoff outbox row strictly from durable evidence off-Main. */
+export async function reconcileNanoHostHandoffOutboxOffMain(
+  dataRoot: string,
+  input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+    readonly pinnedReady?: DesiredAuthoritativeReadyContext | null | undefined;
+  },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<{ readonly revision: number; readonly record: StoredNanoHostDesiredObject } | null> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.reconcileOutbox,
+    {
+      targetId: input.targetId,
+      objectId: input.objectId,
+      handoffKind: input.handoffKind,
+      ...(input.pinnedReady !== undefined ? { pinnedReady: input.pinnedReady } : {}),
+    },
+    options
+  );
+  return value;
+}
+
+/** Reads one durable prepared Worker image settlement from `nanohost.sqlite` off-Main. */
+export async function readWorkerImageSettlementOffMain(
+  dataRoot: string,
+  requestId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<(WorkerImageSettlement & { readonly nativeEnvironmentJson: string | null }) | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.getImageSettlement,
+    { requestId },
+    options
+  );
+}
+
+/** Records one prepared Worker image settlement in `nanohost.sqlite` after verifying Core handoff off-Main. */
+export async function recordWorkerImageSettlementOffMain(
+  dataRoot: string,
+  input: {
+    readonly targetId: string;
+    readonly settlement: WorkerImageSettlement;
+    readonly nativeEnvironmentJson?: string | null | undefined;
+  },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<WorkerImageSettlement> {
+  try {
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      nanohostTarget(dataRoot),
+      hostsDesiredObjectsStorageOps.recordImageSettlement,
+      {
+        targetId: input.targetId,
+        settlement: input.settlement,
+        ...(input.nativeEnvironmentJson !== undefined
+          ? { nativeEnvironmentJson: input.nativeEnvironmentJson }
+          : {}),
+      },
+      options
+    );
+    return value;
+  } catch (error) {
+    if (
+      (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+      error.code === 'nanohost_image_settlement_conflict'
+    ) {
+      throw new WorkerImageSettlementConflict(
+        `Prepared image settlement ${input.settlement.requestId} conflicted with stored Core or NanoHost state.`,
+        { cause: error }
+      );
+    }
+    throw error;
+  }
+}
