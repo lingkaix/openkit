@@ -37,6 +37,22 @@ const registry = createStorageOperationRegistry([
       answer: ANSWERS_NO_RECORD,
       handler: ({ coreTx }) => coreTx!.get(`UPDATE users SET status = 'active' RETURNING 1`),
     },
+    ignores: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.ignores',
+      readsCore: true,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx, coreTx }, { workspaceId }) => {
+        tx.run('UPDATE control_workspaces SET revision = revision + 1 WHERE id = ?', workspaceId);
+        try {
+          coreTx!.get('SELECT no_such_column FROM users');
+        } catch {
+          // An operation that goes on without its deciding fact.
+        }
+      },
+    },
     without: {
       ...probe,
       kind: 'read',
@@ -59,7 +75,7 @@ afterEach(async () => {
   await fixture.close();
 });
 
-async function run(op: 'state' | 'change' | 'without'): Promise<unknown> {
+async function run(op: 'state' | 'change' | 'ignores' | 'without'): Promise<unknown> {
   const { dataRoot, workspaceId } = fixture;
   const target = await workspaceTarget(dataRoot, workspaceId);
   const reply = await new Promise<StorageWorkerReply>((resolve) => {
@@ -85,6 +101,15 @@ it('shows Core as it is now to a Workspace write that declares it, and lets it c
   expect(await run('change')).toEqual({ refused: true });
   expect(await run('state')).toBe('disabled');
   expect(await run('without')).toBe('nothing');
+});
+
+it('commits nothing when the deciding read failed, also when the operation goes on', async () => {
+  const revision = () =>
+    fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get();
+  const before = revision();
+  expect(before).toBeGreaterThan(0);
+  expect(await run('ignores')).toEqual({ refused: true });
+  expect(revision()).toBe(before);
 });
 
 it('refuses the declaration for any other database', () => {

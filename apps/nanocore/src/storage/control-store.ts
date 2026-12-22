@@ -781,11 +781,22 @@ export interface ControlStoreWriteOptions {
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   readonly localLockCapMs?: number | undefined;
   readonly binding?: StorageTxBinding | undefined;
+  readonly dependsOn?: readonly (StorageReadTx | undefined)[] | undefined;
 }
 
 /** Options bounding one synchronous single-file read transaction inside `ControlStore.read`. */
 export interface ControlStoreReadOptions {
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+  /**
+   * Views of other databases that the operation decides from. A failed statement in one of them ends
+   * the operation, also when the operation caught the error.
+   */
+  readonly dependsOn?: readonly (StorageReadTx | undefined)[] | undefined;
+}
+
+/** Whether a statement of this view failed. */
+function hasFailed(view: StorageReadTx | undefined): boolean {
+  return readInternalTxState(view)?.aborted === true;
 }
 
 /** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
@@ -941,7 +952,12 @@ export class ControlStore {
       const result = apply(tx);
       assertSynchronousValue(result);
 
-      if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
+      if (
+        state.aborted ||
+        options.dependsOn?.some(hasFailed) ||
+        !this.sqlite.open ||
+        !this.sqlite.inTransaction
+      ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
       if (this.barrier.getActivePermits() !== null) {
@@ -1041,7 +1057,12 @@ export class ControlStore {
       }
       const result = select(tx);
       assertSynchronousValue(result);
-      if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
+      if (
+        state.aborted ||
+        options.dependsOn?.some(hasFailed) ||
+        !this.sqlite.open ||
+        !this.sqlite.inTransaction
+      ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
       if (performance.now() - started > this.budget.maxReadMs) {

@@ -1352,6 +1352,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
     },
     {
       ...options,
+      dependsOn: [options?.workspaceTx, options?.coreTx],
       binding: {
         ownerModule: entry.owner,
         scope,
@@ -1382,27 +1383,30 @@ export function executeRegisteredStorageRead<TResult = unknown>(
     prepared ?? prepareRegisteredStorageRequest(registry, 'read', op, scope, dbKey, payload);
   const { entry } = ready;
   const store = controlStoreFor(sqlite);
-  return store.read((tx) => {
-    const readCtx: StorageReadContext = {
-      tx,
-      dbKey,
-      scope,
-      generation,
-      workspaceTx: options?.workspaceTx,
-      coreTx: options?.coreTx,
-      dataRoot: options?.dataRoot,
-    };
-    const readGrant = enforceAuthorityDecision(
-      entry.authorize(readCtx, ready.payload),
-      entry.owner,
-      'authorize'
-    );
-    const rawValue = entry.handler(readCtx, ready.payload, readGrant);
-    assertSynchronousValue(rawValue);
-    const validated = entry.validateOutput(rawValue, readGrant);
-    assertSynchronousValue(validated);
-    return assertStructuredCloneable(validated) as SyncValue<TResult>;
-  }, options) as TResult;
+  return store.read(
+    (tx) => {
+      const readCtx: StorageReadContext = {
+        tx,
+        dbKey,
+        scope,
+        generation,
+        workspaceTx: options?.workspaceTx,
+        coreTx: options?.coreTx,
+        dataRoot: options?.dataRoot,
+      };
+      const readGrant = enforceAuthorityDecision(
+        entry.authorize(readCtx, ready.payload),
+        entry.owner,
+        'authorize'
+      );
+      const rawValue = entry.handler(readCtx, ready.payload, readGrant);
+      assertSynchronousValue(rawValue);
+      const validated = entry.validateOutput(rawValue, readGrant);
+      assertSynchronousValue(validated);
+      return assertStructuredCloneable(validated) as SyncValue<TResult>;
+    },
+    { ...options, dependsOn: [options?.workspaceTx, options?.coreTx] }
+  ) as TResult;
 }
 
 const SAFE_DIAGNOSTIC_TOKEN = /^[a-z][a-z0-9_-]{0,47}$/;
