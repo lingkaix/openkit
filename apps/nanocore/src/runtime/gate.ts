@@ -13,6 +13,7 @@ import { type ChannelProof, requireChannelProof } from '../channels/discord-stor
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
@@ -2918,12 +2919,20 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           : row.kind !== 'user-input' || row.resolution !== 'answered'
       )
         return false;
-      return !!tx.get(
-        `SELECT 1 FROM idempotency_requests WHERE command_name=? AND request_id=? AND response_id=? AND response_kind=?`,
+      const receipt = tx.get<{ createdAt: string; expiresAt: string | null }>(
+        `SELECT created_at AS createdAt, expires_at AS expiresAt FROM idempotency_requests
+         WHERE command_name=? AND request_id=? AND response_id=? AND response_kind=?`,
         approval ? 'approval.respond' : 'user_input.answer',
         input.commandId,
         input.requestId,
         approval ? 'approval' : 'pending_request'
+      );
+      // A-PRT-109: a permanent Channel reservation does not extend the native command receipt.
+      if (!receipt?.expiresAt) return false;
+      const created = Date.parse(receipt.createdAt);
+      const expires = Date.parse(receipt.expiresAt);
+      return (
+        expires > Date.now() && expires > created && expires - created <= DEFAULT_IDEMPOTENCY_TTL_MS
       );
     },
   },
