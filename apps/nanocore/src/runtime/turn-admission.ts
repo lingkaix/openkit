@@ -2,7 +2,8 @@ import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
-import { agentNotReadyMessage, computeReadiness } from '../agents/readiness.js';
+import type { AgentManifest } from '../agents/manifest.js';
+import { agentNotReadyMessage, computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
 import {
   type AgentSetupResolverDependencies,
@@ -106,8 +107,36 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       throw new OperationError(code, message, status);
     }
 
+    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
+    const setupOf = (manifest: AgentManifest) =>
+      resolveAgentSetup(manifest, {
+        supportedRequiredFeatures: supportedFeatures,
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: ports.providerCredentialConfigured,
+        subscriptionAccounts: ports.subscriptionAccounts,
+        selectedProfileId: request.profileId ?? null,
+        requestedLogicalModelId: request.modelId ?? null,
+        workspaceId,
+        ...(workspaceConfig ? { workspaceConfig } : {}),
+        ...(userConfig ? { userConfig } : {}),
+      });
+    /** Without a choice or a default, the first Agent by its id that can take the work now. */
+    const firstReady = () =>
+      [...snapshot.agentManifests]
+        .sort((left, right) => (left.id < right.id ? -1 : 1))
+        .find((manifest) => {
+          if (!isAgentLaunchable(computeReadiness(manifest))) return false;
+          const { setup, diagnostics } = setupOf(manifest);
+          return setup !== null && diagnostics.length === 0;
+        })?.id;
     const agent = selectAgent(
-      { defaultAgentId: resolveDefaultAgentId(snapshot, workspaceId, actor.userId) },
+      {
+        defaultAgentId:
+          resolveDefaultAgentId(snapshot, workspaceId, actor.userId) ??
+          (request.agentId ? null : (firstReady() ?? null)),
+      },
       request.agentId ? { agentId: request.agentId } : {},
       snapshot.agentManifests
     );
@@ -128,20 +157,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         400
       );
 
-    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
-    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
-    const { setup, diagnostics } = resolveAgentSetup(agent, {
-      supportedRequiredFeatures: supportedFeatures,
-      gatewayConfig: snapshot.gatewayConfig,
-      providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured: ports.providerCredentialConfigured,
-      subscriptionAccounts: ports.subscriptionAccounts,
-      selectedProfileId: request.profileId ?? null,
-      requestedLogicalModelId: request.modelId ?? null,
-      workspaceId,
-      ...(workspaceConfig ? { workspaceConfig } : {}),
-      ...(userConfig ? { userConfig } : {}),
-    });
+    const { setup, diagnostics } = setupOf(agent);
     if (!setup || diagnostics.length > 0)
       throw new OperationError(
         'agent_not_ready',
