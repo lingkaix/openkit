@@ -1249,7 +1249,10 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   payload: unknown,
   idempotency?: StorageWriteIdempotency,
   options?: ControlStoreWriteOptions &
-    Pick<StorageWriteContext, 'workspaceTx' | 'coreTx' | 'ownerTx' | 'dataRoot' | 'appStage'>,
+    Pick<StorageWriteContext, 'workspaceTx' | 'coreTx' | 'ownerTx' | 'dataRoot' | 'appStage'> & {
+      /** Decides everything up to the handler, and answers only a repeat. */
+      readonly replayOnly?: boolean | undefined;
+    },
   prepared?: PreparedStorageWriteRequest
 ): {
   readonly replayed: boolean;
@@ -1356,6 +1359,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           existing ?? null
         );
         assertSynchronousValue(missCheck);
+        if (options?.replayOnly) return { replayed: false, value: undefined as TResult };
 
         const requested = readRequestedKey(entry, readCtx, input, derived.responseId);
         runWriteHandler(entry, ctx, readCtx, input, writeGrant);

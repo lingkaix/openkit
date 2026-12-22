@@ -15,7 +15,10 @@ import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
-import type { ConversationMessage } from '../runtime/conversation-turns.js';
+import {
+  type ConversationMessage,
+  isConversationTurnSubmitted,
+} from '../runtime/conversation-turns.js';
 import { getThread, type WorkspaceHistoryScope } from '../runtime/work-history.js';
 
 export const ASSISTANT_TARGET_REF = 'internal-role:assistant';
@@ -122,31 +125,50 @@ export function createAssistantReplies(
     });
   }
 
+  /** What a message stores, and what a repeat of it must name again. */
+  function submission({
+    actor,
+    actorRef,
+    authentication,
+    history,
+    request,
+    thread,
+  }: AssistantMessage): ConversationMessage {
+    const { fileInputs, fileHandoffConfirmed, workerStorageChoice } = request;
+    return {
+      userId: actor.userId,
+      actor: actorRef,
+      authentication,
+      requestId: request.requestId,
+      entryPath: 'conversation',
+      threadId: thread.id,
+      name: thread.name ?? NAME,
+      agentId: QUICK_CHAT_AGENT_ID,
+      text: request.input,
+      logicalModelId: request.logicalModelId ?? null,
+      targetRef: request.targetRef,
+      captureCoverage: captureCoverageOf(runtimeConfig.current(), history.owner.workspaceId),
+      reasoningEffort: request.reasoningEffort,
+      ...(request.artifactRefs.length > 0 ? { artifacts: request.artifactRefs } : {}),
+      conditions: {
+        ...(fileInputs?.length ? { fileInputs } : {}),
+        ...(fileHandoffConfirmed ? { fileHandoffConfirmed } : {}),
+        ...(workerStorageChoice ? { workerStorageChoice } : {}),
+      },
+    };
+  }
+
   return {
+    /** Whether this message was accepted before. The same request with other content is refused. */
+    isRepeat: (message: AssistantMessage): Promise<boolean> =>
+      isConversationTurnSubmitted(message.history, submission(message)),
     /** Answers one message. A repeat of the request returns the first Turn and asks no model. */
     reply: async (message: AssistantMessage): Promise<Turn> => {
-      const { actor, actorRef, authentication, history, request, thread } = message;
-      await requireConversation(actor, thread);
-      return await turns.submit(
-        history,
-        {
-          userId: actor.userId,
-          actor: actorRef,
-          authentication,
-          requestId: request.requestId,
-          entryPath: 'conversation',
-          threadId: thread.id,
-          name: thread.name ?? NAME,
-          agentId: QUICK_CHAT_AGENT_ID,
-          text: request.input,
-          logicalModelId: request.logicalModelId ?? null,
-          targetRef: ASSISTANT_TARGET_REF,
-          captureCoverage: captureCoverageOf(runtimeConfig.current(), history.owner.workspaceId),
-          reasoningEffort: request.reasoningEffort,
-          ...(request.artifactRefs.length > 0 ? { artifacts: request.artifactRefs } : {}),
-        },
-        { name: NAME, answer: (run) => answer(message, run) }
-      );
+      await requireConversation(message.actor, message.thread);
+      return await turns.submit(message.history, submission(message), {
+        name: NAME,
+        answer: (run) => answer(message, run),
+      });
     },
   };
 

@@ -98,7 +98,8 @@ it('finds a delivery that is kept forever, however old it is', () => {
 function note(
   requestId: string,
   text: string,
-  checkPriorEffectOnMiss: () => undefined = () => undefined
+  checkPriorEffectOnMiss: () => undefined = () => undefined,
+  options: { replayOnly?: true } = {}
 ) {
   const auditEventId = allocateEntityId('aud');
   interface Note {
@@ -159,7 +160,9 @@ function note(
     'core',
     1,
     'note',
-    { requestId, text, auditEventId }
+    { requestId, text, auditEventId },
+    undefined,
+    options
   );
 }
 
@@ -176,6 +179,29 @@ it('A-PRT-2: answers a repeat with the record of the first attempt, whose id was
   expect((note('request-2', 'words').value as { id: string }).id).not.toBe(
     (first.value as { id: string }).id
   );
+});
+
+it('A-PRT-2: asks for a repeat under the rules of the write, and stores nothing', () => {
+  const ask = (text: string, prior?: () => undefined) =>
+    note('request-1', text, prior, { replayOnly: true });
+  const stored = () => fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get();
+
+  expect(ask('words')).toEqual({ replayed: false, value: undefined });
+  expect(() =>
+    ask('words', () => {
+      throw new StorageOperationRefusalError('recovery_required');
+    })
+  ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+  expect(stored()).toEqual({ n: 0 });
+
+  // The question left no receipt, so the write still runs.
+  const first = note('request-1', 'words');
+  expect(first.replayed).toBe(false);
+  expect(ask('words')).toMatchObject({ replayed: true, value: first.value });
+  expect(() => ask('other words')).toThrow(
+    expect.objectContaining({ code: 'idempotency_key_conflict' })
+  );
+  expect(stored()).toEqual({ n: 1 });
 });
 
 describe('an allocated id after its receipt has expired', () => {

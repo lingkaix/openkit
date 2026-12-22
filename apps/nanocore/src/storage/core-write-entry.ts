@@ -252,6 +252,40 @@ export class CoreStorageClient {
   }
 
   /**
+   * Answers a command that already ran, or `null` when it did not. The runner applies every rule of
+   * `write` to it, but stops before the handler and stores nothing. An owner that must prepare files or
+   * Git objects asks this first, so that a repeat prepares nothing. Only `write` decides afterwards.
+   */
+  async findReplay<
+    TOp extends string,
+    TOwner extends CoreOwnerModuleId,
+    TScope extends StorageScope,
+    TPayload,
+    TResult,
+  >(
+    target: StorageDbTarget<TScope>,
+    operation: StorageWriteOperationToken<TOp, TOwner, TScope, TPayload, TResult>,
+    payload: TPayload,
+    options: CoreStorageWriteOptions = {}
+  ): Promise<{ readonly value: SyncValue<TResult> } | null> {
+    if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    const reply = await this.dispatch(
+      target,
+      {
+        kind: 'write',
+        op: operation.op,
+        payload,
+        replayOnly: true,
+        ...(options.idempotency ? { idempotency: options.idempotency } : {}),
+      },
+      options
+    );
+    return reply.replayed === true ? { value: reply.value as SyncValue<TResult> } : null;
+  }
+
+  /**
    * Executes one typed registered bounded read transaction off the Main loop.
    * Respects active database holds and binds selected path, scope, and generation.
    */
@@ -469,6 +503,7 @@ export class CoreStorageClient {
           readonly op: string;
           readonly payload: unknown;
           readonly idempotency?: StorageWriteIdempotency | undefined;
+          readonly replayOnly?: true | undefined;
         },
     options: CoreStorageReadOptions
   ): Promise<Extract<StorageWorkerReply, { ok: true }>> {
@@ -493,7 +528,11 @@ export class CoreStorageClient {
               ? {}
               : { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }),
           },
-          { mutating: call.kind === 'write', deadline, signal: options.signal }
+          {
+            mutating: call.kind === 'write' && call.replayOnly !== true,
+            deadline,
+            signal: options.signal,
+          }
         );
       } catch (error) {
         if (!(error instanceof ControlStoreWorkerError) || error.code !== 'frozen') throw error;

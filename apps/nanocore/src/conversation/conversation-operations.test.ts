@@ -8,7 +8,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { importFile } from '../test-support/workspace-content.js';
+import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
 const targetRef = 'internal-role:assistant';
 
@@ -84,6 +84,48 @@ it('shows an Artifact that the person points to, and gives the model its start',
   const asked = provider.requests.length;
   const missing = [{ artifactId, artifactVersion: 2 }];
   expect((await submit({ input: 'And this?', artifactRefs: missing })).status).toBe(404);
+  expect(provider.requests).toHaveLength(asked);
+
+  // Two versions of one Artifact are two selections, in the order of the person.
+  const revised = {
+    ...own,
+    artifactId,
+    expectedArtifactVersion: 1,
+    title: 'Notes',
+    summary: null,
+    content: { format: 'markdown', body: 'The launch code is heron.' },
+  };
+  expect((await core.call('artifact.version-commit', revised, owner.session)).status).toBe(201);
+  const both = [2, 1].map((artifactVersion) => ({ artifactId, artifactVersion }));
+  const compared = ok(await submit({ input: 'What changed?', artifactRefs: both }));
+  expect(
+    compared.turn.items
+      .filter(({ type }: { type: string }) => type === 'artifact-reference')
+      .map((item: { artifactVersion: number }) => item.artifactVersion)
+  ).toEqual([2, 1]);
+  expect(provider.requests.at(-1)?.raw).toMatch(/heron.*pelican/s);
+});
+
+it('refuses each change of a message that was sent before', async () => {
+  provider.answer = () => ({ text: 'Yes.' });
+  const requestId = randomUUID();
+  const message = { input: 'Is it done?' };
+  const first = ok(await submit(message, requestId));
+  const asked = provider.requests.length;
+  const file = { name: 'a.txt', mediaType: 'text/plain', sizeBytes: 1 };
+  for (const change of [
+    { fileInputs: [{ ...file, contentDigest: contentDigest('a') }] },
+    { fileHandoffConfirmed: true },
+    { workerStorageChoice: { kind: 'fresh' } },
+    { targetRef: 'new-task-worker' },
+    { reasoningEffort: 'high' },
+    { input: 'Is it done yet?' },
+  ])
+    expect([change, await submit({ ...message, ...change }, requestId)]).toMatchObject([
+      change,
+      { status: 409, body: { code: 'idempotency_key_conflict' } },
+    ]);
+  expect(ok(await submit(message, requestId))).toEqual(first);
   expect(provider.requests).toHaveLength(asked);
 });
 

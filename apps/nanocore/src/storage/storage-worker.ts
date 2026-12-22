@@ -87,6 +87,7 @@ export type StorageWorkerRequest =
       readonly op: string;
       readonly payload: unknown;
       readonly idempotency?: StorageWriteIdempotency | undefined;
+      readonly replayOnly?: true | undefined;
       readonly deadlineAtMs?: number | undefined;
       readonly originBudgetMs?: number | undefined;
     }
@@ -820,6 +821,13 @@ export function wireStorageWorker(
           const needed = prepared.entry.whileFrozen?.(prepared.payload);
           if (needed !== undefined && frozen.get(needed) !== 'held')
             throw new ControlStoreWorkerError('precondition', 'not-committed');
+          // Such a call may first publish the app, and a question publishes nothing. Without a receipt
+          // rule the operation has no repeat to answer.
+          if (
+            message.replayOnly &&
+            (prepared.entry.createsApp || prepared.entry.receipt.mode !== 'required')
+          )
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
           stage = 'open';
           const result = withOtherView(message, prepared, (view) => {
             const execute = (sqlite: Database.Database, appStage?: string) => {
@@ -838,6 +846,7 @@ export function wireStorageWorker(
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
                   ...view,
                   appStage,
+                  replayOnly: message.replayOnly,
                 },
                 prepared
               );

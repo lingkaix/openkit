@@ -23,8 +23,24 @@ export async function submitConversationTurn(
   scope: WorkspaceHistoryScope,
   message: ConversationMessage
 ): Promise<{ readonly turn: TurnMetadata; readonly replayed: boolean }> {
+  const { value, replayed } = await getCoreStorageClient(scope.dataRoot).write(
+    ...(await submission(scope, message))
+  );
+  return { turn: value, replayed };
+}
+
+/** Tells whether this message was accepted before. The same request with other content is refused. */
+export async function isConversationTurnSubmitted(
+  scope: WorkspaceHistoryScope,
+  message: ConversationMessage
+): Promise<boolean> {
+  const client = getCoreStorageClient(scope.dataRoot);
+  return (await client.findReplay(...(await submission(scope, message)))) !== null;
+}
+
+async function submission(scope: WorkspaceHistoryScope, message: ConversationMessage) {
   const { owner, caller, dataRoot, signal } = scope;
-  const { value, replayed } = await getCoreStorageClient(dataRoot).write(
+  return [
     (await historyTarget(scope, 'write')) as StorageDbTarget<'workspace'>,
     conversationTurnOperations.ops.submit,
     {
@@ -34,9 +50,8 @@ export async function submitConversationTurn(
       contentRoot: contentMount(dataRoot, owner).root,
       workspaceRoot: resolveDataRootPath(dataRoot, 'workspaces', owner.workspaceId),
     },
-    { signal }
-  );
-  return { turn: value, replayed };
+    { signal },
+  ] as const;
 }
 
 /** Turns of messages that have not ended. Only Core asks, when no run of this process has them. */

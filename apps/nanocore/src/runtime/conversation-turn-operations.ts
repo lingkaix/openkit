@@ -61,6 +61,8 @@ export interface SubmitConversationInput extends ThreadCommandRequest {
   readonly reasoningEffort?: Turn['reasoningEffort'];
   /** The Artifact versions that the person points to. The Turn shows each of them. */
   readonly artifacts?: readonly ArtifactSelection[] | undefined;
+  /** What else the person asked for. It is not stored, but a repeat must ask for the same. */
+  readonly conditions?: Readonly<Record<string, unknown>> | undefined;
   /** Directory of the Workspace's files, in which the versions are kept. */
   readonly workspaceRoot: string;
 }
@@ -95,6 +97,16 @@ export function conversationThreadId(input: MessageIdentity): string {
 export function conversationTurnId(input: MessageIdentity): string {
   const { entryPath, userId, requestId } = input;
   return deriveEntityId('tu', [entryPath, userId, conversationThreadId(input), requestId]);
+}
+
+/** The Item that shows a selected version. Two versions of one Artifact have an Item each. */
+function selectionItemIds(input: SubmitConversationInput, turnId: string): string[] {
+  const selections = input.artifacts ?? [];
+  return selections.map(({ artifactId, artifactVersion }, index) =>
+    selections.findIndex((selection) => selection.artifactId === artifactId) === index
+      ? artifactReferenceItemId(artifactId, turnId)
+      : deriveEntityId('it', [artifactId, turnId, String(artifactVersion)])
+  );
 }
 
 /** The Thread of a message. A private one takes messages of its own person only. */
@@ -141,12 +153,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       const turnId = conversationTurnId(input);
       return [
         { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Running'] },
-        ...[
-          conversationMessageId(turnId),
-          ...(input.artifacts ?? []).map(({ artifactId }) =>
-            artifactReferenceItemId(artifactId, turnId)
-          ),
-        ].map((id) => ({
+        ...[conversationMessageId(turnId), ...selectionItemIds(input, turnId)].map((id) => ({
           object: 'Item' as const,
           subjectKey: { id },
           endsIn: ['Complete'] as const,
@@ -155,7 +162,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     },
     validateInput: (payload: unknown): SubmitConversationInput => {
       const request = parseCommand(payload);
-      const { threadId, logicalModelId, captureCoverage, reasoningEffort, artifacts } =
+      const { threadId, logicalModelId, captureCoverage, reasoningEffort, artifacts, conditions } =
         payload as Partial<SubmitConversationInput>;
       const userId = text(payload, 'userId');
       if (request.caller.kind !== 'user' || request.caller.userId !== userId) {
@@ -165,14 +172,14 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       if (!coverage.success) return refuse('invalid_request', 'capture-coverage');
       const effort = StoredTurnPayloadV1Shape.reasoningEffort.safeParse(reasoningEffort);
       if (!effort.success) return refuse('invalid_request', 'reasoning-effort');
-      const ids = (artifacts ?? []).map(({ artifactId }) => artifactId);
-      // One Turn shows one version of an Artifact.
+      const ids = (artifacts ?? []).map((one) => `${one.artifactId}:${one.artifactVersion}`);
       if (new Set(ids).size !== ids.length) return refuse('invalid_request', 'artifacts');
       return {
         ...request,
         workspaceRoot: text(payload, 'workspaceRoot'),
         ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
         ...(ids.length > 0 ? { artifacts } : {}),
+        ...(conditions && Object.keys(conditions).length > 0 ? { conditions } : {}),
         userId,
         entryPath: text(payload, 'entryPath') as Thread['entryPath'],
         threadId: threadId == null ? null : text(payload, 'threadId'),
@@ -212,6 +219,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           targetRef: input.targetRef,
           ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
           ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+          ...(input.conditions ? { conditions: input.conditions } : {}),
         },
         responseKind: 'turn',
         responseId: conversationTurnId(input),
@@ -282,12 +290,14 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         createdAt: now,
         completedAt: now,
       };
+      const itemIds = selectionItemIds(input, turnId);
       // The message goes first: it is what tells that Core runs this Turn.
       putItems(writer, turnId, [
         message,
-        ...artifacts.map((artifact) =>
-          artifactReference(artifact, { owner, threadId, turnId, at: now })
-        ),
+        ...artifacts.map((artifact, index) => ({
+          ...artifactReference(artifact, { owner, threadId, turnId, at: now }),
+          id: itemIds[index]!,
+        })),
       ]);
       startTurn(writer, turnId);
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);

@@ -42,6 +42,20 @@ describe('Tools of the Personal Assistant', () => {
     expect(calls).toMatchObject([{ id: 'workspace.dashboard', value: { workspaceId: 'ws_own' } }]);
   });
 
+  it('changes the Goal that the model selects, and names the conversation nowhere in it', async () => {
+    const { calls, run } = arrange(false);
+    const goalThread = 'th_00000000-0000-7000-8000-000000000001';
+    const card = { goalId: 'goal-1', cardId: 'card-1', expectedRevision: 2, reason: 'Done.' };
+    const cancelled = await run('goal.card.cancel', { ...card, targetThreadId: goalThread });
+    expect(cancelled.isError).toBe(false);
+    const { requestId, ...value } = calls[0]!.value;
+    expect(value).toEqual({ ...card, workspaceId: 'ws_own', threadId: goalThread });
+    expect(requestId).toEqual(expect.any(String));
+    // Without a target there is nothing to change; the conversation is not used in its place.
+    expect((await run('goal.card.cancel', card)).isError).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
   it('gives each accepted call its own command identity, and the same call the same one', async () => {
     const { calls, run } = arrange(true);
     const create = { name: 'Release notes' };

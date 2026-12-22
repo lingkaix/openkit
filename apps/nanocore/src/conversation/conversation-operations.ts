@@ -7,17 +7,15 @@ import type { Turn } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
 import { readConversationPlace } from '../runtime/conversation-turns.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
-import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
 import { listConversationTargets } from './targets.js';
@@ -79,32 +77,21 @@ export function createConversationOperations(
 
       // The connection of the caller does not limit the run, so its signal is not passed on.
       const history = workspaceHistory(dataRoot, workspaceId, context.caller);
-      const turnId = conversationTurnId({
-        entryPath: 'conversation',
-        userId: actor.userId,
-        threadId: place.thread.id,
-        requestId: request.requestId,
-      });
-      // A repeat gets the first result, also when the same message would be refused by now.
-      const repeated = await getTurnMetadata(history, turnId).then(
-        () => true,
-        (error: unknown) => {
-          if (error instanceof StoreRecordNotFoundError) return false;
-          throw error;
-        }
-      );
-      if (!repeated) requireTarget(targetsOf(workspaceId, context, place), request);
-      if (request.targetRef !== ASSISTANT_TARGET_REF)
-        throw conflict('target_unavailable', 'This target takes no message from here now.');
-
-      const turn = await assistant.reply({
+      const message = {
         request,
         thread: place.thread,
         history,
         actor,
         actorRef: context.actorRef,
         authentication: context.authentication ?? null,
-      });
+      };
+      // A repeat gets the first result, also when the same message would be refused by now.
+      if (!(await assistant.isRepeat(message))) {
+        requireTarget(targetsOf(workspaceId, context, place), request);
+        if (request.targetRef !== ASSISTANT_TARGET_REF)
+          throw conflict('target_unavailable', 'This target takes no message from here now.');
+      }
+      const turn = await assistant.reply(message);
       return answered(turn, workspaceId, request.targetRef);
     },
   };
