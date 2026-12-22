@@ -1,4 +1,7 @@
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
+import { createArtifactOperations } from '../artifact-operations.js';
+import { mayReadArtifact } from '../artifacts.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
@@ -7,20 +10,26 @@ import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { isCommandIntentApproval, startGateExpirySweep } from '../runtime/gate.js';
+import { workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadOperations } from '../thread-operations.js';
-import { registerTurnEventRoutes } from '../turn-event-routes.js';
+import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
 import { createTurnOperations } from '../turn-operations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
 export function createHistoryModule(services: CoreServices): CoreModule {
-  const { admission, dataRoot, runtimeConfig } = services;
+  const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
+  // Other kinds of references stay hidden until their owner can tell who may see them.
+  const mayReadReference: ReferenceAudience = async (item, { workspaceId, caller }) =>
+    item.type === 'artifact-reference' &&
+    (await mayReadArtifact(workspaceHistory(dataRoot, workspaceId, caller), item.artifactId));
   const expiry = { stop: () => {} };
   return {
     owner: 'History',
     operations: {
-      ...createThreadOperations(dataRoot),
+      ...createArtifactOperations(dataRoot, fileAdmission),
+      ...createThreadOperations(dataRoot, mayReadReference),
       ...createTurnOperations(dataRoot),
       ...createPendingRequestOperationImplementations({
         dataRoot,
@@ -46,7 +55,10 @@ export function createHistoryModule(services: CoreServices): CoreModule {
         },
       }),
     },
-    routes: (app) => registerTurnEventRoutes({ app, owner: admission }),
+    routes: (app) => {
+      registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
+      registerTurnEventRoutes({ app, owner: admission, mayReadReference });
+    },
     start: () => {
       expiry.stop = startGateExpirySweep({
         dataRoot,

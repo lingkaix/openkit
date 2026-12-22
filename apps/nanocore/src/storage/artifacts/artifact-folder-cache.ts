@@ -78,16 +78,16 @@ class CorruptFolderCacheError extends Error {
 export async function ensureArtifactFolderSnapshot(input: {
   readonly source: ArtifactFolderSource;
   readonly admission: FileStorageAdmission;
-  readonly assertAuthorized: () => void;
+  readonly assertAuthorized: () => void | Promise<void>;
   readonly signal?: AbortSignal;
 }): Promise<ArtifactFolderSnapshot> {
   const ready = await readArtifactFolderSnapshot(input);
   if (ready) {
     input.signal?.throwIfAborted();
-    input.assertAuthorized();
+    await input.assertAuthorized();
     return ready;
   }
-  input.assertAuthorized();
+  await input.assertAuthorized();
   const cacheRoot = resolve(folderCacheRoot(input.source));
   let pending = inflight.get(cacheRoot);
   if (!pending) {
@@ -105,18 +105,18 @@ export async function ensureArtifactFolderSnapshot(input: {
   }
   const result = await pending;
   input.signal?.throwIfAborted();
-  input.assertAuthorized();
+  await input.assertAuthorized();
   return result;
 }
 
 /** Returns null for missing, stale or corrupt derived bytes. Missing or changed original authority fails closed; no cache can substitute for it. The caller rechecks current source audience on every use. */
 export async function readArtifactFolderSnapshot(input: {
   readonly source: ArtifactFolderSource;
-  readonly assertAuthorized: () => void;
+  readonly assertAuthorized: () => void | Promise<void>;
   readonly signal?: AbortSignal;
 }): Promise<ArtifactFolderSnapshot | null> {
   input.signal?.throwIfAborted();
-  input.assertAuthorized();
+  await input.assertAuthorized();
   const payloadPath = artifactFilePayloadPath(
     input.source.workspaceRoot,
     input.source.artifactId,
@@ -270,11 +270,11 @@ export async function readArtifactFolderSnapshot(input: {
   } catch {
     signal.throwIfAborted();
     // A corrupt derivative is rebuildable; current source access remains mandatory.
-    input.assertAuthorized();
+    await input.assertAuthorized();
     return null;
   }
   signal.throwIfAborted();
-  input.assertAuthorized();
+  await input.assertAuthorized();
   return snapshot;
 }
 
@@ -351,7 +351,7 @@ async function buildSnapshot(
     );
     await ensureTreeDirectory(dirname(destination));
     budget.signal.throwIfAborted();
-    input.assertAuthorized();
+    await input.assertAuthorized();
     await verifyCanonicalFileAsync(
       payloadPath,
       { byteLength: input.source.byteLength, contentDigest: input.source.contentDigest },
@@ -361,11 +361,11 @@ async function buildSnapshot(
     budget.signal.throwIfAborted();
     await reservation.assertAvailableAsync();
     budget.signal.throwIfAborted();
-    input.assertAuthorized();
+    await input.assertAuthorized();
     await removePrivateTree(destination);
     await reservation.assertAvailableAsync();
     budget.signal.throwIfAborted();
-    input.assertAuthorized();
+    await input.assertAuthorized();
     await movePrivateTree(envelope, destination);
     stageRoot = undefined;
     envelope = undefined;

@@ -56,7 +56,6 @@
       "id": "Files",
       "responsibility": "Publish and serve authorized content and immutable bytes in its storage scope.",
       "pathGlobs": [
-        "apps/nanocore/src/artifact-file-commands.ts",
         "apps/nanocore/src/bounded-read-text.ts",
         "apps/nanocore/src/context/artifact-source-files.ts",
         "apps/nanocore/src/context/bounded-source-view.ts",
@@ -1085,13 +1084,15 @@
       "responsibility": "Commit and read the ordered record of work and its human decisions.",
       "pathGlobs": [
         "apps/nanocore/src/artifact-authority.ts",
-        "apps/nanocore/src/artifact-catalog.ts",
+        "apps/nanocore/src/artifact-folders.ts",
         "apps/nanocore/src/artifact-judgements.ts",
         "apps/nanocore/src/artifact-operations.ts",
         "apps/nanocore/src/artifact-review-codecs.ts",
         "apps/nanocore/src/artifact-review-follow-up.ts",
         "apps/nanocore/src/artifact-review-v1.ts",
         "apps/nanocore/src/artifact-reviews.ts",
+        "apps/nanocore/src/artifact-storage-operations.ts",
+        "apps/nanocore/src/artifacts.ts",
         "apps/nanocore/src/evaluation-candidates.ts",
         "apps/nanocore/src/evaluation-judgement-operations.ts",
         "apps/nanocore/src/evaluation-operations.ts",
@@ -1224,7 +1225,7 @@
         {
           "id": "P30",
           "path": "apps/nanocore/src/storage/artifacts/artifact-version-records.ts",
-          "exports": ["stageArtifactVersionRecord", "publishWorkspaceArtifactVersion"]
+          "exports": ["acceptArtifactVersion", "readArtifactVersion"]
         },
         {
           "id": "P31",

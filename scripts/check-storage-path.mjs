@@ -29,6 +29,7 @@ const RULES = {
     // Boot preparation runs before the storage worker starts and before a listener opens.
     owners: [
       'storage/app-database.ts',
+      'storage/app-snapshot-worker.ts',
       'storage/boot-preparation.ts',
       'storage/control-store.ts',
       'storage/core-write-operation-table.ts',

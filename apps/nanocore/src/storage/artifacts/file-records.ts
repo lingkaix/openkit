@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, createReadStream, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { Readable } from 'node:stream';
 import { assertCanonicalDirectory, measureCanonicalFileDescriptor } from '@openkit/storage';
 import { resolveDataRootPath } from '../fs-layout.js';
 
@@ -34,38 +33,6 @@ export function artifactFilePayloadPath(
     String(version),
     'payload'
   );
-}
-
-/** Verifies exact bytes with a bounded buffer and an unchanged no-follow file descriptor. This synchronous verifier serves the existing synchronous Store and boot owner. Transfer staging and downloads use backpressure; no canonical body is materialized. */
-export function verifyArtifactFilePayload(input: {
-  readonly workspaceRoot: string;
-  readonly artifactId: string;
-  readonly version: number;
-  readonly byteLength: number;
-  readonly contentDigest: string;
-}): void {
-  const descriptor = openArtifactFilePayload(input);
-  closeSync(descriptor);
-}
-
-/** Opens an exact verified immutable version for streamed download or Worker delivery. */
-export function readArtifactFilePayload(input: {
-  readonly workspaceRoot: string;
-  readonly artifactId: string;
-  readonly version: number;
-  readonly byteLength: number;
-  readonly contentDigest: string;
-  readonly signal?: AbortSignal;
-}): Readable {
-  input.signal?.throwIfAborted();
-  const descriptor = openArtifactFilePayload(input);
-  return createReadStream('', {
-    fd: descriptor,
-    autoClose: true,
-    start: 0,
-    highWaterMark: 65_536,
-    signal: input.signal,
-  });
 }
 
 /** Existing inline Material publication has a bounded text processor, independent of arbitrary-file admission. */

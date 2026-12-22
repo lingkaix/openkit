@@ -150,8 +150,6 @@ administrator-cleanup-operations.ts 4d7b920497239431 | Administrator cleanup map
 administrator-cleanup-operations.ts 341bc02f1e135807 cf66df45f24bf069 | Administrator cleanup maps the failure to its unavailable response.
 app-dashboard.ts 980b3373823a2440 | Conversation navigation passes only the published read failure message.
 artifact-judgements.ts 62f1ca67092d2303 | The owner translates missing or contradictory evidence into a recovery refusal.
-artifact-operations.ts a3a59590b1c55668 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
-artifact-operations.ts 570c6fa30b2b0276 81bd81a5deee4020 8f25d21f72bccdbd fdf432ee499f7f74 12b1f92d92b68572 31ea795fa5f7abfd | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
 artifact-reviews.ts ef5176b4cbb49ae1 b9355a3f335f2de3 57dcff1c019c0111 e08794c64414ca27 e7deed23aa4f8d06 e7deed23aa4f8d06 | Artifact Review validation delegates refusal construction to the Review owner.
 artifact-reviews.ts 55104ee768721e72 | The Artifact Proposal owner maps apply errors to its public refusal.
 auth/admin-recovery.ts f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.

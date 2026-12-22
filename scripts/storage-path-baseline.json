@@ -30,15 +30,6 @@
   "app-update/preflight.ts": {
     "retired-path": 1
   },
-  "artifact-catalog.ts": {
-    "native-database": 1
-  },
-  "artifact-file-routes.ts": {
-    "native-database": 2
-  },
-  "artifact-operations.ts": {
-    "native-database": 7
-  },
   "artifact-reviews.ts": {
     "native-database": 25,
     "transaction": 3,

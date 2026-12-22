@@ -1,0 +1,587 @@
+import { isAbsolute } from 'node:path';
+import {
+  type ActorRef,
+  ActorRefSchema,
+  ArtifactIdSchema,
+  ArtifactMediaTypeSchema,
+  type ArtifactVersion,
+  type ArtifactVersionRecord,
+  deriveEntityId,
+  type Item,
+  RequestIdSchema,
+  ThreadIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { projectArtifactVersion } from './artifact-authority.js';
+import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
+import type { HistoryWriter } from './runtime/history-events.js';
+import { readThreadRow, readTurnRow, type ThreadRow } from './runtime/history-records.js';
+import { createTurn, endTurn } from './runtime/history-turns.js';
+import {
+  type ArtifactStore,
+  acceptArtifactVersion,
+  artifactOriginThread,
+  contentDigestOf,
+  currentArtifactVersion,
+  listArtifactVersions,
+  listCurrentArtifacts,
+  NewArtifactContentSchema,
+  readArtifactVersion,
+} from './storage/artifacts/artifact-version-records.js';
+import type {
+  ApprovedStorageRefusalCode,
+  StorageReadContext,
+  StorageReadTx,
+  StorageWriteContext,
+  StorageWriteTx,
+} from './storage/core-write-operation-table.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+} from './storage/core-write-operation-table.js';
+import type { LifecycleEffect } from './storage/lifecycle-commit-p03.js';
+import {
+  assertActorIsCaller,
+  authorizeWorkspaceCaller,
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from './storage/storage-caller.js';
+
+type Artifact = ArtifactVersionRecord['artifact'];
+
+/** Which Workspace an Artifact operation addresses, for whom, and where its files are. */
+export interface ArtifactRequest {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+  readonly workspaceRoot: string;
+}
+
+const directory = z.string().refine(isAbsolute);
+const requestShape = {
+  workspaceId: WorkspaceIdSchema,
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceRoot: directory,
+};
+const version = z.number().int().positive();
+
+const ReadInput = z.strictObject(requestShape);
+const ReadVersionInput = z.strictObject({
+  ...requestShape,
+  artifactId: ArtifactIdSchema,
+  /** Null reads the current version. */
+  artifactVersion: version.nullable(),
+});
+
+const commandShape = {
+  ...requestShape,
+  actor: ActorRefSchema,
+  requestId: RequestIdSchema,
+};
+const ImportInput = z.strictObject({
+  ...commandShape,
+  title: z.string().min(1),
+  mediaType: ArtifactMediaTypeSchema,
+  byteLength: z.number().int().nonnegative(),
+  contentDigest: z.string(),
+  payloadPath: directory,
+});
+const CommitInput = z.strictObject({
+  ...commandShape,
+  /** Directory of the Workspace's large History bodies. */
+  contentRoot: directory,
+  threadId: ThreadIdSchema,
+  artifactId: ArtifactIdSchema,
+  expectedArtifactVersion: version,
+  title: z.string().min(1),
+  summary: z.string().nullable(),
+  content: NewArtifactContentSchema,
+  contentDigest: z.string().optional(),
+  payloadPath: directory.optional(),
+});
+const IntroduceInput = z.strictObject({
+  ...commandShape,
+  contentRoot: directory,
+  threadId: ThreadIdSchema,
+  artifactId: ArtifactIdSchema,
+  expectedArtifactVersion: version,
+});
+export type ImportArtifactInput = z.input<typeof ImportInput>;
+export type CommitArtifactVersionInput = z.input<typeof CommitInput>;
+export type IntroduceArtifactInput = z.input<typeof IntroduceInput>;
+type Import = z.output<typeof ImportInput>;
+type Commit = z.output<typeof CommitInput>;
+type Introduce = z.output<typeof IntroduceInput>;
+
+/** Refuses with a code that a person can act on, and a check that tells an operator where. */
+export function refuseArtifact(code: ApprovedStorageRefusalCode, check: string): never {
+  throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
+}
+
+/** Reads the payload of an Artifact operation; one that does not match is an invalid request. */
+export function parseArtifactInput<T>(schema: z.ZodType<T>, payload: unknown): T {
+  const parsed = schema.safeParse(payload);
+  return parsed.success ? parsed.data : refuseArtifact('invalid_request', 'artifact-input');
+}
+
+/** Reads a command. The actor that its records will name is the person on whose authority it runs. */
+export function parseArtifactCommand<
+  T extends { readonly actor: ActorRef; readonly caller: StorageCaller },
+>(schema: z.ZodType<T>, payload: unknown): T {
+  const command = parseArtifactInput(schema, payload);
+  assertActorIsCaller(command.actor, command.caller);
+  return command;
+}
+
+/** The Artifacts of the Workspace that a request addresses. */
+export function artifactStore<T extends StorageReadTx>(
+  tx: T,
+  { workspaceId, workspaceRoot }: ArtifactRequest
+): ArtifactStore<T> {
+  return { tx, workspaceId, workspaceRoot };
+}
+
+function ownerOf({ workspaceId }: ArtifactRequest) {
+  return { kind: 'workspace' as const, workspaceId };
+}
+
+/**
+ * Tells whether the caller may see an Artifact. Everybody in the Workspace sees an imported file.
+ * What a Turn produced has the audience of its Thread, wherever the Artifact is shown.
+ */
+export function mayReadArtifact(
+  tx: StorageReadTx,
+  request: ArtifactRequest,
+  artifactId: string
+): boolean {
+  const threadId = artifactOriginThread(tx, artifactId);
+  if (threadId === undefined) return false;
+  if (threadId === null) return true;
+  const row = readThreadRow(tx, ownerOf(request), threadId);
+  return row !== null && row !== undefined && mayReadThreadRecord(row.thread, request.caller);
+}
+
+/** An Artifact that the caller may not see is reported like one that does not exist. */
+export function requireArtifactVersion(
+  tx: StorageReadTx,
+  request: ArtifactRequest,
+  artifactId: string,
+  artifactVersion: number | null = null
+): ArtifactVersionRecord {
+  const record = mayReadArtifact(tx, request, artifactId)
+    ? readArtifactVersion(artifactStore(tx, request), artifactId, artifactVersion)
+    : null;
+  return record ?? refuseArtifact('not_found', 'artifact');
+}
+
+function requireThread(tx: StorageReadTx, input: Commit | Introduce): ThreadRow {
+  const row = readThreadRow(tx, ownerOf(input), input.threadId);
+  return row && mayReadThreadRecord(row.thread, input.caller)
+    ? row
+    : refuseArtifact('not_found', 'thread');
+}
+
+/** Artifacts that only carry the evidence of a Workspace Sync Review; they are not outputs. */
+function reviewBackingArtifacts(tx: StorageReadTx): ReadonlySet<string> {
+  return new Set(
+    tx
+      .all<{ readonly id: string }>(
+        'SELECT DISTINCT artifact_id AS id FROM staged_workspace_reviews'
+      )
+      .map(({ id }) => id)
+  );
+}
+
+const shared = {
+  families: ['workspace'] as const,
+  bindSubject: ({ workspaceId }: ArtifactRequest) => `workspace:${workspaceId}`,
+  authorize: (ctx: StorageReadContext, { workspaceId, caller }: ArtifactRequest) =>
+    authorizeWorkspaceCaller(ctx, workspaceId, caller),
+};
+
+/** Without a live receipt, an effect that is already stored must not be made or reported again. */
+function refuseRepeated(found: unknown): void {
+  if (found) refuseArtifact('recovery_required', 'expired-receipt');
+}
+
+function importedArtifactId(input: Import): string {
+  return deriveEntityId('ar', [input.actor, input.workspaceId, 'artifact.import', input.requestId]);
+}
+
+function commandTurnId(
+  command: 'artifact.version-commit' | 'artifact.introduce',
+  input: Commit | Introduce
+): string {
+  return deriveEntityId('tu', [
+    input.actor,
+    input.workspaceId,
+    input.threadId,
+    command,
+    input.requestId,
+  ]);
+}
+
+/** What a commit command asks for, without who asks and where the bytes wait. */
+function committedMeaning(input: Commit) {
+  const { expectedArtifactVersion, title, summary, content, contentDigest } = input;
+  return {
+    expectedArtifactVersion,
+    title,
+    summary,
+    content,
+    contentDigest: contentDigest ?? null,
+  };
+}
+
+/** Ends one completed Turn that presents an Artifact version in a Thread that has no other work. */
+function presentInThread(
+  ctx: StorageWriteContext,
+  input: Commit | Introduce,
+  turnId: string,
+  artifact: Artifact
+): void {
+  const owner = ownerOf(input);
+  const writer: HistoryWriter = {
+    tx: ctx.tx,
+    owner,
+    contentRoot: input.contentRoot,
+    requestId: input.requestId,
+    now: ctx.now,
+  };
+  createTurn(writer, requireThread(ctx.tx, input), {
+    turn: {
+      id: turnId,
+      owner,
+      threadId: input.threadId,
+      triggerActor: input.actor,
+      triggerSource: { kind: 'user-input', summary: null },
+      error: null,
+      agentId: null,
+      agentProfileId: null,
+      configVersion: null,
+      startedAt: ctx.now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: artifact.title,
+    start: true,
+    captureCoverage: null,
+  });
+  const reference: Item = {
+    id: artifactReferenceItemId(artifact.id, turnId),
+    owner,
+    threadId: input.threadId,
+    turnId,
+    type: 'artifact-reference',
+    status: 'completed',
+    artifactId: artifact.id,
+    artifactVersion: artifact.version,
+    lastMutationRequestId: input.requestId,
+    title: artifact.title,
+    summary: artifact.summary,
+    createdAt: ctx.now,
+    completedAt: ctx.now,
+  };
+  endTurn(writer, turnId, { outcome: 'completed', completedAt: ctx.now, items: [reference] });
+}
+
+function presentingEffects(turnId: string, artifactId: string): LifecycleEffect[] {
+  return [
+    { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
+    {
+      object: 'Item',
+      subjectKey: { id: artifactReferenceItemId(artifactId, turnId) },
+      endsIn: ['Complete'],
+    },
+  ];
+}
+
+/** What a first version is, before the rules that every Artifact has. */
+export interface FirstArtifactVersion {
+  readonly artifactId: string;
+  readonly kind: Artifact['kind'];
+  readonly title: string;
+  readonly content: Artifact['content'];
+  readonly contentDigest: string;
+  readonly origin: Artifact['origin'];
+  /** Who produced it. For a Turn's output this is the actor of that Turn. */
+  readonly producer: ActorRef;
+  readonly payloadPath?: string | undefined;
+}
+
+/**
+ * Accepts the first version of an Artifact in the caller's transaction.
+ *
+ * For the output of a Turn the caller puts the `artifact-reference` Item in the same transaction.
+ */
+export function createArtifact(
+  tx: StorageWriteTx,
+  request: ArtifactRequest,
+  input: FirstArtifactVersion,
+  at: string
+): Artifact {
+  const { origin } = input;
+  const lineage =
+    origin.kind === 'turn-output'
+      ? { threadId: origin.threadId, turnId: origin.turnId }
+      : { threadId: null, turnId: null };
+  const artifact: Artifact = {
+    id: input.artifactId,
+    workspaceId: request.workspaceId,
+    ...lineage,
+    kind: input.kind,
+    title: input.title,
+    status: 'ready',
+    summary: null,
+    version: 1,
+    content: input.content,
+    contentDigest: input.contentDigest,
+    lastMutationRequestId: origin.requestId,
+    origin,
+    createdAt: at,
+    updatedAt: at,
+  };
+  acceptArtifactVersion(artifactStore(tx, request), {
+    record: { artifact, version: { actor: input.producer, ...lineage } },
+    commandKey: `artifact:${artifact.id}:1:${origin.requestId}`,
+    inputHash: sha256CanonicalJson({ artifactId: artifact.id, contentDigest: input.contentDigest }),
+    referenceId: lineage.turnId ? artifactReferenceItemId(artifact.id, lineage.turnId) : null,
+    payloadPath: input.payloadPath,
+  });
+  return artifact;
+}
+
+/** Reads and commands of Artifacts. The review of a version has its own operations. */
+export const artifactStorageOperations = defineOwnerStorageOperations('History', {
+  list: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact.list',
+    validateInput: (payload: unknown) => parseArtifactInput(ReadInput, payload),
+    validateOutput: (value: unknown) => value as Artifact[],
+    handler: (ctx: StorageReadContext, input: ArtifactRequest): Artifact[] => {
+      const backing = reviewBackingArtifacts(ctx.tx);
+      const store = artifactStore(ctx.tx, input);
+      return listCurrentArtifacts(ctx.tx).flatMap(({ artifactId, version: current }) => {
+        if (backing.has(artifactId) || !mayReadArtifact(ctx.tx, input, artifactId)) return [];
+        const record = readArtifactVersion(store, artifactId, current);
+        return record ? [record.artifact] : [];
+      });
+    },
+  },
+  read: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact.read',
+    validateInput: (payload: unknown) => parseArtifactInput(ReadVersionInput, payload),
+    validateOutput: (value: unknown) => value as ArtifactVersionRecord,
+    handler: (ctx: StorageReadContext, input: z.output<typeof ReadVersionInput>) =>
+      requireArtifactVersion(ctx.tx, input, input.artifactId, input.artifactVersion),
+  },
+  versions: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact.versions',
+    validateInput: (payload: unknown) => parseArtifactInput(ReadVersionInput, payload),
+    validateOutput: (value: unknown) => value as ArtifactVersion[],
+    handler: (ctx: StorageReadContext, input: z.output<typeof ReadVersionInput>) =>
+      mayReadArtifact(ctx.tx, input, input.artifactId)
+        ? listArtifactVersions(artifactStore(ctx.tx, input), input.artifactId).map(
+            projectArtifactVersion
+          )
+        : refuseArtifact('not_found', 'artifact'),
+  },
+  mayRead: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact.may-read',
+    validateInput: (payload: unknown) => parseArtifactInput(ReadVersionInput, payload),
+    validateOutput: (value: unknown) => value === true,
+    handler: (ctx: StorageReadContext, input: z.output<typeof ReadVersionInput>) =>
+      mayReadArtifact(ctx.tx, input, input.artifactId),
+  },
+  import: {
+    ...shared,
+    kind: 'write',
+    op: 'history.artifact.import',
+    validateInput: (payload: unknown) => parseArtifactCommand(ImportInput, payload),
+    validateOutput: (value: unknown) => value as { artifactId: string; artifactVersion: 1 },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Import) => importedArtifactId(input),
+      key: ({ artifactId }: { artifactId: string }) => artifactId,
+      project: (tx: StorageReadTx, input: Import) => {
+        const { artifact } = requireArtifactVersion(tx, input, importedArtifactId(input), 1);
+        return { artifactId: artifact.id, artifactVersion: 1 as const };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'artifact.import',
+      keyFromInput: (input: Import) => ({
+        requestId: input.requestId,
+        scope: { actor: input.actor, workspaceId: input.workspaceId },
+        semanticInput: {
+          title: input.title,
+          mediaType: input.mediaType,
+          byteLength: input.byteLength,
+          contentDigest: input.contentDigest,
+        },
+        responseKind: 'artifact',
+        responseId: importedArtifactId(input),
+      }),
+      authorizeReplay: shared.authorize,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Import) =>
+        refuseRepeated(currentArtifactVersion(tx, importedArtifactId(input))),
+    },
+    handler: (ctx: StorageWriteContext, input: Import): void => {
+      const { requestId, actor, contentDigest } = input;
+      createArtifact(
+        ctx.tx,
+        input,
+        {
+          artifactId: importedArtifactId(input),
+          kind: 'file',
+          title: input.title,
+          content: { format: 'file', mediaType: input.mediaType, byteLength: input.byteLength },
+          contentDigest,
+          origin: {
+            kind: 'imported',
+            sourceKind: 'direct-import',
+            sourceId: requestId,
+            sourceDigest: contentDigest,
+            actor,
+            requestId,
+            recordedAt: ctx.now,
+          },
+          producer: actor,
+          payloadPath: input.payloadPath,
+        },
+        ctx.now
+      );
+    },
+  },
+  commit: {
+    ...shared,
+    kind: 'write',
+    op: 'history.artifact.commit',
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (_ctx: StorageReadContext, input: Commit) =>
+      presentingEffects(commandTurnId('artifact.version-commit', input), input.artifactId),
+    validateInput: (payload: unknown) => parseArtifactCommand(CommitInput, payload),
+    validateOutput: (value: unknown) => value as ArtifactVersionRecord,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Commit) => input.artifactId,
+      key: ({ artifact }: ArtifactVersionRecord) => artifact.id,
+      project: (tx: StorageReadTx, input: Commit) =>
+        requireArtifactVersion(tx, input, input.artifactId, input.expectedArtifactVersion + 1),
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'artifact.version-commit',
+      keyFromInput: (input: Commit) => ({
+        requestId: input.requestId,
+        scope: {
+          actor: input.actor,
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          artifactId: input.artifactId,
+        },
+        semanticInput: committedMeaning(input),
+        responseKind: 'artifact',
+        responseId: input.artifactId,
+      }),
+      authorizeReplay: shared.authorize,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Commit) =>
+        refuseRepeated(
+          readTurnRow(tx, ownerOf(input), commandTurnId('artifact.version-commit', input))
+        ),
+    },
+    handler: (ctx: StorageWriteContext, input: Commit): void => {
+      requireThread(ctx.tx, input);
+      const current = requireArtifactVersion(ctx.tx, input, input.artifactId).artifact;
+      if (current.version !== input.expectedArtifactVersion)
+        refuseArtifact('conflict', 'artifact-version');
+      const { content } = input;
+      const actual =
+        content.format === 'file' ? input.contentDigest : contentDigestOf(content.body);
+      const contentDigest =
+        actual && (input.contentDigest ?? actual) === actual
+          ? actual
+          : refuseArtifact('source_digest_mismatch', 'artifact-content');
+      const turnId = commandTurnId('artifact.version-commit', input);
+      const artifact: Artifact = {
+        ...current,
+        version: current.version + 1,
+        title: input.title,
+        summary: input.summary,
+        content,
+        contentDigest,
+        lastMutationRequestId: input.requestId,
+        updatedAt: ctx.now,
+      };
+      acceptArtifactVersion(artifactStore(ctx.tx, input), {
+        record: {
+          artifact,
+          version: { actor: input.actor, threadId: input.threadId, turnId },
+        },
+        commandKey: `artifact:${artifact.id}:${artifact.version}:${input.requestId}`,
+        inputHash: sha256CanonicalJson(committedMeaning(input)),
+        referenceId: artifactReferenceItemId(artifact.id, turnId),
+        payloadPath: input.payloadPath,
+      });
+      presentInThread(ctx, input, turnId, artifact);
+    },
+  },
+  introduce: {
+    ...shared,
+    kind: 'write',
+    op: 'history.artifact.introduce',
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (_ctx: StorageReadContext, input: Introduce) =>
+      presentingEffects(commandTurnId('artifact.introduce', input), input.artifactId),
+    validateInput: (payload: unknown) => parseArtifactCommand(IntroduceInput, payload),
+    validateOutput: (value: unknown) =>
+      value as { artifactId: string; artifactVersion: number; turnId: string; itemId: string },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Introduce) =>
+        commandTurnId('artifact.introduce', input),
+      key: ({ turnId }: { turnId: string }) => turnId,
+      project: (tx: StorageReadTx, input: Introduce) => {
+        const turnId = commandTurnId('artifact.introduce', input);
+        const turn = readTurnRow(tx, ownerOf(input), turnId);
+        return {
+          artifactId: input.artifactId,
+          artifactVersion: input.expectedArtifactVersion,
+          turnId: turn?.turn.id ?? refuseArtifact('recovery_required', 'introduced-turn'),
+          itemId: artifactReferenceItemId(input.artifactId, turnId),
+        };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'artifact.introduce',
+      keyFromInput: (input: Introduce) => ({
+        requestId: input.requestId,
+        scope: { actor: input.actor, workspaceId: input.workspaceId, threadId: input.threadId },
+        semanticInput: {
+          artifactId: input.artifactId,
+          expectedArtifactVersion: input.expectedArtifactVersion,
+        },
+        responseKind: 'artifact',
+        responseId: commandTurnId('artifact.introduce', input),
+      }),
+      authorizeReplay: shared.authorize,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: Introduce) =>
+        refuseRepeated(readTurnRow(tx, ownerOf(input), commandTurnId('artifact.introduce', input))),
+    },
+    handler: (ctx: StorageWriteContext, input: Introduce): void => {
+      const { artifact } = requireArtifactVersion(ctx.tx, input, input.artifactId);
+      if (artifact.origin.kind !== 'imported') refuseArtifact('stale', 'artifact-origin');
+      if (artifact.version !== input.expectedArtifactVersion)
+        refuseArtifact('conflict', 'artifact-version');
+      presentInThread(ctx, input, commandTurnId('artifact.introduce', input), artifact);
+    },
+  },
+});
