@@ -11,7 +11,7 @@ import {
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
-import { conversationMessageId, listUnfinishedConversationTurns } from './core-run-turns.js';
+import { conversationMessageId, isCoreRunTurn } from './core-run-turns.js';
 import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -20,6 +20,7 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import {
+  listUnfinishedTurnRows,
   readThreadRow,
   readTurnRow,
   type ThreadRow,
@@ -237,6 +238,8 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     validateInput: (payload: unknown) => parseHistoryRequest(payload),
     validateOutput: (value: unknown) => value as readonly TurnMetadata[],
     handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
-      listUnfinishedConversationTurns(ctx.tx, owner).map((row) => row.turn),
+      listUnfinishedTurnRows(ctx.tx, owner)
+        .filter((row) => isCoreRunTurn(ctx.tx, row.turn.id))
+        .map((row) => row.turn),
   },
 });

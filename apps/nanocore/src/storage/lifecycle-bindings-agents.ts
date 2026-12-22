@@ -226,6 +226,18 @@ export function agentMayRun(
     return 'an Active Agent holding this Turn';
   return agentParentsActive(tx, agent) ? null : 'active Task and Goal parents';
 }
+/** A missing Turn or a Turn in a different scope proves neither ownership nor completion. */
+function claimedTurnEnded(tx: StorageReadTx, agent: AgentRow) {
+  const turn = tx.get<{ status: string }>(
+    `SELECT status FROM control_turns WHERE id=? AND json_extract(record_json,'$.agentScope.scopeKey')=? AND json_extract(record_json,'$.agentScope.scopeThreadId')=?`,
+    agent.fact.active_turn_id,
+    agent.scopeKey,
+    agent.threadId
+  );
+  if (!turn) invalid('Agent does not hold its recorded Turn.');
+  return turn.status === 'Completed' || turn.status === 'Failed' || turn.status === 'Cancelled';
+}
+
 function hasWork(tx: StorageReadTx, row: AgentRow) {
   return !!tx.get(
     `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') AND (id=? OR json_extract(record_json,'$.agentScope.scopeKey')=? OR (?='chat' AND json_extract(record_json,'$.agentScope') IS NULL)) LIMIT 1`,
@@ -295,11 +307,13 @@ export const AGENT_BINDING: DeclarativeLifecycleBinding<'Agent'> = {
     A1: ({ tx, current }) =>
       current.fact.active_turn_id || hasWork(tx, current) ? 'an idle Agent' : null,
     A2: ({ tx, current }) =>
-      current.fact.active_turn_id && hasWork(tx, current)
+      current.fact.active_turn_id && !claimedTurnEnded(tx, current)
         ? null
         : 'a non-terminal Turn in the Agent slot',
     A3: ({ tx, current }) =>
-      hasWork(tx, current) ? 'a terminal Turn before releasing the Agent' : null,
+      !claimedTurnEnded(tx, current) || hasWork(tx, current)
+        ? 'a terminal Turn before releasing the Agent'
+        : null,
     A4: ({ tx, current, evidence }) => {
       const { fact } = current;
       if (
@@ -337,7 +351,8 @@ export const AGENT_BINDING: DeclarativeLifecycleBinding<'Agent'> = {
       )
     )
       invalid('Agent claim needs its queued Turn.');
-    if (!patch.turnId && hasWork(tx, row)) invalid('A live Turn still holds the Agent.');
+    if (!patch.turnId && (!claimedTurnEnded(tx, row) || hasWork(tx, row)))
+      invalid('A live Turn still holds the Agent.');
     return update(key, row.column, next(row, s, patch.turnId));
   },
   verifyAfterFact: (tx, key, row, s, patch) => verify(tx, key, next(row, s, patch.turnId)),

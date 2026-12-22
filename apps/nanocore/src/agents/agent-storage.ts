@@ -1,6 +1,7 @@
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
   defineOwnerStorageOperations,
@@ -48,7 +49,7 @@ function authorize(ctx: StorageReadContext, input: Start) {
     thread.status !== 'active' ||
     (thread.visibility === 'private' && thread.privateOwnerUserId !== actor(input))
   )
-    throw new StorageOperationRefusalError('workspace_access_denied');
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code);
   if (
     !ctx.generation ||
     agentScopeKey(workspaceId, ctx.generation, 'chat', threadId) !== input.scopeKey
