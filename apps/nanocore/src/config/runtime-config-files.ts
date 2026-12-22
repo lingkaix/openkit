@@ -64,10 +64,9 @@ import {
 import { type ParseError, parse, printParseErrorCode } from 'jsonc-parser';
 import { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
-import { prepareServerAuditEvent } from '../audit-events.js';
+import { recordServerAuditEvent } from '../audit-events.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-import type { CoreDb } from '../storage/db.js';
 
 import { VaultBackendError } from '../vault/vault-backend.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
@@ -129,12 +128,6 @@ export interface RuntimeConfigCredentialBindingChange {
  * Runtime config file service construction input.
  */
 export interface RuntimeConfigFileServiceOptions {
-  /** Original native Server Audit owner; absent only in isolated file-service fixtures. */
-  coreDb?: CoreDb;
-  /** Original Audit writer supplied by the composition owner. */
-  onServerConfigUpdate?: (
-    event: ReturnType<typeof prepareServerAuditEvent>
-  ) => void | Promise<void>;
   /** Actual mutation actor, including a deterministic Core containment author. */
   actor?: ActorRef;
   /** Data root that owns DATA_ROOT/config. */
@@ -200,8 +193,6 @@ export class RuntimeConfigFileServiceError extends Error {
  * Service for safe runtime config file reads, writes, validation, and schema catalog access.
  */
 export class RuntimeConfigFileService {
-  private readonly coreDb: CoreDb | undefined;
-  private readonly onServerConfigUpdate: RuntimeConfigFileServiceOptions['onServerConfigUpdate'];
   private readonly actor: ActorRef;
   private readonly dataRoot: string;
   private readonly workspaceIds: string[];
@@ -230,8 +221,6 @@ export class RuntimeConfigFileService {
       );
     }
 
-    this.coreDb = options.coreDb;
-    this.onServerConfigUpdate = options.onServerConfigUpdate;
     this.actor = options.actor ?? { kind: 'user', id: options.userId };
     this.revokeProviderSecret = options.revokeProviderSecret;
     this.dataRoot = options.dataRoot;
@@ -411,26 +400,16 @@ export class RuntimeConfigFileService {
     );
     const changedKeys =
       spec.kind === 'server' ? changedServerConfigKeys(currentContent, input.content) : [];
-    if (changedKeys.length && this.coreDb && !this.onServerConfigUpdate) {
-      throw new RuntimeConfigFileServiceError(
-        'config_audit_unavailable',
-        'Configuration Audit is unavailable.',
-        503
-      );
-    }
     this.writeFileAtomically(spec, input.content);
-    if (changedKeys.length && this.coreDb) {
+    if (changedKeys.length) {
       try {
-        await this.onServerConfigUpdate!(
-          prepareServerAuditEvent({
-            coreDb: this.coreDb,
-            action: 'server.config.update',
-            actor: this.actor,
-            outcome: 'succeeded',
-            resource: 'config:server.jsonc',
-            summary: JSON.stringify({ changedKeys }),
-          })
-        );
+        await recordServerAuditEvent(this.dataRoot, {
+          action: 'server.config.update',
+          actor: this.actor,
+          outcome: 'succeeded',
+          resource: 'config:server.jsonc',
+          summary: JSON.stringify({ changedKeys }),
+        });
       } catch (cause) {
         throw new RuntimeConfigFileServiceError(
           'config_file_saved_audit_unknown',

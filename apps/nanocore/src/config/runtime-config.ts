@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { join, relative } from 'node:path';
 
 import type {
   RuntimeConfigChangeSchema,
@@ -56,17 +55,6 @@ import { loadProviderRegistryFromDataRoot } from '../providers/data-root.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
-import {
-  ControlStoreWorkerError,
-  getControlStoreWorkerClient,
-  type WorkspaceFrozenAdmission,
-} from '../storage/control-store-worker-client.js';
-import type { CoreDb } from '../storage/db.js';
-import {
-  type RuntimePolicyPublicationResult,
-  runtimePolicyIdentityForSnapshot,
-  sameRuntimePolicyIdentity,
-} from '../storage/runtime-policy-publication.js';
 import { loadAgentManifests } from './agents-loader.js';
 import { parseJsoncObject } from './jsonc.js';
 import { loadModelCatalog } from './model-catalog.js';
@@ -265,14 +253,6 @@ interface RuntimeConfigManagerOptions {
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
     | undefined;
-  /** Live capture-coverage sink updated on load and applied reload. */
-  captureCoverage?: {
-    setLiveCaptureCoverage(binding: CaptureCoverageBinding): void;
-    /** Uses only the installed configuration snapshot, including its original failed-reload behavior. */
-    setWorkspaceCaptureCoverageProjection?(
-      projection: (workspaceId: string) => WorkspaceConfig | undefined
-    ): void;
-  };
 }
 
 /**
@@ -332,8 +312,6 @@ export interface RuntimeConfigManager {
     previous: RuntimeConfigSnapshot,
     next: RuntimeConfigSnapshot
   ): RuntimeConfigReloadPlan;
-  /** Acknowledges this manager's actual installed Policy on the canonical native Core opening. */
-  bindNativePolicyPublication(coreDb: CoreDb): Promise<void>;
   /** Publishes a committed Workspace creation or name edit without activating other saved inputs. */
   publishWorkspaceConfiguration(workspaceId: string, name: string): Promise<void>;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
@@ -342,11 +320,12 @@ export interface RuntimeConfigManager {
     catalog: WorkspaceDataSourceCatalog,
     validate: () => void
   ): Promise<void>;
-  /** Validates and replaces only a restored target while its exact recovery freeze remains closed. */
-  reloadRecoveredWorkspace(
-    workspaceId: string,
-    freeze: WorkspaceFrozenAdmission
-  ): RuntimeConfigSnapshot | Promise<RuntimeConfigSnapshot>;
+  /**
+   * Installs the configuration of one restored Workspace and leaves every other scope as it is.
+   * `assertCurrent` belongs to the Workspace owner and throws when the restore no longer holds the
+   * Workspace; it runs immediately before the swap.
+   */
+  reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
   /** Plans the draft or saved candidate with the same checks and live supply predicates. */
   prepareReloadCandidate(
     dataRoot: string,
@@ -398,6 +377,19 @@ export function captureCoverageBindingFromOpenKitConfig(
   return resolveCaptureCoverageBinding(
     { scope: 'server', value: config.policy?.workDataCapture?.value ?? 'on' },
     workspace,
+    taskId
+  );
+}
+
+/** Reads the capture setting that a new Turn of this Workspace and Task gets from the loaded configuration. */
+export function captureCoverageOf(
+  snapshot: RuntimeConfigSnapshot,
+  workspaceId?: string,
+  taskId?: string | null
+): CaptureCoverageBinding {
+  return captureCoverageBindingFromOpenKitConfig(
+    snapshot.openKitConfig,
+    workspaceId ? findWorkspaceConfig(snapshot, workspaceId)?.config : undefined,
     taskId
   );
 }
@@ -638,9 +630,6 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
-  options.captureCoverage?.setWorkspaceCaptureCoverageProjection?.(
-    (workspaceId) => findWorkspaceConfig(current, workspaceId)?.config
-  );
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
@@ -654,20 +643,6 @@ export function createRuntimeConfigManager(
     | ((previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void)
     | undefined;
   let nanoHostTransportFenced = false;
-  /**
-   * Pushes the snapshot's capture pair onto the optional live store sink.
-   *
-   * @param snapshot Active or newly applied runtime snapshot.
-   */
-  const applyCaptureCoverage = (snapshot: RuntimeConfigSnapshot): void => {
-    options.captureCoverage?.setLiveCaptureCoverage(
-      captureCoverageBindingFromOpenKitConfig(snapshot.openKitConfig)
-    );
-  };
-  applyCaptureCoverage(current);
-
-  let publicationBinding: { db: CoreDb; publisherId: string } | undefined;
-  let installation: Promise<void> | undefined;
 
   /** Check the actual service inputs, not the temporary tree used for draft validation. */
   function validateServiceChanges(previous: OpenKitConfig, next: OpenKitConfig) {
@@ -754,119 +729,27 @@ export function createRuntimeConfigManager(
     return (await stageListenerTls())?.entry;
   }
 
-  /** One bounded handoff excludes competing installers; it does not queue configuration requests. */
+  /** Replaces the installed snapshot in one synchronous step; every later decision reads the new one. */
   function installSnapshot(
     next: RuntimeConfigSnapshot,
     validate: () => void = () => {},
     installed: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void = () => {},
     installTls?: () => void
-  ) {
-    if (installation) throw new Error('Runtime Policy publication is still pending.');
+  ): void {
+    validate();
+    if (next === current) return;
     const previous = current;
-    const assertCurrent = () => {
-      validate();
-      if (current !== previous)
-        throw new Error('Runtime configuration changed during publication.');
-    };
-    const install = () => {
-      assertCurrent();
-      if (next !== previous) {
-        installTls?.();
-        current = next;
-        installed(previous, next);
-        applyCaptureCoverage(current);
-      }
-    };
-    if (!publicationBinding) {
-      install();
-      return;
-    }
-    const { db, publisherId } = publicationBinding;
-    const client = getControlStoreWorkerClient();
-    const identity = runtimePolicyIdentityForSnapshot(next);
-    const submitPolicyPublication = async (
-      input: Parameters<typeof client.runtimePolicyPublication>[1]
-    ): Promise<RuntimePolicyPublicationResult> => {
-      return client.runtimePolicyPublication(db, input);
-    };
-    const handoff = (async () => {
-      const observed = await submitPolicyPublication({ kind: 'inspect' });
-      if (observed.publisherId !== null && observed.publisherId !== publisherId)
-        throw new Error('Native Policy publisher is unavailable.');
-      assertCurrent();
-      if (
-        observed.state === 'active' &&
-        observed.identity &&
-        sameRuntimePolicyIdentity(observed.identity, identity) &&
-        sameRuntimePolicyIdentity(runtimePolicyIdentityForSnapshot(previous), identity)
-      ) {
-        install();
-        return;
-      }
-      const transitionId = randomUUID();
-      const target = { openingId: observed.openingId, publisherId, transitionId };
-      await submitPolicyPublication({
-        kind: 'close',
-        ...target,
-        expectedTransitionId: observed.transitionId,
-      });
-      assertCurrent();
-      const confirmsActivation = (result: RuntimePolicyPublicationResult | null) =>
-        result?.state === 'active' &&
-        result.openingId === target.openingId &&
-        result.publisherId === target.publisherId &&
-        result.transitionId === target.transitionId &&
-        result.identity !== null &&
-        sameRuntimePolicyIdentity(result.identity, identity);
-      const activated = await submitPolicyPublication({
-        kind: 'activate',
-        ...target,
-        identity,
-      }).catch(async (error: unknown) => {
-        if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown') throw error;
-        // Inspect the exact handoff before changing Main after a lost reply. Never replay activate.
-        const inspected = await submitPolicyPublication({ kind: 'inspect' }).catch(() => null);
-        if (!confirmsActivation(inspected)) throw error;
-        return inspected;
-      });
-      if (!confirmsActivation(activated))
-        throw new Error('Native Policy activation could not be confirmed.');
-      // Old-snapshot effects with a changed Policy identity remain refused until Main publishes.
-      install();
-    })();
-    const pending = handoff.finally(() => {
-      if (installation === pending) installation = undefined;
-    });
-    installation = pending;
-    // App startup can bind synchronously; consumers still await this original readiness result.
-    void pending.catch(() => {});
-    return pending;
-  }
-
-  async function bindNativePolicyPublication(coreDb: CoreDb): Promise<void> {
-    if (!options.dataRoot || resolve(options.dataRoot) !== resolve(coreDb.dataRoot))
-      throw new Error('Native Policy publication requires the exact manager data root.');
-    if (publicationBinding && resolve(publicationBinding.db.dataRoot) !== resolve(coreDb.dataRoot))
-      throw new Error('Native Policy publication cannot change its data root.');
-    publicationBinding ??= { db: coreDb, publisherId: randomUUID() };
-    publicationBinding.db = coreDb;
-    if (installation) return installation;
-    await installSnapshot(current);
+    installTls?.();
+    current = next;
+    installed(previous, next);
   }
 
   return {
     current: () => current,
-    bindNativePolicyPublication,
     publishWorkspaceConfiguration: async (workspaceId, name) => {
       WorkspaceIdSchema.parse(workspaceId);
-      // Concurrent Workspace commands join the existing handoff before composing their own snapshot.
-      while (installation) await installation;
       const previous = findWorkspaceConfig(current, workspaceId);
-      if (previous?.config.workspace.name === name) {
-        // Refresh native publication for the active snapshot after an interrupted handoff.
-        await installSnapshot(current);
-        return;
-      }
+      if (previous?.config.workspace.name === name) return;
       const diagnostics: RuntimeConfigDiagnostic[] = [];
       const loaded =
         previous ??
@@ -877,7 +760,7 @@ export function createRuntimeConfigManager(
         ...loaded.config,
         workspace: { ...loaded.config.workspace, name },
       });
-      await installSnapshot(
+      installSnapshot(
         createRuntimeConfigSnapshot({
           ...current,
           dataRoot: requireDataRoot(options.dataRoot),
@@ -894,9 +777,8 @@ export function createRuntimeConfigManager(
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
-      while (installation) await installation;
       const dataRoot = requireDataRoot(options.dataRoot);
-      await installSnapshot(
+      installSnapshot(
         createRuntimeConfigSnapshot({
           ...current,
           dataRoot,
@@ -918,12 +800,9 @@ export function createRuntimeConfigManager(
       );
     },
     getDataRoot: () => options.dataRoot,
-    reloadRecoveredWorkspace: (workspaceId, freeze) => {
-      if (installation) throw new Error('Runtime Policy publication is still pending.');
+    reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
-      if (!getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, workspaceId, freeze))
-        throw new Error('Workspace recovery freeze is not current.');
       const diagnostics: RuntimeConfigDiagnostic[] = [];
       const configs = loadWorkspaceConfigs(dataRoot, diagnostics, workspaceId);
       if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
@@ -959,11 +838,8 @@ export function createRuntimeConfigManager(
           ...diagnostics,
         ],
       });
-      const ready = installSnapshot(next, () => {
-        if (!getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, workspaceId, freeze))
-          throw new Error('Workspace recovery freeze is not current.');
-      });
-      return ready instanceof Promise ? ready.then(() => current) : current;
+      installSnapshot(next, assertCurrent);
+      return current;
     },
     prepareReloadCandidate,
     checkListenerTlsCandidate,
@@ -1016,7 +892,6 @@ export function createRuntimeConfigManager(
       const run = (tls?: Awaited<ReturnType<typeof stageListenerTls>>) => {
         nextVersion = current.version + 1;
         try {
-          if (installation) throw new Error('Runtime Policy publication is still pending.');
           const previous = current;
           const { snapshot, plan } = prepareReloadCandidate(
             requireDataRoot(options.dataRoot),
@@ -1065,7 +940,7 @@ export function createRuntimeConfigManager(
             return respond('dry-run', plan, { previous, next: snapshot });
           }
 
-          const ready = installSnapshot(
+          installSnapshot(
             snapshot,
             () => {
               validateServiceChanges(previous.openKitConfig, snapshot.openKitConfig);
@@ -1088,20 +963,15 @@ export function createRuntimeConfigManager(
             },
             tls?.install
           );
-          const complete = () => {
-            lastReload = reloadSummary(
-              startedAt,
-              input,
-              snapshot.version - 1,
-              current.version,
-              'applied',
-              tls?.install
-                ? `${LISTENER_TLS_PLAN_PATH}: installed the new certificate chain.`
-                : null
-            );
-            return respond('applied', plan, { previous, next: current });
-          };
-          return ready instanceof Promise ? ready.then(complete, failed) : complete();
+          lastReload = reloadSummary(
+            startedAt,
+            input,
+            snapshot.version - 1,
+            current.version,
+            'applied',
+            tls?.install ? `${LISTENER_TLS_PLAN_PATH}: installed the new certificate chain.` : null
+          );
+          return respond('applied', plan, { previous, next: current });
         } catch (error) {
           return failed(error);
         }

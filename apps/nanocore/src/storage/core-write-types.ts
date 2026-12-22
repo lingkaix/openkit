@@ -200,7 +200,6 @@ export type CoreWriteOperationName =
   | 'repair-kernel'
   | 'resolved-agent-setup'
   | 'review'
-  | 'runtime-policy-publication'
   | 'runtime-target'
   | 'schema-application'
   | 'scoped-notebook-sql'

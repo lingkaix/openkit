@@ -1,13 +1,7 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
 import { describe, expect, it } from 'vitest';
 
 import { listServerAuditEvents } from '../audit-events.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { createStorageFixture } from '../test-support/storage-fixture.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,
@@ -15,17 +9,17 @@ import {
 } from './audit.js';
 import { runBootPhases } from './phases.js';
 
+const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
+
 describe('boot audit recorder', () => {
   it('records the boot start and known migration ids in the server database', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-start-audit-'));
-    const coreDb = openCoreDb(dataRoot);
+    const fixture = createStorageFixture([OWNER]);
+    const { dataRoot } = fixture;
 
     try {
-      applyMigrations(coreDb);
-
       await recordBootStartAuditEvent({
         bootId: 'boot_start_test',
-        coreDb,
+        dataRoot,
         layoutVersion: 1,
         lockAcquisition: {
           lockPath: '/tmp/openkit/server/runtime/nanocore.lock',
@@ -56,7 +50,7 @@ describe('boot audit recorder', () => {
         now: new Date('2026-07-05T00:00:00.000Z'),
       });
 
-      expect(listServerAuditEvents(coreDb)).toEqual([
+      expect(await listServerAuditEvents(dataRoot, { kind: 'core' })).toEqual([
         expect.objectContaining({
           createdAt: '2026-07-05T00:00:00.000Z',
           kernelEvidence: {
@@ -84,18 +78,15 @@ describe('boot audit recorder', () => {
         }),
       ]);
     } finally {
-      await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
+      await fixture.close();
     }
   });
 
   it('records the boot outcome and phase outcomes in the server database', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-audit-'));
-    const coreDb = openCoreDb(dataRoot);
+    const fixture = createStorageFixture([OWNER]);
+    const { dataRoot } = fixture;
 
     try {
-      applyMigrations(coreDb);
-
       const result = await runBootPhases({
         bootId: 'boot_audit_test',
         phases: [
@@ -122,12 +113,12 @@ describe('boot audit recorder', () => {
       });
 
       await recordBootAuditEvent({
-        coreDb,
+        dataRoot,
         result,
         now: new Date('2026-07-05T00:00:00.000Z'),
       });
 
-      expect(listServerAuditEvents(coreDb)).toEqual([
+      expect(await listServerAuditEvents(dataRoot, { kind: 'core' })).toEqual([
         expect.objectContaining({
           createdAt: '2026-07-05T00:00:00.000Z',
           kernelEvidence: expect.objectContaining({
@@ -170,28 +161,25 @@ describe('boot audit recorder', () => {
         }),
       ]);
     } finally {
-      await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
+      await fixture.close();
     }
   });
 
   it('records an orderly shutdown audit event in the server database', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-shutdown-audit-'));
-    const coreDb = openCoreDb(dataRoot);
+    const fixture = createStorageFixture([OWNER]);
+    const { dataRoot } = fixture;
 
     try {
-      applyMigrations(coreDb);
-
       await recordShutdownAuditEvent({
         bootId: 'boot_shutdown_test',
-        coreDb,
+        dataRoot,
         deadlineForcedExit: false,
         reason: 'SIGTERM',
         stepsCompleted: ['http-server.close', 'data-root-lock.release'],
         now: new Date('2026-07-05T00:00:01.000Z'),
       });
 
-      expect(listServerAuditEvents(coreDb)).toEqual([
+      expect(await listServerAuditEvents(dataRoot, { kind: 'core' })).toEqual([
         expect.objectContaining({
           createdAt: '2026-07-05T00:00:01.000Z',
           kernelEvidence: {
@@ -212,8 +200,7 @@ describe('boot audit recorder', () => {
         }),
       ]);
     } finally {
-      await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
+      await fixture.close();
     }
   });
 });

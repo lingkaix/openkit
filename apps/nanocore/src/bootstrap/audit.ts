@@ -1,15 +1,13 @@
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { deriveEntityId, KernelAuditEvidenceSchema } from '@openkit/protocol';
-import { prepareAuditEvent } from '../audit-events.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreDb } from '../storage/db.js';
+import { type AuditEventInput, recordServerAuditEvent } from '../audit-events.js';
 import type { DataRootLockAcquisition } from './lock.js';
 import type { BootPhaseRunResult } from './phases.js';
 
 /** Input for recording one boot start audit event. */
 export interface RecordBootStartAuditEventInput {
-  /** Server-scope database that owns boot audit rows. */
-  coreDb: CoreDb;
+  /** Data root whose Core database owns the audit rows. */
+  dataRoot: string;
   /** Boot id for the process being started. */
   bootId: string;
   /** DATA_ROOT layout version accepted by this boot. */
@@ -28,8 +26,8 @@ export interface RecordBootStartAuditEventInput {
 
 /** Input for recording one boot audit event. */
 export interface RecordBootAuditEventInput {
-  /** Server-scope database that owns boot audit rows. */
-  coreDb: CoreDb;
+  /** Data root whose Core database owns the audit rows. */
+  dataRoot: string;
   /** Boot phase run result to record. */
   result: BootPhaseRunResult;
   /** Event creation time. */
@@ -38,8 +36,8 @@ export interface RecordBootAuditEventInput {
 
 /** Input for recording one shutdown audit event. */
 export interface RecordShutdownAuditEventInput {
-  /** Server-scope database that owns shutdown audit rows. */
-  coreDb: CoreDb;
+  /** Data root whose Core database owns the audit rows. */
+  dataRoot: string;
   /** Boot id for the process being shut down. */
   bootId: string;
   /** Shutdown reason or signal. */
@@ -54,7 +52,7 @@ export interface RecordShutdownAuditEventInput {
 
 type BootReason = BootReadinessSnapshot['subsystems']['config']['reasons'][number];
 type BootStartEvidence = Extract<
-  NonNullable<Parameters<typeof prepareAuditEvent>[0]['kernelEvidence']>,
+  NonNullable<AuditEventInput['kernelEvidence']>,
   { kind: 'boot.start' }
 >;
 
@@ -105,22 +103,19 @@ export async function recordBootStartAuditEvent(
       return { scope: event.scope, reason: event.reason };
     }),
   });
-  await getControlStoreWorkerClient().coreBootAudit(
-    input.coreDb,
-    prepareAuditEvent({
-      action: 'boot.start',
-      auditEventId: deriveEntityId('aud', [input.bootId, 'start']),
-      category: 'system',
-      workspaceId: null,
-      outcome: 'succeeded',
-      resource: `server:boot:${input.bootId}`,
-      severity: 'info',
-      summary: 'NanoCore boot started.',
-      now,
-      occurredAt: now,
-      kernelEvidence,
-    })
-  );
+  await recordServerAuditEvent(input.dataRoot, {
+    action: 'boot.start',
+    auditEventId: deriveEntityId('aud', [input.bootId, 'start']),
+    category: 'system',
+    workspaceId: null,
+    outcome: 'succeeded',
+    resource: `server:boot:${input.bootId}`,
+    severity: 'info',
+    summary: 'NanoCore boot started.',
+    now,
+    occurredAt: now,
+    kernelEvidence,
+  });
 }
 
 /** Records the original ordered phase and readiness facts under the boot outcome's Audit ID. */
@@ -150,27 +145,24 @@ export async function recordBootAuditEvent(input: RecordBootAuditEventInput): Pr
       ),
     })),
   });
-  await getControlStoreWorkerClient().coreBootAudit(
-    input.coreDb,
-    prepareAuditEvent({
-      action: 'boot.outcome',
-      auditEventId: deriveEntityId('aud', [readiness.bootId, 'outcome']),
-      category: 'system',
-      workspaceId: null,
-      errorCode: failed ? 'boot_failed' : degraded ? 'boot_degraded' : null,
-      outcome: failed ? 'failed' : 'succeeded',
-      resource: `server:boot:${readiness.bootId}`,
-      severity: failed ? 'error' : degraded ? 'warning' : 'info',
-      summary: failed
-        ? 'NanoCore boot failed.'
-        : degraded
-          ? 'NanoCore boot completed with degraded readiness.'
-          : 'NanoCore boot completed.',
-      now,
-      occurredAt: now,
-      kernelEvidence,
-    })
-  );
+  await recordServerAuditEvent(input.dataRoot, {
+    action: 'boot.outcome',
+    auditEventId: deriveEntityId('aud', [readiness.bootId, 'outcome']),
+    category: 'system',
+    workspaceId: null,
+    errorCode: failed ? 'boot_failed' : degraded ? 'boot_degraded' : null,
+    outcome: failed ? 'failed' : 'succeeded',
+    resource: `server:boot:${readiness.bootId}`,
+    severity: failed ? 'error' : degraded ? 'warning' : 'info',
+    summary: failed
+      ? 'NanoCore boot failed.'
+      : degraded
+        ? 'NanoCore boot completed with degraded readiness.'
+        : 'NanoCore boot completed.',
+    now,
+    occurredAt: now,
+    kernelEvidence,
+  });
 }
 
 /** Records ordered shutdown completion in Core Audit under the original boot ID. */
@@ -178,29 +170,26 @@ export async function recordShutdownAuditEvent(
   input: RecordShutdownAuditEventInput
 ): Promise<void> {
   const now = input.now ?? new Date();
-  await getControlStoreWorkerClient().coreBootAudit(
-    input.coreDb,
-    prepareAuditEvent({
-      action: 'boot.shutdown',
-      auditEventId: deriveEntityId('aud', [input.bootId, 'shutdown']),
-      category: 'system',
-      workspaceId: null,
-      errorCode: input.deadlineForcedExit ? 'shutdown_deadline_forced_exit' : null,
-      outcome: input.deadlineForcedExit ? 'failed' : 'succeeded',
-      resource: `server:boot:${input.bootId}`,
-      severity: input.deadlineForcedExit ? 'error' : 'info',
-      summary: input.deadlineForcedExit
-        ? 'NanoCore shutdown deadline forced exit.'
-        : 'NanoCore shutdown completed.',
-      now,
-      occurredAt: now,
-      kernelEvidence: {
-        kind: 'boot.shutdown',
-        bootId: input.bootId,
-        reason: input.reason,
-        stepsCompleted: input.stepsCompleted,
-        deadlineForcedExit: input.deadlineForcedExit,
-      },
-    })
-  );
+  await recordServerAuditEvent(input.dataRoot, {
+    action: 'boot.shutdown',
+    auditEventId: deriveEntityId('aud', [input.bootId, 'shutdown']),
+    category: 'system',
+    workspaceId: null,
+    errorCode: input.deadlineForcedExit ? 'shutdown_deadline_forced_exit' : null,
+    outcome: input.deadlineForcedExit ? 'failed' : 'succeeded',
+    resource: `server:boot:${input.bootId}`,
+    severity: input.deadlineForcedExit ? 'error' : 'info',
+    summary: input.deadlineForcedExit
+      ? 'NanoCore shutdown deadline forced exit.'
+      : 'NanoCore shutdown completed.',
+    now,
+    occurredAt: now,
+    kernelEvidence: {
+      kind: 'boot.shutdown',
+      bootId: input.bootId,
+      reason: input.reason,
+      stepsCompleted: input.stepsCompleted,
+      deadlineForcedExit: input.deadlineForcedExit,
+    },
+  });
 }

@@ -1011,7 +1011,6 @@
         "apps/nanocore/src/lib/conversation-write-policy.ts",
         "apps/nanocore/src/policy/**",
         "apps/nanocore/src/runtime/public-network-grants.ts",
-        "apps/nanocore/src/storage/runtime-policy-publication.ts",
         "apps/nanocore/src/storage/schema/permission-decisions.ts",
         "packages/policy-kernel/**",
         "apps/nanocore/src/storage-operations/policy.ts"
@@ -1043,16 +1042,6 @@
           "id": "P05",
           "path": "apps/nanocore/src/auth/policy-port.ts",
           "exports": ["PolicyPort", "evaluateThreadVisibility", "readThreadPolicyFacts"]
-        },
-        {
-          "id": "P95",
-          "path": "apps/nanocore/src/storage/runtime-policy-publication.ts",
-          "exports": [
-            "RuntimePolicyPublicationInput",
-            "RuntimePolicyPublicationResult",
-            "RuntimePolicyPublicationResultSchema",
-            "applyRuntimePolicyPublicationWithDecision"
-          ]
         },
         {
           "id": "P110",
@@ -2870,6 +2859,7 @@
         "apps/nanocore/src/openapi-validation.ts",
         "apps/nanocore/src/openapi.ts",
         "apps/nanocore/src/openkit-operator.ts",
+        "apps/nanocore/src/composition/**",
         "apps/nanocore/src/operation-composition.ts",
         "apps/nanocore/src/operation-contract.ts",
         "apps/nanocore/src/operation-error-core.ts",
@@ -3466,12 +3456,6 @@
       "to": "Identity",
       "importers": ["apps/nanocore/src/storage/core-write-c2a-read-worker.ts"],
       "targets": ["apps/nanocore/src/auth/workspace-membership-native.ts"]
-    },
-    {
-      "from": "Database",
-      "to": "Policy",
-      "importers": ["apps/nanocore/src/storage/core-write-lifecycle.ts"],
-      "targets": ["apps/nanocore/src/storage/runtime-policy-publication.ts"]
     },
     {
       "from": "Database",

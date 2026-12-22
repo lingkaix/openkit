@@ -3,19 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { replaceWorkspaceEffectiveMcpCatalog } from '../catalog/resource-catalog.js';
-import { FsStore } from '../lib/store.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
-import { createDemoStore } from '../test-support/demo-store.js';
 import {
   captureCoverageBindingFromOpenKitConfig,
+  captureCoverageOf,
   createRuntimeConfigManager,
   diffRuntimeConfig,
   loadRuntimeConfig,
@@ -341,7 +336,6 @@ describe('runtime config loading and reload planning', () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     const sibling = 'ws_00000000-0000-7000-8000-000000000002';
-    const store = await createDemoStore({ dataRoot });
     writeConfiguredServer(dataRoot, 'openai/gpt-5.1');
     writeGatewayConfig(dataRoot);
     writeInternalRoleProfiles(dataRoot);
@@ -356,7 +350,7 @@ describe('runtime config loading and reload planning', () => {
       writeWorkspaceDataSources(dataRoot, workspaceId, '{"schemaVersion":1,"sources":[]}');
       writeWorkspaceMcpServers(dataRoot, workspaceId, '{"schemaVersion":1,"servers":[]}');
     }
-    const manager = createRuntimeConfigManager({ dataRoot, captureCoverage: store });
+    const manager = createRuntimeConfigManager({ dataRoot });
     writeConfiguredServer(
       dataRoot,
       'openai/gpt-5.2',
@@ -368,7 +362,6 @@ describe('runtime config loading and reload planning', () => {
     );
     const before = manager.current();
     const status = manager.status();
-    const capture = store.getLiveCaptureCoverage();
     writeWorkspaceConfig(dataRoot, target, '{"schemaVersion":1,"workspace":{"name":"Restored"}}');
     writeWorkspaceDataSources(
       dataRoot,
@@ -413,14 +406,8 @@ describe('runtime config loading and reload planning', () => {
     writeServerConfig(dataRoot, '{ invalid unrelated Server');
     writeWorkspaceConfig(dataRoot, sibling, '{ invalid unrelated Workspace');
     writeFileSync(join(dataRoot, 'config', 'agents', 'runtime.agent.jsonc'), '{ invalid Agent');
-    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
-      dataRoot,
-      target,
-      () => []
-    );
-    if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     refuseScope(dataRoot, { scope: 'workspace', id: target, check: 'recovery' });
-    const after = manager.reloadRecoveredWorkspace(target, frozen);
+    const after = manager.reloadRecoveredWorkspace(target, () => {});
     expect(manager.current()).toBe(after);
     expect(after.version).toBe(before.version + 1);
     expect(after.contentHash).not.toBe(before.contentHash);
@@ -460,17 +447,7 @@ describe('runtime config loading and reload planning', () => {
     expect(manager.status().pendingRestart).toEqual(status.pendingRestart);
     expect(manager.status().lastReload).toEqual(status.lastReload);
     expect(manager.status().lastFailedReload).toEqual(status.lastFailedReload);
-    expect(store.getLiveCaptureCoverage()).toEqual(capture);
-    expect(getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, target, frozen)).toBe(true);
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        dataRoot,
-        target,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
     expect(isScopeAdmitted(dataRoot, 'workspace', target)).toBe(false);
-    frozen.release();
   });
 
   it('retains the exact loaded snapshot when recovered Workspace input is invalid or required input is missing', async () => {
@@ -481,12 +458,6 @@ describe('runtime config loading and reload planning', () => {
     writeWorkspaceMcpServers(dataRoot, target, '{"schemaVersion":1,"servers":[]}');
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
-      dataRoot,
-      target,
-      () => []
-    );
-    if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     for (const relativePath of [
       'config/workspace.jsonc',
       'config/data-sources.jsonc',
@@ -495,17 +466,16 @@ describe('runtime config loading and reload planning', () => {
       const path = join(dataRoot, 'workspaces', target, relativePath);
       const bytes = readFileSync(path);
       writeFileSync(path, '{ invalid recovered input');
-      expect(() => manager.reloadRecoveredWorkspace(target, frozen)).toThrow();
+      expect(() => manager.reloadRecoveredWorkspace(target, () => {})).toThrow();
       expect(manager.current()).toBe(before);
       writeFileSync(path, bytes);
     }
     rmSync(join(dataRoot, 'workspaces', target, 'config', 'workspace.jsonc'));
-    expect(() => manager.reloadRecoveredWorkspace(target, frozen)).toThrow();
+    expect(() => manager.reloadRecoveredWorkspace(target, () => {})).toThrow();
     expect(manager.current()).toBe(before);
-    frozen.release();
   });
 
-  it('removes absent optional target entries only and rejects foreign or stale recovery freezes', async () => {
+  it('removes absent optional target entries only and keeps the loaded snapshot when the caller no longer holds the Workspace', async () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     const sibling = 'ws_00000000-0000-7000-8000-000000000002';
@@ -520,32 +490,20 @@ describe('runtime config loading and reload planning', () => {
     }
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
-      dataRoot,
-      target,
-      () => []
-    );
-    const foreign = await getControlStoreWorkerClient().tryFreezeWorkspace(
-      join(dataRoot, 'foreign-native-scope'),
-      target,
-      () => []
-    );
-    if (frozen.status !== 'frozen' || foreign.status !== 'frozen')
-      throw new Error('Expected exact freezes.');
-    expect(() => manager.reloadRecoveredWorkspace(target, foreign)).toThrow();
-    expect(() => manager.reloadRecoveredWorkspace(sibling, frozen)).toThrow();
+    const lost = () => {
+      throw new Error('The Workspace hold is gone.');
+    };
+    expect(() => manager.reloadRecoveredWorkspace(target, lost)).toThrow('hold is gone');
     expect(manager.current()).toBe(before);
     rmSync(join(dataRoot, 'workspaces', target, 'config', 'data-sources.jsonc'));
     rmSync(join(dataRoot, 'workspaces', target, 'catalog', 'catalog.json'));
-    const after = manager.reloadRecoveredWorkspace(target, frozen);
+    const after = manager.reloadRecoveredWorkspace(target, () => {});
     for (const key of ['workspaceDataSourceCatalogs', 'workspaceMcpServerCatalogs'] as const) {
       expect(after[key].map((entry) => entry.workspaceId)).toEqual([sibling]);
       expect(after[key][0]).toBe(before[key].find((entry) => entry.workspaceId === sibling));
     }
-    frozen.release();
-    expect(() => manager.reloadRecoveredWorkspace(target, frozen)).toThrow();
+    expect(() => manager.reloadRecoveredWorkspace(target, lost)).toThrow('hold is gone');
     expect(manager.current()).toBe(after);
-    foreign.release();
   });
 
   it('reloads fresh shipped templates without credentials with exactly the authored tiers and routes', async () => {
@@ -1487,16 +1445,6 @@ describe('runtime config loading and reload planning', () => {
         secretRef: 'env:OPENKIT_TEST_PROVIDER_A',
       };
       writeFileSync(providerPath, JSON.stringify(originalProvider));
-      const store = await createDemoStore({ dataRoot });
-      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-      const thread = await store.createThread(workspaceId, 'Turn during Gateway reload');
-      const running = structuredClone(
-        await store.createTurn(workspaceId, thread.id, 'Keep the admitted Turn', {
-          kind: 'user',
-          id: 'usr_00000000-0000-7000-8000-000000000001',
-        })
-      );
-      expect(running.status).toBe('running');
       const manager = createRuntimeConfigManager({
         dataRoot,
         providerCredentialConfigured: () => false,
@@ -1504,7 +1452,7 @@ describe('runtime config loading and reload planning', () => {
       const files = new RuntimeConfigFileService({
         dataRoot,
         userId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceIds: store.listWorkspaces().map((workspace) => workspace.id),
+        workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: manager.status,
       });
@@ -1604,9 +1552,7 @@ describe('runtime config loading and reload planning', () => {
         })
       ).rejects.toMatchObject({ code: 'config_revision_conflict' });
       expect(manager.current()).toBe(held);
-      expect(store.getTurnById(running.id)).toEqual(running);
     } finally {
-      await shutdownControlStoreWorkerClient();
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
@@ -1739,77 +1685,6 @@ describe('runtime config loading and reload planning', () => {
     expect(snapshot.providerRegistry.get('xai')?.models).toEqual(['grok-4.7']);
     expect(snapshot.providerRegistry.get('google')?.models).toEqual(['gemini-3.8-flash']);
   });
-
-  it('applies server.jsonc workDataCapture to later Turns without interrupting a running Turn', async () => {
-    const dataRoot = createDataRoot();
-    writeConfiguredServer(
-      dataRoot,
-      'openai/gpt-5.1',
-      ', "policy": { "workDataCapture": { "value": "off" } }'
-    );
-    const store = await createDemoStore({ dataRoot });
-    const manager = createRuntimeConfigManager({ captureCoverage: store, dataRoot });
-    const thread = await store.createThread(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'Capture reload'
-    );
-    const running = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      thread.id,
-      'Keep historical pair',
-      {
-        kind: 'user',
-        id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
-    );
-    const admittedRunning = structuredClone(running);
-    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
-      scope: 'server',
-      value: 'off',
-    });
-    expect(captureCoverageBindingFromOpenKitConfig(manager.current().openKitConfig)).toEqual({
-      scope: 'server',
-      value: 'off',
-    });
-
-    writeConfiguredServer(
-      dataRoot,
-      'openai/gpt-5.1',
-      ', "policy": { "workDataCapture": { "value": "on" } }'
-    );
-    const reloaded = await manager.reload({ dryRun: false, mode: 'safe' });
-    expect(reloaded.status).toBe('applied');
-    expect(reloaded.plan.applied).toEqual([
-      expect.objectContaining({ path: 'policy.workDataCapture', action: 'applied' }),
-    ]);
-    expect(reloaded.plan.requiresRestart).toEqual([]);
-    expect(store.getTurnById(running.id)).toEqual(admittedRunning);
-    expect(store.getTurnById(running.id).status).toBe('running');
-    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
-      scope: 'server',
-      value: 'off',
-    });
-
-    const nextThread = await store.createThread(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'Capture after reload'
-    );
-    const next = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      nextThread.id,
-      'Next turn sees on',
-      {
-        kind: 'user',
-        id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
-    );
-    expect(await store.getTurnCaptureCoverage(next.id)).toEqual({ scope: 'server', value: 'on' });
-    expect(store.getTurnById(running.id)).toEqual(admittedRunning);
-    expect(await store.getTurnCaptureCoverage(running.id)).toEqual({
-      scope: 'server',
-      value: 'off',
-    });
-  });
 });
 
 it('reload warns by route name when its required API key is missing', async () => {
@@ -1831,19 +1706,12 @@ it('reload warns by route name when its required API key is missing', async () =
 });
 
 // RET §Native Transcripts And Runtime Logs: the operator can adjust the combined limit.
-it('RET-2 reload selects a checked log bound without changing a running Turn capture binding', async () => {
+it('RET-2 reload selects a checked log bound', async () => {
   const dataRoot = createDataRoot();
   try {
     writeConfiguredServer(dataRoot, 'openai/gpt-5.1', ', "policy": { "workDataCapture": {} }');
-    const store = await createDemoStore({ dataRoot });
-    const manager = createRuntimeConfigManager({ dataRoot, captureCoverage: store });
+    const manager = createRuntimeConfigManager({ dataRoot });
     const prior = manager.current();
-    const turn = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Native log policy',
-      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' }
-    );
     writeConfiguredServer(
       dataRoot,
       'openai/gpt-5.1',
@@ -1858,7 +1726,6 @@ it('RET-2 reload selects a checked log bound without changing a running Turn cap
       value: 'on',
       nativeLogMaxBytes: 16_777_216,
     });
-    expect(await store.getTurnCaptureCoverage(turn.id)).toEqual({ scope: 'server', value: 'on' });
     const accepted = manager.current();
     writeConfiguredServer(
       dataRoot,
@@ -1868,14 +1735,8 @@ it('RET-2 reload selects a checked log bound without changing a running Turn cap
     expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).not.toBe('applied');
     expect(manager.current()).toBe(accepted);
   } finally {
-    await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { recursive: true, force: true });
   }
-});
-
-// Drain and stop the native fixture owner before the next test can remove or reuse its roots.
-afterEach(async () => {
-  await shutdownControlStoreWorkerClient();
 });
 
 describe('Capture Coverage scope resolution (#732)', () => {
@@ -1915,58 +1776,32 @@ describe('Capture Coverage scope resolution (#732)', () => {
   });
 });
 
-it('snapshots Workspace and Task capture overrides at native admission and preserves them on reload/restart (#732)', async () => {
+it('reads the capture setting from the loaded snapshot, so only a reload changes it (#732)', async () => {
   const dataRoot = createDataRoot();
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  const threadId = 'th_00000000-0000-7000-8000-000000000001';
-  const actor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
-  try {
-    writeConfiguredServer(dataRoot, 'openai/gpt-5.1');
-    const store = await createDemoStore({ dataRoot });
-    const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-    const config = JSON.parse(readFileSync(path, 'utf8'));
-    const taskThread = await store.createThread(
+  const writeCapture = (value: 'on' | 'off'): void =>
+    writeWorkspaceConfig(
+      dataRoot,
       workspaceId,
-      'Scoped Task',
-      undefined,
-      'conversation',
-      { visibility: 'workspace', threadSource: 'worker' }
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: {
+          name: 'Coverage',
+          policy: { workDataCapture: { value, tasks: { taskA: { value: 'on' } } } },
+        },
+      })
     );
-    config.workspace.policy = {
-      workDataCapture: { value: 'off', tasks: { [taskThread.id]: { value: 'on' } } },
-    };
-    writeFileSync(path, JSON.stringify(config));
-    const manager = createRuntimeConfigManager({ dataRoot, captureCoverage: store });
-    const first = await store.createTurn(workspaceId, threadId, 'Workspace override', actor);
-    expect(await store.getTurnCaptureCoverage(first.id)).toEqual({
-      scope: 'workspace',
-      value: 'off',
-    });
-    await store.completeTurn(first.id, {
-      status: 'completed',
-      completedAt: new Date().toISOString(),
-    });
-    const task = await store.createTurn(workspaceId, taskThread.id, 'Task override', actor);
-    expect(await store.getTurnCaptureCoverage(task.id)).toEqual({ scope: 'task', value: 'on' });
-    config.workspace.policy.workDataCapture.value = 'on';
-    writeFileSync(path, JSON.stringify(config));
-    expect(store.getLiveCaptureCoverage(workspaceId)).toEqual({ scope: 'workspace', value: 'off' });
-    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
-    expect(store.getLiveCaptureCoverage(workspaceId)).toEqual({ scope: 'workspace', value: 'on' });
-    expect(await store.getTurnCaptureCoverage(first.id)).toEqual({
-      scope: 'workspace',
-      value: 'off',
-    });
-    expect(await new FsStore({ dataRoot }).getTurnCaptureCoverage(first.id)).toEqual({
-      scope: 'workspace',
-      value: 'off',
-    });
-    expect(await new FsStore({ dataRoot }).getTurnCaptureCoverage(task.id)).toEqual({
-      scope: 'task',
-      value: 'on',
-    });
-  } finally {
-    await shutdownControlStoreWorkerClient();
-    rmSync(dataRoot, { recursive: true, force: true });
-  }
+  writeConfiguredServer(dataRoot, 'openai/gpt-5.1');
+  writeCapture('off');
+  const manager = createRuntimeConfigManager({ dataRoot });
+  const read = (...scope: [string?, string?]) => captureCoverageOf(manager.current(), ...scope);
+
+  expect(read()).toEqual({ scope: 'server', value: 'on' });
+  expect(read(workspaceId)).toEqual({ scope: 'workspace', value: 'off' });
+  expect(read(workspaceId, 'taskA')).toEqual({ scope: 'task', value: 'on' });
+
+  writeCapture('on');
+  expect(read(workspaceId)).toEqual({ scope: 'workspace', value: 'off' });
+  expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
+  expect(read(workspaceId)).toEqual({ scope: 'workspace', value: 'on' });
 });
