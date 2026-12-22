@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { attentionStorage } from '../notifications/attention.js';
-import { answerGate, createGate, readGateLineage, watchPendingRequests } from '../runtime/gate.js';
+import {
+  answerGate,
+  createGate,
+  gateDecisionRecorded,
+  readGateLineage,
+  watchPendingRequests,
+} from '../runtime/gate.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
@@ -168,6 +174,29 @@ it('A-IDN-13: revocation after admission fences the Gate write and a previously 
   expect((await answerGate(dataRoot, workspace, valid)).replayed).toBe(true);
   await revoke(valid.channelProof.revision);
   await expect(answerGate(dataRoot, workspace, valid)).rejects.toMatchObject({ code: 'forbidden' });
+
+  // A-PRT-109: the committed Gate remains resolved, but an expired decision receipt proves no acknowledgement.
+  const recorded = () =>
+    gateDecisionRecorded(dataRoot, workspace, {
+      workspaceId,
+      threadId,
+      turnId: raisingTurnId,
+      requestId,
+      commandId: command.requestId,
+      operation: 'question.answer',
+      caller: { actorId: userId, actorAuthority },
+    });
+  expect(await recorded()).toBe(true);
+  const expiresAt = Date.now() - 1000;
+  const changed = fixture.workspace
+    .prepare('UPDATE idempotency_requests SET created_at=?,expires_at=? WHERE request_id=?')
+    .run(
+      new Date(expiresAt - 7 * 86400000).toISOString(),
+      new Date(expiresAt).toISOString(),
+      command.requestId
+    );
+  expect(changed.changes).toBe(1);
+  expect(await recorded()).toBe(false);
 });
 
 async function pair() {
