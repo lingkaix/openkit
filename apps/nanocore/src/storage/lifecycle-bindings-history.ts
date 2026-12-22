@@ -2,9 +2,12 @@ import { type CoreObjectName, type LifecycleEdgeId, LifecycleGateError } from '@
 import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
+  type EdgeGuard,
+  type EdgeGuardInput,
   parseJsonObject,
   requireNonEmptyId,
   requirePlainJsonObject,
+  startStateOnly,
 } from './lifecycle-binding.js';
 
 /** Canonical stored `pending_requests` row loaded privately by the runner. */
@@ -523,6 +526,107 @@ function encodeItemRowJson(input: {
   };
 }
 
+function hasOpenItem(tx: StorageReadTx, turnId: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM control_product_entries
+       WHERE kind = 'item' AND turn_id = ? AND is_current = 1
+         AND json_extract(content_json, '$.status') IN (${[...OPEN_ITEM_STATUSES].map((status) => `'${status}'`).join(', ')})
+       LIMIT 1`,
+      turnId
+    ) !== undefined
+  );
+}
+
+function hasPendingGate(tx: StorageReadTx, turnId: string, requestId?: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM pending_requests
+       WHERE raising_turn_id = ? AND state = 'pending' AND request_id = coalesce(?, request_id)
+       LIMIT 1`,
+      turnId,
+      requestId ?? null
+    ) !== undefined
+  );
+}
+
+/** Whether a stored deadline has been reached. A deadline that is present but unreadable has. */
+function isPast(deadline: unknown, at: string): boolean {
+  return (
+    deadline !== undefined && deadline !== null && !(Date.parse(at) < Date.parse(String(deadline)))
+  );
+}
+
+/** An ending leaves nothing behind: no Item is still open and no request still waits for a person. */
+const turnWorkIsClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
+  hasOpenItem(tx, current.id)
+    ? 'no open Item in the Turn'
+    : isWorkspaceTurn(current) && hasPendingGate(tx, current.id)
+      ? 'no pending Gate of the Turn'
+      : null;
+
+/** A server Turn has no Gates, and its database has no table for them. */
+function isWorkspaceTurn(turn: StoredTurnRow): boolean {
+  const { owner } = JSON.parse(turn.record_json) as { owner?: { kind?: unknown } };
+  return owner?.kind !== 'server';
+}
+
+const turnHasTime = ({ current, at }: EdgeGuardInput<'Turn'>): string | null => {
+  const { deadlineAt } = JSON.parse(current.record_json) as { deadlineAt?: unknown };
+  return isPast(deadlineAt, at) ? 'time left before the deadline of the Turn' : null;
+};
+
+const turnMayStart: EdgeGuard<'Turn'> = (input) => {
+  const { queueDeadlineAt } = JSON.parse(input.current.record_json) as {
+    queueDeadlineAt?: unknown;
+  };
+  return isPast(queueDeadlineAt, input.at)
+    ? 'time left before the queue deadline of the Turn'
+    : turnHasTime(input);
+};
+
+/** A Turn waits only for a request that a person can still answer. */
+const turnMayWait: EdgeGuard<'Turn'> = (input) => {
+  const { tx, current, patch } = input;
+  const gateId = patch.record.waitingGateId;
+  return hasOpenItem(tx, current.id)
+    ? 'no open Item in the Turn'
+    : typeof gateId !== 'string' || !hasPendingGate(tx, current.id, gateId)
+      ? 'a pending Gate of the Turn to wait for'
+      : turnHasTime(input);
+};
+
+const turnMayContinue: EdgeGuard<'Turn'> = (input) => {
+  const { waitingGateId } = JSON.parse(input.current.record_json) as { waitingGateId?: unknown };
+  return typeof waitingGateId === 'string' &&
+    hasPendingGate(input.tx, input.current.id, waitingGateId)
+    ? 'an answer to the Gate that the Turn waits for'
+    : turnHasTime(input);
+};
+
+const gateMayBeApproved: EdgeGuard<'Gate'> = ({ tx, current, at }) => {
+  const { expiresAt } = JSON.parse(current.authorization_context_json ?? '{}') as {
+    expiresAt?: unknown;
+  };
+  if (isPast(expiresAt, at)) return 'time left before the Gate expires';
+  const parent = tx.get<{ status: string }>(
+    'SELECT status FROM control_turns WHERE id = ? AND thread_id = ?',
+    current.raising_turn_id,
+    current.thread_id
+  );
+  return parent && !TERMINAL_TURN_STATES.has(parent.status) ? null : 'a Turn that has not ended';
+};
+
+const itemMayComplete: EdgeGuard<'Item'> = ({ tx, current }) => {
+  const parent = tx.get<{ status: string }>(
+    'SELECT status FROM control_turns WHERE id = ?',
+    current.turn_id
+  );
+  return parent?.status === 'Running' || parent?.status === 'Cancelling'
+    ? null
+    : 'a Turn that is running or stopping';
+};
+
 export const GATE_BINDING: DeclarativeLifecycleBinding<'Gate'> = {
   object: 'Gate',
   table: 'pending_requests',
@@ -545,6 +649,7 @@ export const GATE_BINDING: DeclarativeLifecycleBinding<'Gate'> = {
   },
   decodeState: (row, edgeId) => decodeGateStateStrict(row, edgeId),
   decodeVersion: (row) => row.updated_at,
+  guards: { G_1: gateMayBeApproved, G_2: startStateOnly },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Pending') {
       throw new LifecycleGateError(
@@ -856,6 +961,21 @@ export const TURN_BINDING: DeclarativeLifecycleBinding<'Turn'> = {
   },
   decodeState: (row, edgeId) => decodeTurnStateStrict(row, edgeId),
   decodeVersion: (row) => row.revision,
+  guards: {
+    T1: turnMayStart,
+    T2: turnWorkIsClosed,
+    T3: turnWorkIsClosed,
+    T4: turnMayWait,
+    T5: turnMayContinue,
+    T6: turnWorkIsClosed,
+    T7: turnWorkIsClosed,
+    T9: turnWorkIsClosed,
+    T10: turnWorkIsClosed,
+    T11: turnWorkIsClosed,
+    T12: ({ tx, current }) =>
+      hasOpenItem(tx, current.id) ? null : 'an open Item whose effect has to be settled first',
+    T13: turnWorkIsClosed,
+  },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Queued') {
       throw new LifecycleGateError(
@@ -1100,6 +1220,7 @@ export const ITEM_BINDING: DeclarativeLifecycleBinding<'Item'> = {
   loadCurrent: (readTx, key, edgeId) => verifyItemCurrentConsistency(readTx, key.id, edgeId),
   decodeState: (row, edgeId) => decodeItemRowStrict(row, edgeId),
   decodeVersion: (row) => row.revision,
+  guards: { I1: itemMayComplete, I2: startStateOnly },
   buildCreateStatement: (readTx, key, initialState, data) => {
     if (initialState !== 'Open' && initialState !== 'Complete') {
       throw new LifecycleGateError(

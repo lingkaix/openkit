@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
@@ -84,6 +84,67 @@ function createNanoHostFixture(): { readonly dataRoot: string; readonly nhPath: 
   nh.close();
 
   return { dataRoot, nhPath };
+}
+
+/** Records that a Sandbox was asked to stop and that its Host reported it stopped. */
+function stopAllocatingSandbox(nhPath: string, sandboxRuntimeId: string, physicalEpoch: string) {
+  const ops = defineOwnerStorageOperations('Execution', {
+    stop: {
+      kind: 'write',
+      op: 'test.sandbox.stop',
+      families: ['nanohost'],
+      lifecycleObjects: ['Sandbox'],
+      effects: () => [{ object: 'Sandbox', subjectKey: { sandboxRuntimeId }, endsIn: ['Stopped'] }],
+      validateInput: (p: unknown) => p as Record<string, never>,
+      bindSubject: () => 'nanohost',
+      authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+      validateOutput: (v: unknown) => v as string,
+      answer: {
+        requested: () => sandboxRuntimeId,
+        key: (r: string) => r,
+        project: () => sandboxRuntimeId,
+      },
+      receipt: { mode: 'none' },
+      handler: (ctx): void => {
+        const at = '2026-12-22T01:02:30.000Z';
+        const common = {
+          object: 'Sandbox',
+          ownerModule: 'Execution',
+          subjectKey: { sandboxRuntimeId },
+          recordOriginalCommit: false,
+          committedAt: at,
+          decide: () => ({ authorized: true, patch: { updatedAt: at } }),
+        } as const;
+        runLifecycleTransition(ctx.tx, {
+          ...common,
+          edgeId: 'S2',
+          expectedVersion: 0,
+          originalKey: `sbx-s2:${sandboxRuntimeId}`,
+        });
+        runLifecycleTransition(ctx.tx, {
+          ...common,
+          edgeId: 'S12',
+          expectedVersion: 1,
+          originalKey: `sbx-s12:${sandboxRuntimeId}`,
+          evidence: { reports: 'stopped', physicalEpoch },
+        });
+      },
+    },
+  });
+  const db = new Database(nhPath);
+  try {
+    executeRegisteredStorageWrite(
+      createStorageOperationRegistry([ops]),
+      db,
+      'nanohost',
+      'nanohost',
+      undefined,
+      'test.sandbox.stop',
+      {}
+    );
+  } finally {
+    db.close();
+  }
 }
 
 describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & backend sessions', () => {
@@ -206,7 +267,8 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });
 
-    const released = await mutateWorkerStorageBindingOffMain(dataRoot, {
+    // The Volume keeps its Sandbox until that Sandbox is stopped and its own Host says so.
+    const release = {
       kind: 'release',
       storageRef: ref1,
       expectedRevision: 3,
@@ -215,7 +277,25 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       sandboxBindingRef: 'sbx_bind_1',
       createOriginPhysicalEpoch: epoch,
       now: '2026-12-22T01:03:00.000Z',
-    });
+    } as const;
+    await expect(mutateWorkerStorageBindingOffMain(dataRoot, release)).rejects.toThrow(
+      LifecycleGateError
+    );
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'mark-unknown',
+        storageRef: ref1,
+        expectedRevision: 3,
+        attachmentGeneration: 1,
+        sandboxBindingRef: 'sbx_bind_1',
+      })
+    ).rejects.toThrow(LifecycleGateError);
+    stopAllocatingSandbox(nhPath, sandboxId, epoch);
+    const { createOriginPhysicalEpoch: _epoch, ...withoutEpoch } = release;
+    await expect(mutateWorkerStorageBindingOffMain(dataRoot, withoutEpoch)).rejects.toThrow(
+      LifecycleGateError
+    );
+    const released = await mutateWorkerStorageBindingOffMain(dataRoot, release);
     expect(released.state).toBe('idle');
     expect(released.revision).toBe(4);
     expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_1')).toBeNull();
@@ -311,6 +391,21 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       deploymentId: 'dep_sbx',
       observedAt: '2026-12-22T01:00:00.000Z',
     });
+    const epoch = allocateEntityId('hepoch');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_sbx',
+      identityId: 'nh_sbx',
+      deploymentId: 'dep_sbx',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: 'b'.repeat(64),
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+    await shutdownAllCoreStorageClients();
 
     const workspaceId = allocateEntityId('ws');
     const sandboxId = allocateEntityId('sbxi');
@@ -359,7 +454,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
               authorized: true,
               data: {
                 runtimeTargetId: 'nh_sbx',
-                originPhysicalEpoch: allocateEntityId('hepoch'),
+                originPhysicalEpoch: epoch,
                 sandboxBindingRef: 'bind_1',
                 sandboxIntegrationBindingRef: 'int_bind_1',
                 sandboxCompatibilityKey: 'compat_1',
@@ -380,6 +475,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             subjectKey: { sandboxRuntimeId: sandboxId },
             expectedVersion: 0,
             originalKey: `sbx-s1:${sandboxId}`,
+            evidence: { reports: 'ready', physicalEpoch: epoch },
             recordOriginalCommit: false,
             decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:01:05.000Z' } }),
           });
@@ -530,6 +626,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             subjectKey: participantKey,
             expectedVersion: 2,
             originalKey: `part-j2:${participantId}`,
+            evidence: { reports: 'stopped', physicalEpoch: epoch },
             recordOriginalCommit: false,
             decide: () => ({
               authorized: true,
@@ -553,6 +650,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             subjectKey: { sandboxRuntimeId: sandboxId },
             expectedVersion: 4,
             originalKey: `sbx-s12:${sandboxId}`,
+            evidence: { reports: 'stopped', physicalEpoch: epoch },
             recordOriginalCommit: false,
             decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:03:02.000Z' } }),
           });

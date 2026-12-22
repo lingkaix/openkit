@@ -9,6 +9,7 @@ import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
+import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { runObjectFactWrite } from './storage/lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
@@ -382,7 +383,25 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // Walk W4 -> Archiving -> W5 -> Archived -> W6 -> Active -> W4 -> W9 -> Active -> W4 -> W5 -> W8 -> Deleted.
     const core = coreTarget(dataRoot);
     let rev = afterRace.kind === 'registry' ? afterRace.record!.registryRevision : 0;
-    const step = async (edgeId: 'W4' | 'W5' | 'W6' | 'W8' | 'W9', deleteAfter?: boolean) => {
+    const drained = {
+      kind: 'drained',
+      generation: 1,
+      unfinishedWork: 0,
+      unfinishedHosting: 0,
+      databaseClosed: true,
+    } as const;
+    const enough = {
+      W4: undefined,
+      W5: drained,
+      W6: { kind: 'readable', generation: 1 },
+      W8: { kind: 'closed', generation: 1 },
+      W9: { kind: 'readable', generation: 1 },
+    } as const;
+    const step = async (
+      edgeId: 'W4' | 'W5' | 'W6' | 'W8' | 'W9',
+      deleteAfter?: boolean,
+      evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]
+    ) => {
       const out = await client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
         caller: CORE_CALLER,
         transition: {
@@ -391,6 +410,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           expectedRegistryRevision: rev,
           ...(deleteAfter !== undefined ? { deleteAfter } : {}),
           originalKey: `ws-step:${created.id}:${edgeId}:${rev}`,
+          evidence,
         },
       });
       rev = out.value.registryRevision;
@@ -398,6 +418,16 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     };
 
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
+    // Archiving ends only on an examination of this database that found nothing unfinished.
+    for (const evidence of [
+      { kind: 'readable', generation: 1 },
+      { ...drained, generation: 2 },
+      { ...drained, unfinishedWork: 1 },
+      { ...drained, unfinishedHosting: 1 },
+      { ...drained, databaseClosed: false },
+    ] as const) {
+      await expect(step('W5', undefined, evidence)).rejects.toThrow(LifecycleGateError);
+    }
     expect((await step('W5')).lifecycleState).toBe('archived');
     expect((await step('W6')).lifecycleState).toBe('active');
     expect((await step('W4', true)).status).toBe('deleting');

@@ -1,5 +1,35 @@
 import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
-import { type DeclarativeLifecycleBinding, requireNonEmptyId } from './lifecycle-binding.js';
+import type { StorageReadTx } from './control-store.js';
+import {
+  type DeclarativeLifecycleBinding,
+  type EdgeGuard,
+  requireNonEmptyId,
+  ruleNotWritten,
+  startStateOnly,
+} from './lifecycle-binding.js';
+
+/**
+ * What the Host reported about one subject. The database records what Core decided, so only a report
+ * can say what is true on the machine.
+ *
+ * `physicalEpoch` names the running Host that reported. A report of another Epoch is about another
+ * machine state and refuses. It is null only where the operation does not carry one yet.
+ */
+export interface HostReport {
+  readonly reports: 'ready' | 'stopped' | 'detached' | 'lost' | 'erased';
+  readonly physicalEpoch: string | null;
+}
+
+/** Physical Epoch of a Host that is online, or null. */
+function onlineEpoch(tx: StorageReadTx, runtimeTargetId: string): string | null {
+  return (
+    tx.get<{ physical_epoch: string | null }>(
+      `SELECT physical_epoch FROM nanohost_runtime_targets
+       WHERE target_id = ? AND lifecycle_state = 'Online'`,
+      runtimeTargetId
+    )?.physical_epoch ?? null
+  );
+}
 
 // ===========================================================================
 // Volume (`worker_storage_bindings`)
@@ -176,6 +206,55 @@ function encodeVolumeSqlState(state: string, edgeId?: LifecycleEdgeId): VolumeSq
   }
 }
 
+const HOST_ONLINE = 'an online Host';
+
+/** A Volume keeps its writer until the Sandbox that holds it is recorded as stopped. */
+function heldBySandbox(tx: StorageReadTx, volume: StoredVolumeRow): boolean {
+  return (
+    volume.current_sandbox_binding_ref !== null &&
+    tx.get(
+      `SELECT 1 FROM sandbox_runtime_records
+       WHERE sandbox_binding_ref = ? AND lifecycle_state <> 'stopped' LIMIT 1`,
+      volume.current_sandbox_binding_ref
+    ) !== undefined
+  );
+}
+
+const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch }) =>
+  onlineEpoch(tx, current.runtime_target_id) === null
+    ? HOST_ONLINE
+    : heldBySandbox(tx, current)
+      ? 'no other Sandbox on the Volume'
+      : typeof patch.currentSandboxBindingRef === 'string'
+        ? null
+        : 'the Sandbox that takes the Volume';
+
+const volumeMayDetach: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
+  const epoch = onlineEpoch(tx, current.runtime_target_id);
+  if (epoch === null) return HOST_ONLINE;
+  if (heldBySandbox(tx, current)) return 'the attached Sandbox to be stopped';
+  return evidence?.reports === 'detached' && evidence.physicalEpoch === epoch
+    ? null
+    : 'a report of the online Host that nothing uses the Volume';
+};
+
+const volumeMayBeLost: EdgeGuard<'Volume'> = ({ tx, current }) =>
+  heldBySandbox(tx, current) ? 'the attached Sandbox to be stopped' : null;
+
+const volumeWasNeverUsed: EdgeGuard<'Volume'> = ({ current }) =>
+  (JSON.parse(current.targets_json) as readonly { initialized?: unknown }[]).some(
+    (target) => target.initialized
+  )
+    ? 'a Volume that no Host initialized'
+    : null;
+
+const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) =>
+  onlineEpoch(tx, current.runtime_target_id) === null
+    ? HOST_ONLINE
+    : evidence?.reports === 'erased'
+      ? null
+      : 'a report of the Host that the Volume is erased';
+
 export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
   object: 'Volume',
   table: 'worker_storage_bindings',
@@ -200,6 +279,16 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
   },
   decodeState: (row, edgeId) => decodeVolumeStateStrict(row, edgeId),
   decodeVersion: (row) => row.revision,
+  guards: {
+    V1: volumeMayAttach,
+    V2: volumeMayDetach,
+    V3: volumeMayBeLost,
+    V4: startStateOnly,
+    V5: startStateOnly,
+    V6: volumeWasNeverUsed,
+    V7: volumeIsErased,
+    V8: startStateOnly,
+  },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Ready') {
       throw new LifecycleGateError(
@@ -580,6 +669,36 @@ function encodeSandboxSqlState(state: string, edgeId?: LifecycleEdgeId): Sandbox
   }
 }
 
+function sandboxHostIsOnline(tx: StorageReadTx, sandbox: StoredSandboxRow): boolean {
+  return onlineEpoch(tx, sandbox.runtime_target_id) !== null;
+}
+
+/** Members that have not left, by state. */
+function openMembers(tx: StorageReadTx, sandboxId: string, state?: SandboxParticipantSqlState) {
+  return tx.get<{ count: number }>(
+    `SELECT count(*) AS count FROM sandbox_participants
+     WHERE sandbox_incarnation = ? AND state <> 'disposed' AND state = coalesce(?, state)`,
+    sandboxId,
+    state ?? null
+  )!.count;
+}
+
+/** The report comes from the Epoch that created this Sandbox, and that Epoch is still online. */
+const reportedByItsEpoch =
+  (reports: 'ready' | 'stopped'): EdgeGuard<'Sandbox'> =>
+  ({ tx, current, evidence }) =>
+    onlineEpoch(tx, current.runtime_target_id) === current.origin_physical_epoch &&
+    evidence?.reports === reports &&
+    evidence.physicalEpoch === current.origin_physical_epoch
+      ? null
+      : `a report of its own Host Epoch that the Sandbox is ${reports}`;
+
+const sandboxHostOnline: EdgeGuard<'Sandbox'> = ({ tx, current }) =>
+  sandboxHostIsOnline(tx, current) ? null : HOST_ONLINE;
+
+const sandboxIsEmpty: EdgeGuard<'Sandbox'> = ({ tx, current }) =>
+  openMembers(tx, current.sandbox_runtime_id) === 0 ? null : 'no member in the Sandbox';
+
 export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
   object: 'Sandbox',
   table: 'sandbox_runtime_records',
@@ -607,6 +726,30 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
   },
   decodeState: (row, edgeId) => decodeSandboxStateStrict(row, edgeId),
   decodeVersion: (row) => row.membership_revision,
+  guards: {
+    S1: reportedByItsEpoch('ready'),
+    S2: sandboxHostOnline,
+    S3: startStateOnly,
+    S4: sandboxIsEmpty,
+    // The last member is already closing; its end follows in the same transaction.
+    S5: ({ tx, current }) =>
+      !sandboxHostIsOnline(tx, current)
+        ? HOST_ONLINE
+        : openMembers(tx, current.sandbox_runtime_id, 'claimed') > 0 ||
+            openMembers(tx, current.sandbox_runtime_id) > 1
+          ? 'no other member in the Sandbox'
+          : current.whole_retirement_pinned
+            ? 'a Sandbox that is not being retired'
+            : null,
+    S6: (input) => sandboxHostOnline(input) ?? sandboxIsEmpty(input),
+    S7: sandboxHostOnline,
+    S8: startStateOnly,
+    S9: startStateOnly,
+    S10: startStateOnly,
+    S11: ruleNotWritten,
+    S12: (input) => reportedByItsEpoch('stopped')(input) ?? sandboxIsEmpty(input),
+    S13: ruleNotWritten,
+  },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Allocating') {
       throw new LifecycleGateError(
@@ -1038,6 +1181,13 @@ export const SANDBOX_PARTICIPANT_BINDING: DeclarativeLifecycleBinding<'SandboxPa
   },
   decodeState: (row, edgeId) => decodeParticipantStateStrict(row, edgeId),
   decodeVersion: (row) => row.harness_sequence,
+  guards: {
+    J1: startStateOnly,
+    J2: ({ evidence }) =>
+      evidence?.reports === 'stopped' || evidence?.reports === 'lost'
+        ? null
+        : 'a report that the member has stopped or its Host is lost',
+  },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Claimed') {
       throw new LifecycleGateError(

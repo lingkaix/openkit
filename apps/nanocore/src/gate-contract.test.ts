@@ -3370,6 +3370,8 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       raisingTurnId: fixture.turnId,
       requestItemId,
       kind: 'approval',
+      // The Turn keeps running, because only a running Turn may hold open Items.
+      blocking: false,
       requesterKind: 'person',
       responsibleUserId: OWNER_USER_ID,
       expectedGeneration: fixture.generation,

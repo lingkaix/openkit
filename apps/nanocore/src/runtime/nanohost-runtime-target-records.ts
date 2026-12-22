@@ -617,6 +617,10 @@ function mutateHostRuntimeTargetInTx(
       expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
       originalKey: `host-fence:${input.targetId}`,
       recordOriginalCommit: false,
+      evidence: {
+        physicalIsolationAttested: input.physicalIsolationAttested,
+        credentialRotationAttested: input.credentialRotationAttested,
+      },
       decide: () => ({
         authorized: true,
         patch: {

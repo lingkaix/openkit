@@ -39,7 +39,9 @@ import { serverStoragePath } from './fs-layout.js';
 import {
   type BoundLifecycleObject,
   type DeclarativeLifecycleBinding,
+  type EdgeGuard,
   type LifecycleCreateDataMap,
+  type LifecycleEvidenceMap,
   type LifecycleExpectedVersionMap,
   type LifecycleFactPatchMap,
   type LifecycleStoredRowMap,
@@ -47,6 +49,7 @@ import {
   type LifecycleTransitionPatchMap,
   requireNonEmptyId,
   requirePlainJsonObject,
+  ruleNotWritten,
 } from './lifecycle-binding.js';
 import {
   SANDBOX_BINDING,
@@ -693,6 +696,8 @@ export interface LifecycleTransitionSpec<
   readonly expectedVersion: LifecycleExpectedVersionMap[TObject];
   readonly originalKey: string;
   readonly requestId?: string | null | undefined;
+  /** What the edge's guard needs from outside this database. */
+  readonly evidence?: LifecycleEvidenceMap[TObject] | undefined;
   readonly decide: RejectAsync<
     (
       tx: StorageReadTx,
@@ -927,6 +932,28 @@ export function runLifecycleTransition<TObject extends BoundLifecycleObject, TAu
       ),
       liveAuthority: decision.authorized,
     });
+
+    // `decide` says who may act and what to store. Whether the edge may be taken is the binding's rule,
+    // so a caller cannot leave it out.
+    const guards = binding.guards as Readonly<
+      Partial<Record<LifecycleEdgeId, EdgeGuard<BoundLifecycleObject>>>
+    >;
+    const unmet = (guards[spec.edgeId] ?? ruleNotWritten)({
+      tx: readTx,
+      current,
+      patch: decision.patch,
+      evidence: spec.evidence,
+      at: spec.committedAt ?? new Date().toISOString(),
+    });
+    if (unmet !== null) {
+      throw new LifecycleGateError(
+        contract.ownerModule,
+        spec.object,
+        'state_mismatch',
+        `Lifecycle edge ${spec.edgeId} requires ${unmet}.`,
+        spec.edgeId
+      );
+    }
 
     const built = binding.buildTransitionStatement(
       readTx,

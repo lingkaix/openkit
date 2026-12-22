@@ -7,6 +7,7 @@ import {
 import type { RunnerWritePermit, SqlPrimitive, StorageReadTx } from './control-store.js';
 import type { StorageScope } from './core-write-operation-table.js';
 import type {
+  HostReport,
   SandboxCreateData,
   SandboxFactPatch,
   SandboxParticipantCreateData,
@@ -37,6 +38,7 @@ import type {
 } from './lifecycle-bindings-history.js';
 import type {
   HostCreateData,
+  HostEdgeEvidence,
   HostFactPatch,
   HostTransitionPatch,
   StoredHostRow,
@@ -44,6 +46,7 @@ import type {
 import type {
   StoredWorkspaceRow,
   WorkspaceCreateData,
+  WorkspaceEdgeEvidence,
   WorkspaceFactPatch,
   WorkspaceTransitionPatch,
 } from './lifecycle-bindings-workspace.js';
@@ -117,6 +120,54 @@ export interface LifecycleFactPatchMap {
   readonly SandboxParticipant: SandboxParticipantFactPatch;
   readonly Workspace: WorkspaceFactPatch;
 }
+
+/** Edges of each bound object. A guard table is complete over them, so a missing guard does not compile. */
+export interface LifecycleEdgeMap {
+  readonly Gate: Extract<LifecycleEdgeId, `G_${number}`>;
+  readonly Turn: Extract<LifecycleEdgeId, `T${number}`>;
+  readonly Item: Extract<LifecycleEdgeId, `I${number}`>;
+  readonly Host: Extract<LifecycleEdgeId, `H${number}`>;
+  readonly Volume: Extract<LifecycleEdgeId, `V${number}`>;
+  readonly Sandbox: Extract<LifecycleEdgeId, `S${number}`>;
+  readonly SandboxParticipant: Extract<LifecycleEdgeId, `J${number}`>;
+  readonly Workspace: Extract<LifecycleEdgeId, `W${number}`>;
+}
+
+/**
+ * What an edge needs to know that its own database does not hold.
+ *
+ * A guard compares it with the stored row, so evidence about another subject or version refuses.
+ */
+export interface LifecycleEvidenceMap {
+  readonly Gate: never;
+  readonly Turn: never;
+  readonly Item: never;
+  readonly Host: HostEdgeEvidence;
+  readonly Volume: HostReport;
+  readonly Sandbox: HostReport;
+  readonly SandboxParticipant: HostReport;
+  readonly Workspace: WorkspaceEdgeEvidence;
+}
+
+/** What a guard decides from. `current` is the row that the runner loaded, not one that a caller read. */
+export interface EdgeGuardInput<TObject extends BoundLifecycleObject> {
+  readonly tx: StorageReadTx;
+  readonly current: LifecycleStoredRowMap[TObject];
+  readonly patch: LifecycleTransitionPatchMap[TObject];
+  readonly evidence: LifecycleEvidenceMap[TObject] | undefined;
+  readonly at: string;
+}
+
+/** Returns the condition of the lifecycle contract that does not hold, or null when all of them hold. */
+export type EdgeGuard<TObject extends BoundLifecycleObject> = (
+  input: EdgeGuardInput<TObject>
+) => string | null;
+
+/** Guard of an edge for which the contract asks nothing beyond its start state. */
+export const startStateOnly = (): null => null;
+
+/** Guard of an edge that no operation takes yet. It refuses until its owner writes the rule. */
+export const ruleNotWritten = (): string => 'a guard that its owner has not written yet';
 
 export function requireNonEmptyId(
   value: unknown,
@@ -229,6 +280,8 @@ export interface DeclarativeLifecycleBinding<TObject extends BoundLifecycleObjec
   readonly decodeVersion: (
     row: LifecycleStoredRowMap[TObject]
   ) => LifecycleExpectedVersionMap[TObject];
+  /** The contract's guard of every edge. The runner applies it to the stored row before it writes. */
+  readonly guards: { readonly [TEdge in LifecycleEdgeMap[TObject]]: EdgeGuard<TObject> };
   readonly buildCreateStatement: (
     readTx: StorageReadTx,
     key: LifecycleSubjectKeyMap[TObject],

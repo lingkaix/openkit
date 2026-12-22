@@ -64,7 +64,10 @@ import {
   workspaceProductStatus,
 } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
-import type { WorkspaceLifecycleState } from '../storage/lifecycle-bindings-workspace.js';
+import type {
+  WorkspaceEdgeEvidence,
+  WorkspaceLifecycleState,
+} from '../storage/lifecycle-bindings-workspace.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
@@ -940,6 +943,23 @@ const WorkspaceOwnershipTransferPayloadSchema = z.strictObject({
   expectedRegistryRevision: z.number().int().positive(),
 });
 
+const WorkspaceEdgeEvidenceSchema: z.ZodType<WorkspaceEdgeEvidence> = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('staged'),
+    generation: z.number().int().positive(),
+    replaces: z.number().int().positive().nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('drained'),
+    generation: z.number().int().positive(),
+    unfinishedWork: z.number().int().nonnegative(),
+    unfinishedHosting: z.number().int().nonnegative(),
+    databaseClosed: z.boolean(),
+  }),
+  z.strictObject({ kind: z.literal('readable'), generation: z.number().int().positive() }),
+  z.strictObject({ kind: z.literal('closed'), generation: z.number().int().positive() }),
+]);
+
 const WorkspaceLifecycleTransitionPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   edgeId: z.enum(['W4', 'W5', 'W6', 'W7', 'W8', 'W9']),
@@ -947,6 +967,7 @@ const WorkspaceLifecycleTransitionPayloadSchema = z.strictObject({
   deleteAfter: z.boolean().optional(),
   requestId: RequestIdSchema.optional(),
   originalKey: z.string().min(1),
+  evidence: WorkspaceEdgeEvidenceSchema.optional(),
 });
 
 const CoreWorkspaceRegistryRecordSchema = z.strictObject({
@@ -2987,6 +3008,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         edgeId: 'W1',
         subjectKey: { workspaceId: activate.workspaceId },
         expectedVersion: activate.expectedRegistryRevision,
+        // This operation finishes a first creation. A Workspace that already had a database refuses.
+        evidence: { kind: 'staged', generation: activate.generation, replaces: null },
         originalKey: `workspace-w1:${activate.workspaceId}:gen${activate.generation}:rev${activate.expectedRegistryRevision}`,
         requestId: activate.requestId ?? null,
         committedAt: ctx.now,
@@ -3208,6 +3231,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         expectedVersion: transition.expectedRegistryRevision,
         originalKey: transition.originalKey,
         requestId: transition.requestId ?? null,
+        evidence: transition.evidence,
         committedAt: ctx.now,
         decide: () => ({
           authorized: true,

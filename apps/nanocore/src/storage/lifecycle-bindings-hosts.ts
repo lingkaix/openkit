@@ -1,5 +1,10 @@
 import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
-import { type DeclarativeLifecycleBinding, requireNonEmptyId } from './lifecycle-binding.js';
+import {
+  type DeclarativeLifecycleBinding,
+  type EdgeGuard,
+  requireNonEmptyId,
+  startStateOnly,
+} from './lifecycle-binding.js';
 
 export type HostLifecycleState = 'Online' | 'Unreachable' | 'Fenced';
 
@@ -41,6 +46,12 @@ export interface HostTransitionPatch {
   readonly lastFreshReadyAt?: string | null | undefined;
   readonly vaultEpochFenceJson?: string | null | undefined;
   readonly reattachPending: boolean;
+}
+
+/** What the operator attested before a Host is fenced for good. Removing the record alone proves nothing. */
+export interface HostEdgeEvidence {
+  readonly physicalIsolationAttested: true;
+  readonly credentialRotationAttested: true;
 }
 
 export interface HostFactPatch {
@@ -101,6 +112,20 @@ function decodeHostStateStrict(row: StoredHostRow, edgeId?: LifecycleEdgeId): Ho
   return row.lifecycle_state;
 }
 
+const isolationIsAttested: EdgeGuard<'Host'> = ({ evidence }) =>
+  evidence?.physicalIsolationAttested === true && evidence.credentialRotationAttested === true
+    ? null
+    : 'an attestation that the Host is isolated and its credentials are rotated';
+
+const reportsReadyFromItsOwnStore: EdgeGuard<'Host'> = ({ current, patch }) =>
+  !patch.ready || patch.physicalEpoch === null
+    ? 'a ready report of one physical Epoch'
+    : current.receipt_store_id !== null &&
+        patch.receiptStoreId !== undefined &&
+        patch.receiptStoreId !== current.receipt_store_id
+      ? 'the receipt store that this Host registered'
+      : null;
+
 export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
   object: 'Host',
   table: 'nanohost_runtime_targets',
@@ -125,6 +150,12 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
   },
   decodeState: (row, edgeId) => decodeHostStateStrict(row, edgeId),
   decodeVersion: (row) => hostVersionToken(decodeHostStateStrict(row), row.connection_generation),
+  guards: {
+    H1: startStateOnly,
+    H2: reportsReadyFromItsOwnStore,
+    H3: isolationIsAttested,
+    H4: isolationIsAttested,
+  },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Unreachable') {
       throw new LifecycleGateError(

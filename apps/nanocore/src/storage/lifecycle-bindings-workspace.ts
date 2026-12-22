@@ -1,5 +1,10 @@
 import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
-import { type DeclarativeLifecycleBinding, requireNonEmptyId } from './lifecycle-binding.js';
+import {
+  type DeclarativeLifecycleBinding,
+  type EdgeGuard,
+  requireNonEmptyId,
+  startStateOnly,
+} from './lifecycle-binding.js';
 
 export type WorkspaceLifecycleState = 'Restoring' | 'Active' | 'Archiving' | 'Archived' | 'Deleted';
 export type StoredWorkspaceLifecycleColumn =
@@ -33,6 +38,29 @@ export interface WorkspaceTransitionPatch {
   readonly deleteAfter?: boolean | undefined;
   readonly updatedAt: string;
 }
+
+/**
+ * What was established about a Workspace database, which the registry cannot see.
+ *
+ * `generation` is the database file that was examined. The guard compares it with the registry row.
+ */
+export type WorkspaceEdgeEvidence =
+  /** A complete file is ready to be selected. `replaces` is the generation that it was made to follow. */
+  | { readonly kind: 'staged'; readonly generation: number; readonly replaces: number | null }
+  /** New work is refused, everything has ended, and the database is closed. */
+  | {
+      readonly kind: 'drained';
+      readonly generation: number;
+      /** Goals, Tasks, Turns, Items, Gates and Agents that had not ended. */
+      readonly unfinishedWork: number;
+      /** Sandboxes that are not stopped, Volumes being deleted, and open participant claims. */
+      readonly unfinishedHosting: number;
+      readonly databaseClosed: boolean;
+    }
+  /** The selected file was opened read-only and is sound. */
+  | { readonly kind: 'readable'; readonly generation: number }
+  /** Every writable handle is closed and none can open. */
+  | { readonly kind: 'closed'; readonly generation: number };
 
 export interface WorkspaceFactPatch {
   readonly ownerUserId?: string | undefined;
@@ -148,6 +176,30 @@ function decodeWorkspaceStateStrict(
   return mapped;
 }
 
+/** A new file takes over only from the generation that it was made to follow. */
+const stagedFileFollowsSelectedOne: EdgeGuard<'Workspace'> = ({ current, patch, evidence }) =>
+  evidence?.kind !== 'staged' || evidence.generation !== patch.activeDbGeneration
+    ? 'a complete staged database of the generation to select'
+    : evidence.replaces !== current.active_db_generation
+      ? 'a staged database made to follow the selected generation'
+      : null;
+
+const allWorkHasEnded: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
+  evidence?.kind !== 'drained' || evidence.generation !== current.active_db_generation
+    ? 'an examination of the selected database after new work was refused'
+    : evidence.unfinishedWork !== 0 || evidence.unfinishedHosting !== 0
+      ? 'no unfinished work and no running Sandbox'
+      : evidence.databaseClosed
+        ? null
+        : 'a closed database';
+
+const selectedDatabaseIs =
+  (kind: 'readable' | 'closed'): EdgeGuard<'Workspace'> =>
+  ({ current, evidence }) =>
+    evidence?.kind === kind && evidence.generation === current.active_db_generation
+      ? null
+      : `the selected database to be ${kind}`;
+
 export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
   object: 'Workspace',
   table: 'workspace_registry',
@@ -175,6 +227,18 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
   decodeVersion: (row) => {
     decodeWorkspaceStateStrict(row);
     return row.revision;
+  },
+  guards: {
+    W1: stagedFileFollowsSelectedOne,
+    W2: selectedDatabaseIs('readable'),
+    W3: ({ current }) =>
+      current.active_db_generation === null ? null : 'a Workspace that never had a database',
+    W4: startStateOnly,
+    W5: allWorkHasEnded,
+    W6: selectedDatabaseIs('readable'),
+    W7: selectedDatabaseIs('readable'),
+    W8: selectedDatabaseIs('closed'),
+    W9: selectedDatabaseIs('readable'),
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Restoring') {

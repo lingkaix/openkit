@@ -822,6 +822,9 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v2:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
+      evidence: input.createOriginPhysicalEpoch
+        ? { reports: 'detached', physicalEpoch: input.createOriginPhysicalEpoch }
+        : undefined,
       committedAt: now,
       decide: () => ({
         authorized: true,
@@ -998,6 +1001,7 @@ function mutateVolumeInTx(
       subjectKey: { storageRef: binding.storageRef },
       expectedVersion: input.expectedRevision,
       originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}`,
+      evidence: { reports: 'erased', physicalEpoch: null },
       committedAt: now,
       decide: () => ({
         authorized: true,
