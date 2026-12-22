@@ -1,0 +1,330 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { open, readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  type Reply,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  type ContentRead,
+  writeLightApp,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
+
+/** Codes with which Core says that another storage operation holds the Workspace for a moment. */
+const BUSY = ['workspace_frozen', 'capacity-exceeded'];
+
+let team: Awaited<ReturnType<typeof seedTeam>>;
+let captured: { readonly dataRoot: string; readonly backupId: string; readonly later: string };
+let content: readonly ContentRead[];
+let original: ReadonlyMap<string, string>;
+let automationId: string;
+
+/** Calls one operation, and waits while a backup of its own or of Core holds the Workspace. */
+async function call(
+  core: Core,
+  operation: string,
+  input: Readonly<Record<string, unknown>>,
+  caller?: Caller
+): Promise<Reply> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const reply = await core.call(operation, input, caller);
+    if (!BUSY.includes(reply.body?.code) || Date.now() > deadline) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function readContent(core: Core): Promise<Map<string, string>> {
+  const texts = new Map<string, string>();
+  for (const { name, operation, input } of content)
+    texts.set(name, JSON.stringify(ok(await call(core, operation, input, team.owner.session))));
+  return texts;
+}
+
+function start(dataRoot: string): Promise<Core> {
+  return startCore({ dataRoot, mode: 'server', identified: true });
+}
+
+/** A later start of the captured deployment, with the Workspace archived when the case restores it. */
+async function resume(archived = true): Promise<Core> {
+  const core = await start(await copyRoot(captured.dataRoot));
+  if (archived)
+    expect(
+      ok(
+        await call(core, 'workspace.archive', { workspaceId: team.workspaceId }, team.owner.session)
+      ).state
+    ).toBe('archived');
+  return core;
+}
+
+function restore(core: Core, caller: Caller = team.administrator.session): Promise<Reply> {
+  const { workspaceId } = team;
+  const { backupId } = captured;
+  return call(
+    core,
+    'workspace.backup-restore',
+    { workspaceId, backupId, acknowledgeLostSafety: true },
+    caller
+  );
+}
+
+async function threadNames(core: Core): Promise<string[]> {
+  const { workspaceId, owner } = team;
+  const { items } = ok(await call(core, 'thread.list', { workspaceId }, owner.session));
+  return items.map((item: { name: string }) => item.name);
+}
+
+beforeAll(async () => {
+  team = await seedTeam();
+  // The content is written by a build that takes no backup of its own.
+  let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  const { workspaceId, owner, administrator } = team;
+  content = await writeWorkspaceContent(core, workspaceId, owner, false);
+  const { threadId } = content[0]!.input as { threadId: string };
+  const automation = ok(
+    await core.call(
+      'automation.create',
+      { workspaceId, threadId, name: 'Hourly', intervalSeconds: 3600, prompt: 'Report.' },
+      owner.session
+    )
+  );
+  automationId = automation.id;
+  const enabled = ok(
+    await core.call(
+      'automation.update',
+      {
+        automationId,
+        expectedRevision: automation.revision,
+        status: 'active',
+        scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      owner.session
+    )
+  );
+  expect(enabled.status).toBe('active');
+  original = await readContent(core);
+  await core.stop();
+
+  core = await start(team.dataRoot);
+  const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
+  const backup = { workspaceId, backupId };
+  expect(
+    ok(
+      await call(
+        core,
+        'workspace.backup-capture',
+        { ...backup, purpose: 'backup' },
+        administrator.session
+      )
+    ).disposition
+  ).toBe('sealed');
+  const later = 'Written after the backup';
+  ok(
+    await call(
+      core,
+      'thread.create',
+      { workspaceId, name: later, visibility: 'workspace' },
+      owner.session
+    )
+  );
+  await core.stop();
+  captured = { dataRoot: core.dataRoot, backupId, later };
+}, 180_000);
+
+afterAll(disposeCores);
+
+describe('a Workspace backup', () => {
+  it('gives back the captured content after a restore and a crash, without later changes', async () => {
+    // A-STO-57, A-FLT-57
+    let core = await resume();
+    expect(ok(await restore(core)).disposition).toBe('restored');
+    await core.kill();
+    core = await start(core.dataRoot);
+    expect(await readContent(core)).toEqual(original);
+    expect(await threadNames(core)).not.toContain(captured.later);
+  });
+
+  it('gives back the records of a Light App', async () => {
+    // A-STO-57
+    const { administrator, owner } = team;
+    const core = await start(await copyRoot(captured.dataRoot));
+    const { id: workspaceId } = ok(
+      await core.call('workspace.create', { name: 'With a Light App' }, owner.session)
+    );
+    const settled = { ...core, call: (...input: Parameters<Core['call']>) => call(core, ...input) };
+    const { operation, input } = await writeLightApp(settled, workspaceId, owner);
+    const before = ok(await call(core, operation, input, owner.session));
+    const backup = { workspaceId, backupId: captured.backupId.replace(/1$/, '2') };
+    ok(
+      await call(
+        core,
+        'workspace.backup-capture',
+        { ...backup, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    ok(
+      await call(
+        core,
+        'workspace.backup-restore',
+        { ...backup, acknowledgeLostSafety: true },
+        administrator.session
+      )
+    );
+    expect(ok(await call(core, operation, input, owner.session))).toEqual(before);
+  });
+
+  it('gives no access back to a member who was removed after the backup', async () => {
+    // A-POL-35: current authority decides access, not the membership in the backup.
+    const { workspaceId, owner, member } = team;
+    const core = await resume(false);
+    const [thread] = content;
+    const { items } = ok(await call(core, 'workspace.member-list', { workspaceId }, owner.session));
+    const { revision } = items.find((item: { userId: string }) => item.userId === member.userId);
+    ok(
+      await call(
+        core,
+        'workspace.member-remove',
+        { workspaceId, targetUserId: member.userId, expectedRevision: revision },
+        owner.session
+      )
+    );
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    ok(await restore(core));
+    expect((await call(core, thread!.operation, thread!.input, owner.session)).status).toBe(200);
+    expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(403);
+  });
+
+  it('starts no scheduled work after a restore before a person enables it again', async () => {
+    // A-STO-22, A-POL-35
+    const { owner } = team;
+    const core = await resume();
+    ok(await restore(core));
+    const { raw } = await core.request(
+      '/api/app/operations/automation.list',
+      {
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: '{}',
+      },
+      owner.session
+    );
+    const { items } = JSON.parse(raw.slice(raw.indexOf('\n\n')));
+    expect(items).toMatchObject([{ id: automationId, status: 'paused', nextScheduledAt: null }]);
+  });
+
+  it('is taken, read and restored only by an administrator', async () => {
+    // A-POL-25, A-POL-60, A-POL-76
+    const { workspaceId, owner, member, administrator } = team;
+    const { backupId, later } = captured;
+    const core = await resume(false);
+    for (const { session } of [owner, member]) {
+      expect((await restore(core, session)).status).toBe(403);
+      for (const [operation, input] of [
+        ['workspace.backup-capture', { purpose: 'backup' }],
+        ['workspace.backup-verify', {}],
+        ['workspace.backup-download', {}],
+      ] as const)
+        expect(
+          (await call(core, operation, { workspaceId, backupId, ...input }, session)).status,
+          operation
+        ).toBe(403);
+    }
+    expect(await threadNames(core)).toContain(later);
+    const download = await call(
+      core,
+      'workspace.backup-download',
+      { workspaceId, backupId },
+      administrator.session
+    );
+    expect(download.status).toBe(200);
+    expect(download.raw.length).toBeGreaterThan(1000);
+  });
+
+  it('does not replace a Workspace that people still use', async () => {
+    // A-FLT-57
+    const core = await resume(false);
+    expect((await restore(core)).status).toBe(409);
+    expect(await threadNames(core)).toContain(captured.later);
+  });
+
+  it('keeps Core able to start, and the Workspace intact, wherever a crash interrupts it', async () => {
+    // A-FLT-57, A-FLT-58
+    const { workspaceId, administrator } = team;
+    const input = {
+      workspaceId,
+      backupId: captured.backupId.replace(/1$/, '3'),
+      purpose: 'backup',
+    };
+    let core = await resume(false);
+    // An interrupted backup leaves different files behind at different moments.
+    for (let delay = 400; delay <= 3200; delay += 400) {
+      const reply = call(core, 'workspace.backup-capture', input, administrator.session).catch(
+        () => undefined
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      await core.kill();
+      await reply;
+      core = await start(core.dataRoot);
+    }
+    expect(await readContent(core)).toEqual(original);
+    const { disposition } = ok(
+      await call(core, 'workspace.backup-capture', input, administrator.session)
+    );
+    expect(disposition).toBe('sealed');
+  }, 180_000);
+
+  it('is refused when it is damaged, and leaves the Workspace as it is', async () => {
+    // A-STO-120, A-FLT-57
+    const { workspaceId, administrator, owner } = team;
+    const { backupId, later } = captured;
+    const core = await resume(false);
+    await damage(core.dataRoot, backupId);
+    const verified = await call(
+      core,
+      'workspace.backup-verify',
+      { workspaceId, backupId },
+      administrator.session
+    );
+    expect(verified.body.disposition, verified.raw).not.toBe('verified');
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    expect((await restore(core)).body.disposition).not.toBe('restored');
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    expect(await threadNames(core)).toContain(later);
+    expect(await readContent(core)).toEqual(original);
+  });
+});
+
+/** Changes one byte in the middle of the largest file that this backup keeps on disk. */
+async function damage(dataRoot: string, backupId: string): Promise<void> {
+  const files: { readonly path: string; readonly size: number }[] = [];
+  for (const entry of await readdir(dataRoot, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    if (entry.isFile() && path.includes(backupId))
+      files.push({ path, size: (await stat(path)).size });
+  }
+  const largest = files.sort((left, right) => right.size - left.size)[0];
+  if (!largest) throw new Error('The Data Root names no file of this backup.');
+  const file = await open(largest.path, 'r+');
+  try {
+    const byte = Buffer.alloc(1);
+    const middle = Math.floor(largest.size / 2);
+    await file.read(byte, 0, 1, middle);
+    byte[0] = byte[0]! ^ 0xff;
+    await file.write(byte, 0, 1, middle);
+  } finally {
+    await file.close();
+  }
+}

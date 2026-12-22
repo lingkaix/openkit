@@ -71,15 +71,19 @@ export async function copyRoot(dataRoot: string): Promise<string> {
   return copy;
 }
 
-let layout: Promise<string> | null = null;
+const layouts = new Map<boolean, Promise<string>>();
 
 /**
  * Places the build that the Vitest setup compiled into the layout of a repository checkout.
  *
  * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
+ *
+ * @param identified Whether the build names its source commit, as a released build does. Backup, restore and deletion need that, and such a build also captures Workspaces by itself.
  */
-function compiledCore(): Promise<string> {
-  layout ??= (async () => {
+function compiledCore(identified: boolean): Promise<string> {
+  const known = layouts.get(identified);
+  if (known) return known;
+  const layout = (async () => {
     const repository = fileURLToPath(new URL('../../../..', import.meta.url));
     const root = await mkdtemp(join(tmpdir(), 'openkit-core-layout-'));
     const app = join(root, 'apps', 'nanocore');
@@ -95,8 +99,14 @@ function compiledCore(): Promise<string> {
     for (const name of ['node_modules', 'drizzle', 'data-templates'])
       await symlink(join(repository, 'apps', 'nanocore', name), join(app, name), 'dir');
     await symlink(join(repository, 'target'), join(root, 'target'), 'dir');
+    if (identified)
+      await writeFile(
+        join(app, 'dist', 'source-build-identity.json'),
+        JSON.stringify({ releaseTag: null, sourceCommit: '0'.repeat(40) })
+      );
     return app;
   })();
+  layouts.set(identified, layout);
   return layout;
 }
 
@@ -133,11 +143,13 @@ async function readReply(response: Response): Promise<Reply> {
 export async function startCore(options: {
   readonly dataRoot: string;
   readonly mode?: 'local' | 'server';
+  /** Runs a build that names its source commit, which backup, restore and deletion need. */
+  readonly identified?: boolean;
   readonly env?: Readonly<Record<string, string>>;
 }) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await compiledCore();
+  const app = await compiledCore(options.identified ?? false);
   const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
     cwd: app,
     env: {

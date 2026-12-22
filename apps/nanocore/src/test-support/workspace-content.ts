@@ -94,15 +94,54 @@ export function page(
   ].join('\n');
 }
 
+/** Creates one Light App with one record in a Workspace. */
+export async function writeLightApp(
+  core: Core,
+  workspaceId: string,
+  author: Person
+): Promise<ContentRead> {
+  const call = async (operation: string, input: Readonly<Record<string, unknown>>) =>
+    ok(await core.call(operation, { workspaceId, ...input }, author.session));
+  const app = await call('kernel.apps.create', {
+    format: 'openkit.light-app',
+    schemaVersion: 1,
+    title: 'Contacts',
+    purpose: 'Keep the launch contacts.',
+    collections: [
+      {
+        name: 'contacts',
+        type: 'base',
+        description: 'Contacts.',
+        fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+        indexes: [],
+      },
+    ],
+  });
+  await call('kernel.records.create', {
+    appId: app.appId,
+    collection: 'contacts',
+    schemaRevision: 1,
+    data: { note: 'Record merlin' },
+  });
+  return {
+    name: 'a Light App record',
+    operation: 'kernel.records.list',
+    input: { workspaceId, appId: app.appId, collection: 'contacts', schemaRevision: 1 },
+    marker: 'Record merlin',
+  };
+}
+
 /**
  * Creates one piece of every kind of Workspace content through its public operation.
  *
+ * @param lightApp Whether the content includes a Light App.
  * @returns How each piece is read back, in the order of acceptance.
  */
 export async function writeWorkspaceContent(
   core: Core,
   workspaceId: string,
-  author: Person
+  author: Person,
+  lightApp = true
 ): Promise<readonly ContentRead[]> {
   const workspace = { workspaceId };
   const call = async (operation: string, input: Readonly<Record<string, unknown>>) =>
@@ -156,33 +195,7 @@ export async function writeWorkspaceContent(
   });
   read('a Knowledge page', 'knowledge.notebook.list', {}, 'Page lapwing');
 
-  const app = await call('kernel.apps.create', {
-    format: 'openkit.light-app',
-    schemaVersion: 1,
-    title: 'Contacts',
-    purpose: 'Keep the launch contacts.',
-    collections: [
-      {
-        name: 'contacts',
-        type: 'base',
-        description: 'Contacts.',
-        fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
-        indexes: [],
-      },
-    ],
-  });
-  await call('kernel.records.create', {
-    appId: app.appId,
-    collection: 'contacts',
-    schemaRevision: 1,
-    data: { note: 'Record merlin' },
-  });
-  read(
-    'a Light App record',
-    'kernel.records.list',
-    { appId: app.appId, collection: 'contacts', schemaRevision: 1 },
-    'Record merlin'
-  );
+  if (lightApp) reads.push(await writeLightApp(core, workspaceId, author));
 
   const file = ok(
     await importFile(
