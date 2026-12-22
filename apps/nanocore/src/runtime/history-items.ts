@@ -52,12 +52,12 @@ export function refuseHistoryConflict(check: string): never {
 function requireReadable<T>(check: string, decode: () => T): T {
   try {
     return decode();
-  } catch {
-    throw new StorageOperationRefusalError('invalid_request', {
-      owner: 'History',
-      check,
-      stage: 'validate',
-    });
+  } catch (cause) {
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'History', check, stage: 'validate' },
+      { cause }
+    );
   }
 }
 

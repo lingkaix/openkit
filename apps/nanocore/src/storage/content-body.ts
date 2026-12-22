@@ -170,7 +170,7 @@ function publishImmutableFile(directory: string, digest: string, bytes: Buffer):
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     if (!lstatSync(destination).isFile() || !readFileSync(destination).equals(bytes)) {
-      throw new Error('Existing content file does not match its digest.');
+      throw new Error('Existing content file does not match its digest.', { cause: error });
     }
   } finally {
     closeSync(file);

@@ -80,7 +80,11 @@ function checked<T>(check: string, read: () => T): T {
     return read();
   } catch (error) {
     if (error instanceof StorageOperationRefusalError) throw error;
-    throw historyIntegrityError(check);
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'History', check, stage: 'read' },
+      { cause: error }
+    );
   }
 }
 
