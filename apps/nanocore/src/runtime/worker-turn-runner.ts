@@ -26,6 +26,10 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import {
+  type AutomationStore,
+  verifyAutomationQueueEntryForDispatch,
+} from '../lib/automation-store.js';
 import { OperationError } from '../operation-error.js';
 import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -40,13 +44,19 @@ import {
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
 import { readWorkerImageEnvironmentOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
+import {
+  cancelSchedulerAdmissionOffMain,
+  findSchedulerAdmissionForOccurrenceOffMain,
+  findSchedulerAdmissionForStartOffMain,
+} from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   listWorkerStorageBindingsOffMain,
   readWorkerStorageBindingsByRefsOffMain,
 } from '../storage/worker-storage-binding-storage-ops.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import {
   createNanoHostEffectRequest,
@@ -107,6 +117,7 @@ interface QueuedWorkerJob {
   readonly inputText: string;
   readonly claim: WorkerTurnClaimResult;
   readonly storedTurn: Turn;
+  readonly automationQueueEntryId?: string | undefined;
 }
 
 interface ActiveWorkerRun {
@@ -123,6 +134,12 @@ interface ActiveWorkerRun {
 /** Public Execution runtime controls wired into `composition/execution.ts`. */
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
+  beginAutomationTurn(input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly queueEntryId: string;
+  }): Promise<void>;
   steer(input: {
     readonly turnId: string;
     readonly input: string;
@@ -574,9 +591,19 @@ export function createWorkerTurnRunner(deps: {
   readonly runtimeConfig: RuntimeConfigManager;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   readonly broker: WorkerHarnessBroker;
+  readonly automationStore?: AutomationStore | undefined;
   readonly shutdown: AbortSignal;
 }): WorkerTurnRunner {
-  const { dataRoot, hosts, gateway, runtimeConfig, runtimeEffects, broker, shutdown } = deps;
+  const {
+    dataRoot,
+    hosts,
+    gateway,
+    runtimeConfig,
+    runtimeEffects,
+    broker,
+    automationStore,
+    shutdown,
+  } = deps;
 
   const queue: QueuedWorkerJob[] = [];
   const activeRuns = new Map<string, ActiveWorkerRun>();
@@ -815,18 +842,37 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 1. Recheck live user & Workspace launch authority before claiming Host resources.
-    const launchAuthorized = await withSchedulerLaunchAuthority(
-      { dataRoot },
-      {
-        workspaceId,
-        triggerActor: storedTurn.triggerActor,
-        serverAdminTokenId: start.serverAdminTokenId,
-        credentialRef: start.credential,
-      },
-      (allowed) => allowed
-    ).catch(() => false);
-    if (!launchAuthorized) {
+    async function verifyLiveLaunchAuthority(): Promise<boolean> {
+      const authorized = await withSchedulerLaunchAuthority(
+        { dataRoot },
+        {
+          workspaceId,
+          triggerActor: storedTurn.triggerActor,
+          serverAdminTokenId: start.serverAdminTokenId,
+          credentialRef: start.credential,
+        },
+        (allowed) => allowed
+      ).catch(() => false);
+      if (!authorized) return false;
+      if (storedTurn.triggerActor.kind === 'automation') {
+        if (!automationStore) return false;
+        const queueId = job.automationQueueEntryId ?? claim.queueEntryId;
+        const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+          queueEntryId: queueId,
+          turnId,
+        }).catch(() => ({ kind: 'none' as const }));
+        if (lookup.kind !== 'one') return false;
+        const verified = await verifyAutomationQueueEntryForDispatch(
+          automationStore,
+          lookup.entry
+        ).catch(() => null);
+        return verified !== null;
+      }
+      return true;
+    }
+
+    // 1. Recheck live user & Workspace launch authority (and Automation occurrence proof) before claiming Host resources.
+    if (!(await verifyLiveLaunchAuthority())) {
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -936,6 +982,26 @@ export function createWorkerTurnRunner(deps: {
     // 3. Wait for an available Host slot (never launches a second Worker while the slot is occupied).
     const slot = await waitForAvailableHostSlot();
     if (shutdown.aborted) return;
+
+    // 3b. Recheck live authority after waiting for the Host slot (member may have lost access while queued).
+    if (!(await verifyLiveLaunchAuthority())) {
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'authority_denied',
+        admissionStatus: 'denied',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'workspace_access_denied',
+          message: 'Caller no longer has authority to run this Turn.',
+        },
+        requestId: start.requestId,
+      });
+      return;
+    }
 
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
     let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
@@ -1047,6 +1113,28 @@ export function createWorkerTurnRunner(deps: {
         requestId: start.requestId,
       });
       return;
+    }
+
+    // 4b. Persist the redacted Agent Environment Package snapshot before launching.
+    try {
+      const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+        access: 'write',
+        signal: shutdown,
+      });
+      await recordAgentEnvironmentPackageSnapshotOffMain(
+        { workspaceId, databasePath: wsTarget.dbPath },
+        { environmentPackage, createdAt: now },
+        shutdown
+      );
+    } catch (error) {
+      if (!shutdown.aborted) {
+        logRedactedErrorCause('worker_aep_snapshot_write_failed', error, {
+          workspaceId,
+          turnId,
+          launchId,
+          packageSnapshotId,
+        });
+      }
     }
 
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
@@ -1902,8 +1990,116 @@ export function createWorkerTurnRunner(deps: {
     },
   };
 
+  async function beginAutomationTurn(input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly queueEntryId: string;
+  }): Promise<void> {
+    if (!automationStore) return;
+    const { workspaceId, threadId, turnId, queueEntryId } = input;
+    if (activeRuns.has(turnId) || queue.some((item) => item.turn.turnId === turnId)) {
+      return;
+    }
+    const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    const storedTurn = await getTurn(history, turnId);
+    if (storedTurn.threadId !== threadId || isTurnTerminalStatus(storedTurn.status)) {
+      return;
+    }
+    const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+      queueEntryId,
+      turnId,
+    });
+    if (lookup.kind !== 'one') {
+      return;
+    }
+    const reservation = lookup.entry;
+    const verified = await verifyAutomationQueueEntryForDispatch(automationStore, reservation);
+    if (!verified) {
+      await cancelSchedulerAdmissionOffMain(dataRoot, {
+        workspaceId,
+        queueEntryId: reservation.queueEntryId,
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'workspace_access_denied',
+          message: 'Scheduled Automation occurrence is no longer authorized to dispatch.',
+        },
+        requestId: reservation.requestId ?? undefined,
+      });
+      return;
+    }
+    const { occurrence } = verified;
+    const inputText = occurrence.snapshot.prompt;
+    const claim = await claimWorkerTurnOffMain(
+      dataRoot,
+      {
+        queueEntryId: reservation.queueEntryId,
+        backendId: reservation.backendId,
+        requestId: occurrence.requestId,
+        workspaceId,
+        threadId,
+        turnId,
+        inputId: reservation.inputRef.inputId,
+        inputDigest: occurrence.inputDigest,
+        triggerActor: occurrence.snapshot.actor,
+        requestedAgentId: reservation.requestedAgentId,
+        profileRef: reservation.profileRef,
+        modelId: reservation.modelId,
+        reasoningEffort: reservation.reasoningEffort,
+        workerStorageChoice: reservation.workerStorageChoice ?? {
+          kind: 'fresh',
+          goalId: null,
+          taskId: null,
+        },
+        credentialRef: null,
+        serverAdminTokenId: null,
+      },
+      shutdown
+    );
+    if (claim.status === 'already-owned') {
+      return;
+    }
+    queue.push({
+      turn: { workspaceId, threadId, turnId },
+      start: {
+        requestId: occurrence.requestId,
+        modelId: reservation.modelId,
+        storageChoice:
+          reservation.workerStorageChoice?.kind === 'selected'
+            ? {
+                kind: 'selected',
+                storageRef: reservation.workerStorageChoice.storageRef,
+                expectedRevision: reservation.workerStorageChoice.expectedRevision,
+                purpose: reservation.workerStorageChoice.purpose,
+                ...(reservation.workerStorageChoice.adjudicatedThreadIds
+                  ? {
+                      adjudicatedThreadIds: [
+                        ...reservation.workerStorageChoice.adjudicatedThreadIds,
+                      ],
+                    }
+                  : {}),
+                ...(reservation.workerStorageChoice.reuseWorkSlotRef
+                  ? { reuseWorkSlotRef: reservation.workerStorageChoice.reuseWorkSlotRef }
+                  : {}),
+              }
+            : { kind: 'fresh' },
+        credential: null,
+        serverAdminTokenId: null,
+      },
+      inputText,
+      claim,
+      storedTurn,
+      automationQueueEntryId: reservation.queueEntryId,
+    });
+    notifyPump();
+  }
+
   return {
     turnExecution,
+    beginAutomationTurn,
 
     async steer(input) {
       const active = activeRuns.get(input.turnId);
@@ -1971,6 +2167,25 @@ export function createWorkerTurnRunner(deps: {
           } else {
             // Crash fell before any Worker or Sandbox existed: resume queued Turn once.
             try {
+              if (row.triggerActor.kind === 'automation') {
+                const reservation = await findSchedulerAdmissionForStartOffMain(dataRoot, {
+                  turnId: row.turnId,
+                }).catch(() => null);
+                if (reservation && automationStore) {
+                  await beginAutomationTurn({
+                    workspaceId: row.workspaceId,
+                    threadId: row.threadId,
+                    turnId: row.turnId,
+                    queueEntryId: reservation.queueEntryId,
+                  });
+                  continue;
+                }
+                throw new OperationError(
+                  'recovery_required',
+                  'Queued Automation Turn is missing its verified reservation after restart.',
+                  409
+                );
+              }
               const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
               const storedTurn = await getTurn(history, row.turnId);
               const inputItemId = workerInputId(row.turnId);

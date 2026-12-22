@@ -79,7 +79,7 @@ async function readTask(core: Core, task: WorkerTask, person: Person) {
 
 describe('WorkerTurnRunner end-to-end execution', () => {
   it('runs a Worker Turn with live inference, transcript verification, and exact Sandbox stop', async () => {
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId, owner, outsider } = seed.team;
     const { core, host } = await openWorkers(seed);
     let inferenceStatus = 0;
     let inferenceBody = '';
@@ -103,6 +103,22 @@ describe('WorkerTurnRunner end-to-end execution', () => {
           item.type === 'assistant-message' && item.text === 'Finished with inference.'
       )
     ).toBe(true);
+
+    // Redacted AEP snapshot is persisted and readable via environment.snapshot-list / snapshot-read.
+    const listed = ok(await core.call('environment.snapshot-list', { workspaceId }, owner.session));
+    const snap = listed.items.find((item: { turnId?: string }) => item.turnId === task.turnId);
+    expect(snap).toMatchObject({ workspaceId, threadId: task.threadId, turnId: task.turnId });
+    const readSnap = ok(
+      await core.call(
+        'environment.snapshot-read',
+        { workspaceId, snapshotId: snap.snapshotId },
+        owner.session
+      )
+    );
+    expect(readSnap).toEqual(snap);
+    expect(
+      (await core.call('environment.snapshot-list', { workspaceId }, outsider.session)).status
+    ).toBe(403);
     expect(host.turns).toHaveLength(1);
     expect(host.turns[0]?.input).toBe('Run inference and reply.');
 

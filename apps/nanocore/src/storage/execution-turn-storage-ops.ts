@@ -409,12 +409,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly inputHash: string;
         readonly workspaceId: string;
         readonly threadId: string;
+        readonly status: string;
       }>(
         `SELECT queue_entry_id AS queueEntryId,
                 request_id AS requestId,
                 input_hash AS inputHash,
                 workspace_id AS workspaceId,
-                thread_id AS threadId
+                thread_id AS threadId,
+                status
          FROM scheduler_admission_entries
          WHERE turn_id = ?
          ORDER BY enqueued_at ASC, queue_entry_id ASC
@@ -426,7 +428,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           existingAdmission.requestId !== input.requestId ||
           existingAdmission.inputHash !== inputHash ||
           existingAdmission.workspaceId !== input.workspaceId ||
-          existingAdmission.threadId !== input.threadId
+          existingAdmission.threadId !== input.threadId ||
+          (input.triggerActor.kind === 'automation' &&
+            existingAdmission.queueEntryId !== input.queueEntryId)
         ) {
           refuseExecution('recovery_required', 'turn-claim-conflict', 'execute');
         }
@@ -448,18 +452,67 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
            LIMIT 1`,
           existingAdmission.queueEntryId
         );
-        if (!existingAttempt || !existingAttempt.launchId || !existingAttempt.inputRef) {
-          refuseExecution('recovery_required', 'turn-claim-attempt-missing', 'execute');
+        if (existingAttempt) {
+          if (!existingAttempt.launchId || !existingAttempt.inputRef) {
+            refuseExecution('recovery_required', 'turn-claim-attempt-missing', 'execute');
+          }
+          return {
+            status: 'already-owned',
+            queueEntryId: existingAdmission.queueEntryId,
+            attemptId: existingAttempt.attemptId,
+            launchId: existingAttempt.launchId,
+            packageSnapshotId: existingAttempt.inputRef,
+            phase: existingAttempt.phase,
+            disposition: existingAttempt.disposition,
+          };
         }
-        return {
-          status: 'already-owned',
-          queueEntryId: existingAdmission.queueEntryId,
-          attemptId: existingAttempt.attemptId,
-          launchId: existingAttempt.launchId,
-          packageSnapshotId: existingAttempt.inputRef,
-          phase: existingAttempt.phase,
-          disposition: existingAttempt.disposition,
-        };
+        if (input.triggerActor.kind === 'automation' && existingAdmission.status === 'queued') {
+          const conflictingLive = ctx.readTx.get(
+            `SELECT 1
+             FROM scheduler_execution_attempts
+             WHERE phase <> 'closed'
+               AND (turn_id = ? OR (workspace_id = ? AND thread_id = ?))
+             LIMIT 1`,
+            input.turnId,
+            input.workspaceId,
+            input.threadId
+          );
+          if (conflictingLive !== undefined) {
+            refuseExecution('recovery_required', 'turn-claim-live-attempt', 'execute');
+          }
+          ctx.tx.run(
+            `UPDATE scheduler_admission_entries
+             SET status = 'admitted'
+             WHERE queue_entry_id = ? AND status = 'queued'`,
+            existingAdmission.queueEntryId
+          );
+          ctx.tx.run(
+            `INSERT INTO scheduler_execution_attempts (
+               schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+               launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+               deadline, terminal_cause, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'open', 'not_accepted', NULL, NULL, NULL, ?)`,
+            writeRetainedV1({}).schemaVersion,
+            input.attemptId,
+            existingAdmission.queueEntryId,
+            input.workspaceId,
+            input.threadId,
+            input.turnId,
+            input.launchId,
+            input.packageSnapshotId,
+            ctx.now
+          );
+          return {
+            status: 'claimed',
+            queueEntryId: existingAdmission.queueEntryId,
+            attemptId: input.attemptId,
+            launchId: input.launchId,
+            packageSnapshotId: input.packageSnapshotId,
+            phase: 'open',
+            disposition: 'not_accepted',
+          };
+        }
+        refuseExecution('recovery_required', 'turn-claim-attempt-missing', 'execute');
       }
 
       const conflictingLiveAttempt = ctx.readTx.get(
@@ -1248,13 +1301,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       );
       const result: UnfinishedWorkerTurnRow[] = [];
       for (const row of rows) {
-        const hasWorkerInput =
-          ctx.tx.get(
-            `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
-            row.id,
-            workerInputId(row.id)
-          ) !== undefined;
-        if (!hasWorkerInput) continue;
         try {
           const parsed = JSON.parse(row.recordJson) as {
             readonly agentId?: string | null;
@@ -1263,6 +1309,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           };
           const actor = ActorRefSchema.safeParse(parsed.triggerActor);
           if (!actor.success) continue;
+          const hasWorkerInput =
+            actor.data.kind === 'automation' ||
+            ctx.tx.get(
+              `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
+              row.id,
+              workerInputId(row.id)
+            ) !== undefined;
+          if (!hasWorkerInput) continue;
           result.push({
             workspaceId: input.workspaceId,
             threadId: row.threadId,
@@ -1295,6 +1349,7 @@ export async function claimWorkerTurnOffMain(
     ClaimTurnInput,
     'caller' | 'queueEntryId' | 'attemptId' | 'launchId' | 'packageSnapshotId'
   > & {
+    readonly queueEntryId?: string | undefined;
     readonly attemptId?: string | undefined;
     readonly launchId?: string | undefined;
     readonly packageSnapshotId?: string | undefined;
@@ -1307,7 +1362,7 @@ export async function claimWorkerTurnOffMain(
     {
       ...input,
       caller: CORE_CALLER,
-      queueEntryId: executionQueueEntryIdForTurn(input.turnId),
+      queueEntryId: input.queueEntryId ?? executionQueueEntryIdForTurn(input.turnId),
       attemptId: input.attemptId ?? allocateEntityId('attempt'),
       launchId: input.launchId ?? allocateEntityId('launch'),
       packageSnapshotId: input.packageSnapshotId ?? `aep_${randomUUID()}`,

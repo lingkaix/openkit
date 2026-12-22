@@ -1,13 +1,24 @@
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
+import { selectAgent } from '../agents/selector.js';
+import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import type { Actor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAutomationOperationImplementations } from '../automation-operations.js';
+import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  type AutomationSelectionOutcome,
+  runAutomationScanOnce,
+} from '../runtime/automation-admission.js';
+import { createEnvironmentOperationImplementations } from '../runtime/environment-operation-implementations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
@@ -16,12 +27,15 @@ import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environ
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { automationStorageOps } from '../storage/automation-storage-ops.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   findWorkerAdmissionForInferenceOffMain,
   listOpenExecutionSandboxesOffMain,
 } from '../storage/execution-turn-storage-ops.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import {
   createWorkerEnvironmentActivation,
@@ -207,9 +221,131 @@ export function createExecutionModule(
     runtimeConfig,
     runtimeEffects: workerEnvironmentRuntimeEffects,
     broker: workerHarnessBroker,
+    automationStore,
     shutdown,
   });
   turnRunnerRef = turnRunner;
+
+  const resolveAutomationSelection = async (
+    occurrence: Parameters<Parameters<typeof runAutomationScanOnce>[0]['resolveSelection']>[0]
+  ): Promise<AutomationSelectionOutcome> => {
+    const snapshot = runtimeConfig.current();
+    if (snapshot.openKitConfig.security?.pauseAgentWork) {
+      return { kind: 'refused', reason: 'authority_denied' };
+    }
+    const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
+    if (!responsibleUserId) {
+      return { kind: 'refused', reason: 'authority_denied' };
+    }
+    try {
+      const wsTarget = await workspaceTarget(dataRoot, occurrence.workspaceId, {
+        access: 'read',
+        signal: shutdown,
+      });
+      const activeMember = await getCoreStorageClient(dataRoot).read(
+        wsTarget,
+        automationStorageOps.isActiveMember,
+        {
+          workspaceId: occurrence.workspaceId,
+          caller: CORE_CALLER,
+          userId: responsibleUserId,
+        },
+        { signal: shutdown }
+      );
+      if (!activeMember) {
+        return { kind: 'refused', reason: 'authority_denied' };
+      }
+    } catch {
+      return { kind: 'refused', reason: 'authority_denied' };
+    }
+
+    const workspaceConfig = findWorkspaceConfig(snapshot, occurrence.workspaceId)?.config;
+    const userConfig = snapshot.userConfigs.find(
+      ({ userId }) => userId === responsibleUserId
+    )?.config;
+    const {
+      agentId: targetAgentId,
+      profileId: targetProfileId,
+      modelId: targetModelId,
+    } = occurrence.snapshot;
+    const requestedAgentId =
+      targetAgentId ?? resolveDefaultAgentId(snapshot, occurrence.workspaceId, responsibleUserId);
+    const agent = selectAgent(
+      { defaultAgentId: requestedAgentId ?? null },
+      targetAgentId ? { agentId: targetAgentId } : {},
+      snapshot.agentManifests
+    );
+    if (!('id' in agent) || !isAgentLaunchable(computeReadiness(agent))) {
+      return { kind: 'refused', reason: 'selection_unavailable' };
+    }
+    const { setup, diagnostics } = resolveAgentSetup(agent, {
+      supportedRequiredFeatures: turnRunner.turnExecution.supportedFeatures,
+      gatewayConfig: snapshot.gatewayConfig,
+      providerRegistry: snapshot.providerRegistry,
+      providerCredentialConfigured: gateway.providerCredentialConfigured,
+      subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+      selectedProfileId: targetProfileId ?? null,
+      requestedLogicalModelId: targetModelId ?? null,
+      workspaceId: occurrence.workspaceId,
+      ...(workspaceConfig ? { workspaceConfig } : {}),
+      ...(userConfig ? { userConfig } : {}),
+    });
+    if (!setup || diagnostics.length > 0) {
+      return { kind: 'refused', reason: 'selection_unavailable' };
+    }
+    return {
+      kind: 'ready',
+      agentId: agent.id,
+      profileRef: targetProfileId ?? null,
+      modelId: targetModelId ?? null,
+      captureCoverage: captureCoverageOf(snapshot, occurrence.workspaceId),
+      backendId: 'openshell',
+    };
+  };
+
+  let automationScanTimer: ReturnType<typeof setInterval> | null = null;
+  let automationScanInFlight: Promise<void> | null = null;
+  const runScheduledScanTick = (): void => {
+    if (shutdown.aborted || automationScanInFlight) return;
+    automationScanInFlight = (async () => {
+      try {
+        const results = await runAutomationScanOnce({
+          schedules: automationStore,
+          resolveSelection: resolveAutomationSelection,
+          onError: (error) => {
+            if (!shutdown.aborted) {
+              logRedactedErrorCause('automation_scan_error', error, {});
+            }
+          },
+        });
+        for (const result of results) {
+          if (result.status === 'accepted') {
+            await turnRunner
+              .beginAutomationTurn({
+                workspaceId: result.occurrence.workspaceId,
+                threadId: result.occurrence.snapshot.threadId,
+                turnId: result.turn.id,
+                queueEntryId: result.occurrence.queueEntryId,
+              })
+              .catch((error) => {
+                if (!shutdown.aborted) {
+                  logRedactedErrorCause('automation_dispatch_error', error, {
+                    workspaceId: result.occurrence.workspaceId,
+                    turnId: result.turn.id,
+                  });
+                }
+              });
+          }
+        }
+      } catch (error) {
+        if (!shutdown.aborted) {
+          logRedactedErrorCause('automation_scan_tick_error', error, {});
+        }
+      }
+    })().finally(() => {
+      automationScanInFlight = null;
+    });
+  };
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context) => {
     const [checkpoint, preparation] = await Promise.all([
@@ -258,6 +394,9 @@ export function createExecutionModule(
       ...createRecoveryOperationImplementations({
         dataRoot,
       }),
+      ...createEnvironmentOperationImplementations({
+        dataRoot,
+      }),
       ...createWorkerEnvironmentOperationImplementations({
         operations: workerEnvironmentOperations,
         preparation: workerEnvironmentPreparation,
@@ -282,6 +421,9 @@ export function createExecutionModule(
     },
     start: () => {
       turnRunner.start();
+      runScheduledScanTick();
+      automationScanTimer = setInterval(runScheduledScanTick, 500);
+      automationScanTimer.unref?.();
       void activeWorkspaceTargets(dataRoot)
         .then((targets) =>
           workerEnvironmentPreparation.resumePendingInWorkspaces(
@@ -291,6 +433,11 @@ export function createExecutionModule(
         .catch(() => {});
     },
     stop: async () => {
+      if (automationScanTimer) {
+        clearInterval(automationScanTimer);
+        automationScanTimer = null;
+      }
+      await automationScanInFlight?.catch(() => {});
       await turnRunner.stop();
     },
   };
