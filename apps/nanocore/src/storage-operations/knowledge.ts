@@ -185,7 +185,7 @@ interface HeadReadInput {
   readonly receiptCheck?: z.infer<typeof ReceiptCheckSchema> | undefined;
 }
 
-interface HeadReadOutput {
+export interface HeadReadOutput {
   readonly head: ControlKnowledgeHead | null;
   readonly workspaceName: string | null;
   readonly threads: Readonly<Record<string, KnowledgeThreadVisibility>>;
@@ -1008,6 +1008,10 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
   proposalReverseCommit: defineNotebookHeadPublishOp(
     'knowledge.proposal.reverse-commit',
     'knowledge.proposal.reverse'
+  ),
+  packageImportCommit: defineNotebookHeadPublishOp(
+    'knowledge.package.import-commit',
+    'knowledge.package.import'
   ),
 
   proposalDraftCommit: {

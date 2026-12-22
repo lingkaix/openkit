@@ -1,3 +1,4 @@
+import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -8,7 +9,7 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Knowledge: Workspace Notebook, Sources, Proposals, review attention, and self User Memory. */
+/** Knowledge: Workspace Notebook, Sources, Proposals, packages, review attention, and self User Memory. */
 export function createKnowledgeModule(services: CoreServices): CoreModule {
   return {
     owner: 'Knowledge',
@@ -19,6 +20,7 @@ export function createKnowledgeModule(services: CoreServices): CoreModule {
         runtimeConfig: services.runtimeConfig,
       }),
     },
+    routes: (app) => registerKnowledgePackageRoutesOffMain(app, services),
     commandIntentChecks: {
       'memory.forget': checkMemoryForgetCommandIntent({
         dataRoot: services.dataRoot,

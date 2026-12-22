@@ -129,7 +129,7 @@ type CoreKnowledgeHandlers = Pick<
 const workspaceKnowledgeGates = new Map<string, Promise<void>>();
 
 /** Serializes in-process Knowledge mutations for one `(dataRoot, workspaceId)` pair. */
-async function withWorkspaceKnowledgeGate<T>(
+export async function withWorkspaceKnowledgeGate<T>(
   dataRoot: string,
   workspaceId: string,
   fn: () => Promise<T>
@@ -263,7 +263,7 @@ function projectKnowledgeProposalPreview(
   return ReadKnowledgeProposalResponseSchema.parse(response);
 }
 
-function mapKnowledgeError(error: unknown): never {
+export function mapKnowledgeError(error: unknown): never {
   if (error instanceof OperationError) throw error;
   if (error instanceof IdempotencyKeyConflictError) {
     throw new OperationError(
@@ -380,7 +380,7 @@ async function readVerifiedContentFileAsync(
   }
 }
 
-async function writeImmutableContentFileAsync(
+export async function writeImmutableContentFileAsync(
   workspaceRoot: string,
   knowledgeBaseId: string,
   workspaceId: string,
@@ -508,7 +508,7 @@ async function ensureWorkspaceConfigKnowledgeBaseId(
   return kbId;
 }
 
-async function readHeadOffMain(
+export async function readHeadOffMain(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
@@ -550,7 +550,7 @@ async function readHeadOffMain(
  * Lazily initializes a Workspace's Knowledge Base and empty Git Notebook ONLY when SQLite confirms
  * no head exists AND no orphaned `notebook.git` directory exists on disk.
  */
-async function ensureWorkspaceKnowledgeInitialized(
+export async function ensureWorkspaceKnowledgeInitialized(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
@@ -667,14 +667,14 @@ async function ensureWorkspaceKnowledgeInitialized(
   return committed.value.head;
 }
 
-interface LoadedWorkspaceNotebook {
+export interface LoadedWorkspaceNotebook {
   readonly workspaceRoot: string;
   readonly head: ControlKnowledgeHead;
   readonly scopeSchemaText: string;
   readonly notebook: KnowledgeNotebook;
 }
 
-async function loadNotebookForHead(
+export async function loadNotebookForHead(
   workspaceRoot: string,
   head: ControlKnowledgeHead
 ): Promise<LoadedWorkspaceNotebook> {
@@ -688,7 +688,7 @@ async function loadNotebookForHead(
   return { workspaceRoot, head, scopeSchemaText, notebook };
 }
 
-function decodeWorkspaceSourcePointers(
+export function decodeWorkspaceSourcePointers(
   workspaceId: string,
   head: ControlKnowledgeHead,
   scopeSchemaText: string,
@@ -710,7 +710,7 @@ function decodeWorkspaceSourcePointers(
   return result;
 }
 
-function isSourceLineageReadable(
+export function isSourceLineageReadable(
   pointer: SourcePointer,
   threads: Readonly<Record<string, KnowledgeThreadVisibility>>,
   turns: Readonly<Record<string, KnowledgeTurnVisibility>>
@@ -726,7 +726,7 @@ function isSourceLineageReadable(
   return true;
 }
 
-async function checkSourcesLineageVisibility(
+export async function checkSourcesLineageVisibility(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
@@ -761,7 +761,7 @@ function projectPublicSource(workspaceId: string, pointer: SourcePointer) {
   };
 }
 
-function extractPageSourceRefs(path: string, content: string): readonly string[] {
+export function extractPageSourceRefs(path: string, content: string): readonly string[] {
   const parsed = parseOkfDocument({ path, content });
   if (!parsed.ok) return [];
   const refs = parsed.document.frontmatter.source_refs;
