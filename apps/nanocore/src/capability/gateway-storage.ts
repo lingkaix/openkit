@@ -29,6 +29,11 @@ import { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  type PreparedControlPermissionDecision,
+  PreparedControlPermissionDecisionSchema,
+  recordProductPermissionDecisionInTx,
+} from '../policy/policy-storage.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import { readThreadRow, readTurnRow } from '../runtime/history-records.js';
 import { WorkerCapabilityMcpToolSchema } from '../storage/control-store-input.js';
@@ -236,6 +241,8 @@ export interface StartedCapabilityCall<
   id: string;
   inserted: boolean;
   context: C;
+  /** How a call that an earlier start recorded already ended. */
+  ended?: { readonly status: string; readonly errorCode: string | null };
 }
 
 /** Usage measurement input linked to one call. */
@@ -414,6 +421,7 @@ const ScopeTargetSchema = z
 const CallStartInputSchema = ScopeTargetSchema.extend({
   callId: z.string().min(1).optional(),
   context: CallContextInputSchema,
+  decision: PreparedControlPermissionDecisionSchema.optional(),
   auditLineage: AuditLineageSchema.optional(),
   systemPromptDigest: z.string().min(1).optional(),
   initializeRaw: z.boolean().optional(),
@@ -1052,6 +1060,8 @@ export function startCapabilityCallInTx(
   input: {
     readonly callId?: string | undefined;
     readonly context: GatewayCallContext | ServerGatewayCallContext;
+    /** The decision that let this call run or refused it. It is stored with the call or not at all. */
+    readonly decision?: PreparedControlPermissionDecision | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
@@ -1208,6 +1218,13 @@ export function startCapabilityCallInTx(
     });
     appendAuditEvent(tx, auditEvent);
   }
+  if (insertion.changes === 1 && input.decision) {
+    recordProductPermissionDecisionInTx(tx, {
+      ownerScope: scope === 'workspace' ? 'workspace' : 'server',
+      workspaceId,
+      decision: input.decision,
+    });
+  }
 
   let stored: CapabilityCallRow | undefined;
   if (context.requestId) {
@@ -1230,7 +1247,8 @@ export function startCapabilityCallInTx(
     if (
       byId &&
       byId.workspace_id === workspaceId &&
-      byId.request_id === (context.requestId ?? null) &&
+      // The owner of a call may link its request and its Item after the start.
+      (context.requestId == null || byId.request_id === context.requestId) &&
       byId.family === context.family &&
       byId.operation === context.operation
     ) {
@@ -1248,7 +1266,7 @@ export function startCapabilityCallInTx(
     stored.capability_id !== protocolCall.capabilityId ||
     stored.thread_id !== protocolCall.threadId ||
     stored.turn_id !== protocolCall.turnId ||
-    stored.item_id !== protocolCall.itemId ||
+    (protocolCall.itemId !== null && stored.item_id !== protocolCall.itemId) ||
     stored.agent_id !== protocolCall.agentId ||
     stored.launch_id !== protocolCall.launchId ||
     stored.package_snapshot_id !== protocolCall.packageSnapshotId ||
@@ -1296,6 +1314,9 @@ export function startCapabilityCallInTx(
         ? { workspaceId: workspaceId! }
         : { owner: { kind: 'server' as const } }),
     },
+    ...(insertion.changes === 0 && stored.completed_at
+      ? { ended: { status: stored.status, errorCode: stored.error_code } }
+      : {}),
   };
 
   if (input.initializeRaw) {
@@ -1471,6 +1492,25 @@ export function recordUsageInTx(
     ids.push(usage.id);
   }
   return ids;
+}
+
+/**
+ * Links a running call to the Item of the request that holds it, and to the request id that the
+ * caller used for it. The link tells a repeat of the call which request it already has.
+ */
+export function linkCapabilityCallInTx(
+  tx: StorageWriteTx,
+  callId: string,
+  link: { readonly itemId: string; readonly requestId?: string | undefined }
+): void {
+  const { changes } = tx.run(
+    `UPDATE capability_calls SET item_id = ?, request_id = COALESCE(request_id, ?)
+     WHERE call_id = ? AND status = 'running' AND item_id IS NULL`,
+    link.itemId,
+    link.requestId ?? null,
+    callId
+  );
+  if (changes !== 1) refuse('capability_call_conflict', 'call-link');
 }
 
 /** Clears item linkage on a running capability call inside a write transaction. */
@@ -2685,6 +2725,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       startCapabilityCallInTx(ctx.tx, payload.scope, payload.workspaceId ?? null, {
         ...(payload.callId !== undefined ? { callId: payload.callId } : {}),
         context: payload.context as GatewayCallContext | ServerGatewayCallContext,
+        ...(payload.decision !== undefined ? { decision: payload.decision } : {}),
         ...(payload.auditLineage !== undefined ? { auditLineage: payload.auditLineage } : {}),
         ...(payload.systemPromptDigest !== undefined
           ? { systemPromptDigest: payload.systemPromptDigest }
@@ -3629,6 +3670,8 @@ export async function startCapabilityCallOffMain(
   input: {
     readonly callId?: string | undefined;
     readonly context: GatewayCallContext | ServerGatewayCallContext;
+    /** The decision that let this call run or refused it. It is stored with the call or not at all. */
+    readonly decision?: PreparedControlPermissionDecision | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
@@ -3645,6 +3688,7 @@ export async function startCapabilityCallOffMain(
         ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
         callId: input.callId ?? allocateEntityId('cap'),
         context: input.context as z.infer<typeof CallContextInputSchema>,
+        ...(input.decision !== undefined ? { decision: input.decision } : {}),
         ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
         ...(input.systemPromptDigest !== undefined
           ? { systemPromptDigest: input.systemPromptDigest }

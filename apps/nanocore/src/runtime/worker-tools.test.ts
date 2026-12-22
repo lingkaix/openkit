@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
-import { copyRoot, disposeCores, ok } from '../test-support/core-process.js';
+import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -81,6 +81,7 @@ const report = (worker: WorkerTurn, over: Record<string, unknown> = {}) => ({
   mediaType: 'text/markdown',
   ...over,
 });
+type Row = Readonly<Record<string, unknown>>;
 const SUBMIT = 'work_artifact_submit';
 
 it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may hand in a file', async () => {
@@ -190,6 +191,125 @@ it('A-POL-118: a call has no effect when a person refuses it, or allows it after
     late.host
   );
   expect(next.input).toContain('"disposition":"execution-error","reason":"turn_not_active"');
+});
+
+it('A-PRT-104, A-FLT-60: a repeat of a call keeps the request that it joined, also after the decision and a restart', async () => {
+  const { core, host, worker, owner, workspaceId, pending, decide, requests } =
+    await waitingForApproval();
+  // The answer to call 8 got lost, and the person decided before the Worker repeated it.
+  expect(await use(worker, SUBMIT, report(worker), 8)).toEqual(pending);
+  ok(await decide('denied'));
+  expect(await use(worker, SUBMIT, report(worker), 8)).toEqual(pending);
+  expect(await use(worker, SUBMIT, report(worker), 7)).toEqual(pending);
+  expect(await requests()).toHaveLength(1);
+  // A new call after the decision is a new occurrence, so the person is asked again.
+  expect((await use(worker, SUBMIT, report(worker), 9)).requestId).not.toBe(pending.requestId);
+  const [request, ...later] = await requests();
+  expect(later).toHaveLength(1);
+
+  // A restart ends the Turn, so nobody can repeat its calls. Their records still name the request.
+  await core.stop();
+  await host.disconnect();
+  const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  const { capabilityCalls } = ok(await next.call('usage.read', { workspaceId }, owner.session));
+  expect(
+    capabilityCalls.filter(({ itemId }: { itemId: string }) => itemId === request.id)
+  ).toHaveLength(2);
+});
+
+it('mediation.md, Capability Call: a call that failed stays failed, and a new call has its own record', async () => {
+  const { files, worker, read } = await runningWorker();
+  const calls = async () => {
+    const { capabilityCalls, usageRecords } = await read('usage.read');
+    return {
+      ends: capabilityCalls
+        .map(({ status, errorCode }: Record<string, unknown>) => [status, errorCode])
+        .sort(),
+      used: usageRecords.length,
+    };
+  };
+  expect(await use(worker, SUBMIT, report(worker), 9)).toMatchObject({ code: 'not_found' });
+  files.set('report.md', Buffer.from('# First'));
+  expect(await use(worker, SUBMIT, report(worker), 9)).toMatchObject({ code: 'not_found' });
+  expect((await read('artifact.list')).items).toEqual([]);
+  expect(await calls()).toEqual({ ends: [['failed', 'not_found']], used: 1 });
+
+  // A client that starts again counts from the start: the same number carries another call.
+  const other = report(worker, { requestId: 'other', title: 'Other' });
+  const { artifactId } = await use(worker, SUBMIT, other, 9);
+  expect(await use(worker, SUBMIT, other, 9)).toEqual({ artifactId });
+  expect((await read('artifact.list')).items).toMatchObject([{ id: artifactId }]);
+  expect(await calls()).toEqual({
+    ends: [
+      ['failed', 'not_found'],
+      ['succeeded', null],
+    ],
+    used: 2,
+  });
+  const { auditEvents } = await read('audit.workspace-list');
+  expect(
+    auditEvents
+      .filter(({ action }: { action: string }) => action === 'capability.finish')
+      .map(({ outcome }: { outcome: string }) => outcome)
+      .sort()
+  ).toEqual(['failed', 'succeeded']);
+});
+
+it('A-POL-118: the decision about an approved call is stored with its record, also when it may not run', async () => {
+  const executions = async ({
+    read,
+  }: {
+    read: (operation: string) => Promise<Record<string, Row[]>>;
+  }) => {
+    const { permissionDecisions } = await read('permission.workspace-list');
+    const { auditEvents } = await read('audit.workspace-list');
+    const { capabilityCalls, usageRecords } = await read('usage.read');
+    return (permissionDecisions ?? []).map((decision) => {
+      const { capabilityCallId } = decision.contextSummary as Row;
+      const own = (list: readonly Row[] = []) =>
+        list.filter((record) => record.capabilityCallId === capabilityCallId);
+      return {
+        result: decision.result,
+        reasonCode: decision.reasonCode,
+        approvalId: decision.approvalId,
+        call: capabilityCalls?.find(({ id }) => id === capabilityCallId)?.status,
+        used: own(usageRecords).length,
+        audited: own(auditEvents)
+          .map(({ action }) => action)
+          .sort(),
+      };
+    });
+  };
+  const audited = ['capability.admit', 'capability.finish', 'permission.decision'];
+
+  const allowed = await waitingForApproval();
+  expect(await executions(allowed)).toEqual([]);
+  ok(await allowed.decide('granted'));
+  expect(await executions(allowed)).toEqual([
+    {
+      result: 'allow',
+      reasonCode: 'mcp_approval_grant_reauthorized',
+      approvalId: allowed.pending.requestId,
+      call: 'succeeded',
+      used: 1,
+      audited,
+    },
+  ]);
+
+  const late = await waitingForApproval();
+  accepted(await late.worker.finish());
+  await endOfTask(late.core, late.host, late.task, late.owner);
+  ok(await late.decide('granted'));
+  expect(await executions(late)).toEqual([
+    {
+      result: 'deny',
+      reasonCode: 'mcp_approval_submission_refused',
+      approvalId: late.pending.requestId,
+      call: 'failed',
+      used: 0,
+      audited,
+    },
+  ]);
 });
 
 it('mediation.md, Capability Call: each call is recorded once, apart from what it stored', async () => {
@@ -308,6 +428,52 @@ it('A-PRT-63: a question is asked once, never for a secret, and only a bounded n
   expect(items.filter(({ type }: { type: string }) => type === 'user-input-request')).toMatchObject(
     [{ userInputRequestId: requestId, prompt: 'The path divides.' }]
   );
-  for (let more = 1; more < 16; more++) await ask(randomUUID());
-  expect(await ask(randomUUID())).toMatchObject({ code: 'request_limit_reached' });
+  const another = (more: number) => ask(randomUUID(), { question: `Which of the ${more} ways?` });
+  for (let more = 1; more < 16; more++)
+    expect(await another(more)).toMatchObject({ status: 'pending-input' });
+  expect(await another(16)).toMatchObject({ code: 'request_limit_reached' });
+  // An equal question needs no place of its own, and neither does a repeat of it.
+  const joined = randomUUID();
+  expect(await ask(joined)).toEqual(pending);
+  expect(await ask(joined)).toEqual(pending);
+  expect(await ask(joined, { question: 'Up or down?' })).toMatchObject({
+    code: 'idempotency_key_conflict',
+  });
+});
+
+it('A-PRT-104: a question that joined another keeps that request after the answer', async () => {
+  const { core, worker, owner, workspaceId, read } = await runningWorker();
+  const { threadId, turnId } = worker.lineage;
+  const question = { id: 'side', header: 'Side', question: 'Left or right?', options: null };
+  const questions = [{ ...question, isOther: true, isSecret: false }];
+  const ask = (requestId: string) =>
+    use(worker, 'work_input_request', { requestId, prompt: 'The path divides.', questions });
+  const [first, joined] = [randomUUID(), randomUUID()];
+  const pending = await ask(first);
+  expect(await ask(joined)).toEqual(pending);
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'question.answer',
+      {
+        workspaceId,
+        threadId,
+        turnId,
+        userInputRequestId: first,
+        requestId,
+        answers: { side: ['Left'] },
+      },
+      owner.session,
+      requestId
+    )
+  );
+  // Each repeat is a new call of the protocol, because the Worker lost the answer to the first.
+  expect(await ask(joined)).toEqual(pending);
+  expect(await ask(first)).toEqual(pending);
+  const { items } = await read('thread.items', { threadId });
+  const asked = () =>
+    items.filter(({ type }: { type: string }) => type === 'user-input-request').length;
+  expect(asked()).toBe(1);
+  // The same question under a new id is a new question once the first has its answer.
+  expect((await ask(randomUUID())).requestId).not.toBe(first);
 });

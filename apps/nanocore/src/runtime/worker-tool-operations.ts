@@ -17,6 +17,7 @@ import {
   createArtifact,
   parseArtifactInput,
 } from '../artifact-storage-operations.js';
+import { linkCapabilityCallInTx } from '../capability/gateway-storage.js';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import {
   ANSWERS_NO_RECORD,
@@ -45,6 +46,9 @@ import { readItemEntry, readThreadRow, readTurnRow, type TurnRow } from './histo
  * Each write runs on the current authority of the person that the Worker acts for, and only while the
  * Turn of that Worker runs. A Worker repeats a call whose answer it did not get, so the record itself
  * tells whether a call is a repeat.
+ *
+ * A call that asks for something which already waits for the person joins that request. The record of
+ * the call keeps the Item of its request, so a repeat finds the same request after the decision too.
  */
 
 const workerTurnShape = {
@@ -72,8 +76,12 @@ const SubmittedInput = z.strictObject({
   artifactId: ArtifactIdSchema,
   meaning: z.string(),
 });
+const HeldInput = z.strictObject({ ...workerTurnShape, callId: z.string().min(1) }).omit({
+  requestId: true,
+});
 const AskInput = z.strictObject({
   ...workerTurnShape,
+  callId: z.string().min(1),
   /** Names the question everywhere, so it has to be unique. */
   requestId: RequestIdSchema,
   requestItemId: z.string().min(1),
@@ -84,6 +92,7 @@ const AskInput = z.strictObject({
 });
 const ApprovalInput = z.strictObject({
   ...workerTurnShape,
+  callId: z.string().min(1),
   requestItemId: z.string().min(1),
   launchId: LaunchIdSchema,
   packageSnapshotId: z.string().min(1),
@@ -98,6 +107,7 @@ type Approval = z.output<typeof ApprovalInput>;
 type Submit = z.output<typeof SubmitInput>;
 type Submitted = z.output<typeof SubmittedInput>;
 type Ask = z.output<typeof AskInput>;
+type Held = z.output<typeof HeldInput>;
 export type SubmitWorkerArtifactInput = z.input<typeof SubmitInput>;
 export type AskWorkerQuestionInput = z.input<typeof AskInput>;
 
@@ -141,50 +151,103 @@ function isSubmitted(tx: StorageReadTx, { artifactId, meaning }: Submitted | Sub
   return row !== undefined;
 }
 
-/** Tells whether this Turn asked this before. Any other request with the id is a conflict. */
-function isAsked(tx: StorageReadTx, input: Ask): boolean {
-  const gate = tx.get<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE request_id = ?`,
-    input.requestId
+/** A request that holds a call: the one that it raised, or an equal one that it joined. */
+type HoldingRequest = Pick<StoredGateRow, 'request_id' | 'request_item_id' | 'kind'>;
+
+/** The request that this call already has, whatever a person decided about it since. */
+function requestOfCall(tx: StorageReadTx, input: Pick<Held, 'callId' | 'threadId'>) {
+  return (
+    tx.get<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE thread_id = ?
+         AND request_item_id = (SELECT item_id FROM capability_calls WHERE call_id = ?)`,
+      input.threadId,
+      input.callId
+    ) ?? null
   );
-  if (!gate) return false;
-  // The Item of a question is short, so it is always in the database.
-  const entry = readItemEntry(tx, ownerOf(input), gate.request_item_id)?.entry;
+}
+
+/** What a stored question asks. Its Item is short, so it is always in the database. */
+function isSameQuestion(tx: StorageReadTx, input: Ask, itemId: string): boolean {
+  const entry = readItemEntry(tx, ownerOf(input), itemId)?.entry;
   const item = entry && 'value' in entry ? entry.value : undefined;
-  const asked = (prompt: unknown, questions: unknown, turnId: string) =>
-    sha256CanonicalJson({ prompt, questions, turnId });
-  if (
-    item?.type !== 'user-input-request' ||
-    asked(item.prompt, item.questions, gate.raising_turn_id) !==
-      asked(input.prompt, input.questions, input.turnId)
-  )
-    refuse('idempotency_key_conflict', 'question-request');
-  return true;
+  const asked = ({ prompt, questions }: Pick<Ask, 'prompt' | 'questions'>) =>
+    sha256CanonicalJson({ prompt, questions });
+  return item?.type === 'user-input-request' && asked(item) === asked(input);
 }
 
 /**
- * The request that already holds this exact call: the one that the same call raised before, or one
- * that still waits for a person. An approved or refused call does not decide about a later one.
+ * The request that holds this question: the one that its request id named before, or an equal one of
+ * the Agent that still waits. The same id for another question or in another Turn is a conflict.
  */
-function heldApproval(tx: StorageReadTx, input: Approval): string | null {
-  const isSameCall = (gate: StoredGateRow) =>
-    gate.server_id === input.serverId &&
-    gate.catalog_revision === input.catalogRevision &&
-    gate.tool_name === input.toolName &&
-    gate.arguments_digest === input.argumentsDigest &&
-    gate.agent_id === input.agentId &&
-    gate.responsible_user_id === input.responsibleUserId;
-  const gates = tx.all<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-     WHERE request_id = ? OR (thread_id = ? AND state = 'pending' AND server_id IS NOT NULL)
-     ORDER BY request_id`,
+function heldQuestion(
+  tx: StorageReadTx,
+  input: Ask
+): (HoldingRequest & { readonly named: boolean }) | null {
+  const named = tx.get<HoldingRequest & { readonly turn_id: string }>(
+    `SELECT request_id, request_item_id, kind, raising_turn_id AS turn_id
+     FROM pending_requests WHERE request_id = ?
+     UNION ALL
+     SELECT p.request_id, p.request_item_id, p.kind, c.turn_id
+     FROM capability_calls c JOIN pending_requests p ON p.request_item_id = c.item_id
+     WHERE c.workspace_id = ? AND c.request_id = ? AND c.family = 'mcp'
+     LIMIT 1`,
     input.requestId,
+    input.workspaceId,
+    input.requestId
+  );
+  if (named) {
+    if (named.turn_id !== input.turnId || !isSameQuestion(tx, input, named.request_item_id))
+      refuse('idempotency_key_conflict', 'question-request');
+    return { ...named, named: true };
+  }
+  const waiting = tx.all<HoldingRequest>(
+    `SELECT request_id, request_item_id, kind FROM pending_requests
+     WHERE thread_id = ? AND agent_id = ? AND state = 'pending' AND kind = 'user-input'
+     ORDER BY request_id`,
+    input.threadId,
+    input.agentId
+  );
+  const equal = waiting.find((gate) => isSameQuestion(tx, input, gate.request_item_id));
+  return equal ? { ...equal, named: false } : null;
+}
+
+/**
+ * The request that holds this exact call: the one that the same call has, or an equal one that still
+ * waits for a person. An approved or refused call does not decide about a later one.
+ */
+function heldApproval(tx: StorageReadTx, input: Approval): HoldingRequest | null {
+  const own = requestOfCall(tx, input);
+  if (own) return own;
+  const waiting = tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE thread_id = ? AND state = 'pending' AND server_id IS NOT NULL
+     ORDER BY request_id`,
     input.threadId
   );
-  const raised = gates.find(({ request_id }) => request_id === input.requestId);
-  if (raised && !isSameCall(raised)) refuse('idempotency_key_conflict', 'approval-request');
-  return (raised ?? gates.find(isSameCall))?.request_id ?? null;
+  return (
+    waiting.find(
+      (gate) =>
+        gate.server_id === input.serverId &&
+        gate.catalog_revision === input.catalogRevision &&
+        gate.tool_name === input.toolName &&
+        gate.arguments_digest === input.argumentsDigest &&
+        gate.agent_id === input.agentId &&
+        gate.responsible_user_id === input.responsibleUserId
+    ) ?? null
+  );
 }
+
+/** Binds the answer of a raising write to the request that the call has once it is written. */
+const answersRequest = <T extends Pick<Ask, 'requestId' | 'callId' | 'threadId'>>(
+  held: (tx: StorageReadTx, input: T) => HoldingRequest | null
+) => ({
+  requested: (ctx: StorageReadContext, input: T) =>
+    held(ctx.tx, input)?.request_id ?? input.requestId,
+  key: (requestId: string) => requestId,
+  project: (tx: StorageReadTx, input: T) =>
+    requestOfCall(tx, input)?.request_id ?? refuse('recovery_required', 'call-request'),
+});
 
 export const workerToolOperations = defineOwnerStorageOperations('History', {
   /** Answers a repeat before the file is read again, because it can have changed since. */
@@ -255,14 +318,18 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
       return null;
     },
   },
-  /** Finds the request that holds one call which a person has to approve. */
-  heldApproval: {
+  /** Finds the request that one call already has. */
+  held: {
     ...shared,
     kind: 'read',
-    op: 'history.worker-tool.held-approval',
-    validateInput: (payload: unknown) => parseArtifactInput(ApprovalInput, payload),
-    validateOutput: (value: unknown) => value as string | null,
-    handler: (ctx: StorageReadContext, input: Approval) => heldApproval(ctx.tx, input),
+    op: 'history.worker-tool.held',
+    validateInput: (payload: unknown) => parseArtifactInput(HeldInput, payload),
+    validateOutput: (value: unknown) =>
+      value as { readonly requestId: string; readonly kind: StoredGateRow['kind'] } | null,
+    handler: (ctx: StorageReadContext, input: Held) => {
+      const request = requestOfCall(ctx.tx, input);
+      return request && { requestId: request.request_id, kind: request.kind };
+    },
   },
   /** Asks a person to approve one exact call of a Tool. Nothing of the call happens before. */
   requestApproval: {
@@ -273,12 +340,17 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
     effects: (ctx: StorageReadContext, input: Approval): LifecycleEffect[] =>
       heldApproval(ctx.tx, input) ? [] : gateCreationEffects({ ...input, blocking: false }),
     validateInput: (payload: unknown) => parseArtifactInput(ApprovalInput, payload),
-    validateOutput: (value: unknown) => value as null,
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as string,
+    answer: answersRequest(heldApproval),
     receipt: { mode: 'none' as const },
-    handler: (ctx: StorageWriteContext, input: Approval): null => {
+    handler: (ctx: StorageWriteContext, input: Approval): void => {
       const { revision } = requireRunningTurn(ctx.tx, input);
-      if (heldApproval(ctx.tx, input)) return null;
+      const held = heldApproval(ctx.tx, input);
+      if (held) {
+        if (!requestOfCall(ctx.tx, input))
+          linkCapabilityCallInTx(ctx.tx, input.callId, { itemId: held.request_item_id });
+        return;
+      }
       const { workspaceId, threadId, toolName } = input;
       createGateInTx(ctx, {
         requestId: input.requestId,
@@ -309,7 +381,7 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
           packageDigest: input.packageSnapshotId,
         },
       });
-      return null;
+      linkCapabilityCallInTx(ctx.tx, input.callId, { itemId: input.requestItemId });
     },
   },
   /** Records a question for the person. The Worker goes on; the answer comes with a later Turn. */
@@ -319,14 +391,22 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
     op: 'history.worker-tool.ask',
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
     effects: (ctx: StorageReadContext, input: Ask): LifecycleEffect[] =>
-      isAsked(ctx.tx, input) ? [] : gateCreationEffects({ ...input, blocking: false }),
+      heldQuestion(ctx.tx, input) ? [] : gateCreationEffects({ ...input, blocking: false }),
     validateInput: (payload: unknown) => parseArtifactInput(AskInput, payload),
-    validateOutput: (value: unknown) => value as null,
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as string,
+    answer: answersRequest(heldQuestion),
     receipt: { mode: 'none' as const },
-    handler: (ctx: StorageWriteContext, input: Ask): null => {
+    handler: (ctx: StorageWriteContext, input: Ask): void => {
       const { revision } = requireRunningTurn(ctx.tx, input);
-      if (isAsked(ctx.tx, input)) return null;
+      const held = heldQuestion(ctx.tx, input);
+      if (held) {
+        linkCapabilityCallInTx(ctx.tx, input.callId, {
+          itemId: held.request_item_id,
+          // The next call with this request id finds the request that this one joined.
+          ...(held.named ? {} : { requestId: input.requestId }),
+        });
+        return;
+      }
       const { workspaceId, threadId, turnId, requestId } = input;
       createGateInTx(ctx, {
         requestId,
@@ -345,7 +425,7 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
         prompt: input.prompt,
         questions: input.questions,
       });
-      return null;
+      linkCapabilityCallInTx(ctx.tx, input.callId, { itemId: input.requestItemId });
     },
   },
 });
