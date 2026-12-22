@@ -1106,9 +1106,15 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     const coreAfterDelete = openCoreDb(dataRoot);
     try {
-      const fence = coreAfterDelete.sqlite
-        .prepare('SELECT value FROM server_settings WHERE key = ?')
-        .get(`vault.supply.fence:workspace:${sealTarget.id}`);
+      const reg = coreAfterDelete.sqlite
+        .prepare(
+          'SELECT status, lifecycle_state, active_db_generation FROM workspace_registry WHERE workspace_id = ?'
+        )
+        .get(sealTarget.id) as {
+        status: string;
+        lifecycle_state: string;
+        active_db_generation: number | null;
+      };
       const plan = coreAfterDelete.sqlite
         .prepare('SELECT status FROM vault_injection_plans WHERE plan_id = ?')
         .get('vip_1') as { status: string };
@@ -1120,7 +1126,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           `SELECT COUNT(*) AS count FROM audit_events WHERE workspace_id = ? AND action = 'workspace.delete' AND request_id = ?`
         )
         .get(sealTarget.id, delReqId) as { count: number };
-      expect(fence).toBeDefined();
+      expect(reg).toEqual({
+        status: 'deleted',
+        lifecycle_state: 'deleted',
+        active_db_generation: null,
+      });
       expect(plan.status).toBe('revoked');
       expect(receipt.revocation_status).toBe('stale-session');
       expect(deleteAudit.count).toBe(1);

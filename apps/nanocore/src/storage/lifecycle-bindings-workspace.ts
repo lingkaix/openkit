@@ -260,11 +260,6 @@ export function isReservedPersonalWorkspaceInTx(
 }
 
 function isWorkspaceVaultSealedInTx(tx: StorageReadTx, workspaceId: string): boolean {
-  const fence = tx.get<{ readonly ok: number }>(
-    'SELECT 1 AS ok FROM server_settings WHERE key = ? LIMIT 1',
-    `vault.supply.fence:workspace:${workspaceId}`
-  );
-  if (!fence) return false;
   const activePlan = tx.get<{ readonly ok: number }>(
     `SELECT 1 AS ok
      FROM vault_injection_plans
