@@ -1113,3 +1113,47 @@ export function lightAppRoot(dataRoot: string, workspaceId: string, appId: strin
 export function lightAppDbPath(dataRoot: string, workspaceId: string, appId: string): string {
   return join(lightAppRoot(dataRoot, workspaceId, appId), 'data.sqlite');
 }
+
+/** Reserved sibling namespace under `workspaces/` holding whole-root restore trees (`design-ws-restore-1222.md`). */
+export const WORKSPACE_RESTORE_NAMESPACE_DIR = '.restore';
+
+/** Resolves the fixed live root `workspaces/<workspaceId>` (`L`). */
+export function workspaceLiveDir(dataRoot: string, workspaceId: string): string {
+  return resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+}
+
+/** Resolves the reserved restore slot `workspaces/.restore/<workspaceId>/<w7Revision>`. */
+export function workspaceRestoreSlotDir(
+  dataRoot: string,
+  workspaceId: string,
+  w7Revision: number
+): string {
+  if (!Number.isSafeInteger(w7Revision) || w7Revision <= 0) {
+    throw new Error('Workspace restore slot requires a positive W7 revision.');
+  }
+  return resolveDataRootPath(
+    dataRoot,
+    'workspaces',
+    WORKSPACE_RESTORE_NAMESPACE_DIR,
+    workspaceId,
+    String(w7Revision)
+  );
+}
+
+/** Resolves the private candidate root `S` inside one restore slot. */
+export function workspaceRestoreCandidateDir(
+  dataRoot: string,
+  workspaceId: string,
+  w7Revision: number
+): string {
+  return join(workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision), 'candidate');
+}
+
+/** Resolves the private predecessor root `P` inside one restore slot. */
+export function workspaceRestorePredecessorDir(
+  dataRoot: string,
+  workspaceId: string,
+  w7Revision: number
+): string {
+  return join(workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision), 'predecessor');
+}

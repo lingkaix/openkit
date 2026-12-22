@@ -678,7 +678,7 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
     const workspacesRoot = join(dataRoot, 'workspaces');
     if (existsSync(workspacesRoot)) {
       for (const entry of readdirSync(workspacesRoot, { withFileTypes: true })
-        .filter((e) => e.isDirectory())
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
         .sort((a, b) => compareCodeUnits(a.name, b.name))) {
         workspaceIds.push(entry.name);
       }

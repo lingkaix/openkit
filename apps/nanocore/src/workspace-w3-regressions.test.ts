@@ -19,6 +19,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isScopeAdmitted } from './bootstrap/readiness.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
@@ -27,11 +28,20 @@ import { beginWorkspaceCaptureWrite } from './runtime/workspace-snapshot-chain.j
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
 import { controlStoreFor } from './storage/control-store.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import { openCoreDb } from './storage/db.js';
 import * as fileWorkerClient from './storage/file-worker-client.js';
-import { ensureLayout, serverStoragePath, workspaceGenerationPath } from './storage/fs-layout.js';
+import {
+  ensureLayout,
+  serverStoragePath,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+  workspaceRestoreCandidateDir,
+  workspaceRestorePredecessorDir,
+  workspaceRestoreSlotDir,
+} from './storage/fs-layout.js';
 import { runLifecycleTransition } from './storage/lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
@@ -55,6 +65,7 @@ import {
   createWorkspaceOffMain,
   deriveWorkspaceInvitationId,
   readWorkspaceMemberStatusOffMain,
+  recoverRestoringWorkspaces,
 } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
@@ -569,7 +580,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const heldWorkspaceId = heldWs.id;
     const backupId = allocateEntityId('wsbak');
-    await captureWorkspaceBackupOffMain(dataRoot, {
+    const heldBackup = await captureWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
       workspaceId: heldWorkspaceId,
       backupId,
@@ -609,6 +620,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           workspaceId: heldWorkspaceId,
           expectedRegistryRevision: heldRev,
           requestId: randomUUID(),
+          sourceBackupId: backupId,
+          sourceManifestDigest: heldBackup.capture!.manifestDigest,
+          preservationBackupId: allocateEntityId('wsbak'),
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -1412,5 +1426,440 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const p999Ms = histogram.percentile(99.9) / 1e6;
     expect(p99Ms).toBeLessThanOrEqual(20);
     expect(p999Ms).toBeLessThanOrEqual(50);
+  });
+
+  it('performs whole-root restore with preservation backup, unified W7/W1 intent_json, schedule auth clearing, config reload, replay, and day-8 expiry (Commit 2B)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin-2b-restore@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Restore V1 Name',
+    });
+    const workspaceId = ws.id;
+    const wsRoot = workspaceLiveDir(dataRoot, workspaceId);
+
+    // Seed custom user root, empty dir with mode, shared file, and a paused schedule with stale authorization.
+    mkdirSync(join(wsRoot, 'custom-notes', 'empty-v1'), { recursive: true, mode: 0o750 });
+    chmodSync(join(wsRoot, 'custom-notes', 'empty-v1'), 0o750);
+    writeFileSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'), 'v1-only');
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'v1-shared-bytes');
+    await shutdownAllCoreStorageClients();
+    const wsDb1 = new Database(workspaceGenerationPath(wsRoot, workspaceId, 1));
+    try {
+      wsDb1
+        .prepare(
+          `INSERT INTO recurring_schedules (
+             schema_version, id, workspace_id, responsible_user_id, status, revision, next_scheduled_at, record_json
+           ) VALUES (1, 'sch_01a29bf6-0000-7000-8000-000000000001', ?, ?, 'paused', 1, NULL, ?)`
+        )
+        .run(
+          workspaceId,
+          adminId,
+          JSON.stringify({
+            schemaVersion: 1,
+            id: 'sch_01a29bf6-0000-7000-8000-000000000001',
+            workspaceId,
+            status: 'paused',
+            revision: 1,
+            nextScheduledAt: null,
+            authorization: { approvedBy: adminId, approvedAt: '2026-12-22T00:00:00.000Z' },
+          })
+        );
+    } finally {
+      wsDb1.close();
+    }
+
+    const backupId = allocateEntityId('wsbak');
+    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+      fileAdmission,
+    });
+    expect(captured.disposition).toBe('sealed');
+
+    // Mutate live tree post-backup: overwrite shared.txt, remove only-in-backup.txt, add extra-root/later-only.txt.
+    writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'v2-post-backup-bytes');
+    unlinkSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'));
+    mkdirSync(join(wsRoot, 'extra-root'), { recursive: true });
+    writeFileSync(join(wsRoot, 'extra-root', 'later-only.txt'), 'must-disappear-after-restore');
+
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      requestId: randomUUID(),
+    });
+
+    const reloaded: string[] = [];
+    const restoreReqId = randomUUID();
+    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+      requestId: restoreReqId,
+      acknowledgeLostSafety: true,
+      fileAdmission,
+      reloadRecoveredWorkspace: (id) => reloaded.push(id),
+    });
+    expect(restored.disposition).toBe('restored');
+    expect(reloaded).toEqual([workspaceId]);
+
+    // Whole-root verification: backup content returned, post-backup root completely gone, gen 2 active, gen 1 gone from L.
+    expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe('v1-shared-bytes');
+    expect(readFileSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'), 'utf8')).toBe(
+      'v1-only'
+    );
+    expect(existsSync(join(wsRoot, 'extra-root'))).toBe(false);
+    expect(existsSync(workspaceGenerationPath(wsRoot, workspaceId, 2))).toBe(true);
+    expect(existsSync(workspaceGenerationPath(wsRoot, workspaceId, 1))).toBe(false);
+    expect(existsSync(join(dataRoot, 'workspaces', '.restore', workspaceId))).toBe(false);
+
+    // Paused schedule's stale $.authorization must be cleared on restore.
+    await shutdownAllCoreStorageClients();
+    const wsDb2 = new Database(workspaceGenerationPath(wsRoot, workspaceId, 2), { readonly: true });
+    try {
+      const sch = wsDb2
+        .prepare('SELECT record_json FROM recurring_schedules WHERE id = ?')
+        .get('sch_01a29bf6-0000-7000-8000-000000000001') as { record_json: string };
+      expect(JSON.parse(sch.record_json).authorization).toBeNull();
+    } finally {
+      wsDb2.close();
+    }
+
+    // Verify unified W7 and W1 intent_json AND fresh preservation backup of predecessor gen 1 containing later-only.txt.
+    const coreDb = openCoreDb(dataRoot);
+    let preservationBackupId: string;
+    try {
+      const w7Row = coreDb.sqlite
+        .prepare(
+          `SELECT intent_json FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = 'W7' AND request_id = ?`
+        )
+        .get(restoreReqId) as { intent_json: string };
+      const w7 = JSON.parse(w7Row.intent_json);
+      expect(w7).toMatchObject({
+        command: 'workspace.backup-restore',
+        requestId: restoreReqId,
+        actor: { kind: 'user', id: adminId },
+        fromGeneration: 1,
+        toGeneration: 1,
+        sourceBackupId: backupId,
+        sourceManifestDigest: captured.capture!.manifestDigest,
+      });
+      preservationBackupId = w7.preservationBackupId;
+
+      const w1Row = coreDb.sqlite
+        .prepare(
+          `SELECT intent_json FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = 'W1' AND request_id = ?`
+        )
+        .get(restoreReqId) as { intent_json: string };
+      const w1 = JSON.parse(w1Row.intent_json);
+      expect(w1).toMatchObject({
+        command: 'workspace.backup-restore',
+        requestId: restoreReqId,
+        actor: { kind: 'user', id: adminId },
+        fromGeneration: 1,
+        toGeneration: 2,
+        restoreOriginalKey: `workspace-w7:${workspaceId}:${restoreReqId}`,
+        sourceBackupId: backupId,
+        preservationBackupId,
+      });
+    } finally {
+      coreDb.sqlite.close();
+    }
+
+    const presDir = join(
+      dataRoot,
+      'server',
+      'backups',
+      'workspaces',
+      workspaceId,
+      preservationBackupId
+    );
+    const presManifest = ServerWorkspaceBackupManifestSchema.parse(
+      JSON.parse(readFileSync(join(presDir, 'manifest.json'), 'utf8'))
+    );
+    expect(presManifest.purpose).toBe('preservation');
+    expect(presManifest.sourceGeneration).toBe(1);
+    expect(readFileSync(join(presDir, 'extra-root', 'later-only.txt'), 'utf8')).toBe(
+      'must-disappear-after-restore'
+    );
+
+    // Exact replay works even after re-archiving; changed backupId conflicts 409; day-8 expiry refuses recovery_required.
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      requestId: randomUUID(),
+    });
+    const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+      requestId: restoreReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(replayed.disposition).toBe('restored');
+    const regStillArchived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId,
+    });
+    expect(regStillArchived.kind === 'registry' && regStillArchived.record?.lifecycleState).toBe(
+      'archived'
+    );
+
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: preservationBackupId,
+        requestId: restoreReqId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    await shutdownAllCoreStorageClients();
+    const expireDb = openCoreDb(dataRoot);
+    try {
+      const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+      expireDb.sqlite
+        .prepare(
+          `UPDATE idempotency_requests SET expires_at = ? WHERE command_name = 'workspace.restore'`
+        )
+        .run(eightDaysAgo);
+    } finally {
+      expireDb.sqlite.close();
+    }
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId,
+        requestId: restoreReqId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+  });
+
+  it('recovers Layout 2 & 3 crashes, quarantines contradictory restore layouts without touching siblings, and never rolls back after a lost W1 reply (Commit 2B)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin-2b-crash@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const core = coreTarget(dataRoot);
+
+    const sibling = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Healthy Sibling',
+    });
+
+    // Helper: create Workspace, capture backup, mutate live file, archive, commit W7, stage S + gen 2.
+    const setupW7WithStagedCandidate = async (label: string) => {
+      const freshClient = getCoreStorageClient(dataRoot);
+      const ws = await createWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        requestId: randomUUID(),
+        name: label,
+      });
+      const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+      mkdirSync(join(wsRoot, 'files'), { recursive: true });
+      writeFileSync(join(wsRoot, 'files', 'marker.txt'), `${label}-v1`);
+      const bakId = allocateEntityId('wsbak');
+      const cap = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+        purpose: 'backup',
+        requestId: randomUUID(),
+      });
+      writeFileSync(join(wsRoot, 'files', 'marker.txt'), `${label}-v2-predecessor`);
+      await archiveWorkspaceOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        requestId: randomUUID(),
+      });
+      const pre = await freshClient.read(
+        core,
+        workspaceStorageOperations.ops.restorePreflightRead,
+        {
+          caller: admin,
+          preflight: { dataRoot, workspaceId: ws.id },
+        }
+      );
+      const reqId = randomUUID();
+      const presId = allocateEntityId('wsbak');
+      const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: admin,
+        start: {
+          dataRoot,
+          workspaceId: ws.id,
+          expectedRegistryRevision: pre.record.registryRevision,
+          requestId: reqId,
+          sourceBackupId: bakId,
+          sourceManifestDigest: cap.capture!.manifestDigest,
+          preservationBackupId: presId,
+        },
+      });
+      const w7Rev = w7.value.registryRevision;
+      const staged = await fileWorkerClient.fileWorkerStageWorkspaceRestoreTree({
+        dataRoot,
+        workspaceId: ws.id,
+        backupId: bakId,
+        w7Revision: w7Rev,
+        nextGeneration: 2,
+        expectedPurposes: ['backup', 'preservation'],
+      });
+      await freshClient.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
+        caller: CORE_CALLER,
+        task: {
+          kind: 'stage-restore',
+          actorUserId: adminId,
+          sourcePortablePath: join(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            ws.id,
+            bakId,
+            'db',
+            'workspace.sqlite'
+          ),
+          targetGenPath: staged.targetGenPath,
+          stageDir: staged.stageDir,
+          workspaceId: ws.id,
+          currentMembers: pre.currentMembers,
+          currentInvitations: pre.currentInvitations,
+          pauseAutomations: true,
+        },
+      });
+      return { workspaceId: ws.id, w7Rev, wsRoot, bakId, cap };
+    };
+
+    // 1. Layout 2 crash: L moved to P, S still at candidate, L absent -> boot moves P -> L, W2 Archived, S retired.
+    const l2 = await setupW7WithStagedCandidate('Layout2');
+    await shutdownAllCoreStorageClients();
+    renameSync(l2.wsRoot, workspaceRestorePredecessorDir(dataRoot, l2.workspaceId, l2.w7Rev));
+    expect(existsSync(l2.wsRoot)).toBe(false);
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(readFileSync(join(l2.wsRoot, 'files', 'marker.txt'), 'utf8')).toBe(
+      'Layout2-v2-predecessor'
+    );
+    expect(existsSync(workspaceRestoreSlotDir(dataRoot, l2.workspaceId, l2.w7Rev))).toBe(false);
+    const l2Reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: l2.workspaceId,
+    });
+    expect(l2Reg.kind === 'registry' && l2Reg.record?.lifecycleState).toBe('archived');
+    expect(l2Reg.kind === 'registry' && l2Reg.record?.activeDbGeneration).toBe(1);
+
+    // 2. Layout 3 crash: L moved to P, S moved to L, W1 not committed -> boot moves L -> S, P -> L, W2 Archived, S retired.
+    const l3 = await setupW7WithStagedCandidate('Layout3');
+    await fileWorkerClient.fileWorkerSwapWorkspaceRestoreRoots({
+      dataRoot,
+      workspaceId: l3.workspaceId,
+      w7Revision: l3.w7Rev,
+      previousGeneration: 1,
+      nextGeneration: 2,
+    });
+    await shutdownAllCoreStorageClients();
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(readFileSync(join(l3.wsRoot, 'files', 'marker.txt'), 'utf8')).toBe(
+      'Layout3-v2-predecessor'
+    );
+    expect(existsSync(workspaceRestoreSlotDir(dataRoot, l3.workspaceId, l3.w7Rev))).toBe(false);
+    const l3Reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: l3.workspaceId,
+    });
+    expect(l3Reg.kind === 'registry' && l3Reg.record?.lifecycleState).toBe('archived');
+    expect(l3Reg.kind === 'registry' && l3Reg.record?.activeDbGeneration).toBe(1);
+
+    // 3. Contradictory layout: both L (candidate) AND S exist alongside P -> hold ALL bytes, quarantine ONLY bad WS, sibling healthy.
+    const bad = await setupW7WithStagedCandidate('Contradictory');
+    await fileWorkerClient.fileWorkerSwapWorkspaceRestoreRoots({
+      dataRoot,
+      workspaceId: bad.workspaceId,
+      w7Revision: bad.w7Rev,
+      previousGeneration: 1,
+      nextGeneration: 2,
+    });
+    mkdirSync(workspaceRestoreCandidateDir(dataRoot, bad.workspaceId, bad.w7Rev), {
+      recursive: true,
+    });
+    await shutdownAllCoreStorageClients();
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(isScopeAdmitted(dataRoot, 'workspace', bad.workspaceId)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', sibling.id)).toBe(true);
+    expect(existsSync(workspaceRestorePredecessorDir(dataRoot, bad.workspaceId, bad.w7Rev))).toBe(
+      true
+    );
+
+    // 4. Lost W1 reply: W1 actually commits, then client.write throws ControlStoreWorkerError('worker-stopped', 'unknown') ->
+    //    ordered Core readback sees W1 committed, NEVER rolls back P, retires P, and returns 'restored' with gen 2 active!
+    const lost = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'LostW1Reply',
+    });
+    const lostRoot = workspaceLiveDir(dataRoot, lost.id);
+    mkdirSync(join(lostRoot, 'files'), { recursive: true });
+    writeFileSync(join(lostRoot, 'files', 'note.txt'), 'from-backup-gen2');
+    const lostBakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: lost.id,
+      backupId: lostBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    writeFileSync(join(lostRoot, 'files', 'note.txt'), 'from-predecessor-gen1');
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: lost.id,
+      requestId: randomUUID(),
+    });
+    const lostClient = getCoreStorageClient(dataRoot);
+    const origWrite = lostClient.write.bind(lostClient);
+    let droppedOnce = false;
+    const writeSpy = vi
+      .spyOn(lostClient, 'write')
+      .mockImplementation(async (target, op, payload, opts) => {
+        const res = await origWrite(target, op, payload, opts);
+        if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !droppedOnce) {
+          droppedOnce = true;
+          throw new ControlStoreWorkerError('worker-stopped', 'unknown');
+        }
+        return res;
+      });
+    try {
+      const res = await restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: lost.id,
+        backupId: lostBakId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: true,
+      });
+      expect(res.disposition).toBe('restored');
+      expect(droppedOnce).toBe(true);
+    } finally {
+      writeSpy.mockRestore();
+    }
+    expect(readFileSync(join(lostRoot, 'files', 'note.txt'), 'utf8')).toBe('from-backup-gen2');
+    expect(existsSync(join(dataRoot, 'workspaces', '.restore', lost.id))).toBe(false);
+    const lostReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: lost.id,
+    });
+    expect(lostReg.kind === 'registry' && lostReg.record?.lifecycleState).toBe('active');
+    expect(lostReg.kind === 'registry' && lostReg.record?.activeDbGeneration).toBe(2);
   });
 });

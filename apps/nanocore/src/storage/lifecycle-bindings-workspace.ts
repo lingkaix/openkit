@@ -64,6 +64,7 @@ export type WorkspaceEdgeEvidence = {
       readonly workspaceKind: WorkspaceKind;
       readonly ownerActive?: boolean | undefined;
       readonly legalHoldsCheckedZero?: boolean | undefined;
+      readonly restoreVerified?: boolean | undefined;
     }
   | {
       /** The worker holds exclusive admission after draining ordinary writers and dispatches. */
@@ -87,6 +88,7 @@ export type WorkspaceEdgeEvidence = {
   | {
       readonly kind: 'readable';
       readonly legalHoldsCheckedZero?: boolean | undefined;
+      readonly sourceVerified?: boolean | undefined;
     }
   /** Every writable handle is closed and none can open, with final deletion proofs verified. */
   | {
@@ -326,11 +328,14 @@ const stagedFileMatchesReservationAndGeneration: EdgeGuard<'Workspace'> = ({
       return 'active owner membership in the staged database';
     }
   } else {
-    if (patch.activeDbGeneration <= current.active_db_generation) {
-      return 'a generation strictly newer than the predecessor generation';
+    if (patch.activeDbGeneration !== current.active_db_generation + 1) {
+      return 'the exact next generation (n + 1) for an overwrite-restore';
     }
     if (evidence.legalHoldsCheckedZero !== true) {
       return 'verified absence of active legal holds before overwrite-restore activation';
+    }
+    if (evidence.restoreVerified !== true) {
+      return 'verified W7 original, intact predecessor at P, preservation backup, and sanitized candidate at L';
     }
   }
   const reservedPersonal = isReservedPersonalWorkspaceInTx(tx, current);
@@ -425,9 +430,11 @@ const canStartOverwriteRestore: EdgeGuard<'Workspace'> = ({ current, evidence })
       ? 'delete_after=0 before starting an overwrite-restore'
       : evidence?.kind !== 'readable' || evidence.generation !== current.active_db_generation
         ? 'the selected predecessor database to be readable'
-        : evidence.legalHoldsCheckedZero === true
-          ? null
-          : 'verified absence of active legal holds before overwrite-restore';
+        : evidence.legalHoldsCheckedZero !== true
+          ? 'verified absence of active legal holds before overwrite-restore'
+          : evidence.sourceVerified === true
+            ? null
+            : 'verified source backup identity and seal before overwrite-restore';
 
 const canCommitPermanentDelete: EdgeGuard<'Workspace'> = ({ tx, current, evidence }) => {
   if (!isPositiveSafeInt(current.active_db_generation)) {
@@ -591,13 +598,13 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
         }
         if (
           current.active_db_generation !== null &&
-          patch.activeDbGeneration <= current.active_db_generation
+          patch.activeDbGeneration !== current.active_db_generation + 1
         ) {
           throw new LifecycleGateError(
             'Workspace',
             'Workspace',
             'generation_conflict',
-            'W1 generation must advance strictly beyond the predecessor generation.',
+            'W1 overwrite-restore generation must advance to exactly n + 1.',
             edgeId
           );
         }

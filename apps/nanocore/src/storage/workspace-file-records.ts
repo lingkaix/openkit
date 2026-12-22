@@ -2541,7 +2541,9 @@ export function readPublishedTurnIdentities(dataRoot: string): PublishedTurnIden
   try {
     const turns: PublishedTurnIdentity[] = [];
     for (const workspaceId of listDirectoryNames(join(dataRoot, 'workspaces'))) {
-      if (workspaceId === '.staging') continue;
+      if (workspaceId === '.staging' || workspaceId === '.restore' || workspaceId.startsWith('.')) {
+        continue;
+      }
       const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
       if (!readNativeProduct(scope, 'workspace', workspaceId)) return { status: 'unreadable' };
       for (const row of listNativeProducts(scope, 'turn'))
@@ -2610,7 +2612,7 @@ export function loadWorkspaceFileRecords(
   assertCanonicalDirectory(workspacesRoot);
   const records: WorkspaceFileRecords[] = [];
   for (const workspaceId of listDirectoryNames(workspacesRoot).filter(
-    (name) => name !== '.staging'
+    (name) => name !== '.staging' && name !== '.restore' && !name.startsWith('.')
   )) {
     assertSafeWorkspacePathSegment(workspaceId, 'Workspace id');
     if (!isScopeAdmitted(dataRoot, 'workspace', workspaceId)) continue;

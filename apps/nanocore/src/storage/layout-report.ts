@@ -110,7 +110,7 @@ export async function createStorageLayoutReport(
   for (const userId of listDirectories(join(dataRoot, 'users')))
     users.push(await createUserReport(dataRoot, userId, fileAdmission));
   const workspaceIds = listDirectories(join(dataRoot, 'workspaces')).filter(
-    (id) => id !== '.staging'
+    (id) => id !== '.staging' && id !== '.restore' && !id.startsWith('.')
   );
   const generations = new Map<string, number>();
   const serverDb = await createDatabaseReport(

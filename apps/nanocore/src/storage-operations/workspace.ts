@@ -96,7 +96,9 @@ import {
   readDataRootLayoutMarker,
   resolveDataRootPath,
   workspaceGenerationPath,
+  workspaceLiveDir,
   workspaceProductStatus,
+  workspaceRestorePredecessorDir,
 } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
 import {
@@ -114,7 +116,6 @@ import {
   type RestoredWorkspaceMemberSeed,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
   readWorkspaceMemberStatusInGenerationReadOnly,
-  removeUnpublishedWorkspaceGeneration,
   snapshotSqliteToPortableCopy,
   stageNewWorkspaceGeneration,
   stageRestoredWorkspaceGeneration,
@@ -1202,8 +1203,20 @@ const WorkspaceDeletionClosureStageSchema = z.strictObject({
 
 const WorkspaceRestoreReceiptReadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
-  backupId: z.string().min(1),
+  backupId: WorkspaceBackupIdSchema,
   requestId: RequestIdSchema,
+  acknowledgeLostSafety: z.literal(true).default(true),
+});
+
+const WorkspaceRestorePreflightReadSchema = z.strictObject({
+  dataRoot: z.string().min(1).optional(),
+  workspaceId: WorkspaceIdSchema,
+});
+
+const WorkspaceRestoreOriginalLookupSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  w7Revision: z.number().int().positive().optional(),
+  restoreOriginalKey: z.string().min(1).optional(),
 });
 
 const WorkspaceRestoreStartCommitSchema = z.strictObject({
@@ -1211,12 +1224,20 @@ const WorkspaceRestoreStartCommitSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
+  sourceBackupId: WorkspaceBackupIdSchema,
+  sourceManifestDigest: SealedBackupDigestSchema,
+  preservationBackupId: WorkspaceBackupIdSchema,
 });
 
 const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
   workspaceId: WorkspaceIdSchema,
-  backupId: z.string().min(1),
+  backupId: WorkspaceBackupIdSchema,
+  sourceManifestDigest: SealedBackupDigestSchema,
+  preservationBackupId: WorkspaceBackupIdSchema,
+  preservationManifestDigest: SealedBackupDigestSchema,
+  restoreOriginalKey: z.string().min(1),
+  acknowledgeLostSafety: z.literal(true),
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
@@ -1240,7 +1261,7 @@ const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
     actorUserId: UserIdSchema,
     sourcePortablePath: z.string().min(1),
     targetGenPath: z.string().min(1),
-    bundleDir: z.string().min(1),
+    stageDir: z.string().min(1),
     workspaceId: WorkspaceIdSchema,
     currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
     currentInvitations: z.array(RestoredWorkspaceInvitationSeedSchema),
@@ -1310,6 +1331,7 @@ const WorkspaceEdgeEvidenceSchema: z.ZodType<WorkspaceEdgeEvidence> = z.discrimi
     workspaceKind: WorkspaceKindSchema,
     ownerActive: z.boolean().optional(),
     legalHoldsCheckedZero: z.boolean().optional(),
+    restoreVerified: z.boolean().optional(),
   }),
   z.strictObject({
     kind: z.literal('drained'),
@@ -1322,6 +1344,7 @@ const WorkspaceEdgeEvidenceSchema: z.ZodType<WorkspaceEdgeEvidence> = z.discrimi
     kind: z.literal('readable'),
     ...examinedWorkspaceDatabase,
     legalHoldsCheckedZero: z.boolean().optional(),
+    sourceVerified: z.boolean().optional(),
   }),
   z.strictObject({
     kind: z.literal('closed'),
@@ -2289,7 +2312,22 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         return { allowed: true as const, grant: { caller: input.caller } };
       },
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: DeleteInput) => {
-        if (chain) assertArchiveMiss(tx, chainedAttempt(input));
+        if (chain) {
+          assertArchiveMiss(tx, chainedAttempt(input));
+          return;
+        }
+        const priorW8 = tx.get<{ readonly ok: number }>(
+          `SELECT 1 AS ok
+           FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace'
+             AND edge_id = 'W8'
+             AND original_key = ?
+           LIMIT 1`,
+          `workspace-w8:${input.del.workspaceId}:${input.del.requestId}`
+        );
+        if (priorW8) {
+          throw refusal('recovery_required', 'workspace-delete-prior', 'receipt');
+        }
       },
     },
     handler: (ctx, input: DeleteInput): void => {
@@ -2361,13 +2399,14 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
       }
+      let verifiedClosure: { readonly manifestDigest: string };
       try {
         const closureRoot = existingWorkspaceDeletionClosureRoot(
           dataRoot,
           del.workspaceId,
           del.closureId
         );
-        verifyWorkspaceDeletionClosure({
+        verifiedClosure = verifyWorkspaceDeletionClosure({
           closureRoot,
           workspaceId: del.workspaceId,
           requestId: del.requestId,
@@ -2392,27 +2431,31 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         originalKey: chain
           ? archiveResultKey(chainedAttempt(input))
           : `workspace-w8:${del.workspaceId}:${del.requestId}`,
-        ...(origin
-          ? {
-              intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
-                object: 'Workspace',
-                subjectId: del.workspaceId,
-                edgeId: 'W8',
-                nextState: 'Deleted',
-                command: 'workspace.archive',
-                requestId: del.requestId,
-                actor: { kind: 'user', id: actorUserId },
-                inputHash: archiveDigest(del.workspaceId, true),
-                archiveOriginalKey: origin.archiveOriginalKey,
-                fromRevision: before.revision,
-                toRevision: after.revision,
-                fromGeneration: before.active_db_generation,
-                toGeneration: after.active_db_generation,
-                closureId: del.closureId,
-                recoveryBackupId: del.recoveryBackupId,
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          object: 'Workspace',
+          subjectId: del.workspaceId,
+          edgeId: 'W8',
+          nextState: 'Deleted',
+          command: origin ? 'workspace.archive' : 'workspace.delete',
+          requestId: del.requestId,
+          actor: { kind: 'user', id: actorUserId },
+          inputHash: origin
+            ? archiveDigest(del.workspaceId, true)
+            : sha256CanonicalJson({
+                workspaceId: del.workspaceId,
+                expectedRegistryRevision: del.expectedRegistryRevision,
               }),
-            }
-          : {}),
+          archiveOriginalKey: origin ? origin.archiveOriginalKey : null,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          finalBackupId: del.recoveryBackupId,
+          finalManifestDigest: verifiedBackup.manifestDigest,
+          closureId: del.closureId,
+          closureDigest: verifiedClosure.manifestDigest,
+          recoveryBackupId: del.recoveryBackupId,
+        }),
         requestId: del.requestId,
         evidence: {
           kind: 'closed',
@@ -4573,6 +4616,20 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         originalKey: `workspace-w1:${activate.workspaceId}:gen${activate.generation}:rev${activate.expectedRegistryRevision}`,
         requestId: activate.requestId ?? createAuditRequestId ?? null,
         committedAt: ctx.now,
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          object: 'Workspace',
+          subjectId: activate.workspaceId,
+          edgeId: 'W1',
+          nextState: 'Active',
+          command: reservedPersonal ? 'workspace.personal-create' : 'workspace.create',
+          requestId: activate.requestId ?? createAuditRequestId ?? null,
+          actor: { kind: 'user', id: row.owner_user_id },
+          inputHash: null,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+        }),
         decide: () => ({
           authorized: true,
           patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
@@ -4684,6 +4741,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const candidateGeneration = (row.active_db_generation ?? 0) + 1;
       const edgeId = row.active_db_generation === null ? 'W3' : 'W2';
       let evidence: WorkspaceEdgeEvidence | undefined;
+      let restoreOriginalKey: string | null = null;
       if (edgeId === 'W2') {
         const predecessorGeneration = row.active_db_generation!;
         const predecessorPath = workspaceGenerationPath(
@@ -4703,6 +4761,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!readable) {
           throw refusal('recovery_required', 'workspace-abort-predecessor-unreadable', 'execute');
         }
+        const w7Original = ctx.tx.get<{ readonly original_key: string }>(
+          `SELECT original_key
+           FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace'
+             AND edge_id = 'W7'
+             AND original_key LIKE ?
+             AND json_extract(intent_json, '$.toRevision') = ?
+           ORDER BY committed_at DESC
+           LIMIT 1`,
+          `workspace-w7:${abort.workspaceId}:%`,
+          row.revision
+        );
+        restoreOriginalKey = w7Original?.original_key ?? null;
         evidence = { kind: 'readable', ...examinedDatabaseOf(row, predecessorGeneration) };
       }
       runLifecycleTransition(ctx.tx, {
@@ -4714,16 +4785,29 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         originalKey: `workspace-${edgeId.toLowerCase()}:${abort.workspaceId}:gen${candidateGeneration}:rev${abort.expectedRegistryRevision}`,
         ...(evidence ? { evidence } : {}),
         committedAt: ctx.now,
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          object: 'Workspace',
+          subjectId: abort.workspaceId,
+          edgeId,
+          nextState: edgeId === 'W3' ? 'Deleted' : 'Archived',
+          command: edgeId === 'W3' ? 'workspace.create-abort' : 'workspace.restore-abort',
+          requestId: null,
+          actor: { kind: 'core', id: 'core' },
+          inputHash: null,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          ...(edgeId === 'W2'
+            ? { restoreOriginalKey, w7Revision: before.revision }
+            : { creationOriginalKey: `workspace-create:${abort.workspaceId}` }),
+        }),
         decide: () => ({
           authorized: true,
           patch: { updatedAt: ctx.now },
         }),
       });
-      if (row.active_db_generation === null || candidateGeneration > row.active_db_generation) {
-        removeUnpublishedWorkspaceGeneration(
-          workspaceGenerationPath(workspaceRoot, abort.workspaceId, candidateGeneration)
-        );
-      }
+      // File retirement happens ONLY after W2/W3 commits, never inside the Core transaction (gaps-ws-restore-1222.md).
     },
   },
 
@@ -5175,64 +5259,407 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         actorId: input.caller.userId,
       });
       const receipt = ctx.tx.get<{
+        readonly command_name: string;
         readonly input_hash: string;
+        readonly response_kind: string;
         readonly response_id: string;
         readonly expires_at: string | null;
       }>(
-        `SELECT input_hash, response_id, expires_at
+        `SELECT command_name, input_hash, response_kind, response_id, expires_at
          FROM idempotency_requests
          WHERE request_key = ?`,
         requestKey
       );
-      if (!receipt) {
-        return { status: 'none' };
-      }
-      if (receipt.expires_at !== null && Date.parse(receipt.expires_at) <= Date.now()) {
-        return { status: 'none' };
-      }
       const expectedHash = sha256CanonicalJson({
         workspaceId: input.query.workspaceId,
         backupId: input.query.backupId,
+        acknowledgeLostSafety: input.query.acknowledgeLostSafety,
       });
-      if (receipt.input_hash !== expectedHash) {
-        return { status: 'conflict' };
-      }
-      const row = readRegistryRow(ctx.tx, receipt.response_id);
-      if (!row || row.workspace_id !== input.query.workspaceId) {
-        throw refusal('recovery_required', 'workspace-restore-receipt-row', 'execute');
-      }
-      // review2-n1-40603bb73 B1: read back committed interruptedTurnIds from the W1 original commit record.
-      const originalRow = ctx.tx.get<{ readonly intent_json: string }>(
-        `SELECT intent_json
-         FROM lifecycle_original_commits
-         WHERE object_name = 'Workspace'
-           AND edge_id = 'W1'
-           AND request_id = ?
-           AND original_key LIKE ?
-         ORDER BY committed_at DESC
-         LIMIT 1`,
-        input.query.requestId,
-        `workspace-w1-restore:${input.query.workspaceId}:%`
-      );
-      let interruptedTurnIds: string[] = [];
-      if (originalRow) {
-        try {
+      const findPriorW1 = () =>
+        ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+          `SELECT original_key, intent_json
+           FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace'
+             AND edge_id = 'W1'
+             AND request_id = ?
+             AND original_key LIKE ?
+           ORDER BY committed_at DESC
+           LIMIT 1`,
+          input.query.requestId,
+          `workspace-w1-restore:${input.query.workspaceId}:%`
+        );
+      if (receipt) {
+        if (
+          receipt.command_name !== 'workspace.restore' ||
+          receipt.response_kind !== 'workspace_registry' ||
+          receipt.response_id !== input.query.workspaceId
+        ) {
+          throw refusal('recovery_required', 'workspace-restore-receipt-shape', 'read');
+        }
+        const expired = receipt.expires_at !== null && Date.parse(receipt.expires_at) <= Date.now();
+        if (!expired) {
+          if (receipt.input_hash !== expectedHash) {
+            return { status: 'conflict' };
+          }
+          const row = readRegistryRow(ctx.tx, receipt.response_id);
+          if (!row || row.workspace_id !== input.query.workspaceId) {
+            throw refusal('recovery_required', 'workspace-restore-receipt-row', 'read');
+          }
+          const originalRow = findPriorW1();
+          if (!originalRow) {
+            throw refusal(
+              'recovery_required',
+              'workspace-restore-receipt-original-missing',
+              'read'
+            );
+          }
           const parsedIntent = JSON.parse(originalRow.intent_json) as {
+            readonly sourceBackupId?: unknown;
+            readonly backupId?: unknown;
             readonly interruptedTurnIds?: unknown;
           };
-          if (
+          const recordedBackup =
+            typeof parsedIntent.sourceBackupId === 'string'
+              ? parsedIntent.sourceBackupId
+              : typeof parsedIntent.backupId === 'string'
+                ? parsedIntent.backupId
+                : null;
+          if (recordedBackup !== input.query.backupId) {
+            throw refusal('recovery_required', 'workspace-restore-receipt-backup-mismatch', 'read');
+          }
+          const interruptedTurnIds =
             Array.isArray(parsedIntent.interruptedTurnIds) &&
             parsedIntent.interruptedTurnIds.every(
               (item): item is string => typeof item === 'string' && item.length > 0
             )
-          ) {
-            interruptedTurnIds = [...parsedIntent.interruptedTurnIds];
-          }
-        } catch {
-          interruptedTurnIds = [];
+              ? [...parsedIntent.interruptedTurnIds]
+              : [];
+          return { status: 'match', record: projectRegistryRow(row), interruptedTurnIds };
         }
       }
-      return { status: 'match', record: projectRegistryRow(row), interruptedTurnIds };
+      // On receipt miss or expiry, check durable W1 original commits (A-PRT-106 / A-PRT-109).
+      const priorW1 = findPriorW1();
+      if (priorW1) {
+        throw refusal('recovery_required', 'workspace-restore-expired-prior', 'read');
+      }
+      return { status: 'none' };
+    },
+  },
+
+  restorePreflightRead: {
+    kind: 'read',
+    op: 'workspace.lifecycle.restore-preflight',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = requireUserCaller(
+        parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+        'workspace-restore-preflight-caller'
+      );
+      const parsed = WorkspaceRestorePreflightReadSchema.safeParse(
+        (payload as { preflight?: unknown } | null)?.preflight
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-restore-preflight', 'validate');
+      }
+      return { caller, preflight: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { readonly caller: UserStorageCaller }) => {
+      if (!input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          record: CoreWorkspaceRegistryRecordSchema,
+          holdRecordIds: z.array(z.string().min(1)),
+          currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
+          currentInvitations: z.array(RestoredWorkspaceInvitationSeedSchema),
+        })
+        .parse(value),
+    handler: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly preflight: z.infer<typeof WorkspaceRestorePreflightReadSchema>;
+      }
+    ) => {
+      const dataRoot = requireWorkerDataRoot(
+        ctx.dataRoot ?? input.preflight.dataRoot,
+        'workspace-restore-preflight-root'
+      );
+      const row = readRegistryRow(ctx.tx, input.preflight.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-restore-preflight-missing', 'read');
+      }
+      if (row.lifecycle_state !== 'archived') {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-restore-preflight-state', 'read');
+      }
+      if (row.delete_after !== 0) {
+        throw refusal(
+          'workspace_lifecycle_conflict',
+          'workspace-restore-preflight-delete-after',
+          'read'
+        );
+      }
+      if (row.active_db_generation === null) {
+        throw refusal('recovery_required', 'workspace-restore-preflight-gen-missing', 'read');
+      }
+      const predecessorPath = workspaceGenerationPath(
+        workspaceLiveDir(dataRoot, input.preflight.workspaceId),
+        input.preflight.workspaceId,
+        row.active_db_generation
+      );
+      let holdRecordIds: readonly string[];
+      try {
+        holdRecordIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(
+          predecessorPath,
+          input.preflight.workspaceId
+        );
+      } catch {
+        throw refusal('recovery_required', 'workspace-restore-preflight-hold-read', 'read');
+      }
+      let currentMembers: RestoredWorkspaceMemberSeed[] = [];
+      let currentInvitations: RestoredWorkspaceInvitationSeed[] = [];
+      try {
+        withReadOnlyTxInWorker(predecessorPath, (wsTx) => {
+          const wsRow = wsTx.get<{ readonly id: string }>(
+            'SELECT id FROM control_workspaces WHERE id = ?',
+            input.preflight.workspaceId
+          );
+          if (!wsRow) {
+            throw new Error('Predecessor Workspace generation is missing control_workspaces row.');
+          }
+          currentMembers = wsTx.all<RestoredWorkspaceMemberSeed>(
+            `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at,
+                    revision, created_at, updated_at
+             FROM workspace_members
+             WHERE workspace_id = ?
+             ORDER BY user_id ASC`,
+            input.preflight.workspaceId
+          );
+          currentInvitations = wsTx.all<RestoredWorkspaceInvitationSeed>(
+            `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+                    status, expires_at, accepted_at, declined_at, revoked_at, revision,
+                    created_at, updated_at
+             FROM workspace_invitations
+             WHERE workspace_id = ?
+             ORDER BY invitation_id ASC`,
+            input.preflight.workspaceId
+          );
+        });
+      } catch {
+        throw refusal('recovery_required', 'workspace-restore-preflight-db-unreadable', 'read');
+      }
+      return {
+        record: projectRegistryRow(row),
+        holdRecordIds: [...holdRecordIds],
+        currentMembers,
+        currentInvitations,
+      };
+    },
+  },
+
+  restoreOriginalLookup: {
+    kind: 'read',
+    op: 'workspace.lifecycle.restore-original-lookup',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceRestoreOriginalLookupSchema.safeParse(
+        (payload as { query?: unknown } | null)?.query
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-restore-original-lookup', 'validate');
+      }
+      return { caller, query: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { readonly caller: StorageCaller }) => {
+      if (input.caller.kind === 'core') {
+        return { allowed: true as const, grant: { caller: input.caller } };
+      }
+      if (
+        input.caller.kind === 'user' &&
+        input.caller.isDeploymentAdministrator &&
+        isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)
+      ) {
+        return { allowed: true as const, grant: { caller: input.caller } };
+      }
+      return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          record: CoreWorkspaceRegistryRecordSchema.nullable(),
+          w7: z
+            .strictObject({
+              originalKey: z.string(),
+              fromGeneration: z.number().int().positive(),
+              toRevision: z.number().int().positive(),
+              sourceBackupId: z.string().nullable(),
+              preservationBackupId: z.string().nullable(),
+            })
+            .nullable(),
+          w1: z
+            .strictObject({
+              originalKey: z.string(),
+              fromGeneration: z.number().int().positive(),
+              toGeneration: z.number().int().positive(),
+              toRevision: z.number().int().positive(),
+              interruptedTurnIds: z.array(z.string().min(1)),
+            })
+            .nullable(),
+          w2: z
+            .strictObject({
+              originalKey: z.string(),
+              fromGeneration: z.number().int().positive(),
+              toRevision: z.number().int().positive(),
+            })
+            .nullable(),
+        })
+        .parse(value),
+    handler: (
+      ctx,
+      input: {
+        readonly query: z.infer<typeof WorkspaceRestoreOriginalLookupSchema>;
+      }
+    ) => {
+      const { workspaceId, w7Revision, restoreOriginalKey } = input.query;
+      const row = readRegistryRow(ctx.tx, workspaceId);
+      const parseIntent = (raw: string): Record<string, unknown> => {
+        try {
+          return JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      };
+      const w7Row = restoreOriginalKey
+        ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+            `SELECT original_key, intent_json
+             FROM lifecycle_original_commits
+             WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key = ?
+             LIMIT 1`,
+            restoreOriginalKey
+          )
+        : w7Revision !== undefined
+          ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+              `SELECT original_key, intent_json
+               FROM lifecycle_original_commits
+               WHERE object_name = 'Workspace'
+                 AND edge_id = 'W7'
+                 AND original_key LIKE ?
+                 AND json_extract(intent_json, '$.toRevision') = ?
+               ORDER BY committed_at DESC
+               LIMIT 1`,
+              `workspace-w7:${workspaceId}:%`,
+              w7Revision
+            )
+          : undefined;
+      const w7Intent = w7Row ? parseIntent(w7Row.intent_json) : null;
+      const resolvedW7Key = restoreOriginalKey ?? w7Row?.original_key;
+      const resolvedW7Rev =
+        w7Revision ?? (typeof w7Intent?.toRevision === 'number' ? w7Intent.toRevision : undefined);
+
+      const w1Row = resolvedW7Key
+        ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+            `SELECT original_key, intent_json
+             FROM lifecycle_original_commits
+             WHERE object_name = 'Workspace'
+               AND edge_id = 'W1'
+               AND original_key LIKE ?
+               AND json_extract(intent_json, '$.restoreOriginalKey') = ?
+             ORDER BY committed_at DESC
+             LIMIT 1`,
+            `workspace-w1-restore:${workspaceId}:%`,
+            resolvedW7Key
+          )
+        : resolvedW7Rev !== undefined
+          ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+              `SELECT original_key, intent_json
+               FROM lifecycle_original_commits
+               WHERE object_name = 'Workspace'
+                 AND edge_id = 'W1'
+                 AND original_key LIKE ?
+                 AND json_extract(intent_json, '$.w7Revision') = ?
+               ORDER BY committed_at DESC
+               LIMIT 1`,
+              `workspace-w1-restore:${workspaceId}:%`,
+              resolvedW7Rev
+            )
+          : undefined;
+      const w1Intent = w1Row ? parseIntent(w1Row.intent_json) : null;
+
+      const w2Row =
+        resolvedW7Rev !== undefined
+          ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+              `SELECT original_key, intent_json
+               FROM lifecycle_original_commits
+               WHERE object_name = 'Workspace'
+                 AND edge_id = 'W2'
+                 AND original_key LIKE ?
+                 AND json_extract(intent_json, '$.w7Revision') = ?
+               ORDER BY committed_at DESC
+               LIMIT 1`,
+              `workspace-w2:${workspaceId}:%`,
+              resolvedW7Rev
+            )
+          : undefined;
+      const w2Intent = w2Row ? parseIntent(w2Row.intent_json) : null;
+
+      return {
+        record: row ? projectRegistryRow(row) : null,
+        w7:
+          w7Row &&
+          typeof w7Intent?.fromGeneration === 'number' &&
+          typeof w7Intent?.toRevision === 'number'
+            ? {
+                originalKey: w7Row.original_key,
+                fromGeneration: w7Intent.fromGeneration,
+                toRevision: w7Intent.toRevision,
+                sourceBackupId:
+                  typeof w7Intent.sourceBackupId === 'string' ? w7Intent.sourceBackupId : null,
+                preservationBackupId:
+                  typeof w7Intent.preservationBackupId === 'string'
+                    ? w7Intent.preservationBackupId
+                    : null,
+              }
+            : null,
+        w1:
+          w1Row &&
+          typeof w1Intent?.fromGeneration === 'number' &&
+          typeof w1Intent?.toGeneration === 'number' &&
+          typeof w1Intent?.toRevision === 'number'
+            ? {
+                originalKey: w1Row.original_key,
+                fromGeneration: w1Intent.fromGeneration,
+                toGeneration: w1Intent.toGeneration,
+                toRevision: w1Intent.toRevision,
+                interruptedTurnIds:
+                  Array.isArray(w1Intent.interruptedTurnIds) &&
+                  w1Intent.interruptedTurnIds.every(
+                    (id): id is string => typeof id === 'string' && id.length > 0
+                  )
+                    ? [...w1Intent.interruptedTurnIds]
+                    : [],
+              }
+            : null,
+        w2:
+          w2Row &&
+          typeof w2Intent?.fromGeneration === 'number' &&
+          typeof w2Intent?.toRevision === 'number'
+            ? {
+                originalKey: w2Row.original_key,
+                fromGeneration: w2Intent.fromGeneration,
+                toRevision: w2Intent.toRevision,
+              }
+            : null,
+      };
     },
   },
 
@@ -5534,7 +5961,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     receipt: { mode: 'none' },
     handler: (
       ctx,
-      input: { readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema> }
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema>;
+      }
     ): void => {
       const { start } = input;
       const dataRoot = requireWorkerDataRoot(
@@ -5586,6 +6016,37 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
+      // Verify the source backup seal and digest under the worker before committing W7 (design-ws-restore-1222.md).
+      let verifiedSource: { readonly manifestDigest: string };
+      try {
+        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+        verifiedSource = verifyServerWorkspaceBackupBundleSync({
+          bundleDir: resolveDataRootPath(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            start.workspaceId,
+            start.sourceBackupId
+          ),
+          expectedWorkspaceId: start.workspaceId,
+          expectedBackupId: start.sourceBackupId,
+          expectedDeploymentId,
+          expectedPurposes: ['backup', 'preservation'],
+          verifySqlite: verifyPortableSqliteIntegrity,
+        });
+      } catch {
+        throw refusal('invalid_request', 'workspace-restore-start-source-unverified', 'execute');
+      }
+      if (verifiedSource.manifestDigest !== start.sourceManifestDigest) {
+        throw refusal('conflict', 'workspace-restore-start-source-digest', 'execute');
+      }
+      const actorUserId = input.caller.userId;
+      const restoreInputHash = sha256CanonicalJson({
+        workspaceId: start.workspaceId,
+        backupId: start.sourceBackupId,
+        acknowledgeLostSafety: true,
+      });
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',
@@ -5598,8 +6059,26 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           kind: 'readable',
           ...examinedDatabaseOf(row, row.active_db_generation),
           legalHoldsCheckedZero: true,
+          sourceVerified: true,
         },
         committedAt: ctx.now,
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          object: 'Workspace',
+          subjectId: start.workspaceId,
+          edgeId: 'W7',
+          nextState: 'Restoring',
+          command: 'workspace.backup-restore',
+          requestId: start.requestId,
+          actor: { kind: 'user', id: actorUserId },
+          inputHash: restoreInputHash,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          sourceBackupId: start.sourceBackupId,
+          sourceManifestDigest: verifiedSource.manifestDigest,
+          preservationBackupId: start.preservationBackupId,
+        }),
         decide: () => ({
           authorized: true,
           patch: { updatedAt: ctx.now },
@@ -5680,6 +6159,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     receipt: {
       mode: 'required',
       commandName: 'workspace.restore',
+      ttlMs: 7 * 24 * 60 * 60 * 1000,
       keyFromInput: (input: {
         readonly caller: UserStorageCaller;
         readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
@@ -5692,6 +6172,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         semanticInput: {
           workspaceId: input.activate.workspaceId,
           backupId: input.activate.backupId,
+          acknowledgeLostSafety: input.activate.acknowledgeLostSafety,
         },
         responseKind: 'workspace_registry',
         responseId: input.activate.workspaceId,
@@ -5711,7 +6192,28 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
         return { allowed: true as const, grant: { caller: input.caller } };
       },
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
+        }
+      ) => {
+        const prior = tx.get<{ readonly ok: number }>(
+          `SELECT 1 AS ok
+           FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace'
+             AND edge_id = 'W1'
+             AND request_id = ?
+             AND original_key LIKE ?
+           LIMIT 1`,
+          input.activate.requestId,
+          `workspace-w1-restore:${input.activate.workspaceId}:%`
+        );
+        if (prior) {
+          throw refusal('recovery_required', 'workspace-restore-prior', 'receipt');
+        }
+      },
     },
     handler: (
       ctx,
@@ -5737,12 +6239,63 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (row.revision !== activate.expectedRegistryRevision) {
         throw refusal('revision_conflict', 'workspace-restore-activate-rev', 'execute');
       }
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', activate.workspaceId);
+      if (activate.generation !== row.active_db_generation + 1) {
+        throw refusal('conflict', 'workspace-restore-activate-gen-exact', 'execute');
+      }
+
+      // Verify exact matching W7 original commit at this revision.
+      const w7OriginalRow = ctx.tx.get<{ readonly intent_json: string }>(
+        `SELECT intent_json
+         FROM lifecycle_original_commits
+         WHERE object_name = 'Workspace'
+           AND edge_id = 'W7'
+           AND original_key = ?
+         LIMIT 1`,
+        activate.restoreOriginalKey
+      );
+      if (!w7OriginalRow) {
+        throw refusal('recovery_required', 'workspace-restore-w7-missing', 'execute');
+      }
+      const w7Intent = JSON.parse(w7OriginalRow.intent_json) as {
+        readonly toRevision?: unknown;
+        readonly fromGeneration?: unknown;
+        readonly sourceBackupId?: unknown;
+        readonly sourceManifestDigest?: unknown;
+        readonly preservationBackupId?: unknown;
+      };
+      if (
+        w7Intent.toRevision !== row.revision ||
+        w7Intent.fromGeneration !== row.active_db_generation ||
+        w7Intent.sourceBackupId !== activate.backupId ||
+        w7Intent.sourceManifestDigest !== activate.sourceManifestDigest ||
+        w7Intent.preservationBackupId !== activate.preservationBackupId
+      ) {
+        throw refusal('recovery_required', 'workspace-restore-w7-mismatch', 'execute');
+      }
+
+      // Verify intact predecessor generation n at P and zero legal holds.
+      const predecessorDir = workspaceRestorePredecessorDir(
+        dataRoot,
+        activate.workspaceId,
+        row.revision
+      );
       const predecessorPath = workspaceGenerationPath(
-        workspaceRoot,
+        predecessorDir,
         activate.workspaceId,
         row.active_db_generation
       );
+      const predecessorIntact = verifyExistingWorkspaceGeneration(predecessorPath, (wsReadTx) => {
+        const wsRow = wsReadTx.get<{ readonly id: string }>(
+          'SELECT id FROM control_workspaces WHERE id = ?',
+          activate.workspaceId
+        );
+        if (!wsRow) {
+          throw new Error('Predecessor at P is missing control_workspaces row.');
+        }
+      });
+      if (!predecessorIntact) {
+        throw refusal('recovery_required', 'workspace-restore-predecessor-p-unreadable', 'execute');
+      }
       let predecessorHoldIds: readonly string[];
       try {
         predecessorHoldIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(
@@ -5759,11 +6312,45 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
+
+      // Verify the fresh preservation backup of predecessor generation n through the single canonical verifier.
+      try {
+        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+        const verifiedPreservation = verifyServerWorkspaceBackupBundleSync({
+          bundleDir: resolveDataRootPath(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            activate.workspaceId,
+            activate.preservationBackupId
+          ),
+          expectedWorkspaceId: activate.workspaceId,
+          expectedBackupId: activate.preservationBackupId,
+          expectedDeploymentId,
+          expectedPurposes: ['preservation'],
+          expectedSourceGeneration: row.active_db_generation,
+          verifySqlite: verifyPortableSqliteIntegrity,
+        });
+        if (verifiedPreservation.manifestDigest !== activate.preservationManifestDigest) {
+          throw new Error('Preservation backup manifest digest mismatch.');
+        }
+      } catch {
+        throw refusal('recovery_required', 'workspace-restore-preservation-unverified', 'execute');
+      }
+
+      // Verify placed candidate n+1 at L: clean sidecars, matching kind, and zero unfinished work.
+      const workspaceRoot = workspaceLiveDir(dataRoot, activate.workspaceId);
       const targetPath = workspaceGenerationPath(
         workspaceRoot,
         activate.workspaceId,
         activate.generation
       );
+      for (const suffix of ['-wal', '-shm', '-journal', '.creating']) {
+        if (existsSync(`${targetPath}${suffix}`)) {
+          throw refusal('recovery_required', 'workspace-restore-candidate-sidecar', 'execute');
+        }
+      }
       let restoredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
       const verified = verifyExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
         const wsRow = wsReadTx.get<{
@@ -5781,6 +6368,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const parsedWs = StoredWorkspaceV1Schema.parse(
           readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
         );
+        if (countUnfinishedWorkInTx(wsReadTx, activate.workspaceId) !== 0) {
+          throw new Error('Staged restored Workspace generation still contains unfinished work.');
+        }
         restoredKind = parsedWs.kind;
       });
       if (!verified || !restoredKind) {
@@ -5790,6 +6380,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if ((restoredKind === 'personal') !== reservedPersonal) {
         throw refusal('conflict', 'workspace-restore-kind-mismatch', 'execute');
       }
+      const restoreInputHash = sha256CanonicalJson({
+        workspaceId: activate.workspaceId,
+        backupId: activate.backupId,
+        acknowledgeLostSafety: activate.acknowledgeLostSafety,
+      });
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',
@@ -5802,6 +6397,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           replaces: row.active_db_generation,
           workspaceKind: restoredKind,
           legalHoldsCheckedZero: true,
+          restoreVerified: true,
         },
         originalKey: `workspace-w1-restore:${activate.workspaceId}:gen${activate.generation}:${activate.requestId}`,
         requestId: activate.requestId,
@@ -5810,10 +6406,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           authorized: true,
           patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
         }),
-        intent: () => ({
-          workspaceId: activate.workspaceId,
-          backupId: activate.backupId,
-          generation: activate.generation,
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          object: 'Workspace',
+          subjectId: activate.workspaceId,
+          edgeId: 'W1',
+          nextState: 'Active',
+          command: 'workspace.backup-restore',
+          requestId: activate.requestId,
+          actor: { kind: 'user', id: actorUserId },
+          inputHash: restoreInputHash,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          restoreOriginalKey: activate.restoreOriginalKey,
+          w7Revision: before.revision,
+          sourceBackupId: activate.backupId,
+          sourceManifestDigest: activate.sourceManifestDigest,
+          preservationBackupId: activate.preservationBackupId,
+          preservationManifestDigest: activate.preservationManifestDigest,
           interruptedTurnIds: [...activate.interruptedTurnIds],
         }),
         audit: (tx) => {
@@ -6816,7 +7427,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   tx,
                   now,
                   owner: { kind: 'workspace', workspaceId: task.workspaceId },
-                  contentRoot: join(task.bundleDir, 'content'),
+                  contentRoot: join(task.stageDir, 'content'),
                   requestId: null,
                 },
                 task.workspaceId,

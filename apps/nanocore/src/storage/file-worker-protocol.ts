@@ -263,6 +263,49 @@ export type FileWorkerRequest =
       readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
       readonly expectedSourceGeneration?: number | undefined;
       readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'stage-workspace-restore-tree';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
+      readonly w7Revision: number;
+      readonly nextGeneration: number;
+      readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+      readonly maxAllowedBytes?: number | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'swap-workspace-restore-roots';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly w7Revision: number;
+      readonly previousGeneration: number;
+      readonly nextGeneration: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-and-reverse-workspace-restore';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly w7Revision: number;
+      readonly predecessorGeneration: number;
+      readonly candidateGeneration: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'retire-workspace-restore-slot';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly w7Revision: number;
+      readonly victim: 'predecessor' | 'candidate';
+      readonly expectedGeneration: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'list-workspace-restore-slots';
+      readonly dataRoot: string;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -303,6 +346,34 @@ export interface FileWorkerWorkspaceBackupVerifyResult {
   readonly sealByteLength: number;
   readonly fileCount: number;
   readonly totalBytes: number;
+}
+
+/** Result of off-Main whole-root candidate staging inside `workspaces/.restore/<ws>/<w7Rev>/candidate`. */
+export interface FileWorkerStageWorkspaceRestoreResult {
+  readonly stageDir: string;
+  readonly targetGenPath: string;
+  readonly totalBytes: number;
+  readonly fileCount: number;
+}
+
+/** Result of atomic whole-root swap (`L -> P`, `S -> L`). */
+export interface FileWorkerSwapWorkspaceRestoreResult {
+  readonly liveDir: string;
+  readonly predecessorDir: string;
+}
+
+/** Result of deterministic three-layout restore reversal before W2. */
+export interface FileWorkerReverseWorkspaceRestoreResult {
+  readonly outcome: 'predecessor-at-live';
+  readonly hasCandidateStage: boolean;
+}
+
+/** One leftover restore slot discovered under `workspaces/.restore/` on boot. */
+export interface FileWorkerWorkspaceRestoreSlotEntry {
+  readonly workspaceId: string;
+  readonly w7Revision: number;
+  readonly hasCandidate: boolean;
+  readonly hasPredecessor: boolean;
 }
 
 /** Result of off-Main Workspace export verification before archive streaming. */

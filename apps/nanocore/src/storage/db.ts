@@ -857,7 +857,9 @@ export function assertSqliteIntegrity(path: string): void {
  * @returns Workspace directory names in stable order, including scopes with missing databases.
  */
 export function listWorkspaceDirectories(dataRoot: string): string[] {
-  return listChildDirectories(join(dataRoot, 'workspaces')).filter((name) => name !== '.staging');
+  return listChildDirectories(join(dataRoot, 'workspaces')).filter(
+    (name) => name !== '.staging' && name !== '.restore' && !name.startsWith('.')
+  );
 }
 
 /**

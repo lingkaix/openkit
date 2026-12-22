@@ -2094,7 +2094,7 @@ function parseWorkspaceMcpServerCatalogsFromTree(
 function workspaceConfigDirectories(root: string, workspaceId?: string): string[] {
   if (workspaceId !== undefined) return [workspaceId];
   return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
     .map((entry) => entry.name)
     .sort(compareCodeUnits);
 }

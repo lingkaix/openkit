@@ -28,11 +28,15 @@ import type {
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerReverseWorkspaceRestoreResult,
+  FileWorkerStageWorkspaceRestoreResult,
+  FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
+  FileWorkerWorkspaceRestoreSlotEntry,
   WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import type {
@@ -90,7 +94,12 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'stage-workspace-restore-tree' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'swap-workspace-restore-roots' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'inspect-and-reverse-workspace-restore' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'retire-workspace-restore-slot' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -108,7 +117,11 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'write-knowledge-package-format' ||
     request.kind === 'publish-workspace-export' ||
     request.kind === 'remove-workspace-export' ||
-    request.kind === 'capture-workspace-backup'
+    request.kind === 'capture-workspace-backup' ||
+    request.kind === 'stage-workspace-restore-tree' ||
+    request.kind === 'swap-workspace-restore-roots' ||
+    request.kind === 'inspect-and-reverse-workspace-restore' ||
+    request.kind === 'retire-workspace-restore-slot'
   );
 }
 
@@ -739,6 +752,81 @@ export function fileWorkerVerifyWorkspaceBackup(
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
   return sharedFileWorker.call<FileWorkerWorkspaceBackupVerifyResult>(
     { kind: 'verify-workspace-backup', ...input },
+    signal
+  );
+}
+
+export function fileWorkerStageWorkspaceRestoreTree(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly backupId: string;
+    readonly w7Revision: number;
+    readonly nextGeneration: number;
+    readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+    readonly maxAllowedBytes?: number | undefined;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerStageWorkspaceRestoreResult> {
+  return sharedFileWorker.call<FileWorkerStageWorkspaceRestoreResult>(
+    { kind: 'stage-workspace-restore-tree', ...input },
+    signal
+  );
+}
+
+export function fileWorkerSwapWorkspaceRestoreRoots(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly w7Revision: number;
+    readonly previousGeneration: number;
+    readonly nextGeneration: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerSwapWorkspaceRestoreResult> {
+  return sharedFileWorker.call<FileWorkerSwapWorkspaceRestoreResult>(
+    { kind: 'swap-workspace-restore-roots', ...input },
+    signal
+  );
+}
+
+export function fileWorkerInspectAndReverseWorkspaceRestore(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly w7Revision: number;
+    readonly predecessorGeneration: number;
+    readonly candidateGeneration: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerReverseWorkspaceRestoreResult> {
+  return sharedFileWorker.call<FileWorkerReverseWorkspaceRestoreResult>(
+    { kind: 'inspect-and-reverse-workspace-restore', ...input },
+    signal
+  );
+}
+
+export function fileWorkerRetireWorkspaceRestoreSlot(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly w7Revision: number;
+    readonly victim: 'predecessor' | 'candidate';
+    readonly expectedGeneration: number;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'retire-workspace-restore-slot', ...input }, signal)
+    .then(() => undefined);
+}
+
+export function fileWorkerListWorkspaceRestoreSlots(
+  input: { readonly dataRoot: string },
+  signal?: AbortSignal
+): Promise<readonly FileWorkerWorkspaceRestoreSlotEntry[]> {
+  return sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
+    { kind: 'list-workspace-restore-slots', ...input },
     signal
   );
 }

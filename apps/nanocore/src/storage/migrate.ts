@@ -758,21 +758,43 @@ export function stageNewWorkspaceGeneration(
         seed(createStagingWriteTx(sqlite));
       })
       .immediate();
-    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+      readonly busy: number;
+      readonly log: number;
+      readonly checkpointed: number;
+    }>;
+    if (
+      !Array.isArray(checkpoint) ||
+      checkpoint.length !== 1 ||
+      checkpoint[0]!.busy !== 0 ||
+      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
+    ) {
+      throw new Error('Staged Workspace generation failed truncating WAL checkpoint.');
+    }
+    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error('Staged Workspace generation requires clean DELETE journal closure.');
+    }
   } catch (error) {
     try {
       sqlite.close();
     } catch {
       // Preserve original creation error.
     }
-    for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
+    for (const file of [
+      unfinished,
+      `${unfinished}-wal`,
+      `${unfinished}-shm`,
+      `${unfinished}-journal`,
+    ]) {
       rmSync(file, { force: true });
     }
     throw error;
   }
   sqlite.close();
-  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`]) {
-    rmSync(sidecar, { force: true });
+  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`, `${unfinished}-journal`]) {
+    if (existsSync(sidecar)) {
+      throw new Error(`Staged Workspace generation left unclean SQLite sidecar: ${sidecar}`);
+    }
   }
   syncPathFs(unfinished);
   renameSync(unfinished, targetPath);
@@ -809,9 +831,11 @@ export function removeUnpublishedWorkspaceGeneration(targetPath: string): void {
     targetPath,
     `${targetPath}-wal`,
     `${targetPath}-shm`,
+    `${targetPath}-journal`,
     `${targetPath}.creating`,
     `${targetPath}.creating-wal`,
     `${targetPath}.creating-shm`,
+    `${targetPath}.creating-journal`,
   ]) {
     rmSync(file, { force: true });
   }
@@ -982,15 +1006,20 @@ export function stageRestoredWorkspaceGeneration(input: {
 }): { readonly interruptedTurnIds: readonly string[] } {
   mkdirSync(dirname(input.targetGenPath), { recursive: true });
   const unfinished = `${input.targetGenPath}.creating`;
-  for (const file of [
-    unfinished,
-    `${unfinished}-wal`,
-    `${unfinished}-shm`,
+  // Exclusive destination: never overwrite an existing generation file or leftover staging artifact (gaps-ws-restore-1222.md).
+  for (const existing of [
     input.targetGenPath,
     `${input.targetGenPath}-wal`,
     `${input.targetGenPath}-shm`,
+    `${input.targetGenPath}-journal`,
+    unfinished,
+    `${unfinished}-wal`,
+    `${unfinished}-shm`,
+    `${unfinished}-journal`,
   ]) {
-    rmSync(file, { force: true });
+    if (existsSync(existing)) {
+      throw new Error(`Staged restore destination collision: ${existing}`);
+    }
   }
   copyFileSync(input.sourcePortablePath, unfinished);
   chmodSync(unfinished, 0o600);
@@ -1134,22 +1163,23 @@ export function stageRestoredWorkspaceGeneration(input: {
             member.updated_at
           );
         }
-        // Restored schedules require explicit human re-enablement before running again (A-STO-22, A-POL-35).
+        // Restored schedules require explicit human re-enablement before running again; clear EVERY
+        // enable authorization (including on already-paused rows) per design-ws-restore-1222.md (A-STO-22, A-POL-35).
         if (input.pauseAutomations) {
           sqlite
             .prepare(
               `UPDATE recurring_schedules
-               SET status = 'paused',
+               SET status = CASE WHEN status = 'active' THEN 'paused' ELSE status END,
                    revision = revision + 1,
                    next_scheduled_at = NULL,
                    record_json = json_set(
                      record_json,
                      '$.authorization', NULL,
-                     '$.status', 'paused',
+                     '$.status', CASE WHEN status = 'active' THEN 'paused' ELSE status END,
                      '$.revision', revision + 1,
                      '$.nextScheduledAt', NULL
                    )
-               WHERE status = 'active'`
+               WHERE status = 'active' OR json_extract(record_json, '$.authorization') IS NOT NULL`
             )
             .run();
         }
@@ -1159,7 +1189,24 @@ export function stageRestoredWorkspaceGeneration(input: {
       const store = controlStoreFor(sqlite);
       interruptedTurnIds = store.write((tx) => input.afterStage!(tx, nowIso));
     }
-    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+      readonly busy: number;
+      readonly log: number;
+      readonly checkpointed: number;
+    }>;
+    if (
+      !Array.isArray(checkpoint) ||
+      checkpoint.length !== 1 ||
+      checkpoint[0]!.busy !== 0 ||
+      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
+    ) {
+      throw new Error('Staged restored Workspace generation failed truncating WAL checkpoint.');
+    }
+    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error(
+        'Staged restored Workspace generation requires clean DELETE journal closure.'
+      );
+    }
     if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
       throw new Error('Staged restored Workspace generation failed integrity check.');
     }
@@ -1169,18 +1216,26 @@ export function stageRestoredWorkspaceGeneration(input: {
     } catch {
       // Preserve original staging error.
     }
-    for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
+    for (const file of [
+      unfinished,
+      `${unfinished}-wal`,
+      `${unfinished}-shm`,
+      `${unfinished}-journal`,
+    ]) {
       rmSync(file, { force: true });
     }
     throw error;
   }
   sqlite.close();
-  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`]) {
-    rmSync(sidecar, { force: true });
+  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`, `${unfinished}-journal`]) {
+    if (existsSync(sidecar)) {
+      throw new Error(`Staged restored Workspace generation left unclean sidecar: ${sidecar}`);
+    }
   }
   syncPathFs(unfinished);
   renameSync(unfinished, input.targetGenPath);
   syncPathFs(dirname(input.targetGenPath));
+  verifyPortableSqliteIntegrity(input.targetGenPath, 'workspace');
   return { interruptedTurnIds };
 }
 

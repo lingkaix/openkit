@@ -13,7 +13,9 @@ import {
   openSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
@@ -97,17 +99,26 @@ import type {
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerReverseWorkspaceRestoreResult,
+  FileWorkerStageWorkspaceRestoreResult,
+  FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
+  FileWorkerWorkspaceRestoreSlotEntry,
   WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import {
   readDataRootLayoutMarker,
   resolveDataRootPath,
+  WORKSPACE_RESTORE_NAMESPACE_DIR,
   workspaceGenerationPath,
+  workspaceLiveDir,
+  workspaceRestoreCandidateDir,
+  workspaceRestorePredecessorDir,
+  workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
 import {
@@ -118,6 +129,7 @@ import {
 } from './knowledge-package/format.js';
 import {
   isProvenSqliteSidecarPath,
+  LIGHT_APP_DB_BASENAME,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   snapshotSqliteToPortableCopy,
   verifyPortableSqliteIntegrity,
@@ -2223,6 +2235,613 @@ function verifyWorkspaceBackupSync(input: {
   }
 }
 
+const REQUIRED_WORKSPACE_LAYOUT_DIRS = [
+  'db',
+  'config',
+  'content',
+  'files',
+  'artifacts',
+  'light-apps',
+  'logs',
+  'indexes',
+] as const;
+
+const SQLITE_DIRTY_SIDECAR_SUFFIXES = [
+  '-wal',
+  '-shm',
+  '-journal',
+  '.creating',
+  '.creating-wal',
+  '.creating-shm',
+  '.creating-journal',
+] as const;
+
+function syncTreeBottomUpSync(rootDir: string): void {
+  const dirs: string[] = [];
+  const rootStat = lstatSync(rootDir);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new WorkerTaskError('recovery_required', `Not a canonical directory: ${rootDir}`);
+  }
+  const rootDev = rootStat.dev;
+  const walk = (dir: string): void => {
+    dirs.push(dir);
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      const child = join(dir, entry.name);
+      const meta = lstatSync(child);
+      if (meta.dev !== rootDev) {
+        throw new WorkerTaskError('recovery_required', `Filesystem mount crossing at ${child}`);
+      }
+      if (meta.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', `Unexpected symlink at ${child}`);
+      }
+      if (meta.isDirectory()) {
+        walk(child);
+      }
+    }
+  };
+  walk(rootDir);
+  for (let i = dirs.length - 1; i >= 0; i -= 1) {
+    syncCanonicalDirectory(dirs[i]!);
+  }
+}
+
+function assertCleanStagedDatabaseTreeSync(
+  stageDir: string,
+  workspaceId: string,
+  generation: number
+): void {
+  const dbPath = workspaceGenerationPath(stageDir, workspaceId, generation);
+  const dbStat = lstatSync(dbPath, { throwIfNoEntry: false });
+  if (!dbStat || !dbStat.isFile() || dbStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Staged Workspace database generation ${generation} is missing.`
+    );
+  }
+  for (const suffix of SQLITE_DIRTY_SIDECAR_SUFFIXES) {
+    if (lstatSync(`${dbPath}${suffix}`, { throwIfNoEntry: false })) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Staged Workspace database generation ${generation} has unclean sidecar ${suffix}.`
+      );
+    }
+  }
+  verifyPortableSqliteIntegrity(dbPath, 'workspace');
+
+  const appsDir = join(stageDir, 'light-apps');
+  const appsStat = lstatSync(appsDir, { throwIfNoEntry: false });
+  if (appsStat) {
+    if (!appsStat.isDirectory() || appsStat.isSymbolicLink()) {
+      throw new WorkerTaskError('recovery_required', 'Staged light-apps entry is not a directory.');
+    }
+    for (const appEntry of readdirSync(appsDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      const appDir = join(appsDir, appEntry.name);
+      const appMeta = lstatSync(appDir);
+      if (appMeta.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Staged Light App symlink: ${appEntry.name}`
+        );
+      }
+      if (!appMeta.isDirectory()) continue;
+      const appDbPath = join(appDir, LIGHT_APP_DB_BASENAME);
+      const appDbStat = lstatSync(appDbPath, { throwIfNoEntry: false });
+      if (!appDbStat) continue;
+      if (!appDbStat.isFile() || appDbStat.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Invalid Light App database: ${appEntry.name}`
+        );
+      }
+      for (const suffix of SQLITE_DIRTY_SIDECAR_SUFFIXES) {
+        if (lstatSync(`${appDbPath}${suffix}`, { throwIfNoEntry: false })) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            `Staged Light App ${appEntry.name} has unclean sidecar ${suffix}.`
+          );
+        }
+      }
+      verifyPortableSqliteIntegrity(appDbPath, 'app');
+    }
+  }
+}
+
+async function stageWorkspaceRestoreTreeAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly w7Revision: number;
+  readonly nextGeneration: number;
+  readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+  readonly maxAllowedBytes?: number | undefined;
+}): Promise<FileWorkerStageWorkspaceRestoreResult> {
+  const marker = readDataRootLayoutMarker(input.dataRoot);
+  const bundleDir = resolveDataRootPath(
+    input.dataRoot,
+    'server',
+    'backups',
+    'workspaces',
+    input.workspaceId,
+    input.backupId
+  );
+  const verified = verifyServerWorkspaceBackupBundleSync({
+    bundleDir,
+    expectedWorkspaceId: input.workspaceId,
+    expectedBackupId: input.backupId,
+    expectedDeploymentId: marker.deploymentId,
+    expectedPurposes: input.expectedPurposes,
+    verifySqlite: verifyPortableSqliteIntegrity,
+  });
+
+  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
+  const createdAncestors = ensureDirectoriesTrackingCreated(workspacesDir, [
+    WORKSPACE_RESTORE_NAMESPACE_DIR,
+    input.workspaceId,
+    String(input.w7Revision),
+  ]);
+  const slotDir = workspaceRestoreSlotDir(input.dataRoot, input.workspaceId, input.w7Revision);
+  const stageDir = workspaceRestoreCandidateDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const predecessorDir = workspaceRestorePredecessorDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  if (
+    lstatSync(stageDir, { throwIfNoEntry: false }) ||
+    lstatSync(predecessorDir, { throwIfNoEntry: false })
+  ) {
+    throw new WorkerTaskError(
+      'conflict',
+      'Workspace restore slot already contains a candidate or predecessor directory.'
+    );
+  }
+  if (lstatSync(workspacesDir).dev !== lstatSync(slotDir).dev) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace restore slot does not reside on the same filesystem as live Workspaces.'
+    );
+  }
+  for (const ancestor of [...createdAncestors].reverse()) {
+    syncCanonicalDirectory(dirname(ancestor));
+  }
+
+  mkdirSync(stageDir, { mode: 0o700 });
+  const declaredEmptyDirs = new Set(verified.manifest.directories.map((dir) => dir.path));
+  let copiedBytes = 0;
+  let copiedFiles = 0;
+
+  for (const entry of verified.manifest.inventory) {
+    if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
+    const srcPath = join(verified.bundleDir, ...entry.path.split('/'));
+    const dstPath = join(stageDir, ...entry.path.split('/'));
+    ensureCanonicalDirectory(dirname(dstPath));
+    await verifyPrivateFileCopy(
+      srcPath,
+      { byteLength: entry.bytes, contentDigest: entry.sha256 },
+      dstPath
+    );
+    // Preserve exact user modes; enforce 0o600 only for live Light App SQLite stores (not user .sqlite files).
+    chmodSync(dstPath, isLiveLightAppBackupDbPath(entry.path) ? 0o600 : entry.mode);
+    syncInstalledFile(dstPath);
+    copiedBytes += entry.bytes;
+    copiedFiles += 1;
+    if (input.maxAllowedBytes !== undefined && copiedBytes > input.maxAllowedBytes) {
+      throw new WorkerTaskError(
+        'storage_capacity_unavailable',
+        'Workspace restore staging exceeded admitted destination capacity.'
+      );
+    }
+  }
+
+  for (const dir of verified.manifest.directories) {
+    const dstDir = join(stageDir, ...dir.path.split('/'));
+    ensureCanonicalDirectory(dirname(dstDir));
+    if (!lstatSync(dstDir, { throwIfNoEntry: false })) {
+      mkdirSync(dstDir, { mode: dir.mode });
+    }
+    chmodSync(dstDir, dir.mode);
+  }
+
+  for (const layoutDir of REQUIRED_WORKSPACE_LAYOUT_DIRS) {
+    if (declaredEmptyDirs.has(layoutDir)) continue;
+    const dstDir = join(stageDir, layoutDir);
+    if (!lstatSync(dstDir, { throwIfNoEntry: false })) {
+      mkdirSync(dstDir, { mode: 0o700 });
+    }
+  }
+
+  syncTreeBottomUpSync(stageDir);
+  syncCanonicalDirectory(slotDir);
+
+  return {
+    stageDir,
+    targetGenPath: workspaceGenerationPath(stageDir, input.workspaceId, input.nextGeneration),
+    totalBytes: copiedBytes,
+    fileCount: copiedFiles,
+  };
+}
+
+function inspectWorkspaceRootGenerationSync(
+  dirPath: string,
+  workspaceId: string,
+  expectedGeneration: number,
+  expectedDev: number
+): 'absent' | 'intact' | 'other-or-invalid' {
+  const stat = lstatSync(dirPath, { throwIfNoEntry: false });
+  if (!stat) return 'absent';
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== expectedDev) {
+    throw new WorkerTaskError('recovery_required', `Workspace restore path is unsafe: ${dirPath}`);
+  }
+  assertCanonicalDirectory(dirPath);
+  const dbPath = workspaceGenerationPath(dirPath, workspaceId, expectedGeneration);
+  const dbStat = lstatSync(dbPath, { throwIfNoEntry: false });
+  if (!dbStat) return 'other-or-invalid';
+  if (!dbStat.isFile() || dbStat.isSymbolicLink() || dbStat.dev !== expectedDev) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Workspace generation file is unsafe: ${dbPath}`
+    );
+  }
+  try {
+    verifyPortableSqliteIntegrity(dbPath, 'workspace');
+    return 'intact';
+  } catch {
+    return 'other-or-invalid';
+  }
+}
+
+function swapWorkspaceRestoreRootsSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly w7Revision: number;
+  readonly previousGeneration: number;
+  readonly nextGeneration: number;
+}): FileWorkerSwapWorkspaceRestoreResult {
+  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
+  const slotDir = workspaceRestoreSlotDir(input.dataRoot, input.workspaceId, input.w7Revision);
+  const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
+  const stageDir = workspaceRestoreCandidateDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const predecessorDir = workspaceRestorePredecessorDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const wsDev = lstatSync(workspacesDir).dev;
+  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
+  if (!slotStat || !slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace restore slot is missing or crosses a filesystem boundary.'
+    );
+  }
+  if (lstatSync(predecessorDir, { throwIfNoEntry: false })) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace restore predecessor location is already occupied.'
+    );
+  }
+  if (
+    inspectWorkspaceRootGenerationSync(
+      liveDir,
+      input.workspaceId,
+      input.previousGeneration,
+      wsDev
+    ) !== 'intact'
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Live predecessor Workspace root failed integrity check before swap.'
+    );
+  }
+  assertCleanStagedDatabaseTreeSync(stageDir, input.workspaceId, input.nextGeneration);
+  syncTreeBottomUpSync(stageDir);
+
+  // Two whole-root atomic renames on the same filesystem, syncing both parents after EACH rename.
+  renameSync(liveDir, predecessorDir);
+  syncCanonicalDirectory(workspacesDir);
+  syncCanonicalDirectory(slotDir);
+
+  renameSync(stageDir, liveDir);
+  syncCanonicalDirectory(workspacesDir);
+  syncCanonicalDirectory(slotDir);
+
+  return { liveDir, predecessorDir };
+}
+
+function inspectAndReverseWorkspaceRestoreSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly w7Revision: number;
+  readonly predecessorGeneration: number;
+  readonly candidateGeneration: number;
+}): FileWorkerReverseWorkspaceRestoreResult {
+  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
+  const slotDir = workspaceRestoreSlotDir(input.dataRoot, input.workspaceId, input.w7Revision);
+  const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
+  const stageDir = workspaceRestoreCandidateDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const predecessorDir = workspaceRestorePredecessorDir(
+    input.dataRoot,
+    input.workspaceId,
+    input.w7Revision
+  );
+  const wsDev = lstatSync(workspacesDir).dev;
+  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
+  if (slotStat) {
+    if (!slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
+      throw new WorkerTaskError('recovery_required', 'Workspace restore slot is unsafe.');
+    }
+    assertCanonicalDirectory(slotDir);
+  }
+
+  const livePred = inspectWorkspaceRootGenerationSync(
+    liveDir,
+    input.workspaceId,
+    input.predecessorGeneration,
+    wsDev
+  );
+  const liveCand = inspectWorkspaceRootGenerationSync(
+    liveDir,
+    input.workspaceId,
+    input.candidateGeneration,
+    wsDev
+  );
+  const predAtP = inspectWorkspaceRootGenerationSync(
+    predecessorDir,
+    input.workspaceId,
+    input.predecessorGeneration,
+    wsDev
+  );
+  const stageStat = lstatSync(stageDir, { throwIfNoEntry: false });
+  if (
+    stageStat &&
+    (!stageStat.isDirectory() || stageStat.isSymbolicLink() || stageStat.dev !== wsDev)
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace restore candidate directory is unsafe.'
+    );
+  }
+  const hasS = stageStat !== undefined;
+
+  // Layout 1: L holds intact predecessor, P is absent (S absent or privately staged).
+  if (livePred === 'intact' && predAtP === 'absent') {
+    syncCanonicalDirectory(workspacesDir);
+    if (slotStat) syncCanonicalDirectory(slotDir);
+    return { outcome: 'predecessor-at-live', hasCandidateStage: hasS };
+  }
+
+  // Layout 2: P holds intact predecessor, L is absent, S holds candidate.
+  if (predAtP === 'intact' && livePred === 'absent' && liveCand === 'absent' && hasS) {
+    renameSync(predecessorDir, liveDir);
+    syncCanonicalDirectory(workspacesDir);
+    syncCanonicalDirectory(slotDir);
+    if (
+      inspectWorkspaceRootGenerationSync(
+        liveDir,
+        input.workspaceId,
+        input.predecessorGeneration,
+        wsDev
+      ) !== 'intact'
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Predecessor failed verification after moving P back to L.'
+      );
+    }
+    return { outcome: 'predecessor-at-live', hasCandidateStage: true };
+  }
+
+  // Layout 3: P holds intact predecessor, L holds candidate, S is absent.
+  if (predAtP === 'intact' && liveCand === 'intact' && !hasS) {
+    renameSync(liveDir, stageDir);
+    syncCanonicalDirectory(workspacesDir);
+    syncCanonicalDirectory(slotDir);
+
+    renameSync(predecessorDir, liveDir);
+    syncCanonicalDirectory(workspacesDir);
+    syncCanonicalDirectory(slotDir);
+
+    if (
+      inspectWorkspaceRootGenerationSync(
+        liveDir,
+        input.workspaceId,
+        input.predecessorGeneration,
+        wsDev
+      ) !== 'intact'
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Predecessor failed verification after restoring Layout 3.'
+      );
+    }
+    return { outcome: 'predecessor-at-live', hasCandidateStage: true };
+  }
+
+  // Any other combination is contradictory, missing, or damaged — hold all bytes for inspection.
+  throw new WorkerTaskError(
+    'recovery_required',
+    `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
+  );
+}
+
+/** Safe bottom-up victim removal (never follows symlinks, never crosses mounts, removes `db/` and root last). */
+function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: number): void {
+  const rootStat = lstatSync(victimDir, { throwIfNoEntry: false });
+  if (!rootStat) return;
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== expectedParentDev) {
+    throw new WorkerTaskError('recovery_required', `Victim directory is unsafe: ${victimDir}`);
+  }
+  assertCanonicalDirectory(victimDir);
+
+  const removeDirContents = (dir: string, isRoot: boolean): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    );
+    const deferred: typeof entries = [];
+    for (const entry of entries) {
+      if (isRoot && entry.name === 'db') {
+        deferred.push(entry);
+        continue;
+      }
+      const child = join(dir, entry.name);
+      const meta = lstatSync(child);
+      if (meta.dev !== expectedParentDev) {
+        throw new WorkerTaskError('recovery_required', `Victim tree mount crossing at ${child}`);
+      }
+      if (meta.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', `Victim tree symlink at ${child}`);
+      }
+      if (meta.isDirectory()) {
+        removeDirContents(child, false);
+        rmdirSync(child);
+      } else if (meta.isFile()) {
+        unlinkSync(child);
+      } else {
+        throw new WorkerTaskError('recovery_required', `Victim tree special file at ${child}`);
+      }
+    }
+    for (const entry of deferred) {
+      const child = join(dir, entry.name);
+      const meta = lstatSync(child);
+      if (meta.dev !== expectedParentDev || meta.isSymbolicLink() || !meta.isDirectory()) {
+        throw new WorkerTaskError('recovery_required', `Victim db directory is unsafe: ${child}`);
+      }
+      removeDirContents(child, false);
+      rmdirSync(child);
+    }
+  };
+
+  removeDirContents(victimDir, true);
+  rmdirSync(victimDir);
+}
+
+function retireWorkspaceRestoreSlotSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly w7Revision: number;
+  readonly victim: 'predecessor' | 'candidate';
+  readonly expectedGeneration: number;
+}): void {
+  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
+  const wsDev = lstatSync(workspacesDir).dev;
+  const restoreRoot = join(workspacesDir, WORKSPACE_RESTORE_NAMESPACE_DIR);
+  const wsRestoreDir = join(restoreRoot, input.workspaceId);
+  const slotDir = workspaceRestoreSlotDir(input.dataRoot, input.workspaceId, input.w7Revision);
+  const victimDir =
+    input.victim === 'predecessor'
+      ? workspaceRestorePredecessorDir(input.dataRoot, input.workspaceId, input.w7Revision)
+      : workspaceRestoreCandidateDir(input.dataRoot, input.workspaceId, input.w7Revision);
+
+  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
+  if (!slotStat) return;
+  if (!slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
+    throw new WorkerTaskError('recovery_required', 'Workspace restore slot is unsafe to retire.');
+  }
+  assertCanonicalDirectory(slotDir);
+
+  const victimStat = lstatSync(victimDir, { throwIfNoEntry: false });
+  if (victimStat) {
+    if (!victimStat.isDirectory() || victimStat.isSymbolicLink() || victimStat.dev !== wsDev) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Restore victim directory is unsafe to retire.'
+      );
+    }
+    // If the db directory still exists inside the victim (not yet partially removed), confirm it does not hold another generation.
+    const victimDbDir = join(victimDir, 'db');
+    const victimDbDirStat = lstatSync(victimDbDir, { throwIfNoEntry: false });
+    if (victimDbDirStat && victimDbDirStat.isDirectory() && !victimDbDirStat.isSymbolicLink()) {
+      const expectedBase = relative(
+        victimDbDir,
+        workspaceGenerationPath(victimDir, input.workspaceId, input.expectedGeneration)
+      );
+      for (const entry of readdirSync(victimDbDir, { withFileTypes: true })) {
+        const matchesExpected =
+          entry.name === expectedBase ||
+          SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name === `${expectedBase}${suffix}`);
+        if (!matchesExpected) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            `Restore victim db directory contains unexpected generation file: ${entry.name}`
+          );
+        }
+      }
+    }
+    removeVerifiedVictimTreeSync(victimDir, wsDev);
+    syncCanonicalDirectory(slotDir);
+  }
+
+  // Prune empty slot and empty per-Workspace restore parent cleanly.
+  if (readdirSync(slotDir).length === 0) {
+    rmdirSync(slotDir);
+    syncCanonicalDirectory(wsRestoreDir);
+  }
+  if (
+    lstatSync(wsRestoreDir, { throwIfNoEntry: false }) &&
+    readdirSync(wsRestoreDir).length === 0
+  ) {
+    rmdirSync(wsRestoreDir);
+    syncCanonicalDirectory(restoreRoot);
+  }
+}
+
+function listWorkspaceRestoreSlotsSync(input: {
+  readonly dataRoot: string;
+}): readonly FileWorkerWorkspaceRestoreSlotEntry[] {
+  const restoreRoot = resolveDataRootPath(
+    input.dataRoot,
+    'workspaces',
+    WORKSPACE_RESTORE_NAMESPACE_DIR
+  );
+  const rootStat = lstatSync(restoreRoot, { throwIfNoEntry: false });
+  if (!rootStat) return [];
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'workspaces/.restore is not a canonical directory.'
+    );
+  }
+  assertCanonicalDirectory(restoreRoot);
+  const slots: FileWorkerWorkspaceRestoreSlotEntry[] = [];
+  for (const wsEntry of readdirSync(restoreRoot, { withFileTypes: true }).sort((a, b) =>
+    compareCodeUnits(a.name, b.name)
+  )) {
+    if (!wsEntry.isDirectory() || wsEntry.isSymbolicLink()) continue;
+    const wsDir = join(restoreRoot, wsEntry.name);
+    for (const revEntry of readdirSync(wsDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      if (!revEntry.isDirectory() || revEntry.isSymbolicLink()) continue;
+      if (!/^[1-9]\d*$/.test(revEntry.name)) continue;
+      const w7Revision = Number(revEntry.name);
+      const slotDir = join(wsDir, revEntry.name);
+      slots.push({
+        workspaceId: wsEntry.name,
+        w7Revision,
+        hasCandidate: Boolean(lstatSync(join(slotDir, 'candidate'), { throwIfNoEntry: false })),
+        hasPredecessor: Boolean(lstatSync(join(slotDir, 'predecessor'), { throwIfNoEntry: false })),
+      });
+    }
+  }
+  return slots;
+}
+
 function atomicWrite(path: string, content: string | Uint8Array): void {
   const byteLength = typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
   writeCanonicalFileAtomic(path, content, byteLength, undefined, undefined, 'replace');
@@ -2856,6 +3475,27 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'verify-workspace-backup': {
       return verifyWorkspaceBackupSync(request);
+    }
+
+    case 'stage-workspace-restore-tree': {
+      return stageWorkspaceRestoreTreeAsync(request);
+    }
+
+    case 'swap-workspace-restore-roots': {
+      return swapWorkspaceRestoreRootsSync(request);
+    }
+
+    case 'inspect-and-reverse-workspace-restore': {
+      return inspectAndReverseWorkspaceRestoreSync(request);
+    }
+
+    case 'retire-workspace-restore-slot': {
+      retireWorkspaceRestoreSlotSync(request);
+      return { ok: true };
+    }
+
+    case 'list-workspace-restore-slots': {
+      return listWorkspaceRestoreSlotsSync(request);
     }
   }
 }

@@ -16,11 +16,7 @@ import {
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import { workspaceDeletionClosureRoot } from './workspace-deletion-evidence.js';
-import {
-  cleanupWorkspaceRestoreStagingIfPresent,
-  readWorkspaceMemberStatusOffMain,
-  throwWorkspaceError,
-} from './workspace-provisioning.js';
+import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
@@ -731,14 +727,6 @@ export async function recoverWorkspaceLifecyclesOffMain(
       } catch {
         // Leave for operator inspection if transition fails.
       }
-    }
-  }
-
-  const active = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'active-list' });
-  if (active.kind === 'active-list') {
-    for (const record of active.records) {
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', record.workspaceId);
-      await cleanupWorkspaceRestoreStagingIfPresent(workspaceRoot);
     }
   }
 

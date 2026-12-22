@@ -1,6 +1,4 @@
-import { existsSync } from 'node:fs';
-import { readdir, rename, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import {
   InvitationIdSchema,
   LifecycleGateError,
@@ -9,12 +7,12 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { WorkspaceAccessRecoveryState, WorkspaceMember } from '@openkit/protocol/retained';
-import { syncCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
 import {
   invalidateWorkspaceMembershipSnapshot,
   type WorkspaceMemberRowData,
 } from './auth/identity-port.js';
+import { refuseScope } from './bootstrap/readiness.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import {
   IdempotencyKeyConflictError,
@@ -24,7 +22,13 @@ import {
 import { deliverWaitingOutcomes } from './runtime/gate-delivery.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
-import { resolveDataRootPath } from './storage/fs-layout.js';
+import {
+  fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerListWorkspaceRestoreSlots,
+  fileWorkerRetireWorkspaceRestoreSlot,
+} from './storage/file-worker-client.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './storage/fs-layout.js';
+import { removeUnpublishedWorkspaceGeneration } from './storage/migrate.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { APPROVED_STORAGE_REFUSALS } from './storage/storage-refusals.js';
 import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
@@ -36,91 +40,6 @@ import {
 } from './storage-operations/workspace.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
-
-/**
- * Complete authority subdirectory inventory owned by one Workspace root (review-n1-694f1fa66 A2).
- * Excludes `db/` (handled via portable generation snapshot) and reconstructible projections
- * (`indexes/`, `logs/`, `projections/`).
- */
-export const PORTABLE_WORKSPACE_SUBDIRS = [
-  'artifacts',
-  'catalog',
-  'config',
-  'content',
-  'data',
-  'evidence',
-  'files',
-  'imports',
-  'knowledge',
-  'light-apps',
-  'materials',
-  'policy',
-  'records',
-  'reviews',
-  'runtime',
-  'sources',
-  'threads',
-] as const;
-
-export function restoreStageDirPath(workspaceRoot: string, nextGeneration: number): string {
-  return join(workspaceRoot, `.restore-stage-gen${nextGeneration}`);
-}
-
-export function restorePredecessorDirPath(
-  workspaceRoot: string,
-  previousGeneration: number
-): string {
-  return join(workspaceRoot, `.restore-predecessor-gen${previousGeneration}`);
-}
-
-/**
- * Rolls back a swapped restore tree by returning every predecessor authority subdirectory from
- * `.restore-predecessor-gen<prev>` to its live place before releasing holds or aborting W2 (A1).
- */
-export async function rollbackWorkspaceRestoreFilesIfPresent(
-  workspaceRoot: string,
-  previousGeneration: number,
-  nextGeneration: number
-): Promise<void> {
-  const predecessorRoot = restorePredecessorDirPath(workspaceRoot, previousGeneration);
-  const stageRoot = restoreStageDirPath(workspaceRoot, nextGeneration);
-  if (existsSync(predecessorRoot)) {
-    for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-      const livePath = join(workspaceRoot, subdir);
-      const predPath = join(predecessorRoot, subdir);
-      if (existsSync(livePath)) {
-        await rm(livePath, { recursive: true, force: true });
-      }
-      if (existsSync(predPath)) {
-        await rename(predPath, livePath);
-      }
-    }
-    syncCanonicalDirectory(workspaceRoot);
-    await rm(predecessorRoot, { recursive: true, force: true });
-  }
-  if (existsSync(stageRoot)) {
-    await rm(stageRoot, { recursive: true, force: true });
-  }
-}
-
-/** Removes any leftover `.restore-stage-*` / `.restore-predecessor-*` directories on an Active Workspace. */
-export async function cleanupWorkspaceRestoreStagingIfPresent(
-  workspaceRoot: string
-): Promise<void> {
-  if (!existsSync(workspaceRoot)) return;
-  const entries = await readdir(workspaceRoot, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (
-      entry.isDirectory() &&
-      (entry.name.startsWith('.restore-stage-gen') ||
-        entry.name.startsWith('.restore-predecessor-gen'))
-    ) {
-      await rm(join(workspaceRoot, entry.name), { recursive: true, force: true }).catch(
-        () => undefined
-      );
-    }
-  }
-}
 
 /**
  * Derives a deterministic `InvitationIdSchema`-valid `inv_` identifier for one invitation request.
@@ -283,7 +202,7 @@ async function abortRestoringBestEffort(
   expectedRegistryRevision: number
 ): Promise<void> {
   try {
-    await getCoreStorageClient(dataRoot).write(
+    const aborted = await getCoreStorageClient(dataRoot).write(
       coreTarget(dataRoot),
       workspaceStorageOperations.ops.lifecycleAbortCreate,
       {
@@ -291,6 +210,11 @@ async function abortRestoringBestEffort(
         abort: { dataRoot, workspaceId, expectedRegistryRevision },
       }
     );
+    if (aborted.value.lifecycleState === 'deleted' && aborted.value.activeDbGeneration === null) {
+      removeUnpublishedWorkspaceGeneration(
+        workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1)
+      );
+    }
   } catch {
     // Preserve the primary failure; startup recovery settles any remaining Restoring row.
   }
@@ -518,11 +442,13 @@ export async function createWorkspaceOffMain(
 }
 
 /**
- * Boot recovery for `Restoring` Workspaces left unfinished by a prior crash.
+ * Boot recovery for `Restoring` Workspaces and leftover `workspaces/.restore/` slots left
+ * unfinished by a prior crash (`design-ws-restore-1222.md`).
  *
- * Finishes `W1 -> Active` when a valid staged generation and `config/workspace.jsonc` are already
- * durable on disk (preserving the original creation audit, B1); otherwise transitions `W3 -> Deleted`
- * (new Workspace) or `W2 -> Archived` (overwrite-restore) and removes only the unpublished candidate.
+ * Uses the exact same deterministic three-layout reversal as runtime for overwrite-restore W7 rows
+ * (quarantining ONLY the affected Workspace on contradictory layouts), finishes `W1 -> Active` or
+ * `W3 -> Deleted` for null-predecessor creation rows (removing unpublished gen 1 only after W3),
+ * and finishes committed victim retirement (`P` after W1, `S` after W2) for any remaining slots.
  */
 export async function recoverRestoringWorkspaces(
   dataRoot: string,
@@ -530,67 +456,149 @@ export async function recoverRestoringWorkspaces(
     readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
   }
 ): Promise<void> {
-  const listed = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'restoring-list' });
-  if (listed.kind !== 'restoring-list' || listed.records.length === 0) return;
-
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
-  for (const row of listed.records) {
-    if (row.activeDbGeneration !== null) {
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', row.workspaceId);
-      await rollbackWorkspaceRestoreFilesIfPresent(
-        workspaceRoot,
-        row.activeDbGeneration,
-        row.activeDbGeneration + 1
-      );
-      await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
-        caller: CORE_CALLER,
-        abort: {
-          dataRoot,
-          workspaceId: row.workspaceId,
-          expectedRegistryRevision: row.registryRevision,
-        },
-      });
-      continue;
-    }
-    const verified = await client.write(core, workspaceStorageOperations.ops.generationStage, {
-      caller: CORE_CALLER,
-      stage: {
-        dataRoot,
-        workspaceId: row.workspaceId,
-        ownerUserId: row.ownerUserId,
-        generation: 1,
-        name: DEFAULT_PERSONAL_WORKSPACE_NAME,
-        verifyOnly: true,
-      },
-    });
-    if (verified.value.verified) {
-      await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
-        caller: CORE_CALLER,
-        activate: {
-          dataRoot,
-          workspaceId: row.workspaceId,
-          generation: 1,
-          expectedRegistryRevision: row.registryRevision,
-          ...(verified.value.workspaceKind === 'personal'
-            ? { bindPersonalForUserId: row.ownerUserId }
-            : {}),
-        },
-      });
-      if (verified.value.name) {
-        await options
-          ?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name)
-          .catch(() => undefined);
+  const listed = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'restoring-list' });
+  if (listed.kind === 'restoring-list') {
+    for (const row of listed.records) {
+      if (row.activeDbGeneration !== null) {
+        const w7Revision = row.registryRevision;
+        const predecessorGeneration = row.activeDbGeneration;
+        const candidateGeneration = predecessorGeneration + 1;
+        try {
+          await fileWorkerInspectAndReverseWorkspaceRestore({
+            dataRoot,
+            workspaceId: row.workspaceId,
+            w7Revision,
+            predecessorGeneration,
+            candidateGeneration,
+          });
+          await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+            caller: CORE_CALLER,
+            abort: {
+              dataRoot,
+              workspaceId: row.workspaceId,
+              expectedRegistryRevision: w7Revision,
+            },
+          });
+          await fileWorkerRetireWorkspaceRestoreSlot({
+            dataRoot,
+            workspaceId: row.workspaceId,
+            w7Revision,
+            victim: 'candidate',
+            expectedGeneration: candidateGeneration,
+          });
+          invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
+        } catch (error) {
+          // Contradictory, missing, or unreadable layout: keep ALL remaining bytes intact and
+          // quarantine ONLY this Workspace so sibling scopes still boot.
+          refuseScope(dataRoot, {
+            scope: 'workspace',
+            id: row.workspaceId,
+            check: 'recovery',
+            cause: error,
+          });
+        }
+        continue;
       }
-      invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
-    } else {
-      await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+      try {
+        const verified = await client.write(core, workspaceStorageOperations.ops.generationStage, {
+          caller: CORE_CALLER,
+          stage: {
+            dataRoot,
+            workspaceId: row.workspaceId,
+            ownerUserId: row.ownerUserId,
+            generation: 1,
+            name: DEFAULT_PERSONAL_WORKSPACE_NAME,
+            verifyOnly: true,
+          },
+        });
+        if (verified.value.verified) {
+          await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+            caller: CORE_CALLER,
+            activate: {
+              dataRoot,
+              workspaceId: row.workspaceId,
+              generation: 1,
+              expectedRegistryRevision: row.registryRevision,
+              ...(verified.value.workspaceKind === 'personal'
+                ? { bindPersonalForUserId: row.ownerUserId }
+                : {}),
+            },
+          });
+          if (verified.value.name) {
+            await options
+              ?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name)
+              .catch(() => undefined);
+          }
+          invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
+        } else {
+          await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+            caller: CORE_CALLER,
+            abort: {
+              dataRoot,
+              workspaceId: row.workspaceId,
+              expectedRegistryRevision: row.registryRevision,
+            },
+          });
+          removeUnpublishedWorkspaceGeneration(
+            workspaceGenerationPath(workspaceLiveDir(dataRoot, row.workspaceId), row.workspaceId, 1)
+          );
+        }
+      } catch (error) {
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: row.workspaceId,
+          check: 'recovery',
+          cause: error,
+        });
+      }
+    }
+  }
+
+  // Finish committed victim retirement (P after W1, S after W2) for any leftover .restore slots.
+  const remainingSlots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }).catch(() => []);
+  for (const slot of remainingSlots) {
+    try {
+      const lookup = await client.read(core, workspaceStorageOperations.ops.restoreOriginalLookup, {
         caller: CORE_CALLER,
-        abort: {
-          dataRoot,
-          workspaceId: row.workspaceId,
-          expectedRegistryRevision: row.registryRevision,
-        },
+        query: { workspaceId: slot.workspaceId, w7Revision: slot.w7Revision },
+      });
+      if (lookup.w1) {
+        if (slot.hasCandidate) {
+          throw new Error('Unexpected candidate directory left after committed W1.');
+        }
+        if (slot.hasPredecessor) {
+          await fileWorkerRetireWorkspaceRestoreSlot({
+            dataRoot,
+            workspaceId: slot.workspaceId,
+            w7Revision: slot.w7Revision,
+            victim: 'predecessor',
+            expectedGeneration: lookup.w1.fromGeneration,
+          });
+        }
+      } else if (lookup.w2) {
+        if (slot.hasPredecessor) {
+          throw new Error('Unexpected predecessor directory left after committed W2.');
+        }
+        if (slot.hasCandidate) {
+          await fileWorkerRetireWorkspaceRestoreSlot({
+            dataRoot,
+            workspaceId: slot.workspaceId,
+            w7Revision: slot.w7Revision,
+            victim: 'candidate',
+            expectedGeneration: lookup.w2.fromGeneration + 1,
+          });
+        }
+      } else {
+        throw new Error('Unattributed Workspace restore slot without matching W1 or W2 original.');
+      }
+    } catch (error) {
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: slot.workspaceId,
+        check: 'recovery',
+        cause: error,
       });
     }
   }

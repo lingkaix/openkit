@@ -40,6 +40,7 @@ import {
   removeWorkspaceMemberOffMain,
   transferWorkspaceOwnershipOffMain,
 } from './workspace-provisioning.js';
+import { captureWorkspaceBackupOffMain } from './workspace-snapshot-service.js';
 
 const tempRoots: string[] = [];
 
@@ -584,6 +585,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       userId: ownerId,
       isDeploymentAdministrator: true,
     };
+    const w7BackupId = allocateEntityId('wsbak');
+    const w7Backup = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId: created.id,
+      backupId: w7BackupId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
     const w7 = await client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
       caller: adminCaller,
       start: {
@@ -591,6 +600,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId: created.id,
         expectedRegistryRevision: archivedRev,
         requestId: randomUUID(),
+        sourceBackupId: w7BackupId,
+        sourceManifestDigest: w7Backup.capture!.manifestDigest,
+        preservationBackupId: allocateEntityId('wsbak'),
       },
     });
     expect(w7.value.lifecycleState).toBe('restoring');
@@ -1504,6 +1516,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId: delMarkedWs.id,
       })
     ).rejects.toThrow();
+    const delMarkedBackupId = allocateEntityId('wsbak');
+    const delMarkedBackup = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId: delMarkedWs.id,
+      backupId: delMarkedBackupId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: adminCaller,
@@ -1512,6 +1532,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           workspaceId: delMarkedWs.id,
           expectedRegistryRevision: delMarkedRev,
           requestId: randomUUID(),
+          sourceBackupId: delMarkedBackupId,
+          sourceManifestDigest: delMarkedBackup.capture!.manifestDigest,
+          preservationBackupId: allocateEntityId('wsbak'),
         },
       })
     ).rejects.toThrow(LifecycleGateError);
