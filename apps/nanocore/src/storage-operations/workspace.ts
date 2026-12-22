@@ -60,7 +60,6 @@ import {
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import {
-  coreDbPath,
   ensureWorkspaceLayout,
   resolveDataRootPath,
   workspaceGenerationPath,
@@ -78,7 +77,6 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import {
   type RestoredWorkspaceMemberSeed,
-  readCoreWorkspaceRegistryRowReadOnly,
   readWorkspaceMemberStatusInGenerationReadOnly,
   removeUnpublishedWorkspaceGeneration,
   snapshotSqliteToPortableCopy,
@@ -1497,6 +1495,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.sharing.member-list',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown) => {
       const workspaceId = requireWorkspaceId(payload);
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -1507,8 +1506,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => z.array(WorkspaceMemberSchema).parse(value),
     handler: (ctx, input: { readonly workspaceId: string }): WorkspaceMember[] => {
-      const dataRoot = requireWorkerDataRoot(ctx.dataRoot, 'member-list-data-root');
-      const coreRow = readCoreWorkspaceRegistryRowReadOnly(coreDbPath(dataRoot), input.workspaceId);
+      if (!ctx.coreTx) {
+        throw refusal('recovery_required', 'member-list-core-view', 'execute');
+      }
+      const coreRow = readRegistryRow(ctx.coreTx, input.workspaceId);
       if (!coreRow) {
         return [];
       }
@@ -2259,6 +2260,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'write',
     op: 'workspace.sharing.member-remove',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
         parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
@@ -2290,11 +2292,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { allowed: true as const, grant: { userId: input.caller.userId } }
           : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
-      const dataRoot = requireWorkerDataRoot(ctx.dataRoot, 'member-remove-auth-root');
-      const coreRow = readCoreWorkspaceRegistryRowReadOnly(
-        coreDbPath(dataRoot),
-        input.remove.workspaceId
-      );
+      if (!ctx.coreTx) {
+        throw refusal('recovery_required', 'member-remove-auth-core-view', 'authorize');
+      }
+      const coreRow = readRegistryRow(ctx.coreTx, input.remove.workspaceId);
       if (!coreRow) {
         return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
@@ -2356,11 +2357,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ? { allowed: true as const, grant: { userId: input.caller.userId } }
             : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
-        const dataRoot = requireWorkerDataRoot(ctx.dataRoot, 'member-remove-replay-root');
-        const coreRow = readCoreWorkspaceRegistryRowReadOnly(
-          coreDbPath(dataRoot),
-          input.remove.workspaceId
-        );
+        if (!ctx.coreTx) {
+          throw refusal('recovery_required', 'member-remove-replay-core-view', 'authorize');
+        }
+        const coreRow = readRegistryRow(ctx.coreTx, input.remove.workspaceId);
         if (!coreRow) {
           return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
@@ -2383,12 +2383,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     ): void => {
       const { remove, caller } = input;
       const actorUserId = caller.userId;
-      // A-IDN-22: read authoritative owner from Core DB inside the single-threaded worker.
-      const dataRoot = requireWorkerDataRoot(ctx.dataRoot, 'member-remove-data-root');
-      const coreRow = readCoreWorkspaceRegistryRowReadOnly(
-        coreDbPath(dataRoot),
-        remove.workspaceId
-      );
+      // A-IDN-22: read authoritative owner from Core DB view inside the single-threaded worker.
+      if (!ctx.coreTx) {
+        throw refusal('recovery_required', 'member-remove-core-view', 'execute');
+      }
+      const coreRow = readRegistryRow(ctx.coreTx, remove.workspaceId);
       if (!coreRow || coreRow.lifecycle_state !== 'active') {
         throw refusal(WORKSPACE_ACCESS_DENIED.code, 'member-remove-registry', 'execute');
       }
