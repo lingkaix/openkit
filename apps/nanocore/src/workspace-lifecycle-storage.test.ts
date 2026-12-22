@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { workspaceHistory } from './runtime/work-history.js';
+import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
 import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
@@ -19,6 +21,10 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import {
+  archiveWorkspaceOffMain,
+  unarchiveWorkspaceOffMain,
+} from './workspace-lifecycle-service.js';
 import {
   createWorkspaceOffMain,
   ensurePersonalWorkspace,
@@ -292,13 +298,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const createReqId = randomUUID();
     const created = await createWorkspaceOffMain(dataRoot, {
       caller: ownerCaller,
-      ownerUserId: ownerId,
       name: 'Alpha',
       requestId: createReqId,
     });
     const replayed = await createWorkspaceOffMain(dataRoot, {
       caller: ownerCaller,
-      ownerUserId: ownerId,
       name: 'Alpha',
       requestId: createReqId,
     });
@@ -307,7 +311,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     await expect(
       createWorkspaceOffMain(dataRoot, {
         caller: ownerCaller,
-        ownerUserId: ownerId,
         name: 'Different Name',
         requestId: createReqId,
       })
@@ -323,7 +326,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId: created.id,
         invitationId: invId,
         requestId: randomUUID(),
-        inviterUserId: ownerId,
         inviteeUserId: memberId,
         codeDigest: null,
         expiresAt: null,
@@ -335,7 +337,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId: created.id,
         invitationId: invId,
         requestId: randomUUID(),
-        actorUserId: memberId,
         expectedRevision: 1,
       },
     });
@@ -350,7 +351,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       transferWorkspaceOwnershipOffMain(dataRoot, {
         caller: ownerCaller,
         workspaceId: created.id,
-        actorUserId: ownerId,
         targetUserId: memberId,
         requestId: randomUUID(),
         expectedRegistryRevision: revBeforeRace,
@@ -359,7 +359,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         caller: adminCaller,
         mode: 'remove',
         workspaceId: created.id,
-        actorUserId: ownerId,
         memberUserId: memberId,
         requestId: randomUUID(),
         expectedRevision: 1,
@@ -435,5 +434,443 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
     expect((await step('W5')).lifecycleState).toBe('archived');
     expect((await step('W8')).lifecycleState).toBe('deleted');
+  });
+
+  it('enforces W2 abort predecessor preservation (A1) and blocks create replay during W7 (A2)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const ownerId = allocateEntityId('usr');
+    seedUser(ownerId, 'a1a2@example.invalid');
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+    };
+
+    const createReqId = randomUUID();
+    const created = await createWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      name: 'Guarded',
+      requestId: createReqId,
+    });
+    const threadId = allocateEntityId('th');
+    await createThread(workspaceHistory(dataRoot, created.id, CORE_CALLER), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: created.id },
+      name: 'Retained Thread',
+      preview: 'Retained Thread',
+      visibility: 'workspace',
+      status: 'active',
+      entryPath: 'conversation',
+      createdAt: '2026-12-22T01:00:00.000Z',
+      updatedAt: '2026-12-22T01:00:00.000Z',
+    } as never);
+
+    await archiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: created.id });
+    const archived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: created.id,
+    });
+    expect(archived.kind === 'registry' && archived.record?.lifecycleState).toBe('archived');
+    const archivedRev = archived.kind === 'registry' ? archived.record!.registryRevision : 0;
+
+    // Enter W7 (Archived -> Restoring with active_db_generation = 1).
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+    const w7 = await client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
+      caller: CORE_CALLER,
+      transition: {
+        workspaceId: created.id,
+        edgeId: 'W7',
+        expectedRegistryRevision: archivedRev,
+        originalKey: `w7-test:${created.id}`,
+        evidence: { kind: 'readable', generation: 1 },
+      },
+    });
+    expect(w7.value.lifecycleState).toBe('restoring');
+    expect(w7.value.activeDbGeneration).toBe(1);
+
+    const gen1Path = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', created.id),
+      created.id,
+      1
+    );
+    const gen2Path = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', created.id),
+      created.id,
+      2
+    );
+    const gen1SizeBefore = statSync(gen1Path).size;
+    expect(gen1SizeBefore).toBeGreaterThan(0);
+
+    // A2: repeating identical workspace.create during W7 must refuse 409 without staging or activating gen 2.
+    await expect(
+      createWorkspaceOffMain(dataRoot, {
+        caller: ownerCaller,
+        name: 'Guarded',
+        requestId: createReqId,
+      })
+    ).rejects.toThrow(/overwrite-restore|conflict/i);
+    expect(existsSync(gen2Path)).toBe(false);
+
+    // Direct generationStage over a W7 Restoring row must also refuse.
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.generationStage, {
+        caller: CORE_CALLER,
+        stage: {
+          dataRoot,
+          workspaceId: created.id,
+          ownerUserId: ownerId,
+          generation: 2,
+          name: 'Guarded',
+          workspaceKind: 'general',
+        },
+      })
+    ).rejects.toThrow();
+
+    // A1: passing a caller-named generation to lifecycleAbortCreate is rejected by strict validation,
+    // and valid W2 abort leaves predecessor gen 1 completely intact.
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+        caller: CORE_CALLER,
+        abort: {
+          dataRoot,
+          workspaceId: created.id,
+          generation: 1,
+          expectedRegistryRevision: w7.value.registryRevision,
+        },
+      } as never)
+    ).rejects.toThrow();
+
+    const aborted = await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+      caller: CORE_CALLER,
+      abort: {
+        dataRoot,
+        workspaceId: created.id,
+        expectedRegistryRevision: w7.value.registryRevision,
+      },
+    });
+    expect(aborted.value.lifecycleState).toBe('archived');
+    expect(aborted.value.activeDbGeneration).toBe(1);
+    expect(existsSync(gen1Path)).toBe(true);
+    expect(statSync(gen1Path).size).toBe(gen1SizeBefore);
+  });
+
+  it('removes second W1 decider (A3), blocks W5 with a running Turn (A4), and preserves recovery create audit (B1)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const ownerId = allocateEntityId('usr');
+    seedUser(ownerId, 'a3a4b1@example.invalid');
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+    };
+
+    // A3: privateWorkspace operation no longer exists; personal binding refuses general Workspaces.
+    expect('privateWorkspace' in workspaceStorageOperations.ops).toBe(false);
+    const personalId = await ensurePersonalWorkspace(dataRoot, ownerId);
+
+    // B1: reserve + stage a general Workspace, then boot-recover -> Active + workspace.create audit recorded!
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+    const recoverReqId = randomUUID();
+    const reserved = await client.write(
+      core,
+      workspaceStorageOperations.ops.workspaceCreateReserve,
+      {
+        caller: ownerCaller,
+        create: { requestId: recoverReqId, name: 'BootRecovered' },
+      }
+    );
+    expect(reserved.value.lifecycleState).toBe('restoring');
+    const generalId = reserved.value.workspaceId;
+
+    // A3: lifecycleActivate refuses without a verified staged generation and refuses personal-binding a general Workspace.
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: generalId,
+          generation: 1,
+          expectedRegistryRevision: reserved.value.registryRevision,
+        },
+      })
+    ).rejects.toThrow();
+
+    await client.write(core, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot,
+        workspaceId: generalId,
+        ownerUserId: ownerId,
+        generation: 1,
+        name: 'BootRecovered',
+        workspaceKind: 'general',
+      },
+    });
+
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: generalId,
+          generation: 1,
+          expectedRegistryRevision: reserved.value.registryRevision,
+          bindPersonalForUserId: ownerId,
+        },
+      })
+    ).rejects.toThrow();
+
+    await recoverRestoringWorkspaces(dataRoot);
+    const recoveredReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: generalId,
+    });
+    expect(recoveredReg.kind === 'registry' && recoveredReg.record?.lifecycleState).toBe('active');
+    const stillPersonal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'personal-workspace',
+      userId: ownerId,
+    });
+    expect(stillPersonal).toEqual({
+      kind: 'personal-workspace',
+      workspaceId: personalId,
+      bound: true,
+    });
+
+    // Verify B1: exactly 1 workspace.create audit event with original owner and requestId.
+    const coreInspect = openCoreDb(dataRoot);
+    try {
+      const audits = coreInspect.sqlite
+        .prepare(
+          `SELECT json_extract(actor_json, '$.id') AS actor_id, request_id
+           FROM audit_events
+           WHERE workspace_id = ? AND action = 'workspace.create'`
+        )
+        .all(generalId) as Array<{ actor_id: string; request_id: string }>;
+      expect(audits).toEqual([{ actor_id: ownerId, request_id: recoverReqId }]);
+    } finally {
+      coreInspect.sqlite.close();
+    }
+
+    // A4: start a real Turn through History -> archiveWorkspaceOffMain MUST refuse W5 while Turn is running.
+    const history = workspaceHistory(dataRoot, generalId, CORE_CALLER);
+    const wsOwner = { kind: 'workspace' as const, workspaceId: generalId };
+    const threadId = allocateEntityId('th');
+    await createThread(history, {
+      id: threadId,
+      owner: wsOwner,
+      name: 'Live Work',
+      preview: 'Live Work',
+      visibility: 'workspace',
+      status: 'active',
+      entryPath: 'conversation',
+      createdAt: '2026-12-22T02:00:00.000Z',
+      updatedAt: '2026-12-22T02:00:00.000Z',
+    } as never);
+    const turnId = allocateEntityId('tu');
+    await createTurn(history, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner: wsOwner,
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Running work',
+      start: true,
+    });
+
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId })
+    ).rejects.toThrow();
+    const whileRunning = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: generalId,
+    });
+    expect(whileRunning.kind === 'registry' && whileRunning.record?.lifecycleState).toBe(
+      'archiving'
+    );
+
+    // Cancel blocked drain via W9, end the Turn, then archive succeeds through W4 -> W5 -> Archived.
+    await unarchiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId });
+    await endTurn(history, turnId, {
+      outcome: 'completed',
+      completedAt: '2026-12-22T02:00:05.000Z',
+    });
+    const archived = await archiveWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      workspaceId: generalId,
+    });
+    expect(archived.state).toBe('archived');
+  });
+
+  it('enforces unavoidable cross-DB membership/owner checks (A5) and caller-derived attribution (A6)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const outsiderId = allocateEntityId('usr');
+    seedUser(ownerId, 'owner-a5@example.invalid');
+    seedUser(memberId, 'member-a5@example.invalid');
+    seedUser(outsiderId, 'outsider-a5@example.invalid');
+
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+    };
+    const memberCaller = {
+      kind: 'user' as const,
+      userId: memberId,
+      isDeploymentAdministrator: false,
+    };
+
+    const created = await createWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      name: 'DirectOpChecks',
+      requestId: randomUUID(),
+    });
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+    const wsTarget = await workspaceTarget(dataRoot, created.id, { access: 'write' });
+
+    // A5(1): Direct registered ownershipTransfer refuses active non-member (outsider).
+    const regBefore = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: created.id,
+    });
+    const rev1 = regBefore.kind === 'registry' ? regBefore.record!.registryRevision : 0;
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.ownershipTransfer, {
+        caller: ownerCaller,
+        transfer: {
+          workspaceId: created.id,
+          targetUserId: outsiderId,
+          requestId: randomUUID(),
+          expectedRegistryRevision: rev1,
+        },
+      })
+    ).rejects.toThrow();
+
+    // Invite & admit member, transfer ownership to member normally.
+    const invId = allocateEntityId('inv');
+    await client.write(wsTarget, workspaceStorageOperations.ops.invitationCreate, {
+      caller: ownerCaller,
+      create: {
+        workspaceId: created.id,
+        invitationId: invId,
+        requestId: randomUUID(),
+        inviteeUserId: memberId,
+        codeDigest: null,
+        expiresAt: null,
+      },
+    });
+    await client.write(wsTarget, workspaceStorageOperations.ops.invitationAccept, {
+      caller: memberCaller,
+      transition: {
+        workspaceId: created.id,
+        invitationId: invId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+      },
+    });
+    await transferWorkspaceOwnershipOffMain(dataRoot, {
+      caller: ownerCaller,
+      workspaceId: created.id,
+      targetUserId: memberId,
+      requestId: randomUUID(),
+      expectedRegistryRevision: rev1,
+    });
+
+    // A5(2): Direct registered memberRemove rejects caller-supplied ownerUserId and refuses removing the live owner (memberId).
+    await expect(
+      client.write(wsTarget, workspaceStorageOperations.ops.memberRemove, {
+        caller: memberCaller,
+        remove: {
+          mode: 'remove',
+          workspaceId: created.id,
+          ownerUserId: ownerId,
+          memberUserId: memberId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+        },
+      } as never)
+    ).rejects.toThrow();
+
+    await expect(
+      client.write(wsTarget, workspaceStorageOperations.ops.memberRemove, {
+        caller: memberCaller,
+        remove: {
+          mode: 'remove',
+          workspaceId: created.id,
+          memberUserId: memberId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+        },
+      })
+    ).rejects.toThrow();
+
+    // A6: Direct registered memberRemove rejects caller-supplied actorUserId and attributes both audits strictly to caller.userId.
+    await expect(
+      client.write(wsTarget, workspaceStorageOperations.ops.memberRemove, {
+        caller: memberCaller,
+        remove: {
+          mode: 'remove',
+          workspaceId: created.id,
+          actorUserId: outsiderId,
+          memberUserId: ownerId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+        },
+      } as never)
+    ).rejects.toThrow();
+
+    const removeReqId = randomUUID();
+    const removed = await removeWorkspaceMemberOffMain(dataRoot, {
+      caller: memberCaller,
+      mode: 'remove',
+      workspaceId: created.id,
+      memberUserId: ownerId,
+      requestId: removeReqId,
+      expectedRevision: 1,
+    });
+    expect(removed.status).toBe('removed');
+
+    // Both Workspace audit and Server audit must name memberId (the acting caller), never outsiderId.
+    const coreInspect = openCoreDb(dataRoot);
+    try {
+      const serverAudits = coreInspect.sqlite
+        .prepare(
+          `SELECT json_extract(actor_json, '$.id') AS actor_id
+           FROM audit_events
+           WHERE workspace_id = ? AND action = 'workspace.member.remove' AND request_id = ?`
+        )
+        .all(created.id, removeReqId) as Array<{ actor_id: string }>;
+      expect(serverAudits).toEqual([{ actor_id: memberId }]);
+    } finally {
+      coreInspect.sqlite.close();
+    }
+    const gen1Path = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', created.id),
+      created.id,
+      1
+    );
+    const wsInspect = new Database(gen1Path, { readonly: true });
+    try {
+      const wsAudits = wsInspect
+        .prepare(
+          `SELECT json_extract(actor_json, '$.id') AS actor_id
+           FROM audit_events
+           WHERE workspace_id = ? AND action = 'workspace.member.remove' AND request_id = ?`
+        )
+        .all(created.id, removeReqId) as Array<{ actor_id: string }>;
+      expect(wsAudits).toEqual([{ actor_id: memberId }]);
+    } finally {
+      wsInspect.close();
+    }
   });
 });

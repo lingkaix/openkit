@@ -1057,6 +1057,76 @@ export function stageRestoredWorkspaceGeneration(input: {
   syncPathFs(dirname(input.targetGenPath));
 }
 
+/** Authoritative Core `workspace_registry` row read strictly read-only inside the storage worker. */
+export interface ReadOnlyCoreWorkspaceRegistryRow {
+  readonly workspace_id: string;
+  readonly owner_user_id: string;
+  readonly status: 'active' | 'deleting' | 'deleted' | 'retired';
+  readonly lifecycle_state: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+  readonly active_db_generation: number | null;
+  readonly delete_after: 0 | 1;
+  readonly revision: number;
+}
+
+/**
+ * Reads one Workspace's authoritative `workspace_registry` row from the Core database strictly
+ * read-only (`query_only = ON`). Used inside single-threaded storage-worker Workspace operations
+ * so cross-DB ownership invariants (A-IDN-22) cannot be bypassed by caller-supplied owner IDs.
+ */
+export function readCoreWorkspaceRegistryRowReadOnly(
+  coreSqlitePath: string,
+  workspaceId: string
+): ReadOnlyCoreWorkspaceRegistryRow | null {
+  if (!existsSync(coreSqlitePath) || statSync(coreSqlitePath).size === 0) return null;
+  const sqlite = new Database(coreSqlitePath, { fileMustExist: true, readonly: true, timeout: 5 });
+  try {
+    sqlite.pragma('query_only = ON');
+    const row = sqlite
+      .prepare(
+        `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+         FROM workspace_registry
+         WHERE workspace_id = ?`
+      )
+      .get(workspaceId) as ReadOnlyCoreWorkspaceRegistryRow | undefined;
+    return row ?? null;
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
+ * Reads one User's authoritative membership status from a specific selected Workspace generation
+ * strictly read-only (`query_only = ON`). Used inside single-threaded storage-worker Core
+ * ownership-transfer operations so A-IDN-22 cannot be bypassed by direct registered calls.
+ */
+export function readWorkspaceMemberStatusInGenerationReadOnly(
+  generationDbPath: string,
+  workspaceId: string,
+  userId: string
+): { readonly status: 'active' | 'removed'; readonly revision: number } | null {
+  if (!existsSync(generationDbPath) || statSync(generationDbPath).size === 0) return null;
+  const sqlite = new Database(generationDbPath, {
+    fileMustExist: true,
+    readonly: true,
+    timeout: 5,
+  });
+  try {
+    sqlite.pragma('query_only = ON');
+    const row = sqlite
+      .prepare(
+        `SELECT status, revision
+         FROM workspace_members
+         WHERE workspace_id = ? AND user_id = ?`
+      )
+      .get(workspaceId, userId) as
+      | { readonly status: 'active' | 'removed'; readonly revision: number }
+      | undefined;
+    return row ?? null;
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Extracts only a bounded SQLite code, never native SQL, parameters or error text. */
 function migrationSqliteCode(error: unknown): string {
   for (let depth = 0; depth < 4 && error && typeof error === 'object'; depth += 1) {

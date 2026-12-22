@@ -1,6 +1,4 @@
 import type { CoreDb } from './storage/db.js';
-import type { RecordWorkspaceOwnerMembershipInput } from './storage/workspace-owner-records.js';
-import { publishPrivateWorkspace } from './storage-operations/workspace.js';
 import { ensurePersonalWorkspace } from './workspace-provisioning.js';
 
 export {
@@ -15,31 +13,6 @@ export interface QuickChatWorkspacePublisher {
     userId: string,
     options: { readonly workspaceId: string; readonly publish: () => Promise<void> }
   ): Promise<unknown>;
-}
-
-/** Reserves ordinary ownership in `Restoring` state through the Workspace lifecycle binding. */
-export async function reserveWorkspaceOwnerMembership(
-  input: RecordWorkspaceOwnerMembershipInput
-): Promise<void> {
-  await publishPrivateWorkspace(input.coreDb.dataRoot, {
-    action: 'register',
-    userId: input.ownerUserId,
-    workspaceId: input.workspaceId,
-    at: (input.now ?? new Date()).toISOString(),
-  });
-}
-
-/** Joins original registration and publishes the verified gen1 through the Core-owned W1 writer. */
-export async function publishWorkspaceOwnerMembership(
-  input: RecordWorkspaceOwnerMembershipInput & { readonly reserved?: true }
-): Promise<void> {
-  if (!input.reserved) await reserveWorkspaceOwnerMembership(input);
-  await publishPrivateWorkspace(input.coreDb.dataRoot, {
-    action: 'activate',
-    userId: input.ownerUserId,
-    workspaceId: input.workspaceId,
-    at: (input.now ?? new Date()).toISOString(),
-  });
 }
 
 /** Input for ensuring one active user's built-in personal Workspace. */

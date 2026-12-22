@@ -632,7 +632,6 @@ export async function restoreWorkspaceBackupOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly actorUserId: string;
     readonly workspaceId: string;
     readonly backupId: string;
     readonly requestId: string;
@@ -677,16 +676,23 @@ export async function restoreWorkspaceBackupOffMain(
         { workspaceId: input.workspaceId, caller: input.caller }
       );
 
+      if (input.caller.kind !== 'user') {
+        throw new OperationError(
+          'deployment_admin_required',
+          'Current deployment administrator authority is required.',
+          403
+        );
+      }
+      const restoreCaller = input.caller;
       // Transition W7: Archived -> Restoring.
       const restoring = await client.write(
         core,
         workspaceStorageOperations.ops.restoreStartCommit,
         {
-          caller: input.caller,
+          caller: restoreCaller,
           start: {
             dataRoot,
             workspaceId: input.workspaceId,
-            actorUserId: input.actorUserId,
             expectedRegistryRevision: reg.record.registryRevision,
             requestId: input.requestId,
           },
@@ -743,11 +749,10 @@ export async function restoreWorkspaceBackupOffMain(
             syncCanonicalTree(workspaceRoot);
 
             return client.write(core, workspaceStorageOperations.ops.restoreActivateCommit, {
-              caller: input.caller,
+              caller: restoreCaller,
               activate: {
                 dataRoot,
                 workspaceId: input.workspaceId,
-                actorUserId: input.actorUserId,
                 backupId: input.backupId,
                 generation: nextGeneration,
                 expectedRegistryRevision: restoringRecord.registryRevision,
@@ -771,14 +776,13 @@ export async function restoreWorkspaceBackupOffMain(
           currentRevision: activated.value.registryRevision,
         });
       } catch (error) {
-        // Abort back to Archived (W2) and remove unpublished generation on failure.
+        // Abort back to Archived (W2) and remove only the unpublished candidate generation (A1).
         await client
           .write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
             caller: CORE_CALLER,
             abort: {
               dataRoot,
               workspaceId: input.workspaceId,
-              generation: nextGeneration,
               expectedRegistryRevision: restoringRecord.registryRevision,
             },
           })

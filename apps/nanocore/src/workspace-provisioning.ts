@@ -174,10 +174,22 @@ export async function readWorkspaceMemberStatusOffMain(
   return result.member;
 }
 
+function requireActingUser(
+  caller: StorageCaller
+): Extract<StorageCaller, { readonly kind: 'user' }> {
+  if (caller.kind !== 'user') {
+    throw new OperationError(
+      WORKSPACE_ACCESS_DENIED.code,
+      WORKSPACE_ACCESS_DENIED.message,
+      WORKSPACE_ACCESS_DENIED.status
+    );
+  }
+  return caller;
+}
+
 async function abortRestoringBestEffort(
   dataRoot: string,
   workspaceId: string,
-  generation: number,
   expectedRegistryRevision: number
 ): Promise<void> {
   try {
@@ -186,7 +198,7 @@ async function abortRestoringBestEffort(
       workspaceStorageOperations.ops.lifecycleAbortCreate,
       {
         caller: CORE_CALLER,
-        abort: { dataRoot, workspaceId, generation, expectedRegistryRevision },
+        abort: { dataRoot, workspaceId, expectedRegistryRevision },
       }
     );
   } catch {
@@ -202,7 +214,15 @@ async function finishRestoringProvision(input: {
   readonly bindPersonalForUserId?: string | undefined;
   readonly auditCreate?: { readonly actorUserId: string; readonly requestId: string } | undefined;
 }): Promise<CoreWorkspaceRegistryRecord> {
-  const generation = (input.record.activeDbGeneration ?? 0) + 1;
+  // Initial creation never stages or activates over an existing predecessor generation (A2).
+  if (input.record.activeDbGeneration !== null) {
+    throw new OperationError(
+      'workspace_lifecycle_conflict',
+      'Workspace already has a predecessor database and cannot be activated as a first creation.',
+      409
+    );
+  }
+  const generation = 1;
   const client = getCoreStorageClient(input.dataRoot);
   const core = coreTarget(input.dataRoot);
   try {
@@ -245,11 +265,14 @@ async function finishRestoringProvision(input: {
     ) {
       return reread.record;
     }
-    if (reread?.kind === 'registry' && reread.record?.lifecycleState === 'restoring') {
+    if (
+      reread?.kind === 'registry' &&
+      reread.record?.lifecycleState === 'restoring' &&
+      reread.record.activeDbGeneration === null
+    ) {
       await abortRestoringBestEffort(
         input.dataRoot,
         input.record.workspaceId,
-        generation,
         reread.record.registryRevision
       );
     }
@@ -330,20 +353,19 @@ export async function createWorkspaceOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly ownerUserId: string;
     readonly name: string;
     readonly requestId: string;
     readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
   }
 ): Promise<z.infer<typeof WorkspaceRecordSchema>> {
+  const actor = requireActingUser(input.caller);
   const client = getCoreStorageClient(dataRoot);
   const reserved = await client.write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.workspaceCreateReserve,
     {
-      caller: input.caller,
+      caller: actor,
       create: {
-        ownerUserId: input.ownerUserId,
         requestId: input.requestId,
         name: input.name,
       },
@@ -358,12 +380,19 @@ export async function createWorkspaceOffMain(
     );
   }
   if (record.lifecycleState === 'restoring') {
+    if (record.activeDbGeneration !== null) {
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Workspace is undergoing overwrite-restore and cannot be activated by create replay.',
+        409
+      );
+    }
     record = await finishRestoringProvision({
       dataRoot,
       record,
       name: input.name,
       workspaceKind: 'general',
-      auditCreate: { actorUserId: input.ownerUserId, requestId: input.requestId },
+      auditCreate: { actorUserId: actor.userId, requestId: input.requestId },
     });
     await input
       .publishWorkspaceConfiguration?.(record.workspaceId, input.name)
@@ -378,7 +407,7 @@ export async function createWorkspaceOffMain(
   const target = await workspaceTarget(dataRoot, record.workspaceId, { access: 'read' });
   const projection = await client.read(target, workspaceStorageOperations.ops.productProjection, {
     dataRoot,
-    caller: input.caller,
+    caller: actor,
     projection: {
       workspaceId: record.workspaceId,
       mode: 'list',
@@ -402,8 +431,8 @@ export async function createWorkspaceOffMain(
  * Boot recovery for `Restoring` Workspaces left unfinished by a prior crash.
  *
  * Finishes `W1 -> Active` when a valid staged generation and `config/workspace.jsonc` are already
- * durable on disk; otherwise transitions `W3 -> Deleted` (new Workspace) or `W2 -> Archived`
- * (overwrite-restore) and removes unpublished staging files.
+ * durable on disk (preserving the original creation audit, B1); otherwise transitions `W3 -> Deleted`
+ * (new Workspace) or `W2 -> Archived` (overwrite-restore) and removes only the unpublished candidate.
  */
 export async function recoverRestoringWorkspaces(
   dataRoot: string,
@@ -417,14 +446,12 @@ export async function recoverRestoringWorkspaces(
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
   for (const row of listed.records) {
-    const nextGeneration = (row.activeDbGeneration ?? 0) + 1;
     if (row.activeDbGeneration !== null) {
       await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
         caller: CORE_CALLER,
         abort: {
           dataRoot,
           workspaceId: row.workspaceId,
-          generation: nextGeneration,
           expectedRegistryRevision: row.registryRevision,
         },
       });
@@ -436,7 +463,7 @@ export async function recoverRestoringWorkspaces(
         dataRoot,
         workspaceId: row.workspaceId,
         ownerUserId: row.ownerUserId,
-        generation: nextGeneration,
+        generation: 1,
         name: DEFAULT_PERSONAL_WORKSPACE_NAME,
         workspaceKind: 'general',
         verifyOnly: true,
@@ -448,7 +475,7 @@ export async function recoverRestoringWorkspaces(
         activate: {
           dataRoot,
           workspaceId: row.workspaceId,
-          generation: nextGeneration,
+          generation: 1,
           expectedRegistryRevision: row.registryRevision,
           ...(verified.value.workspaceKind === 'personal'
             ? { bindPersonalForUserId: row.ownerUserId }
@@ -467,7 +494,6 @@ export async function recoverRestoringWorkspaces(
         abort: {
           dataRoot,
           workspaceId: row.workspaceId,
-          generation: nextGeneration,
           expectedRegistryRevision: row.registryRevision,
         },
       });
@@ -481,34 +507,20 @@ export async function transferWorkspaceOwnershipOffMain(
   input: {
     readonly caller: StorageCaller;
     readonly workspaceId: string;
-    readonly actorUserId: string;
     readonly targetUserId: string;
     readonly requestId: string;
     readonly expectedRegistryRevision: number;
   }
 ): Promise<CoreWorkspaceRegistryRecord> {
+  const actor = requireActingUser(input.caller);
   return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
-    const targetMember = await readWorkspaceMemberStatusOffMain(
-      dataRoot,
-      input.workspaceId,
-      input.targetUserId,
-      CORE_CALLER
-    );
-    if (targetMember?.status !== 'active') {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        WORKSPACE_ACCESS_DENIED.message,
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
     const outcome = await getCoreStorageClient(dataRoot).write(
       coreTarget(dataRoot),
       workspaceStorageOperations.ops.ownershipTransfer,
       {
-        caller: input.caller,
+        caller: actor,
         transfer: {
           workspaceId: input.workspaceId,
-          actorUserId: input.actorUserId,
           targetUserId: input.targetUserId,
           requestId: input.requestId,
           expectedRegistryRevision: input.expectedRegistryRevision,
@@ -527,35 +539,22 @@ export async function removeWorkspaceMemberOffMain(
     readonly caller: StorageCaller;
     readonly mode: 'remove' | 'leave';
     readonly workspaceId: string;
-    readonly actorUserId: string;
     readonly memberUserId: string;
     readonly requestId: string;
     readonly expectedRevision: number;
   }
 ): Promise<WorkspaceMember> {
+  const actor = requireActingUser(input.caller);
   return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
-    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId: input.workspaceId,
-    });
-    if (reg.kind !== 'registry' || !reg.record) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        WORKSPACE_ACCESS_DENIED.message,
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
     const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
     const outcome = await getCoreStorageClient(dataRoot).write(
       target,
       workspaceStorageOperations.ops.memberRemove,
       {
-        caller: input.caller,
+        caller: actor,
         remove: {
           mode: input.mode,
           workspaceId: input.workspaceId,
-          ownerUserId: reg.record.ownerUserId,
-          actorUserId: input.actorUserId,
           memberUserId: input.memberUserId,
           requestId: input.requestId,
           expectedRevision: input.expectedRevision,
@@ -566,7 +565,7 @@ export async function removeWorkspaceMemberOffMain(
     await settleWorkspaceSharingServerAuditOffMain(dataRoot, {
       workspaceId: input.workspaceId,
       action: input.mode === 'leave' ? 'workspace.leave' : 'workspace.member.remove',
-      actorUserId: input.actorUserId,
+      actorUserId: actor.userId,
       subjectUserId: outcome.value.userId,
       requestId: input.requestId,
       resource: `workspace-member:${input.workspaceId}:${outcome.value.userId}`,
@@ -612,12 +611,12 @@ export async function recoverWorkspaceAccessOffMain(
   input: {
     readonly caller: StorageCaller;
     readonly workspaceId: string;
-    readonly administratorUserId: string;
     readonly action: 'add-self-as-member' | 'transfer-ownership-to-self';
     readonly requestId: string;
     readonly expectedRegistryRevision: number;
   }
 ): Promise<WorkspaceAccessRecoveryState> {
+  const actor = requireActingUser(input.caller);
   return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
     const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -652,11 +651,9 @@ export async function recoverWorkspaceAccessOffMain(
       target,
       workspaceStorageOperations.ops.memberAdmitRecovery,
       {
-        caller: input.caller,
+        caller: actor,
         admit: {
           workspaceId: input.workspaceId,
-          ownerUserId: reg.record.ownerUserId,
-          administratorUserId: input.administratorUserId,
           requestId: input.requestId,
         },
       }
@@ -667,11 +664,10 @@ export async function recoverWorkspaceAccessOffMain(
         coreTarget(dataRoot),
         workspaceStorageOperations.ops.accessRecoverOwner,
         {
-          caller: input.caller,
+          caller: actor,
           transfer: {
             workspaceId: input.workspaceId,
-            actorUserId: input.administratorUserId,
-            targetUserId: input.administratorUserId,
+            targetUserId: actor.userId,
             requestId: input.requestId,
             expectedRegistryRevision: input.expectedRegistryRevision,
           },
@@ -682,7 +678,7 @@ export async function recoverWorkspaceAccessOffMain(
       await settleWorkspaceSharingServerAuditOffMain(dataRoot, {
         workspaceId: input.workspaceId,
         action: 'workspace.access.recover.add-self-as-member',
-        actorUserId: input.administratorUserId,
+        actorUserId: actor.userId,
         requestId: input.requestId,
         resource: `workspace:${input.workspaceId}`,
         resourceRevision: currentRegistry.registryRevision,

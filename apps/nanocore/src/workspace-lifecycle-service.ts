@@ -97,7 +97,6 @@ export async function archiveWorkspaceOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly actorUserId: string;
     readonly workspaceId: string;
     readonly deleteAfter?: boolean | undefined;
     readonly requestId?: string | undefined;
@@ -149,7 +148,6 @@ export async function archiveWorkspaceOffMain(
             edgeId: 'W4',
             expectedRegistryRevision: currentRecord.registryRevision,
             deleteAfter: Boolean(input.deleteAfter),
-            actorUserId: input.actorUserId,
             ...(input.requestId ? { requestId: input.requestId } : {}),
             originalKey: `workspace-w4:${input.workspaceId}:rev${currentRecord.registryRevision}`,
           },
@@ -177,12 +175,11 @@ export async function archiveWorkspaceOffMain(
               core,
               workspaceStorageOperations.ops.lifecycleArchiveCommit,
               {
-                caller: CORE_CALLER,
+                caller: input.caller,
                 commit: {
                   workspaceId: input.workspaceId,
                   edgeId: 'W5',
                   expectedRegistryRevision: currentRecord.registryRevision,
-                  actorUserId: input.actorUserId,
                   ...(input.requestId ? { requestId: input.requestId } : {}),
                   originalKey: `workspace-w5:${input.workspaceId}:rev${currentRecord.registryRevision}`,
                   evidence: drained,
@@ -208,7 +205,6 @@ export async function unarchiveWorkspaceOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly actorUserId: string;
     readonly workspaceId: string;
     readonly requestId?: string | undefined;
   }
@@ -258,7 +254,6 @@ export async function unarchiveWorkspaceOffMain(
             edgeId,
             expectedRegistryRevision: reg.record.registryRevision,
             deleteAfter: false,
-            actorUserId: input.actorUserId,
             ...(input.requestId ? { requestId: input.requestId } : {}),
             originalKey: `workspace-${edgeId.toLowerCase()}:${input.workspaceId}:rev${reg.record.registryRevision}`,
           },
@@ -277,14 +272,13 @@ export async function unarchiveWorkspaceOffMain(
  * - Owner or current deployment administrator ONLY (SUP-WS-DELETE-RIGHTS-1222; member -> 403).
  * - Blocks when any legal hold exists in `evidence_bundles` or `workspace_quarantine_records` (RG-A3).
  * - Captures a final verified recovery backup before W8.
- * - Commits W8 (`Archived -> Deleted`) + idempotent `workspace.delete` receipt + audit atomically.
+ * - Commits W8 (`Archived -> Deleted`) + Vault seal (RG-B5) + idempotent `workspace.delete` receipt + audit atomically.
  * - Refuses the Workspace scope immediately and reaps its Workspace directory on disk.
  */
 export async function deleteWorkspaceOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly actorUserId: string;
     readonly workspaceId: string;
     readonly expectedRegistryRevision: number;
     readonly confirmation: string;
@@ -395,15 +389,22 @@ export async function deleteWorkspaceOffMain(
       }
 
       // Close/checkpoint any open Workspace DB handle, commit W8 + receipt + audit, then reap files.
+      if (input.caller.kind !== 'user') {
+        throw new OperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          WORKSPACE_ACCESS_DENIED.message,
+          WORKSPACE_ACCESS_DENIED.status
+        );
+      }
+      const deleteCaller = input.caller;
       const closedGeneration = reg.record.activeDbGeneration ?? 1;
       await client.withDatabaseHold(
         `workspace:${input.workspaceId}`,
         async () => {
           await client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
-            caller: input.caller,
+            caller: deleteCaller,
             del: {
               workspaceId: input.workspaceId,
-              actorUserId: input.actorUserId,
               expectedRegistryRevision: input.expectedRegistryRevision,
               requestId: input.requestId,
               recoveryBackupId,
