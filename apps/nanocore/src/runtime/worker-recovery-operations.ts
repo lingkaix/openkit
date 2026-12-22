@@ -41,15 +41,20 @@ export function createRecoveryOperationImplementations(deps: { readonly dataRoot
           const choices: (
             | { readonly kind: 'inspect'; readonly label: string; readonly recommended: true }
             | { readonly kind: 'retry'; readonly label: string }
+            | { readonly kind: 'request_human'; readonly label: string }
           )[] = [
             {
               kind: 'inspect',
-              label: 'Inspect interrupted worker state',
+              label: 'Inspect interrupted worker evidence',
               recommended: true,
             },
             ...(retryEligible
               ? [{ kind: 'retry' as const, label: 'Release for a fresh start' }]
               : []),
+            {
+              kind: 'request_human',
+              label: 'Ask the user how to recover this worker turn',
+            },
           ];
           items.push({
             kind: 'interrupted_worker_state' as const,

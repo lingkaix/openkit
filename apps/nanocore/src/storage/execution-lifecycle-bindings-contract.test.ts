@@ -3827,6 +3827,20 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         status: 'active',
       } as never);
 
+      const nhPath = serverStoragePath(fixture.dataRoot, 'nanohost');
+      mkdirSync(dirname(nhPath), { recursive: true });
+      const nh = new Database(nhPath);
+      applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+      const nhTargetId = 'nh_rec_1';
+      const nhEpoch = allocateEntityId('hepoch');
+      nh.prepare(
+        `INSERT INTO nanohost_runtime_targets (
+          target_id, identity_id, deployment_id, connection_generation,
+          predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
+          slot_count, receipt_store_id, lifecycle_state, reattach_pending
+        ) VALUES (?, ?, 'dep_rec', 1, 1, 1, 1, ?, '2026-12-22T08:00:00.000Z', 2, ?, 'Online', 0)`
+      ).run(nhTargetId, nhTargetId, nhEpoch, 'a'.repeat(64));
+
       const seedRunningTurnWithAttempt = async (
         tid: string,
         turnId: string,
@@ -3834,6 +3848,9 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         qId: string,
         attId: string
       ) => {
+        const sbxId = allocateEntityId('sbxi');
+        const pkgId = `aep_${attId}`;
+        const bindRef = `sbind_${sbxId}`;
         await createTurn(historyScope, {
           turn: {
             id: turnId,
@@ -3874,11 +3891,74 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         fixture.core
           .prepare(
             `INSERT INTO scheduler_execution_attempts (
-              attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id,
-              phase, disposition, operation_id, created_at, schema_version
-            ) VALUES (?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, '2026-12-22T08:00:01.000Z', 1)`
+              attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
+              binding_ref, phase, disposition, operation_id, created_at, schema_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, '2026-12-22T08:00:01.000Z', 1)`
           )
-          .run(attId, qId, fixture.workspaceId, tid, turnId, launchId, `op_${attId}`);
+          .run(
+            attId,
+            qId,
+            fixture.workspaceId,
+            tid,
+            turnId,
+            launchId,
+            pkgId,
+            bindRef,
+            `op_${attId}`
+          );
+        nh.prepare(
+          `INSERT INTO sandbox_runtime_records (
+            sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+            sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+            image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+            lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'compat_rec', ?, 'default', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', '2026-12-22T08:00:01.000Z', '2026-12-22T08:00:01.000Z')`
+        ).run(sbxId, nhTargetId, nhEpoch, bindRef, `sibind_${sbxId}`, `sha256:${'d'.repeat(64)}`);
+        nh.prepare(
+          `INSERT INTO sandbox_participants (
+            workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+            agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+            principal_id, role, sharing_group, exposure_digest, exposure_version,
+            physical_group_id, original_launch_ref, launch_spec_digest,
+            original_placement_ref, attempt_id, harness_handle_id, harness_instance_id,
+            harness_sequence, state, schema_version
+          ) VALUES (?, 1, ?, ?, ?, 'agent-default', ?, ?, ?, 1, ?, 'worker', 'grp_1', ?, '1', 'grp_1', ?, ?, ?, ?, ?, 'hinst_rec', 1, 'claimed', 1)`
+        ).run(
+          fixture.workspaceId,
+          sbxId,
+          sbxId,
+          `part_${attId}`,
+          tid,
+          turnId,
+          attId,
+          memberId,
+          `sha256:${'e'.repeat(64)}`,
+          `ref_${attId}`,
+          `sha256:${'f'.repeat(64)}`,
+          `worker_backend_sessions:${attId}`,
+          attId,
+          `hnd_${attId}`
+        );
+        nh.prepare(
+          `INSERT INTO worker_backend_sessions (
+            attempt_id, workspace_id, thread_id, turn_id, launch_id,
+            backend_kind, backend_session_id, deployment_id, package_snapshot_id,
+            runtime_target_id, origin_physical_epoch, sandbox_binding_ref, staging_directory_ref,
+            workspace_handoff_state, state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'openshell', ?, 'dep_rec', ?, ?, ?, ?, ?, 'complete', 'launching', '2026-12-22T08:00:01.000Z', '2026-12-22T08:00:01.000Z')`
+        ).run(
+          attId,
+          fixture.workspaceId,
+          tid,
+          turnId,
+          launchId,
+          sbxId,
+          pkgId,
+          nhTargetId,
+          nhEpoch,
+          bindRef,
+          `/tmp/rec/${attId}`
+        );
         await beginWorkerCheckpoint(scope, {
           workspaceId: fixture.workspaceId,
           threadId: tid,
@@ -3894,23 +3974,38 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           workerSessionId: launchId,
           now: () => '2026-12-22T08:00:03.000Z',
         });
+        return { sbxId };
       };
 
-      await seedRunningTurnWithAttempt(
+      const markCleanBackendCloseout = (attId: string, sbxId: string) => {
+        nh.prepare(`UPDATE sandbox_participants SET state = 'disposed' WHERE attempt_id = ?`).run(
+          attId
+        );
+        nh.prepare(
+          `UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped' WHERE sandbox_runtime_id = ?`
+        ).run(sbxId);
+        nh.prepare(
+          `UPDATE worker_backend_sessions
+           SET state = 'cleaned', physical_cleaned_at = '2026-12-22T08:01:30.000Z', worker_recovery_json = NULL
+           WHERE attempt_id = ?`
+        ).run(attId);
+      };
+
+      const intSeed = await seedRunningTurnWithAttempt(
         sharedThreadId,
         interruptedTurnId,
         launchInterrupted,
         'q_rec_int',
         'att_rec_int'
       );
-      await seedRunningTurnWithAttempt(
+      const privSeed = await seedRunningTurnWithAttempt(
         privateThreadId,
         privateTurnId,
         launchPrivate,
         'q_rec_priv',
         'att_rec_priv'
       );
-      await seedRunningTurnWithAttempt(
+      const crashSeed = await seedRunningTurnWithAttempt(
         crashedThreadId,
         crashedTurnId,
         launchCrashed,
@@ -3931,9 +4026,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
            WHERE attempt_id = 'att_rec_crash'`
         )
         .run();
-
-      // End interrupted Turn while its attempt is still open -> reconnect-pending 409!
-      await cancelTurn(historyScope, interruptedTurnId, { outcome: 'interrupted' });
+      markCleanBackendCloseout('att_rec_crash', crashSeed.sbxId);
 
       const memberCaller = {
         kind: 'user' as const,
@@ -3966,16 +4059,25 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         })
       ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
 
-      // Peer sees shared + crashed checkpoints, NEVER member's private Thread checkpoint.
-      const peerList = await listWorkspaceWorkerRecoveryOffMain(
-        fixture.dataRoot,
-        fixture.workspaceId,
-        peerCaller
-      );
-      expect(peerList.map((e) => e.checkpoint.turnId).sort()).toEqual(
-        [crashedTurnId, interruptedTurnId].sort()
-      );
-      expect(peerList.every((e) => e.retryEligible === false)).toBe(true);
+      // While running (live/adopted attempt) and with only crashed Turn closed, list emits NOTHING.
+      expect(
+        await listWorkspaceWorkerRecoveryOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          memberCaller
+        )
+      ).toEqual([]);
+      // Live/adopted open attempt refuses 409 worker_recovery_stale (NOT reconnect-pending!).
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: 'req_int_retry_live',
+          timestamp: '2026-12-22T08:02:01.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_recovery_stale', status: 409 });
 
       // Crashed unknown-outcome Turn ALWAYS refuses retry 409 (recovery_required).
       await expect(
@@ -3985,41 +4087,95 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           threadId: crashedThreadId,
           turnId: crashedTurnId,
           requestId: 'req_crash_retry',
-          timestamp: '2026-12-22T08:02:01.000Z',
+          timestamp: '2026-12-22T08:02:01.500Z',
         })
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-      // Open attempt on interrupted Turn refuses 409 worker_reconnect_pending.
+      // Explicit awaiting-reconnect window refuses 409 worker_reconnect_pending and emits no list row.
+      await cancelTurn(historyScope, interruptedTurnId, { outcome: 'interrupted' });
+      nh.prepare(
+        `UPDATE worker_backend_sessions
+         SET worker_recovery_json = ?
+         WHERE attempt_id = 'att_rec_int'`
+      ).run(
+        JSON.stringify({
+          version: 1,
+          recoveryState: 'awaiting-reconnect',
+          recoveryDeadline: '2026-12-22T08:10:00.000Z',
+        })
+      );
+      expect(
+        await listWorkspaceWorkerRecoveryOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          memberCaller
+        )
+      ).toEqual([]);
       await expect(
         retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
           caller: memberCaller,
           workspaceId: fixture.workspaceId,
           threadId: sharedThreadId,
           turnId: interruptedTurnId,
-          requestId: 'req_int_retry_open',
+          requestId: 'req_int_retry_reconnect',
           timestamp: '2026-12-22T08:02:02.000Z',
         })
       ).rejects.toMatchObject({ code: 'worker_reconnect_pending', status: 409 });
 
-      // Close interrupted attempt cleanly -> now eligible once, exact replay succeeds, second requestId refuses worker_recovery_stale 409.
+      // Closed Core attempt WITHOUT NanoHost backend closeout still refuses 409 recovery_required and omits row.
       fixture.core
         .prepare(
           `UPDATE scheduler_execution_attempts
-           SET phase = 'closed', terminal_cause = 'interrupted'
+           SET phase = 'closed', terminal_cause = 'aborted'
            WHERE attempt_id = 'att_rec_int'`
         )
         .run();
+      expect(
+        await listWorkspaceWorkerRecoveryOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          memberCaller
+        )
+      ).toEqual([]);
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: memberCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: 'req_int_retry_no_backend',
+          timestamp: '2026-12-22T08:02:03.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Complete backend closeout for shared + private interrupted Turns (protocol stopReason 'aborted').
+      await cancelTurn(historyScope, privateTurnId, { outcome: 'interrupted' });
+      fixture.core
+        .prepare(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed', terminal_cause = 'aborted'
+           WHERE attempt_id = 'att_rec_priv'`
+        )
+        .run();
+      markCleanBackendCloseout('att_rec_int', intSeed.sbxId);
+      markCleanBackendCloseout('att_rec_priv', privSeed.sbxId);
+
+      // Peer sees ONLY shared interrupted Turn (never private Thread or crashed Turn); member sees both.
+      const peerList = await listWorkspaceWorkerRecoveryOffMain(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        peerCaller
+      );
+      expect(peerList.map((e) => e.checkpoint.turnId)).toEqual([interruptedTurnId]);
+      expect(peerList[0]?.retryEligible).toBe(true);
       const memberListBefore = await listWorkspaceWorkerRecoveryOffMain(
         fixture.dataRoot,
         fixture.workspaceId,
         memberCaller
       );
-      expect(
-        memberListBefore.find((e) => e.checkpoint.turnId === interruptedTurnId)?.retryEligible
-      ).toBe(true);
-      expect(
-        memberListBefore.find((e) => e.checkpoint.turnId === crashedTurnId)?.retryEligible
-      ).toBe(false);
+      expect(memberListBefore.map((e) => e.checkpoint.turnId).sort()).toEqual(
+        [interruptedTurnId, privateTurnId].sort()
+      );
 
       const retryReq = 'req_int_retry_ok';
       const released = await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
@@ -4031,7 +4187,17 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         timestamp: '2026-12-22T08:02:10.000Z',
       });
       expect(released).toEqual({ outcome: 'released_for_retry', turnId: interruptedTurnId });
-      // Exact replay answers identically.
+      // Once released, list no longer projects that Turn.
+      expect(
+        (
+          await listWorkspaceWorkerRecoveryOffMain(
+            fixture.dataRoot,
+            fixture.workspaceId,
+            peerCaller
+          )
+        ).map((e) => e.checkpoint.turnId)
+      ).toEqual([]);
+      // Exact replay by same person answers identically.
       expect(
         await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
           caller: memberCaller,
@@ -4042,7 +4208,18 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           timestamp: '2026-12-22T08:02:11.000Z',
         })
       ).toEqual(released);
-      // Fresh requestId refuses stale 409.
+      // Different eligible person using the SAME requestId BEFORE receipt expiry MUST refuse 409 stale (B1).
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: peerCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: retryReq,
+          timestamp: '2026-12-22T08:02:11.500Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_recovery_stale', status: 409 });
+      // Fresh requestId by same person refuses stale 409.
       await expect(
         retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
           caller: memberCaller,
@@ -4054,7 +4231,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         })
       ).rejects.toMatchObject({ code: 'worker_recovery_stale', status: 409 });
 
-      // Expired receipt still replays via checkPriorEffectOnMiss (audit_events).
+      // Expired receipt still replays for original deciding person, and refuses different person (B1).
       fixture.workspace
         .prepare(
           `UPDATE idempotency_requests
@@ -4072,6 +4249,16 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           timestamp: '2026-12-22T08:03:00.000Z',
         })
       ).toEqual(released);
+      await expect(
+        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
+          caller: peerCaller,
+          workspaceId: fixture.workspaceId,
+          threadId: sharedThreadId,
+          turnId: interruptedTurnId,
+          requestId: retryReq,
+          timestamp: '2026-12-22T08:03:01.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_recovery_stale', status: 409 });
 
       // Disabled user is refused 403 even on replay.
       fixture.core.prepare(`UPDATE users SET status = 'disabled' WHERE id = ?`).run(memberId);
@@ -4085,6 +4272,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           timestamp: '2026-12-22T08:03:05.000Z',
         })
       ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+      nh.close();
     } finally {
       await fixture.close();
     }
@@ -4149,14 +4337,80 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           turnId,
           'b'.repeat(64)
         );
+      const nhPath = serverStoragePath(fixture.dataRoot, 'nanohost');
+      mkdirSync(dirname(nhPath), { recursive: true });
+      const nh = new Database(nhPath);
+      applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+      const nhTargetId = 'nh_att_1';
+      const nhEpoch = allocateEntityId('hepoch');
+      const sbxId = allocateEntityId('sbxi');
+      const bindRef = `sbind_${sbxId}`;
+      const pkgId = `aep_${attemptId}`;
+      nh.prepare(
+        `INSERT INTO nanohost_runtime_targets (
+          target_id, identity_id, deployment_id, connection_generation,
+          predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
+          slot_count, receipt_store_id, lifecycle_state, reattach_pending
+        ) VALUES (?, ?, 'dep_att', 1, 1, 1, 1, ?, '2026-12-22T09:00:00.000Z', 2, ?, 'Online', 0)`
+      ).run(nhTargetId, nhTargetId, nhEpoch, 'a'.repeat(64));
+      nh.prepare(
+        `INSERT INTO sandbox_runtime_records (
+          sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+          sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+          image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+          lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'compat_att', ?, 'default', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', '2026-12-22T09:00:01.000Z', '2026-12-22T09:00:01.000Z')`
+      ).run(sbxId, nhTargetId, nhEpoch, bindRef, `sibind_${sbxId}`, `sha256:${'d'.repeat(64)}`);
+      nh.prepare(
+        `INSERT INTO sandbox_participants (
+          workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+          agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+          principal_id, role, sharing_group, exposure_digest, exposure_version,
+          physical_group_id, original_launch_ref, launch_spec_digest,
+          original_placement_ref, attempt_id, harness_handle_id, harness_instance_id,
+          harness_sequence, state, schema_version
+        ) VALUES (?, 1, ?, ?, 'part_att_1', 'agent-default', ?, ?, ?, 1, ?, 'worker', 'grp_1', ?, '1', 'grp_1', 'ref_att_1', ?, ?, ?, 'hnd_att_1', 'hinst_att', 1, 'claimed', 1)`
+      ).run(
+        fixture.workspaceId,
+        sbxId,
+        sbxId,
+        threadId,
+        turnId,
+        attemptId,
+        memberId,
+        `sha256:${'e'.repeat(64)}`,
+        `sha256:${'f'.repeat(64)}`,
+        `worker_backend_sessions:${attemptId}`,
+        attemptId
+      );
+      nh.prepare(
+        `INSERT INTO worker_backend_sessions (
+          attempt_id, workspace_id, thread_id, turn_id, launch_id,
+          backend_kind, backend_session_id, deployment_id, package_snapshot_id,
+          runtime_target_id, origin_physical_epoch, sandbox_binding_ref, staging_directory_ref,
+          workspace_handoff_state, state, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'openshell', ?, 'dep_att', ?, ?, ?, ?, '/tmp/att/1', 'complete', 'cleanup-pending', '2026-12-22T09:00:01.000Z', '2026-12-22T09:00:01.000Z')`
+      ).run(
+        attemptId,
+        fixture.workspaceId,
+        threadId,
+        turnId,
+        launchId,
+        sbxId,
+        pkgId,
+        nhTargetId,
+        nhEpoch,
+        bindRef
+      );
+
       fixture.core
         .prepare(
           `INSERT INTO scheduler_execution_attempts (
-            attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id,
-            phase, disposition, operation_id, created_at, schema_version
-          ) VALUES (?, 'q_att_1', ?, ?, ?, ?, 'closing', 'unknown', 'op_att_1', '2026-12-22T09:00:01.000Z', 1)`
+            attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
+            binding_ref, phase, disposition, operation_id, created_at, schema_version
+          ) VALUES (?, 'q_att_1', ?, ?, ?, ?, ?, ?, 'closing', 'unknown', 'op_att_1', '2026-12-22T09:00:01.000Z', 1)`
         )
-        .run(attemptId, fixture.workspaceId, threadId, turnId, launchId);
+        .run(attemptId, fixture.workspaceId, threadId, turnId, launchId, pkgId, bindRef);
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId,
@@ -4184,23 +4438,31 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       for (const row of rows) {
         expect(HumanAttentionRowSchema.safeParse(row).success, row.id).toBe(true);
       }
+      // While attempt is still closing / backend uncleaned, checkpoint recovery row MUST NOT be emitted yet.
       expect(rows.map((row) => row.id).sort()).toEqual([
-        `checkpoint:${fixture.workspaceId}:${threadId}:${turnId}`,
         `execution-attempt:${attemptId}`,
         'scheduler-admission:q_att_1',
       ]);
-      // While attempt is still closing, checkpoint MUST NOT offer retry_from_checkpoint.
-      const ckptBefore = rows.find((row) => row.kind === 'checkpoint_recovery')!;
-      expect(ckptBefore.actions.some((a) => a.kind === 'retry_from_checkpoint')).toBe(false);
 
-      // Once attempt closes cleanly as interrupted, checkpoint offers retry_from_checkpoint and attempt row clears.
+      // Once attempt AND NanoHost backend closeout complete cleanly as aborted, attempt row clears and checkpoint offers retry_from_checkpoint.
       fixture.core
         .prepare(
           `UPDATE scheduler_execution_attempts
-           SET phase = 'closed', disposition = 'accepted', terminal_cause = 'interrupted'
+           SET phase = 'closed', disposition = 'accepted', terminal_cause = 'aborted'
            WHERE attempt_id = ?`
         )
         .run(attemptId);
+      nh.prepare(`UPDATE sandbox_participants SET state = 'disposed' WHERE attempt_id = ?`).run(
+        attemptId
+      );
+      nh.prepare(
+        `UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped' WHERE sandbox_runtime_id = ?`
+      ).run(sbxId);
+      nh.prepare(
+        `UPDATE worker_backend_sessions
+         SET state = 'cleaned', physical_cleaned_at = '2026-12-22T09:01:00.000Z'
+         WHERE attempt_id = ?`
+      ).run(attemptId);
       const rowsAfter = await attention({
         workspaceId: fixture.workspaceId,
         context: {
@@ -4210,6 +4472,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(rowsAfter.some((row) => row.id === `execution-attempt:${attemptId}`)).toBe(false);
       const ckptAfter = rowsAfter.find((row) => row.kind === 'checkpoint_recovery')!;
       expect(ckptAfter.actions.some((a) => a.kind === 'retry_from_checkpoint')).toBe(true);
+      nh.close();
 
       // automation.event-admit refuses non-worker or mismatched lineage callers with 403.
       const extOps = createExternalTriggerOperationImplementations({

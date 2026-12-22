@@ -25,6 +25,11 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from './storage-caller.js';
+import {
+  readWorkerRecoveryCloseoutOffMain,
+  type WorkerRecoveryCloseoutProof,
+  WorkerRecoveryCloseoutProofSchema,
+} from './worker-backend-session-storage-ops.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /** Stored worker checkpoint record with stage and stopReason derived from the stored Turn and session binding. */
@@ -150,27 +155,46 @@ interface RetryWorkerCheckpointPayload {
   readonly turnId: string;
   readonly requestId: string;
   readonly timestamp: string;
+  readonly backendCloseout: WorkerRecoveryCloseoutProof;
 }
+
+const CONFIRMED_INTERRUPTION_CAUSES = new Set([
+  'aborted',
+  'turn_interrupted',
+  'interrupted',
+  'cancelled',
+]);
 
 const RETRY_RELEASED_DIAGNOSTICS_SUMMARY =
   'Interrupted worker attempt released for a later fresh start.';
 const RETRY_RELEASED_AUDIT_ACTION = 'worker.recovery.retry_released';
 
-function encodeRetryReleasedDiagnostics(requestId: string): string {
+function encodeRetryReleasedDiagnostics(requestId: string, userId: string): string {
   return JSON.stringify({
     retryReleasedByRequestId: requestId,
+    retryReleasedByUserId: userId,
     summary: RETRY_RELEASED_DIAGNOSTICS_SUMMARY,
   });
 }
 
-function readRetryReleasedRequestId(diagnosticsSummary: string | null): string | null {
+function readRetryReleasedRecord(
+  diagnosticsSummary: string | null
+): { readonly requestId: string; readonly userId: string | null } | null {
   if (!diagnosticsSummary) return null;
-  if (diagnosticsSummary === RETRY_RELEASED_DIAGNOSTICS_SUMMARY) return '';
+  if (diagnosticsSummary === RETRY_RELEASED_DIAGNOSTICS_SUMMARY) {
+    return { requestId: '', userId: null };
+  }
   try {
-    const parsed = JSON.parse(diagnosticsSummary) as { retryReleasedByRequestId?: unknown };
-    return typeof parsed.retryReleasedByRequestId === 'string'
-      ? parsed.retryReleasedByRequestId
-      : null;
+    const parsed = JSON.parse(diagnosticsSummary) as {
+      retryReleasedByRequestId?: unknown;
+      retryReleasedByUserId?: unknown;
+    };
+    if (typeof parsed.retryReleasedByRequestId !== 'string') return null;
+    return {
+      requestId: parsed.retryReleasedByRequestId,
+      userId:
+        typeof parsed.retryReleasedByUserId === 'string' ? parsed.retryReleasedByUserId : null,
+    };
   } catch {
     return null;
   }
@@ -183,6 +207,7 @@ const RETRY_ALLOWED_KEYS = new Set([
   'turnId',
   'requestId',
   'timestamp',
+  'backendCloseout',
 ]);
 
 const LaunchEvidenceSchema = z.strictObject({
@@ -637,23 +662,49 @@ type InterruptedWorkerRetryEligibility =
   | 'recovery-required';
 
 /**
- * Evaluates whether a stored checkpoint and Turn may be released for a later fresh start.
+ * Evaluates whether a stored checkpoint and Turn satisfy the interrupted-worker closeout
+ * predicate and continuation authority.
  *
- * Only an explicitly interrupted Turn whose bound attempt is closed with a confirmed stop cause
- * and no later Turn or prior release is eligible; crashed or unknown-outcome Turns always refuse.
+ * Requires:
+ * - Original attempt row in `preparing` or `running_worker` with no stored terminal StopReason
+ * - Durably `interrupted` Turn whose outcome is not `worker_outcome_unknown`
+ * - Single closed, accepted non-busy execution attempt with confirmed interruption cause
+ * - Verified NanoHost backend/sandbox/participant/volume closeout when provided
+ * - Distinguishes live/adopted attempts (`stale`) from awaiting-reconnect (`reconnect-pending`)
  */
 function evaluateInterruptedWorkerRetryInTx(
   tx: StorageReadTx,
   coreTx: StorageReadTx,
   row: WorkerCheckpointRow,
-  turnRow: TurnRow
+  turnRow: TurnRow,
+  backendCloseout?: WorkerRecoveryCloseoutProof
 ): InterruptedWorkerRetryEligibility {
-  if (!row.worker_session_id || row.worker_session_id.length === 0) {
+  if (
+    !row.worker_session_id ||
+    row.worker_session_id.length === 0 ||
+    (row.stage !== 'preparing' && row.stage !== 'running_worker') ||
+    row.stop_reason !== null
+  ) {
+    return 'recovery-required';
+  }
+  const t1LaunchId = readWorkspaceT1LaunchIdInTx(
+    tx,
+    row.workspace_id,
+    row.thread_id,
+    row.turn_id,
+    turnRow
+  );
+  if (t1LaunchId !== null && t1LaunchId !== row.worker_session_id) {
     return 'recovery-required';
   }
   const attempts = coreTx
-    .all<StoredAttemptRow>(
-      `SELECT attempt_id, launch_id, phase, disposition, operation_id, terminal_cause
+    .all<
+      StoredAttemptRow & {
+        readonly queue_entry_id: string;
+        readonly input_ref: string | null;
+      }
+    >(
+      `SELECT attempt_id, queue_entry_id, launch_id, input_ref, phase, disposition, operation_id, terminal_cause
        FROM scheduler_execution_attempts
        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
        ORDER BY created_at ASC, attempt_id ASC`,
@@ -662,34 +713,68 @@ function evaluateInterruptedWorkerRetryInTx(
       row.turn_id
     )
     .filter((attempt) => !isBusyRefusalAttemptRow(attempt));
-  if (attempts.some((attempt) => attempt.phase !== 'closed')) {
-    return 'reconnect-pending';
-  }
-  if (attempts.length === 0) {
+  if (attempts.length !== 1) {
     return 'recovery-required';
   }
-  const distinctLaunches = new Set(
-    attempts
-      .map((attempt) => attempt.launch_id)
-      .filter((launchId): launchId is string => launchId !== null && launchId.length > 0)
+  const attempt = attempts[0]!;
+  if (attempt.launch_id !== row.worker_session_id) {
+    return 'recovery-required';
+  }
+  const admission = coreTx.get<{ readonly request_id: string | null }>(
+    `SELECT request_id
+     FROM scheduler_admission_entries
+     WHERE queue_entry_id = ? AND workspace_id = ? AND thread_id = ? AND turn_id = ?`,
+    attempt.queue_entry_id,
+    row.workspace_id,
+    row.thread_id,
+    row.turn_id
   );
+  if (!admission || (admission.request_id !== null && admission.request_id !== row.request_id)) {
+    return 'recovery-required';
+  }
+
+  // Live or adopted attempt is stale; only an explicit awaiting-reconnect window is reconnect-pending.
+  if (attempt.phase === 'open') {
+    if (backendCloseout?.status === 'reconnect-pending') {
+      return 'reconnect-pending';
+    }
+    if (backendCloseout?.status === 'recovery-required') {
+      return 'recovery-required';
+    }
+    return 'stale';
+  }
+  if (attempt.phase === 'closing') {
+    if (backendCloseout?.status === 'reconnect-pending') {
+      return 'reconnect-pending';
+    }
+    return 'recovery-required';
+  }
+  if (attempt.phase !== 'closed') {
+    return 'recovery-required';
+  }
+  if (!isEndedTurnState(turnRow.state)) {
+    return 'stale';
+  }
   if (
-    distinctLaunches.size !== 1 ||
-    !distinctLaunches.has(row.worker_session_id) ||
-    attempts.some((attempt) => attempt.disposition === 'not_accepted')
+    turnRow.turn.status !== 'interrupted' ||
+    turnRow.turn.error?.code === 'worker_outcome_unknown' ||
+    attempt.disposition !== 'accepted' ||
+    !attempt.terminal_cause ||
+    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminal_cause)
   ) {
     return 'recovery-required';
   }
-  if (turnRow.turn.status !== 'interrupted') {
-    return 'recovery-required';
-  }
-  if (
-    attempts.some(
-      (attempt) =>
-        attempt.terminal_cause !== 'interrupted' && attempt.terminal_cause !== 'cancelled'
-    )
-  ) {
-    return 'recovery-required';
+  if (backendCloseout !== undefined) {
+    if (backendCloseout.status === 'reconnect-pending') return 'reconnect-pending';
+    if (backendCloseout.status === 'stale') return 'stale';
+    if (
+      backendCloseout.status !== 'closed-clean' ||
+      backendCloseout.attemptId !== attempt.attempt_id ||
+      backendCloseout.launchId !== row.worker_session_id ||
+      (attempt.input_ref !== null && backendCloseout.packageSnapshotId !== attempt.input_ref)
+    ) {
+      return 'recovery-required';
+    }
   }
   const newerTurn = tx.get<{ readonly present: number }>(
     `SELECT 1 AS present
@@ -703,7 +788,7 @@ function evaluateInterruptedWorkerRetryInTx(
     return 'stale';
   }
   const alreadyReleased =
-    readRetryReleasedRequestId(row.diagnostics_summary) !== null ||
+    readRetryReleasedRecord(row.diagnostics_summary) !== null ||
     tx.get<{ readonly present: number }>(
       `SELECT 1 AS present
        FROM audit_events
@@ -727,9 +812,12 @@ function findEarlierRetryReleaseInTx(
   tx: StorageReadTx,
   p: RetryWorkerCheckpointPayload
 ): EarlierRequest | undefined {
+  if (p.caller.kind !== 'user') return undefined;
+  const userId = p.caller.userId;
   const row = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  const released = row ? readRetryReleasedRecord(row.diagnostics_summary) : null;
   const checkpointMatch =
-    row !== null && readRetryReleasedRequestId(row.diagnostics_summary) === p.requestId;
+    released !== null && released.requestId === p.requestId && released.userId === userId;
   const auditMatch =
     !checkpointMatch &&
     tx.get<{ readonly turnId: string }>(
@@ -737,12 +825,15 @@ function findEarlierRetryReleaseInTx(
        FROM audit_events
        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
          AND action = ? AND request_id = ?
+         AND json_extract(actor_json, '$.kind') = 'user'
+         AND json_extract(actor_json, '$.id') = ?
        LIMIT 1`,
       p.workspaceId,
       p.threadId,
       p.turnId,
       RETRY_RELEASED_AUDIT_ACTION,
-      p.requestId
+      p.requestId,
+      userId
     ) !== undefined;
   if (!checkpointMatch && !auditMatch) return undefined;
   const turnRow = readTurnRow(tx, { kind: 'workspace', workspaceId: p.workspaceId }, p.turnId);
@@ -1161,9 +1252,9 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
             stage: 'read',
           });
         }
-        const checkpoint = projectCheckpointWithTurn(row, turnRow);
-        if (checkpoint.stage === 'completed') continue;
         const eligibility = evaluateInterruptedWorkerRetryInTx(ctx.tx, ctx.coreTx, row, turnRow);
+        if (eligibility !== 'eligible' && eligibility !== 'inspect-only') continue;
+        const checkpoint = projectCheckpointWithTurn(row, turnRow);
         entries.push({
           checkpoint,
           retryEligible: eligibility === 'eligible',
@@ -1181,6 +1272,14 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
     validateInput: (payload: unknown): RetryWorkerCheckpointPayload => {
       const obj = assertObject(payload, 'execution.worker-recovery.retry');
       assertAllowedKeys(obj, RETRY_ALLOWED_KEYS, 'retry');
+      const closeoutParsed = WorkerRecoveryCloseoutProofSchema.safeParse(obj.backendCloseout);
+      if (!closeoutParsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'backendCloseout',
+          stage: 'validate',
+        });
+      }
       return {
         caller: parseStorageCaller(obj.caller),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
@@ -1188,6 +1287,7 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         turnId: assertNonEmptyString(obj.turnId, 'turnId'),
         requestId: assertNonEmptyString(obj.requestId, 'requestId'),
         timestamp: assertNonEmptyString(obj.timestamp, 'timestamp'),
+        backendCloseout: closeoutParsed.data,
       };
     },
     bindSubject: (p: RetryWorkerCheckpointPayload) => `workspace:${p.workspaceId}`,
@@ -1231,6 +1331,7 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
       keyFromInput: (p: RetryWorkerCheckpointPayload) => ({
         requestId: p.requestId,
         scope: {
+          actorId: p.caller.kind === 'user' ? p.caller.userId : 'core',
           workspaceId: p.workspaceId,
           threadId: p.threadId,
           turnId: p.turnId,
@@ -1290,7 +1391,13 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
           stage: 'load',
         });
       }
-      const eligibility = evaluateInterruptedWorkerRetryInTx(ctx.tx, ctx.coreTx, existing, turnRow);
+      const eligibility = evaluateInterruptedWorkerRetryInTx(
+        ctx.tx,
+        ctx.coreTx,
+        existing,
+        turnRow,
+        p.backendCloseout
+      );
       if (eligibility === 'reconnect-pending') {
         throw new StorageOperationRefusalError('worker_reconnect_pending', {
           owner: 'Execution',
@@ -1317,7 +1424,7 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
          SET diagnostics_summary = ?,
              updated_at = ?
          WHERE checkpoint_id = ?`,
-        encodeRetryReleasedDiagnostics(p.requestId),
+        encodeRetryReleasedDiagnostics(p.requestId, caller.userId),
         p.timestamp,
         existing.checkpoint_id
       );
@@ -1445,7 +1552,10 @@ export async function bindWorkerCheckpointOffMain(
   return value;
 }
 
-/** Lists non-completed worker checkpoints with retry eligibility in one Workspace off-Main. */
+/**
+ * Lists authoritatively interrupted worker checkpoints whose scheduler and backend closeout are
+ * complete in one Workspace off-Main.
+ */
 export async function listWorkspaceWorkerRecoveryOffMain(
   dataRoot: string,
   workspaceId: string,
@@ -1453,25 +1563,57 @@ export async function listWorkspaceWorkerRecoveryOffMain(
   signal?: AbortSignal
 ): Promise<WorkerCheckpointRecoveryEntry[]> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-  return getCoreStorageClient(dataRoot).read(
+  const candidates = await getCoreStorageClient(dataRoot).read(
     target,
     workerCheckpointStorageOps.listWorkspaceRecovery,
     { caller, workspaceId },
     signal ? { signal } : undefined
   );
+  if (candidates.length === 0) return [];
+  const proofs = await readWorkerRecoveryCloseoutOffMain(
+    dataRoot,
+    {
+      workspaceId,
+      candidates: candidates.map(({ checkpoint }) => ({
+        threadId: checkpoint.threadId,
+        turnId: checkpoint.turnId,
+      })),
+    },
+    signal ? { signal } : undefined
+  );
+  return candidates.filter(({ checkpoint }) => {
+    const proof = proofs[checkpoint.turnId];
+    return (
+      proof?.status === 'closed-clean' &&
+      checkpoint.workerSessionId !== null &&
+      proof.launchId === checkpoint.workerSessionId
+    );
+  });
 }
 
 /** Releases one authoritatively interrupted worker attempt for a later fresh start off-Main. */
 export async function retryInterruptedWorkerCheckpointOffMain(
   dataRoot: string,
-  input: RetryWorkerCheckpointPayload,
+  input: Omit<RetryWorkerCheckpointPayload, 'backendCloseout'>,
   signal?: AbortSignal
 ): Promise<RetryInterruptedWorkerCheckpointResponse> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write', signal });
+  const proofs = await readWorkerRecoveryCloseoutOffMain(
+    dataRoot,
+    {
+      workspaceId: input.workspaceId,
+      candidates: [{ threadId: input.threadId, turnId: input.turnId }],
+      now: input.timestamp,
+    },
+    signal ? { signal } : undefined
+  );
+  const backendCloseout: WorkerRecoveryCloseoutProof = proofs[input.turnId] ?? {
+    status: 'recovery-required',
+  };
   const { value } = await getCoreStorageClient(dataRoot).write(
     target,
     workerCheckpointStorageOps.retry,
-    input,
+    { ...input, backendCloseout },
     signal ? { signal } : undefined
   );
   return value;

@@ -169,6 +169,227 @@ export const WorkspaceResidentWorkerSchema = z.strictObject({
 });
 export type WorkspaceResidentWorker = z.infer<typeof WorkspaceResidentWorkerSchema>;
 
+/** Authoritative NanoHost + Core closeout proof evaluated for interrupted-worker recovery. */
+export const WorkerRecoveryCloseoutProofSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('closed-clean'),
+    attemptId: z.string().min(1),
+    launchId: z.string().min(1),
+    packageSnapshotId: z.string().min(1),
+    sandboxRuntimeId: z.string().min(1),
+    physicalCleanedAt: z.string().min(1),
+  }),
+  z.strictObject({
+    status: z.enum(['reconnect-pending', 'stale', 'recovery-required']),
+    attemptId: z.string().min(1).optional(),
+  }),
+]);
+export type WorkerRecoveryCloseoutProof = z.infer<typeof WorkerRecoveryCloseoutProofSchema>;
+
+const CONFIRMED_INTERRUPTION_CAUSES = new Set([
+  'aborted',
+  'turn_interrupted',
+  'interrupted',
+  'cancelled',
+]);
+
+function readBackendRecoveryState(workerRecoveryJson: string | null): {
+  readonly state: string | null;
+  readonly deadline: string | null;
+  readonly malformed: boolean;
+} {
+  if (workerRecoveryJson === null) {
+    return { state: null, deadline: null, malformed: false };
+  }
+  try {
+    const parsed = JSON.parse(workerRecoveryJson) as {
+      readonly recoveryState?: unknown;
+      readonly recoveryDeadline?: unknown;
+    };
+    const state = typeof parsed.recoveryState === 'string' ? parsed.recoveryState : null;
+    const deadline = typeof parsed.recoveryDeadline === 'string' ? parsed.recoveryDeadline : null;
+    return { state, deadline, malformed: false };
+  } catch {
+    return { state: null, deadline: null, malformed: true };
+  }
+}
+
+function isBusyRefusalAttempt(row: {
+  readonly phase: string;
+  readonly disposition: string;
+  readonly terminal_cause: string | null;
+}): boolean {
+  return (
+    row.phase === 'closed' && row.disposition === 'not_accepted' && row.terminal_cause === 'busy'
+  );
+}
+
+function evaluateWorkerRecoveryCloseoutInTx(
+  nanohostTx: StorageReadTx,
+  coreTx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly now: string;
+  }
+): WorkerRecoveryCloseoutProof {
+  const attempts = coreTx.all<{
+    readonly attempt_id: string;
+    readonly queue_entry_id: string;
+    readonly launch_id: string | null;
+    readonly input_ref: string | null;
+    readonly phase: string;
+    readonly disposition: string;
+    readonly terminal_cause: string | null;
+  }>(
+    `SELECT attempt_id, queue_entry_id, launch_id, input_ref, phase, disposition, terminal_cause
+     FROM scheduler_execution_attempts
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+     ORDER BY created_at ASC, attempt_id ASC`,
+    input.workspaceId,
+    input.threadId,
+    input.turnId
+  );
+  const nonBusy = attempts.filter((attempt) => !isBusyRefusalAttempt(attempt));
+  if (nonBusy.length !== 1) {
+    return { status: 'recovery-required' };
+  }
+  const attempt = nonBusy[0]!;
+  if (!attempt.launch_id) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  const competing = coreTx.get<{ readonly present: number }>(
+    `SELECT 1 AS present
+     FROM scheduler_execution_attempts
+     WHERE attempt_id <> ? AND phase <> 'closed'
+       AND ((workspace_id = ? AND thread_id = ?) OR launch_id = ?)
+     LIMIT 1`,
+    attempt.attempt_id,
+    input.workspaceId,
+    input.threadId,
+    attempt.launch_id
+  );
+  if (competing?.present === 1) {
+    return { status: 'stale', attemptId: attempt.attempt_id };
+  }
+  const backend = nanohostTx.get<{
+    readonly workspace_id: string;
+    readonly thread_id: string;
+    readonly turn_id: string;
+    readonly launch_id: string;
+    readonly package_snapshot_id: string;
+    readonly backend_session_id: string;
+    readonly sandbox_binding_ref: string | null;
+    readonly workspace_handoff_state: string;
+    readonly state: string;
+    readonly physical_cleaned_at: string | null;
+    readonly worker_recovery_json: string | null;
+  }>(
+    `SELECT workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
+            backend_session_id, sandbox_binding_ref, workspace_handoff_state,
+            state, physical_cleaned_at, worker_recovery_json
+     FROM worker_backend_sessions
+     WHERE attempt_id = ?`,
+    attempt.attempt_id
+  );
+  const recovery = readBackendRecoveryState(backend?.worker_recovery_json ?? null);
+  if (recovery.malformed) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  const awaitingReconnect =
+    recovery.state === 'awaiting-reconnect' &&
+    (recovery.deadline === null || recovery.deadline > input.now);
+
+  if (attempt.phase === 'open') {
+    if (awaitingReconnect) {
+      return { status: 'reconnect-pending', attemptId: attempt.attempt_id };
+    }
+    if (recovery.state === 'needs-evidence') {
+      return { status: 'recovery-required', attemptId: attempt.attempt_id };
+    }
+    return { status: 'stale', attemptId: attempt.attempt_id };
+  }
+  if (attempt.phase === 'closing') {
+    if (awaitingReconnect) {
+      return { status: 'reconnect-pending', attemptId: attempt.attempt_id };
+    }
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  if (attempt.phase !== 'closed') {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  if (
+    attempt.disposition !== 'accepted' ||
+    !attempt.terminal_cause ||
+    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminal_cause)
+  ) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  if (
+    !backend ||
+    backend.workspace_id !== input.workspaceId ||
+    backend.thread_id !== input.threadId ||
+    backend.turn_id !== input.turnId ||
+    backend.launch_id !== attempt.launch_id ||
+    (attempt.input_ref !== null && backend.package_snapshot_id !== attempt.input_ref) ||
+    !backend.sandbox_binding_ref ||
+    backend.state !== 'cleaned' ||
+    !backend.physical_cleaned_at ||
+    backend.workspace_handoff_state !== 'complete' ||
+    recovery.state !== null
+  ) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  const sandbox = nanohostTx.get<{
+    readonly lifecycle_state: string;
+    readonly sandbox_binding_ref: string;
+  }>(
+    `SELECT lifecycle_state, sandbox_binding_ref
+     FROM sandbox_runtime_records
+     WHERE sandbox_runtime_id = ?`,
+    backend.backend_session_id
+  );
+  if (
+    !sandbox ||
+    sandbox.lifecycle_state !== 'stopped' ||
+    sandbox.sandbox_binding_ref !== backend.sandbox_binding_ref
+  ) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  const participants = nanohostTx.all<{ readonly state: string }>(
+    `SELECT state
+     FROM sandbox_participants
+     WHERE sandbox_incarnation = ? AND workspace_id = ? AND thread_id = ? AND turn_id = ? AND attempt_id = ?`,
+    backend.backend_session_id,
+    input.workspaceId,
+    input.threadId,
+    input.turnId,
+    attempt.attempt_id
+  );
+  if (participants.length === 0 || participants.some((row) => row.state !== 'disposed')) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  const stillAttached = nanohostTx.get<{ readonly present: number }>(
+    `SELECT 1 AS present
+     FROM worker_storage_bindings
+     WHERE current_sandbox_binding_ref = ?
+     LIMIT 1`,
+    backend.sandbox_binding_ref
+  );
+  if (stillAttached?.present === 1) {
+    return { status: 'recovery-required', attemptId: attempt.attempt_id };
+  }
+  return {
+    status: 'closed-clean',
+    attemptId: attempt.attempt_id,
+    launchId: attempt.launch_id,
+    packageSnapshotId: backend.package_snapshot_id,
+    sandboxRuntimeId: backend.backend_session_id,
+    physicalCleanedAt: backend.physical_cleaned_at,
+  };
+}
+
 /** Known domain refusals stay distinct from private SQL and storage failures. */
 export class BackendSessionRefusal extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -839,6 +1060,74 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
     },
   },
 
+  readRecoveryCloseout: {
+    kind: 'read',
+    op: 'execution.backend-session.read-recovery-closeout',
+    families: ['nanohost'],
+    readsCore: true,
+    validateInput: (
+      payload: unknown
+    ): {
+      readonly workspaceId: string;
+      readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
+      readonly now: string;
+    } => {
+      const parsed = z
+        .strictObject({
+          workspaceId: z.string().min(1),
+          candidates: z.array(
+            z.strictObject({
+              threadId: z.string().min(1),
+              turnId: z.string().min(1),
+            })
+          ),
+          now: z.string().min(1),
+        })
+        .safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'execution.backend-session.read-recovery-closeout',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): Record<string, WorkerRecoveryCloseoutProof> =>
+      z.record(z.string(), WorkerRecoveryCloseoutProofSchema).parse(value),
+    handler: (
+      ctx,
+      p: {
+        readonly workspaceId: string;
+        readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
+        readonly now: string;
+      }
+    ): Record<string, WorkerRecoveryCloseoutProof> => {
+      if (!ctx.coreTx) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Execution',
+          check: 'recovery-closeout-core-view',
+          stage: 'read',
+        });
+      }
+      const results: Record<string, WorkerRecoveryCloseoutProof> = {};
+      for (const candidate of p.candidates) {
+        results[candidate.turnId] = evaluateWorkerRecoveryCloseoutInTx(ctx.tx, ctx.coreTx, {
+          workspaceId: p.workspaceId,
+          threadId: candidate.threadId,
+          turnId: candidate.turnId,
+          now: p.now,
+        });
+      }
+      return results;
+    },
+  },
+
   mutate: {
     kind: 'write',
     op: 'execution.backend-session.mutate',
@@ -987,6 +1276,44 @@ export async function listWorkspaceResidentWorkersOffMain(
       throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409, {
         cause: error,
       });
+    }
+    throw error;
+  }
+}
+
+/** Evaluates authoritative NanoHost + Core backend closeout proofs for candidate Turns off-Main. */
+export async function readWorkerRecoveryCloseoutOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
+    readonly now?: string | undefined;
+  },
+  options?: { readonly signal?: AbortSignal | undefined }
+): Promise<Readonly<Record<string, WorkerRecoveryCloseoutProof>>> {
+  if (input.candidates.length === 0) return {};
+  try {
+    return await getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      workerBackendSessionStorageOps.readRecoveryCloseout,
+      {
+        workspaceId: input.workspaceId,
+        candidates: input.candidates,
+        now: input.now ?? new Date().toISOString(),
+      },
+      options
+    );
+  } catch (error) {
+    if (
+      error instanceof ControlStoreWorkerError &&
+      error.code === 'not-open' &&
+      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
+    ) {
+      const missing: Record<string, WorkerRecoveryCloseoutProof> = {};
+      for (const candidate of input.candidates) {
+        missing[candidate.turnId] = { status: 'recovery-required' };
+      }
+      return missing;
     }
     throw error;
   }

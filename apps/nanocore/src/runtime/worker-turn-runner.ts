@@ -1306,24 +1306,37 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    await mutateWorkerBackendSessionOffMain(dataRoot, {
-      kind: 'materializing',
-      attemptId,
-      identity: {
-        launchId,
-        backendKind: 'openshell',
-        backendSessionId,
-        deploymentId: slot.deploymentId,
-        packageSnapshotId,
-        runtimeTargetId: slot.targetId,
-        stagingDirectoryRef: `/tmp/openkit-staging/${launchId}`,
-        transientProviderInstanceId: null,
-      },
-      backendVersion: agent.runtime.version ?? null,
-      backendLineage: { kind: 'reference', imageRef: imageDigest },
-      lineage: { workspaceId, threadId, turnId },
-      sandboxBindingRef,
-    }).catch(() => {});
+    let backendSessionState:
+      | 'none'
+      | 'materializing'
+      | 'materialized'
+      | 'launching'
+      | 'cleanup-pending'
+      | 'physical-cleaned'
+      | 'cleaned' = 'none';
+    try {
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'materializing',
+        attemptId,
+        identity: {
+          launchId,
+          backendKind: 'openshell',
+          backendSessionId,
+          deploymentId: slot.deploymentId,
+          packageSnapshotId,
+          runtimeTargetId: slot.targetId,
+          stagingDirectoryRef: `/tmp/openkit-staging/${launchId}`,
+          transientProviderInstanceId: null,
+        },
+        backendVersion: agent.runtime.version ?? null,
+        backendLineage: { kind: 'reference', imageRef: imageDigest },
+        lineage: { workspaceId, threadId, turnId },
+        sandboxBindingRef,
+      });
+      backendSessionState = 'materializing';
+    } catch {
+      backendSessionState = 'none';
+    }
 
     let sandboxOpenedOnHost = false;
     let participantJoined = false;
@@ -1416,12 +1429,19 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       );
-      await mutateWorkerBackendSessionOffMain(dataRoot, {
-        kind: 'transition',
-        attemptId,
-        fromState: 'materializing',
-        toState: 'materialized',
-      }).catch(() => {});
+      if (backendSessionState === 'materializing') {
+        try {
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: 'materializing',
+            toState: 'materialized',
+          });
+          backendSessionState = 'materialized';
+        } catch {
+          // Retain current durable state for cleanup/recovery inspection.
+        }
+      }
 
       // 7. Open Sandbox bridge.
       await executeTurnSandboxObject(hosts.objectExchange, 'bridge.open', {
@@ -1581,10 +1601,21 @@ export function createWorkerTurnRunner(deps: {
         requestId: start.requestId,
         timestamp: new Date().toISOString(),
       }).catch(() => {});
-      await mutateWorkerBackendSessionOffMain(dataRoot, {
-        kind: 'launching',
-        attemptId,
-      }).catch(() => {});
+      if (backendSessionState === 'materialized') {
+        try {
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'handoff',
+            attemptId,
+          });
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'launching',
+            attemptId,
+          });
+          backendSessionState = 'launching';
+        } catch {
+          // Retain materialized state for cleanup/recovery inspection.
+        }
+      }
 
       // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
       const turnStartResult = await broker.sendHarnessCommand(
@@ -1808,6 +1839,23 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       );
+      if (
+        backendSessionState === 'materializing' ||
+        backendSessionState === 'materialized' ||
+        backendSessionState === 'launching'
+      ) {
+        try {
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: backendSessionState,
+            toState: 'cleanup-pending',
+          });
+          backendSessionState = 'cleanup-pending';
+        } catch {
+          // Continue physical stop; incomplete backend state stays non-cleaned.
+        }
+      }
       if (sandboxOpenedOnHost) {
         await executeTurnSandboxObject(hosts.objectExchange, NANOHOST_SANDBOX_DELETE_OPERATION, {
           identity,
@@ -1831,6 +1879,22 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       );
+      if (backendSessionState === 'cleanup-pending') {
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'transition',
+          attemptId,
+          fromState: 'cleanup-pending',
+          toState: 'physical-cleaned',
+        });
+        backendSessionState = 'physical-cleaned';
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'transition',
+          attemptId,
+          fromState: 'physical-cleaned',
+          toState: 'cleaned',
+        });
+        backendSessionState = 'cleaned';
+      }
       await updateWorkerAttemptOffMain(
         dataRoot,
         {
@@ -1841,6 +1905,14 @@ export function createWorkerTurnRunner(deps: {
         shutdown
       );
     } catch (error) {
+      if (backendSessionState === 'cleanup-pending') {
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'transition',
+          attemptId,
+          fromState: 'cleanup-pending',
+          toState: 'cleanup-failed',
+        }).catch(() => {});
+      }
       if (!shutdown.aborted) {
         logRedactedErrorCause('worker_turn_cleanup_failed', error, {
           workspaceId,
