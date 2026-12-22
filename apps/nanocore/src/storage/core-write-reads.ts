@@ -26,7 +26,7 @@ import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-sessi
 import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import type { CoreWriteOriginalKey } from './core-write-outcomes.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 import type { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
 import type { StoredNanoHostDesiredObject } from './nanohost-desired-objects-codecs.js';

@@ -159,9 +159,9 @@ export function hashNanoHostRecoveryObservation({
 }
 
 /**
- * Produces an un-aliased tree for internal FsStore turn-publication tuples so non-cyclic shared
- * plain references meet the single R2 copy contract (`core-write-command.ts:544`), while leaving
- * proxies, accessors, cycles, and non-plain values untouched so R2 still refuses them identically (P2).
+ * Produces an un-aliased tree for internal turn-publication tuples so non-cyclic shared plain
+ * references meet the single-copy contract, while leaving proxies, accessors, cycles, and
+ * non-plain values untouched so boundary validation still refuses them identically (P2).
  */
 export function dealiasPlainTurnInput<T>(value: T): T {
   const budget = { nodes: 0 };

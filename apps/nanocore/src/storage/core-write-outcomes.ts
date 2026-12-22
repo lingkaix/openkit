@@ -1,4 +1,19 @@
-import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+/** Closed taxonomy of original durable keys used to correlate writes and lost-ACK readbacks. */
+export type CoreWriteOriginalKeyKind =
+  | 'receipt'
+  | 'business-key'
+  | 'revision'
+  | 'execution-step'
+  | 'host-desired-object'
+  | 'host-desired-object-advance'
+  | 'transport-occurrence';
+
+/** Immutable original key carried on classified outcomes and lost-ACK readbacks. */
+export interface CoreWriteOriginalKey {
+  readonly kind: CoreWriteOriginalKeyKind;
+  readonly scope: string;
+  readonly key: string;
+}
 
 /** Stage outcome shape preserved for route outcome classification. */
 export interface StageCommitOutcome {
@@ -40,7 +55,13 @@ export type UnknownOutcomeReason =
  * allowance returns `still-unknown` without touching storage.
  * Each value is final for that answer; no receiver reads the same outcome again.
  */
-export type UnknownOutcomeReadback = CoreWriteReadbackEvidence['kind'] | 'read-failed' | 'not-read';
+export type UnknownOutcomeReadback =
+  | 'committed'
+  | 'proved-not-committed'
+  | 'input-conflict'
+  | 'still-unknown'
+  | 'read-failed'
+  | 'not-read';
 
 /**
  * Typed classified outcome returned from Database to receiving owners and route mappers (W9, D1-W9, A12).
@@ -172,7 +193,7 @@ export function classifyOutcomeFromAckEvidence(input: {
         hasUnknownStage || ack.auditWritten === 'unknown'
           ? 'partial-stage-unknown'
           : 'post-deciding-error',
-      originalKey: ack.originalKey,
+      originalKey,
       stages: ack.stages,
       productWritten: ack.productWritten,
       auditWritten: ack.auditWritten,
@@ -190,7 +211,7 @@ export function classifyOutcomeFromAckEvidence(input: {
       return {
         outcomeClass: 'unknown',
         reason: 'post-deciding-error',
-        originalKey: ack.originalKey,
+        originalKey,
         stages: ack.stages,
         productWritten: ack.productWritten,
         auditWritten: ack.auditWritten,

@@ -2,8 +2,11 @@ import { Buffer } from 'node:buffer';
 import { types } from 'node:util';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import type { ControlCoreJournalInput } from './core-journal-codecs.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type { CommandFinalAck, CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
+import type {
+  CommandFinalAck,
+  CoreWriteClassifiedOutcome,
+  CoreWriteOriginalKey,
+} from './core-write-outcomes.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
