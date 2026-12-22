@@ -135,7 +135,8 @@
         "apps/nanocore/src/storage/workspace-stage-review-native.ts",
         "apps/nanocore/src/storage/workspace-stage-review-records.ts",
         "apps/nanocore/src/workspace-materials.ts",
-        "packages/storage/**"
+        "packages/storage/**",
+        "apps/nanocore/src/storage-operations/files.ts"
       ],
       "ports": [
         {
@@ -179,6 +180,11 @@
             "readWorkspaceSnapshotCursor",
             "requireWorkspaceBaselineInitialization"
           ]
+        },
+        {
+          "id": "P191",
+          "path": "apps/nanocore/src/storage-operations/files.ts",
+          "exports": ["filesStorageBundles"]
         }
       ]
     },
@@ -831,7 +837,8 @@
         "apps/nanocore/src/storage/server-admin-token-default-codecs.ts",
         "apps/nanocore/src/storage/thread-read-membership-codecs.ts",
         "apps/nanocore/src/storage/thread-read-membership-native.ts",
-        "apps/nanocore/src/workspace-membership.ts"
+        "apps/nanocore/src/workspace-membership.ts",
+        "apps/nanocore/src/storage-operations/identity.ts"
       ],
       "ports": [
         {
@@ -934,6 +941,11 @@
           "id": "P161",
           "path": "apps/nanocore/src/storage/thread-read-membership-native.ts",
           "exports": ["readThreadReadReceipt", "readThreadReadReceiptByteSize"]
+        },
+        {
+          "id": "P192",
+          "path": "apps/nanocore/src/storage-operations/identity.ts",
+          "exports": ["identityStorageBundles"]
         }
       ]
     },
@@ -956,7 +968,8 @@
         "apps/nanocore/src/runtime/public-network-grants.ts",
         "apps/nanocore/src/storage/runtime-policy-publication.ts",
         "apps/nanocore/src/storage/schema/permission-decisions.ts",
-        "packages/policy-kernel/**"
+        "packages/policy-kernel/**",
+        "apps/nanocore/src/storage-operations/policy.ts"
       ],
       "ports": [
         {
@@ -1015,6 +1028,11 @@
           "id": "P177",
           "path": "apps/nanocore/src/auth/goal-domain-support.ts",
           "exports": ["goalDomainSupportError"]
+        },
+        {
+          "id": "P193",
+          "path": "apps/nanocore/src/storage-operations/policy.ts",
+          "exports": ["policyStorageBundles"]
         }
       ]
     },
@@ -1119,7 +1137,8 @@
         "apps/nanocore/src/storage/workspace-task-native.ts",
         "apps/nanocore/src/storage/work-turn-admission-read.ts",
         "apps/nanocore/src/storage/workspace-terminal-publication.ts",
-        "apps/nanocore/src/runtime/gate.ts"
+        "apps/nanocore/src/runtime/gate.ts",
+        "apps/nanocore/src/storage-operations/history.ts"
       ],
       "ports": [
         {
@@ -1316,6 +1335,11 @@
             "readGateLineage",
             "readGateParentTurn"
           ]
+        },
+        {
+          "id": "P194",
+          "path": "apps/nanocore/src/storage-operations/history.ts",
+          "exports": ["historyStorageBundles"]
         }
       ]
     },
@@ -1355,7 +1379,8 @@
         "apps/nanocore/src/storage/nanohost-transport-owner.ts",
         "apps/nanocore/src/storage/runtime-target-codecs.ts",
         "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
-        "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts"
+        "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts",
+        "apps/nanocore/src/storage-operations/hosts.ts"
       ],
       "ports": [
         {
@@ -1500,6 +1525,11 @@
           "id": "P150",
           "path": "apps/nanocore/src/storage/nanohost-observation.ts",
           "exports": ["requireNanoHostSnapshot"]
+        },
+        {
+          "id": "P195",
+          "path": "apps/nanocore/src/storage-operations/hosts.ts",
+          "exports": ["hostsStorageBundles"]
         }
       ]
     },
@@ -1657,7 +1687,8 @@
         "apps/nanocore/src/storage/worker-image-native.ts",
         "apps/nanocore/src/storage/worker-storage-binding-codecs.ts",
         "apps/nanocore/src/storage/worker-storage-binding-native.ts",
-        "apps/nanocore/src/storage/workspace-queue-inputs.ts"
+        "apps/nanocore/src/storage/workspace-queue-inputs.ts",
+        "apps/nanocore/src/storage-operations/execution.ts"
       ],
       "ports": [
         {
@@ -1907,6 +1938,11 @@
             "readServerWorkLocalReceipt",
             "readStagedServerWork"
           ]
+        },
+        {
+          "id": "P196",
+          "path": "apps/nanocore/src/storage-operations/execution.ts",
+          "exports": ["executionStorageBundles"]
         }
       ]
     },
@@ -1962,7 +1998,8 @@
         "apps/nanocore/src/workspace-deletion-request.ts",
         "apps/nanocore/src/workspace-operation-implementations.ts",
         "apps/nanocore/src/workspace-sharing-operations.ts",
-        "apps/nanocore/src/workspace-sharing.ts"
+        "apps/nanocore/src/workspace-sharing.ts",
+        "apps/nanocore/src/storage-operations/workspace.ts"
       ],
       "ports": [
         {
@@ -2027,6 +2064,11 @@
           "id": "P183",
           "path": "apps/nanocore/src/lib/native-product-reads.ts",
           "exports": ["NativeProductReads", "NativeWorkspaceMetadata", "createNativeProductReads"]
+        },
+        {
+          "id": "P197",
+          "path": "apps/nanocore/src/storage-operations/workspace.ts",
+          "exports": ["workspaceStorageBundles"]
         }
       ]
     },
@@ -2057,7 +2099,8 @@
         "apps/nanocore/src/storage/vault-supply.ts",
         "apps/nanocore/src/vault-injection-plans.ts",
         "apps/nanocore/src/vault-injection-receipts.ts",
-        "apps/nanocore/src/vault/**"
+        "apps/nanocore/src/vault/**",
+        "apps/nanocore/src/storage-operations/vault.ts"
       ],
       "ports": [
         {
@@ -2118,6 +2161,11 @@
           "id": "P171",
           "path": "apps/nanocore/src/vault/vault-grant-requests.ts",
           "exports": ["isVaultGrantRequest", "canReviewVaultGrant"]
+        },
+        {
+          "id": "P198",
+          "path": "apps/nanocore/src/storage-operations/vault.ts",
+          "exports": ["vaultStorageBundles"]
         }
       ]
     },
@@ -2155,7 +2203,8 @@
         "apps/nanocore/src/storage/schema/capability-usage-ledger.ts",
         "apps/nanocore/src/storage/schema/mcp-tool-schema-snapshots.ts",
         "apps/nanocore/src/storage/server-work-call.ts",
-        "packages/models-dev-catalog/**"
+        "packages/models-dev-catalog/**",
+        "apps/nanocore/src/storage-operations/gateway.ts"
       ],
       "ports": [
         {
@@ -2192,6 +2241,11 @@
           "id": "P157",
           "path": "apps/nanocore/src/storage/server-work-call.ts",
           "exports": ["readServerCallUsageIds", "serverWorkLedgerQueries"]
+        },
+        {
+          "id": "P199",
+          "path": "apps/nanocore/src/storage-operations/gateway.ts",
+          "exports": ["gatewayStorageBundles"]
         }
       ]
     },
@@ -2218,7 +2272,8 @@
         "apps/nanocore/src/storage/communication-receipt.ts",
         "apps/nanocore/src/storage/communication-retention-native.ts",
         "apps/nanocore/src/storage/communication-writer-codecs.ts",
-        "apps/nanocore/src/storage/communication-writer.ts"
+        "apps/nanocore/src/storage/communication-writer.ts",
+        "apps/nanocore/src/storage-operations/channels.ts"
       ],
       "ports": [
         {
@@ -2260,6 +2315,11 @@
           "id": "P173",
           "path": "apps/nanocore/src/storage/communication-writer-codecs.ts",
           "exports": ["CommunicationWriterCommandSchema", "CommunicationWriterReplySchema"]
+        },
+        {
+          "id": "P200",
+          "path": "apps/nanocore/src/storage-operations/channels.ts",
+          "exports": ["channelsStorageBundles"]
         }
       ]
     },
@@ -2297,7 +2357,8 @@
         "apps/nanocore/src/storage/resolved-agent-setup-codecs.ts",
         "apps/nanocore/src/storage/resolved-agent-setup-native.ts",
         "apps/nanocore/src/worker-environments/**",
-        "apps/nanocore/src/workspace/**"
+        "apps/nanocore/src/workspace/**",
+        "apps/nanocore/src/storage-operations/supply.ts"
       ],
       "ports": [
         {
@@ -2353,6 +2414,11 @@
             "withWorkerContextHandoffs",
             "writeCurrentWorkerContextTrace"
           ]
+        },
+        {
+          "id": "P201",
+          "path": "apps/nanocore/src/storage-operations/supply.ts",
+          "exports": ["supplyStorageBundles"]
         }
       ]
     },
@@ -2382,7 +2448,8 @@
         "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts",
         "apps/nanocore/src/storage/scoped-notebook-sql-native.ts",
         "packages/knowledge-ui/**",
-        "packages/retrieval-kernel/**"
+        "packages/retrieval-kernel/**",
+        "apps/nanocore/src/storage-operations/knowledge.ts"
       ],
       "ports": [
         {
@@ -2419,6 +2486,11 @@
           "id": "P155",
           "path": "apps/nanocore/src/storage/scoped-notebook-sql-codecs.ts",
           "exports": ["UserNotebookStage", "UserNotebookStageSchema"]
+        },
+        {
+          "id": "P202",
+          "path": "apps/nanocore/src/storage-operations/knowledge.ts",
+          "exports": ["knowledgeStorageBundles"]
         }
       ]
     },
@@ -2435,13 +2507,19 @@
         "apps/nanocore/src/runtime/openkit-generative-mcp.ts",
         "apps/nanocore/src/runtime/openkit-generative-supply.ts",
         "apps/nanocore/src/storage/generative-portability.ts",
-        "apps/nanocore/src/storage/schema/generative-presentations.ts"
+        "apps/nanocore/src/storage/schema/generative-presentations.ts",
+        "apps/nanocore/src/storage-operations/light-apps.ts"
       ],
       "ports": [
         {
           "id": "P15",
           "path": "apps/nanocore/src/generative-kernel/commands.ts",
           "exports": ["lightAppsPort", "LightAppAction"]
+        },
+        {
+          "id": "P203",
+          "path": "apps/nanocore/src/storage-operations/light-apps.ts",
+          "exports": ["lightAppsStorageBundles"]
         }
       ]
     },
@@ -2697,7 +2775,8 @@
         "apps/nanocore/src/turn-routes.ts",
         "apps/nanocore/src/worker-mcp-routes.ts",
         "packages/core-client/**",
-        "apps/nanocore/src/storage-worker-entry.ts"
+        "apps/nanocore/src/storage-worker-entry.ts",
+        "apps/nanocore/src/storage-operations/entry.ts"
       ],
       "ports": [
         {
@@ -2741,6 +2820,11 @@
           "id": "P176",
           "path": "apps/nanocore/src/config/workspace-config-lookup.ts",
           "exports": ["findWorkspaceConfig"]
+        },
+        {
+          "id": "P204",
+          "path": "apps/nanocore/src/storage-operations/entry.ts",
+          "exports": ["entryStorageBundles"]
         }
       ]
     }

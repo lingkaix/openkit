@@ -14,7 +14,12 @@ export type CoreOwnerModuleId =
   | 'Execution'
   | 'Workspace'
   | 'Vault'
-  | 'Knowledge';
+  | 'Knowledge'
+  | 'Gateway'
+  | 'Channels'
+  | 'Supply'
+  | 'Light Apps'
+  | 'Entry';
 
 export type CoreObjectName =
   | 'Workspace'

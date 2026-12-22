@@ -8,6 +8,8 @@ v0.2.0-rc.2 requires a fresh installation; v0.2.0-rc.1 and older pilot Data Root
 
 The Workspace execution step trigger permits one write-ahead reservation transition on an open NanoHost Create intent for its original request and generation. The transition preserves the step identity and span. An ended step still rejects every update.
 
+Server Threads, Turns, product entries, observations, Calls, Usage and evidence bundles, and Channel bindings, pairing challenges, disclosures and notification delivery, are Core tables. They have no separate service database and no intent table: one Core transaction records the product change and its receipt.
+
 After the cutover, schema-changing releases append one SQL file per affected scope. Boot and restore verify the installed Core baseline hash and native journal identity before admitting the root. Each database also verifies its supported journal identities before ordinary use.
 
 ## Create SQL for one scope
