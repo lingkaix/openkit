@@ -14,7 +14,11 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { type ContentRead, writeWorkspaceContent } from '../test-support/workspace-content.js';
+import {
+  type ContentRead,
+  writeKnowledge,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let content: readonly ContentRead[];
@@ -84,7 +88,10 @@ async function contentFiles(root: string): Promise<string[]> {
 beforeAll(async () => {
   team = await seedTeam();
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  content = await writeWorkspaceContent(core, team.workspaceId, team.owner);
+  content = [
+    ...(await writeWorkspaceContent(core, team.workspaceId, team.owner)),
+    ...(await writeKnowledge(core, team.workspaceId, team.owner)),
+  ];
   await core.stop();
   core = await start(team.dataRoot);
   original = await readContent(core);

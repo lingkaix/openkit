@@ -10,7 +10,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from '../test-support/operation-inputs.js';
-import { type ContentRead, writeWorkspaceContent } from '../test-support/workspace-content.js';
+import {
+  type ContentRead,
+  writeKnowledge,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -118,14 +122,29 @@ describe('a Workspace', () => {
     // A-PRT-17, A-DOC-17: the content belongs to one Workspace, also for a caller who may read it there.
     const { owner } = team;
     const { id } = ok(await core.call('workspace.create', { name: 'Second' }, owner.session));
-    for (const { name, operation, input } of content.filter(
-      ({ operation }) => operation !== 'knowledge.notebook.list'
-    )) {
+    for (const { name, operation, input } of content) {
       const reply = await core.call(operation, { ...input, workspaceId: id }, owner.session);
       expect(reply.status, `${name}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
       expect(discloses(reply), name).toBe(false);
     }
-    const listed = await core.call('knowledge.notebook.list', { workspaceId: id }, owner.session);
-    expect(ok(listed) && discloses(listed)).toBe(false);
+  });
+
+  it('does not show its Knowledge through another Workspace, not even to a person who owns both', async () => {
+    // A-PRT-17, A-DOC-17, A-POL-23
+    const { workspaceId, owner, outsider } = team;
+    const knowledge = await writeKnowledge(core, workspaceId, owner);
+    const { id } = ok(await core.call('workspace.create', { name: 'Third' }, owner.session));
+    for (const [{ session }, own] of [
+      [owner, id],
+      [outsider, ownId],
+    ] as const)
+      for (const { name, operation, input } of knowledge) {
+        const reply = await core.call(operation, { ...input, workspaceId: own }, session);
+        for (const { marker } of knowledge) expect(reply.raw, name).not.toContain(marker);
+        // A list of pages is empty there; a source has an identity that only its own Workspace knows.
+        if (operation === 'knowledge.source.read')
+          expect(reply.status, reply.raw).toBeGreaterThanOrEqual(400);
+        else ok(reply);
+      }
   });
 });

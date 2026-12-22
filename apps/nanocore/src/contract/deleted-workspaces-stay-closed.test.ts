@@ -19,7 +19,11 @@ import {
   type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
-import { type ContentRead, writeWorkspaceContent } from '../test-support/workspace-content.js';
+import {
+  type ContentRead,
+  writeKnowledge,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
@@ -101,7 +105,10 @@ beforeAll(async () => {
   upstream = await createMcpHttpStub();
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner, member, administrator } = team;
-  const written = await writeWorkspaceContent(core, workspaceId, owner);
+  const written = [
+    ...(await writeKnowledge(core, workspaceId, owner)),
+    ...(await writeWorkspaceContent(core, workspaceId, owner)),
+  ];
   // A Knowledge source of an archived Workspace has no reader today, so this file cannot use it as a witness.
   content = written.filter(({ operation }) => operation !== 'knowledge.source.read');
   bearer = {

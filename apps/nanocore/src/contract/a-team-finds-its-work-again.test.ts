@@ -25,6 +25,7 @@ import {
   type ContentRead,
   downloadFile,
   importFile,
+  writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
@@ -99,7 +100,10 @@ describe('the ordinary work of', () => {
       await core.call('workspace.create', { name: 'Launch' }, lead.session)
     );
     await joinWorkspace(core, workspaceId, lead, guest);
-    const content: readonly ContentRead[] = await writeWorkspaceContent(core, workspaceId, lead);
+    const content: readonly ContentRead[] = [
+      ...(await writeWorkspaceContent(core, workspaceId, lead)),
+      ...(await writeKnowledge(core, workspaceId, lead)),
+    ];
     const thread = await ask(core, workspaceId, guest.session);
 
     for (const restarted of [false, true]) {

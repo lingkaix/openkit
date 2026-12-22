@@ -131,8 +131,45 @@ export async function writeLightApp(
   };
 }
 
+/** Creates one Knowledge source and one Knowledge page in a Workspace. */
+export async function writeKnowledge(
+  core: Core,
+  workspaceId: string,
+  author: Person
+): Promise<readonly ContentRead[]> {
+  const workspace = { workspaceId };
+  const call = async (operation: string, input: Readonly<Record<string, unknown>>) =>
+    ok(await core.call(operation, { ...workspace, ...input }, author.session));
+  const reads: ContentRead[] = [];
+  const read = (name: string, operation: string, input: object, marker: string) =>
+    reads.push({ name, operation, input: { ...workspace, ...input }, marker });
+
+  const source = await call('knowledge.source.register', {
+    kind: 'document',
+    title: 'Interview kestrel',
+    content: 'The interview text.',
+  });
+  read(
+    'a Knowledge source',
+    'knowledge.source.read',
+    { sourceId: source.source.id },
+    'Interview kestrel'
+  );
+
+  const notebook = await call('knowledge.notebook.list', {});
+  await call('knowledge.notebook.create', {
+    baseRevision: notebook.notebookRevision,
+    path: 'launch.md',
+    summary: 'Record the launch decision',
+    content: page('Launch', 'Page lapwing', { kind: 'workspace', workspaceId }),
+  });
+  read('a Knowledge page', 'knowledge.notebook.list', {}, 'Page lapwing');
+  return reads;
+}
+
 /**
- * Creates one piece of every kind of Workspace content through its public operation.
+ * Creates a shared Thread, a Material, a Light App record and a file through their public operations.
+ * Knowledge has its own writer, `writeKnowledge`.
  *
  * @param lightApp Whether the content includes a Light App.
  * @returns How each piece is read back, in the order of acceptance.
@@ -173,27 +210,6 @@ export async function writeWorkspaceContent(
     { materialId: material.materialId, revisionId: revision.revisionId },
     'Material ibis'
   );
-
-  const source = await call('knowledge.source.register', {
-    kind: 'document',
-    title: 'Interview kestrel',
-    content: 'The interview text.',
-  });
-  read(
-    'a Knowledge source',
-    'knowledge.source.read',
-    { sourceId: source.source.id },
-    'Interview kestrel'
-  );
-
-  const notebook = await call('knowledge.notebook.list', {});
-  await call('knowledge.notebook.create', {
-    baseRevision: notebook.notebookRevision,
-    path: 'launch.md',
-    summary: 'Record the launch decision',
-    content: page('Launch', 'Page lapwing', { kind: 'workspace', workspaceId }),
-  });
-  read('a Knowledge page', 'knowledge.notebook.list', {}, 'Page lapwing');
 
   if (lightApp) reads.push(await writeLightApp(core, workspaceId, author));
 

@@ -35,7 +35,12 @@ import {
   presentCredential,
   registerTool,
 } from '../test-support/stored-credentials.js';
-import { contentDigest, page, writeWorkspaceContent } from '../test-support/workspace-content.js';
+import {
+  contentDigest,
+  page,
+  writeKnowledge,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
 
 /** One public read, and a text by which its reply shows the record that a case wrote. */
 interface Kept {
@@ -87,7 +92,10 @@ const GROUPS: Readonly<Record<string, Write>> = {
     // Workspace and Thread records, Materials, Knowledge, files and the decision on a restriction.
     const kept: Kept[] = [];
     const keep = keeper(kept);
-    const content = await writeWorkspaceContent(core, workspaceId, owner);
+    const content = [
+      ...(await writeWorkspaceContent(core, workspaceId, owner)),
+      ...(await writeKnowledge(core, workspaceId, owner)),
+    ];
     for (const { operation, input, marker } of content) keep(operation, marker, input);
     keep('workspace.member-list', member.userId);
     // The member finds every shared Thread but the restricted one.

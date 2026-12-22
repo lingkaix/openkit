@@ -8,12 +8,14 @@ import {
   joinWorkspace,
   ok,
   openSession,
+  removeMember,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
   type ContentRead,
   importFile,
+  writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
@@ -41,8 +43,8 @@ async function crashAndRestart(core: Core): Promise<Core> {
 }
 
 /** Requires that a caller reads every piece of shared content and can add to it. */
-async function expectAccess(core: Core, caller: Caller): Promise<void> {
-  for (const { name, operation, input, marker } of content) {
+async function expectAccess(core: Core, caller: Caller, reads = content): Promise<void> {
+  for (const { name, operation, input, marker } of reads) {
     const reply = await core.call(operation, input, caller);
     expect([reply.status, reply.raw.includes(marker)], name).toEqual([200, true]);
   }
@@ -50,11 +52,16 @@ async function expectAccess(core: Core, caller: Caller): Promise<void> {
 }
 
 /** Requires that a caller reads nothing, changes nothing and learns nothing about the Workspace. */
-async function expectNoAccess(core: Core, caller: Caller, refusals: number[]): Promise<void> {
+async function expectNoAccess(
+  core: Core,
+  caller: Caller,
+  refusals: number[],
+  reads = content
+): Promise<void> {
   const { workspaceId } = team;
   const replies = [
     ...(await Promise.all(
-      content.map(async ({ name, operation, input }) => ({
+      reads.map(async ({ name, operation, input }) => ({
         name,
         reply: await core.call(operation, input, caller),
       }))
@@ -74,7 +81,7 @@ async function expectNoAccess(core: Core, caller: Caller, refusals: number[]): P
   ];
   for (const { name, reply } of replies) {
     expect(refusals, `${name}: ${reply.raw}`).toContain(reply.status);
-    for (const { marker } of content) expect(reply.raw, name).not.toContain(marker);
+    for (const { marker } of reads) expect(reply.raw, name).not.toContain(marker);
   }
   const listed = await core.call('workspace.list', {}, caller);
   expect(listed.raw).not.toContain(workspaceId);
@@ -244,5 +251,28 @@ describe('access ends with the fact that granted it', () => {
     ok(await core.call(first!.operation, first!.input, bearer));
     await new Promise((resolve) => setTimeout(resolve, expiresAt - Date.now() + 50));
     await expectNoAccess(core, bearer, [401]);
+  });
+
+  it('closes the Knowledge of the Workspace to a removed member and to the Token of that person', async () => {
+    // A-POL-23, A-POL-26, A-IDN-19
+    let core = await openDeployment();
+    const { administrator, member, owner, workspaceId } = team;
+    const knowledge = await writeKnowledge(core, workspaceId, owner);
+    const issued = {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+      ownerUserId: member.userId,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    };
+    const { token } = ok(await core.call('token.create', issued, administrator.session));
+    const callers = [member.session, { authorization: `Bearer ${token}` }];
+    for (const caller of callers) await expectAccess(core, caller, knowledge);
+    await removeMember(core, workspaceId, owner, member);
+
+    for (const restarted of [false, true]) {
+      if (restarted) core = await crashAndRestart(core);
+      for (const caller of callers) await expectNoAccess(core, caller, [401, 403], knowledge);
+      await expectAccess(core, owner.session, knowledge);
+    }
   });
 });

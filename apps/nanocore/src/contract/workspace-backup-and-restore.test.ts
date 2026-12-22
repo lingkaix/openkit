@@ -15,6 +15,7 @@ import {
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   type ContentRead,
+  writeKnowledge,
   writeLightApp,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
@@ -90,7 +91,10 @@ beforeAll(async () => {
   // The content is written by a build that takes no backup of its own.
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner, administrator } = team;
-  content = await writeWorkspaceContent(core, workspaceId, owner, false);
+  content = [
+    ...(await writeWorkspaceContent(core, workspaceId, owner, false)),
+    ...(await writeKnowledge(core, workspaceId, owner)),
+  ];
   const { threadId } = content[0]!.input as { threadId: string };
   const automation = ok(
     await core.call(

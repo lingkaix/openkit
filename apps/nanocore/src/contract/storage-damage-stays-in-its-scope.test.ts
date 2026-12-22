@@ -10,7 +10,11 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { type ContentRead, writeWorkspaceContent } from '../test-support/workspace-content.js';
+import {
+  type ContentRead,
+  writeKnowledge,
+  writeWorkspaceContent,
+} from '../test-support/workspace-content.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let otherId: string;
@@ -58,10 +62,10 @@ const FAULTS = [
 ] as const;
 
 /** Nobody reads the affected Workspace, and no reply presents it as an empty one. */
-async function expectClosed(core: Core): Promise<void> {
+async function expectClosed(core: Core, reads = content): Promise<void> {
   const { owner, administrator, workspaceId } = team;
   for (const { session } of [owner, administrator]) {
-    for (const { name, operation, input } of content) {
+    for (const { name, operation, input } of reads) {
       const reply = await core.call(operation, input, session);
       expect(reply.status, `${name}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
     }
@@ -120,6 +124,26 @@ describe('storage that is lost or unreadable', () => {
         expect((await core.call(operation, input, team.owner.session)).raw, name).toContain(marker);
     }
   );
+
+  it('closes the Knowledge of a Workspace with its damaged database, and gives it back with the original bytes', async () => {
+    // A-FLT-62, A-FLT-64, A-STO-120
+    const { workspaceId, owner } = team;
+    let core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    const { dataRoot } = core;
+    const knowledge = await writeKnowledge(core, workspaceId, owner);
+    await core.stop();
+    const paths = await databases(dataRoot, join('workspaces', workspaceId));
+    const originals = await Promise.all(paths.map((path) => readFile(path)));
+    for (const path of paths) await damage(path);
+
+    core = await startCore({ dataRoot, mode: 'server' });
+    await expectClosed(core, knowledge);
+    await core.stop();
+    for (const [index, path] of paths.entries()) await writeFile(path, originals[index]!);
+    core = await startCore({ dataRoot, mode: 'server' });
+    for (const { name, operation, input, marker } of knowledge)
+      expect((await core.call(operation, input, owner.session)).raw, name).toContain(marker);
+  });
 
   it.each(FAULTS)(
     'stops the start of the whole deployment when the Control Kernel database is %s',

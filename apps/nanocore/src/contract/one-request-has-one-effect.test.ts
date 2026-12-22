@@ -20,6 +20,8 @@ import { importFile } from '../test-support/workspace-content.js';
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
 interface Change {
   readonly name: string;
+  /** Opens what the change needs, once. */
+  readonly prepare?: () => Promise<void>;
   /** Sends the change; `text` is the content that the caller asks for. */
   readonly send: (requestId: string, text: string) => Promise<Reply>;
   readonly count: (text: string) => Promise<number>;
@@ -51,6 +53,11 @@ const CHANGES: readonly Change[] = [
   },
   {
     name: 'a message to the Assistant',
+    prepare: async () => {
+      if (conversationId) return;
+      await admitConversations(core, provider, team.administrator);
+      conversationId = ok(await call('thread.create', { name: 'Conversation' })).id;
+    },
     send: (requestId, text) =>
       call(
         'conversation.submit',
@@ -118,8 +125,6 @@ beforeAll(async () => {
   provider = await startModelProvider(() => ({ text: 'Noted.' }));
   await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  await admitConversations(core, provider, team.administrator);
-  conversationId = ok(await call('thread.create', { name: 'Conversation' })).id;
   appId = ok(
     await call('kernel.apps.create', {
       format: 'openkit.light-app',
@@ -147,8 +152,9 @@ afterAll(async () => {
 describe('one request identity has one effect', () => {
   it.each(CHANGES)(
     'creates $name once when the same request arrives twice at the same time',
-    async ({ name, send, count }) => {
+    async ({ name, prepare, send, count }) => {
       // A-FLT-60, A-PRT-107
+      await prepare?.();
       const requestId = randomUUID();
       const text = `Concurrent ${name}`;
       const replies = await Promise.all([send(requestId, text), send(requestId, text)]);
@@ -166,8 +172,9 @@ describe('one request identity has one effect', () => {
 
   it.each(CHANGES)(
     'refuses a different content for $name under a used request identity',
-    async ({ name, send, count }) => {
+    async ({ name, prepare, send, count }) => {
       // A-FLT-60: the identity stays bound to the content that was accepted first.
+      await prepare?.();
       const requestId = randomUUID();
       const accepted = ok(await send(requestId, `Original ${name}`));
       const reused = await send(requestId, `Changed ${name}`);
@@ -177,21 +184,20 @@ describe('one request identity has one effect', () => {
     }
   );
 
-  it('answers a repeated request with the original result after a crash', async () => {
-    // A-FLT-57, A-FLT-60
-    const sent = [];
-    for (const change of CHANGES) {
+  it.each(CHANGES)(
+    'answers a repeated request for $name with the original result after a crash',
+    async ({ name, prepare, send, count }) => {
+      // A-FLT-57, A-FLT-60
+      await prepare?.();
       const requestId = randomUUID();
-      const text = `Repeated ${change.name}`;
-      sent.push({ change, requestId, text, body: ok(await change.send(requestId, text)) });
+      const text = `Repeated ${name}`;
+      const body = ok(await send(requestId, text));
+      const inferences = provider.requests.length;
+      await core.kill();
+      core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+      expect(ok(await send(requestId, text))).toEqual(body);
+      expect(await count(text)).toBe(1);
+      expect(provider.requests).toHaveLength(inferences);
     }
-    const inferences = provider.requests.length;
-    await core.kill();
-    core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    for (const { change, requestId, text, body } of sent) {
-      expect(ok(await change.send(requestId, text)), change.name).toEqual(body);
-      expect(await change.count(text), change.name).toBe(1);
-    }
-    expect(provider.requests).toHaveLength(inferences);
-  }, 60_000);
+  );
 });

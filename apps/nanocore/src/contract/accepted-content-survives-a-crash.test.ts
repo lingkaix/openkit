@@ -15,10 +15,12 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
+  type ContentRead,
   contentDigest,
   downloadFile,
   importFile,
   page,
+  writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
@@ -29,9 +31,6 @@ beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider(() => ({ text: 'The answer is petrel.' }));
   await useModelProvider(team.dataRoot, provider);
-  const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  await admitConversations(core, provider, team.administrator);
-  await core.stop();
 });
 
 afterAll(async () => {
@@ -43,82 +42,84 @@ async function openDeployment(): Promise<Core> {
   return startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 }
 
-describe('accepted content after a crash', () => {
-  it('keeps every kind of content with the same identity and text when the process dies right after acceptance', async () => {
-    // A-FLT-57, A-FLT-93, A-STO-11, A-STO-12, A-STO-61
-    let core = await openDeployment();
-    const { workspaceId, owner, member } = team;
-    const content = await writeWorkspaceContent(core, workspaceId, owner);
-    ok(
-      await core.call(
-        'memory.create',
-        {
-          baseRevision: null,
-          pageId: 'reading-style',
-          summary: 'Remember my reading style',
-          content: page('Reading style', 'Memory wagtail', { kind: 'user', userId: owner.userId }),
-        },
-        owner.session
-      )
-    );
-    const thread = ok(
-      await core.call('thread.create', { workspaceId, name: 'Question' }, owner.session)
-    );
-    const submitted = ok(
-      await core.call(
-        'conversation.submit',
-        {
-          workspaceId,
-          threadId: thread.id,
-          input: 'Which bird is it?',
-          targetRef: 'internal-role:assistant',
-        },
-        owner.session
-      )
-    );
-    const reads = [
-      ...content,
-      {
-        name: 'a Memory page',
-        operation: 'memory.read',
-        input: { pageId: 'reading-style' },
-        marker: 'Memory wagtail',
-      },
-      {
-        name: 'a question and its answer',
-        operation: 'turn.read',
-        input: { workspaceId, threadId: thread.id, turnId: submitted.turn.id },
-        marker: 'petrel',
-      },
-      {
-        name: 'the members',
-        operation: 'workspace.member-list',
-        input: { workspaceId },
-        marker: member.userId,
-      },
-    ];
-    const read = async () => {
-      const replies: Record<string, unknown> = {};
-      for (const { name, operation, input, marker } of reads) {
-        const reply = await core.call(operation, input, owner.session);
-        expect([reply.status, reply.raw.includes(marker)], name).toEqual([200, true]);
-        replies[name] = reply.body;
-      }
-      return replies;
-    };
-    const before = await read();
-    await core.kill();
-    core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+/** Reads every piece, ends the process at once, and requires the same answers from the next start. */
+async function expectKept(core: Core, reads: readonly ContentRead[]): Promise<Core> {
+  const { session } = team.owner;
+  const read = async (from: Core) => {
+    const replies: Record<string, unknown> = {};
+    for (const { name, operation, input, marker } of reads) {
+      const reply = await from.call(operation, input, session);
+      expect([reply.status, reply.raw.includes(marker)], name).toEqual([200, true]);
+      replies[name] = reply.body;
+    }
+    return replies;
+  };
+  const before = await read(core);
+  await core.kill();
+  const next = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+  expect(await read(next)).toEqual(before);
+  return next;
+}
 
-    expect(await read()).toEqual(before);
+describe('accepted content after a crash', () => {
+  it('keeps the same identity and text when the process dies right after acceptance', async () => {
+    // A-FLT-57, A-FLT-93, A-STO-11, A-STO-12, A-STO-61
+    const { workspaceId, owner, member } = team;
+    const core = await openDeployment();
+    const content = await writeWorkspaceContent(core, workspaceId, owner);
+    const members = {
+      name: 'the members',
+      operation: 'workspace.member-list',
+      input: { workspaceId },
+      marker: member.userId,
+    };
+    const next = await expectKept(core, [...content, members]);
     const { artifactId } = content.at(-1)!.input as { artifactId: string };
-    const file = await downloadFile(
-      core,
-      { workspaceId, artifactId, artifactVersion: 1 },
-      owner.session
-    );
+    const version = { workspaceId, artifactId, artifactVersion: 1 };
+    const file = await downloadFile(next, version, owner.session);
     expect([file.status, file.raw.endsWith('\n\nBytes osprey')]).toEqual([200, true]);
-  }, 90_000);
+  });
+
+  it('keeps Knowledge and Memory', async () => {
+    // A-FLT-57, A-FLT-93, A-STO-12, A-STO-61
+    const { workspaceId, owner } = team;
+    const core = await openDeployment();
+    const knowledge = await writeKnowledge(core, workspaceId, owner);
+    const memory = {
+      baseRevision: null,
+      pageId: 'reading-style',
+      summary: 'Remember my reading style',
+      content: page('Reading style', 'Memory wagtail', { kind: 'user', userId: owner.userId }),
+    };
+    ok(await core.call('memory.create', memory, owner.session));
+    const input = { pageId: memory.pageId };
+    await expectKept(core, [
+      ...knowledge,
+      { name: 'a Memory page', operation: 'memory.read', input, marker: 'Memory wagtail' },
+    ]);
+  });
+
+  it('keeps a question to the Assistant and its answer', async () => {
+    // A-FLT-57, A-FLT-93, A-STO-12
+    const { workspaceId, owner, administrator } = team;
+    const core = await openDeployment();
+    await admitConversations(core, provider, administrator);
+    const place = { workspaceId, name: 'Question' };
+    const { id: threadId } = ok(await core.call('thread.create', place, owner.session));
+    const targetRef = 'internal-role:assistant';
+    const question = { workspaceId, threadId, input: 'Which bird is it?', targetRef };
+    const { turn } = ok(await core.call('conversation.submit', question, owner.session));
+    const input = { workspaceId, threadId, turnId: turn.id };
+    await expectKept(core, [
+      { name: 'the answer', operation: 'turn.read', input, marker: 'petrel' },
+      {
+        name: 'the question',
+        operation: 'turn.read',
+        input,
+        marker: 'Which bird is it?',
+      },
+    ]);
+  });
 
   it('keeps everything that it acknowledged when the process dies under concurrent work', async () => {
     // A-FLT-57, A-FLT-58, A-FLT-93, A-STO-12: an acknowledgement follows the durable commit that covers it.
