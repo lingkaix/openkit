@@ -116,12 +116,25 @@ export class WorkerTurn {
     return this.#send('final-status', 'final_status', data, lineage);
   }
 
+  /** The credential with which this Worker calls tools, as the agent could write it into a file. */
+  get capabilityToken(): string {
+    return this.#credentials.capability;
+  }
+
   /** Calls one tool of OpenKit, as the agent inside the Sandbox does. */
   tool(server: string, name: string, input: Json) {
-    const params = { name, arguments: input };
+    return this.#mcp(server, 'tools/call', { name, arguments: input });
+  }
+
+  /** Lists the tools that OpenKit offers to this Worker. */
+  tools(server: string) {
+    return this.#mcp(server, 'tools/list', {});
+  }
+
+  #mcp(server: string, method: string, params: Json) {
     return this.#post(
       `/capabilities/mcp/${server}`,
-      { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params },
+      { jsonrpc: '2.0', id: randomUUID(), method, params },
       {
         accept: 'application/json, text/event-stream',
         authorization: `Bearer ${this.#credentials.capability}`,

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
@@ -15,9 +16,11 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { removePrivateTree } from '@openkit/storage';
 import {
   WorkerTranscriptEventRecordSchema,
   WorkerTranscriptItemRecordSchema,
+  workerSessionInputPaths,
 } from '@openkit/worker-protocol';
 import type { AgentManifest } from '../agents/manifest.js';
 import { selectAgent } from '../agents/selector.js';
@@ -66,6 +69,7 @@ import {
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
 import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
+import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import { workerInputId } from './turn-command-operations.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
@@ -89,6 +93,7 @@ import {
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
+import type { WorkerToolPorts } from './worker-tools.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -126,6 +131,10 @@ interface ActiveWorkerRun {
   readonly snapshotId: string;
   readonly sandboxBindingRef: string;
   readonly sandboxRuntimeId: string;
+  readonly launchId: string;
+  readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
+  /** The credentials that this process gave to the Worker. */
+  readonly secrets: readonly string[];
   interruptSent: boolean;
   interruptedByStop: boolean;
   readonly done: Promise<void>;
@@ -140,6 +149,8 @@ export interface WorkerTurnRunner {
     readonly turnId: string;
     readonly queueEntryId: string;
   }): Promise<void>;
+  /** Copies one file that a running Worker finished, or answers null when it does not exist. */
+  readonly captureFile: WorkerToolPorts['captureFile'];
   steer(input: {
     readonly turnId: string;
     readonly input: string;
@@ -268,11 +279,18 @@ function buildWorkerEnvironmentPackage(input: {
       root: workingDirectory,
       inputs: [],
       generatedFiles: [],
-      outputs: [],
+      outputs: [
+        {
+          id: 'turn-output-root',
+          path: `${workerSessionInputPaths(launchId).root}/outputs`,
+          registerAsArtifacts: true,
+          retention: 'sync-on-turn-end',
+        },
+      ],
     },
     supply: {
       skills: [],
-      mcpServers: [],
+      mcpServers: [createOpenkitWorkMcpSupply()],
       services: [],
     },
     control: {
@@ -314,8 +332,8 @@ function buildWorkerEnvironmentPackage(input: {
     },
     capabilities: {
       protocol: 'openkit-worker-capability-v1',
-      mode: 'disabled',
-      routes: [],
+      mode: 'enabled',
+      routes: ['mcp.list-servers', 'mcp.list-tools', 'mcp.call-tool'],
     },
     credentials: { declarations: [] },
     vault: { references: [], grants: [] },
@@ -1477,6 +1495,13 @@ export function createWorkerTurnRunner(deps: {
         snapshotId: packageSnapshotId,
         sandboxBindingRef,
         sandboxRuntimeId: incarnationId,
+        launchId,
+        identity,
+        secrets: [
+          registration.token,
+          registration.workerCapabilityToken,
+          registration.workerInferenceToken,
+        ],
         interruptSent: false,
         interruptedByStop: interruptRequested.has(turnId),
         done: runDone.promise,
@@ -2100,6 +2125,54 @@ export function createWorkerTurnRunner(deps: {
   return {
     turnExecution,
     beginAutomationTurn,
+
+    async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
+      const run = activeRuns.get(turnId);
+      if (!run || broker.readFinalStatus(run.snapshotId) !== null)
+        throw new OperationError('turn_not_active', 'The Turn does not run any more.', 409);
+      const { identity, attemptId, launchId, sandboxRuntimeId: sandboxId } = run;
+      const place = { slot: 'session-runtime', relativePath };
+      const result = await executeTurnTransferObject(hosts.objectExchange, 'file.export', {
+        identity,
+        attemptId,
+        // Each attempt is a copy of its own, because the file can have changed since the last one.
+        requestId: createNanoHostEffectRequest(identity, attemptId, 'file.export', {
+          ...place,
+          submission: requestId,
+          copy: randomUUID(),
+        }).requestId,
+        carriage: {
+          ...place,
+          sandboxId,
+          presence: 'optional',
+          purpose: 'artifact-submission',
+          submissionRequestId: requestId,
+          maxByteLength,
+          turnId,
+          launchId,
+          packageSnapshotId: identity.packageSnapshotId,
+          leaseId: attemptId,
+          backendSessionId: identity.backendSessionId,
+        },
+        signal: AbortSignal.any([signal, shutdown]),
+      });
+      const { state, stagingPath, byteLength, sha256 } = result;
+      if (state === 'absent') return null;
+      if (
+        typeof stagingPath !== 'string' ||
+        typeof byteLength !== 'number' ||
+        typeof sha256 !== 'string'
+      )
+        throw new Error('The copy of a Worker file has no identity.');
+      return {
+        path: stagingPath,
+        byteLength,
+        contentDigest: sha256,
+        secrets: run.secrets,
+        // The Host transfer made this private directory for one file.
+        remove: () => removePrivateTree(dirname(stagingPath)),
+      };
+    },
 
     async steer(input) {
       const active = activeRuns.get(input.turnId);

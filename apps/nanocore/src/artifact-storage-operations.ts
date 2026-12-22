@@ -357,6 +357,8 @@ export interface FirstArtifactVersion {
   /** Who produced it. For a Turn's output this is the actor of that Turn. */
   readonly producer: ActorRef;
   readonly payloadPath?: string | undefined;
+  /** What the producing request asked for, when a repeat of it has to be recognized. */
+  readonly inputHash?: string | undefined;
 }
 
 /**
@@ -394,7 +396,9 @@ export function createArtifact(
   acceptArtifactVersion(artifactStore(tx, request), {
     record: { artifact, version: { actor: input.producer, ...lineage } },
     commandKey: `artifact:${artifact.id}:1:${origin.requestId}`,
-    inputHash: sha256CanonicalJson({ artifactId: artifact.id, contentDigest: input.contentDigest }),
+    inputHash:
+      input.inputHash ??
+      sha256CanonicalJson({ artifactId: artifact.id, contentDigest: input.contentDigest }),
     referenceId: lineage.turnId ? artifactReferenceItemId(artifact.id, lineage.turnId) : null,
     payloadPath: input.payloadPath,
   });

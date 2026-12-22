@@ -246,6 +246,8 @@ export interface CreateGateInput {
         readonly description: string;
       }
     | undefined;
+  /** Why the questions are asked. Without it, lists show the first question. */
+  readonly prompt?: string | undefined;
   readonly questions?: readonly unknown[] | undefined;
   readonly governedIntent?: Readonly<Record<string, unknown>> | undefined;
   readonly now?: string | undefined;
@@ -1433,6 +1435,9 @@ export function gateCreationEffects(
   ];
 }
 
+/** How many requests of one Thread may wait for a person at the same time (`A-PRT-63`). */
+const OPEN_REQUESTS_PER_THREAD = 16;
+
 /**
  * Raises a request in the transaction of its cause: the Gate, its Item and, when it blocks, the Turn
  * that waits. The operation that calls it declares `gateCreationEffects`.
@@ -1469,6 +1474,16 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
       stage: 'execute',
     });
   }
+  const open = ctx.readTx.get<{ readonly count: number }>(
+    `SELECT count(*) AS count FROM pending_requests WHERE thread_id = ? AND state = 'pending'`,
+    input.threadId
+  );
+  if ((open?.count ?? 0) >= OPEN_REQUESTS_PER_THREAD)
+    throw new StorageOperationRefusalError('request_limit_reached', {
+      owner: 'History',
+      check: 'thread-open-requests',
+      stage: 'execute',
+    });
   const expiresAt = resolveClampedExpiresAt(now, input.expiresAt, turn.record_json);
   const responsibleMembershipRevision = readActiveWorkspaceMemberRevision(
     ctx.readTx,
@@ -1568,7 +1583,7 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
             type: 'user-input-request',
             responsibleUserId: input.responsibleUserId,
             userInputRequestId: input.requestId,
-            prompt: promptOfQuestions(input.questions),
+            prompt: input.prompt ?? promptOfQuestions(input.questions),
             questions: input.questions ?? [],
           }
     );

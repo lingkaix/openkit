@@ -1,44 +1,92 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type PolicyPermissionV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import type { z } from 'zod';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 
-/**
- * Lets the Assistant answer in conversations, as an administrator does with the shipped defaults.
- *
- * It arranges the stored result on a stopped Core. A case about the administrator's own steps uses
- * the public operations instead.
- */
-export async function arrangeConversationPolicy(
+const personOf = (id: string) => ({ kind: 'human' as const, id });
+
+/** Lets the Assistant answer in conversations, as an administrator does with the shipped defaults. */
+export function arrangeConversationPolicy(
   dataRoot: string,
   administratorId: string
 ): Promise<void> {
-  const person = { kind: 'human' as const, id: administratorId };
   const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+  return arrangePolicy(
+    dataRoot,
+    administratorId,
+    ['owner-direct', 'workspace-members'].map((id) => ({
+      id: `context-preset.${id}`,
+      effect: 'allow',
+      scope: {
+        subjects: [personOf(administratorId)],
+        actions: ['workspace.configure'],
+        resources: [
+          { kind: 'container', container: { owner: server.owner, kind: 'context-preset', id } },
+        ],
+      },
+      lifetime: { anchor: server },
+    }))
+  );
+}
+
+/** Restricts one Tool for the work of one person in one Workspace. */
+export function arrangeToolRestriction(
+  dataRoot: string,
+  administratorId: string,
+  restriction: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly serverId: string;
+    readonly toolName: string;
+    readonly effect: 'prohibit' | 'require_approval';
+  }
+): Promise<void> {
+  const { workspaceId, userId, serverId, toolName, effect } = restriction;
+  const anchor = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
+  return arrangePolicy(dataRoot, administratorId, [
+    {
+      id: 'restricted-tool',
+      effect,
+      scope: {
+        subjects: [personOf(userId)],
+        actions: ['tool.use'],
+        resources: [{ kind: 'mcp-tool', workspaceId, serverId, toolName }],
+      },
+      lifetime: { anchor },
+    },
+  ]);
+}
+
+type Permission = z.infer<typeof PolicyPermissionV1Schema>;
+
+/**
+ * Stores permissions that an administrator has written, on a stopped Core.
+ *
+ * A case about the administrator's own steps uses the public operations instead.
+ */
+async function arrangePolicy(
+  dataRoot: string,
+  administratorId: string,
+  permissions: readonly Pick<Permission, 'id' | 'effect' | 'scope' | 'lifetime'>[]
+): Promise<void> {
+  const person = personOf(administratorId);
   const document = {
     schemaVersion: 1 as const,
-    statements: ['owner-direct', 'workspace-members'].map((id) => ({
-      id: `context-preset.${id}`,
+    statements: permissions.map((permission) => ({
+      ...permission,
       kind: 'permission' as const,
       state: 'active' as const,
-      effect: 'allow' as const,
       grant: { kind: 'ordinary' as const },
       author: person,
       authority: { kind: 'human' as const, userId: administratorId },
       authoredAt: '2026-12-22T00:00:00.000Z',
-      scope: {
-        subjects: [person],
-        actions: ['workspace.configure' as const],
-        resources: [
-          {
-            kind: 'container' as const,
-            container: { owner: server.owner, kind: 'context-preset' as const, id },
-          },
-        ],
-      },
-      lifetime: { anchor: server },
     })),
   };
   const path = join(dataRoot, 'config', 'server.jsonc');

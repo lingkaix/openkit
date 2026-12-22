@@ -28,6 +28,7 @@ import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
+import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import { automationStorageOps } from '../storage/automation-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -198,12 +199,13 @@ export function createExecutionModule(
   });
 
   let turnRunnerRef: WorkerTurnRunner | null = null;
+  const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
+    findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);
   const workerHarnessBroker = createWorkerHarnessBroker({
     dataRoot,
     gateway,
     runtimeConfig,
-    readWorkerAdmission: (scope) =>
-      findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown),
+    readWorkerAdmission,
     isLingeringSandboxBinding: async (sandboxBindingRef, integrationBindingRef) => {
       const open = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
       return open.some(
@@ -227,6 +229,11 @@ export function createExecutionModule(
     shutdown,
   });
   turnRunnerRef = turnRunner;
+  const workerTools = createWorkerTools(services, {
+    gateway: workerHarnessBroker.gateway,
+    readWorkerAdmission,
+    captureFile: turnRunner.captureFile,
+  });
 
   const resolveAutomationSelection = async (
     occurrence: Parameters<Parameters<typeof runAutomationScanOnce>[0]['resolveSelection']>[0]
@@ -383,6 +390,7 @@ export function createExecutionModule(
     steerWorkerTurn: turnRunner.steer,
     selfAuthenticatedRoutes: (app) => {
       workerHarnessBroker.mountRoutes(app);
+      workerTools.mountRoutes(app);
     },
     operations: {
       ...createAutomationOperationImplementations({

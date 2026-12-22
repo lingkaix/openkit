@@ -69,6 +69,14 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Pending request has not reached its expiry deadline yet.',
   },
+  request_limit_reached: {
+    status: 409,
+    message: 'Too many requests of this Thread already wait for a person. Nothing was recorded.',
+  },
+  turn_not_active: {
+    status: 409,
+    message: 'The Turn does not run any more. Nothing was recorded.',
+  },
   pending_request_parent_invalid: {
     status: 409,
     message: 'Pending request parent state is not active.',

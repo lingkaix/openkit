@@ -1626,21 +1626,6 @@ export function validateWorkerArtifactPath(
     );
 }
 
-/** One bounded live capture through the already configured backend, never model-selected lineage. */
-export type WorkerArtifactCapture = (input: {
-  /** Existing admitted owner, borrowed only for this operation. */
-  readonly workspaceDb: WorkspaceDb;
-  readonly packageSnapshotId: string;
-  readonly requestId: string;
-  readonly path: string;
-  readonly maxByteLength: number;
-  readonly signal?: AbortSignal;
-}) => Promise<
-  CapturedWorkerFile & {
-    readonly credentialCheckValues: import('./worker-credential-guard.js').WorkerCredentialCheckValues;
-  }
->;
-
 /**
  * Creates one redacted fail-closed Artifact collection error.
  *
