@@ -1276,6 +1276,32 @@ const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   requestId: RequestIdSchema,
 });
 
+/**
+ * What Audit proves about an earlier workspace.update with this request ID. `unconfirmed`: it
+ * committed, and nothing proves that its file work completed (or the records disagree).
+ */
+function earlierWorkspaceUpdate(
+  tx: StorageReadTx,
+  workspaceId: string,
+  requestId: string
+): 'none' | 'unconfirmed' | 'completed' {
+  const actions = tx
+    .all<{ readonly action: string }>(
+      `SELECT DISTINCT action
+       FROM audit_events
+       WHERE workspace_id = ?
+         AND action IN ('workspace.update', 'workspace.update.completed')
+         AND request_id = ?
+         AND resource = ?`,
+      workspaceId,
+      requestId,
+      `workspace:${workspaceId}`
+    )
+    .map(({ action }) => action);
+  if (actions.length === 0) return 'none';
+  return actions.length === 2 ? 'completed' : 'unconfirmed';
+}
+
 const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('registry'), workspaceId: WorkspaceIdSchema }),
   z.strictObject({ kind: z.literal('personal-workspace'), userId: UserIdSchema }),
@@ -4201,23 +4227,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           row,
           () => JSON.parse(row.record_json) as Record<string, unknown>
         );
-        let configSyncCompleted = input.update.name === undefined;
-        if (!configSyncCompleted) {
-          const confirmed = tx.get<{ readonly ok: number }>(
-            `SELECT 1 AS ok
-             FROM audit_events
-             WHERE workspace_id = ?
-               AND action = 'workspace.update.completed'
-               AND request_id = ?
-               AND resource = ?
-               AND outcome = 'succeeded'
-             LIMIT 1`,
-            row.id,
-            input.update.requestId,
-            `workspace:${row.id}`
-          );
-          configSyncCompleted = confirmed !== undefined;
-        }
+        const configSyncCompleted =
+          earlierWorkspaceUpdate(tx, row.id, input.update.requestId) === 'completed';
         let baseConfigDigest: string | null = null;
         if (input.update.name !== undefined && !configSyncCompleted && input.update.dataRoot) {
           const configPath = resolveDataRootPath(
@@ -4265,29 +4276,36 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         input: {
           readonly caller: StorageCaller;
           readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
-        }
-      ) => authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller),
+        },
+        receipt
+      ) => {
+        const decision = authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller);
+        // The live receipt commits before the file work, so it does not prove completion. The table
+        // asks this before it compares the input: an unknown outcome is recovery_required even for a
+        // changed input (A-PRT-106). With no receipt, checkPriorEffectOnMiss has decided already.
+        if (!decision.allowed || receipt === null) return decision;
+        return earlierWorkspaceUpdate(ctx.tx, input.update.workspaceId, input.update.requestId) ===
+          'completed'
+          ? decision
+          : { allowed: false as const, refusal: 'recovery_required' as const };
+      },
+      // Audit keeps the identity of every committed update, and the file work starts only after that
+      // commit. So no Audit means no effect, and a resend that runs as new undoes nothing of its own.
+      // Audit does not keep the input, so a completed update with no live receipt spends the key
+      // (A-PRT-103), whether its expired receipt is kept or removed (A-PRT-109).
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> },
         expired: StoredIdempotencyReceipt | null
-      ) => {
-        const priorAudit = tx.get<{ readonly ok: number }>(
-          `SELECT 1 AS ok
-           FROM audit_events
-           WHERE workspace_id = ?
-             AND action = 'workspace.update'
-             AND request_id = ?
-             AND resource = ?
-           LIMIT 1`,
-          input.update.workspaceId,
-          input.update.requestId,
-          `workspace:${input.update.workspaceId}`
-        );
-        if (priorAudit) {
-          throw refusal('recovery_required', 'workspace-update-prior', 'receipt');
+      ): EarlierRequest => {
+        switch (earlierWorkspaceUpdate(tx, input.update.workspaceId, input.update.requestId)) {
+          case 'none':
+            return onlyReceiptTells(expired);
+          case 'unconfirmed':
+            return 'unknown';
+          case 'completed':
+            return 'key-used';
         }
-        return onlyReceiptTells(expired);
       },
     },
     handler: (
@@ -4371,6 +4389,24 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           summary: 'Workspace metadata updated.',
         })
       );
+      // Without a name there is no file work, so this commit completes the update.
+      if (input.update.name === undefined) {
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: input.update.workspaceId,
+            action: 'workspace.update.completed',
+            category: 'command',
+            actor: { kind: 'user', id: input.caller.userId },
+            requestId: input.update.requestId,
+            outcome: 'succeeded',
+            resource: `workspace:${input.update.workspaceId}`,
+            resourceRevision: row.revision + 1,
+            severity: 'info',
+            summary: 'Workspace update completed.',
+          })
+        );
+      }
     },
   },
 

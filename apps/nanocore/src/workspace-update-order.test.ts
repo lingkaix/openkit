@@ -152,6 +152,38 @@ async function setupWorkspaceFixture() {
   };
 }
 
+/** Ends the receipt of a request as if it was written eight days ago (A-PRT-109): kept or removed. */
+async function endReceipt(
+  wsRoot: string,
+  workspaceId: string,
+  requestId: string,
+  cut: 'kept' | 'removed'
+): Promise<void> {
+  await shutdownAllCoreStorageClients();
+  const key = storageIdempotencyKey('workspace.update', requestId, { workspaceId });
+  const sqlite = new Database(workspaceGenerationPath(wsRoot, workspaceId, 1));
+  try {
+    const createdMs = Date.now() - 8 * DAY_MS;
+    const { changes } =
+      cut === 'kept'
+        ? sqlite
+            .prepare(
+              'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?'
+            )
+            .run(
+              new Date(createdMs).toISOString(),
+              new Date(createdMs + 7 * DAY_MS).toISOString(),
+              key
+            )
+        : sqlite.prepare('DELETE FROM idempotency_requests WHERE request_key = ?').run(key);
+    expect(changes).toBe(1);
+  } finally {
+    sqlite.close();
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 afterEach(async () => {
   vi.restoreAllMocks();
   await shutdownAllCoreStorageClients();
@@ -212,7 +244,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     }
   });
 
-  it('never writes workspace.jsonc before SQLite commits, refuses uncertain completion on replay, and refuses expired or pruned receipts', async () => {
+  it('refuses an update with unproved file work as recovery_required, for any input and with or without its receipt', async () => {
     const {
       dataRoot,
       admin,
@@ -221,12 +253,11 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       configPath,
       originalConfigText,
       originalDigest,
-      runtimeConfig,
       runUpdate,
       readName,
     } = await setupWorkspaceFixture();
 
-    // 1. Failing recordUpdate before SQLite commit leaves workspace.jsonc completely untouched.
+    // 1. An update that fails before SQLite commits leaves workspace.jsonc untouched.
     await expect(
       runUpdate({
         workspaceId: ws.id,
@@ -237,8 +268,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
     expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
 
-    // 2. Simulate crash AFTER SQLite commits req1 ("First name") and BEFORE workspace.jsonc sync/confirm:
-    //    call recordUpdate directly without syncing workspace.jsonc or confirming completion.
+    // 2. Core stops after SQLite commits req1 and before the file work: commit without file work.
     const req1 = randomUUID();
     const target = await workspaceTarget(dataRoot, ws.id, { access: 'write' });
     const firstWrite = await getCoreStorageClient(dataRoot).write(
@@ -258,68 +288,80 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
     expect(firstWrite.value.configSyncCompleted).toBe(false);
     expect(firstWrite.value.baseConfigDigest).toBe(originalDigest);
-    // Single owner: workspace.jsonc still decides the visible name ("Original Name").
     expect(await readName()).toBe('Original Name');
 
-    // 3. Retrying unconfirmed req1 refuses 409 recovery_required with ZERO file writes.
-    await expect(
-      runUpdate({ workspaceId: ws.id, requestId: req1, name: 'First name' })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    // 3. A later rename completes.
+    const req2 = randomUUID();
+    expect(
+      (await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })).name
+    ).toBe('Later name');
+    const laterText = readFileSync(configPath, 'utf8');
+
+    // 4. req1, the same or changed (A-PRT-106), with its receipt live, kept after expiry, or removed.
+    for (const cut of ['live', 'kept', 'removed'] as const) {
+      if (cut !== 'live') await endReceipt(wsRoot, ws.id, req1, cut);
+      for (const name of ['First name', 'Changed name']) {
+        await expect(
+          runUpdate({ workspaceId: ws.id, requestId: req1, name }),
+          `${cut} ${name}`
+        ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+      }
+      expect(readFileSync(configPath, 'utf8')).toBe(laterText);
+      expect(await readName()).toBe('Later name');
+    }
+  });
+
+  it.each(['kept', 'removed'] as const)(
+    'refuses a completed rename sent again after its receipt ended (%s) and keeps the later name',
+    async (cut) => {
+      const { ws, wsRoot, configPath, runUpdate, readName } = await setupWorkspaceFixture();
+      const req1 = randomUUID();
+      const req2 = randomUUID();
+      expect(
+        (await runUpdate({ workspaceId: ws.id, requestId: req1, name: 'First name' })).name
+      ).toBe('First name');
+      expect(
+        (await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })).name
+      ).toBe('Later name');
+      const laterText = readFileSync(configPath, 'utf8');
+
+      // Live receipt: the same request answers with the current Workspace; a changed one conflicts.
+      expect(
+        (await runUpdate({ workspaceId: ws.id, requestId: req1, name: 'First name' })).name
+      ).toBe('Later name');
+      await expect(
+        runUpdate({ workspaceId: ws.id, requestId: req1, name: 'Changed name' })
+      ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+      // Ended receipt: Audit proves completion, not the input, so the key is used (A-PRT-103, A-PRT-109).
+      await endReceipt(wsRoot, ws.id, req1, cut);
+      for (const name of ['First name', 'Changed name']) {
+        await expect(
+          runUpdate({ workspaceId: ws.id, requestId: req1, name }),
+          name
+        ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+      }
+      expect(readFileSync(configPath, 'utf8')).toBe(laterText);
+      expect(await readName()).toBe('Later name');
+    }
+  );
+
+  it('completes an update without a name in its commit', async () => {
+    const { ws, wsRoot, configPath, originalConfigText, runUpdate } = await setupWorkspaceFixture();
+    const req = randomUUID();
+    await runUpdate({ workspaceId: ws.id, requestId: req, kind: 'research' });
     expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
 
-    // 4. Subsequent fresh rename req2 -> "Later name" succeeds and syncs workspace.jsonc + runtimeConfig.
-    const req2 = randomUUID();
-    const laterRes = await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' });
-    expect(laterRes.name).toBe('Later name');
-    expect(JSON.parse(readFileSync(configPath, 'utf8')).workspace.name).toBe('Later name');
-    expect(
-      runtimeConfig.current().workspaceConfigs.find((e) => e.workspaceId === ws.id)?.config
-        .workspace.name
-    ).toBe('Later name');
-
-    // 5. Replaying completed req2 returns 200 with "Later name" and zero file writes.
-    const replayReq2 = await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' });
-    expect(replayReq2.name).toBe('Later name');
-    expect(JSON.parse(readFileSync(configPath, 'utf8')).workspace.name).toBe('Later name');
-
-    // 6. Day-8 expired receipt on req2 refuses 409 recovery_required and keeps "Later name".
-    await shutdownAllCoreStorageClients();
-    const wsDbPath = workspaceGenerationPath(wsRoot, ws.id, 1);
-    const req2Key = storageIdempotencyKey('workspace.update', req2, { workspaceId: ws.id });
-    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
-    {
-      const wsSqlite = new Database(wsDbPath);
-      try {
-        wsSqlite
-          .prepare('UPDATE idempotency_requests SET expires_at = ? WHERE request_key = ?')
-          .run(eightDaysAgo, req2Key);
-      } finally {
-        wsSqlite.close();
-      }
-    }
+    // A changed input conflicts: no file work can be unproved here.
     await expect(
-      runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    expect(JSON.parse(readFileSync(configPath, 'utf8')).workspace.name).toBe('Later name');
+      runUpdate({ workspaceId: ws.id, requestId: req, kind: 'code' })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    await runUpdate({ workspaceId: ws.id, requestId: req, kind: 'research' });
 
-    // 7. Manually deleting ONLY req2's expired receipt row STILL refuses 409 recovery_required via durable audit_events.
-    await shutdownAllCoreStorageClients();
-    {
-      const wsSqlite = new Database(wsDbPath);
-      try {
-        const deleted = wsSqlite
-          .prepare('DELETE FROM idempotency_requests WHERE request_key = ?')
-          .run(req2Key);
-        expect(deleted.changes).toBe(1);
-      } finally {
-        wsSqlite.close();
-      }
-    }
+    await endReceipt(wsRoot, ws.id, req, 'removed');
     await expect(
-      runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    expect(JSON.parse(readFileSync(configPath, 'utf8')).workspace.name).toBe('Later name');
-    expect(await readName()).toBe('Later name');
+      runUpdate({ workspaceId: ws.id, requestId: req, kind: 'research' })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
   });
 
   it('B1: excludes configuration publication from withWorkspaceFreeze in both directions', async () => {
