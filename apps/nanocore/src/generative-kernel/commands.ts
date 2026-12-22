@@ -15,6 +15,7 @@ import { appInventoryOperations, kernelOperations, type Sender } from './app-ope
 
 import { withSnapshot } from './schema-update.js';
 import type { SnapshotProof } from './snapshots.js';
+import { allocateAppId } from './uuid.js';
 
 const apps = appInventoryOperations.ops;
 const operations = kernelOperations.ops;
@@ -119,30 +120,15 @@ export function createKernelOperations(dataRoot: string) {
   });
   return {
     'kernel.apps.create': async (input, context) => {
-      const access = scope(input.workspaceId, context);
-      const { value: appId } = await client().write(
-        await target(access, 'write'),
-        apps.create,
-        command(input, context),
-        { signal: context.signal }
-      );
-      const result = await inspect(access, appId);
-      if (
-        result.appRevision === null ||
-        result.schemaRevision === null ||
-        result.schemaDigest === null
-      )
-        throw new OperationError(
-          'recovery_required',
-          'The published Light App cannot be read.',
-          409
-        );
-      return {
-        ...result,
-        appRevision: result.appRevision,
-        schemaRevision: result.schemaRevision,
-        schemaDigest: result.schemaDigest,
-      };
+      const appId = allocateAppId(input.workspaceId, input.requestId);
+      return (
+        await client().write(
+          await app({ workspaceId: input.workspaceId, appId }, context, 'write'),
+          apps.create,
+          command(input, context),
+          { signal: context.signal }
+        )
+      ).value;
     },
     'kernel.apps.list': async (input, context) => {
       const access = scope(input.workspaceId, context);

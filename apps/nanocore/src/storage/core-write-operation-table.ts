@@ -136,6 +136,8 @@ export interface StorageWriteContext {
   readonly scope: StorageScope;
   readonly generation: number | undefined;
   readonly now: string;
+  /** Private publication directory, supplied only by the worker while creating an app. */
+  readonly appStage?: string | undefined;
   readonly workspaceTx?: StorageReadTx | undefined;
   readonly dataRoot?: string | undefined;
 }
@@ -246,6 +248,8 @@ export interface StorageWriteSpec<
   readonly op: TOp;
   readonly families: readonly [TScope, ...TScope[]];
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  /** Allows a receipt-backed app write to initialize its own absent database. */
+  readonly createsApp?: true | undefined;
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
   /**
@@ -297,6 +301,7 @@ export type AnyStorageOperationSpec =
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
       readonly changesTables?: true | undefined;
+      readonly createsApp?: true | undefined;
       readonly effects?: ((ctx: StorageReadContext, payload: never) => unknown) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
@@ -411,6 +416,7 @@ interface RegisteredWriteEntry {
   readonly families: ReadonlySet<StorageScope>;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly changesTables?: true | undefined;
+  readonly createsApp?: true | undefined;
   readonly effects?:
     | ((ctx: StorageReadContext, payload: unknown) => readonly LifecycleEffect[])
     | undefined;
@@ -547,6 +553,18 @@ export function defineOwnerStorageOperations<
     const familiesFrozen = Object.freeze([...spec.families]);
     const familySet = new Set<StorageScope>(familiesFrozen);
 
+    if (
+      'createsApp' in spec &&
+      spec.createsApp !== undefined &&
+      (spec.createsApp !== true ||
+        spec.kind !== 'write' ||
+        spec.families.length !== 1 ||
+        spec.families[0] !== 'app' ||
+        spec.receipt.mode !== 'required')
+    )
+      throw new Error(
+        `Storage operation "${spec.op}" may create an app only as a receipt-backed app write.`
+      );
     if (spec.kind === 'write') {
       assertSyncFunction(spec.answer?.requested, `"${spec.op}" answer.requested`);
       assertSyncFunction(spec.answer.key, `"${spec.op}" answer.key`);
@@ -596,6 +614,7 @@ export function defineOwnerStorageOperations<
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
         ...(spec.changesTables ? { changesTables: true as const } : {}),
+        ...(spec.createsApp ? { createsApp: true as const } : {}),
         ...(spec.effects ? { effects: spec.effects as RegisteredWriteEntry['effects'] } : {}),
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
@@ -1105,7 +1124,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   op: string,
   payload: unknown,
   idempotency?: StorageWriteIdempotency,
-  options?: ControlStoreWriteOptions & Pick<StorageWriteContext, 'workspaceTx' | 'dataRoot'>,
+  options?: ControlStoreWriteOptions &
+    Pick<StorageWriteContext, 'workspaceTx' | 'dataRoot' | 'appStage'>,
   prepared?: PreparedStorageWriteRequest
 ): {
   readonly replayed: boolean;
@@ -1142,6 +1162,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         now,
         workspaceTx,
         dataRoot,
+        appStage: options?.appStage,
       };
 
       if (entry.receipt.mode === 'required') {
@@ -1185,6 +1206,10 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           entry.owner,
           'authorize'
         );
+
+        // A published app is never an empty target, even if its metadata or receipt was lost.
+        if (entry.createsApp && !ctx.appStage)
+          throw new StorageOperationRefusalError('recovery_required');
 
         // Receipt miss or expired receipt: require owner check for existing prior effects before mutating.
         const missCheck: unknown = entry.receipt.checkPriorEffectOnMiss(

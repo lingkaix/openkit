@@ -2,6 +2,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { withAppPublication } from './app-publication.js';
 import { ControlStoreBusyError, configureOwnedSqlite, controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -777,23 +778,15 @@ export function wireStorageWorker(
             message.idempotency
           );
           stage = 'open';
-          const entry = ensureOpen(
-            message.dbKey,
-            message.dbPath,
-            message.scope,
-            message.generation,
-            'write'
-          );
-          stage = 'execute';
-          let result: ReturnType<typeof executeRegisteredStorageWrite>;
-          try {
-            result = withAppWorkspace(entry.scope, entry.dbKey, 'write', (workspaceTx) =>
-              executeRegisteredStorageWrite(
+          const result = withAppWorkspace(message.scope, message.dbKey, 'write', (workspaceTx) => {
+            const execute = (sqlite: Database.Database, appStage?: string) => {
+              stage = 'execute';
+              return executeRegisteredStorageWrite(
                 registry,
-                entry.sqlite,
-                entry.dbKey,
-                entry.scope,
-                entry.generation,
+                sqlite,
+                message.dbKey,
+                message.scope,
+                message.generation,
                 message.op,
                 message.payload,
                 message.idempotency,
@@ -801,15 +794,37 @@ export function wireStorageWorker(
                   ...(deadline ? { deadline } : {}),
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
                   workspaceTx,
+                  appStage,
                 },
                 prepared
-              )
+              );
+            };
+            const existing = () => {
+              const entry = ensureOpen(
+                message.dbKey,
+                message.dbPath,
+                message.scope,
+                message.generation,
+                'write'
+              );
+              try {
+                return execute(entry.sqlite);
+              } finally {
+                if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry)
+                  openDbs.delete(entry.dbKey);
+              }
+            };
+            if (!prepared.entry.createsApp) return existing();
+            const { expectedPath, subjectId } = resolveOwnedTargetPath(
+              configuredRoot!,
+              message.dbKey,
+              message.dbPath,
+              message.scope,
+              message.generation
             );
-          } finally {
-            if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry) {
-              openDbs.delete(entry.dbKey);
-            }
-          }
+            if (openDbs.has(message.dbKey)) return existing();
+            return withAppPublication(expectedPath, subjectId.split(':')[1]!, existing, execute);
+          });
           // Execution has durably committed: separate post-commit reply delivery from execution catch.
           postCommittedReply({
             id,

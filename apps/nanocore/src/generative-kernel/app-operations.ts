@@ -20,7 +20,7 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { publishNewApp, restoreSnapshot } from '../storage/app-database.js';
+import { initializeApp, restoreSnapshot } from '../storage/app-database.js';
 import { lightAppRoot, lightAppsRoot } from '../storage/app-db.js';
 import {
   defineOwnerStorageOperations,
@@ -239,16 +239,22 @@ function createdId({ input }: Creation) {
 const create = definitions['kernel.apps.create'];
 const list = definitions['kernel.apps.list'];
 
-/** The Workspace receipt certifies publication. The app holds its own creation event and data. */
+/** Creation and replay use the deterministic app target, never a second Workspace receipt. */
 export const appInventoryOperations = defineOwnerStorageOperations('Light Apps', {
   create: {
     kind: 'write',
     op: 'kernel.apps.create',
-    families: ['workspace'],
-    bindSubject: workspaceSubject,
+    families: ['app'],
+    changesTables: true,
+    createsApp: true,
+    bindSubject: (request: Creation) =>
+      appSubject({
+        caller: request.caller,
+        input: { workspaceId: request.input.workspaceId, appId: createdId(request) },
+      }),
     validateInput: (payload: unknown) => parseWrite(create.inputSchema, payload),
     authorize,
-    validateOutput: (value: unknown) => z.uuid().parse(value),
+    validateOutput: (value: unknown) => CreateLightAppResponseSchema.parse(value),
     receipt: {
       mode: 'required',
       commandName: 'kernel.apps.create',
@@ -262,57 +268,56 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
           responseId: createdId(request),
         };
       },
-      authorizeReplay: authorize,
+      authorizeReplay: (ctx: StorageReadContext, request: Creation) =>
+        authorizeApp(ctx, {
+          caller: request.caller,
+          input: { workspaceId: request.input.workspaceId, appId: createdId(request) },
+        }),
       checkPriorEffectOnMiss: (tx: StorageReadTx, request: Creation) =>
         priorEffect(tx, 'kernel.apps.create', request.input.requestId),
     },
     answer: {
       requested: (_ctx: StorageReadContext, request: Creation) => createdId(request),
-      key: (id: string) => id,
+      key: (result: z.output<typeof CreateLightAppResponseSchema>) => result.appId,
       project: (tx: StorageReadTx, request: Creation) => {
-        const row = tx.get<{ resource: string }>(
-          `SELECT resource FROM audit_events WHERE workspace_id=? AND action='kernel.apps.create' AND request_id=?`,
-          request.input.workspaceId,
-          request.input.requestId
-        );
-        if (row?.resource !== `light-app:${createdId(request)}`)
+        const app = metadata(tx);
+        if (
+          app.appId !== createdId(request) ||
+          app.workspaceId !== request.input.workspaceId ||
+          !tx.get(
+            "SELECT 1 FROM audit_events WHERE workspace_id=? AND action='kernel.apps.create' AND request_id=? AND resource=?",
+            app.workspaceId,
+            request.input.requestId,
+            `light-app:${app.appId}`
+          )
+        )
           throw new StorageOperationRefusalError('recovery_required');
-        return row.resource.slice('light-app:'.length);
+        return kernel(() => boundedKernelResponse(projectApp(app)));
       },
     },
     handler: (ctx: StorageWriteContext, request: Creation) => {
       const { workspaceId, requestId, ...schema } = request.input;
       const appId = createdId(request);
-      const ids = inventory(root(ctx), workspaceId);
-      if (!ids.includes(appId) && ids.length >= LIGHT_APP_CAPABILITIES.maxAppDirectories)
+      if (inventory(root(ctx), workspaceId).length >= LIGHT_APP_CAPABILITIES.maxAppDirectories)
         throw new StorageOperationRefusalError('limit_exceeded');
-      const event = prepareAuditEvent({
-        ...request.sender,
-        workspaceId,
-        requestId,
-        category: 'command',
-        action: 'kernel.apps.create',
-        resource: `light-app:${appId}`,
-        resourceRevision: 1,
-        outcome: 'succeeded',
-        summary: 'Published a Light App.',
-        now: new Date(ctx.now),
-      });
       kernel(() =>
-        publishNewApp(
-          {
-            dataRoot: root(ctx),
-            workspaceId,
-            appId,
-            requestId,
-            actor: request.sender.actor,
-            schema,
-          },
-          ctx.now,
-          request.sender
-        )
+        initializeApp(ctx, { appId, workspaceId, requestId, actor: request.sender.actor, schema })
       );
-      appendAuditEvent(ctx.tx, event);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...request.sender,
+          workspaceId,
+          requestId,
+          category: 'command',
+          action: 'kernel.apps.create',
+          resource: `light-app:${appId}`,
+          resourceRevision: 1,
+          outcome: 'succeeded',
+          summary: 'Created a Light App.',
+          now: new Date(ctx.now),
+        })
+      );
     },
   },
   list: {

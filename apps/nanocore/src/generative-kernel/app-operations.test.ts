@@ -1,14 +1,16 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, truncateSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, truncateSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { lightAppRoot } from '../storage/app-db.js';
+import { lightAppTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createKernelOperations } from './commands.js';
+import { appSender, createKernelOperations } from './commands.js';
 import { MAX_RESTORE_BYTES, snapshotRoot } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
 
@@ -383,6 +385,113 @@ it('A-GEN-21: refuses an oversized current app before publishing an undo copy an
     live.close();
   }
 }, 15000);
+
+it('A-PRT-106: concurrent creation publishes one app, one app receipt and one Audit; no Workspace creation receipt', async () => {
+  const [a, b] = await Promise.all([log(), log()]);
+  expect(a).toEqual(b);
+  const path = lightAppTarget(fixture.dataRoot, a.workspaceId, a.appId).dbPath;
+  const live = new Database(path, { fileMustExist: true });
+  try {
+    const count = 'SELECT count(*) FROM idempotency_requests WHERE request_id=?';
+    expect(live.prepare(count).pluck().get(proposal.requestId)).toBe(1);
+    expect(
+      live
+        .prepare('SELECT count(*) FROM audit_events WHERE request_id=?')
+        .pluck()
+        .get(proposal.requestId)
+    ).toBe(1);
+    expect(fixture.workspace.prepare(count).pluck().get(proposal.requestId)).toBe(0);
+    await expect(
+      operations['kernel.apps.create']({ ...proposal, title: 'Foreign request' }, caller)
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+    live.prepare('DELETE FROM idempotency_requests WHERE request_id=?').run(proposal.requestId);
+    await expect(log()).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(live.prepare(count).pluck().get(proposal.requestId)).toBe(0);
+  } finally {
+    live.close();
+  }
+});
+
+it.each(['before', 'after'])(
+  'A-GEN-29: process exit immediately %s app publication recovers without synthesizing a receipt',
+  async (when) => {
+    const { dataRoot, workspaceId } = fixture;
+    const appId = allocateAppId(workspaceId, proposal.requestId);
+    const target = lightAppTarget(dataRoot, workspaceId, appId);
+    const root = dirname(target.dbPath);
+    const stage = join(dirname(dirname(root)), `.app-create-${appId}`);
+    // Stop the real registered write at the rename boundary, without a production fault hook.
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `
+    import fs from 'node:fs';
+    import {syncBuiltinESMExports} from 'node:module';
+    import {MessageChannel} from 'node:worker_threads';
+    import {wireStorageWorker} from './src/storage/storage-worker.ts';
+    import {createStorageOperationRegistry} from './src/storage/core-write-operation-table.ts';
+    import {appInventoryOperations} from './src/generative-kernel/app-operations.ts';
+    const {root,when,dataRoot,message}=JSON.parse(fs.readFileSync(0,'utf8'));
+    const rename=fs.renameSync;
+    fs.renameSync=(from,to)=>{
+      if(to===root&&when==='before')process.exit(71);
+      rename(from,to);
+      if(to===root&&when==='after')process.exit(72);
+    };
+    syncBuiltinESMExports();
+    const {port1,port2}=new MessageChannel();
+    wireStorageWorker(port2,createStorageOperationRegistry([appInventoryOperations]),{dataRoot});
+    port1.once('message',()=>process.exit(73));
+    port1.postMessage(message);
+  `,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 15000,
+        input: JSON.stringify({
+          root,
+          when,
+          dataRoot,
+          message: {
+            ...target,
+            id: 1,
+            kind: 'write',
+            op: 'kernel.apps.create',
+            payload: { input: proposal, sender: appSender(caller), caller: caller.caller },
+          },
+        }),
+      }
+    );
+    expect(child.status, child.stderr).toBe(when === 'before' ? 71 : 72);
+    expect(existsSync(root)).toBe(when === 'after');
+    const candidate = new Database(join(when === 'before' ? stage : root, 'data.sqlite'), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    const receipt = 'SELECT * FROM idempotency_requests WHERE request_id=?';
+    const original = candidate.prepare(receipt).get(proposal.requestId);
+    candidate.close();
+    expect(original).toBeDefined();
+    expect((await operations['kernel.apps.list']({ workspaceId }, caller)).totalItems).toBe(
+      when === 'after' ? 1 : 0
+    );
+    await expect(log()).resolves.toMatchObject({ appId });
+    expect(existsSync(stage)).toBe(false);
+    const actual = new Database(target.dbPath, { readonly: true, fileMustExist: true });
+    try {
+      const committed = actual.prepare(receipt).all(proposal.requestId);
+      expect(committed).toHaveLength(1);
+      if (when === 'after') expect(committed[0]).toEqual(original);
+    } finally {
+      actual.close();
+    }
+  },
+  25000
+);
 
 it('A-GEN-19: creation cannot replace an incomplete directory', async () => {
   const { workspaceId, dataRoot } = fixture;
