@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type {
   APP_UPDATE_OPERATION_DEFINITIONS,
   AppUpdatePreflightResponse,
@@ -90,10 +91,18 @@ export function createAppUpdateOperationImplementations(input: {
         source: request.source,
       });
       const receipt = status(result);
-      if (!receipt.approvalSummary || !receipt.helperSha256 || !receipt.preparedHelperSha256) {
+      if (
+        receipt.stage !== 'prepared' ||
+        receipt.outcome !== 'prepared' ||
+        receipt.expectedCurrentImageId !== request.expectedCurrentImageId ||
+        !isDeepStrictEqual(receipt.source, request.source) ||
+        !receipt.approvalSummary ||
+        !receipt.helperSha256 ||
+        !receipt.preparedHelperSha256
+      ) {
         throw new OperationError(
           'app_update_recovery_required',
-          'Installed helper does not supply the complete prepared approval summary.',
+          'Installed helper returned an incomplete or mismatched prepared receipt.',
           409
         );
       }
@@ -135,23 +144,32 @@ export function createAppUpdateOperationImplementations(input: {
         op: 'start',
         requestId: request.requestId,
       });
+      const mismatchedReceipt =
+        result.ok && result.status.requestId.toLowerCase() !== request.requestId.toLowerCase();
+      const settledResult: AppUpdateHostResult = mismatchedReceipt
+        ? {
+            ok: false,
+            code: 'app_update_recovery_required',
+            message: 'App-update host helper returned a receipt for a different request ID.',
+          }
+        : result;
 
       await recordServerAuditEvent(dataRoot, {
         action: 'app.update.start.handoff',
         category: 'system',
-        ...(result.ok
+        ...(settledResult.ok
           ? { outcome: 'succeeded' as const }
-          : { errorCode: result.code, outcome: 'failed' as const }),
+          : { errorCode: settledResult.code, outcome: 'failed' as const }),
         requestId: request.requestId,
         resource: `app-update:${request.requestId}`,
-        severity: result.ok ? 'info' : 'error',
-        summary: result.ok
+        severity: settledResult.ok ? 'info' : 'error',
+        summary: settledResult.ok
           ? 'App-update start host handoff returned a receipt.'
-          : 'App-update start host handoff did not return a receipt.',
+          : 'App-update start host handoff did not return a matching receipt.',
         ...actorAttribution,
       });
 
-      return status(result);
+      return status(settledResult);
     },
 
     'app-update.status': async (request, context) => {
@@ -177,7 +195,15 @@ export function createAppUpdateOperationImplementations(input: {
           404
         );
       }
-      return status(result);
+      const receipt = status(result);
+      if (receipt.requestId.toLowerCase() !== request.requestId.toLowerCase()) {
+        throw new OperationError(
+          'app_update_recovery_required',
+          'App-update host helper returned a receipt for a different request ID.',
+          409
+        );
+      }
+      return receipt;
     },
   } satisfies FamilyImplementations<typeof APP_UPDATE_OPERATION_DEFINITIONS>;
 }

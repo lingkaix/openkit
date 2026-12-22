@@ -9,7 +9,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { APP_UPDATE_RECEIPT_LIMIT_BYTES } from './host-request.js';
 import {
   assertAppUpdateSecretPath,
+  assertAppUpdateSecretPathAsync,
   buildAppUpdateSshArgs,
+  createAppUpdateReceiptTransport,
   createSshAppUpdateHostTransport,
   invokeAppUpdateHostChild,
 } from './host-transport.js';
@@ -71,13 +73,67 @@ describe('app-update SSH transport', () => {
     expect(args.join(' ')).not.toMatch(/docker|bash -c|SSH_ORIGINAL_COMMAND/);
   });
 
-  it('rejects identity files inside Data Root', () => {
+  it('rejects identity files inside Data Root (sync boot check and async request check)', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-app-update-key-'));
     const nested = join(dataRoot, 'secrets', 'id_ed25519');
     mkdirSync(join(dataRoot, 'secrets'));
     writeFileSync(nested, 'not-a-secret-key\n');
 
     expect(() => assertAppUpdateSecretPath(nested, dataRoot)).toThrow(/outside Data Root/);
+    await expect(assertAppUpdateSecretPathAsync(nested, dataRoot)).rejects.toThrow(
+      /outside Data Root/
+    );
+  });
+
+  it('normalizes equivalent UUID casing when routing prepared receipts across target changes (B2)', async () => {
+    const bootCalls: string[] = [];
+    const nextCalls: string[] = [];
+    const lowerId = '11111111-1111-4111-8111-abcdefabcdef';
+    const upperId = lowerId.toUpperCase();
+    const bootConfig = { ...CONFIG, host: '127.0.0.1' };
+    const nextConfig = { ...CONFIG, host: '127.0.0.2' };
+    let activeConfig = bootConfig;
+
+    const router = createAppUpdateReceiptTransport(
+      () => activeConfig,
+      (cfg) => ({
+        invoke: async (command) => {
+          const log = cfg.host === '127.0.0.1' ? bootCalls : nextCalls;
+          log.push(`${command.op}:${'requestId' in command ? command.requestId : 'prepare'}`);
+          return {
+            ok: true,
+            status: {
+              ...PREPARED_RECEIPT,
+              requestId: 'requestId' in command ? command.requestId : lowerId,
+            },
+          };
+        },
+      })
+    );
+
+    // Change configured target after boot, then prepare on the new target.
+    activeConfig = nextConfig;
+    const prepared = await router.invoke({
+      op: 'prepare',
+      expectedCurrentImageId: DIGEST,
+      source: { appDigest: DIGEST, sourceCommit: COMMIT, tag: 'v0.1.0' },
+    });
+    expect(prepared.ok).toBe(true);
+
+    // Both lowercase and uppercase status/start for that UUID route to the prepared target, never boot.
+    expect((await router.invoke({ op: 'status', requestId: lowerId })).ok).toBe(true);
+    expect((await router.invoke({ op: 'status', requestId: upperId })).ok).toBe(true);
+    expect(
+      (await router.invoke({ op: 'start', maintenanceConsent: true, requestId: upperId })).ok
+    ).toBe(true);
+
+    expect(bootCalls).toEqual([]);
+    expect(nextCalls).toEqual([
+      'prepare:prepare',
+      `status:${lowerId}`,
+      `status:${upperId}`,
+      `start:${upperId}`,
+    ]);
   });
 
   it('keeps the SSH transport serving when the identity file is missing', async () => {

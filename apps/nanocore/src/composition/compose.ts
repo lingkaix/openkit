@@ -16,6 +16,8 @@ export interface CoreComposition {
   readonly services: CoreServices;
   readonly modules: readonly CoreModule[];
   readonly fileBodies: Readonly<Partial<Record<JsonOperationId, FileBodyHandler>>>;
+  /** Wraps mutating HTTP file-body routes in the shared in-flight command counter. */
+  readonly trackMutating: <R>(run: () => Promise<R>) => Promise<R>;
   /** JSON operations without an owner. Each of them answers 503. */
   readonly unavailable: readonly JsonOperationId[];
 }
@@ -29,17 +31,30 @@ export interface CoreComposition {
  * @param facts Receives the live facts of the modules; configuration and readiness read it later.
  */
 export function composeCore(
-  base: Omit<CoreServices, 'admission' | 'invoke' | 'commandIntentChecks'>,
+  base: Omit<
+    CoreServices,
+    'admission' | 'invoke' | 'commandIntentChecks' | 'readInFlightCommandCount'
+  >,
   facts: LiveFacts
 ): CoreComposition {
   const readers: AdmissionReaders = {};
   const admission = { dataRoot: base.dataRoot, runtimeConfig: base.runtimeConfig, readers };
   const commandIntentChecks: Record<string, CommandIntentCheck> = {};
+  let inFlightMutatingCommands = 0;
+  const trackMutating = async <R>(run: () => Promise<R>): Promise<R> => {
+    inFlightMutatingCommands += 1;
+    try {
+      return await run();
+    } finally {
+      inFlightMutatingCommands -= 1;
+    }
+  };
   let engine: EntryPort | undefined;
   const services: CoreServices = {
     ...base,
     admission,
     commandIntentChecks,
+    readInFlightCommandCount: () => inFlightMutatingCommands,
     invoke: (id, value, entry) => {
       if (!engine) throw new Error('An operation was invoked while the modules were created.');
       return engine(id, value, entry);
@@ -55,8 +70,14 @@ export function composeCore(
     join(fileBodies, module.fileBodies, module.owner);
     join(commandIntentChecks, module.commandIntentChecks, module.owner);
   }
-  engine = createOperationEngine(operations, admission) as EntryPort;
-  return { services, modules, fileBodies, unavailable: unavailableOperations(operations) };
+  engine = createOperationEngine(operations, admission, { trackMutating }) as EntryPort;
+  return {
+    services,
+    modules,
+    fileBodies,
+    trackMutating,
+    unavailable: unavailableOperations(operations),
+  };
 }
 
 function join<T extends object>(all: T, own: Partial<T> | undefined, owner: string): void {

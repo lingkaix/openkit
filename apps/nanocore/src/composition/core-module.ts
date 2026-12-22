@@ -38,6 +38,8 @@ export interface CoreServices {
    * a handler, a route or a background job, never while a module is created.
    */
   readonly invoke: EntryPort;
+  /** Instantaneous count of admitted mutating commands currently running in this process. */
+  readonly readInFlightCommandCount: () => number;
   /** The checks that the modules supply. It is complete after composition, like `invoke`. */
   readonly commandIntentChecks: CommandIntentChecks;
 }

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
 import { sep } from 'node:path';
 
 import type { AppUpdateStatusResponse } from '@openkit/app-api-schemas';
@@ -91,6 +92,29 @@ export function assertAppUpdateSecretPath(path: string, dataRoot: string | null)
 
   const candidate = realpathSync(path);
   const root = realpathSync(dataRoot);
+  if (candidate === root || candidate.startsWith(`${root}${sep}`)) {
+    throw new Error('App-update SSH identity must stay outside Data Root.');
+  }
+}
+
+/**
+ * Asynchronous request-time check rejecting App-update identity files that are missing, linked, or
+ * inside Data Root without blocking the serving thread on synchronous filesystem work.
+ */
+export async function assertAppUpdateSecretPathAsync(
+  path: string,
+  dataRoot: string | null
+): Promise<void> {
+  const metadata = await lstat(path);
+  if (metadata.isSymbolicLink() || !metadata.isFile()) {
+    throw new Error('App-update SSH identity must be a regular file.');
+  }
+
+  if (!dataRoot) {
+    return;
+  }
+
+  const [candidate, root] = await Promise.all([realpath(path), realpath(dataRoot)]);
   if (candidate === root || candidate.startsWith(`${root}${sep}`)) {
     throw new Error('App-update SSH identity must stay outside Data Root.');
   }
@@ -193,18 +217,18 @@ export function invokeAppUpdateHostChild(
 }
 
 /**
- * Classifies a missing, linked, or in-tree App-update identity without exposing the path.
+ * Asynchronously classifies a missing, linked, or in-tree App-update identity without exposing the path.
  *
  * @param path Candidate absolute identity or known-hosts path.
  * @param dataRoot NanoCore data root, when configured.
  * @returns Coded unavailable result, or null when the path is a regular file outside Data Root.
  */
-function classifyAppUpdateSecretPath(
+async function classifyAppUpdateSecretPathAsync(
   path: string,
   dataRoot: string | null
-): AppUpdateHostResult | null {
+): Promise<AppUpdateHostResult | null> {
   try {
-    assertAppUpdateSecretPath(path, dataRoot);
+    await assertAppUpdateSecretPathAsync(path, dataRoot);
     return null;
   } catch (cause) {
     try {
@@ -218,6 +242,10 @@ function classifyAppUpdateSecretPath(
       message: 'App-update SSH identity is not a usable regular file.',
     };
   }
+}
+
+function normalizeReceiptRequestId(requestId: string): string {
+  return requestId.toLowerCase();
 }
 
 /**
@@ -236,7 +264,10 @@ export function createAppUpdateReceiptTransport(
     },
     async invoke(command) {
       const config = command.op === 'prepare' ? current() : boot;
-      const owner = command.op === 'prepare' ? undefined : prepared.get(command.requestId);
+      const owner =
+        command.op === 'prepare'
+          ? undefined
+          : prepared.get(normalizeReceiptRequestId(command.requestId));
       const transport = owner ?? (config && connect(config));
       if (!transport)
         return {
@@ -246,7 +277,7 @@ export function createAppUpdateReceiptTransport(
         };
       const result = await transport.invoke(command);
       if (command.op === 'prepare' && result.ok) {
-        const id = result.status.requestId;
+        const id = normalizeReceiptRequestId(result.status.requestId);
         if (prepared.has(id))
           return {
             ok: false,
@@ -279,8 +310,8 @@ export function createSshAppUpdateHostTransport(
   return {
     invoke: async (command) => {
       const identityError =
-        classifyAppUpdateSecretPath(config.identityFile, dataRoot) ??
-        classifyAppUpdateSecretPath(config.knownHostsFile, dataRoot);
+        (await classifyAppUpdateSecretPathAsync(config.identityFile, dataRoot)) ??
+        (await classifyAppUpdateSecretPathAsync(config.knownHostsFile, dataRoot));
       if (identityError) {
         return identityError;
       }

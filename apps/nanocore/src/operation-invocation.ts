@@ -48,7 +48,11 @@ export function unavailableOperations(
  */
 export function createOperationEngine<const T extends Partial<OperationImplementations>>(
   implementations: T,
-  owner: OperationAdmissionOwner
+  owner: OperationAdmissionOwner,
+  options?: {
+    /** Wraps every admitted mutating command execution so live in-flight work is observable. */
+    readonly trackMutating?: <R>(run: () => Promise<R>) => Promise<R>;
+  }
 ): OperationInvoker<Extract<keyof T, JsonOperationId>> {
   return async <K extends Extract<keyof T, JsonOperationId>>(
     id: K,
@@ -76,14 +80,18 @@ export function createOperationEngine<const T extends Partial<OperationImplement
           });
         if (admitted.kind !== 'bootstrap') Object.assign(context, { recheckAdmission });
         const readsWorkspace = !definition.mutating && context.scope?.kind === 'workspace';
-        return (await runDefined(definition, async () => {
-          const output = await implementation(
-            input as OperationInput<K>,
-            context as Parameters<OperationImplementations[K]>[1]
-          );
-          if (readsWorkspace) await recheckAdmission();
-          return output;
-        })) as OperationOutput<K>;
+        const execute = async () =>
+          (await runDefined(definition, async () => {
+            const output = await implementation(
+              input as OperationInput<K>,
+              context as Parameters<OperationImplementations[K]>[1]
+            );
+            if (readsWorkspace) await recheckAdmission();
+            return output;
+          })) as OperationOutput<K>;
+        return definition.mutating && options?.trackMutating
+          ? await options.trackMutating(execute)
+          : await execute();
       });
     });
   };

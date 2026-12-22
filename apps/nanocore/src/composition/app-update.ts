@@ -21,7 +21,7 @@ export interface AppUpdateModule extends CoreModule {
 
 /** App update: off-Main maintenance preflight and host helper receipt transport. */
 export function createAppUpdateModule(services: CoreServices): AppUpdateModule {
-  const { dataRoot, runtimeConfig } = services;
+  const { dataRoot, readInFlightCommandCount, runtimeConfig } = services;
   const transport = createAppUpdateReceiptTransport(
     () => runtimeConfig.current().openKitConfig.appUpdate,
     (config) => createSshAppUpdateHostTransport(config, dataRoot)
@@ -30,6 +30,7 @@ export function createAppUpdateModule(services: CoreServices): AppUpdateModule {
     observeAppUpdatePreflight({
       dataRoot,
       caller: options.caller,
+      inFlightCommands: readInFlightCommandCount,
       now: options.now,
       signal: options.signal,
     });

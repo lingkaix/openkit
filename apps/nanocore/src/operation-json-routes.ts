@@ -32,6 +32,7 @@ export function registerOperationJsonRoutes(input: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly invoke: EntryPort;
   readonly fileBodies: Readonly<Partial<Record<JsonOperationId, FileBodyHandler>>>;
+  readonly trackMutating?: (<R>(run: () => Promise<R>) => Promise<R>) | undefined;
 }): void {
   for (const [id, declared] of Object.entries(OPERATION_DEFINITIONS)) {
     if (!isJsonOperationId(id)) continue;
@@ -55,7 +56,9 @@ export function registerOperationJsonRoutes(input: {
               'File storage is unavailable.',
               503
             );
-          return await handler(c);
+          return definition.mutating && input.trackMutating
+            ? await input.trackMutating(() => handler(c))
+            : await handler(c);
         }
         const requestId = readRequestId(definition, c.req.header('x-openkit-request-id'));
         const args = bindRequestId(id, definition, await readOperationBody(c, id), requestId);

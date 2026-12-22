@@ -83,6 +83,7 @@ export function createApp(input: {
     app,
     invoke: services.invoke,
     fileBodies: composition.fileBodies,
+    trackMutating: composition.trackMutating,
   });
   return app;
 }
