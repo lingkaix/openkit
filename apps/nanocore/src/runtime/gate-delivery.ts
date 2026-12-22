@@ -34,13 +34,18 @@ export async function deliverOutcomes(
   }
 }
 
-/** Does the same for every Thread of a Workspace. */
+/** Does the same for every Thread of a Workspace, and reports a failure in the same way. */
 export async function deliverWaitingOutcomes(dataRoot: string, workspaceId: string): Promise<void> {
   const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   const { owner, caller } = history;
-  const target = (await historyTarget(history, 'read')) as StorageDbTarget<'workspace'>;
-  const client = getCoreStorageClient(dataRoot);
-  const threads = await client.read(target, gateDeliveryOperations.ops.waiting, { owner, caller });
+  let threads: readonly string[] = [];
+  try {
+    const target = (await historyTarget(history, 'read')) as StorageDbTarget<'workspace'>;
+    const client = getCoreStorageClient(dataRoot);
+    threads = await client.read(target, gateDeliveryOperations.ops.waiting, { owner, caller });
+  } catch (error) {
+    console.warn('The outcomes of the requests of a Workspace are not shown yet.', error);
+  }
   for (const threadId of threads) await deliverOutcomes(dataRoot, workspaceId, threadId);
 }
 

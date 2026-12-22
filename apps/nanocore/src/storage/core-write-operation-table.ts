@@ -260,8 +260,9 @@ export type StorageReadHandler<TPayload = unknown, TResult = unknown, TGrant = u
  */
 const COUPLED_OBJECTS: Readonly<Partial<Record<CoreOwnerModuleId, readonly CoreObjectName[]>>> = {
   Hosts: ['Sandbox', 'SandboxParticipant', 'Volume'],
-  // The end of a membership ends the requests that waited for that person.
-  Workspace: ['Gate', 'Turn', 'Item', 'Agent'],
+  // The end of a membership ends the requests that waited for that person. An archive and a restore end
+  // all open work of the Workspace.
+  Workspace: ['Gate', 'Turn', 'Item', 'Agent', 'Goal', 'Task'],
 };
 
 /** The Workspace that a database belongs to: its own database and those of its Light Apps. */
