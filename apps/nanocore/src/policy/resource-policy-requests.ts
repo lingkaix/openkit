@@ -22,7 +22,6 @@ import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
-  currentWorkerLineageWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
@@ -30,11 +29,21 @@ import { isThreadIdVisible, type ThreadVisibilityReadPort } from '../auth/thread
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { createGate, type PendingRequestRecord, preflightPendingRequest } from '../runtime/gate.js';
+import {
+  createGate,
+  type GateReadCaller,
+  getGate,
+  type PendingRequestRecord,
+  preflightPendingRequest,
+} from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
+} from './worker-lineage-authorizer.js';
 
 export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
 
@@ -92,9 +101,17 @@ export interface ResourcePolicyStorePort extends ThreadVisibilityReadPort {
 export interface ResourcePolicyRequestDependencies {
   readonly coreDb: CoreDb;
   readonly store: ResourcePolicyStorePort;
-  readonly workspaceDb: Pick<WorkspaceDb, 'sqlite'>;
   readonly manager: RuntimeConfigManager;
   readonly files: RuntimeConfigFileService;
+  readonly readWorkerAdmission?:
+    | ((lineage: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string;
+        readonly packageSnapshotId: string;
+      }) => SchedulerAdmissionAuthorityRecord | null)
+    | undefined;
 }
 
 /** Input for raising one resource-policy approval Gate. */
@@ -111,114 +128,6 @@ export interface RaiseResourcePolicyGateInput {
   readonly now: string;
 }
 
-interface RawPendingRequestRow {
-  readonly request_id: string;
-  readonly workspace_id: string;
-  readonly thread_id: string;
-  readonly raising_turn_id: string;
-  readonly request_item_id: string;
-  readonly kind: 'approval' | 'user-input';
-  readonly requester_kind: PendingRequestRecord['requesterKind'];
-  readonly agent_id: string | null;
-  readonly launch_id: string | null;
-  readonly responsible_user_id: string;
-  readonly state: PendingRequestRecord['state'];
-  readonly resolution: PendingRequestRecord['resolution'];
-  readonly deciding_actor_kind: PendingRequestRecord['decidingActorKind'];
-  readonly deciding_actor_id: string | null;
-  readonly deciding_actor_context_json: string | null;
-  readonly decided_at: string | null;
-  readonly answer_map_json: string | null;
-  readonly ending: PendingRequestRecord['ending'];
-  readonly invalidating_event: string | null;
-  readonly ending_actor_kind: PendingRequestRecord['endingActorKind'];
-  readonly ending_actor_id: string | null;
-  readonly ended_at: string | null;
-  readonly server_id: string | null;
-  readonly catalog_revision: string | null;
-  readonly schema_snapshot_id: string | null;
-  readonly tool_name: string | null;
-  readonly canonical_arguments_json: string | null;
-  readonly arguments_digest: string | null;
-  readonly package_digest: string | null;
-  readonly policy_decision_id: string | null;
-  readonly approval_kind: PendingRequestRecord['approvalKind'];
-  readonly title: string | null;
-  readonly description: string | null;
-  readonly questions_json: string | null;
-  readonly governed_intent_json: string | null;
-  readonly expires_at: string | null;
-  readonly claim: PendingRequestRecord['claim'];
-  readonly execution_call_id: string | null;
-  readonly disposition: PendingRequestRecord['disposition'];
-  readonly disposition_reason: string | null;
-  readonly delivery: PendingRequestRecord['delivery'];
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-/** Projects one `pending_requests` row into the canonical `PendingRequestRecord` shape. */
-export function readPendingRequestRowFromSqlite(
-  sqlite: WorkspaceDb['sqlite'],
-  requestId: string
-): PendingRequestRecord | null {
-  const row = sqlite
-    .prepare('SELECT * FROM pending_requests WHERE request_id = ?')
-    .get(requestId) as RawPendingRequestRow | undefined;
-  if (!row) return null;
-  return {
-    requestId: row.request_id,
-    workspaceId: row.workspace_id,
-    threadId: row.thread_id,
-    raisingTurnId: row.raising_turn_id,
-    requestItemId: row.request_item_id,
-    kind: row.kind,
-    requesterKind: row.requester_kind,
-    agentId: row.agent_id,
-    launchId: row.launch_id,
-    responsibleUserId: row.responsible_user_id,
-    state: row.state,
-    resolution: row.resolution,
-    decidingActorKind: row.deciding_actor_kind,
-    decidingActorId: row.deciding_actor_id,
-    decidingActorContext: row.deciding_actor_context_json
-      ? (JSON.parse(row.deciding_actor_context_json) as Readonly<Record<string, unknown>>)
-      : null,
-    decidedAt: row.decided_at,
-    answerMap: row.answer_map_json
-      ? (JSON.parse(row.answer_map_json) as Readonly<Record<string, unknown>>)
-      : null,
-    ending: row.ending,
-    invalidatingEvent: row.invalidating_event,
-    endingActorKind: row.ending_actor_kind,
-    endingActorId: row.ending_actor_id,
-    endedAt: row.ended_at,
-    serverId: row.server_id,
-    catalogRevision: row.catalog_revision,
-    schemaSnapshotId: row.schema_snapshot_id,
-    toolName: row.tool_name,
-    canonicalArgumentsJson: row.canonical_arguments_json,
-    argumentsDigest: row.arguments_digest,
-    packageDigest: row.package_digest,
-    policyDecisionId: row.policy_decision_id,
-    approvalKind: row.approval_kind,
-    title: row.title,
-    description: row.description,
-    questions: row.questions_json ? (JSON.parse(row.questions_json) as readonly unknown[]) : null,
-    governedIntent: row.governed_intent_json
-      ? (JSON.parse(row.governed_intent_json) as Readonly<Record<string, unknown>>)
-      : null,
-    expiresAt: row.expires_at,
-    claim: row.claim,
-    executionCallId: row.execution_call_id,
-    disposition: row.disposition,
-    dispositionReason: row.disposition_reason,
-    delivery: row.delivery,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
 /** Selects only this governed intent; other requests retain their existing command owners. */
 export function isResourcePolicyRequest(record: PendingRequestRecord): boolean {
   return (
@@ -230,7 +139,7 @@ export function isResourcePolicyRequest(record: PendingRequestRecord): boolean {
 
 /** Captures caller-selected terms without resolving the requested resource or disclosing its metadata. */
 export async function raiseResourcePolicyRequest(
-  dependencies: Pick<ResourcePolicyRequestDependencies, 'coreDb' | 'store' | 'workspaceDb'>,
+  dependencies: { readonly dataRoot: string; readonly gateCaller?: GateReadCaller },
   input: RaiseResourcePolicyGateInput,
   change: z.input<typeof ResourcePolicyChangeSchema>,
   origin: z.input<typeof ResourcePolicyRequestOriginSchema>
@@ -246,7 +155,18 @@ export async function raiseResourcePolicyRequest(
     description:
       'Review the captured family, resource, target rights and configuration revision. Approval alone changes no assignment.',
   };
-  const prior = readPendingRequestRowFromSqlite(dependencies.workspaceDb.sqlite, input.requestId);
+  const target = await workspaceTarget(dependencies.dataRoot, input.workspaceId, {
+    access: 'write',
+  });
+  const caller: GateReadCaller = dependencies.gateCaller ?? {
+    actorId: input.responsibleUserId,
+    actorAuthority: {
+      isDeploymentAdministrator: false,
+      policyPermits: true,
+      policyVersionId: 'resource-policy',
+    },
+  };
+  const prior = await getGate(dependencies.dataRoot, target, input.requestId, caller);
   if (prior) {
     preflightPendingRequest({
       requestId: input.requestId,
@@ -257,20 +177,7 @@ export async function raiseResourcePolicyRequest(
     });
     return prior;
   }
-  const turnRow = dependencies.workspaceDb.sqlite
-    .prepare('SELECT revision FROM control_turns WHERE id = ?')
-    .get(input.raisingTurnId) as { readonly revision: number } | undefined;
-  if (!turnRow) {
-    throw new PendingRequestCommandError(
-      'resource_policy_unavailable',
-      'Resource Policy Gate creation requires an active raising Turn.',
-      503
-    );
-  }
-  const target = await workspaceTarget(dependencies.coreDb.dataRoot, input.workspaceId, {
-    access: 'write',
-  });
-  const created = await createGate(dependencies.coreDb.dataRoot, target, {
+  const created = await createGate(dependencies.dataRoot, target, {
     requestId: input.requestId,
     workspaceId: input.workspaceId,
     threadId: input.threadId,
@@ -280,7 +187,8 @@ export async function raiseResourcePolicyRequest(
     requesterKind: input.requesterKind,
     responsibleUserId: input.responsibleUserId,
     expectedGeneration: target.generation,
-    expectedTurnRevision: turnRow.revision,
+    expectedTurnRevision: 1,
+    blocking: false,
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
     ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
     approval,
@@ -292,7 +200,10 @@ export async function raiseResourcePolicyRequest(
 
 /** Rechecks the original credential or trusted Worker responsibility without replaying its original Turn. */
 export function isResourcePolicyRequesterCurrent(
-  dependencies: Pick<ResourcePolicyRequestDependencies, 'coreDb' | 'store' | 'manager'>,
+  dependencies: Pick<
+    ResourcePolicyRequestDependencies,
+    'coreDb' | 'store' | 'manager' | 'readWorkerAdmission'
+  >,
   record: PendingRequestRecord
 ): boolean {
   if (!isResourcePolicyRequest(record)) return false;
@@ -360,7 +271,8 @@ export function isResourcePolicyRequesterCurrent(
       dependencies.manager.current().agentManifests.some((agent) => agent.id === turn.agentId) &&
       currentWorkerLineageWorkspaceAuthority(
         dependencies.coreDb,
-        { ...origin.lineage, triggerActor: turn.triggerActor },
+        dependencies.readWorkerAdmission?.(origin.lineage) ?? null,
+        turn.triggerActor,
         'workspace.read',
         true
       ) !== null

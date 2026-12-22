@@ -21,8 +21,16 @@ import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { recordUserAuditEvent } from '../audit-events.js';
+import {
+  authorizedWorkspaceSet,
+  authorizeWorkspace,
+  evaluateProductAuthorization,
+  isCanonicalUserActive,
+  isCurrentDeploymentAdministrator,
+} from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { configureOwnedSqlite } from '../storage/control-store-config.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, openCoreDb, type UserDb } from '../storage/db.js';
@@ -35,6 +43,11 @@ import {
   recordBootPolicySelfCheckDecisions,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
+  selectorForSchedulerAdmission,
+} from './worker-lineage-authorizer.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
@@ -216,6 +229,64 @@ describe('Policy Tier 1 storage contracts', () => {
         action: 'permission.decision',
       });
     }
+
+    // Supplying a fresh preallocated auditEventId still records the linked audit atomically (Policy A2).
+    const preallocatedDecisionId = allocateEntityId('pd');
+    const preallocatedAuditId = allocateEntityId('aud');
+    await recordProductPermissionDecision({
+      coreDb,
+      decisionId: preallocatedDecisionId,
+      auditEventId: preallocatedAuditId,
+      ownerScope: 'server',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-server-prealloc',
+      subjectSummary: { kind: 'user', id: ownerUserId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy' },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'policy.write@decide',
+      auditActor: { kind: 'user', id: ownerUserId },
+    });
+    const linkedAudit = coreDb.sqlite
+      .prepare(
+        'SELECT audit_event_id, permission_decision_id, action FROM audit_events WHERE audit_event_id = ?'
+      )
+      .get(preallocatedAuditId) as
+      | { audit_event_id: string; permission_decision_id: string; action: string }
+      | undefined;
+    expect(linkedAudit).toEqual({
+      audit_event_id: preallocatedAuditId,
+      permission_decision_id: preallocatedDecisionId,
+      action: 'permission.decision',
+    });
+
+    // Reusing an existing auditEventId linked to a different decision refuses with 409 conflict without committing.
+    const conflictingDecisionId = allocateEntityId('pd');
+    await expect(
+      recordProductPermissionDecision({
+        coreDb,
+        decisionId: conflictingDecisionId,
+        auditEventId: preallocatedAuditId,
+        ownerScope: 'server',
+        policyEngineVersion: 'nanocore-policy:v1',
+        policySnapshotId: 'snap-server-conflict',
+        subjectSummary: { kind: 'user', id: ownerUserId },
+        action: 'workspace.configure',
+        resourceSummary: { kind: 'policy' },
+        contextSummary: { operation: 'policy.write' },
+        result: 'allow',
+        reasonCode: 'granted',
+        enforcementPoint: 'policy.write@decide',
+        auditActor: { kind: 'user', id: ownerUserId },
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(
+      coreDb.sqlite
+        .prepare('SELECT 1 FROM permission_decisions WHERE decision_id = ?')
+        .get(conflictingDecisionId)
+    ).toBeUndefined();
   });
 
   it('enforces finite-use Policy statement limits atomically and counts uses off-Main across scopes', async () => {
@@ -466,5 +537,179 @@ describe('Policy Tier 1 storage contracts', () => {
     await expect(
       recordBootPolicySelfCheckDecisions({ coreDb, bootId, kernel })
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('decides serving authorization from { dataRoot } snapshots only and throws typed 503 when absent', async () => {
+    const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
+      setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
+    const ownerOnly = { dataRoot };
+    const memberActor = { kind: 'session' as const, userId: memberUserId };
+    const localActor = { kind: 'local' as const, userId: ownerUserId };
+
+    // Without a loaded snapshot, every serving authorizer helper fails closed with 503 (no SQLite fallback).
+    for (const run of [
+      () => isCanonicalUserActive(ownerOnly, memberUserId),
+      () => isCurrentDeploymentAdministrator(ownerOnly, memberActor),
+      () =>
+        authorizeWorkspace(ownerOnly, memberActor, workspaceId, {
+          mutating: false,
+          policyOperation: 'workspace.read',
+        }),
+      () =>
+        authorizedWorkspaceSet(ownerOnly, memberActor, {
+          mutating: false,
+          policyOperation: 'workspace.read',
+        }),
+    ]) {
+      expect(run).toThrow(OperationError);
+      try {
+        run();
+      } catch (error) {
+        expect(error).toMatchObject({ code: 'authority_snapshot_unavailable', status: 503 });
+      }
+    }
+
+    // Mode 'none' serves user/server operations with { dataRoot } only, and throws 503 for Workspace queries.
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'none', actor: localActor }, () => {
+      expect(isCanonicalUserActive(ownerOnly, ownerUserId)).toBe(true);
+      expect(isCurrentDeploymentAdministrator(ownerOnly, localActor)).toBe(true);
+      const serverDecision = evaluateProductAuthorization(
+        ownerOnly,
+        localActor,
+        { kind: 'server' },
+        'workspace.configure',
+        true
+      );
+      expect(serverDecision.effect).toBe('allow');
+      expect(() =>
+        authorizeWorkspace(ownerOnly, localActor, workspaceId, {
+          mutating: false,
+          policyOperation: 'workspace.read',
+        })
+      ).toThrow(OperationError);
+    });
+
+    // Mode 'all' decides authorizedWorkspaceSet without a lifecycle port and excludes deleteAfter/restoring/deleted Workspaces.
+    const restoringWsId = allocateEntityId('ws');
+    const deletingWsId = allocateEntityId('ws');
+    const nowIso = new Date().toISOString();
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO workspace_registry (
+          workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision, created_at, updated_at
+        ) VALUES
+          (?, ?, 'active', 'restoring', NULL, 0, 1, ?, ?),
+          (?, ?, 'active', 'archiving', 1, 1, 1, ?, ?)`
+      )
+      .run(restoringWsId, ownerUserId, nowIso, nowIso, deletingWsId, ownerUserId, nowIso, nowIso);
+
+    await withWorkerWorkspaceMembership(
+      ownerOnly,
+      { mode: 'all', actor: memberActor, memberUserIds: [memberUserId] },
+      () => {
+        expect(
+          authorizedWorkspaceSet(ownerOnly, memberActor, {
+            mutating: false,
+            policyOperation: 'workspace.read',
+          })
+        ).toEqual([workspaceId]);
+        expect(
+          authorizeWorkspace(ownerOnly, memberActor, workspaceId, {
+            mutating: false,
+            policyOperation: 'workspace.read',
+          })
+        ).toEqual({ workspaceId, isOwner: false });
+      }
+    );
+
+    // Worker-entry authorizer takes pre-loaded admission record and reads token strictly from the loaded snapshot.
+    const tokenId = allocateEntityId('tok');
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO openkit_access_tokens (
+          token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json,
+          status, issued_at, expires_at
+        ) VALUES (?, ?, ?, 'workspace', 1, ?, 'active', ?, ?)`
+      )
+      .run(
+        tokenId,
+        'hash-worker-token-test',
+        memberUserId,
+        JSON.stringify([workspaceId]),
+        nowIso,
+        new Date(Date.now() + 3_600_000).toISOString()
+      );
+    const triggerActor = { kind: 'user' as const, id: memberUserId };
+    const admission: SchedulerAdmissionAuthorityRecord = {
+      workspaceId,
+      threadId: allocateEntityId('th'),
+      turnId: allocateEntityId('tu'),
+      triggerActor,
+      serverAdminTokenId: null,
+      credentialRef: { kind: 'token', id: tokenId },
+    };
+
+    // Without a loaded snapshot, Worker-entry authorizer throws typed 503 (never reads SQLite).
+    expect(() =>
+      currentWorkerLineageWorkspaceAuthority(
+        ownerOnly,
+        admission,
+        triggerActor,
+        'workspace.read',
+        true
+      )
+    ).toThrow(OperationError);
+
+    // With snapshot loaded via selectorForSchedulerAdmission, active token authorizes from { dataRoot } only.
+    await withWorkerWorkspaceMembership(ownerOnly, selectorForSchedulerAdmission(admission), () => {
+      expect(
+        currentWorkerLineageWorkspaceAuthority(
+          ownerOnly,
+          admission,
+          triggerActor,
+          'workspace.read',
+          true
+        )
+      ).toBe('member');
+    });
+
+    // Unknown token recorded in queriedTokenIds denies cleanly (null) instead of 503.
+    const missingAdmission: SchedulerAdmissionAuthorityRecord = {
+      ...admission,
+      credentialRef: { kind: 'token', id: allocateEntityId('tok') },
+    };
+    await withWorkerWorkspaceMembership(
+      ownerOnly,
+      selectorForSchedulerAdmission(missingAdmission),
+      () => {
+        expect(
+          currentWorkerLineageWorkspaceAuthority(
+            ownerOnly,
+            missingAdmission,
+            triggerActor,
+            'workspace.read',
+            true
+          )
+        ).toBeNull();
+      }
+    );
+
+    // Revoking the token causes immediate denial on the next snapshot load.
+    coreDb.sqlite
+      .prepare(
+        `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?`
+      )
+      .run(nowIso, tokenId);
+    await withWorkerWorkspaceMembership(ownerOnly, selectorForSchedulerAdmission(admission), () => {
+      expect(
+        currentWorkerLineageWorkspaceAuthority(
+          ownerOnly,
+          admission,
+          triggerActor,
+          'workspace.read',
+          true
+        )
+      ).toBeNull();
+    });
   });
 });

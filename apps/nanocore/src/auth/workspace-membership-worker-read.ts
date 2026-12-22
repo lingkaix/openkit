@@ -11,7 +11,14 @@ import {
 
 export type WorkspaceMembershipQuerySelector = WorkspaceMembershipSelection & {
   readonly actor?: WorkspaceAuthorityActorInput | undefined;
-} & ({ readonly mode: 'workspace'; readonly workspaceId: string } | { readonly mode: 'all' });
+  readonly extraUserIds?: readonly string[] | undefined;
+  readonly extraTokenIds?: readonly string[] | undefined;
+  readonly includeAdminTokensForUserIds?: readonly string[] | undefined;
+} & (
+    | { readonly mode: 'none' }
+    | { readonly mode: 'workspace'; readonly workspaceId: string }
+    | { readonly mode: 'all' }
+  );
 
 interface DataRootOwner {
   readonly dataRoot: string;
@@ -28,7 +35,8 @@ async function fetchWorkerWorkspaceAuthority(
   readonly snapshots: WorkspaceMembershipSnapshot[];
   readonly authority: WorkspaceAuthorityCoreSnapshot;
 }> {
-  const { mode, actor, ...scope } = selector;
+  const { mode, actor, extraUserIds, extraTokenIds, includeAdminTokensForUserIds, ...scope } =
+    selector;
   const { workspaceId, memberUserIds, ...selection } =
     'workspaceId' in scope ? scope : { ...scope, workspaceId: undefined };
 
@@ -37,15 +45,20 @@ async function fetchWorkerWorkspaceAuthority(
     mode,
     ...(workspaceId ? { targetWorkspaceId: workspaceId } : {}),
     ...(actor ? { actor } : {}),
+    ...(extraUserIds ? { extraUserIds } : {}),
+    ...(extraTokenIds ? { extraTokenIds } : {}),
+    ...(includeAdminTokensForUserIds ? { includeAdminTokensForUserIds } : {}),
   });
 
   const snapshots: WorkspaceMembershipSnapshot[] = [];
   let rowCount = 0;
 
+  const lineageUserIds = Object.keys(coreResult.authority.users);
+
   for (const entry of coreResult.visibleWorkspaces) {
-    const mergedUserIds = memberUserIds
-      ? [...new Set([...memberUserIds, entry.ownerUserId])]
-      : [entry.ownerUserId];
+    const mergedUserIds = [
+      ...new Set([...(memberUserIds ?? []), ...lineageUserIds, entry.ownerUserId]),
+    ];
     let snapshot: WorkspaceMembershipSnapshot | null = null;
     try {
       snapshot = await readWorkspaceMembershipOffMain(coreDb.dataRoot, {

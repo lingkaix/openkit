@@ -19,8 +19,21 @@ import {
   type OperationPolicy,
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
-import { SECURITY_CONTAINMENT_LIMITS } from '../storage/core-journal-codecs.js';
 import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
+
+/** Release-authored bounds are part of the fixed reviewed template, never operator configuration. */
+export const SECURITY_CONTAINMENT_LIMITS = Object.freeze({
+  version: 'containment/v1',
+  currentServer: 8,
+  currentWorkspace: 2,
+  cumulativeServer: 16,
+  cumulativeWorkspace: 4,
+  windowSeconds: 3_600,
+  pendingServer: 16,
+  pendingWorkspace: 4,
+  actionSeconds: 60,
+  reviewSeconds: 86_400,
+});
 
 /** Safe current references supplied by each native operation owner, never caller material. */
 export interface PolicyProposal {

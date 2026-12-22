@@ -4,21 +4,14 @@ import {
   type AuditEvent,
   allocateEntityId,
   deriveEntityId,
-  isEntityId,
   type PolicyDecisionV1,
-  PolicyDecisionV1Schema,
   type PolicyInvocationV1,
-  PolicyInvocationV1Schema,
   PolicyStatementReferenceV1Schema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { z } from 'zod';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
 import { executionCallIdForGate, type PendingRequestRecord } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
 import { userDbPath } from '../storage/fs-layout.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
@@ -29,20 +22,22 @@ import {
   listWorkspacePermissionDecisionsOffMain,
   type PreparedControlPermissionDecision,
   readPolicyStatementUseCountOffMain,
+  recordBootPolicySelfCheckDecisionsInTx,
   recordBootPolicySelfCheckOffMain,
   recordPermissionDecisionOffMain,
+  recordProductPermissionDecisionInTx,
+  type StoredPermissionDecisionRecord,
 } from './policy-storage.js';
-import {
-  PermissionDecisionRetainedV1Schema,
-  readAuditEventRowV1,
-  readPermissionDecisionRowV1,
-} from './retained-records-v1.js';
+import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
 
 export {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   type PreparedControlPermissionDecision,
   readPolicyStatementUseCountOffMain,
+  recordBootPolicySelfCheckDecisionsInTx,
+  recordProductPermissionDecisionInTx,
+  type StoredPermissionDecisionRecord,
 };
 
 /** Supported storage owner scopes for the first permission decision recorder. */
@@ -457,189 +452,6 @@ export function prepareControlPermissionDecision(
   };
 }
 
-/**
- * Records one immutable product-level permission decision row.
- *
- * @param input Product permission decision record input.
- */
-export function recordProductPermissionDecisionInDb(
-  input: RecordProductPermissionDecisionInput
-): void {
-  if (input.result === 'require_approval' && !input.requiredApprovalKind) {
-    throw new Error('require_approval permission decisions require requiredApprovalKind.');
-  }
-
-  const now = input.now ?? new Date();
-  const createdAt = now.toISOString();
-  const sqlite = permissionDecisionDb(input);
-  const auditEventId = permissionDecisionAuditEventId(input);
-  const retained = writeRetainedV1(input);
-  const mediation = PermissionDecisionRetainedV1Schema.parse({
-    ...input,
-    mediation:
-      input.mediation === undefined ? undefined : PolicyDecisionV1Schema.parse(input.mediation),
-    workspaceId: input.workspaceId ?? null,
-    requiredApprovalKind: input.requiredApprovalKind ?? null,
-    approvalId: input.approvalId ?? null,
-    auditEventId,
-    createdAt,
-  }).mediation;
-  if (mediation && input.enforcementPoint !== `${mediation.operation}@${mediation.stage}`)
-    throw new Error('PermissionDecision enforcement point projection is inconsistent.');
-  const policyInvocation =
-    input.policyInvocation === undefined
-      ? undefined
-      : PolicyInvocationV1Schema.parse(input.policyInvocation);
-  if (
-    policyInvocation &&
-    (mediation?.role !== 'gate' ||
-      policyInvocation.mode !== 'gate' ||
-      input.auditEventId ||
-      !auditEventId ||
-      policyInvocation.operation !== mediation.operation ||
-      policyInvocation.stage !== mediation.stage ||
-      policyInvocation.policyRevision !== input.policySnapshotId ||
-      policyInvocation.authorizationRevision !== mediation.authorizationRevision ||
-      policyInvocation.proposalDigest !== mediation.proposalDigest ||
-      !isDeepStrictEqual(policyInvocation.binding, mediation.binding) ||
-      !isDeepStrictEqual(policyInvocation.subject, mediation.subject) ||
-      policyInvocation.capabilityCallId !==
-        optionalStringField(input.contextSummary, 'capabilityCallId'))
-  )
-    throw new Error('Gate Policy invocation must match its decision and atomic linked Audit.');
-  const uses =
-    input.uses === undefined
-      ? []
-      : z
-          .array(
-            z
-              .object({
-                statement: PolicyStatementReferenceV1Schema,
-                limit: z.number().int().positive(),
-              })
-              .strict()
-          )
-          .min(1)
-          .parse(input.uses);
-  if (uses.length || (mediation?.consumedStatements.length ?? 0)) {
-    if (
-      !(
-        (input.ownerScope === 'workspace' &&
-          input.workspaceDb &&
-          input.workspaceId === input.workspaceDb.workspaceId) ||
-        (input.ownerScope === 'user' && input.userDb && input.workspaceId == null)
-      ) ||
-      mediation?.role !== 'final' ||
-      input.result !== 'allow' ||
-      mediation.kernel?.effect !== 'allow' ||
-      input.auditEventId ||
-      (input.ownerScope === 'workspace' &&
-        mediation.subject.process !== null &&
-        mediation.subject.process.workspaceId !== input.workspaceId)
-    )
-      throw new Error(
-        'Finite Policy uses require a final owner-scoped allow and atomic linked Audit.'
-      );
-    const requested = uses
-      .map(({ statement }) => JSON.stringify([statement.id, statement.digest]))
-      .sort();
-    const consumed = mediation.consumedStatements
-      .map(({ id, digest }) => JSON.stringify([id, digest]))
-      .sort();
-    if (
-      new Set(requested).size !== requested.length ||
-      JSON.stringify(requested) !== JSON.stringify(consumed)
-    )
-      throw new Error('Consumed Policy statements must exactly match requested finite-use limits.');
-  }
-
-  const publish = sqlite.transaction(() => {
-    for (const { statement, limit } of uses) {
-      if (
-        readPolicyStatementUseCount(
-          input.ownerScope === 'user' ? input.userDb! : input.workspaceDb!,
-          statement
-        ) >= limit
-      )
-        throw new Error('Policy statement use limit is exhausted.');
-    }
-    sqlite
-      .prepare(
-        `INSERT INTO permission_decisions (
-          decision_id,
-          schema_version,
-          owner_scope,
-          workspace_id,
-          policy_engine_version,
-          policy_snapshot_id,
-          subject_summary_json,
-          action,
-          resource_summary_json,
-          context_summary_json,
-          result,
-          reason_code,
-          enforcement_point,
-          mediation_json,
-          required_approval_kind,
-          approval_id,
-          audit_event_id,
-          created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.decisionId,
-        retained.schemaVersion,
-        input.ownerScope,
-        input.workspaceId ?? null,
-        input.policyEngineVersion,
-        input.policySnapshotId,
-        JSON.stringify(mediation ? null : input.subjectSummary),
-        input.action,
-        JSON.stringify(input.resourceSummary),
-        JSON.stringify(input.contextSummary),
-        input.result,
-        input.reasonCode,
-        mediation ? '' : input.enforcementPoint,
-        mediation === undefined ? null : JSON.stringify(mediation),
-        input.requiredApprovalKind ?? null,
-        input.approvalId ?? null,
-        auditEventId,
-        createdAt
-      );
-
-    if (auditEventId && !input.auditEventId) {
-      const txAdapter: Pick<StorageWriteTx, 'run'> = {
-        run: (sql, ...params) => sqlite.prepare(sql).run(...params),
-      };
-      appendAuditEvent(
-        txAdapter,
-        prepareAuditEvent({
-          action: 'permission.decision',
-          actor: input.auditActor ?? null,
-          auditEventId,
-          category: 'approval',
-          capabilityCallId: optionalStringField(input.contextSummary, 'capabilityCallId'),
-          errorCode: permissionAuditErrorCode(input),
-          itemId: optionalStringField(input.contextSummary, 'itemId'),
-          now,
-          outcome: permissionAuditOutcome(input.result),
-          permissionDecisionId: input.decisionId,
-          ...(policyInvocation === undefined ? {} : { policyInvocation }),
-          requestId: optionalStringField(input.contextSummary, 'requestId'),
-          resource: `permission:${input.action}`,
-          severity: permissionAuditSeverity(input.result),
-          summary: `Permission decision ${input.result}: ${input.action}`,
-          threadId: optionalStringField(input.contextSummary, 'threadId'),
-          turnId: optionalStringField(input.contextSummary, 'turnId'),
-          workspaceId: input.ownerScope === 'workspace' ? (input.workspaceId ?? null) : null,
-        })
-      );
-    }
-  });
-  if (uses.length) publish.immediate();
-  else publish();
-}
-
 /** Counts exact statement consumption from immutable final allows in this Workspace owner. */
 export function readPolicyStatementUseCount(
   workspaceDb: Pick<WorkspaceDb, 'sqlite' | 'workspaceId'> | Pick<UserDb, 'sqlite' | 'userId'>,
@@ -868,62 +680,6 @@ export function listUserPermissionDecisions(userDb: UserDb) {
 }
 
 /**
- * Returns the audit event id linked to a permission decision row.
- *
- * @param input Permission decision input.
- * @returns Linked audit event id when one should be stored.
- */
-function permissionDecisionAuditEventId(
-  input: RecordProductPermissionDecisionInput
-): string | null {
-  if (input.auditEventId) {
-    return input.auditEventId;
-  }
-
-  return allocateEntityId('aud');
-}
-
-/**
- * Maps a permission result to audit outcome.
- *
- * @param result Permission decision result.
- * @returns Audit outcome.
- */
-function permissionAuditOutcome(
-  result: PermissionDecisionResult
-): 'succeeded' | 'failed' | 'denied' | 'cancelled' {
-  if (result === 'deny') {
-    return 'denied';
-  }
-
-  return result === 'error' ? 'failed' : 'succeeded';
-}
-
-/**
- * Maps a permission result to audit severity.
- *
- * @param result Permission decision result.
- * @returns Audit severity.
- */
-function permissionAuditSeverity(result: PermissionDecisionResult): 'info' | 'warning' | 'error' {
-  if (result === 'allow' || result === 'not_applicable') {
-    return 'info';
-  }
-
-  return result === 'error' ? 'error' : 'warning';
-}
-
-/**
- * Returns the stable error code for failed permission audit rows.
- *
- * @param input Permission decision input.
- * @returns Error code when the audit outcome is failed.
- */
-function permissionAuditErrorCode(input: RecordProductPermissionDecisionInput): string | null {
-  return input.result === 'error' ? input.reasonCode : null;
-}
-
-/**
  * Reads an optional string field from a redacted summary object.
  *
  * @param value Summary value.
@@ -997,72 +753,6 @@ export function recordGatewayPolicyDecision(
   });
 }
 
-/**
- * Records an allowed worker-turn launch decision.
- *
- * @param input Worker-turn launch decision input.
- */
-export function recordWorkerTurnLaunchDecision(input: RecordWorkerTurnLaunchDecisionInput): void {
-  recordProductPermissionDecisionInDb({
-    workspaceDb: input.workspaceDb,
-    decisionId: allocateEntityId('pd'),
-    ownerScope: 'workspace',
-    workspaceId: input.workspaceId,
-    policyEngineVersion: 'nanocore-worker-policy:v1',
-    policySnapshotId: WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID,
-    subjectSummary: { kind: 'nanocore', id: 'worker-coordinator' },
-    action: 'runtime.launch',
-    resourceSummary: {
-      kind: 'worker-turn',
-      turnId: input.turnId,
-      threadId: input.threadId,
-      workspaceId: input.workspaceId,
-      goalId: input.goalId ?? null,
-      taskId: input.taskId ?? null,
-    },
-    contextSummary: { mode: input.goalId ? 'goal' : 'task' },
-    result: 'allow',
-    reasonCode: 'worker_turn_start_allowed',
-    enforcementPoint: 'runtime.worker_turn_loop.start',
-    ...(input.now ? { now: input.now } : {}),
-  });
-}
-
-/**
- * Selects the database that owns one permission decision row.
- *
- * @param input Product permission decision record input.
- * @returns SQLite handle that owns the row.
- * @throws Error when the required database handle is absent.
- */
-function permissionDecisionDb(input: RecordProductPermissionDecisionInput): CoreDb['sqlite'] {
-  if (input.ownerScope === 'workspace') {
-    if (!input.workspaceDb) {
-      throw new Error('Workspace-scoped permission decisions require workspaceDb.');
-    }
-
-    return input.workspaceDb.sqlite;
-  }
-
-  if (input.ownerScope === 'user') {
-    if (
-      !input.userDb ||
-      input.userDb.scope !== 'user' ||
-      input.workspaceDb ||
-      input.coreDb ||
-      input.workspaceId != null
-    )
-      throw new Error('User-scoped permission decisions require their exact User database.');
-    return input.userDb.sqlite;
-  }
-
-  if (!input.coreDb) {
-    throw new Error('Server-scoped permission decisions require coreDb.');
-  }
-
-  return input.coreDb.sqlite;
-}
-
 /** The boot owner alone fixes the two baseline actions and targets. */
 const BOOT_POLICY_REQUESTS = [
   { operation: 'api.call', target: 'object:nanocore', resourceKind: 'core-api' },
@@ -1087,119 +777,6 @@ export function recordBootPolicySelfCheckDecisions(
     decisions: [decisions[0]!, decisions[1]!],
     ...(input.now ? { now: input.now.toISOString() } : {}),
   });
-}
-
-/** Keeps retained selection, allocation and both decision/Audit pairs on the native connection. */
-export function recordBootPolicySelfCheckDecisionsInDb(input: {
-  readonly coreDb: CoreDb;
-  readonly bootId: string;
-  readonly policySnapshotId: string;
-  readonly decisions: readonly [
-    ReturnType<typeof projectKernelDecision>,
-    ReturnType<typeof projectKernelDecision>,
-  ];
-  readonly now?: string | undefined;
-}): void {
-  // Both decisions and Audit share this existing Core authority and rollback boundary.
-  input.coreDb.sqlite.transaction(() => {
-    const bootRows = input.coreDb.sqlite
-      .prepare(`SELECT * FROM permission_decisions
-      WHERE owner_scope = 'server' AND enforcement_point = 'boot.policy.self_check'
-      `)
-      .all() as PermissionDecisionRow[];
-    const existingRows = bootRows.filter(
-      (row) =>
-        optionalStringField(readPermissionDecisionRowV1(row).contextSummary, 'bootId') ===
-        input.bootId
-    );
-    if (existingRows.length !== 0 && existingRows.length !== BOOT_POLICY_REQUESTS.length)
-      throw new Error('Boot policy self-check record is contradictory.');
-    for (const [index, request] of BOOT_POLICY_REQUESTS.entries()) {
-      const process = 'process:nanocore';
-      const facts = input.decisions[index]!;
-      const existing = existingRows.filter((row) => row.action === request.operation);
-      if (existingRows.length > 0 && existing.length !== 1)
-        throw new Error('Boot policy self-check record is contradictory.');
-      const row = existing[0];
-      if (row) {
-        const linkedAudit = input.coreDb.sqlite
-          .prepare('SELECT * FROM audit_events WHERE audit_event_id = ?')
-          .get(row.audit_event_id) as Record<string, unknown> | undefined;
-        if (linkedAudit) {
-          try {
-            readAuditEventRowV1(linkedAudit);
-          } catch (cause) {
-            // Boot owns the pair's corruption diagnostic; a failed retained read still blocks retry.
-            throw new Error('Boot policy self-check record is contradictory.', { cause });
-          }
-        }
-        // Compare the known immutable core and leave additive storage columns untouched.
-        const expectedAudit = {
-          audit_event_id: row.audit_event_id,
-          permission_decision_id: row.decision_id,
-          workspace_id: null,
-          protocol_version: null,
-          thread_id: null,
-          turn_id: null,
-          item_id: null,
-          capability_call_id: null,
-          vault_grant_id: null,
-          request_id: null,
-          actor_json: null,
-          subject_json: null,
-          agent_id: null,
-          launch_id: null,
-          category: 'approval',
-          action: 'permission.decision',
-          resource: `permission:${request.operation}`,
-          resource_revision: null,
-          outcome: permissionAuditOutcome(row.result),
-          severity: permissionAuditSeverity(row.result),
-          summary: `Permission decision ${row.result}: ${request.operation}`,
-          error_code: null,
-          created_at: row.created_at,
-          occurred_at: row.created_at,
-        };
-        if (
-          !isEntityId('pd', row.decision_id) ||
-          row.decision_id.split('_')[1]?.[14] !== '7' ||
-          row.workspace_id !== null ||
-          row.policy_engine_version !== 'policy-kernel:v1' ||
-          row.policy_snapshot_id !== input.policySnapshotId ||
-          row.result !== facts.result ||
-          row.reason_code !== facts.reasonCode ||
-          row.required_approval_kind !== null ||
-          row.approval_id !== null ||
-          optionalStringField(JSON.parse(row.subject_summary_json), 'id') !== process ||
-          optionalStringField(JSON.parse(row.subject_summary_json), 'kind') !== 'process' ||
-          optionalStringField(JSON.parse(row.resource_summary_json), 'id') !== request.target ||
-          optionalStringField(JSON.parse(row.resource_summary_json), 'kind') !==
-            request.resourceKind ||
-          JSON.parse(row.context_summary_json).boot !== true ||
-          !isEntityId('aud', row.audit_event_id) ||
-          !linkedAudit ||
-          Object.entries(expectedAudit).some(([key, value]) => linkedAudit[key] !== value)
-        )
-          throw new Error('Boot policy self-check record is contradictory.');
-        continue;
-      }
-      recordProductPermissionDecisionInDb({
-        coreDb: input.coreDb,
-        decisionId: allocateEntityId('pd'),
-        ownerScope: 'server',
-        result: facts.result,
-        reasonCode: facts.reasonCode,
-        policyEngineVersion: 'policy-kernel:v1',
-        policySnapshotId: input.policySnapshotId,
-        subjectSummary: { id: process, kind: 'process' },
-        action: request.operation,
-        resourceSummary: { id: request.target, kind: request.resourceKind },
-        contextSummary: { boot: true, bootId: input.bootId, kernelTrace: facts.kernelTrace },
-        enforcementPoint: 'boot.policy.self_check',
-        ...(input.now ? { now: new Date(input.now) } : {}),
-      });
-    }
-  })();
 }
 
 /** Original captured source authority on the actual Workspace connection. */

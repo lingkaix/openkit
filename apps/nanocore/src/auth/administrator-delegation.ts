@@ -8,6 +8,8 @@ import {
 } from './access-token-store.js';
 import type { Actor } from './identity.js';
 
+export { readBootstrapAuthorityOffMain } from './identity-storage.js';
+
 /** The original ceremony names the exact bootstrap credential, even when several belong to the same owner. */
 export function readBootstrapAuthority(coreDb: CoreDb, actor: Actor) {
   const original = coreDb.db.all<{

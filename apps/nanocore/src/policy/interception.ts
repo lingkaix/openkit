@@ -13,22 +13,16 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import {
+  type AuthorityDataRoot,
   evaluateProductAuthorization,
   isCurrentServerPolicyAuthor,
 } from '../auth/operation-authorizer.js';
 import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
-import { requireNativeCoordinatorGoal } from '../runtime/goal-owner.js';
-import type { GoalTaskPolicyReadPort } from '../runtime/goal-task-policy-context.js';
-import { readVaultRequesterAuthority } from '../runtime/worker-credential-authority.js';
-import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { UserScope } from '../storage/user-memory-records.js';
-import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
 import { readAdmittedPolicyDocument } from './admitted-document.js';
-import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import {
-  type PolicyUseDecision,
   type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCountOffMain,
   recordProductPermissionDecision,
@@ -211,7 +205,7 @@ export class PolicyInterception {
 
   /** Resource availability only: an open group supplies no caller or Kernel authority. */
   static isExposureAvailable(input: {
-    readonly coreDb: CoreDb | undefined;
+    readonly coreDb: AuthorityDataRoot | CoreDb | undefined;
     readonly policy: unknown;
     readonly exposure:
       | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
@@ -228,13 +222,14 @@ export class PolicyInterception {
     if (!policy.prohibitions?.length) return true;
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
-    if (input.coreDb) readAdmittedPolicyDocument(input.coreDb, document);
+    if (input.coreDb && 'sqlite' in input.coreDb)
+      readAdmittedPolicyDocument(input.coreDb, document);
     return false;
   }
 
   /** Native requested conversation only; fixed activation adds a required, narrowing Kernel class. */
   static isConversationAvailable(input: {
-    readonly coreDb: CoreDb | undefined;
+    readonly coreDb: AuthorityDataRoot | CoreDb | undefined;
     readonly policy: unknown;
     readonly store: Pick<ThreadVisibilityReadPort, 'getThread'>;
     readonly actor: Parameters<typeof evaluateProductAuthorization>[1];
@@ -264,92 +259,8 @@ export class PolicyInterception {
     );
     if (decision.effect !== 'allow') return false;
     // File presence is not human admission. Only the original confirmed native change enables it.
-    readAdmittedPolicyDocument(input.coreDb, document);
+    if ('sqlite' in input.coreDb) readAdmittedPolicyDocument(input.coreDb, document);
     return true;
-  }
-
-  /** Repeats the actual caller, Coordinator and optional Task composition for all governed Vault operations. */
-  static readVaultAuthority(input: {
-    readonly coreDb: CoreDb;
-    readonly store: GoalTaskPolicyReadPort;
-    readonly workspaceDb: WorkspaceDb;
-    readonly workspaceId: string;
-    readonly requester: VaultBindingRequester;
-    readonly coordinator: Parameters<typeof requireNativeCoordinatorGoal>[1] | null;
-    readonly worker: {
-      readonly lineage: SchedulerExecutionLineage;
-      readonly goalLinked: boolean;
-    } | null;
-    readonly subject: PolicyProposal['subject'];
-    readonly resource: PolicyProposal['resource'];
-    readonly operation: string;
-    readonly mutating: boolean;
-    readonly taskPolicy:
-      | Pick<ReturnType<typeof createGoalTaskPolicyService>, 'evaluateTask' | 'readTaskDecision'>
-      | null
-      | undefined;
-    readonly decision?: PolicyUseDecision;
-  }): {
-    kernel: PolicyDecision;
-    goal: GoalTaskAccessResult | null;
-    revision: string;
-    authorizationUses: InterceptionInput['authorizationUses'];
-    callerRevision: string;
-    coordinator: ReturnType<typeof requireNativeCoordinatorGoal> | null;
-  } {
-    const evaluated = readVaultRequesterAuthority(
-      input.coreDb,
-      input.workspaceId,
-      input.requester,
-      input.operation,
-      input.mutating
-    );
-    const currentCoordinator = input.coordinator
-      ? requireNativeCoordinatorGoal(input.workspaceDb, input.coordinator)
-      : null;
-    const goalInput = input.worker
-      ? {
-          workspaceDb: input.workspaceDb,
-          lineage: input.worker.lineage,
-          subject: input.subject,
-          operation: input.operation,
-          resource: input.resource,
-          humanKernel: evaluated.decision,
-        }
-      : null;
-    const taskPolicy =
-      input.worker && !input.worker.goalLinked && input.subject.principal.kind === 'agent'
-        ? createGoalTaskPolicyService({ coreDb: input.coreDb, store: input.store })
-        : input.taskPolicy;
-    let goal: GoalTaskAccessResult | null = null;
-    let authorizationUses: InterceptionInput['authorizationUses'] = [];
-    if (taskPolicy && goalInput) {
-      if (input.decision)
-        goal = taskPolicy.readTaskDecision({ ...goalInput, decision: input.decision });
-      else {
-        const evaluatedTask = taskPolicy.evaluateTask(goalInput);
-        goal = evaluatedTask;
-        authorizationUses = evaluatedTask?.authorizationUses ?? [];
-      }
-    }
-    if (
-      input.worker &&
-      (input.worker.goalLinked || input.subject.principal.kind === 'agent') &&
-      !goal
-    )
-      throw new Error('Current Goal Task authority is unavailable.');
-    return {
-      kernel: goal?.kernel ?? evaluated.decision,
-      goal,
-      revision: policyDigest({
-        caller: evaluated,
-        goalTask: goal?.authorizationRevision ?? null,
-        coordinator: currentCoordinator,
-      }),
-      authorizationUses,
-      callerRevision: policyDigest(evaluated),
-      coordinator: currentCoordinator,
-    };
   }
 
   /** Repeats the existing whole-volume audience meaning using actual native SQL readers. */

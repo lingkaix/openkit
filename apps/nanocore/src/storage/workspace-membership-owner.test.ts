@@ -7,7 +7,6 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
-import { withWorkspaceMembershipWriteTransaction } from '../auth/workspace-membership-native.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
@@ -15,6 +14,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { runPlacementMembershipSql } from '../test-support/workspace-membership-location.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from '../test-support/workspace-membership-tx.js';
 import {
   ensureUserQuickChatWorkspace,
   publishWorkspaceOwnerMembership as recordWorkspaceOwnerMembership,

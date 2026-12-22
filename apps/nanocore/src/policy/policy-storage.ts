@@ -421,7 +421,24 @@ export function recordProductPermissionDecisionInTx(
     createdAt
   );
 
-  if (auditEventId && !decision.auditEventId) {
+  const existingAudit = decision.auditEventId
+    ? tx.get<{
+        readonly audit_event_id: string;
+        readonly permission_decision_id: string | null;
+      }>(
+        'SELECT audit_event_id, permission_decision_id FROM audit_events WHERE audit_event_id = ?',
+        decision.auditEventId
+      )
+    : undefined;
+  if (existingAudit) {
+    if (existingAudit.permission_decision_id !== decision.decisionId) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Policy',
+        check: 'linked-audit',
+        stage: 'apply',
+      });
+    }
+  } else {
     appendAuditEvent(
       tx,
       prepareAuditEvent({
@@ -489,12 +506,16 @@ export function recordBootPolicySelfCheckDecisionsInTx(
       if (linkedAudit) {
         try {
           readAuditEventRowV1(linkedAudit);
-        } catch {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Policy',
-            check: 'boot-self-check',
-            stage: 'apply',
-          });
+        } catch (cause) {
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            {
+              owner: 'Policy',
+              check: 'boot-self-check',
+              stage: 'apply',
+            },
+            { cause }
+          );
         }
       }
       const expectedAudit = {

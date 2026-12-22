@@ -1,8 +1,6 @@
-import {
-  admitWorkspaceMemberInWorkspaceDb,
-  withWorkspaceMembershipWriteTransaction,
-} from '../auth/workspace-membership-native.js';
+import { admitWorkspaceMemberInWorkspaceDb } from '../auth/workspace-membership-native.js';
 import { type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './workspace-membership-tx.js';
 
 /**
  * Records one active human and a non-owner Workspace membership in Workspace DB for a fixture.

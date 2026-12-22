@@ -3,10 +3,7 @@ import { type ActorRef, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { and, eq, isNull } from 'drizzle-orm';
 import { vi } from 'vitest';
-import {
-  admitWorkspaceMemberInWorkspaceDb,
-  withWorkspaceMembershipWriteTransaction,
-} from '../auth/workspace-membership-native.js';
+import { admitWorkspaceMemberInWorkspaceDb } from '../auth/workspace-membership-native.js';
 import { collectionTableName, quoteIdent } from '../generative-kernel/native.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { openExistingAppDb } from '../storage/app-db.js';
@@ -33,6 +30,7 @@ import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { ensureLocalUser } from './local-user.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './workspace-membership-tx.js';
 
 export { closeWorkspaceProductReadHandles, shutdownControlStoreWorkerClient };
 

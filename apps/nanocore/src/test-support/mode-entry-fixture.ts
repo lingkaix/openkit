@@ -15,10 +15,7 @@ import { allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { expect, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createBetterAuth } from '../auth/better-auth.js';
-import {
-  admitWorkspaceMemberInWorkspaceDb,
-  withWorkspaceMembershipWriteTransaction,
-} from '../auth/workspace-membership-native.js';
+import { admitWorkspaceMemberInWorkspaceDb } from '../auth/workspace-membership-native.js';
 import { importWorkspaceSkill, loadWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -60,6 +57,7 @@ import { asPiAiGatewayClientDouble } from './pi-ai-gateway-client-double.js';
 import { createTestServerWorkStore } from './server-work-store.js';
 import { shutdownTestStoreWorker } from './store.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './workspace-membership-tx.js';
 
 export const STORAGE_REF = 'wst_00000000-0000-7ac8-9f6c-13552db6aa87';
 export const SELECTED_CHOICE = {

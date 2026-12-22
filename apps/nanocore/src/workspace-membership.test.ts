@@ -6,10 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import type { BetterAuthServer } from './auth/middleware.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
-import {
-  removeWorkspaceMemberInWorkspaceDb,
-  withWorkspaceMembershipWriteTransaction,
-} from './auth/workspace-membership-native.js';
+import { removeWorkspaceMemberInWorkspaceDb } from './auth/workspace-membership-native.js';
 import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { FsStore } from './lib/store.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -27,6 +24,7 @@ import {
   readOwnerMembershipRows,
   removePlacementTestMember,
 } from './test-support/workspace-membership-location.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './test-support/workspace-membership-tx.js';
 import {
   ensureUserQuickChatWorkspace,
   WorkspaceOwnerMembershipRemovedError,

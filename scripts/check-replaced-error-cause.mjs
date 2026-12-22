@@ -156,7 +156,6 @@ artifact-operations.ts 570c6fa30b2b0276 81bd81a5deee4020 8f25d21f72bccdbd fdf432
 artifact-reviews.ts ef5176b4cbb49ae1 b9355a3f335f2de3 57dcff1c019c0111 e08794c64414ca27 e7deed23aa4f8d06 e7deed23aa4f8d06 | Artifact Review validation delegates refusal construction to the Review owner.
 artifact-reviews.ts 55104ee768721e72 | The Artifact Proposal owner maps apply errors to its public refusal.
 auth/admin-recovery.ts f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
-auth/better-auth-adapter.ts c045345d1f9d6c99 | The authentication adapter translates a refusal into the external API error shape.
 catalog/catalog-operations.ts 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-ecosystem-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-local-source.ts 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.

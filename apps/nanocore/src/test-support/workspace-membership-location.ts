@@ -9,7 +9,6 @@ import type {
 import {
   readWorkspaceInvitationRowsFromSqlite,
   readWorkspaceMembershipRowsFromSqlite,
-  withWorkspaceMembershipWriteTransaction,
 } from '../auth/workspace-membership-native.js';
 import { type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
@@ -20,6 +19,7 @@ import {
   removeWorkspaceMember,
 } from '../workspace-sharing.js';
 import { workspaceMembershipDecisionFixture } from './resource-policy.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './workspace-membership-tx.js';
 
 /** Observe only this SQLite file, not a fallback membership projection or live writer. */
 export function readMembershipLocationRows(

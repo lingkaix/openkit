@@ -30,6 +30,7 @@ import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.
 import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { runOpenKitOperatorCli } from './admin-recovery.js';
+import { readBootstrapAuthorityOffMain } from './administrator-delegation.js';
 import { createBetterAuth } from './better-auth.js';
 import { consumeServerBootstrapToken, ensureServerBootstrapToken } from './bootstrap-token.js';
 import {
@@ -42,6 +43,7 @@ import {
   sessionExistsOffMain,
   writeBetterAuthOffMain,
 } from './identity-storage.js';
+import { requireWorkspaceMembershipWriter } from './workspace-membership-context.js';
 
 const roots: string[] = [];
 const openHandles: Database.Database[] = [];
@@ -566,5 +568,77 @@ describe('Identity Tier 1 storage contracts', () => {
     } catch (error) {
       expect(error).toBeInstanceOf(OperationError);
     }
+  });
+
+  it('supports mode none Core authority reads without scanning workspaces and refuses unregistered membership writers', async () => {
+    const { dataRoot, coreDb, adminUserId, adminTokenId } = await setupBootstrappedCore(
+      'openkit-id-contract-none-'
+    );
+    const memberUserId = insertHumanUser(coreDb, 'none-member@example.test');
+    const workspaceId = allocateEntityId('ws');
+    seedWorkspaceGeneration(dataRoot, coreDb, {
+      workspaceId,
+      ownerUserId: adminUserId,
+      memberUserId,
+      generation: 1,
+      lifecycleState: 'active',
+    });
+
+    const coreOnly = await readCoreAuthorityOffMain(dataRoot, {
+      dataRoot,
+      mode: 'none',
+      actor: {
+        kind: 'token',
+        userId: adminUserId,
+        tokenId: adminTokenId,
+        tokenScope: 'server-admin',
+      },
+      extraUserIds: [memberUserId],
+    });
+    expect(coreOnly.authority.mode).toBe('none');
+    expect(coreOnly.authority.workspacesComplete).toBe(false);
+    expect(coreOnly.authority.workspaces).toEqual({});
+    expect(coreOnly.visibleWorkspaces).toEqual([]);
+    expect(coreOnly.authority.users[adminUserId]?.active).toBe(true);
+    expect(coreOnly.authority.users[memberUserId]?.active).toBe(true);
+    expect(coreOnly.authority.tokensById[adminTokenId]?.tokenId).toBe(adminTokenId);
+
+    // Unregistered legacy membership writer fails closed with typed 503.
+    expect(() => requireWorkspaceMembershipWriter()).toThrow(OperationError);
+    try {
+      requireWorkspaceMembershipWriter();
+      throw new Error('Expected 503');
+    } catch (error) {
+      expect(error).toMatchObject({
+        code: 'workspace_membership_write_unavailable',
+        status: 503,
+      });
+    }
+
+    // Off-Main bootstrap authority read distinguishes exact bootstrap credential from same-owner and other-user tokens.
+    expect(
+      await readBootstrapAuthorityOffMain(dataRoot, {
+        kind: 'token',
+        userId: adminUserId,
+        tokenId: adminTokenId,
+        tokenScope: 'server-admin',
+      })
+    ).toEqual({ owner: true, bootstrap: true });
+    expect(
+      await readBootstrapAuthorityOffMain(dataRoot, {
+        kind: 'token',
+        userId: adminUserId,
+        tokenId: allocateEntityId('tok'),
+        tokenScope: 'server-admin',
+      })
+    ).toEqual({ owner: true, bootstrap: false });
+    expect(
+      await readBootstrapAuthorityOffMain(dataRoot, {
+        kind: 'token',
+        userId: memberUserId,
+        tokenId: adminTokenId,
+        tokenScope: 'server-admin',
+      })
+    ).toEqual({ owner: false, bootstrap: true });
   });
 });

@@ -1,11 +1,8 @@
-import { createHash } from 'node:crypto';
-import { OpenKitConfigSchema, type PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
+import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
-  type ActorRef,
   allocateEntityId,
   isSealedTurnTerminal,
-  PolicyDelegationV1Schema,
-  PolicyDigestV1Schema,
+  type PolicyDelegationV1Schema,
   type PolicyDocumentV1,
   PolicyPermissionV1Schema,
   type PolicySubjectV1Schema,
@@ -13,18 +10,14 @@ import {
   type Turn,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { z } from 'zod';
-import { goalDomainSupportError } from '../auth/goal-domain-support.js';
+import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import {
-  authorizeWorkspace,
-  evaluateProductAuthorization,
-  isCurrentDeploymentAdministrator,
-} from '../auth/operation-authorizer.js';
+import { authorizeWorkspace, evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { OperationError } from '../operation-error.js';
 import {
   goalActor,
   readGoalView,
@@ -94,71 +87,8 @@ export type GoalDomainPolicyDependencies = {
     }
 );
 
-interface GoalApprovalPendingRow {
-  readonly request_id: string;
-  readonly workspace_id: string;
-  readonly thread_id: string;
-  readonly kind: string;
-  readonly requester_kind: string;
-  readonly agent_id: string | null;
-  readonly state: string;
-  readonly resolution: string | null;
-  readonly claim: string;
-  readonly disposition: string | null;
-  readonly deciding_actor_kind: string | null;
-  readonly deciding_actor_id: string | null;
-  readonly deciding_actor_context_json: string | null;
-  readonly decided_at: string | null;
-  readonly governed_intent_json: string | null;
-}
-
-function readGoalApprovalPendingRequest(sqlite: WorkspaceDb['sqlite'], requestId: string) {
-  const row = sqlite
-    .prepare(
-      `SELECT request_id, workspace_id, thread_id, kind, requester_kind, agent_id, state,
-              resolution, claim, disposition, deciding_actor_kind, deciding_actor_id,
-              deciding_actor_context_json, decided_at, governed_intent_json
-       FROM pending_requests WHERE request_id = ?`
-    )
-    .get(requestId) as GoalApprovalPendingRow | undefined;
-  if (!row) return null;
-  const decidingActor =
-    row.deciding_actor_kind && row.deciding_actor_id
-      ? ({ kind: row.deciding_actor_kind, id: row.deciding_actor_id } as ActorRef)
-      : null;
-  const decidingActorContext = row.deciding_actor_context_json
-    ? (JSON.parse(row.deciding_actor_context_json) as Actor)
-    : null;
-  const governedIntent = row.governed_intent_json
-    ? (JSON.parse(row.governed_intent_json) as Record<string, unknown>)
-    : null;
-  return {
-    requestId: row.request_id,
-    workspaceId: row.workspace_id,
-    threadId: row.thread_id,
-    kind: row.kind,
-    requesterKind: row.requester_kind,
-    agentId: row.agent_id,
-    state: row.state,
-    resolution: row.resolution,
-    claim: row.claim,
-    disposition: row.disposition,
-    decidingActor,
-    decidingActorContext,
-    decidedAt: row.decided_at,
-    governedIntent,
-  };
-}
-
 /** Known ended or unapproved authority is distinct from a failed dependency read. */
 class GoalDomainUnavailable extends Error {}
-
-const CapturedDomain = z
-  .object({
-    statement: PolicyDelegationV1Schema,
-    digest: PolicyDigestV1Schema,
-  })
-  .strict();
 
 /** Shared read bodies retain current approval, Policy, credential and original-use predicates. */
 function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
@@ -178,114 +108,27 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
     return current;
   }
 
-  function approved(workspaceId: string, requestId: string, ownDecision?: PolicyUseDecision) {
-    const db = deps.repositoryWorkspaceDb(workspaceId);
-    const request = readGoalApprovalPendingRequest(db.sqlite, requestId);
-    const intent = request?.governedIntent;
-    const capture = CapturedDomain.parse(intent?.goalDomain);
-    const statement = capture.statement;
-    const source = statement.source;
-    if (
-      statement.kind !== 'delegation' ||
-      statement.purpose !== 'goal-domain' ||
-      statement.state !== 'inactive' ||
-      !source ||
-      policyDigest(statement) !== capture.digest ||
-      source.workspaceId !== workspaceId ||
-      source.approvalRequestId !== requestId ||
-      request?.workspaceId !== workspaceId ||
-      request.kind !== 'approval' ||
-      request.requesterKind !== 'coordinator' ||
-      request.state !== 'resolved' ||
-      request.resolution !== 'granted' ||
-      request.claim !== 'finished' ||
-      request.disposition !== 'approved-executed' ||
-      request.decidingActor?.kind !== 'user' ||
-      !request.decidingActorContext ||
-      request.decidingActor.id !== request.decidingActorContext.userId ||
-      !request.decidedAt ||
-      intent?.operation !== 'goal.plan.approve' ||
-      intent.goalId !== source.goalId ||
-      intent.planVersionId !== source.planVersionId ||
-      intent.digest !== source.planDigest ||
-      statement.delegate.kind !== 'agent' ||
-      statement.delegate.id !== request.agentId
-    )
-      throw new GoalDomainUnavailable(
-        'Goal domain requires the exact completed joint human approval.'
-      );
-    const view = readNativeGoalView(db, source.goalId, 'use');
-    const version = view.versions.find((item) => item.planVersionId === source.planVersionId);
-    if (
-      !view.goal ||
-      view.goal.workspaceId !== workspaceId ||
-      view.goal.threadId !== request.threadId ||
-      view.goal.activePlanVersionId !== source.planVersionId ||
-      !version ||
-      version.goalId !== source.goalId ||
-      version.pendingRequestId !== requestId ||
-      version.digest !== source.planDigest ||
-      version.bytes !== intent.bytes ||
-      `sha256:${createHash('sha256').update(version.bytes).digest('hex')}` !== source.planDigest
-    )
-      throw new GoalDomainUnavailable('Goal-domain Plan is absent, obsolete or closed.');
-    const actor = request.decidingActorContext;
-    const active: GoalDomainStatement = {
-      ...statement,
-      purpose: 'goal-domain',
-      source,
-      state: 'active',
-      author: { kind: 'human', id: actor.userId },
-      authority: { kind: 'human', userId: actor.userId },
-      authoredAt: request.decidedAt,
+  function approved(
+    _workspaceId: string,
+    _requestId: string,
+    _ownDecision?: PolicyUseDecision
+  ): {
+    readonly statement: GoalDomainStatement;
+    readonly actor: Actor;
+    readonly goal: NonNullable<ReturnType<typeof readGoalView>['goal']>;
+    readonly request: {
+      readonly requestId: string;
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly decidingActorContext: Actor;
+      readonly decidedAt: string;
     };
-    validatePolicyDocument({ schemaVersion: 1, statements: [active] });
-    const anchor = active.lifetime.anchor;
-    if (
-      anchor.owner.kind !== 'workspace' ||
-      anchor.owner.workspaceId !== workspaceId ||
-      anchor.kind !== 'goal' ||
-      anchor.id !== source.goalId ||
-      (active.lifetime.notAfter && Date.now() >= Date.parse(active.lifetime.notAfter)) ||
-      (active.lifetime.uses !== undefined &&
-        readPolicyStatementUseCount(db, { id: active.id, digest: policyDigest(active) }) -
-          (ownDecision &&
-          policyStatementUsedByDecision(
-            db,
-            { id: active.id, digest: policyDigest(active) },
-            ownDecision
-          )
-            ? 1
-            : 0) >=
-          active.lifetime.uses)
-    )
-      throw new GoalDomainUnavailable('Goal-domain lifetime is unavailable.');
-    if (
-      !authorizeWorkspace(deps.coreDb, actor, workspaceId, {
-        policyOperation: 'workspace.write',
-        mutating: true,
-      })
-    )
-      throw new GoalDomainUnavailable('Goal-domain deciding credential is no longer authorized.');
-    const supportError = goalDomainSupportError({
-      statement: active,
-      workspaceId,
-      goalId: source.goalId,
-      store: deps.store,
-      actor,
-      administratorEligible: isCurrentDeploymentAdministrator(deps.coreDb, actor),
-    });
-    if (supportError) throw new GoalDomainUnavailable(supportError);
-    for (const action of active.scope.actions) {
-      if (
-        !authorizeWorkspace(deps.coreDb, actor, workspaceId, {
-          policyOperation: action as keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS,
-          mutating: true,
-        })
-      )
-        throw new GoalDomainUnavailable('Goal-domain scope exceeds the deciding human authority.');
-    }
-    return { statement: active, actor, goal: view.goal, request };
+  } {
+    throw new OperationError(
+      'goal_domain_storage_unavailable',
+      'Goal-domain approval verification requires off-Main Gate and Goal storage readers.',
+      503
+    );
   }
 
   function currentGoalHuman(

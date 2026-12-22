@@ -5,6 +5,7 @@ import type {
   WorkspaceRegistryStatus,
 } from '@openkit/protocol/retained';
 import { asc, eq } from 'drizzle-orm';
+import { OperationError } from '../operation-error-core.js';
 import type { WorkspaceDb } from '../storage/lifecycle-commit-p03.js';
 import { workspaceInvitations, workspaceMembers } from '../storage/schema/workspace-membership.js';
 import type { OpenKitAccessTokenRecord } from './access-token-store.js';
@@ -93,7 +94,7 @@ export interface WorkspaceAuthorityUserFact {
 /** Single-decision Core authority facts read off Main alongside generation-pinned membership snapshots. */
 export interface WorkspaceAuthorityCoreSnapshot {
   readonly dataRoot: string;
-  readonly mode: 'workspace' | 'all';
+  readonly mode: 'none' | 'workspace' | 'all';
   readonly targetWorkspaceId?: string | undefined;
   readonly workspaces: Readonly<Record<string, WorkspaceAuthorityRegistryFact>>;
   readonly workspacesComplete: boolean;
@@ -108,6 +109,7 @@ export interface WorkspaceAuthorityCoreSnapshot {
     | undefined;
   readonly users: Readonly<Record<string, WorkspaceAuthorityUserFact>>;
   readonly tokensById: Readonly<Record<string, OpenKitAccessTokenRecord>>;
+  readonly queriedTokenIds?: readonly string[] | undefined;
 }
 
 /** Typed parameters for the off-Main `core.workspace-authority-read` snapshot query. */
@@ -315,6 +317,15 @@ export function resolveWorkspaceAuthoritySnapshot(
   return context?.dataRoot === dataRoot ? context.authority : undefined;
 }
 
+/** Returns all Workspace membership snapshots loaded into the active request context for `dataRoot`. */
+export function listLoadedWorkspaceMembershipSnapshots(
+  dataRoot: string
+): readonly WorkspaceMembershipSnapshot[] {
+  const context = requestMembershipStorage.getStore();
+  if (context?.dataRoot !== dataRoot || !context.snapshots) return [];
+  return [...context.snapshots.values()];
+}
+
 /** Closes the registered Worker read handle on generation switch or mutation. */
 export function invalidateWorkspaceMembershipSnapshot(
   dataRoot: string,
@@ -333,11 +344,13 @@ export function registerWorkspaceMembershipWriter(writer: WorkspaceMembershipSyn
   registeredWriter = writer;
 }
 
-/** Returns the registered Identity P04 Workspace-DB writer (available inside Storage Worker / test-support). */
+/** Refuses unmigrated direct Workspace-DB membership writes once the single registered path is active. */
 export function requireWorkspaceMembershipWriter(): WorkspaceMembershipSyncWriter {
   if (!registeredWriter) {
-    throw new Error(
-      'Identity Workspace membership writer is only available on the Storage Worker.'
+    throw new OperationError(
+      'workspace_membership_write_unavailable',
+      'Workspace membership writes require registered storage operations.',
+      503
     );
   }
   return registeredWriter;

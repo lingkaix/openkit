@@ -6,10 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { MessageChannel, receiveMessageOnPort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
-import {
-  admitWorkspaceMemberInWorkspaceDb,
-  withWorkspaceMembershipWriteTransaction,
-} from '../auth/workspace-membership-native.js';
+import { admitWorkspaceMemberInWorkspaceDb } from '../auth/workspace-membership-native.js';
 import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { ensureWorkspaceLayoutRoot, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
@@ -18,6 +15,7 @@ import {
   recordWorkspaceOwnerMembership as reserveWorkspaceOwnerMembership,
 } from '../storage/workspace-owner-records.js';
 import { initialWorkspaceW1 } from '../storage/workspace-recovery-target-native.js';
+import { withTestWorkspaceMembershipWriteTransaction as withWorkspaceMembershipWriteTransaction } from './workspace-membership-tx.js';
 
 let publisher: Worker | undefined;
 function setupPublisher() {

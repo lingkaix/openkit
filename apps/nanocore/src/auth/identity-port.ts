@@ -19,6 +19,7 @@ export {
 export {
   hasRegisteredWorkspaceMembershipReader,
   invalidateWorkspaceMembershipSnapshot,
+  listLoadedWorkspaceMembershipSnapshots,
   listWorkspaceDeletionInvitationClosureRows,
   listWorkspaceDeletionMembershipClosureRows,
   projectWorkspaceInvitationRow,

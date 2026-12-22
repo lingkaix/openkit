@@ -23,6 +23,7 @@ import {
   isOpenKitAccessTokenSecret,
 } from './access-token.js';
 import {
+  ADMIN_RECOVERY_REQUIRED,
   AdminRecoveryError,
   recoveryAuditSummary,
   recoveryRequired,
@@ -330,7 +331,7 @@ async function commitRecovery(
     return recoverySummary(envelope, auditEventId);
   } catch (error) {
     if (error instanceof OperationError && error.code === 'recovery_required') {
-      throw recoveryRequired();
+      throw new AdminRecoveryError('recovery_required', ADMIN_RECOVERY_REQUIRED, { cause: error });
     }
     throw error;
   }

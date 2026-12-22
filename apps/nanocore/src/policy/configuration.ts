@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
   evaluateOwnedUserOperation,
@@ -31,12 +32,13 @@ import {
 } from '../runtime/openkit-generative-supply.js';
 import { OPENKIT_WORK_MCP_ID, OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
-  listExportableWorkspacePermissionDecisions,
   listServerPermissionDecisions,
+  listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,
+  type StoredPermissionDecisionRecord,
 } from './permission-decisions.js';
-import { readAuditEventRowV1 } from './retained-records-v1.js';
 import {
   EMPTY_POLICY_DOCUMENT,
   policyResourceUser,
@@ -45,6 +47,24 @@ import {
   validatePolicyDocument,
 } from './statements.js';
 import { policyScopeContains } from './workspace-access.js';
+
+/** Pre-loaded off-Main Workspace shadow evidence required to activate a shadow agent binding. */
+export interface PolicyShadowEvidence {
+  readonly auditEvents: readonly Awaited<ReturnType<typeof listWorkspaceAuditEvents>>[number][];
+  readonly permissionDecisions: readonly StoredPermissionDecisionRecord[];
+}
+
+/** Loads prior shadow evidence off-Main for one Workspace before preparing agent activation. */
+export async function readPolicyShadowEvidenceOffMain(
+  dataRoot: string,
+  workspaceId: string
+): Promise<PolicyShadowEvidence> {
+  const [auditEvents, permissionDecisions] = await Promise.all([
+    listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER),
+    listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, CORE_CALLER),
+  ]);
+  return { auditEvents, permissionDecisions };
+}
 
 /** A statement from the single admitted Policy collection. */
 type PolicyStatement = PolicyDocumentV1['statements'][number];
@@ -99,6 +119,7 @@ export function preparePolicyConfiguration(input: {
   readonly loadedPolicy: unknown;
   readonly store?: unknown;
   readonly repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
+  readonly shadowEvidenceByWorkspace?: Readonly<Record<string, PolicyShadowEvidence>> | undefined;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
   const read = input.files.readFile('server.jsonc');
@@ -432,19 +453,20 @@ export function preparePolicyConfiguration(input: {
         409
       );
     const workspaceId = anchor.owner.workspaceId;
-    const db = input.repositoryWorkspaceDb(workspaceId);
-    const events = db.sqlite
-      .prepare(
-        'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
-      )
-      .all(workspaceId)
-      .map(readAuditEventRowV1);
-    const completed = listExportableWorkspacePermissionDecisions(db, workspaceId).some(
+    const shadowEvidence = input.shadowEvidenceByWorkspace?.[workspaceId];
+    if (!shadowEvidence) {
+      throw new RuntimeConfigFileServiceError(
+        'policy_shadow_evidence_unavailable',
+        'Agent activation requires off-Main shadow evidence.',
+        503
+      );
+    }
+    const completed = shadowEvidence.permissionDecisions.some(
       (decision) =>
         decision.mediation?.role === 'gate' &&
         decision.mediation.binding?.id === previous.id &&
         decision.mediation.binding.digest === policyDigest(previous) &&
-        events.some(
+        shadowEvidence.auditEvents.some(
           (event) =>
             event.id === decision.auditEventId &&
             event.permissionDecisionId === decision.decisionId &&

@@ -256,7 +256,9 @@ function readCoreAuthorityInTx(
     revision: row.revision,
   });
 
-  if (input.mode === 'workspace' && input.targetWorkspaceId) {
+  if (input.mode === 'none') {
+    workspacesComplete = false;
+  } else if (input.mode === 'workspace' && input.targetWorkspaceId) {
     const row = tx.get<RawRegistryRow>(
       `SELECT workspace_id AS workspaceId, owner_user_id AS ownerUserId, status,
               lifecycle_state AS lifecycleState, active_db_generation AS activeDbGeneration,
@@ -320,57 +322,70 @@ function readCoreAuthorityInTx(
   const userMap: Record<string, WorkspaceAuthorityUserFact> = {};
   const tokensById: Record<string, OpenKitAccessTokenRecord> = {};
   let presentedSession: { readonly userId: string; readonly expiresAt: number } | null | undefined;
+  const walkedTokens = new Set<string>();
+  const collectTokenLineage = (start: OpenKitAccessTokenRecord): void => {
+    const loadToken = (tokenId: string): OpenKitAccessTokenRecord | null => {
+      if (Object.hasOwn(tokensById, tokenId)) return tokensById[tokenId]!;
+      const loaded = getOpenKitAccessTokenRecordInTx(tx, tokenId);
+      if (loaded) tokensById[tokenId] = loaded;
+      return loaded;
+    };
+    if (start.principalRef && !start.principalRef.delegation) {
+      loadToken(start.principalRef.id);
+    }
+    let current: OpenKitAccessTokenRecord | null = start;
+    let delegatedOwner: string | null = null;
+    for (let depth = 0; depth < 64 && current; depth += 1) {
+      if (walkedTokens.has(current.tokenId)) break;
+      walkedTokens.add(current.tokenId);
+      collectCoreUserFactInTx(
+        tx,
+        userMap,
+        current.ownerUserId,
+        false,
+        tokensById,
+        collectTokenLineage
+      );
+      if (current.principalRef?.delegation === 'operations') {
+        delegatedOwner = current.ownerUserId;
+      }
+      const issuer = current.issuerRef;
+      if (!issuer) {
+        if (delegatedOwner) {
+          collectCoreUserFactInTx(
+            tx,
+            userMap,
+            delegatedOwner,
+            true,
+            tokensById,
+            collectTokenLineage
+          );
+        }
+        break;
+      }
+      if (issuer.kind === 'user') {
+        collectCoreUserFactInTx(tx, userMap, issuer.id, true, tokensById, collectTokenLineage);
+        break;
+      }
+      current = loadToken(issuer.id);
+    }
+  };
+
+  if (input.mode === 'workspace' && input.targetWorkspaceId) {
+    const targetRow = workspaces[input.targetWorkspaceId];
+    if (targetRow) {
+      collectCoreUserFactInTx(
+        tx,
+        userMap,
+        targetRow.ownerUserId,
+        false,
+        tokensById,
+        collectTokenLineage
+      );
+    }
+  }
 
   if (input.actor) {
-    const walkedTokens = new Set<string>();
-    const collectTokenLineage = (start: OpenKitAccessTokenRecord): void => {
-      const loadToken = (tokenId: string): OpenKitAccessTokenRecord | null => {
-        if (Object.hasOwn(tokensById, tokenId)) return tokensById[tokenId]!;
-        const loaded = getOpenKitAccessTokenRecordInTx(tx, tokenId);
-        if (loaded) tokensById[tokenId] = loaded;
-        return loaded;
-      };
-      if (start.principalRef && !start.principalRef.delegation) {
-        loadToken(start.principalRef.id);
-      }
-      let current: OpenKitAccessTokenRecord | null = start;
-      let delegatedOwner: string | null = null;
-      for (let depth = 0; depth < 64 && current; depth += 1) {
-        if (walkedTokens.has(current.tokenId)) break;
-        walkedTokens.add(current.tokenId);
-        collectCoreUserFactInTx(
-          tx,
-          userMap,
-          current.ownerUserId,
-          false,
-          tokensById,
-          collectTokenLineage
-        );
-        if (current.principalRef?.delegation === 'operations') {
-          delegatedOwner = current.ownerUserId;
-        }
-        const issuer = current.issuerRef;
-        if (!issuer) {
-          if (delegatedOwner) {
-            collectCoreUserFactInTx(
-              tx,
-              userMap,
-              delegatedOwner,
-              true,
-              tokensById,
-              collectTokenLineage
-            );
-          }
-          break;
-        }
-        if (issuer.kind === 'user') {
-          collectCoreUserFactInTx(tx, userMap, issuer.id, true, tokensById, collectTokenLineage);
-          break;
-        }
-        current = loadToken(issuer.id);
-      }
-    };
-
     collectCoreUserFactInTx(
       tx,
       userMap,
@@ -397,6 +412,21 @@ function readCoreAuthorityInTx(
     }
   }
 
+  for (const userId of input.extraUserIds ?? []) {
+    collectCoreUserFactInTx(tx, userMap, userId, false, tokensById, collectTokenLineage);
+  }
+  const queriedTokenIds = [...new Set(input.extraTokenIds ?? [])];
+  for (const tokenId of queriedTokenIds) {
+    const token = getOpenKitAccessTokenRecordInTx(tx, tokenId);
+    if (token) {
+      tokensById[token.tokenId] = token;
+      collectTokenLineage(token);
+    }
+  }
+  for (const userId of input.includeAdminTokensForUserIds ?? []) {
+    collectCoreUserFactInTx(tx, userMap, userId, true, tokensById, collectTokenLineage);
+  }
+
   return {
     authority: {
       dataRoot: input.dataRoot,
@@ -409,6 +439,7 @@ function readCoreAuthorityInTx(
       ...(presentedSession !== undefined ? { presentedSession } : {}),
       users: userMap,
       tokensById,
+      ...(queriedTokenIds.length > 0 ? { queriedTokenIds } : {}),
     },
     visibleWorkspaces,
   };
@@ -613,12 +644,22 @@ const WorkspaceAuthorityActorSchema = z
   })
   .strict();
 
+const BootstrapAuthorityReadInputSchema = z
+  .object({
+    actor: ControlCoreSharingActorSchema,
+  })
+  .strict();
+type BootstrapAuthorityReadInput = z.infer<typeof BootstrapAuthorityReadInputSchema>;
+
 const CoreAuthorityReadInputSchema = z
   .object({
     dataRoot: z.string().min(1),
-    mode: z.enum(['workspace', 'all']),
+    mode: z.enum(['none', 'workspace', 'all']),
     targetWorkspaceId: WorkspaceIdSchema.optional(),
     actor: WorkspaceAuthorityActorSchema.optional(),
+    extraUserIds: z.array(z.string().min(1)).readonly().optional(),
+    extraTokenIds: z.array(z.string().min(1)).readonly().optional(),
+    includeAdminTokensForUserIds: z.array(z.string().min(1)).readonly().optional(),
   })
   .strict();
 type CoreAuthorityReadInput = z.infer<typeof CoreAuthorityReadInputSchema>;
@@ -762,6 +803,26 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
     validateOutput: (value: unknown) => z.boolean().parse(value),
     handler: (ctx: StorageReadContext, _payload: EmptyInput): boolean =>
       isServerBootstrapCompleteInTx(ctx.tx),
+  },
+
+  bootstrapAuthorityRead: {
+    kind: 'read',
+    op: 'identity.bootstrap.authority',
+    families: ['core'],
+    validateInput: (payload: unknown): BootstrapAuthorityReadInput =>
+      BootstrapAuthorityReadInputSchema.parse(payload),
+    bindSubject: (_payload: BootstrapAuthorityReadInput) => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: BootstrapAuthorityReadInput) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) =>
+      z.object({ owner: z.boolean(), bootstrap: z.boolean() }).strict().parse(value),
+    handler: (
+      ctx: StorageReadContext,
+      payload: BootstrapAuthorityReadInput
+    ): { owner: boolean; bootstrap: boolean } =>
+      readBootstrapAuthorityInTx(ctx.tx, presentControlFacts(payload.actor)),
   },
 
   bootstrapPrecheckRead: {
@@ -1543,13 +1604,28 @@ export async function applyAdminRecoveryOffMain(
   return value.auditEventId;
 }
 
+/** Reads bootstrap ceremony ownership and exact-token match off Main (used by nanohost.enroll admission). */
+export async function readBootstrapAuthorityOffMain(
+  dataRoot: string,
+  actor: Actor
+): Promise<{ owner: boolean; bootstrap: boolean }> {
+  return getCoreStorageClient(dataRoot).read(
+    coreStorageTarget(dataRoot),
+    identityStorageOps.bootstrapAuthorityRead,
+    { actor: presentControlFacts(actor) }
+  );
+}
+
 export async function readCoreAuthorityOffMain(
   dataRoot: string,
   input: {
     readonly dataRoot: string;
-    readonly mode: 'workspace' | 'all';
+    readonly mode: 'none' | 'workspace' | 'all';
     readonly targetWorkspaceId?: string | undefined;
     readonly actor?: WorkspaceAuthorityActorInput | undefined;
+    readonly extraUserIds?: readonly string[] | undefined;
+    readonly extraTokenIds?: readonly string[] | undefined;
+    readonly includeAdminTokensForUserIds?: readonly string[] | undefined;
   }
 ): Promise<CoreAuthorityReadResult> {
   return getCoreStorageClient(dataRoot).read(
