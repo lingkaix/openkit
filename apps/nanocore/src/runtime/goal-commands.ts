@@ -32,7 +32,7 @@ import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { stopGoal } from './goal-stop.js';
 import { readThreadRow } from './history-records.js';
-import { createThread } from './history-turns.js';
+import { createThread, createTurn, endTurn } from './history-turns.js';
 
 const id = z.string().min(1).max(160);
 const text = z.string().trim().min(1).max(16000);
@@ -118,14 +118,34 @@ function current(tx: StorageReadTx, input: Change) {
   if (!row) throw new StorageOperationRefusalError('not_found');
   return row;
 }
+type Creation = Extract<Change, { operation: 'goal.create' }>;
+function originHandoff(input: Creation) {
+  if (!input.originThreadId) return null;
+  const { goalId, threadId } = addressOf(input);
+  return {
+    originThreadId: input.originThreadId,
+    turnId: deriveEntityId('tu', ['goal_handoff', input.requestId]),
+    itemId: deriveEntityId('it', ['goal_handoff', goalId]),
+    text: `Goal created: ${goalId} (${threadId})`,
+  };
+}
+
 function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
   const { workspaceId, goalId } = addressOf(input);
   const subjectKey = { workspaceId, goalId };
-  if (input.operation === 'goal.create')
-    return [
+  if (input.operation === 'goal.create') {
+    const created: LifecycleEffect[] = [
       { object: 'Goal', subjectKey, endsIn: ['Blocked'] },
       { object: 'Agent', subjectKey: agentOf(input, ctx.generation), endsIn: ['Active'] },
     ];
+    const handoff = originHandoff(input);
+    if (handoff)
+      created.push(
+        { object: 'Turn', subjectKey: { id: handoff.turnId }, endsIn: ['Completed'] },
+        { object: 'Item', subjectKey: { id: handoff.itemId }, endsIn: ['Complete'] }
+      );
+    return created;
+  }
   const row = current(ctx.tx, input);
   if (row.goal.disposition || row.goal.stopping)
     throw new StorageOperationRefusalError('goal_closed');
@@ -150,28 +170,64 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
 function expectRevision(actual: number, expected: number) {
   if (actual !== expected) throw new StorageOperationRefusalError('revision_conflict');
 }
-function create(ctx: StorageWriteContext, input: Extract<Change, { operation: 'goal.create' }>) {
+function create(ctx: StorageWriteContext, input: Creation) {
   const { workspaceId, threadId, goalId } = addressOf(input);
   const { intent, actor, requestId } = input;
   const { tx, now } = ctx;
   const owner = { kind: 'workspace' as const, workspaceId };
   if (readThreadRow(tx, owner, threadId))
     throw new StorageOperationRefusalError('revision_conflict');
-  createThread(
-    { tx, now, owner, contentRoot: null, requestId },
-    {
-      id: threadId,
-      owner,
-      entryPath: 'conversation',
-      name: intent.slice(0, 100),
-      preview: intent.slice(0, 100),
-      status: 'active',
-      visibility: 'workspace',
-      ...(input.originThreadId ? { parentThreadId: input.originThreadId } : {}),
-      createdAt: now,
-      updatedAt: now,
-    }
-  );
+  const writer = { tx, now, owner, contentRoot: null, requestId };
+  const handoff = originHandoff(input);
+  if (handoff) {
+    const { originThreadId, turnId, itemId, text } = handoff;
+    const origin = readThreadRow(tx, owner, originThreadId);
+    if (!origin) throw new StorageOperationRefusalError('not_found');
+    createTurn(writer, origin, {
+      turn: {
+        id: turnId,
+        threadId: originThreadId,
+        owner,
+        triggerActor: { kind: 'user', id: actor.userId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Goal handoff',
+      start: true,
+      captureCoverage: null,
+    });
+    endTurn(writer, turnId, {
+      outcome: 'completed',
+      items: [
+        {
+          id: itemId,
+          turnId,
+          threadId: originThreadId,
+          owner,
+          type: 'assistant-message',
+          text,
+          status: 'completed',
+          createdAt: now,
+          completedAt: now,
+        },
+      ],
+    });
+  }
+  createThread(writer, {
+    id: threadId,
+    owner,
+    entryPath: 'conversation',
+    name: intent.slice(0, 100),
+    preview: intent.slice(0, 100),
+    status: 'active',
+    visibility: 'workspace',
+    ...(input.originThreadId ? { parentThreadId: input.originThreadId } : {}),
+    createdAt: now,
+    updatedAt: now,
+  });
   const originalKey = original(input);
   const goal: GoalFact = {
     goalId,

@@ -1,9 +1,45 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { deriveEntityId } from '@openkit/protocol';
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 afterAll(disposeCores);
+
+it('A-POL-53: goal.create publishes one handoff on the origin without copying its history, including after restart', async () => {
+  const { workspaceId, dataRoot, owner } = await seedTeam();
+  let core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const call = (op: string, body: object, requestId = randomUUID()) =>
+    core.call(op, { workspaceId, ...body }, owner.session, requestId);
+  const origin = ok(await call('thread.create', { name: 'Source conversation' }));
+  const requestId = randomUUID();
+  const input = { originThreadId: origin.id, intent: 'Build an itinerary' };
+  const created = ok(await call('goal.create', input, requestId));
+  const { goalId, threadId } = created.goal;
+  const turnId = deriveEntityId('tu', ['goal_handoff', requestId]);
+  const expected = {
+    id: deriveEntityId('it', ['goal_handoff', goalId]),
+    turnId,
+    threadId: origin.id,
+    type: 'assistant-message',
+    status: 'completed',
+    text: `Goal created: ${goalId} (${threadId})`,
+  };
+  const inspect = async () => {
+    const items = ok(await call('thread.items', { threadId: origin.id })).items;
+    expect(items).toMatchObject([expected]);
+    expect(ok(await call('turn.read', { threadId: origin.id, turnId }))).toMatchObject({
+      status: 'completed',
+      triggerActor: { kind: 'user', id: owner.userId },
+    });
+    expect(ok(await call('thread.items', { threadId })).items).toEqual([]);
+  };
+  await inspect();
+  await core.kill();
+  core = await startCore({ dataRoot, mode: 'server', identified: true });
+  expect(ok(await call('goal.create', input, requestId))).toEqual(created);
+  await inspect();
+});
 
 it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards across a crash; cancellation seals the Goal', async () => {
   const { workspaceId, dataRoot, owner, member, outsider } = await seedTeam();
