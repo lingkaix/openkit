@@ -70,6 +70,14 @@ export interface HostsCoreModule extends CoreModule {
     targetId: string,
     signal?: AbortSignal
   ) => Promise<NanoHostRuntimeTargetReadResult>;
+  readonly onStoragePurgeObserved?: (
+    listener: (input: {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly storageRef: string;
+      readonly observedAt: string;
+    }) => void | Promise<void>
+  ) => () => void;
 }
 
 /** Hosts: NanoHost enrollment, transport credentials, session admission, and RuntimeTarget status. */
@@ -77,6 +85,14 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   const { dataRoot, fileAdmission, mode, runtimeConfig } = services;
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const publicationBarrier = createTargetPublicationBarrier();
+  const storagePurgeListeners = new Set<
+    (input: {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly storageRef: string;
+      readonly observedAt: string;
+    }) => void | Promise<void>
+  >();
   const nanoHostConfig = runtimeConfig.current().openKitConfig.nanohost;
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
@@ -374,6 +390,9 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
           );
         }
         const binding = await readWorkerStorageBindingOffMain(dataRoot, spec.storageRef);
+        const deadlineMs = binding?.deleteDeadlineAt
+          ? Date.parse(binding.deleteDeadlineAt)
+          : Number.NaN;
         if (
           !binding ||
           binding.state !== 'purge-pending' ||
@@ -382,12 +401,14 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
           binding.hostStoreId !== live.receiptStoreId ||
           binding.attachmentGeneration !== spec.attachmentGeneration ||
           !binding.deleteRequestId ||
+          !Number.isFinite(deadlineMs) ||
+          deadlineMs <= Date.now() ||
           workerEnvironmentEffectRequestId(binding.deleteRequestId, 'storage.purge') !== objectId
         ) {
           throw new NanoHostEffectNotEnqueuedError(
             operation,
             objectId,
-            'NanoHost storage purge does not match the committed Deleting Volume pin and intent.'
+            'NanoHost storage purge does not match the committed Deleting Volume pin and active deadline.'
           );
         }
         return {};
@@ -457,6 +478,11 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
           : undefined;
       return { writerHold };
     },
+    onStoragePurgeObserved: async (observed) => {
+      for (const listener of [...storagePurgeListeners]) {
+        await listener(observed);
+      }
+    },
     createNotEnqueuedError: (operation, objectId, message) =>
       new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
@@ -472,6 +498,12 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       readinessController?.renewHostLease(targetId, physicalEpoch);
     },
     readNanoHostTargetAsync,
+    onStoragePurgeObserved: (listener) => {
+      storagePurgeListeners.add(listener);
+      return () => {
+        storagePurgeListeners.delete(listener);
+      };
+    },
     operations: createNanoHostOperationImplementations({
       coreDb: { dataRoot },
       mode,

@@ -53,14 +53,19 @@ import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { automationStorageOps } from '../storage/automation-storage-ops.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   findWorkerAdmissionForInferenceOffMain,
   listOpenExecutionSandboxesOffMain,
 } from '../storage/execution-turn-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { readWorkerStorageBindingOffMain } from '../storage/worker-storage-binding-storage-ops.js';
+import {
+  readWorkerStorageBindingOffMain,
+  settleExpiredWorkerStoragePurgesOffMain,
+} from '../storage/worker-storage-binding-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import {
@@ -234,6 +239,88 @@ export function createExecutionModule(
       readRuntimeConfigStatus: () => runtimeConfig.status(),
     }).asyncView();
 
+  let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  let volumePurgeScheduledAtMs: number | null = null;
+  let volumePurgeSweepInFlight: Promise<void> | null = null;
+  let volumePurgeSweepPending = false;
+  let volumePurgeSweepPendingTimely = false;
+  let unsubscribeStoragePurgeObserved: (() => void) | null = null;
+
+  const armVolumePurgeExpiryTimer = (nextDeadlineAt: string | null): void => {
+    if (shutdown.aborted) {
+      cancelMonotonicTimer(volumePurgeExpiryTimer);
+      volumePurgeExpiryTimer = undefined;
+      volumePurgeScheduledAtMs = null;
+      return;
+    }
+    if (!nextDeadlineAt) {
+      cancelMonotonicTimer(volumePurgeExpiryTimer);
+      volumePurgeExpiryTimer = undefined;
+      volumePurgeScheduledAtMs = null;
+      return;
+    }
+    const deadlineMs = Date.parse(nextDeadlineAt);
+    if (!Number.isFinite(deadlineMs)) return;
+    if (
+      volumePurgeExpiryTimer !== undefined &&
+      volumePurgeScheduledAtMs !== null &&
+      volumePurgeScheduledAtMs <= deadlineMs
+    ) {
+      return;
+    }
+    cancelMonotonicTimer(volumePurgeExpiryTimer);
+    volumePurgeScheduledAtMs = deadlineMs;
+    const rawRemaining = deadlineMs - Date.now();
+    const delayMs = rawRemaining <= 0 ? 0 : Math.min(2_147_483_647, Math.ceil(rawRemaining) + 1);
+    volumePurgeExpiryTimer = scheduleMonotonicTimer(() => {
+      volumePurgeExpiryTimer = undefined;
+      volumePurgeScheduledAtMs = null;
+      void runVolumePurgeSettlementSweep();
+    }, delayMs);
+    volumePurgeExpiryTimer.unref?.();
+  };
+
+  const runVolumePurgeSettlementSweep = (options?: {
+    readonly storageRef?: string | undefined;
+    readonly settleTimelyBeforeDeadline?: boolean | undefined;
+  }): Promise<void> => {
+    if (shutdown.aborted) return Promise.resolve();
+    if (volumePurgeSweepInFlight) {
+      volumePurgeSweepPending = true;
+      if (options?.settleTimelyBeforeDeadline) volumePurgeSweepPendingTimely = true;
+      return volumePurgeSweepInFlight;
+    }
+    const task = (async () => {
+      try {
+        const result = await settleExpiredWorkerStoragePurgesOffMain(dataRoot, {
+          ...(options?.storageRef ? { storageRef: options.storageRef } : {}),
+          ...(options?.settleTimelyBeforeDeadline ? { settleTimelyBeforeDeadline: true } : {}),
+          signal: shutdown,
+        });
+        armVolumePurgeExpiryTimer(result.nextDeadlineAt);
+      } catch (error) {
+        if (
+          !shutdown.aborted &&
+          !(error instanceof ControlStoreWorkerError && error.code === 'not-open')
+        ) {
+          logRedactedErrorCause('worker_volume_purge_expiry_sweep_error', error, {});
+        }
+      } finally {
+        volumePurgeSweepInFlight = null;
+        if (volumePurgeSweepPending && !shutdown.aborted) {
+          const timely = volumePurgeSweepPendingTimely;
+          volumePurgeSweepPending = false;
+          volumePurgeSweepPendingTimely = false;
+          void runVolumePurgeSettlementSweep(
+            timely ? { settleTimelyBeforeDeadline: true } : undefined
+          );
+        }
+      }
+    })();
+    volumePurgeSweepInFlight = task;
+    return task;
+  };
+
   const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects(
     { objectExchange: hosts.objectExchange },
     releaseIdentity
@@ -243,6 +330,9 @@ export function createExecutionModule(
     dataRoot,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
+    onPurgePending: ({ deleteDeadlineAt }) => {
+      armVolumePurgeExpiryTimer(deleteDeadlineAt);
+    },
   });
 
   const deriveAffectedStorage = createWorkerEnvironmentAffectedStorageDeriver({
@@ -838,6 +928,7 @@ export function createExecutionModule(
     },
     attention: createExecutionAttentionSource(dataRoot),
     recover: async () => {
+      await runVolumePurgeSettlementSweep();
       await turnRunner.recover();
       const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);
       for (const target of targets) {
@@ -855,6 +946,15 @@ export function createExecutionModule(
       }
     },
     start: () => {
+      unsubscribeStoragePurgeObserved?.();
+      unsubscribeStoragePurgeObserved =
+        hosts.onStoragePurgeObserved?.(({ storageRef }) => {
+          void runVolumePurgeSettlementSweep({
+            storageRef,
+            settleTimelyBeforeDeadline: true,
+          });
+        }) ?? null;
+      void runVolumePurgeSettlementSweep();
       turnRunner.start();
       runScheduledScanTick();
       automationScanTimer = setInterval(runScheduledScanTick, 500);
@@ -868,6 +968,12 @@ export function createExecutionModule(
         .catch(() => {});
     },
     stop: async () => {
+      unsubscribeStoragePurgeObserved?.();
+      unsubscribeStoragePurgeObserved = null;
+      cancelMonotonicTimer(volumePurgeExpiryTimer);
+      volumePurgeExpiryTimer = undefined;
+      volumePurgeScheduledAtMs = null;
+      await volumePurgeSweepInFlight?.catch(() => {});
       if (automationScanTimer) {
         clearInterval(automationScanTimer);
         automationScanTimer = null;

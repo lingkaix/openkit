@@ -66,6 +66,7 @@ export interface VolumeErasureProof {
   readonly deleteRequestId: string;
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
+  readonly observedAt: string;
   readonly objectId?: string | undefined;
   readonly attempt?: number | undefined;
 }
@@ -383,6 +384,7 @@ export function createWorkerEnvironmentRuntimeEffects(
           deleteRequestId: input.deleteRequestId,
           physicalEpoch: proof.physicalEpoch,
           receiptStoreId: proof.receiptStoreId,
+          observedAt: proof.observedAt,
           objectId: proof.objectId,
           attempt: proof.attempt,
         },
@@ -483,7 +485,7 @@ type VolumeErasure =
 async function settleDeletedWorkspaceVolume(input: {
   readonly workspaceId: string;
   readonly storageRef: string;
-  readonly effects: Pick<WorkerEnvironmentRuntimeEffects, 'purgeStorage'>;
+  readonly effects: Pick<WorkerEnvironmentRuntimeEffects, 'purgeStorage' | 'lookupPurgeReceipt'>;
   readonly readEvidence: () => Promise<{
     readonly binding: WorkerStorageBinding | null;
     readonly target: VolumeEraseTarget | null;
@@ -505,11 +507,58 @@ async function settleDeletedWorkspaceVolume(input: {
   };
   if (!binding.hostStoreId) return lose('store-unpinned');
   const deadline = Date.parse(binding.deleteDeadlineAt ?? '');
-  if (!binding.deleteRequestId || !Number.isFinite(deadline) || deadline <= Date.now())
-    return lose('unresolved-cleanup');
+  if (!binding.deleteRequestId || !Number.isFinite(deadline)) return lose('unresolved-cleanup');
   if (target?.fenced) return lose('unresolved-cleanup');
   if (target?.receiptStoreId && target.receiptStoreId !== binding.hostStoreId)
     return lose('store-mismatch');
+  if (deadline <= Date.now()) {
+    if (
+      target?.ready &&
+      target.predecessorFenced &&
+      target.physicalEpoch &&
+      target.receiptStoreId === binding.hostStoreId &&
+      target.deploymentId === binding.deploymentId &&
+      target.targetId === binding.runtimeTargetId &&
+      input.effects.lookupPurgeReceipt
+    ) {
+      const prior = await input.effects
+        .lookupPurgeReceipt({
+          binding,
+          deleteRequestId: binding.deleteRequestId,
+          volumeTarget: {
+            ...target,
+            physicalEpoch: target.physicalEpoch,
+            hostStoreId: binding.hostStoreId,
+          },
+        })
+        .catch(() => null);
+      if (
+        prior &&
+        prior.state === 'purged' &&
+        prior.storageRef === binding.storageRef &&
+        prior.erasureProof.storageRef === binding.storageRef &&
+        prior.erasureProof.attachmentGeneration === binding.attachmentGeneration &&
+        prior.erasureProof.deleteRequestId === binding.deleteRequestId &&
+        prior.erasureProof.physicalEpoch === target.physicalEpoch &&
+        prior.erasureProof.receiptStoreId === binding.hostStoreId &&
+        Number.isFinite(Date.parse(prior.erasureProof.observedAt)) &&
+        Date.parse(prior.erasureProof.observedAt) <= deadline
+      ) {
+        await input.settle(binding, {
+          outcome: 'purged',
+          erasureProof: prior.erasureProof,
+          hostProof: {
+            hostStoreId: binding.hostStoreId,
+            attachmentGeneration: binding.attachmentGeneration,
+            physicalEpoch: target.physicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+          },
+        });
+        return true;
+      }
+    }
+    return lose('unresolved-cleanup');
+  }
   if (
     !target?.ready ||
     !target.predecessorFenced ||
@@ -578,7 +627,9 @@ async function settleDeletedWorkspaceVolume(input: {
     result.erasureProof.attachmentGeneration !== binding.attachmentGeneration ||
     result.erasureProof.deleteRequestId !== binding.deleteRequestId ||
     result.erasureProof.physicalEpoch !== volumeTarget.physicalEpoch ||
-    result.erasureProof.receiptStoreId !== binding.hostStoreId
+    result.erasureProof.receiptStoreId !== binding.hostStoreId ||
+    !Number.isFinite(Date.parse(result.erasureProof.observedAt)) ||
+    Date.parse(result.erasureProof.observedAt) > deadline
   )
     return lose('unresolved-cleanup');
   await input.settle(binding, {
@@ -727,6 +778,8 @@ function requirePurgeResult(
       p.physicalEpoch.length > 0 &&
       typeof p.receiptStoreId === 'string' &&
       p.receiptStoreId.length > 0 &&
+      typeof p.observedAt === 'string' &&
+      Number.isFinite(Date.parse(p.observedAt)) &&
       typeof p.attachmentGeneration === 'number' &&
       Number.isSafeInteger(p.attachmentGeneration) &&
       p.attachmentGeneration >= 0 &&
@@ -744,6 +797,7 @@ function requirePurgeResult(
           deleteRequestId,
           physicalEpoch: p.physicalEpoch,
           receiptStoreId: p.receiptStoreId,
+          observedAt: p.observedAt,
           ...(typeof p.objectId === 'string' ? { objectId: p.objectId } : {}),
           ...(typeof p.attempt === 'number' && Number.isSafeInteger(p.attempt)
             ? { attempt: p.attempt }

@@ -66,6 +66,7 @@ export type HostReport =
       readonly receiptStoreId: string;
       readonly attachmentGeneration: number;
       readonly deleteRequestId: string;
+      readonly observedAt: string;
     }
   | {
       readonly kind: 'volume-delete-loss';
@@ -711,8 +712,14 @@ const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
   if (current.host_store_id === null || current.host_store_id !== host.receiptStoreId) {
     return 'the pinned Host receipt store that owns this Volume';
   }
-  if (current.delete_request_id === null) {
-    return 'an original committed delete request id on the Deleting Volume';
+  if (current.delete_request_id === null || current.delete_deadline_at === null) {
+    return 'an original committed delete request id and delete deadline on the Deleting Volume';
+  }
+  const deadlineMs = Date.parse(current.delete_deadline_at);
+  const observedMs =
+    evidence?.kind === 'volume-erased' ? Date.parse(evidence.observedAt) : Number.NaN;
+  if (!Number.isFinite(deadlineMs) || !Number.isFinite(observedMs) || observedMs > deadlineMs) {
+    return 'verified erasure evidence observed before the original delete deadline expired';
   }
   return evidence?.kind === 'volume-erased' &&
     (evidence.proofKind === 'storage_purge_ack' || evidence.proofKind === 'erasure_tombstone') &&
@@ -722,7 +729,7 @@ const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
     evidence.attachmentGeneration === current.attachment_generation &&
     evidence.deleteRequestId === current.delete_request_id
     ? null
-    : 'an authenticated erasure acknowledgement or verified tombstone matching the pinned Host store, Epoch, Volume, generation, and delete request';
+    : 'an authenticated erasure acknowledgement or verified tombstone matching the pinned Host store, Epoch, Volume, generation, and delete request before the delete deadline';
 };
 
 const volumeDeleteLost: EdgeGuard<'Volume'> = ({ tx, current, evidence, at }) => {

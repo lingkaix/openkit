@@ -1,4 +1,5 @@
 import { OperationError } from '../operation-error.js';
+import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
 import {
   assertExactWorkerStorageAttachment,
   assertSelectable,
@@ -77,6 +78,19 @@ export interface VolumeErasureProofInput {
   readonly deleteRequestId: string;
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
+  readonly observedAt: string;
+}
+
+/** Result of settling expired or timely-proved Deleting Volumes off-Main. */
+export interface SettleExpiredWorkerStoragePurgesResult {
+  readonly scopeKey: string;
+  readonly settled: readonly {
+    readonly storageRef: string;
+    readonly state: 'purged' | 'unknown';
+    readonly revision: number;
+    readonly deleteLossReason: string | null;
+  }[];
+  readonly nextDeadlineAt: string | null;
 }
 
 /** Closed command union accepted by the Execution Volume storage owner. */
@@ -1377,6 +1391,8 @@ function mutateVolumeInTx(
   }
   if (input.outcome === 'purged') {
     const proof = input.erasureProof;
+    const observedMs =
+      proof && typeof proof.observedAt === 'string' ? Date.parse(proof.observedAt) : Number.NaN;
     if (
       !proof ||
       (proof.kind !== 'storage_purge_ack' && proof.kind !== 'erasure_tombstone') ||
@@ -1388,12 +1404,24 @@ function mutateVolumeInTx(
       proof.receiptStoreId.length === 0 ||
       typeof proof.deleteRequestId !== 'string' ||
       proof.deleteRequestId.length === 0 ||
+      typeof proof.observedAt !== 'string' ||
+      !Number.isFinite(observedMs) ||
       !Number.isSafeInteger(proof.attachmentGeneration) ||
       proof.attachmentGeneration < 0
     ) {
       throw new WorkerStorageBindingError(
         'storage_fenced',
-        'Volume erasure requires an authenticated erasure acknowledgement or verified tombstone.'
+        'Volume erasure requires an authenticated erasure acknowledgement or verified tombstone with a valid observation timestamp.'
+      );
+    }
+    const deadlineMs =
+      typeof binding.deleteDeadlineAt === 'string'
+        ? Date.parse(binding.deleteDeadlineAt)
+        : Number.NaN;
+    if (!Number.isFinite(deadlineMs) || observedMs > deadlineMs) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Volume erasure proof arrived after the original delete deadline expired.'
       );
     }
     const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, proof.physicalEpoch);
@@ -1427,6 +1455,7 @@ function mutateVolumeInTx(
         receiptStoreId: proof.receiptStoreId,
         attachmentGeneration: proof.attachmentGeneration,
         deleteRequestId: proof.deleteRequestId,
+        observedAt: proof.observedAt,
       },
       committedAt: now,
       decide: () => ({
@@ -2007,7 +2036,315 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
       }
     },
   },
+
+  settleExpiredPurges: {
+    kind: 'write',
+    op: 'execution.volume.settle-expired-purges',
+    families: ['nanohost'],
+    readsCore: true,
+    lifecycleObjects: ['Volume'],
+    effects: (readCtx, input: SettleExpiredPurgesInput): readonly LifecycleEffect[] =>
+      selectPurgeSettlementCandidates(readCtx.tx, readCtx.coreTx, input).map((candidate) => ({
+        object: 'Volume' as const,
+        subjectKey: { storageRef: candidate.binding.storageRef },
+        endsIn: candidate.action === 'v7' ? (['Deleted'] as const) : (['Lost'] as const),
+        expectedVersion: candidate.binding.revision,
+      })),
+    validateInput: (payload: unknown): SettleExpiredPurgesInput => {
+      const obj = assertObject(payload ?? {}, 'execution.volume.settle-expired-purges');
+      let storageRef: string | undefined;
+      if (obj.storageRef !== undefined) {
+        storageRef = assertNonEmptyString(obj.storageRef, 'storageRef');
+      }
+      const now =
+        obj.now !== undefined ? assertNonEmptyString(obj.now, 'now') : new Date().toISOString();
+      if (!Number.isFinite(Date.parse(now))) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'now',
+          stage: 'validate',
+        });
+      }
+      const settleTimelyBeforeDeadline = obj.settleTimelyBeforeDeadline === true;
+      return {
+        ...(storageRef !== undefined ? { storageRef } : {}),
+        now,
+        settleTimelyBeforeDeadline,
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): SettleExpiredWorkerStoragePurgesResult =>
+      value as SettleExpiredWorkerStoragePurgesResult,
+    answer: {
+      requested: (_ctx, input: SettleExpiredPurgesInput) => input.storageRef ?? '*',
+      key: (value: SettleExpiredWorkerStoragePurgesResult) => value.scopeKey,
+      project: (
+        tx: StorageReadTx,
+        input: SettleExpiredPurgesInput
+      ): SettleExpiredWorkerStoragePurgesResult => {
+        const settledRows = input.storageRef
+          ? tx.all<{
+              readonly storage_ref: string;
+              readonly state: 'purged' | 'unknown';
+              readonly revision: number;
+              readonly delete_loss_reason: string | null;
+            }>(
+              `SELECT storage_ref, state, revision, delete_loss_reason
+               FROM worker_storage_bindings
+               WHERE storage_ref = ? AND state IN ('purged', 'unknown') AND updated_at = ?`,
+              input.storageRef,
+              input.now
+            )
+          : tx.all<{
+              readonly storage_ref: string;
+              readonly state: 'purged' | 'unknown';
+              readonly revision: number;
+              readonly delete_loss_reason: string | null;
+            }>(
+              `SELECT storage_ref, state, revision, delete_loss_reason
+               FROM worker_storage_bindings
+               WHERE state IN ('purged', 'unknown') AND updated_at = ?
+               ORDER BY storage_ref ASC`,
+              input.now
+            );
+        const nextRow = input.storageRef
+          ? tx.get<{ readonly delete_deadline_at: string | null }>(
+              `SELECT delete_deadline_at FROM worker_storage_bindings
+               WHERE storage_ref = ? AND state = 'purge-pending' AND delete_deadline_at IS NOT NULL`,
+              input.storageRef
+            )
+          : tx.get<{ readonly delete_deadline_at: string | null }>(
+              `SELECT MIN(delete_deadline_at) AS delete_deadline_at FROM worker_storage_bindings
+               WHERE state = 'purge-pending' AND delete_deadline_at IS NOT NULL`
+            );
+        return {
+          scopeKey: input.storageRef ?? '*',
+          settled: settledRows.map((row) => ({
+            storageRef: row.storage_ref,
+            state: row.state,
+            revision: row.revision,
+            deleteLossReason: row.delete_loss_reason ?? null,
+          })),
+          nextDeadlineAt: nextRow?.delete_deadline_at ?? null,
+        };
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: SettleExpiredPurgesInput): void => {
+      const candidates = selectPurgeSettlementCandidates(ctx.readTx, ctx.coreTx, input);
+      for (const candidate of candidates) {
+        const { binding } = candidate;
+        if (candidate.action === 'v7') {
+          const { proof } = candidate;
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V7',
+            subjectKey: { storageRef: binding.storageRef },
+            expectedVersion: binding.revision,
+            originalKey: `vol-v7:${binding.storageRef}:${binding.revision}:${proof.deleteRequestId}`,
+            requestId: proof.deleteRequestId,
+            evidence: {
+              kind: 'volume-erased',
+              proofKind: proof.kind,
+              storageRef: proof.storageRef,
+              physicalEpoch: proof.physicalEpoch,
+              receiptStoreId: proof.receiptStoreId,
+              attachmentGeneration: proof.attachmentGeneration,
+              deleteRequestId: proof.deleteRequestId,
+              observedAt: proof.observedAt,
+            },
+            committedAt: input.now,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                purgedAt: input.now,
+                updatedAt: input.now,
+              },
+            }),
+          });
+        } else {
+          const v8RequestId = binding.deleteRequestId ?? undefined;
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V8',
+            subjectKey: { storageRef: binding.storageRef },
+            expectedVersion: binding.revision,
+            originalKey: `vol-v8:${binding.storageRef}:${binding.revision}:${v8RequestId ?? 'v8'}`,
+            ...(v8RequestId ? { requestId: v8RequestId } : {}),
+            evidence:
+              candidate.lossCause === 'host-fenced'
+                ? {
+                    kind: 'volume-delete-loss',
+                    cause: 'host-fenced',
+                    storageRef: binding.storageRef,
+                  }
+                : {
+                    kind: 'volume-delete-loss',
+                    cause: 'deadline-expired',
+                    storageRef: binding.storageRef,
+                    deleteRequestId: binding.deleteRequestId ?? '',
+                  },
+            committedAt: input.now,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                purgedAt: null,
+                deleteLossReason:
+                  candidate.lossCause === 'host-fenced' ? 'host_fenced' : 'unresolved_cleanup',
+                updatedAt: input.now,
+              },
+            }),
+          });
+        }
+      }
+    },
+  },
 });
+
+interface SettleExpiredPurgesInput {
+  readonly storageRef?: string | undefined;
+  readonly now: string;
+  readonly settleTimelyBeforeDeadline: boolean;
+}
+
+type PurgeSettlementCandidate =
+  | {
+      readonly action: 'v7';
+      readonly binding: WorkerStorageBinding;
+      readonly proof: VolumeErasureProofInput;
+    }
+  | {
+      readonly action: 'v8';
+      readonly binding: WorkerStorageBinding;
+      readonly lossCause: 'host-fenced' | 'deadline-expired';
+    };
+
+function readTimelyDurablePurgeProofInTx(
+  readTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  binding: WorkerStorageBinding
+): VolumeErasureProofInput | null {
+  if (
+    !coreTx ||
+    binding.state !== 'purge-pending' ||
+    !binding.deleteRequestId ||
+    !binding.deleteDeadlineAt ||
+    !binding.hostStoreId
+  ) {
+    return null;
+  }
+  const deadlineMs = Date.parse(binding.deleteDeadlineAt);
+  if (!Number.isFinite(deadlineMs)) return null;
+  const host = onlineHostSubject(readTx, binding.runtimeTargetId, binding.deploymentId);
+  if (!host || host.receiptStoreId !== binding.hostStoreId) return null;
+  const objectId = workerEnvironmentEffectRequestId(binding.deleteRequestId, 'storage.purge');
+  const desired = coreTx.get<{
+    readonly spec_json: string;
+    readonly last_observed_epoch: string | null;
+    readonly last_status_json: string | null;
+    readonly settled_at: string | null;
+    readonly updated_at: string;
+  }>(
+    `SELECT spec_json, last_observed_epoch, last_status_json, settled_at, updated_at
+     FROM host_desired_objects
+     WHERE target_id = ? AND object_id = ? AND kind = 'storage'`,
+    binding.runtimeTargetId,
+    objectId
+  );
+  if (!desired || !desired.last_status_json || desired.last_observed_epoch !== host.physicalEpoch) {
+    return null;
+  }
+  const observedAt = desired.settled_at ?? desired.updated_at;
+  const observedMs = Date.parse(observedAt);
+  if (!Number.isFinite(observedMs) || observedMs > deadlineMs) return null;
+  let spec: Record<string, unknown>;
+  let status: Record<string, unknown>;
+  try {
+    spec = JSON.parse(desired.spec_json) as Record<string, unknown>;
+    status = JSON.parse(desired.last_status_json) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (
+    spec.operation !== 'purge' ||
+    spec.storageRef !== binding.storageRef ||
+    spec.attachmentGeneration !== binding.attachmentGeneration
+  ) {
+    return null;
+  }
+  const result =
+    status.phase === 'succeeded' &&
+    status.result &&
+    typeof status.result === 'object' &&
+    !Array.isArray(status.result)
+      ? (status.result as Record<string, unknown>)
+      : null;
+  if (!result || result.state !== 'purged' || result.storageRef !== binding.storageRef) {
+    return null;
+  }
+  return {
+    kind: 'storage_purge_ack',
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+    deleteRequestId: binding.deleteRequestId,
+    physicalEpoch: desired.last_observed_epoch,
+    receiptStoreId: binding.hostStoreId,
+    observedAt,
+  };
+}
+
+function selectPurgeSettlementCandidates(
+  readTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  input: SettleExpiredPurgesInput
+): PurgeSettlementCandidate[] {
+  const nowMs = Date.parse(input.now);
+  const rows = input.storageRef
+    ? readTx.all<WorkerStorageBindingRow>(
+        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
+         WHERE storage_ref = ? AND state = 'purge-pending'`,
+        input.storageRef
+      )
+    : readTx.all<WorkerStorageBindingRow>(
+        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
+         WHERE state = 'purge-pending'
+         ORDER BY delete_deadline_at ASC, storage_ref ASC`
+      );
+  const candidates: PurgeSettlementCandidate[] = [];
+  for (const row of rows) {
+    const binding = readVolumeBindingInTx(readTx, row.storage_ref);
+    if (!binding || binding.state !== 'purge-pending') continue;
+    const hostRow = readTx.get<{ readonly lifecycle_state: string }>(
+      `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
+      binding.runtimeTargetId
+    );
+    const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
+    const deadlineMs =
+      typeof binding.deleteDeadlineAt === 'string'
+        ? Date.parse(binding.deleteDeadlineAt)
+        : Number.NaN;
+    const deadlineElapsed = Number.isFinite(deadlineMs) && deadlineMs <= nowMs;
+    const timelyProof = readTimelyDurablePurgeProofInTx(readTx, coreTx, binding);
+    if (timelyProof && (deadlineElapsed || input.settleTimelyBeforeDeadline)) {
+      candidates.push({ action: 'v7', binding, proof: timelyProof });
+      continue;
+    }
+    if (hostIsFenced) {
+      candidates.push({ action: 'v8', binding, lossCause: 'host-fenced' });
+      continue;
+    }
+    if (deadlineElapsed) {
+      candidates.push({ action: 'v8', binding, lossCause: 'deadline-expired' });
+    }
+  }
+  return candidates;
+}
 
 /** Sealed operation tokens for Volume storage. */
 export const workerStorageBindingStorageOps = workerStorageBindingStorageOperations.ops;
@@ -2153,6 +2490,33 @@ export async function mutateWorkerStorageBindingOffMain(
   } catch (error) {
     mapStorageRefusalToWorkerStorageError(error);
   }
+}
+
+/**
+ * Atomically settles elapsed or timely-proved Deleting Volumes off-Main against durable
+ * `host_desired_objects` in Core, preserving timely pre-deadline proof (V7) and retiring
+ * expired or fenced Volumes as Lost/`unresolved_cleanup` (V8) without human follow-up.
+ */
+export async function settleExpiredWorkerStoragePurgesOffMain(
+  dataRoot: string,
+  options?: {
+    readonly storageRef?: string | undefined;
+    readonly now?: string | undefined;
+    readonly settleTimelyBeforeDeadline?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<SettleExpiredWorkerStoragePurgesResult> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.settleExpiredPurges,
+    {
+      ...(options?.storageRef ? { storageRef: options.storageRef } : {}),
+      now: options?.now ?? new Date().toISOString(),
+      settleTimelyBeforeDeadline: options?.settleTimelyBeforeDeadline === true,
+    },
+    options?.signal ? { signal: options.signal } : undefined
+  );
+  return value;
 }
 
 /** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace off-Main. */

@@ -62,6 +62,7 @@ import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from './execution-step-journal.js';
+import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
 
 export {
   type WorkerImageSettlement,
@@ -376,6 +377,7 @@ export interface ObservedStoragePurgeProof {
   readonly attachmentGeneration: number;
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
+  readonly observedAt: string;
 }
 
 /** Exact authenticated Host target pin required for volume erasure (`storage.purge`). */
@@ -556,6 +558,13 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly writerHold: DurableStorageWriterHoldSnapshot;
     readonly observed: Record<string, unknown>;
   }) => Promise<void>;
+  /** Notifies Execution when an authenticated `storage.purge` `succeeded` observation commits to durable desired objects. */
+  readonly onStoragePurgeObserved?: (input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly storageRef: string;
+    readonly observedAt: string;
+  }) => void | Promise<void>;
   /** Durably records a `retirement-inspection-result` receipt before forgetting the storage object. */
   readonly settleRetirementInspection?: (input: {
     readonly physicalConnection: object;
@@ -766,7 +775,6 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   const readyWaiters = new Set<() => void>();
   const commitListeners = new Set<() => void>();
-  const observedStoragePurgeProofs = new Map<string, ObservedStoragePurgeProof>();
   const lastCensusByTarget = new Map<
     string,
     {
@@ -1632,14 +1640,12 @@ export function createNanoHostObjectExchange(
       if (status.phase === 'succeeded' && spec.operation === 'purge') {
         const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
         if (sanitized.state === 'purged' && sanitized.storageRef === spec.storageRef) {
-          observedStoragePurgeProofs.set(`${record.targetId}:${record.objectId}`, {
-            kind: 'storage_purge_ack',
+          const observedAt = record.settledAt ?? record.updatedAt;
+          await deps.onStoragePurgeObserved?.({
+            targetId: record.targetId,
             objectId: record.objectId,
-            attempt: status.attempt,
             storageRef: spec.storageRef,
-            attachmentGeneration: spec.attachmentGeneration,
-            physicalEpoch: readiness.physicalEpoch,
-            receiptStoreId: readiness.receiptStoreId,
+            observedAt,
           });
         }
         return;
@@ -3630,23 +3636,14 @@ export function createNanoHostObjectExchange(
     if (!parsedSpec.success || parsedSpec.data.operation !== 'purge') return null;
     const spec = parsedSpec.data;
     const sanitized = sanitizeStorageObjectResult('purge', record.lastStatus.result);
+    const observedAt = record.settledAt ?? record.updatedAt;
     if (
       sanitized.state !== 'purged' ||
       sanitized.storageRef !== spec.storageRef ||
-      !record.lastObservedEpoch
+      !record.lastObservedEpoch ||
+      !Number.isFinite(Date.parse(observedAt))
     ) {
       return null;
-    }
-    const observed = observedStoragePurgeProofs.get(`${resolved}:${objectId}`);
-    if (
-      observed &&
-      observed.objectId === record.objectId &&
-      observed.attempt === record.lastStatus.attempt &&
-      observed.storageRef === spec.storageRef &&
-      observed.attachmentGeneration === spec.attachmentGeneration &&
-      observed.physicalEpoch === record.lastObservedEpoch
-    ) {
-      return observed;
     }
     const currentReady = deps.readCurrentReadiness();
     if (
@@ -3663,7 +3660,30 @@ export function createNanoHostObjectExchange(
         attachmentGeneration: spec.attachmentGeneration,
         physicalEpoch: record.lastObservedEpoch,
         receiptStoreId: currentReady.receiptStoreId,
+        observedAt,
       };
+    }
+    const core = deps.readCoreDb();
+    if (core) {
+      const durableTarget = await readNanoHostRuntimeTargetOffMain(core.dataRoot, resolved).catch(
+        () => null
+      );
+      if (
+        durableTarget &&
+        durableTarget.physicalEpoch === record.lastObservedEpoch &&
+        durableTarget.receiptStoreId
+      ) {
+        return {
+          kind: 'storage_purge_ack',
+          objectId: record.objectId,
+          attempt: record.lastStatus.attempt,
+          storageRef: spec.storageRef,
+          attachmentGeneration: spec.attachmentGeneration,
+          physicalEpoch: record.lastObservedEpoch,
+          receiptStoreId: durableTarget.receiptStoreId,
+          observedAt,
+        };
+      }
     }
     return null;
   }

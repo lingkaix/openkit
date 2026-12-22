@@ -433,6 +433,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           deleteRequestId: deleting.deleteRequestId!,
           physicalEpoch: allocateEntityId('hepoch'),
           receiptStoreId: 'a'.repeat(64),
+          observedAt: '2026-12-22T01:04:40.000Z',
         },
         now: '2026-12-22T01:04:40.000Z',
       })
@@ -451,8 +452,29 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           deleteRequestId: deleting.deleteRequestId!,
           physicalEpoch: epoch,
           receiptStoreId: 'a'.repeat(64),
+          observedAt: '2026-12-22T01:04:45.000Z',
         },
         now: '2026-12-22T01:04:45.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    // Late proof observed AFTER deleteDeadlineAt MUST be refused by V7 guard (review2-n2-902a53aa8 A2).
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-settle',
+        storageRef: ref1,
+        expectedRevision: 5,
+        outcome: 'purged',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: ref1,
+          attachmentGeneration: deleting.attachmentGeneration,
+          deleteRequestId: deleting.deleteRequestId!,
+          physicalEpoch: epoch,
+          receiptStoreId: 'a'.repeat(64),
+          observedAt: new Date(Date.parse(deleting.deleteDeadlineAt!) + 1_000).toISOString(),
+        },
+        now: new Date(Date.parse(deleting.deleteDeadlineAt!) + 1_000).toISOString(),
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });
 
@@ -468,6 +490,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         deleteRequestId: deleting.deleteRequestId!,
         physicalEpoch: epoch,
         receiptStoreId: 'a'.repeat(64),
+        observedAt: '2026-12-22T01:05:00.000Z',
       },
       now: '2026-12-22T01:05:00.000Z',
     });
@@ -1182,6 +1205,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
               receiptStoreId: 'f'.repeat(64),
               attachmentGeneration: 0,
               deleteRequestId: 'purge:vol_mat_guard:1',
+              observedAt: '2026-12-22T01:02:00.000Z',
             },
             recordOriginalCommit: false,
             decide: () => ({
@@ -2949,6 +2973,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           deleteRequestId: 'del_req_b',
           physicalEpoch: epoch1,
           receiptStoreId: storeA,
+          observedAt: '2026-12-22T06:00:06.000Z',
         },
         now: '2026-12-22T06:00:06.000Z',
       })

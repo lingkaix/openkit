@@ -15,7 +15,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { readNanoHostPhysicalConnectionContext } from '../auth/nanohost-transport-session.js';
 import { createExecutionModule } from '../composition/execution.js';
-import { createHostsModule } from '../composition/hosts.js';
+import type { GatewayModule } from '../composition/gateway.js';
+import { createHostsModule, type HostsCoreModule } from '../composition/hosts.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
   RuntimeConfigFileService,
@@ -26,6 +28,7 @@ import {
   NanoHostEffectNotEnqueuedError,
   workerEnvironmentEffectRequestId,
 } from '../runtime/nanohost-effect-identity.js';
+import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import { listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
@@ -38,6 +41,7 @@ import {
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { mutateExecutionSandboxLifecycleOffMain } from '../storage/execution-turn-storage-ops.js';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
@@ -46,6 +50,7 @@ import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
+  settleExpiredWorkerStoragePurgesOffMain,
 } from '../storage/worker-storage-binding-storage-ops.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createWorkerEnvironmentActivation } from './worker-environment-activation.js';
@@ -712,6 +717,7 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
           deleteRequestId: mat1ReqId,
           physicalEpoch,
           receiptStoreId: STORE_ID,
+          observedAt: new Date().toISOString(),
         },
       };
     });
@@ -862,6 +868,7 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
         deleteRequestId: lostReqId,
         physicalEpoch,
         receiptStoreId: STORE_ID,
+        observedAt: new Date().toISOString(),
       },
     });
     const wrongGenResult = await operations.purge(opCtx, {
@@ -891,6 +898,7 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
         deleteRequestId: lostReqId,
         physicalEpoch,
         receiptStoreId: STORE_ID,
+        observedAt: new Date().toISOString(),
       },
     });
     const inspectReqId = randomUUID();
@@ -1023,6 +1031,7 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
         deleteRequestId: reqV5,
         physicalEpoch,
         receiptStoreId: STORE_ID,
+        observedAt: new Date().toISOString(),
       },
     });
     expect(v7Committed.state).toBe('purged');
@@ -2023,5 +2032,625 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
       workThreadId
     );
     expect(turns.some((turn) => turn.agentId === 'agent_codex_host')).toBe(true);
+  });
+
+  it('review2-n2-902a53aa8 A2a (no follow-up): composed Execution settles expired Deleting Volume automatically to Lost/unresolved_cleanup without human command', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, admission, workThreadId } = env;
+    const targetId = 'nh_v8_auto';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    const vol = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const deleteReqId = randomUUID();
+    const nowMs = Date.now();
+    const deleting = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: vol.storageRef,
+      expectedRevision: vol.revision,
+      deleteRequestId: deleteReqId,
+      deleteDeadlineAt: new Date(nowMs + 150).toISOString(),
+      now: new Date(nowMs).toISOString(),
+    });
+    expect(deleting.state).toBe('purge-pending');
+
+    const shutdown = new AbortController();
+    const execution = createExecutionModule(
+      {
+        dataRoot: fixture.dataRoot,
+        mode: 'local',
+        admission,
+        runtimeConfig: {
+          current: () => ({
+            version: 1,
+            openKitConfig: { security: {} },
+            agentManifests: [],
+            gatewayConfig: { schemaVersion: 1, enabled: false, logicalModels: [] },
+            providerRegistry: new ProviderRegistry([]),
+            workspaceConfigs: [],
+            userConfigs: [],
+          }),
+          status: () => ({ state: 'ready', version: 1 }),
+        } as unknown as RuntimeConfigManager,
+        shutdown: shutdown.signal,
+        invoke: async () => ({}),
+      } as never,
+      {
+        nativeStorage: { status: 'present' },
+        objectExchange: {
+          waitForSessionReady: async () => {},
+          readStoragePurgeProof: async () => null,
+        },
+        readCurrentReadiness: () => null,
+        renewHostLease: () => {},
+      } as unknown as HostsCoreModule,
+      {
+        dispatcher: {} as never,
+        providerCredentialConfigured: () => false,
+        observeSupply: async () => ({
+          providerCredentialConfigured: () => false,
+          subscriptionAccounts: undefined,
+        }),
+        workerMcpGateway: {
+          listServersForWorkspace: async () => [],
+        },
+      } as unknown as GatewayModule
+    );
+    try {
+      await execution.recover?.();
+      // Still within 150ms deadline right after recover() -> timer armed, not prematurely expired.
+      execution.start?.();
+
+      // Wait for monotonic expiry timer to fire with ZERO follow-up human command!
+      const deadlineWaitEnd = Date.now() + 3_000;
+      let current = await readWorkerStorageBindingOffMain(fixture.dataRoot, vol.storageRef);
+      while (current?.state === 'purge-pending' && Date.now() < deadlineWaitEnd) {
+        await new Promise((r) => setTimeout(r, 25));
+        current = await readWorkerStorageBindingOffMain(fixture.dataRoot, vol.storageRef);
+      }
+      expect(current?.state).toBe('unknown');
+      expect(current?.deleteLossReason).toBe('unresolved_cleanup');
+      // Verify Workspace hosting census (storage-operations/workspace.ts:579) no longer counts this Volume as purge-pending.
+      const nhInspect = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'), {
+        readonly: true,
+      });
+      try {
+        const pendingCount = nhInspect
+          .prepare(
+            `SELECT count(*) AS n FROM worker_storage_bindings WHERE workspace_id = ? AND state = 'purge-pending'`
+          )
+          .get(fixture.workspaceId) as { readonly n: number };
+        expect(pendingCount.n).toBe(0);
+      } finally {
+        nhInspect.close();
+      }
+    } finally {
+      shutdown.abort();
+      await execution.stop?.();
+    }
+  });
+
+  it('review2-n2-902a53aa8 A2b (late proof): late erasure proof after persisted deleteDeadlineAt settles V8 unknown/Lost instead of V7 purged', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, admission, workThreadId } = env;
+    const targetId = 'nh_v8_late';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    // Case 1: Reviewer's exact probe — V5 with 120ms deadline, wait past deadline, then fresh confirmation
+    // supplies matching proof for the first time through lookupPurgeReceipt with late observedAt.
+    const vol1 = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const deleteReq1 = randomUUID();
+    const start1 = Date.now();
+    const deleting1 = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: vol1.storageRef,
+      expectedRevision: vol1.revision,
+      deleteRequestId: deleteReq1,
+      deleteDeadlineAt: new Date(start1 + 120).toISOString(),
+      now: new Date(start1).toISOString(),
+    });
+    expect(deleting1.state).toBe('purge-pending');
+
+    await new Promise((r) => setTimeout(r, 200));
+    const lateObservedAt = new Date().toISOString();
+    expect(Date.parse(lateObservedAt)).toBeGreaterThan(Date.parse(deleting1.deleteDeadlineAt!));
+
+    const lookupPurgeReceipt = vi.fn(async () => ({
+      state: 'purged' as const,
+      storageRef: vol1.storageRef,
+      erasureProof: {
+        kind: 'storage_purge_ack' as const,
+        storageRef: vol1.storageRef,
+        attachmentGeneration: deleting1.attachmentGeneration,
+        deleteRequestId: deleteReq1,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+        observedAt: lateObservedAt,
+      },
+    }));
+    const inspectStorage = vi.fn();
+    const operations = createWorkerEnvironmentOperations({
+      dataRoot: fixture.dataRoot,
+      admission,
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(),
+        recoverImageEffect: vi.fn(),
+        lookupPurgeReceipt,
+        inspectStorage,
+        purgeStorage: vi.fn(),
+      },
+    });
+    const opCtx = { actor, caller, workspaceId: fixture.workspaceId };
+    const lateFollowUp = await operations.purge(opCtx, {
+      storageRef: vol1.storageRef,
+      expectedRevision: deleting1.revision,
+      requestId: randomUUID(),
+    });
+    expect(lookupPurgeReceipt).toHaveBeenCalledTimes(1);
+    expect(inspectStorage).not.toHaveBeenCalled();
+    expect(lateFollowUp.outcome).toBe('unknown');
+    expect(lateFollowUp.environment?.state).toBe('unknown');
+    const stored1 = await readWorkerStorageBindingOffMain(fixture.dataRoot, vol1.storageRef);
+    expect(stored1?.state).toBe('unknown');
+    expect(stored1?.deleteLossReason).toBe('unresolved_cleanup');
+
+    // Case 2: Owner sweep sees durable host_desired_objects succeeded row with LATE settled_at > delete_deadline_at -> V8 Lost!
+    const vol2 = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const deleteReq2 = randomUUID();
+    const deleting2 = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: vol2.storageRef,
+      expectedRevision: vol2.revision,
+      deleteRequestId: deleteReq2,
+      deleteDeadlineAt: '2026-12-22T02:00:01.000Z',
+      now: '2026-12-22T02:00:00.000Z',
+    });
+    const purgeObj2 = workerEnvironmentEffectRequestId(deleteReq2, 'storage.purge');
+    fixture.core
+      .prepare(
+        `INSERT INTO host_desired_objects (
+           target_id, object_id, kind, want, spec_json, spec_digest, desired_revision,
+           ever_contacted, origin_epoch_id, created_at, updated_at, last_observed_epoch,
+           last_observed_seq, last_observed_attempt, last_status_json, settled_at, schema_version
+         ) VALUES (?, ?, 'storage', 'forget', ?, ?, 1, 2, ?, ?, ?, ?, 1, 1, ?, ?, 1)`
+      )
+      .run(
+        targetId,
+        purgeObj2,
+        JSON.stringify({
+          operation: 'purge',
+          storageRef: vol2.storageRef,
+          attachmentGeneration: deleting2.attachmentGeneration,
+        }),
+        `sha256:${'a'.repeat(64)}`,
+        physicalEpoch,
+        '2026-12-22T02:00:00.100Z',
+        '2026-12-22T02:00:02.000Z',
+        physicalEpoch,
+        JSON.stringify({
+          id: purgeObj2,
+          kind: 'storage',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { storageRef: vol2.storageRef, state: 'purged' },
+        }),
+        '2026-12-22T02:00:02.000Z'
+      );
+    const swept2 = await settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, {
+      storageRef: vol2.storageRef,
+      now: '2026-12-22T02:00:03.000Z',
+    });
+    expect(swept2.settled).toEqual([
+      expect.objectContaining({
+        storageRef: vol2.storageRef,
+        state: 'unknown',
+        deleteLossReason: 'unresolved_cleanup',
+      }),
+    ]);
+    expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, vol2.storageRef))?.state).toBe(
+      'unknown'
+    );
+  });
+
+  it('review2-n2-902a53aa8 A2c (timely proof): erasure proof observed BEFORE deleteDeadlineAt commits V7 purged even if settled after deadline', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, admission, workThreadId } = env;
+    const targetId = 'nh_v7_timely';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    // Case 1: Durable host_desired_objects received timely settled_at <= delete_deadline_at; sweep runs after deadline -> V7 purged!
+    const vol1 = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const deleteReq1 = randomUUID();
+    const deleting1 = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: vol1.storageRef,
+      expectedRevision: vol1.revision,
+      deleteRequestId: deleteReq1,
+      deleteDeadlineAt: '2026-12-22T03:00:05.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+    const purgeObj1 = workerEnvironmentEffectRequestId(deleteReq1, 'storage.purge');
+    fixture.core
+      .prepare(
+        `INSERT INTO host_desired_objects (
+           target_id, object_id, kind, want, spec_json, spec_digest, desired_revision,
+           ever_contacted, origin_epoch_id, created_at, updated_at, last_observed_epoch,
+           last_observed_seq, last_observed_attempt, last_status_json, settled_at, schema_version
+         ) VALUES (?, ?, 'storage', 'forget', ?, ?, 1, 2, ?, ?, ?, ?, 1, 1, ?, ?, 1)`
+      )
+      .run(
+        targetId,
+        purgeObj1,
+        JSON.stringify({
+          operation: 'purge',
+          storageRef: vol1.storageRef,
+          attachmentGeneration: deleting1.attachmentGeneration,
+        }),
+        `sha256:${'b'.repeat(64)}`,
+        physicalEpoch,
+        '2026-12-22T03:00:00.100Z',
+        '2026-12-22T03:00:02.000Z',
+        physicalEpoch,
+        JSON.stringify({
+          id: purgeObj1,
+          kind: 'storage',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { storageRef: vol1.storageRef, state: 'purged' },
+        }),
+        '2026-12-22T03:00:02.000Z'
+      );
+    const swept1 = await settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, {
+      storageRef: vol1.storageRef,
+      now: '2026-12-22T03:00:10.000Z',
+    });
+    expect(swept1.settled).toEqual([
+      expect.objectContaining({
+        storageRef: vol1.storageRef,
+        state: 'purged',
+        deleteLossReason: null,
+      }),
+    ]);
+    expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, vol1.storageRef))?.state).toBe(
+      'purged'
+    );
+
+    // Case 2: operations.purge follow-up after deadline preserves timely lookupPurgeReceipt proof (observedAt <= deleteDeadlineAt).
+    const vol2 = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const deleteReq2 = randomUUID();
+    const t0 = Date.now() - 500;
+    const deleting2 = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: vol2.storageRef,
+      expectedRevision: vol2.revision,
+      deleteRequestId: deleteReq2,
+      deleteDeadlineAt: new Date(t0 + 200).toISOString(),
+      now: new Date(t0).toISOString(),
+    });
+    const timelyObservedAt = new Date(t0 + 100).toISOString();
+    const operations = createWorkerEnvironmentOperations({
+      dataRoot: fixture.dataRoot,
+      admission,
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(),
+        recoverImageEffect: vi.fn(),
+        lookupPurgeReceipt: async () => ({
+          state: 'purged',
+          storageRef: vol2.storageRef,
+          erasureProof: {
+            kind: 'storage_purge_ack',
+            storageRef: vol2.storageRef,
+            attachmentGeneration: deleting2.attachmentGeneration,
+            deleteRequestId: deleteReq2,
+            physicalEpoch,
+            receiptStoreId: STORE_ID,
+            observedAt: timelyObservedAt,
+          },
+        }),
+        inspectStorage: vi.fn(),
+        purgeStorage: vi.fn(),
+      },
+    });
+    const followUp = await operations.purge(
+      { actor, caller, workspaceId: fixture.workspaceId },
+      {
+        storageRef: vol2.storageRef,
+        expectedRevision: deleting2.revision,
+        requestId: randomUUID(),
+      }
+    );
+    expect(followUp.outcome).toBe('purged');
+    expect(followUp.environment).toBeNull();
+    expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, vol2.storageRef))?.state).toBe(
+      'purged'
+    );
+  });
+
+  it('review2-n2-902a53aa8 A2d & B1 (restart recovery + zero in-memory proof cache): recovers expired and timely Deleting Volumes across full Core restart and resolves durable proof after exchange replacement', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, admission, workThreadId } = env;
+    const targetId = 'nh_v8_restart';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    // Seed two Deleting Volumes before Core shuts down:
+    // - volExpired: no erasure proof; deadline elapses while Core is stopped -> recover() commits V8 unknown/Lost.
+    // - volTimely: durable host_desired_objects succeeded proof recorded BEFORE deadline -> recover() commits V7 purged,
+    //   and a brand-new NanoHostObjectExchange with empty memory resolves its exact proof from durable storage (B1).
+    const volExpired = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const volTimely = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    });
+    const nowMs = Date.now();
+    const expiredReqId = randomUUID();
+    await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volExpired.storageRef,
+      expectedRevision: volExpired.revision,
+      deleteRequestId: expiredReqId,
+      deleteDeadlineAt: new Date(nowMs + 120).toISOString(),
+      now: new Date(nowMs).toISOString(),
+    });
+    const timelyReqId = randomUUID();
+    const timelyDeleting = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volTimely.storageRef,
+      expectedRevision: volTimely.revision,
+      deleteRequestId: timelyReqId,
+      deleteDeadlineAt: new Date(nowMs + 120).toISOString(),
+      now: new Date(nowMs).toISOString(),
+    });
+    const timelyPurgeObjId = workerEnvironmentEffectRequestId(timelyReqId, 'storage.purge');
+    const timelyObservedAt = new Date(nowMs + 40).toISOString();
+    const firstReadiness = {
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      connectionId: 'conn_restart_1',
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+    };
+    const firstExchange = createNanoHostObjectExchange({
+      now: () => timelyObservedAt,
+      requireExchangeReadiness: () => firstReadiness,
+      readCurrentReadiness: () => firstReadiness,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => undefined,
+      readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+      createNotEnqueuedError: (operation, objectId, message) =>
+        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
+    });
+    const fakeConn = {};
+    await firstExchange.admitStorageObject({
+      objectId: timelyPurgeObjId,
+      targetId,
+      operation: 'storage.purge',
+      spec: {
+        operation: 'purge',
+        storageRef: volTimely.storageRef,
+        attachmentGeneration: timelyDeleting.attachmentGeneration,
+      },
+      volumeTarget: {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch,
+        hostStoreId: STORE_ID,
+      },
+    });
+    const sync1 = await firstExchange.exchange(
+      fakeConn,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch,
+            connectionGeneration: 1,
+            receiptStoreId: STORE_ID,
+          },
+          appliedRevision: 0,
+          seq: 1,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [],
+        }),
+        'utf8'
+      )
+    );
+    await firstExchange.exchange(
+      fakeConn,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch,
+            connectionGeneration: 1,
+            receiptStoreId: STORE_ID,
+          },
+          appliedRevision: sync1.revision,
+          seq: 2,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            {
+              id: timelyPurgeObjId,
+              kind: 'storage',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { storageRef: volTimely.storageRef, state: 'purged' },
+            },
+          ],
+        }),
+        'utf8'
+      )
+    );
+
+    // Simulate Core process shutdown while deadlines elapse.
+    if (fixture.core.open) fixture.core.close();
+    if (fixture.workspace.open) fixture.workspace.close();
+    await shutdownAllCoreStorageClients();
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Brand-new NanoHostObjectExchange after restart (zero in-memory proof cache) resolves original proof durably (B1)!
+    const replacementExchange = createNanoHostObjectExchange({
+      readCurrentReadiness: () => null,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => undefined,
+      readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+    });
+    const durableProof = await replacementExchange.readStoragePurgeProof(
+      timelyPurgeObjId,
+      targetId
+    );
+    expect(durableProof).toEqual({
+      kind: 'storage_purge_ack',
+      objectId: timelyPurgeObjId,
+      attempt: 1,
+      storageRef: volTimely.storageRef,
+      attachmentGeneration: timelyDeleting.attachmentGeneration,
+      physicalEpoch,
+      receiptStoreId: STORE_ID,
+      observedAt: timelyObservedAt,
+    });
+
+    // Fresh Execution module boot recovery settles BOTH Volumes automatically with zero human commands!
+    const shutdown = new AbortController();
+    const restartedExecution = createExecutionModule(
+      {
+        dataRoot: fixture.dataRoot,
+        mode: 'local',
+        admission,
+        runtimeConfig: {
+          current: () => ({
+            version: 1,
+            openKitConfig: { security: {} },
+            agentManifests: [],
+            gatewayConfig: { schemaVersion: 1, enabled: false, logicalModels: [] },
+            providerRegistry: new ProviderRegistry([]),
+            workspaceConfigs: [],
+            userConfigs: [],
+          }),
+          status: () => ({ state: 'ready', version: 1 }),
+        } as unknown as RuntimeConfigManager,
+        shutdown: shutdown.signal,
+        invoke: async () => ({}),
+      } as never,
+      {
+        nativeStorage: { status: 'present' },
+        objectExchange: replacementExchange,
+        readCurrentReadiness: () => null,
+        renewHostLease: () => {},
+      } as unknown as HostsCoreModule,
+      {
+        dispatcher: {} as never,
+        providerCredentialConfigured: () => false,
+        observeSupply: async () => ({
+          providerCredentialConfigured: () => false,
+          subscriptionAccounts: undefined,
+        }),
+        workerMcpGateway: {
+          listServersForWorkspace: async () => [],
+        },
+      } as unknown as GatewayModule
+    );
+    try {
+      await restartedExecution.recover?.();
+      const recoveredExpired = await readWorkerStorageBindingOffMain(
+        fixture.dataRoot,
+        volExpired.storageRef
+      );
+      const recoveredTimely = await readWorkerStorageBindingOffMain(
+        fixture.dataRoot,
+        volTimely.storageRef
+      );
+      expect(recoveredExpired?.state).toBe('unknown');
+      expect(recoveredExpired?.deleteLossReason).toBe('unresolved_cleanup');
+      expect(recoveredTimely?.state).toBe('purged');
+    } finally {
+      shutdown.abort();
+      await restartedExecution.stop?.();
+    }
   });
 });

@@ -34,6 +34,11 @@ import {
   type WorkerStorageContributor,
 } from '../runtime/worker-storage-bindings.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  hasRemainingTime,
+} from '../storage/core-write-time.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from '../storage/scheduler-storage-ops.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
@@ -114,14 +119,42 @@ export interface CreateWorkerEnvironmentOperationsInput {
   readonly admission: OperationAdmissionOwner;
   /** Existing host effect adapter. */
   readonly runtimeEffects: WorkerEnvironmentRuntimeEffects;
+  /** Optional hook to arm monotonic V8 expiry settlement right when V5 commits. */
+  readonly onPurgePending?: (input: {
+    readonly storageRef: string;
+    readonly deleteDeadlineAt: string;
+  }) => void;
 }
 
 /** Creates the shared bounded off-Main Worker environment operation owner. */
 export function createWorkerEnvironmentOperations(
   dependencies: CreateWorkerEnvironmentOperationsInput
 ): WorkerEnvironmentOperations {
-  const { dataRoot, admission, runtimeEffects } = dependencies;
+  const { dataRoot, admission, runtimeEffects, onPurgePending } = dependencies;
   const activePurges = new Set<string>();
+  const monotonicPurgeDeadlines = new Map<string, AbsoluteMonotonicDeadline>();
+
+  function recordMonotonicPurgeDeadline(binding: WorkerStorageBinding): void {
+    if (!binding.deleteDeadlineAt) return;
+    const deadlineMs = Date.parse(binding.deleteDeadlineAt);
+    const updatedMs = Date.parse(binding.updatedAt);
+    if (!Number.isFinite(deadlineMs)) return;
+    const budgetMs = Number.isFinite(updatedMs)
+      ? Math.max(0, deadlineMs - updatedMs)
+      : Math.max(0, deadlineMs - Date.now());
+    monotonicPurgeDeadlines.set(binding.storageRef, deadlineFromTimeoutMs(budgetMs));
+    if (monotonicPurgeDeadlines.size > 256) {
+      const oldest = monotonicPurgeDeadlines.keys().next().value;
+      if (oldest !== undefined) monotonicPurgeDeadlines.delete(oldest);
+    }
+  }
+
+  function isPurgeDeadlineExpired(binding: WorkerStorageBinding): boolean {
+    const monotonic = monotonicPurgeDeadlines.get(binding.storageRef);
+    if (monotonic && !hasRemainingTime(monotonic)) return true;
+    const deadlineMs = binding.deleteDeadlineAt ? Date.parse(binding.deleteDeadlineAt) : Number.NaN;
+    return Number.isFinite(deadlineMs) && deadlineMs <= Date.now();
+  }
 
   async function requireOperationAuthority(
     context: WorkerEnvironmentOperationContext,
@@ -535,6 +568,12 @@ export function createWorkerEnvironmentOperations(
         if (pending.state !== 'purge-pending') {
           throw purgeRevisionConflict();
         }
+        if (!inspectOnly) {
+          recordMonotonicPurgeDeadline(pending);
+        }
+        if (pending.deleteDeadlineAt) {
+          onPurgePending?.({ storageRef, deleteDeadlineAt: pending.deleteDeadlineAt });
+        }
 
         const readPinnedHostTarget = async () => {
           const target = await readNanoHostRuntimeTargetOffMain(dataRoot, pending.runtimeTargetId, {
@@ -669,10 +708,15 @@ export function createWorkerEnvironmentOperations(
                   priorPurge &&
                   priorPurge.state === 'purged' &&
                   priorPurge.storageRef === storageRef &&
-                  matchesVolumeErasureProof(pending, pinnedTarget, priorPurge.erasureProof)
+                  matchesVolumeErasureProof(pending, pinnedTarget, priorPurge.erasureProof) &&
+                  isTimelyVolumeErasureProof(pending, priorPurge.erasureProof)
                 ) {
                   outcome = 'purged';
                   verifiedErasureProof = priorPurge.erasureProof;
+                } else if (isPurgeDeadlineExpired(pending) || hostFenced) {
+                  // Original delete deadline expired without timely pre-deadline proof: settle V8 (Lost).
+                  outcome = 'unknown';
+                  verifiedErasureProof = null;
                 } else {
                   const inspection = await runtimeEffects.inspectStorage(effect);
                   const classified = classifyPendingPurgeInspection(
@@ -683,13 +727,17 @@ export function createWorkerEnvironmentOperations(
                   outcome = classified.outcome;
                   verifiedErasureProof = classified.erasureProof;
                 }
+              } else if (isPurgeDeadlineExpired(pending) || hostFenced) {
+                outcome = 'unknown';
+                verifiedErasureProof = null;
               } else {
                 const result = await runtimeEffects.purgeStorage(effect);
                 if (result.storageRef !== storageRef) {
                   outcome = 'unknown';
                 } else if (
                   result.state === 'purged' &&
-                  matchesVolumeErasureProof(pending, pinnedTarget, result.erasureProof)
+                  matchesVolumeErasureProof(pending, pinnedTarget, result.erasureProof) &&
+                  isTimelyVolumeErasureProof(pending, result.erasureProof)
                 ) {
                   outcome = 'purged';
                   verifiedErasureProof = result.erasureProof;
@@ -712,7 +760,17 @@ export function createWorkerEnvironmentOperations(
           try {
             return await readAuthorizedBinding(commitContext, storageRef, true);
           } catch (error) {
-            throw purgeDecisionError(error);
+            if (
+              error instanceof WorkerEnvironmentOperationError ||
+              error instanceof WorkerStorageBindingError
+            ) {
+              throw error;
+            }
+            throw new WorkerEnvironmentOperationError(
+              'unavailable',
+              'Worker environment purge deciding storage is unavailable.',
+              { cause: error }
+            );
           }
         };
         if (context.signal?.aborted) {
@@ -733,19 +791,16 @@ export function createWorkerEnvironmentOperations(
           throw refusal;
         }
 
-        const v8DeadlineExpired =
-          Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
+        const v8DeadlineExpired = isPurgeDeadlineExpired(pending);
+        const hasTimelyProof =
+          outcome === 'purged' &&
+          verifiedErasureProof !== null &&
+          pinnedTarget !== null &&
+          isTimelyVolumeErasureProof(pending, verifiedErasureProof);
         let settled: WorkerStorageBinding;
         let responseOutcome: 'purged' | 'retained' | 'unknown';
-        if (
-          (outcome === 'purged' && verifiedErasureProof !== null && pinnedTarget) ||
-          v8DeadlineExpired ||
-          hostFenced
-        ) {
-          responseOutcome =
-            outcome === 'purged' && verifiedErasureProof !== null && pinnedTarget
-              ? 'purged'
-              : 'unknown';
+        if (hasTimelyProof || v8DeadlineExpired || hostFenced) {
+          responseOutcome = hasTimelyProof ? 'purged' : 'unknown';
           try {
             settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
               kind: 'purge-settle',
@@ -762,6 +817,7 @@ export function createWorkerEnvironmentOperations(
                   }
                 : {}),
             });
+            monotonicPurgeDeadlines.delete(storageRef);
           } catch (error) {
             if (
               error instanceof WorkerEnvironmentOperationError ||
@@ -843,8 +899,20 @@ function matchesVolumeErasureProof(
       proof.physicalEpoch === pinnedTarget.physicalEpoch &&
       pending.hostStoreId !== null &&
       proof.receiptStoreId === pending.hostStoreId &&
-      proof.receiptStoreId === pinnedTarget.receiptStoreId
+      proof.receiptStoreId === pinnedTarget.receiptStoreId &&
+      typeof proof.observedAt === 'string' &&
+      Number.isFinite(Date.parse(proof.observedAt))
   );
+}
+
+function isTimelyVolumeErasureProof(
+  pending: WorkerStorageBinding,
+  proof: VolumeErasureProof | null | undefined
+): proof is VolumeErasureProof {
+  if (!proof || !pending.deleteDeadlineAt) return false;
+  const deadlineMs = Date.parse(pending.deleteDeadlineAt);
+  const observedMs = Date.parse(proof.observedAt);
+  return Number.isFinite(deadlineMs) && Number.isFinite(observedMs) && observedMs <= deadlineMs;
 }
 
 function classifyPendingPurgeInspection(
@@ -865,9 +933,11 @@ function classifyPendingPurgeInspection(
     (inspection.layoutDigest === null || inspection.layoutDigest === pending.layoutDigest)
   ) {
     // V7 requires an original authenticated erasure acknowledgement or verified tombstone matched
-    // to exact Volume, generation, delete intent, Epoch, and pinned Host store. Ordinary `missing`
-    // without proof preserves a pending `unknown` outcome (V8 applies only on its own trigger).
-    if (matchesVolumeErasureProof(pending, pinnedTarget, inspection.erasureProof)) {
+    // to exact Volume, generation, delete intent, Epoch, and pinned Host store before expiry.
+    if (
+      matchesVolumeErasureProof(pending, pinnedTarget, inspection.erasureProof) &&
+      isTimelyVolumeErasureProof(pending, inspection.erasureProof)
+    ) {
       return { outcome: 'purged', erasureProof: inspection.erasureProof };
     }
     return { outcome: 'unknown', erasureProof: null };

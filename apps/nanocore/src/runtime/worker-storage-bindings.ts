@@ -594,6 +594,7 @@ export async function settleWorkerStoragePurge(
       readonly deleteRequestId: string;
       readonly physicalEpoch: string;
       readonly receiptStoreId: string;
+      readonly observedAt: string;
     };
     readonly settlementRequestId?: string;
     readonly physicalEpoch?: string;
