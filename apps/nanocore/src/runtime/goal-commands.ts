@@ -28,7 +28,15 @@ import {
   parseStorageCaller,
 } from '../storage/storage-caller.js';
 import { stopAgentEffects } from './agent-stop.js';
+import { selectGateRow } from './gate-records.js';
+import {
+  endGoalRequests,
+  endGoalRequestsEffects,
+  goalIntentOf,
+  requireApprovableGoalRequest,
+} from './goal-decisions.js';
 import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
+import { planProposal, proposePlan, proposePlanEffects } from './goal-plan.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { stopGoal } from './goal-stop.js';
 import { readThreadRow } from './history-records.js';
@@ -40,6 +48,15 @@ const revision = z.int().nonnegative();
 const scope = { workspaceId: WorkspaceIdSchema, caller: z.unknown().transform(parseStorageCaller) };
 const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.optional() });
 type Lookup = z.output<typeof lookup>;
+const requestLookup = z.strictObject({
+  ...scope,
+  threadId: ThreadIdSchema,
+  goalId: id,
+  pendingRequestId: id,
+});
+type RequestLookup = z.output<typeof requestLookup>;
+const approvalCheck = z.strictObject({ ...scope, pendingRequestId: id });
+type ApprovalCheck = z.output<typeof approvalCheck>;
 const command = { ...scope, actor: GoalActorContextSchema, requestId: RequestIdSchema };
 const address = { ...command, threadId: ThreadIdSchema, goalId: id };
 const card = { ...address, cardId: id, expectedRevision: revision };
@@ -69,6 +86,12 @@ const changes = z.discriminatedUnion('operation', [
     priority: z.int(),
   }),
   z.strictObject({ ...card, operation: z.literal('goal.card.cancel'), reason: text }),
+  z.strictObject({
+    ...address,
+    ...planProposal,
+    operation: z.literal('goal.plan.propose'),
+    expectedRevision: revision,
+  }),
   z.strictObject({
     ...address,
     operation: z.literal('goal.cancel'),
@@ -150,10 +173,15 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
   if (row.goal.disposition || row.goal.stopping)
     throw new StorageOperationRefusalError('goal_closed');
   const expectedVersion = row.goal.changeRevision;
+  if (input.operation === 'goal.plan.propose')
+    return [
+      { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Blocked'] },
+      ...proposePlanEffects(ctx.tx, row, input.requestId),
+    ];
   if (input.operation !== 'goal.cancel')
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] }];
-  // A cancellation cannot stand in for a child Task drain or an unanswered decision.
-  if (row.pending || ctx.tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
+  // A cancellation cannot stand in for a child Task drain.
+  if (ctx.tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
     throw new StorageOperationRefusalError('goal_drain_unavailable');
   const key = agentOf(input, ctx.generation);
   if (!readAgent(ctx.tx, key)) throw new StorageOperationRefusalError('recovery_required');
@@ -164,6 +192,7 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
   };
   return [
     { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Stopping', 'Cancelled'] },
+    ...endGoalRequestsEffects(ctx.tx, row),
     ...stopAgentEffects(reader, key),
   ];
 }
@@ -273,12 +302,14 @@ function create(ctx: StorageWriteContext, input: Creation) {
 function cancel(
   ctx: StorageWriteContext,
   input: Extract<Change, { operation: 'goal.cancel' }>,
-  row: GoalRow
+  before: GoalRow
 ) {
   const { tx, now, generation } = ctx;
-  const { goal } = row;
   const { requestId, workspaceId, actor, reason } = input;
-  expectRevision(goal.changeRevision, input.expectedRevision);
+  expectRevision(before.goal.changeRevision, input.expectedRevision);
+  endGoalRequests(tx, before, { reason: 'goal-cancelled', actorId: actor.userId, now });
+  // An open request blocks the Goal, so its end can change the state that the stop starts from.
+  const row = current(tx, input);
   stopGoal(
     {
       tx,
@@ -314,6 +345,9 @@ function apply(ctx: StorageWriteContext, input: Change) {
         at: now,
       },
     ];
+  } else if (input.operation === 'goal.plan.propose') {
+    expectRevision(goal.changeRevision, input.expectedRevision);
+    Object.assign(patch, proposePlan(ctx, row, input));
   } else if (input.operation === 'goal.card.create') {
     const cardId = `gc_${requestId}`;
     const value = StoredGoalCardV1Schema.parse({
@@ -457,5 +491,48 @@ export const goalOperations = defineOwnerStorageOperations('History', {
   'goal.card.create': write('goal.card.create'),
   'goal.card.edit': write('goal.card.edit'),
   'goal.card.cancel': write('goal.card.cancel'),
+  'goal.plan.propose': write('goal.plan.propose'),
   'goal.cancel': write('goal.cancel'),
+  request: {
+    kind: 'read',
+    op: 'history.goal.request',
+    families: ['workspace'],
+    bindSubject: (input: RequestLookup) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => requestLookup.parse(payload),
+    validateOutput: (value: unknown) => z.strictObject({ turnId: z.string() }).parse(value),
+    authorize: (ctx: StorageReadContext, input: RequestLookup) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    /** Finds one request of a Goal and the Turn that raised it. */
+    handler: (ctx: StorageReadContext, input: RequestLookup) => {
+      const row = visibleGoal(ctx.tx, input, input.caller);
+      const gate = selectGateRow(ctx.tx, input.pendingRequestId);
+      if (
+        !gate ||
+        gate.workspace_id !== input.workspaceId ||
+        gate.thread_id !== input.threadId ||
+        !row ||
+        goalIntentOf(gate)?.goalId !== row.goal.goalId
+      )
+        throw new StorageOperationRefusalError('not_found');
+      return { turnId: gate.raising_turn_id };
+    },
+  },
+  approvable: {
+    kind: 'read',
+    op: 'history.goal.approvable',
+    families: ['workspace'],
+    bindSubject: (input: ApprovalCheck) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => approvalCheck.parse(payload),
+    validateOutput: (value: unknown) => z.null().parse(value),
+    authorize: (ctx: StorageReadContext, input: ApprovalCheck) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    /** Answers nothing when an open request can be approved now, and refuses otherwise. */
+    handler: (ctx: StorageReadContext, input: ApprovalCheck) => {
+      const gate = selectGateRow(ctx.tx, input.pendingRequestId);
+      const intent = gate && gate.workspace_id === input.workspaceId ? goalIntentOf(gate) : null;
+      if (!gate || !intent) throw new StorageOperationRefusalError('not_found');
+      requireApprovableGoalRequest(ctx.tx, gate, intent);
+      return null;
+    },
+  },
 });

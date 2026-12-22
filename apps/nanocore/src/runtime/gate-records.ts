@@ -95,17 +95,35 @@ export function writeGateAuditInTx(
   );
 }
 
-const INVALIDATING_EVENTS = {
-  cancelled: 'turn_ended',
-  'thread-archived': 'thread-archived',
-  'workspace-archived': 'workspace-archived',
-  'workspace-restored': 'workspace-restored',
-  'member-removed': 'member-removed',
+/** The event that each reason records, and what the audit says about it. */
+const ENDINGS = {
+  cancelled: { event: 'turn_ended', summary: 'Pending request ended with its Turn.' },
+  'thread-archived': { event: 'thread-archived', summary: 'Pending request ended with its Turn.' },
+  'workspace-archived': {
+    event: 'workspace-archived',
+    summary: 'Pending request ended when its Workspace began archiving.',
+  },
+  'workspace-restored': {
+    event: 'workspace-restored',
+    summary: 'Pending request ended when its Workspace was restored.',
+  },
+  'member-removed': {
+    event: 'member-removed',
+    summary: 'Pending request ended with the membership of its responsible person.',
+  },
+  'goal-cancelled': {
+    event: 'goal-cancelled',
+    summary: 'Pending request ended because its Goal was cancelled.',
+  },
+  'plan-superseded': {
+    event: 'plan-superseded',
+    summary: 'Pending request ended because a newer Plan was proposed.',
+  },
 } as const;
 
 /** Why a pending Gate ends without a decision, who caused it, and when. */
 interface PendingGateEnding {
-  readonly reason: keyof typeof INVALIDATING_EVENTS;
+  readonly reason: keyof typeof ENDINGS;
   readonly endingActor: { readonly kind: 'user' | 'system'; readonly id: string };
   readonly now: string;
   /** The Turn that waits for this Gate and shows the ending. */
@@ -150,7 +168,7 @@ export function endPendingGate(
       patch: {
         publicationTurnId,
         outcome: 'invalidated',
-        invalidatingEvent: INVALIDATING_EVENTS[reason],
+        invalidatingEvent: ENDINGS[reason].event,
         endingActorKind: endingActor.kind,
         endingActorId: endingActor.id,
         endedAt: now,
@@ -172,14 +190,7 @@ export function endPendingGate(
     actorId: endingActor.id,
     action: 'gate.invalidate',
     outcome: 'denied',
-    summary:
-      reason === 'member-removed'
-        ? 'Pending request ended with the membership of its responsible person.'
-        : reason === 'workspace-restored'
-          ? 'Pending request ended when its Workspace was restored.'
-          : reason === 'workspace-archived'
-            ? 'Pending request ended when its Workspace began archiving.'
-            : 'Pending request ended with its Turn.',
+    summary: ENDINGS[reason].summary,
     now,
   });
   return after;

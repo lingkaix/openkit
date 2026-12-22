@@ -84,6 +84,8 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   'workspace-archived': 'Its Workspace began archiving.',
   'workspace-restored': 'Its Workspace was restored.',
   'member-removed': 'The person responsible for it left the Workspace.',
+  'goal-cancelled': 'Its Goal was cancelled.',
+  'plan-superseded': 'A newer Plan was proposed.',
   'responsible-user-lost': 'The person responsible for it left the Workspace.',
 };
 

@@ -1,7 +1,10 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 afterAll(disposeCores);
@@ -119,4 +122,211 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
   expect(ok(await call('goal.cancel', cancel, stopRequest))).toEqual(stopped);
   expect((await call('goal.card.create', card)).body.code).toBe('goal_closed');
   expect(ok(await call('goal.read', address))).toEqual(stopped);
+});
+
+async function goalTeam() {
+  const { workspaceId, dataRoot, owner, member } = await seedTeam();
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const call = (name: string, input: object, requestId = randomUUID(), session = owner.session) =>
+    core.call(name, { workspaceId, ...input }, session, requestId);
+  const created = ok(await call('goal.create', { intent: 'Publish one field guide' }));
+  const { threadId, goalId, intent } = created.goal;
+  const address = { threadId, goalId };
+  const container = { kind: 'goal', id: goalId, owner: { kind: 'workspace', workspaceId } };
+  const proposal = (expectedRevision: number, boundaries = 'Local walks only') => ({
+    ...address,
+    expectedRevision,
+    commitment: {
+      intentBasis: { revision: 0, intent },
+      cards: [],
+      permittedAdjustments: 'The order of the walks',
+      completionEvidence: ['The published guide'],
+      boundaries,
+    },
+    goalDomain: {
+      id: 'field-guide',
+      scope: {
+        subjects: [{ kind: 'agent', id: 'local-worker' }],
+        actions: ['knowledge.read'],
+        resources: [{ kind: 'container', container }],
+      },
+      lifetime: { anchor: container },
+    },
+  });
+  const read = async () => ok(await call('goal.read', address));
+  const propose = async (boundaries?: string) =>
+    ok(await call('goal.plan.propose', proposal((await read()).goal.changeRevision, boundaries)));
+  const decide = (pendingRequestId: string, decision: string, requestId?: string) =>
+    call('goal.plan.approve', { ...address, pendingRequestId, decision }, requestId);
+  return {
+    workspaceId,
+    dataRoot,
+    member,
+    owner,
+    core,
+    call,
+    address,
+    proposal,
+    read,
+    propose,
+    decide,
+  };
+}
+
+it('A-FLT-57: goal.plan.approve activates exactly the approved Plan version; a newer proposal replaces only the open one', async () => {
+  const { call, address, proposal, propose, decide, read, owner } = await goalTeam();
+  const requestId = randomUUID();
+  const input = proposal((await read()).goal.changeRevision);
+  const first = ok(await call('goal.plan.propose', input, requestId));
+  const [version] = first.versions;
+  expect(version).toMatchObject({ sequence: 1, commitment: input.commitment });
+  expect(first.goal).toMatchObject({
+    proposedPlanVersionId: version.planVersionId,
+    activePlanVersionId: null,
+  });
+  expect(first.requests).toMatchObject([
+    {
+      requestId: version.pendingRequestId,
+      operation: 'goal.plan.approve',
+      state: 'pending',
+      exactIntent: {
+        bytes: version.bytes,
+        digest: version.digest,
+        goalDomain: { statement: { ...input.goalDomain, state: 'inactive' } },
+      },
+    },
+  ]);
+  expect(ok(await call('goal.plan.propose', input, requestId))).toEqual(first);
+  expect((await call('goal.plan.propose', input)).body.code).toBe('revision_conflict');
+
+  // A later edit of the intent does not change what the version says.
+  ok(
+    await call('goal.intent.revise', { ...address, intent: 'Publish it soon', expectedRevision: 0 })
+  );
+  const approval = randomUUID();
+  const approved = ok(await decide(version.pendingRequestId, 'granted', approval));
+  expect(approved.goal).toMatchObject({
+    proposedPlanVersionId: null,
+    activePlanVersionId: version.planVersionId,
+  });
+  expect(approved.requests).toMatchObject([
+    {
+      state: 'resolved',
+      resolution: 'granted',
+      decidingActorId: owner.userId,
+      claim: 'finished',
+      disposition: 'approved-executed',
+    },
+  ]);
+  expect(approved.goal.changeRevision).toBeGreaterThan(approved.goal.consideredRevision);
+  expect(ok(await decide(version.pendingRequestId, 'granted', approval))).toEqual(approved);
+
+  const second = await propose('Day walks only');
+  const third = await propose('Evening walks only');
+  expect(third.requests.map(({ state }: { state: string }) => state).slice(1)).toEqual([
+    'ended',
+    'pending',
+  ]);
+  expect(third.requests[1].reason).toBe('plan-superseded');
+  expect(third.goal.activePlanVersionId).toBe(version.planVersionId);
+  expect((await decide(second.versions[1].pendingRequestId, 'granted')).status).toBe(409);
+  const denied = ok(await decide(third.versions[2].pendingRequestId, 'denied'));
+  expect(denied.goal).toMatchObject({
+    proposedPlanVersionId: null,
+    activePlanVersionId: version.planVersionId,
+  });
+});
+
+it('A-FLT-57: approval.respond activates a Plan like goal.plan.approve does; goal.cancel ends an open request', async () => {
+  const { call, address, propose, decide, read, member } = await goalTeam();
+  const proposed = await propose();
+  const approvalRequestId = proposed.versions[0].pendingRequestId;
+  const { items } = ok(await call('thread.items', { threadId: address.threadId }));
+  const respond = {
+    threadId: address.threadId,
+    turnId: items[0].turnId,
+    approvalRequestId,
+    decision: 'granted',
+  };
+  expect((await call('approval.respond', respond, randomUUID(), member.session)).status).toBe(403);
+  expect((await read()).goal.activePlanVersionId).toBeNull();
+  ok(await call('approval.respond', respond));
+  expect((await read()).goal.activePlanVersionId).toBe(proposed.versions[0].planVersionId);
+
+  const open = await propose('Day walks only');
+  const cancelled = ok(
+    await call('goal.cancel', {
+      ...address,
+      expectedRevision: open.goal.changeRevision,
+      reason: 'Abandoned',
+    })
+  );
+  expect(cancelled.goal.disposition).toMatchObject({ kind: 'cancelled', reason: 'Abandoned' });
+  expect(cancelled.requests[1]).toMatchObject({ state: 'ended', reason: 'goal-cancelled' });
+  expect((await decide(open.versions[1].pendingRequestId, 'granted')).status).toBe(409);
+  expect((await read()).goal).toEqual(cancelled.goal);
+});
+
+it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what the proposer can read', async () => {
+  const { call, proposal, read, workspaceId, member } = await goalTeam();
+  const theirs = ok(
+    await call(
+      'thread.create',
+      { name: 'Own notes', visibility: 'private' },
+      randomUUID(),
+      member.session
+    )
+  );
+  const input = proposal((await read()).goal.changeRevision);
+  const owner = { kind: 'workspace', workspaceId };
+  const named = (container: object) => ({
+    ...input,
+    goalDomain: {
+      ...input.goalDomain,
+      scope: { ...input.goalDomain.scope, resources: [{ kind: 'container', container }] },
+    },
+  });
+  const other = { kind: 'goal', id: 'g_other', owner };
+  for (const body of [
+    named(other),
+    named({ kind: 'thread', id: theirs.id, owner }),
+    { ...input, goalDomain: { ...input.goalDomain, lifetime: { anchor: other } } },
+  ])
+    expect((await call('goal.plan.propose', body)).body.code).toBe('goal_domain_invalid');
+  expect(await read()).toMatchObject({ versions: [], requests: [] });
+});
+
+it('A-FLT-57: a withdrawn or expired request leaves the Goal without a proposed Plan and with its active one', async () => {
+  const { workspaceId, dataRoot, core, call, owner, address, propose, decide, read } =
+    await goalTeam();
+  const [first] = (await propose()).versions;
+  ok(await decide(first.pendingRequestId, 'granted'));
+  const settled = { proposedPlanVersionId: null, activePlanVersionId: first.planVersionId };
+  const second = (await propose('Day walks only')).versions[1];
+  const { threadId } = address;
+  ok(
+    await call('pending-request.withdraw', { threadId, pendingRequestId: second.pendingRequestId })
+  );
+  expect((await read()).goal).toMatchObject(settled);
+
+  const third = (await propose('Evening walks only')).versions[2];
+  await core.kill();
+  const db = new Database(
+    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+  );
+  try {
+    db.prepare(
+      `UPDATE pending_requests SET authorization_context_json =
+         json_set(authorization_context_json, '$.expiresAt', created_at) WHERE request_id = ?`
+    ).run(third.pendingRequestId);
+  } finally {
+    db.close();
+  }
+  const next = await startCore({ dataRoot, mode: 'server', identified: true });
+  const input = { workspaceId, ...address };
+  await expect
+    .poll(async () => ok(await next.call('goal.read', input, owner.session)).goal, {
+      timeout: 20_000,
+    })
+    .toMatchObject(settled);
 });

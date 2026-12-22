@@ -12,6 +12,15 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 503,
     message: 'The Goal cannot stop its decisions or child Tasks yet.',
   },
+  goal_domain_invalid: {
+    status: 400,
+    message:
+      'The Goal domain must end with this Goal and may only name this Goal, its Workspace, or a Thread or Turn that you can read.',
+  },
+  goal_request_stale: {
+    status: 409,
+    message: 'The Goal changed, so this request can no longer be approved. Nothing was approved.',
+  },
   card_cancelled: { status: 409, message: 'The Goal card is stopping or cancelled.' },
   agent_start_conflict: { status: 409, message: 'Chat Agent cannot start at this revision.' },
   workspace_access_denied: { status: 403, message: 'Workspace access denied.' },

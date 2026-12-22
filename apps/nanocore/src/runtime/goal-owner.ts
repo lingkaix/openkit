@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { readRetainedV1 } from '@openkit/protocol';
 import type { GoalRecord } from '@openkit/protocol/retained';
 import { type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
@@ -149,8 +148,4 @@ export function goalActor(goal: GoalRecord): Actor {
     ...(value.tokenWorkspaceIds ? { tokenWorkspaceIds: value.tokenWorkspaceIds } : {}),
     ...(value.adminTokenId ? { adminTokenId: value.adminTokenId } : {}),
   };
-}
-/** Fixed-format digest over the exact immutable Plan bytes. */
-export function goalPlanDigest(bytes: string): string {
-  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }

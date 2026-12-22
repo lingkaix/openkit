@@ -46,7 +46,8 @@ import {
   providerChatTurnId,
 } from './conversation-identity.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
-import { goalPlanDigest, readNativeGoalView } from './goal-owner.js';
+import { goalPlanDigest } from './goal-decisions.js';
+import { readNativeGoalView } from './goal-owner.js';
 import {
   listWorkerOutcomePendingRequestsForTurn,
   pendingRequestSystemActor,

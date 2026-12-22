@@ -43,6 +43,7 @@ import {
   selectGateRow,
   writeGateAuditInTx,
 } from './gate-records.js';
+import { applyGoalDecision, goalDecisionEffects, goalIntentOf } from './goal-decisions.js';
 import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
@@ -1090,6 +1091,7 @@ function gateEndingEffects(
       expectedVersion: input.expectedUpdatedAt,
       endsIn: [ending.gate],
     },
+    ...goalDecisionEffects(tx, gate, ending.gate === 'Approved'),
   ];
   const turn = tx.get<StoredTurnRow>(
     `SELECT id, thread_id, status, schema_version, revision, record_json,
@@ -1404,7 +1406,13 @@ export function preflightPendingRequest(input: {
  * exclusively through `runObjectFactWrite` and `runLifecycleTransition`.
  */
 /** Lifecycle subjects of a write that raises a request. */
-export function gateCreationEffects(input: CreateGateInput): LifecycleEffect[] {
+export function gateCreationEffects(
+  input: Pick<CreateGateInput, 'requestId' | 'requestItemId'> &
+    (
+      | { readonly blocking: false }
+      | Pick<CreateGateInput, 'raisingTurnId' | 'expectedTurnRevision' | 'blocking'>
+    )
+): LifecycleEffect[] {
   return [
     { object: 'Gate', subjectKey: { requestId: input.requestId }, endsIn: ['Pending'] },
     { object: 'Item', subjectKey: { id: input.requestItemId }, endsIn: ['Complete'] },
@@ -1717,7 +1725,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.respond',
     readsCore: true,
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Goal'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -1970,7 +1978,11 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             let disposition: StoredGateRow['disposition'] = null;
             let dispositionReason: string | null = null;
             if (input.decision === 'granted') {
-              if (isCommandIntent) {
+              if (goalIntentOf(current)) {
+                // The Goal is in this database, so its command runs in this same write.
+                claim = 'finished';
+                disposition = 'approved-executed';
+              } else if (isCommandIntent) {
                 claim = 'unclaimed';
               } else if (isCapturedAgentCall) {
                 claim = 'claimed';
@@ -2040,6 +2052,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             decidedAt: now,
           });
         }
+
+        applyGoalDecision(ctx.tx, updatedRow, {
+          approved: input.decision === 'granted',
+          now,
+          requestId: input.requestId,
+          generation: input.expectedGeneration,
+        });
 
         // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
         const record = rowToGateRecord(updatedRow);
@@ -2366,7 +2385,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.withdraw',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
     effects: (ctx, input: WithdrawGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -2604,6 +2623,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           );
         }
 
+        applyGoalDecision(ctx.tx, updatedRow, {
+          approved: false,
+          now,
+          requestId: input.requestId,
+          generation: input.expectedGeneration,
+        });
+
         const record = rowToGateRecord(updatedRow);
         writeGateAuditInTx(ctx.tx, {
           workspaceId: record.workspaceId,
@@ -2628,7 +2654,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.expire',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
     effects: (ctx, input: ExpireGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -2801,6 +2827,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             }
           );
         }
+
+        applyGoalDecision(ctx.tx, updatedRow, {
+          approved: false,
+          now,
+          requestId: input.pendingRequestId,
+          generation: input.expectedGeneration,
+        });
 
         const record = rowToGateRecord(updatedRow);
         writeGateAuditInTx(ctx.tx, {
@@ -3388,11 +3421,13 @@ export function startGateExpirySweep(options: {
     10,
     Math.floor(options.intervalMs ?? DEFAULT_EXPIRY_SWEEP_INTERVAL_MS)
   );
-  const timer = setInterval(() => {
+  const sweep = () =>
     void runOnce().catch((error) => {
       options.onError?.(error);
     });
-  }, intervalMs);
+  // Requests that expired while Core was stopped end now, not one interval later.
+  sweep();
+  const timer = setInterval(sweep, intervalMs);
   timer.unref?.();
 
   return {
