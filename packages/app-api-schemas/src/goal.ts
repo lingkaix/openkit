@@ -10,6 +10,7 @@ import {
 import {
   GoalCommitmentSchema,
   GoalCompletionCandidateSchema,
+  GoalEvidenceSchema,
   GoalViewSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -19,6 +20,11 @@ import type { OperationDefinition } from './operation-contract.js';
 const id = z.string().min(1).max(160);
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const text = z.string().trim().min(1).max(16_000);
+
+/** The result that a Coordinator hands in. Core captures each digest that it leaves out. */
+const GoalCompletionProposalSchema = GoalCompletionCandidateSchema.extend({
+  evidence: z.array(GoalEvidenceSchema.partial({ digest: true })).max(200),
+});
 
 /** Authored domain bounds; native Goal capture supplies attribution, delegate and exact source. */
 export const GoalDomainProposalSchema = z
@@ -219,7 +225,7 @@ export const GOAL_OPERATION_DEFINITIONS = {
     inputSchema: z
       .object({
         ...command,
-        candidate: GoalCompletionCandidateSchema.optional(),
+        candidate: GoalCompletionProposalSchema.optional(),
         pendingRequestId: id.optional(),
         decision: z.enum(['granted', 'denied']).optional(),
       })

@@ -1,5 +1,6 @@
 import {
   type AgentKey,
+  type GoalFact,
   type GoalRow,
   goalState,
   readAgent,
@@ -8,13 +9,16 @@ import { runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
 import { stopAgent } from './agent-stop.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 
-/** A parent drain uses the same G3_/G4_ and G6_/G7_ steps as an individual Goal stop. */
-export function stopGoal(
-  writer: HistoryWriter,
-  row: GoalRow,
-  key: AgentKey,
-  input: { originalKey: string; actorId: string; reason: string; target: 'Cancelled' | 'Failed' }
-) {
+type Completion = NonNullable<NonNullable<GoalFact['stopping']>['completion']>;
+type GoalEnding = { originalKey: string; actorId: string; reason: string } & (
+  | { target: 'Cancelled' | 'Failed' }
+  | { target: 'Completed'; completion: Completion }
+);
+
+const END_EDGES = { Completed: 'G5_', Failed: 'G6_', Cancelled: 'G7_' } as const;
+
+/** A parent drain uses the same G3_/G4_ and G5_/G6_/G7_ steps as an individual Goal stop. */
+export function stopGoal(writer: HistoryWriter, row: GoalRow, key: AgentKey, input: GoalEnding) {
   const { tx, now, requestId } = writer;
   const { goal } = row;
   const { workspaceId, goalId } = goal;
@@ -47,6 +51,7 @@ export function stopGoal(
         reason: input.reason,
         at: now,
         target_terminal: input.target,
+        ...(input.target === 'Completed' ? { completion: input.completion } : {}),
       },
     };
     runLifecycleTransition(tx, {
@@ -60,14 +65,20 @@ export function stopGoal(
   stopAgent(writer, key, new Date(Date.parse(now) + 30000).toISOString());
   if (readAgent(tx, key)?.fact.state !== 'Stopped') return;
   const stop = stopping.stopping;
-  if (!stop || (stop.target_terminal !== 'Failed' && stop.target_terminal !== 'Cancelled'))
-    return refuseHistoryConflict('goal-stop-target');
-  const failed = stop.target_terminal === 'Failed';
+  const target = stop?.target_terminal;
+  if (!stop || !target) return refuseHistoryConflict('goal-stop-target');
+  const { actorId, reason, completion } = stop;
+  const ended = { actorId, at: now };
+  let disposition: NonNullable<GoalFact['disposition']>;
+  if (target === 'Completed') {
+    if (!completion) return refuseHistoryConflict('goal-stop-target');
+    disposition = { ...ended, ...completion, kind: 'accepted' };
+  } else disposition = { ...ended, reason, kind: target === 'Failed' ? 'failed' : 'cancelled' };
   runLifecycleTransition(tx, {
     ...common,
-    originalKey: `goal-${failed ? 'failed' : 'cancelled'}:${goalId}`,
+    originalKey: `goal-${disposition.kind}:${goalId}`,
     expectedVersion: stopping.changeRevision,
-    edgeId: failed ? 'G6_' : 'G7_',
+    edgeId: END_EDGES[target],
     decide: () => ({
       authorized: true,
       patch: {
@@ -75,12 +86,7 @@ export function stopGoal(
         stopping: null,
         changeRevision: stopping.changeRevision + 1,
         updatedAt: now,
-        disposition: {
-          actorId: stop.actorId,
-          reason: stop.reason,
-          at: now,
-          kind: failed ? 'failed' : 'cancelled',
-        },
+        disposition,
       },
     }),
   });

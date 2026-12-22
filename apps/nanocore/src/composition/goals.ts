@@ -1,9 +1,10 @@
 import { createGoalOperationImplementations } from '../goal-operation-implementations.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { createGoalCoordinator } from '../internal-agents/goal-coordinator.js';
+import type { CommandIntentCheck } from '../pending-request-operations.js';
 import { onThreadSettled } from '../runtime/gate-delivery.js';
 import { goalOperations } from '../runtime/goal-commands.js';
-import { PLAN_APPROVAL } from '../runtime/goal-decisions.js';
+import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../runtime/goal-decisions.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -19,20 +20,19 @@ export function createGoalsModule(
   const { dataRoot } = services;
   const coordinator = createGoalCoordinator(services, gateway, turns);
   let stopListening = () => {};
+  // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
+  const approvable: CommandIntentCheck = async ({ workspaceId, requestId }) => {
+    await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalOperations.ops.approvable,
+      { workspaceId, pendingRequestId: requestId, caller: CORE_CALLER }
+    );
+  };
   return {
     owner: 'Goals',
     operations: createGoalOperationImplementations(services, coordinator),
     readers: coordinator.readers,
-    commandIntentChecks: {
-      // `approval.respond` has admitted the person; only the Goal decides whether the Plan still fits.
-      [PLAN_APPROVAL]: async ({ workspaceId, requestId }) => {
-        await getCoreStorageClient(dataRoot).read(
-          await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-          goalOperations.ops.approvable,
-          { workspaceId, pendingRequestId: requestId, caller: CORE_CALLER }
-        );
-      },
-    },
+    commandIntentChecks: { [PLAN_APPROVAL]: approvable, [COMPLETION_ACCEPTANCE]: approvable },
     start: async () => {
       stopListening = onThreadSettled(
         dataRoot,

@@ -216,7 +216,7 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
     effects.push({
       object: 'Goal',
       subjectKey: { workspaceId: input.workspaceId, goalId: goal.goalId },
-      endsIn: ['Stopping', 'Failed', 'Cancelled'],
+      endsIn: ['Stopping', 'Completed', 'Failed', 'Cancelled'],
       optional: !!goal.stopping,
     });
   return effects;

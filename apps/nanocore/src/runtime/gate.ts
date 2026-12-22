@@ -1075,6 +1075,7 @@ function gateEndingEffects(
     readonly requestId: string;
     readonly expectedUpdatedAt: string;
     readonly expectedTurnRevision: number | undefined;
+    readonly expectedGeneration: number;
   },
   ending: {
     readonly gate: 'Approved' | 'Denied';
@@ -1091,7 +1092,10 @@ function gateEndingEffects(
       expectedVersion: input.expectedUpdatedAt,
       endsIn: [ending.gate],
     },
-    ...goalDecisionEffects(tx, gate, ending.gate === 'Approved'),
+    ...goalDecisionEffects(tx, gate, {
+      approved: ending.gate === 'Approved',
+      generation: input.expectedGeneration,
+    }),
   ];
   const turn = tx.get<StoredTurnRow>(
     `SELECT id, thread_id, status, schema_version, revision, record_json,
@@ -1725,7 +1729,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.respond',
     readsCore: true,
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Goal'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,

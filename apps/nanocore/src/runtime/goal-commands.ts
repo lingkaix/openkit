@@ -33,10 +33,18 @@ import { stopAgentEffects } from './agent-stop.js';
 import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from './core-run-turns.js';
 import { selectGateRow } from './gate-records.js';
 import {
+  completionProposal,
+  proposeCompletion,
+  proposeCompletionEffects,
+} from './goal-completion.js';
+import {
+  COMPLETION_ACCEPTANCE,
   endGoalRequests,
   endGoalRequestsEffects,
   goalIntentOf,
+  PLAN_APPROVAL,
   requireApprovableGoalRequest,
+  requireNoChildTask,
 } from './goal-decisions.js';
 import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
 import { planProposal, proposePlan, proposePlanEffects } from './goal-plan.js';
@@ -56,6 +64,7 @@ const requestLookup = z.strictObject({
   threadId: ThreadIdSchema,
   goalId: id,
   pendingRequestId: id,
+  operation: z.enum([PLAN_APPROVAL, COMPLETION_ACCEPTANCE]),
 });
 type RequestLookup = z.output<typeof requestLookup>;
 const approvalCheck = z.strictObject({ ...scope, pendingRequestId: id });
@@ -102,6 +111,11 @@ const changes = z.discriminatedUnion('operation', [
     ...planProposal,
     operation: z.literal('goal.plan.propose'),
     expectedRevision: revision,
+  }),
+  z.strictObject({
+    ...work,
+    ...completionProposal,
+    operation: z.literal(COMPLETION_ACCEPTANCE),
   }),
   z.strictObject({
     ...address,
@@ -206,11 +220,15 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
       { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Blocked'] },
       ...proposePlanEffects(ctx.tx, row, input),
     ];
+  if (input.operation === COMPLETION_ACCEPTANCE)
+    return [
+      { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Blocked'] },
+      ...proposeCompletionEffects(ctx.tx, row, input.requestId),
+    ];
   if (input.operation !== 'goal.cancel')
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] }];
   // A cancellation cannot stand in for a child Task drain.
-  if (ctx.tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
-    throw new StorageOperationRefusalError('goal_drain_unavailable');
+  requireNoChildTask(ctx.tx, goalId);
   const key = agentOf(input, ctx.generation);
   if (!readAgent(ctx.tx, key)) throw new StorageOperationRefusalError('recovery_required');
   const reader = {
@@ -387,6 +405,8 @@ function apply(ctx: StorageWriteContext, input: Change) {
   } else if (input.operation === 'goal.plan.propose') {
     expectRevision(goal.changeRevision, input.expectedRevision);
     Object.assign(patch, proposePlan(ctx, row, input));
+  } else if (input.operation === COMPLETION_ACCEPTANCE) {
+    proposeCompletion(ctx, row, input);
   } else if (input.operation === 'goal.card.create') {
     const cardId = `gc_${requestId}`;
     const value = StoredGoalCardV1Schema.parse({
@@ -538,6 +558,7 @@ export const goalOperations = defineOwnerStorageOperations('History', {
   'goal.card.edit': write('goal.card.edit'),
   'goal.card.cancel': write('goal.card.cancel'),
   'goal.plan.propose': write('goal.plan.propose'),
+  'goal.completion.accept': write('goal.completion.accept'),
   'goal.cancel': write('goal.cancel'),
   request: {
     kind: 'read',
@@ -552,12 +573,14 @@ export const goalOperations = defineOwnerStorageOperations('History', {
     handler: (ctx: StorageReadContext, input: RequestLookup) => {
       const row = visibleGoal(ctx.tx, input, input.caller);
       const gate = selectGateRow(ctx.tx, input.pendingRequestId);
+      const intent = gate && goalIntentOf(gate);
       if (
         !gate ||
         gate.workspace_id !== input.workspaceId ||
         gate.thread_id !== input.threadId ||
         !row ||
-        goalIntentOf(gate)?.goalId !== row.goal.goalId
+        intent?.goalId !== row.goal.goalId ||
+        intent.operation !== input.operation
       )
         throw new StorageOperationRefusalError('not_found');
       return { turnId: gate.raising_turn_id };

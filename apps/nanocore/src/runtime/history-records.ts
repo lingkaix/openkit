@@ -383,6 +383,21 @@ export function readItemEntry(
     : null;
 }
 
+/** The digest of the bytes that are stored for one Item now, and its Thread. */
+export function readItemDigest(
+  tx: StorageReadTx,
+  itemId: string
+): { readonly digest: string; readonly threadId: string } | null {
+  const row = tx.get<{ readonly digest: string; readonly threadId: string }>(
+    `SELECT json_extract(e.content_json, '$.reference.contentDigest') AS digest,
+            t.thread_id AS threadId
+     FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+     WHERE e.kind = 'item' AND e.id = ? AND e.is_current = 1`,
+    itemId
+  );
+  return row ?? null;
+}
+
 function decodeItemEntry(owner: ContentOwner, row: StoredEntryColumns): HistoryEntry<Item> {
   return decodeEntry(owner, row, (body, identity) => decodeItemBody(owner, body, identity));
 }

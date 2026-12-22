@@ -41,6 +41,7 @@ const GOAL_OPERATIONS = [
   'goal.card.edit',
   'goal.card.cancel',
   'goal.plan.propose',
+  'goal.completion.accept',
 ] as const satisfies readonly JsonOperationId[];
 
 /** What it may do as the responsible person. A shared Goal never reads the Memory of one person. */
@@ -115,7 +116,8 @@ export function createGoalCoordinator(
 
     const goalTool = (id: JsonOperationId): AgentTool =>
       createOperationTool(id, {
-        bound: ['workspaceId', 'threadId', 'goalId', 'requestId'],
+        // The model hands in a result; the fields with which a person decides are not for it.
+        bound: ['workspaceId', 'threadId', 'goalId', 'requestId', 'pendingRequestId', 'decision'],
         values: (_id, occurrence) => ({ requestId: requestId(id, occurrence) }),
         invoke: (_id, value, end) => {
           const { requestId: request } = value as { requestId?: string };

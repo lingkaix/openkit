@@ -8,6 +8,7 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
+  agentScopeKey,
   type GoalRow,
   goalState,
   isOpenGoal,
@@ -19,18 +20,26 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import { stopAgentEffects } from './agent-stop.js';
 import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
-import { StoredGoalPlanVersionV1Schema } from './goal-retained-v1.js';
+import { goalEvidenceDigest } from './goal-evidence.js';
+import {
+  StoredGoalCompletionCandidateV1Schema,
+  StoredGoalPlanVersionV1Schema,
+} from './goal-retained-v1.js';
+import { stopGoal } from './goal-stop.js';
 
 /*
  * What a decision about a request of a Goal changes on the Goal.
  *
  * The Goal and its requests are in one database, so the decision and its effect are one write: an
- * approved Plan version is the active one as soon as the approval is stored. The change revision
- * moves in the same write; it tells the Coordinator that the Goal must be read again.
+ * approved Plan version is the active one as soon as the approval is stored, and an accepted result
+ * ends the Goal. The change revision moves in the same write; it tells the Coordinator that the Goal
+ * must be read again.
  */
 
 export const PLAN_APPROVAL = 'goal.plan.approve';
+export const COMPLETION_ACCEPTANCE = 'goal.completion.accept';
 
 const planApproval = z.object({
   operation: z.literal(PLAN_APPROVAL),
@@ -42,7 +51,17 @@ const planApproval = z.object({
   goalDomain: z.unknown(),
 });
 const capturedDomain = z.strictObject({ statement: PolicyDelegationV1Schema, digest: z.string() });
-type GoalIntent = z.output<typeof planApproval>;
+type PlanApproval = z.output<typeof planApproval>;
+type Candidate = z.output<typeof StoredGoalCompletionCandidateV1Schema>;
+const goalIntent = z.discriminatedUnion('operation', [
+  planApproval,
+  z.object({
+    operation: z.literal(COMPLETION_ACCEPTANCE),
+    goalId: z.string().min(1),
+    candidate: StoredGoalCompletionCandidateV1Schema,
+  }),
+]);
+type GoalIntent = z.output<typeof goalIntent>;
 
 /** What a request asks to do to a Goal, or null when it is about something else. */
 export function goalIntentOf(
@@ -51,7 +70,9 @@ export function goalIntentOf(
   if (gate.kind !== 'approval' || gate.server_id !== null || gate.governed_intent_json === null)
     return null;
   const intent = JSON.parse(gate.governed_intent_json) as { readonly operation?: unknown };
-  return intent.operation === PLAN_APPROVAL ? planApproval.parse(intent) : null;
+  return intent.operation === PLAN_APPROVAL || intent.operation === COMPLETION_ACCEPTANCE
+    ? goalIntent.parse(intent)
+    : null;
 }
 
 /** Fixed-format digest over the exact immutable Plan bytes. */
@@ -60,7 +81,7 @@ export function goalPlanDigest(bytes: string): string {
 }
 
 /** Tells whether a request holds one exact, unchanged domain for the Plan version that it names. */
-function bindsDomain(gate: StoredGateRow, intent: GoalIntent): boolean {
+function bindsDomain(gate: StoredGateRow, intent: PlanApproval): boolean {
   const { success, data } = capturedDomain.safeParse(intent.goalDomain);
   const source = success ? data.statement.source : undefined;
   return (
@@ -112,10 +133,29 @@ function requireGoal(
 
 const isClosed = (row: GoalRow) => !isOpenGoal(row);
 
+/** Tells whether a result answers the intent and the Plan that the Goal has now. */
+export function matchesGoal(
+  { goal }: GoalRow,
+  candidate: Pick<Candidate, 'intent' | 'intentRevision' | 'planVersionId'>
+): boolean {
+  return (
+    candidate.intent === goal.intent &&
+    candidate.intentRevision === goal.intentRevision &&
+    candidate.planVersionId === goal.activePlanVersionId
+  );
+}
+
+/** A child Task would have to stop first, and nothing here waits for one. */
+export function requireNoChildTask(tx: StorageReadTx, goalId: string): void {
+  if (tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
+    throw new StorageOperationRefusalError('goal_drain_unavailable');
+}
+
 /**
  * Refuses an approval that the Goal can no longer carry out. The request then stays open, so nothing
  * is approved that does not happen. A later edit of the intent or of a card does not change what the
- * Plan version says, so it is no reason to refuse.
+ * Plan version says, so it is no reason to refuse the Plan. A result must still answer the intent,
+ * and its evidence must still be what the request names.
  */
 export function requireApprovableGoalRequest(
   tx: StorageReadTx,
@@ -125,6 +165,17 @@ export function requireApprovableGoalRequest(
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) throw new StorageOperationRefusalError('goal_closed');
   const { goalId, activePlanVersionId } = row.goal;
+  if (intent.operation === COMPLETION_ACCEPTANCE) {
+    requireNoChildTask(tx, goalId);
+    if (
+      !matchesGoal(row, intent.candidate) ||
+      intent.candidate.evidence.some(
+        (evidence) => goalEvidenceDigest(tx, row.goal, evidence) !== evidence.digest
+      )
+    )
+      throw new StorageOperationRefusalError('goal_request_stale');
+    return row;
+  }
   const plan = readPlanVersion(tx, goalId, intent.planVersionId);
   const active = activePlanVersionId ? readPlanVersion(tx, goalId, activePlanVersionId) : null;
   if (
@@ -144,21 +195,38 @@ export function requireApprovableGoalRequest(
 export function goalDecisionEffects(
   tx: StorageReadTx,
   gate: StoredGateRow,
-  approved: boolean
+  { approved, generation }: { approved: boolean; generation: number | undefined }
 ): LifecycleEffect[] {
   const intent = goalIntentOf(gate);
   if (!intent) return [];
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) return [];
   const { workspaceId, goalId, activePlanVersionId, changeRevision } = row.goal;
+  const subject = {
+    object: 'Goal' as const,
+    subjectKey: { workspaceId, goalId },
+    expectedVersion: changeRevision,
+  };
+  if (approved && intent.operation === COMPLETION_ACCEPTANCE)
+    return [
+      { ...subject, endsIn: ['Stopping', 'Completed'] },
+      ...stopAgentEffects(
+        { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null },
+        coordinatorAgent(row, generation)
+      ),
+    ];
   return [
     {
-      object: 'Goal',
-      subjectKey: { workspaceId, goalId },
-      expectedVersion: changeRevision,
+      ...subject,
       endsIn: [approved || activePlanVersionId ? 'Active' : 'Blocked'],
     },
   ];
+}
+
+function coordinatorAgent({ goal }: GoalRow, generation: number | undefined) {
+  const { workspaceId, threadId, goalId } = goal;
+  if (!generation) throw new StorageOperationRefusalError('recovery_required');
+  return { threadId, scopeKey: agentScopeKey(workspaceId, generation, 'goal', goalId) };
 }
 
 /** Applies a stored decision to the Goal, in the transaction that stores the decision. */
@@ -179,7 +247,32 @@ export function applyGoalDecision(
     : requireGoal(tx, gate, intent);
   if (isClosed(row)) return;
   const { goal } = row;
-  const { planVersionId } = intent;
+  const originalKey = `goal-decision:${gate.request_id}`;
+  if (approved && intent.operation === COMPLETION_ACCEPTANCE) {
+    if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');
+    const { workspaceId } = goal;
+    stopGoal(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        now,
+        requestId,
+        contentRoot: null,
+        generation,
+      },
+      row,
+      coordinatorAgent(row, generation),
+      {
+        originalKey,
+        actorId: gate.deciding_actor_id,
+        reason: 'The result was accepted.',
+        target: 'Completed',
+        completion: { candidate: intent.candidate, pendingRequestId: gate.request_id },
+      }
+    );
+    return;
+  }
+  const planVersionId = intent.operation === PLAN_APPROVAL ? intent.planVersionId : null;
   const patch = {
     ...goal,
     changeRevision: goal.changeRevision + 1,
@@ -192,7 +285,7 @@ export function applyGoalDecision(
     ownerModule: 'History' as const,
     subjectKey: { workspaceId: goal.workspaceId, goalId: goal.goalId },
     expectedVersion: goal.changeRevision,
-    originalKey: `goal-decision:${gate.request_id}`,
+    originalKey,
     requestId,
     committedAt: now,
     decide: () => ({ authorized: true, patch }),
@@ -228,6 +321,10 @@ function openRequests(tx: StorageReadTx, { goal }: GoalRow): StoredGateRow[] {
   );
 }
 
+/** Tells whether a person still has to decide about a Plan of this Goal. */
+export const openPlanRequest = (tx: StorageReadTx, row: GoalRow): boolean =>
+  openRequests(tx, row).some((gate) => goalIntentOf(gate)?.operation === PLAN_APPROVAL);
+
 /** Lifecycle subjects of a write that ends every open request of a Goal. */
 export function endGoalRequestsEffects(tx: StorageReadTx, row: GoalRow): LifecycleEffect[] {
   return openRequests(tx, row).map((gate) => ({
@@ -241,7 +338,11 @@ export function endGoalRequestsEffects(tx: StorageReadTx, row: GoalRow): Lifecyc
 export function endGoalRequests(
   tx: StorageWriteTx,
   row: GoalRow,
-  ending: { reason: 'goal-cancelled' | 'plan-superseded'; actorId: string; now: string }
+  ending: {
+    reason: 'goal-cancelled' | 'plan-superseded' | 'completion-superseded';
+    actorId: string;
+    now: string;
+  }
 ): void {
   const { reason, actorId, now } = ending;
   for (const gate of openRequests(tx, row))

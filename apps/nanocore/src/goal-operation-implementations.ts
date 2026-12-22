@@ -8,6 +8,7 @@ import {
 } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 import { type Change, goalOperations } from './runtime/goal-commands.js';
+import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from './runtime/goal-decisions.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
@@ -21,6 +22,7 @@ const COORDINATOR_WORK: readonly string[] = [
   'goal.card.edit',
   'goal.card.cancel',
   'goal.plan.propose',
+  COMPLETION_ACCEPTANCE,
 ] satisfies Change['operation'][];
 
 /** Only the operation entry supplies who gives a command: a person, or a Turn of the Coordinator. */
@@ -73,6 +75,47 @@ export function createGoalOperationImplementations(
       { signal: context.signal }
     );
   }
+  /** The same decision as `approval.respond`, answered with the Goal that it changed. */
+  async function decide(
+    context: AdmittedOperationContext,
+    operation: typeof PLAN_APPROVAL | typeof COMPLETION_ACCEPTANCE,
+    input: {
+      workspaceId: string;
+      threadId: string;
+      goalId: string;
+      pendingRequestId: string;
+      requestId: string;
+      decision: 'granted' | 'denied';
+    }
+  ) {
+    const { workspaceId, threadId, goalId, pendingRequestId, requestId, decision } = input;
+    if (context.kind !== 'public')
+      throw new OperationError('forbidden', 'A person must decide about a Goal.', 403);
+    const target = await workspaceTarget(dataRoot, workspaceId, {
+      access: 'read',
+      signal: context.signal,
+    });
+    const { turnId } = await getCoreStorageClient(dataRoot).read(
+      target,
+      goalOperations.ops.request,
+      { workspaceId, threadId, goalId, pendingRequestId, operation, caller: context.caller },
+      { signal: context.signal }
+    );
+    await invoke(
+      'approval.respond',
+      { workspaceId, threadId, turnId, approvalRequestId: pendingRequestId, decision, requestId },
+      {
+        kind: 'public',
+        actor: publicOperationActor(context),
+        ...(context.delivery ? { delivery: context.delivery } : {}),
+        ...(context.signal ? { signal: context.signal } : {}),
+        ...(context.recheckEntry ? { recheckEntry: context.recheckEntry } : {}),
+      }
+    );
+    const answer = await view(context, { workspaceId, threadId, goalId });
+    if (answer.goal) coordinator.goalChanged(answer.goal);
+    return answer;
+  }
   return {
     'goal.create': (input, context) => command(context, { ...input, operation: 'goal.create' }),
     'goal.intent.revise': (input, context) =>
@@ -85,33 +128,18 @@ export function createGoalOperationImplementations(
       command(context, { ...input, operation: 'goal.card.cancel' }),
     'goal.plan.propose': (input, context) =>
       command(context, { ...input, operation: 'goal.plan.propose' }),
-    /** The same decision as `approval.respond`, answered with the Goal that it changed. */
-    'goal.plan.approve': async (input, context) => {
-      const { workspaceId, threadId, goalId, pendingRequestId, requestId, decision } = input;
-      if (context.kind !== 'public')
-        throw new OperationError('forbidden', 'A person must decide about a Goal Plan.', 403);
-      const target = await workspaceTarget(dataRoot, workspaceId, {
-        access: 'read',
-        signal: context.signal,
-      });
-      const { turnId } = await getCoreStorageClient(dataRoot).read(
-        target,
-        goalOperations.ops.request,
-        { workspaceId, threadId, goalId, pendingRequestId, caller: context.caller },
-        { signal: context.signal }
-      );
-      await invoke(
-        'approval.respond',
-        { workspaceId, threadId, turnId, approvalRequestId: pendingRequestId, decision, requestId },
-        {
-          kind: 'public',
-          actor: publicOperationActor(context),
-          ...(context.delivery ? { delivery: context.delivery } : {}),
-          ...(context.signal ? { signal: context.signal } : {}),
-          ...(context.recheckEntry ? { recheckEntry: context.recheckEntry } : {}),
-        }
-      );
-      return view(context, input);
+    'goal.plan.approve': (input, context) => decide(context, PLAN_APPROVAL, input),
+    'goal.completion.accept': (input, context) => {
+      const { candidate, pendingRequestId, decision, ...address } = input;
+      if (candidate && !pendingRequestId && !decision)
+        return command(context, { ...address, candidate, operation: COMPLETION_ACCEPTANCE });
+      if (candidate || !pendingRequestId || !decision)
+        throw new OperationError(
+          'invalid_request',
+          'Give either a candidate, or the request and the decision about it.',
+          400
+        );
+      return decide(context, COMPLETION_ACCEPTANCE, { ...address, pendingRequestId, decision });
     },
     'goal.cancel': (input, context) => command(context, { ...input, operation: 'goal.cancel' }),
     'goal.read': (input, context) => view(context, input),

@@ -190,3 +190,95 @@ it('A-FLT-57: goal.cancel stops the Coordinator, and its late answer is never pu
   expect(JSON.stringify(await items())).not.toContain('Late answer');
   expect(provider.requests).toHaveLength(1);
 });
+
+it('A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds', async () => {
+  let evidence = 'it_missing';
+  const { provider, goalOf, call, owner } = await arrange((request) => {
+    const { goal } = recordOf(request);
+    const last = lastToolResult(request);
+    if (goal.activePlanVersionId === null)
+      return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
+    if (last && last.code !== 'goal_evidence_unavailable') return { text: 'Handed in.' };
+    const candidate = {
+      intent: goal.intent,
+      intentRevision: goal.intentRevision,
+      planVersionId: goal.activePlanVersionId,
+      evidence: [{ kind: 'item', id: last ? evidence : 'it_missing' }],
+      unresolvedWork: ['The map of the north is a draft'],
+      summary: 'The guide is published.',
+    };
+    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
+  });
+  const { address, read, items } = await goalOf();
+  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Proposed.');
+  evidence = (await items()).at(-1).id;
+  const decide = (operation: string, pendingRequestId: string, decision = 'granted') =>
+    call(operation, { ...address, pendingRequestId, decision });
+  const openRequest = async () =>
+    (await read()).requests.find(({ state }: { state: string }) => state === 'pending');
+  ok(await decide('goal.plan.approve', (await openRequest()).requestId));
+
+  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in.');
+  const first = await openRequest();
+  expect(first).toMatchObject({
+    operation: 'goal.completion.accept',
+    exactIntent: {
+      candidate: {
+        evidence: [{ id: evidence, digest: expect.stringMatching(/^sha256:/) }],
+        unresolvedWork: ['The map of the north is a draft'],
+      },
+    },
+  });
+  // A person cannot hand in a result, nor pass this request off as a Plan.
+  const { candidate } = first.exactIntent;
+  expect(await call('goal.completion.accept', { ...address, candidate })).toMatchObject({
+    status: 403,
+    body: { code: 'coordinator_required' },
+  });
+  expect((await decide('goal.plan.approve', first.requestId)).status).toBe(404);
+
+  provider.answer = () => ({ text: 'Considering', hold: true });
+  ok(
+    await call('goal.intent.revise', {
+      ...address,
+      intent: 'Publish two field guides',
+      expectedRevision: 0,
+    })
+  );
+  expect(await decide('goal.completion.accept', first.requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'goal_request_stale' },
+  });
+  expect((await read()).goal.disposition).toBeNull();
+
+  await expect.poll(provider.waiting, patient).toBe(1);
+  provider.answer = (request) => {
+    const { goal } = recordOf(request);
+    const next = { ...candidate, intent: goal.intent, intentRevision: goal.intentRevision };
+    return lastToolResult(request)
+      ? { text: 'Handed in again.' }
+      : { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate: next } }] };
+  };
+  provider.settle('complete');
+  ok(await call('goal.card.create', { ...address, description: 'Draw maps', priority: 1 }));
+  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in again.');
+  expect((await read()).requests).toMatchObject([
+    { state: 'resolved', resolution: 'granted' },
+    { requestId: first.requestId, reason: 'completion-superseded' },
+    { state: 'pending' },
+  ]);
+  const asked = provider.requests.length;
+  const accepted = ok(await decide('goal.completion.accept', (await openRequest()).requestId));
+  expect(accepted.goal).toMatchObject({
+    stopping: null,
+    disposition: {
+      kind: 'accepted',
+      actorId: owner.userId,
+      candidate: { intent: 'Publish two field guides', evidence: candidate.evidence },
+    },
+  });
+  expect(
+    await call('goal.card.create', { ...address, description: 'Late', priority: 1 })
+  ).toMatchObject({ status: 409, body: { code: 'goal_closed' } });
+  expect(provider.requests).toHaveLength(asked);
+});

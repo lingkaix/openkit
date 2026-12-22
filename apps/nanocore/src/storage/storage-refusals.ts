@@ -17,6 +17,19 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'The Goal domain must end with this Goal and may only name this Goal, its Workspace, or a Thread or Turn that you can read.',
   },
+  goal_request_open: {
+    status: 409,
+    message: 'A person has not decided about the proposed Plan yet.',
+  },
+  goal_evidence_unavailable: {
+    status: 409,
+    message:
+      'Some evidence is missing, changed, not visible to everybody who can read the Goal, or of a kind that Core cannot check here. Name it as unresolved work.',
+  },
+  coordinator_required: {
+    status: 403,
+    message: 'The Coordinator hands in the result of a Goal; a person decides about its request.',
+  },
   goal_request_stale: {
     status: 409,
     message: 'The Goal changed, so this request can no longer be approved. Nothing was approved.',

@@ -119,6 +119,10 @@ const ENDINGS = {
     event: 'plan-superseded',
     summary: 'Pending request ended because a newer Plan was proposed.',
   },
+  'completion-superseded': {
+    event: 'completion-superseded',
+    summary: 'Pending request ended because a newer result of its Goal was handed in.',
+  },
 } as const;
 
 /** Why a pending Gate ends without a decision, who caused it, and when. */
