@@ -12,30 +12,34 @@ import {
   type WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
 import type { z } from 'zod';
-import { listArtifactReviews } from '../artifact-reviews.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  OperationError,
+  TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   publishWorkspaceReviewDecision,
   publishWorkspaceReviewFinish,
 } from '../storage/workspace-review-publication.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type FilesSyncReviewDecisionContext,
+  filesSyncStorageOperations,
+} from '../storage-operations/files.js';
 import {
   applyStagedFilesystemChanges,
   cleanupCommittedFilesystemRollback,
 } from './filesystem-workspace-sync.js';
-import { TurnStartValidationError } from './orchestrator.js';
 import { recordWorkspaceApplyPlan } from './workspace-apply-plans.js';
-import { requireWorkspaceApplyResult } from './workspace-apply-results.js';
+import type { FilesystemWorkspaceStagingRootRecord } from './workspace-filesystem-staging.js';
 import {
-  type FilesystemWorkspaceStagingRootRecord,
-  getFilesystemWorkspaceStagingRoot,
-} from './workspace-filesystem-staging.js';
-import {
-  getWorkspaceSyncReview,
   listWorkspaceSyncReviews,
   parseWorkspaceSyncReviewItem,
 } from './workspace-sync-records.js';
@@ -126,13 +130,14 @@ export async function decideWorkspaceSyncReview(input: {
   readonly authorityActor: ActorRef;
   /** Authenticated public context for current credential re-evaluation; internal callers retain their actor authority path. */
   readonly requestActor?: Actor;
-  readonly coreDb: CoreDb;
+  readonly caller: StorageCaller;
+  readonly coreDb?: CoreDb | undefined;
+  readonly dataRoot: string;
   readonly decidedAt: string;
   readonly decision: WorkspaceSyncReviewDecision;
   readonly requestId: string;
   readonly reviewId: string;
   readonly store?: unknown;
-  readonly workspaceDb: WorkspaceDb;
   readonly workspaceId: string;
 }): Promise<SubmitWorkspaceSyncReviewDecisionResponse> {
   const key = `${input.workspaceId}\0${input.reviewId}`;
@@ -164,18 +169,24 @@ export async function decideWorkspaceSyncReview(input: {
 async function executeWorkspaceSyncReviewDecision(
   input: Parameters<typeof decideWorkspaceSyncReview>[0]
 ): Promise<SubmitWorkspaceSyncReviewDecisionResponse> {
-  const { workspaceDb, workspaceId, reviewId } = input;
-  const storedReview = getWorkspaceSyncReview(workspaceDb, workspaceId, reviewId);
+  const { dataRoot, workspaceId, reviewId, caller } = input;
+  const workspaceRef = { dataRoot, workspaceId };
+  const readTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const decisionContext = (await getCoreStorageClient(dataRoot).read(
+    readTarget,
+    filesSyncStorageOperations.ops.syncList,
+    {
+      workspaceId,
+      caller,
+      query: { kind: 'review-decision-context', reviewId },
+    }
+  )) as FilesSyncReviewDecisionContext | null;
 
-  if (!storedReview) {
+  if (!decisionContext) {
     throw new StoreRecordNotFoundError(`Workspace synchronization review not found: ${reviewId}`);
   }
-  const review = parseWorkspaceSyncReviewItem(storedReview, false);
-  if (
-    listArtifactReviews(workspaceDb).some(
-      (artifactReview) => artifactReview.artifactId === review.artifactId
-    )
-  ) {
+  const review = parseWorkspaceSyncReviewItem(decisionContext.review, false);
+  if (decisionContext.hasConflictingArtifactReview) {
     throw new TurnStartValidationError(
       'recovery_required',
       'The Artifact has conflicting Review authorities and requires recovery.',
@@ -192,10 +203,10 @@ async function executeWorkspaceSyncReviewDecision(
       );
     }
 
-    const workspaceApplyResult =
-      input.decision === 'accepted'
-        ? requireWorkspaceApplyResult(workspaceDb, workspaceId, `war_${reviewId}`)
-        : null;
+    const workspaceApplyResult = input.decision === 'accepted' ? decisionContext.applyResult : null;
+    if (input.decision === 'accepted' && !workspaceApplyResult) {
+      throw new StoreRecordNotFoundError(`Workspace apply result not found: war_${reviewId}`);
+    }
     if (
       workspaceApplyResult &&
       (workspaceApplyResult.reviewId !== reviewId ||
@@ -209,7 +220,7 @@ async function executeWorkspaceSyncReviewDecision(
       );
     }
     if (workspaceApplyResult && review.changeSet.strategy === 'filesystem') {
-      const staging = getFilesystemWorkspaceStagingRoot(workspaceDb, workspaceId, reviewId);
+      const staging = decisionContext.staging;
       if (staging) {
         await cleanupCommittedFilesystemRollback({
           changeSetId: review.changeSet.id,
@@ -229,57 +240,8 @@ async function executeWorkspaceSyncReviewDecision(
     };
   }
 
-  if (input.decision !== 'accepted') {
-    const decided = await publishWorkspaceReviewDecision(
-      workspaceDb,
-      {
-        actor: input.authorityActor,
-        ...(input.requestActor
-          ? { authentication: auditAuthenticationFromActor(input.requestActor) }
-          : {}),
-        requestId: input.requestId,
-        reviewId,
-        status: input.decision,
-        updatedAt: input.decidedAt,
-        workspaceId,
-      },
-      review.changeSet.id,
-      () => {
-        const currentAuthority = input.requestActor
-          ? input.authorityActor.kind === 'user' &&
-            input.authorityActor.id === input.requestActor.userId &&
-            authorizeWorkspace(input.coreDb, input.requestActor, workspaceId, {
-              mutating: true,
-              policyOperation: 'review.apply',
-            })
-          : currentWorkspaceAuthority(
-              input.coreDb,
-              workspaceId,
-              input.authorityActor,
-              'review.apply',
-              true
-            );
-        if (!currentAuthority)
-          throw new TurnStartValidationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            WORKSPACE_ACCESS_DENIED.message,
-            WORKSPACE_ACCESS_DENIED.status
-          );
-      }
-    );
-    return { review: decided.review, workspaceApplyResult: null };
-  }
-
-  if (review.changeSet.strategy !== 'filesystem')
-    throw new OperationError(
-      'workspace_sync_review_failed',
-      'Git review application is unavailable; publish through the selected vendor MCP.',
-      404
-    );
-  const staging = requireFilesystemWorkspaceStaging(workspaceDb, review);
-  // Current Core authority remains on Main, after native open and again before filesystem contact.
   const requireEffectAuthority = (): void => {
-    // The existing authorizer supplies administrator eligibility and current credential limits at this effect check too.
+    if (!input.coreDb) return;
     const effectAuthority = input.requestActor
       ? input.authorityActor.kind === 'user' &&
         input.authorityActor.id === input.requestActor.userId &&
@@ -302,37 +264,81 @@ async function executeWorkspaceSyncReviewDecision(
       );
     }
   };
-  requireEffectAuthority();
-  const plan = await recordWorkspaceApplyPlanForReview(
-    workspaceDb,
-    review,
-    input.decidedAt,
-    requireEffectAuthority
-  );
-  requireEffectAuthority();
-  await applyWorkspaceSyncReviewFilesystem({
-    appliedAt: plan.createdAt,
-    persistResult: async (appliedResult) => {
-      await publishWorkspaceReviewFinish(workspaceDb, {
+
+  if (input.decision !== 'accepted') {
+    const decided = await publishWorkspaceReviewDecision(
+      workspaceRef,
+      {
         actor: input.authorityActor,
         ...(input.requestActor
           ? { authentication: auditAuthenticationFromActor(input.requestActor) }
           : {}),
         requestId: input.requestId,
-        reviewId: input.reviewId,
-        workspaceId: input.workspaceId,
+        reviewId,
+        status: input.decision,
         updatedAt: input.decidedAt,
-        result: appliedResult,
-      });
+        workspaceId,
+      },
+      review.changeSet.id,
+      requireEffectAuthority,
+      caller
+    );
+    return { review: decided.review, workspaceApplyResult: null };
+  }
+
+  if (review.changeSet.strategy !== 'filesystem')
+    throw new OperationError(
+      'workspace_sync_review_failed',
+      'Git review application is unavailable; publish through the selected vendor MCP.',
+      404
+    );
+  const staging = requireFilesystemWorkspaceStaging(decisionContext.staging, review);
+  requireEffectAuthority();
+  const plan = await recordWorkspaceApplyPlanForReview(
+    workspaceRef,
+    review,
+    input.decidedAt,
+    requireEffectAuthority,
+    caller
+  );
+  requireEffectAuthority();
+  let finished:
+    | {
+        readonly review: SubmitWorkspaceSyncReviewDecisionResponse['review'];
+        readonly workspaceApplyResult: WorkspaceApplyResult;
+      }
+    | undefined;
+  await applyWorkspaceSyncReviewFilesystem({
+    appliedAt: plan.createdAt,
+    persistResult: async (appliedResult) => {
+      finished = await publishWorkspaceReviewFinish(
+        workspaceRef,
+        {
+          actor: input.authorityActor,
+          ...(input.requestActor
+            ? { authentication: auditAuthenticationFromActor(input.requestActor) }
+            : {}),
+          requestId: input.requestId,
+          reviewId: input.reviewId,
+          workspaceId: input.workspaceId,
+          updatedAt: input.decidedAt,
+          result: appliedResult,
+        },
+        caller
+      );
     },
     review,
     staging,
   });
 
-  return {
-    review: requireWorkspaceReview(workspaceDb, workspaceId, reviewId).review,
-    workspaceApplyResult: requireWorkspaceApplyResult(workspaceDb, workspaceId, `war_${reviewId}`),
-  };
+  if (!finished) {
+    throw new OperationError(
+      'workspace_sync_review_failed',
+      `Workspace synchronization finish result is unavailable: ${reviewId}`,
+      503
+    );
+  }
+  return finished;
 }
 
 /**
@@ -380,14 +386,9 @@ async function applyWorkspaceSyncReviewFilesystem(input: {
  * @throws OperationError when the target tuple is missing or contradictory.
  */
 function requireFilesystemWorkspaceStaging(
-  workspaceDb: WorkspaceDb,
+  staging: FilesystemWorkspaceStagingRootRecord | null,
   review: WorkspaceSyncReviewItem
 ): FilesystemWorkspaceStagingRootRecord {
-  const staging = getFilesystemWorkspaceStagingRoot(
-    workspaceDb,
-    review.review.workspaceId,
-    review.review.id
-  );
   if (!staging) {
     throw new OperationError(
       'workspace_sync_review_failed',
@@ -419,22 +420,17 @@ function requireFilesystemWorkspaceStaging(
 }
 
 /**
- * Records the existing durable apply plan for one accepted review.
- *
- * @param workspaceDb Open workspace database.
- * @param review Accepted workspace review.
- * @param createdAt Plan timestamp.
- * @param beforeSubmit Current-authority check after native open and before posting.
- * @returns Stored apply plan.
+ * Records the existing durable apply plan for one accepted review off-Main.
  */
 function recordWorkspaceApplyPlanForReview(
-  workspaceDb: WorkspaceDb,
+  workspaceRef: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   review: WorkspaceSyncReviewItem,
   createdAt: string,
-  beforeSubmit: () => void
+  beforeSubmit: () => void,
+  caller: StorageCaller
 ): Promise<WorkspaceApplyPlan> {
   return recordWorkspaceApplyPlan(
-    workspaceDb,
+    workspaceRef,
     WorkspaceApplyPlanSchema.parse({
       approvalState: 'approved',
       baselineChecks: review.review.validation,
@@ -461,28 +457,7 @@ function recordWorkspaceApplyPlanForReview(
       strategy: review.changeSet.strategy,
       workspaceId: review.review.workspaceId,
     }),
-    beforeSubmit
+    beforeSubmit,
+    caller
   );
-}
-
-/**
- * Requires one durable workspace review after a command transition.
- *
- * @param workspaceDb Open workspace database.
- * @param workspaceId Workspace id.
- * @param reviewId Review id.
- * @returns Stored review item.
- */
-function requireWorkspaceReview(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  reviewId: string
-): WorkspaceSyncReviewItem {
-  const review = getWorkspaceSyncReview(workspaceDb, workspaceId, reviewId);
-
-  if (!review) {
-    throw new StoreRecordNotFoundError(`Workspace synchronization review not found: ${reviewId}`);
-  }
-
-  return review;
 }

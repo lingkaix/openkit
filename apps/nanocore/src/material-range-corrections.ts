@@ -87,13 +87,13 @@ export function readMaterialJudgement(
   return judgement;
 }
 
-/** Appends immutable range feedback on the supplied native command handle; tests may exercise this synchronous deciding body in their own transaction. */
+/** Appends immutable range feedback strictly inside the registered storage worker transaction. */
 export function appendMaterialJudgement(
   db: MaterialWriteDb,
   record: JudgementRecord
 ): JudgementRecord {
-  if (!('tx' in db) && !db.sqlite.inTransaction)
-    throw new Error('Material judgement requires the existing Workspace transaction.');
+  if (!db || !('tx' in db) || typeof db.tx?.run !== 'function')
+    throw new Error('Material judgement requires the registered storage worker transaction.');
   const judgement = JudgementRecordSchema.parse(record);
   if (
     judgement.workspaceId !== db.workspaceId ||
@@ -128,13 +128,13 @@ export function appendMaterialJudgement(
   return judgement;
 }
 
-/** Applies or rejects one exact range through the existing Material save owner on the same native transaction, without rebasing. */
+/** Applies or rejects one exact range through the existing Material save owner strictly inside a worker transaction. */
 export function correctMaterialRange(
   db: MaterialWriteDb,
   input: MaterialRangeCorrectionInput
 ): JudgementRecord {
-  if (!('tx' in db) && !db.sqlite.inTransaction)
-    throw new Error('Material correction requires the existing Workspace transaction.');
+  if (!db || !('tx' in db) || typeof db.tx?.run !== 'function')
+    throw new Error('Material correction requires the registered storage worker transaction.');
   if (input.workspaceId !== db.workspaceId)
     throw new OperationError('not_found', 'Material Workspace not found.', 404);
   const original = assertWorkspaceMaterialRange(db, input.target);

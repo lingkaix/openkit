@@ -1,4 +1,8 @@
-import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
+import type {
+  StagedWorkspaceReview,
+  WorkspaceApplyResult,
+  WorkspaceSyncReviewItem,
+} from '@openkit/protocol/retained';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { WorkspaceDb } from './db.js';
@@ -37,14 +41,18 @@ export async function publishWorkspaceReviewFinish(
   workspaceDb: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   input: ControlWorkspaceReviewFinish,
   caller: StorageCaller = CORE_CALLER
-): Promise<void> {
+): Promise<{
+  readonly review: StagedWorkspaceReview;
+  readonly workspaceApplyResult: WorkspaceApplyResult;
+}> {
   const parsed = ControlWorkspaceReviewFinishSchema.parse(input);
   const target = await workspaceTarget(workspaceDb.dataRoot, workspaceDb.workspaceId, {
     access: 'write',
   });
-  await getCoreStorageClient(workspaceDb.dataRoot).write(
+  const outcome = await getCoreStorageClient(workspaceDb.dataRoot).write(
     target,
     filesSyncStorageOperations.ops.reviewFinish,
     { workspaceId: workspaceDb.workspaceId, caller, finish: parsed }
   );
+  return outcome.value;
 }

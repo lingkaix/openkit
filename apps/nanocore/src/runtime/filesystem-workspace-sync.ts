@@ -24,13 +24,13 @@ import {
 } from '@openkit/protocol/retained';
 import {
   prepareFilesystemParent,
+  publishCanonicalPathAsync,
   removePrivateTree,
   removePrivateTreeInventory,
 } from '@openkit/storage';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { publishCanonicalPathAsync } from '../storage/workspace-file-records.js';
 
 const defaultIgnoredPathPrefixes = ['.git', 'node_modules'];
 const unsafeRelativePathPattern = /(^|\/)\.\.(\/|$)/;

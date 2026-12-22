@@ -80,10 +80,15 @@ export type MaterialReadDb =
   | WorkspaceDb
   | { readonly workspaceId: string; readonly tx: StorageReadTx };
 
-/** Confined write handle accepted by Material mutation helpers (worker `StorageWriteTx` or legacy `WorkspaceDb`). */
-export type MaterialWriteDb =
-  | WorkspaceDb
-  | { readonly workspaceId: string; readonly tx: StorageWriteTx };
+/** Confined write handle accepted by Material mutation helpers (worker `StorageWriteTx` only). */
+export type MaterialWriteDb = { readonly workspaceId: string; readonly tx: StorageWriteTx };
+
+function assertMaterialWriteDb(db: MaterialWriteDb): MaterialWriteDb {
+  if (!db || !('tx' in db) || typeof db.tx?.run !== 'function') {
+    throw new Error('Material writes require the registered storage worker transaction.');
+  }
+  return db;
+}
 
 /** Executes one read-only single-row query against either a confined `StorageReadTx` or `WorkspaceDb`. */
 export function materialTxGet<TRow = unknown>(
@@ -105,20 +110,13 @@ function materialTxAll<TRow = unknown>(
   return db.sqlite.prepare(sql).all(...params) as TRow[];
 }
 
-/** Executes one write statement against either a confined `StorageWriteTx` or `WorkspaceDb`. */
+/** Executes one write statement strictly against a confined worker `StorageWriteTx`. */
 export function materialTxRun(
   db: MaterialWriteDb,
   sql: string,
   ...params: unknown[]
 ): { readonly changes: number } {
-  if ('tx' in db) return db.tx.run(sql, ...params);
-  return db.sqlite.prepare(sql).run(...params);
-}
-
-function withMaterialWriteTx<T>(db: MaterialWriteDb, apply: () => T): T {
-  if ('tx' in db) return apply();
-  if (db.sqlite.inTransaction) return apply();
-  return db.sqlite.transaction(apply)();
+  return assertMaterialWriteDb(db).tx.run(sql, ...params);
 }
 
 /** Closed Material failure codes owned by S16. */
@@ -1465,87 +1463,86 @@ export function selectQueuedThreadMaterialRevision(
  * @returns `consumed` for an exact or already-cleared queue, otherwise `superseded` for later intent.
  * @throws A recovery error when the named binding is missing or contradicts the same proof.
  */
-export function consumeQueuedThreadMaterialRevision(
+function consumeQueuedThreadMaterialRevision(
   workspaceDb: MaterialWriteDb,
   threadId: string,
   materialId: string,
   revisionId: string,
   bindingMutationRequestId: string
 ): 'consumed' | 'superseded' {
-  return withMaterialWriteTx(workspaceDb, () => {
-    const consumed = materialTxRun(
-      workspaceDb,
-      `UPDATE thread_material_bindings
-        SET latest_queued_revision_id = NULL
-        WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
-          AND binding_state = 'bound' AND inclusion_state = 'included'
-          AND latest_queued_revision_id = ? AND last_mutation_request_id = ?`,
-      workspaceDb.workspaceId,
-      threadId,
-      materialId,
-      revisionId,
-      bindingMutationRequestId
-    );
-    if (consumed.changes === 1) {
-      return 'consumed';
-    }
-    const binding = findBinding(workspaceDb, threadId, materialId);
-    if (!binding) {
-      throw materialError('recovery_required', 'The verified Material binding is missing.');
-    }
-    if (binding.lastMutationRequestId !== bindingMutationRequestId) {
-      return 'superseded';
-    }
-    if (
-      binding.bindingState === 'bound' &&
-      binding.inclusionState === 'included' &&
-      binding.latestQueuedRevisionId === null
-    ) {
-      return 'consumed';
-    }
-    throw materialError('recovery_required', 'The verified Material binding is contradictory.');
-  });
+  assertMaterialWriteDb(workspaceDb);
+  const consumed = materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings
+      SET latest_queued_revision_id = NULL
+      WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
+        AND binding_state = 'bound' AND inclusion_state = 'included'
+        AND latest_queued_revision_id = ? AND last_mutation_request_id = ?`,
+    workspaceDb.workspaceId,
+    threadId,
+    materialId,
+    revisionId,
+    bindingMutationRequestId
+  );
+  if (consumed.changes === 1) {
+    return 'consumed';
+  }
+  const binding = findBinding(workspaceDb, threadId, materialId);
+  if (!binding) {
+    throw materialError('recovery_required', 'The verified Material binding is missing.');
+  }
+  if (binding.lastMutationRequestId !== bindingMutationRequestId) {
+    return 'superseded';
+  }
+  if (
+    binding.bindingState === 'bound' &&
+    binding.inclusionState === 'included' &&
+    binding.latestQueuedRevisionId === null
+  ) {
+    return 'consumed';
+  }
+  throw materialError('recovery_required', 'The verified Material binding is contradictory.');
 }
 
-/** Creates a deterministic Material. @param workspaceDb Workspace database. @param input Accepted command. @returns Reserved identity. @throws A recovery error for an existing request owner. */
-export function createWorkspaceMaterial(
+/** Creates a deterministic Material inside the registered storage worker transaction. */
+function createWorkspaceMaterial(
   workspaceDb: MaterialWriteDb,
   input: CreateWorkspaceMaterialInput
 ): CreateWorkspaceMaterialResponse {
+  assertMaterialWriteDb(workspaceDb);
   const materialId = deriveEntityId('mat', [
     'material.create',
     input.actor,
     workspaceDb.workspaceId,
     input.requestId,
   ]);
-  return withMaterialWriteTx(workspaceDb, () => {
-    if (findMaterial(workspaceDb, materialId)) {
-      throw materialError('recovery_required', 'The request-owned Material has no receipt.');
-    }
-    materialTxRun(
-      workspaceDb,
-      `INSERT INTO workspace_materials (
-        workspace_id, material_id, title, kind, current_revision_id, sensitivity,
-        last_mutation_request_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
-      workspaceDb.workspaceId,
-      materialId,
-      input.title,
-      input.kind,
-      input.sensitivity,
-      input.requestId,
-      input.acceptedAt,
-      input.acceptedAt
-    );
-    return { materialId };
-  });
+  if (findMaterial(workspaceDb, materialId)) {
+    throw materialError('recovery_required', 'The request-owned Material has no receipt.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `INSERT INTO workspace_materials (
+      workspace_id, material_id, title, kind, current_revision_id, sensitivity,
+      last_mutation_request_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+    workspaceDb.workspaceId,
+    materialId,
+    input.title,
+    input.kind,
+    input.sensitivity,
+    input.requestId,
+    input.acceptedAt,
+    input.acceptedAt
+  );
+  return { materialId };
 }
 
-/** Saves an immutable revision and coalesces bound queues. @param workspaceDb Workspace database. @param input Accepted command and base. @returns Material and revision ids. @throws An S16 digest, stale, conflict, or recovery error. */
+/** Saves an immutable revision and coalesces bound queues strictly inside a worker `StorageWriteTx`. */
 export function saveWorkspaceMaterialRevision(
   workspaceDb: MaterialWriteDb,
   input: SaveWorkspaceMaterialRevisionInput
 ): SaveWorkspaceMaterialRevisionResponse {
+  assertMaterialWriteDb(workspaceDb);
   const revisionId = deriveEntityId('mrev', [
     'material.save',
     input.actor,
@@ -1553,245 +1550,239 @@ export function saveWorkspaceMaterialRevision(
     input.materialId,
     input.requestId,
   ]);
-  return withMaterialWriteTx(workspaceDb, () => {
-    if (findRevision(workspaceDb, input.materialId, revisionId)) {
-      throw materialError('recovery_required', 'The request-owned revision has no receipt.');
-    }
-    assertMaterialUtf8Text(input.content);
-    if (Buffer.byteLength(input.content, 'utf8') > CONTROL_MATERIAL_CONTENT_BYTES)
-      throw new OperationError(
-        'invalid_request',
-        'Material content exceeds 16,777,216 UTF-8 bytes.',
-        400
-      );
-    if (contentDigest(input.content) !== input.contentDigest) {
-      throw materialError('source_digest_mismatch', 'Material content does not match its digest.');
-    }
-    const material = findMaterial(workspaceDb, input.materialId);
-    if (!material) {
-      throw materialError('stale', 'The requested Material does not exist.');
-    }
-    assertMaterialPointer(workspaceDb, material);
-    const bindings = materialTxAll<BindingRow>(
-      workspaceDb,
-      `${BINDING_SELECT} WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
-      workspaceDb.workspaceId,
-      input.materialId
+  if (findRevision(workspaceDb, input.materialId, revisionId)) {
+    throw materialError('recovery_required', 'The request-owned revision has no receipt.');
+  }
+  assertMaterialUtf8Text(input.content);
+  if (Buffer.byteLength(input.content, 'utf8') > CONTROL_MATERIAL_CONTENT_BYTES)
+    throw new OperationError(
+      'invalid_request',
+      'Material content exceeds 16,777,216 UTF-8 bytes.',
+      400
     );
-    bindings.forEach((binding) => {
-      assertBindingQueue(workspaceDb, binding, material);
-    });
-    if (material.currentRevisionId !== input.expectedRevisionId) {
-      throw materialError('conflict', 'The Material current revision does not match the request.');
-    }
-    materialTxRun(
-      workspaceDb,
-      `INSERT INTO workspace_material_revisions (
-        workspace_id, material_id, revision_id, parent_revision_id, media_type,
-        content_digest, content, author_id, created_by_request_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      workspaceDb.workspaceId,
-      input.materialId,
-      revisionId,
-      input.expectedRevisionId,
-      material.kind === 'markdown' ? 'text/markdown' : 'text/plain',
-      input.contentDigest,
-      input.content,
-      responsibleUserIdForActor(input.actor),
-      input.requestId,
-      input.acceptedAt
-    );
-    const pointer = materialTxRun(
-      workspaceDb,
-      `UPDATE workspace_materials
-        SET current_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND material_id = ? AND current_revision_id IS ?`,
-      revisionId,
-      input.requestId,
-      input.acceptedAt,
-      workspaceDb.workspaceId,
-      input.materialId,
-      input.expectedRevisionId
-    );
-    if (pointer.changes !== 1) {
-      throw materialError('conflict', 'The Material current revision changed concurrently.');
-    }
-    materialTxRun(
-      workspaceDb,
-      `UPDATE thread_material_bindings
-        SET latest_queued_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
-      revisionId,
-      input.requestId,
-      input.acceptedAt,
-      workspaceDb.workspaceId,
-      input.materialId
-    );
-    return { materialId: input.materialId, revisionId };
+  if (contentDigest(input.content) !== input.contentDigest) {
+    throw materialError('source_digest_mismatch', 'Material content does not match its digest.');
+  }
+  const material = findMaterial(workspaceDb, input.materialId);
+  if (!material) {
+    throw materialError('stale', 'The requested Material does not exist.');
+  }
+  assertMaterialPointer(workspaceDb, material);
+  const bindings = materialTxAll<BindingRow>(
+    workspaceDb,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
+    workspaceDb.workspaceId,
+    input.materialId
+  );
+  bindings.forEach((binding) => {
+    assertBindingQueue(workspaceDb, binding, material);
   });
+  if (material.currentRevisionId !== input.expectedRevisionId) {
+    throw materialError('conflict', 'The Material current revision does not match the request.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `INSERT INTO workspace_material_revisions (
+      workspace_id, material_id, revision_id, parent_revision_id, media_type,
+      content_digest, content, author_id, created_by_request_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    workspaceDb.workspaceId,
+    input.materialId,
+    revisionId,
+    input.expectedRevisionId,
+    material.kind === 'markdown' ? 'text/markdown' : 'text/plain',
+    input.contentDigest,
+    input.content,
+    responsibleUserIdForActor(input.actor),
+    input.requestId,
+    input.acceptedAt
+  );
+  const pointer = materialTxRun(
+    workspaceDb,
+    `UPDATE workspace_materials
+      SET current_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND material_id = ? AND current_revision_id IS ?`,
+    revisionId,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.materialId,
+    input.expectedRevisionId
+  );
+  if (pointer.changes !== 1) {
+    throw materialError('conflict', 'The Material current revision changed concurrently.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings
+      SET latest_queued_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
+    revisionId,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.materialId
+  );
+  return { materialId: input.materialId, revisionId };
 }
 
-/** Binds a Material under an exact precondition. @param workspaceDb Workspace database. @param input Accepted command. @returns Bound outcome. @throws A stale, conflict, or recovery error. */
-export function bindThreadMaterial(
+/** Binds a Material under an exact precondition inside the registered storage worker transaction. */
+function bindThreadMaterial(
   workspaceDb: MaterialWriteDb,
   input: BindThreadMaterialInput
 ): BindThreadMaterialResponse {
-  return withMaterialWriteTx(workspaceDb, () => {
-    const material = requireMaterial(workspaceDb, input.materialId);
-    assertMaterialPointer(workspaceDb, material);
-    const existing = findBinding(workspaceDb, input.threadId, input.materialId);
-    assertFreshBinding(existing, input.requestId);
-    if (existing?.bindingState === 'bound') {
-      throw materialError('conflict', 'The Material binding state does not match the request.');
-    }
-    const bound = materialTxGet<BindingRow>(
-      workspaceDb,
-      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
-      workspaceDb.workspaceId,
-      input.threadId
-    );
-    if (bound) {
-      throw materialError('conflict', 'The Thread already has a bound Material.');
-    }
-    if (existing) {
-      materialTxRun(
-        workspaceDb,
-        `UPDATE thread_material_bindings SET
-          binding_state = 'bound', latest_queued_revision_id = ?, inclusion_state = 'included',
-          last_mutation_request_id = ?, updated_at = ?
-          WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'unbound'`,
-        material.currentRevisionId,
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.threadId,
-        input.materialId
-      );
-    } else {
-      materialTxRun(
-        workspaceDb,
-        `INSERT INTO thread_material_bindings (
-          workspace_id, thread_id, material_id, binding_state, latest_queued_revision_id,
-          inclusion_state, last_mutation_request_id, created_at, updated_at
-        ) VALUES (?, ?, ?, 'bound', ?, 'included', ?, ?, ?)`,
-        workspaceDb.workspaceId,
-        input.threadId,
-        input.materialId,
-        material.currentRevisionId,
-        input.requestId,
-        input.acceptedAt,
-        input.acceptedAt
-      );
-    }
-    return { materialId: input.materialId, threadId: input.threadId, outcome: 'bound' as const };
-  });
-}
-
-/** Unbinds a Material while retaining history. @param workspaceDb Workspace database. @param input Accepted command. @returns Unbound outcome. @throws A stale, conflict, or recovery error. */
-export function unbindThreadMaterial(
-  workspaceDb: MaterialWriteDb,
-  input: UnbindThreadMaterialInput
-): UnbindThreadMaterialResponse {
-  return withMaterialWriteTx(workspaceDb, () => {
-    const material = requireMaterial(workspaceDb, input.materialId);
-    assertMaterialPointer(workspaceDb, material);
-    const binding = findBinding(workspaceDb, input.threadId, input.materialId);
-    assertFreshBinding(binding, input.requestId);
-    if (binding) {
-      assertBindingQueue(workspaceDb, binding, material);
-    }
-    if (!binding || binding.bindingState !== input.expectedBindingState) {
-      throw materialError('conflict', 'The Material binding state does not match the request.');
-    }
+  assertMaterialWriteDb(workspaceDb);
+  const material = requireMaterial(workspaceDb, input.materialId);
+  assertMaterialPointer(workspaceDb, material);
+  const existing = findBinding(workspaceDb, input.threadId, input.materialId);
+  assertFreshBinding(existing, input.requestId);
+  if (existing?.bindingState === 'bound') {
+    throw materialError('conflict', 'The Material binding state does not match the request.');
+  }
+  const bound = materialTxGet<BindingRow>(
+    workspaceDb,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
+    workspaceDb.workspaceId,
+    input.threadId
+  );
+  if (bound) {
+    throw materialError('conflict', 'The Thread already has a bound Material.');
+  }
+  if (existing) {
     materialTxRun(
       workspaceDb,
       `UPDATE thread_material_bindings SET
-        binding_state = 'unbound', latest_queued_revision_id = NULL, inclusion_state = 'included',
+        binding_state = 'bound', latest_queued_revision_id = ?, inclusion_state = 'included',
         last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'bound'`,
+        WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'unbound'`,
+      material.currentRevisionId,
       input.requestId,
       input.acceptedAt,
       workspaceDb.workspaceId,
       input.threadId,
       input.materialId
     );
-    return { materialId: input.materialId, threadId: input.threadId, outcome: 'unbound' as const };
-  });
-}
-
-/** Excludes an exact queued revision. @param workspaceDb Workspace database. @param input Accepted command. @returns Excluded outcome. @throws A stale, conflict, or recovery error. */
-export function excludeThreadMaterial(
-  workspaceDb: MaterialWriteDb,
-  input: ExcludeThreadMaterialInput
-): ExcludeThreadMaterialResponse {
-  return withMaterialWriteTx(workspaceDb, () => {
-    const material = requireMaterial(workspaceDb, input.materialId);
-    assertMaterialPointer(workspaceDb, material);
-    const binding = findBinding(workspaceDb, input.threadId, input.materialId);
-    assertFreshBinding(binding, input.requestId);
-    if (binding) {
-      assertBindingQueue(workspaceDb, binding, material);
-    }
-    if (
-      !binding ||
-      binding.bindingState !== input.expectedBindingState ||
-      binding.inclusionState !== input.expectedInclusionState ||
-      binding.latestQueuedRevisionId !== input.expectedQueuedRevisionId
-    ) {
-      throw materialError('conflict', 'The queued Material binding does not match the request.');
-    }
+  } else {
     materialTxRun(
       workspaceDb,
-      `UPDATE thread_material_bindings SET
-        inclusion_state = 'excluded', last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
-          AND binding_state = 'bound' AND inclusion_state = 'included'
-          AND latest_queued_revision_id = ?`,
-      input.requestId,
-      input.acceptedAt,
+      `INSERT INTO thread_material_bindings (
+        workspace_id, thread_id, material_id, binding_state, latest_queued_revision_id,
+        inclusion_state, last_mutation_request_id, created_at, updated_at
+      ) VALUES (?, ?, ?, 'bound', ?, 'included', ?, ?, ?)`,
       workspaceDb.workspaceId,
       input.threadId,
       input.materialId,
-      input.expectedQueuedRevisionId
+      material.currentRevisionId,
+      input.requestId,
+      input.acceptedAt,
+      input.acceptedAt
     );
-    return { materialId: input.materialId, threadId: input.threadId, outcome: 'excluded' as const };
-  });
+  }
+  return { materialId: input.materialId, threadId: input.threadId, outcome: 'bound' as const };
 }
 
-/** Restores an excluded queue. @param workspaceDb Workspace database. @param input Accepted command. @returns Included outcome. @throws A stale, conflict, or recovery error. */
-export function restoreThreadMaterial(
+/** Unbinds a Material while retaining history inside the registered storage worker transaction. */
+function unbindThreadMaterial(
+  workspaceDb: MaterialWriteDb,
+  input: UnbindThreadMaterialInput
+): UnbindThreadMaterialResponse {
+  assertMaterialWriteDb(workspaceDb);
+  const material = requireMaterial(workspaceDb, input.materialId);
+  assertMaterialPointer(workspaceDb, material);
+  const binding = findBinding(workspaceDb, input.threadId, input.materialId);
+  assertFreshBinding(binding, input.requestId);
+  if (binding) {
+    assertBindingQueue(workspaceDb, binding, material);
+  }
+  if (!binding || binding.bindingState !== input.expectedBindingState) {
+    throw materialError('conflict', 'The Material binding state does not match the request.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings SET
+      binding_state = 'unbound', latest_queued_revision_id = NULL, inclusion_state = 'included',
+      last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'bound'`,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.threadId,
+    input.materialId
+  );
+  return { materialId: input.materialId, threadId: input.threadId, outcome: 'unbound' as const };
+}
+
+/** Excludes an exact queued revision inside the registered storage worker transaction. */
+function excludeThreadMaterial(
+  workspaceDb: MaterialWriteDb,
+  input: ExcludeThreadMaterialInput
+): ExcludeThreadMaterialResponse {
+  assertMaterialWriteDb(workspaceDb);
+  const material = requireMaterial(workspaceDb, input.materialId);
+  assertMaterialPointer(workspaceDb, material);
+  const binding = findBinding(workspaceDb, input.threadId, input.materialId);
+  assertFreshBinding(binding, input.requestId);
+  if (binding) {
+    assertBindingQueue(workspaceDb, binding, material);
+  }
+  if (
+    !binding ||
+    binding.bindingState !== input.expectedBindingState ||
+    binding.inclusionState !== input.expectedInclusionState ||
+    binding.latestQueuedRevisionId !== input.expectedQueuedRevisionId
+  ) {
+    throw materialError('conflict', 'The queued Material binding does not match the request.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings SET
+      inclusion_state = 'excluded', last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
+        AND binding_state = 'bound' AND inclusion_state = 'included'
+        AND latest_queued_revision_id = ?`,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.threadId,
+    input.materialId,
+    input.expectedQueuedRevisionId
+  );
+  return { materialId: input.materialId, threadId: input.threadId, outcome: 'excluded' as const };
+}
+
+/** Restores an excluded queue inside the registered storage worker transaction. */
+function restoreThreadMaterial(
   workspaceDb: MaterialWriteDb,
   input: RestoreThreadMaterialInput
 ): RestoreThreadMaterialResponse {
-  return withMaterialWriteTx(workspaceDb, () => {
-    const material = requireMaterial(workspaceDb, input.materialId);
-    assertMaterialPointer(workspaceDb, material);
-    const binding = findBinding(workspaceDb, input.threadId, input.materialId);
-    assertFreshBinding(binding, input.requestId);
-    if (binding) {
-      assertBindingQueue(workspaceDb, binding, material);
-    }
-    if (
-      !binding ||
-      binding.bindingState !== input.expectedBindingState ||
-      binding.inclusionState !== input.expectedInclusionState
-    ) {
-      throw materialError('conflict', 'The Material inclusion state does not match the request.');
-    }
-    materialTxRun(
-      workspaceDb,
-      `UPDATE thread_material_bindings SET
-        inclusion_state = 'included', last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
-          AND binding_state = 'bound' AND inclusion_state = 'excluded'`,
-      input.requestId,
-      input.acceptedAt,
-      workspaceDb.workspaceId,
-      input.threadId,
-      input.materialId
-    );
-    return { materialId: input.materialId, threadId: input.threadId, outcome: 'included' as const };
-  });
+  assertMaterialWriteDb(workspaceDb);
+  const material = requireMaterial(workspaceDb, input.materialId);
+  assertMaterialPointer(workspaceDb, material);
+  const binding = findBinding(workspaceDb, input.threadId, input.materialId);
+  assertFreshBinding(binding, input.requestId);
+  if (binding) {
+    assertBindingQueue(workspaceDb, binding, material);
+  }
+  if (
+    !binding ||
+    binding.bindingState !== input.expectedBindingState ||
+    binding.inclusionState !== input.expectedInclusionState
+  ) {
+    throw materialError('conflict', 'The Material inclusion state does not match the request.');
+  }
+  materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings SET
+      inclusion_state = 'included', last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
+        AND binding_state = 'bound' AND inclusion_state = 'excluded'`,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.threadId,
+    input.materialId
+  );
+  return { materialId: input.materialId, threadId: input.threadId, outcome: 'included' as const };
 }
 
 /** Finds one Material row. @param db Workspace database. @param id Material id. @returns Row or undefined. */

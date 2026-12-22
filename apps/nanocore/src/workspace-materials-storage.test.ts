@@ -8,11 +8,13 @@ import { OperationError } from './operation-error.js';
 import { shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import * as workspaceMaterials from './workspace-materials.js';
 import {
   executeControlMaterialCommand,
   getThreadMaterialAsync,
   getWorkspaceMaterialRevisionAsync,
   listWorkspaceMaterialsAsync,
+  saveWorkspaceMaterialRevision,
 } from './workspace-materials.js';
 
 const tempRoots: string[] = [];
@@ -285,5 +287,32 @@ describe('Files Material off-Main storage operations', () => {
     expect(
       await getThreadMaterialAsync(dataRoot, workspaceId, privateThreadId, ownerCaller)
     ).toBeNull();
+  });
+
+  it('confines Material mutations strictly to registered storage worker transactions (A2)', () => {
+    expect('createWorkspaceMaterial' in workspaceMaterials).toBe(false);
+    expect('bindThreadMaterial' in workspaceMaterials).toBe(false);
+    expect('unbindThreadMaterial' in workspaceMaterials).toBe(false);
+    expect('excludeThreadMaterial' in workspaceMaterials).toBe(false);
+    expect('restoreThreadMaterial' in workspaceMaterials).toBe(false);
+    expect('consumeQueuedThreadMaterialRevision' in workspaceMaterials).toBe(false);
+
+    const { dataRoot, workspaceId, ownerId, now } = createMaterialFixture();
+    const rawWsDb = openWorkspaceDb(dataRoot, workspaceId);
+    try {
+      expect(() =>
+        saveWorkspaceMaterialRevision(rawWsDb as unknown as workspaceMaterials.MaterialWriteDb, {
+          requestId: '99999999-9999-4999-8999-999999999999',
+          materialId: allocateEntityId('mat'),
+          expectedRevisionId: null,
+          content: 'direct write attempt',
+          contentDigest: `sha256:${createHash('sha256').update('direct write attempt', 'utf8').digest('hex')}`,
+          acceptedAt: now,
+          actor: { kind: 'user', id: ownerId },
+        })
+      ).toThrow('registered storage worker transaction');
+    } finally {
+      rawWsDb.sqlite.close();
+    }
   });
 });

@@ -38,6 +38,7 @@ import {
   withCanonicalFileWriteAdmission,
   writeFileAtomic,
 } from './storage/canonical-write-capacity.js';
+import { contentMount } from './storage/content-body.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import type { WorkspaceDb } from './storage/db.js';
@@ -45,7 +46,10 @@ import { resolveDataRootPath } from './storage/fs-layout.js';
 import { StoredArtifactV1Schema } from './storage/retained-work-metadata-v1.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
-import { filesSyncStorageOperations } from './storage-operations/files.js';
+import {
+  artifactLineageStorageOperations,
+  filesSyncStorageOperations,
+} from './storage-operations/files.js';
 
 function artifactCaller(actorId: string, isDeploymentAdministrator = false): StorageCaller {
   return { kind: 'user', userId: actorId, isDeploymentAdministrator };
@@ -67,6 +71,10 @@ function writeArtifactHead(
   workspaceRoot: string,
   artifact: ArtifactVersionRecord['artifact']
 ): void {
+  const existing = readArtifactHead(workspaceRoot, artifact.id);
+  if (existing && existing.version > artifact.version) {
+    return;
+  }
   const artifactDir = resolveDataRootPath(workspaceRoot, 'artifacts', artifact.id);
   ensureCanonicalDirectory(artifactDir);
   const head = StoredArtifactV1Schema.parse(
@@ -91,6 +99,57 @@ function readArtifactHead(
   const parsed = StoredArtifactV1Schema.parse(JSON.parse(readCanonicalTextFile(headPath)));
   const { schemaVersion: _schemaVersion, ...artifact } = parsed;
   return artifact as ArtifactVersionRecord['artifact'];
+}
+
+function assertArtifactVersionPublished(
+  workspaceRoot: string,
+  artifactId: string,
+  version: number,
+  expectedDigest: string
+): ArtifactVersionRecord {
+  let published: ArtifactVersionRecord;
+  try {
+    published = readArtifactVersionRecord(workspaceRoot, artifactId, version);
+  } catch (error) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact version publication is incomplete.',
+      { cause: error }
+    );
+  }
+  if (
+    published.artifact.id !== artifactId ||
+    published.artifact.version !== version ||
+    published.artifact.contentDigest !== expectedDigest
+  ) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact version proof is inconsistent.'
+    );
+  }
+  let head: ArtifactVersionRecord['artifact'] | null;
+  try {
+    head = readArtifactHead(workspaceRoot, artifactId);
+  } catch (error) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact head publication is unreadable.',
+      { cause: error }
+    );
+  }
+  if (!head || head.id !== artifactId || head.version < version) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact head publication is incomplete.'
+    );
+  }
+  if (head.version === version && head.contentDigest !== expectedDigest) {
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The Artifact head proof is inconsistent.'
+    );
+  }
+  return published;
 }
 
 /** Imports one streamed original through the shared off-Main Files storage worker and immutable Artifact files. */
@@ -216,7 +275,13 @@ export async function importArtifactFile(input: {
     );
 
     const versionDir = dirname(artifactVersionRecordPath(workspaceRoot, artifactId, 1));
-    if (!existsSync(versionDir)) {
+    if (!committed.replayed) {
+      if (existsSync(versionDir)) {
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'The Artifact version directory already exists without a receipt.'
+        );
+      }
       const acceptedAt = new Date().toISOString();
       const artifact: ArtifactVersionRecord['artifact'] = {
         id: artifactId,
@@ -262,15 +327,8 @@ export async function importArtifactFile(input: {
         });
         writeArtifactHead(workspaceRoot, artifact);
       });
-    } else if (committed.replayed) {
-      const existing = readArtifactVersionRecord(workspaceRoot, artifactId, 1);
-      if (existing.artifact.contentDigest !== metadata.contentDigest) {
-        throw new ArtifactAuthorityError(
-          'recovery_required',
-          'The Artifact import proof is inconsistent.'
-        );
-      }
     }
+    assertArtifactVersionPublished(workspaceRoot, artifactId, 1, staged.contentDigest);
 
     response = ImportWorkspaceArtifactResponseSchema.parse({
       artifactId: committed.value.artifactId,
@@ -439,19 +497,27 @@ export async function commitArtifactVersionCommand(
     input.assertAuthorized();
     context.signal?.throwIfAborted();
     const target = await workspaceTarget(dataRoot, metadata.workspaceId, { access: 'write' });
+    const contentRoot = contentMount(dataRoot, {
+      kind: 'workspace',
+      workspaceId: metadata.workspaceId,
+    }).root;
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
-      filesSyncStorageOperations.ops.artifactVersionCommit,
+      artifactLineageStorageOperations.ops.artifactVersionCommit,
       {
         caller: artifactCaller(actorId, input.isDeploymentAdministrator),
         commit: {
           workspaceId: metadata.workspaceId,
           actorId,
+          actor: context.actorRef,
           requestId: metadata.requestId,
           command: input.command,
           artifactId: metadata.artifactId,
           expectedArtifactVersion: metadata.expectedArtifactVersion,
+          title: metadata.title,
+          summary: metadata.summary,
           contentDigest,
+          contentRoot,
           commandKey,
           inputHash,
           threadId: metadata.threadId,
@@ -464,7 +530,13 @@ export async function commitArtifactVersionCommand(
     const versionDir = dirname(
       artifactVersionRecordPath(workspaceRoot, metadata.artifactId, committed.value.version)
     );
-    if (!existsSync(versionDir)) {
+    if (!committed.replayed) {
+      if (existsSync(versionDir)) {
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'The Artifact version directory already exists without a receipt.'
+        );
+      }
       const recordedAt = new Date().toISOString();
       const nextArtifact: ArtifactVersionRecord['artifact'] = {
         ...current,
@@ -508,10 +580,11 @@ export async function commitArtifactVersionCommand(
       }
     }
 
-    const published = readArtifactVersionRecord(
+    const published = assertArtifactVersionPublished(
       workspaceRoot,
       metadata.artifactId,
-      committed.value.version
+      committed.value.version,
+      contentDigest
     );
     response = CommitArtifactVersionResponseSchema.parse({
       artifact: published.artifact,

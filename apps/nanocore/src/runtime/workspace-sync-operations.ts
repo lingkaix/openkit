@@ -41,7 +41,11 @@ import { KernelCommandError } from '../generative-kernel/errors.js';
 import { KnowledgePageValidationError } from '../knowledge/okf.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  OperationError,
+  TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
@@ -51,7 +55,6 @@ import {
   filesSyncStorageOperations,
 } from '../storage-operations/files.js';
 import { IdempotencyKeyConflictError } from './idempotent-command.js';
-import { TurnStartValidationError } from './orchestrator.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 import { decideWorkspaceSyncReview } from './workspace-review-application.js';
 
@@ -130,7 +133,6 @@ async function readSyncOffMain<T>(
 export function createWorkspaceSyncOperationImplementations({
   coreDb,
   dataRoot: explicitDataRoot,
-  repositoryWorkspaceDb,
 }: {
   readonly coreDb: CoreDb | undefined;
   readonly dataRoot?: string | null | undefined;
@@ -186,13 +188,6 @@ export function createWorkspaceSyncOperationImplementations({
       const actor = context.actorRef;
       try {
         const { workspaceId, reviewId, ...input } = logicalInput;
-        if (!coreDb) {
-          throw new TurnStartValidationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            WORKSPACE_ACCESS_DENIED.message,
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
         const dataRoot = resolveDataRoot();
         const caller = callerForContext(coreDb, context);
         const owner = await readSyncOffMain<WorkspaceSyncReviewItem | null>(
@@ -202,43 +197,39 @@ export function createWorkspaceSyncOperationImplementations({
           { kind: 'review', reviewId }
         );
         requireSelectedWorkspaceLineage(workspaceId, owner?.review.workspaceId ?? null);
-        if (!repositoryWorkspaceDb) {
-          throw new OperationError(
-            'operation_storage_unavailable',
-            'Workspace synchronization staging is unavailable.',
-            503
-          );
-        }
-        const workspaceDb = repositoryWorkspaceDb(workspaceId);
-        let response: Awaited<ReturnType<typeof decideWorkspaceSyncReview>>;
-        try {
-          response = await decideWorkspaceSyncReview({
-            authorityActor: { kind: 'user', id: actor.id },
-            ...(context.kind === 'public' ? { requestActor: context.actor as Actor } : {}),
-            coreDb,
-            decidedAt: new Date().toISOString(),
-            decision: input.decision,
-            requestId: input.requestId,
-            reviewId,
-            workspaceDb,
-            workspaceId,
-          });
-        } finally {
-          workspaceDb.sqlite.close();
-        }
-        const currentAuthority =
-          context.kind === 'worker'
-            ? currentWorkspaceAuthority(coreDb, workspaceId, context.actorRef, 'review.apply', true)
-            : authorizeWorkspace(coreDb, context.actor, workspaceId, {
-                mutating: true,
-                policyOperation: 'review.apply',
-              });
-        if (!currentAuthority) {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            WORKSPACE_ACCESS_DENIED.message,
-            WORKSPACE_ACCESS_DENIED.status
-          );
+        const response = await decideWorkspaceSyncReview({
+          authorityActor: { kind: 'user', id: actor.id },
+          ...(context.kind === 'public' ? { requestActor: context.actor as Actor } : {}),
+          caller,
+          coreDb,
+          dataRoot,
+          decidedAt: new Date().toISOString(),
+          decision: input.decision,
+          requestId: input.requestId,
+          reviewId,
+          workspaceId,
+        });
+        if (coreDb) {
+          const currentAuthority =
+            context.kind === 'worker'
+              ? currentWorkspaceAuthority(
+                  coreDb,
+                  workspaceId,
+                  context.actorRef,
+                  'review.apply',
+                  true
+                )
+              : authorizeWorkspace(coreDb, context.actor, workspaceId, {
+                  mutating: true,
+                  policyOperation: 'review.apply',
+                });
+          if (!currentAuthority) {
+            throw new OperationError(
+              WORKSPACE_ACCESS_DENIED.code,
+              WORKSPACE_ACCESS_DENIED.message,
+              WORKSPACE_ACCESS_DENIED.status
+            );
+          }
         }
         return SubmitWorkspaceSyncReviewDecisionResponseSchema.parse(response);
       } catch (error) {

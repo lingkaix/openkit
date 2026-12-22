@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readRetainedV1 } from '@openkit/protocol';
+import { ActorRefSchema, type Item, readRetainedV1 } from '@openkit/protocol';
 import type {
   BackendWorkspaceHandle,
   StagedWorkspaceReview,
@@ -24,10 +24,17 @@ import {
 import { z } from 'zod';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import type { HistoryWriter } from '../runtime/history-events.js';
+import { readThreadRow } from '../runtime/history-records.js';
+import { createTurn, endTurn } from '../runtime/history-turns.js';
 import {
   WorkspaceCollectionError,
   WorkspaceSnapshotPairSchema,
 } from '../runtime/workspace-collect-wire.js';
+import {
+  type FilesystemWorkspaceStagingRootRecord,
+  getFilesystemWorkspaceStagingRoot,
+} from '../runtime/workspace-filesystem-staging.js';
 import { listWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
@@ -54,6 +61,7 @@ import type { WorkspaceDb } from '../storage/db.js';
 import { recordWorkspaceEvidenceBundle } from '../storage/evidence-bundle-records.js';
 import {
   authorizeWorkspaceCaller,
+  mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
@@ -249,9 +257,18 @@ const BackendHandoffInputSchema = z
     )
   );
 
+/** Off-Main decision snapshot for one staged synchronization review. */
+export interface FilesSyncReviewDecisionContext {
+  readonly review: WorkspaceSyncReviewItem;
+  readonly hasConflictingArtifactReview: boolean;
+  readonly applyResult: WorkspaceApplyResult | null;
+  readonly staging: FilesystemWorkspaceStagingRootRecord | null;
+}
+
 export type FilesSyncListQuery =
   | { readonly kind: 'reviews' }
   | { readonly kind: 'review'; readonly reviewId: string }
+  | { readonly kind: 'review-decision-context'; readonly reviewId: string }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
   | { readonly kind: 'backend-handles' }
@@ -296,11 +313,15 @@ const ArtifactImportPayloadSchema = z.strictObject({
 const ArtifactVersionCommitPayloadSchema = z.strictObject({
   workspaceId: z.string().min(1),
   actorId: z.string().min(1),
+  actor: ActorRefSchema,
   requestId: z.string().min(1),
   command: z.enum(['artifact.version-commit', 'artifact.version-file-commit']),
   artifactId: z.string().min(1),
   expectedArtifactVersion: z.number().int().positive(),
+  title: z.string().min(1),
+  summary: z.string().nullable(),
   contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  contentRoot: z.string().min(1),
   commandKey: z.string().min(1),
   inputHash: z.string().regex(/^(sha256:)?[a-f0-9]{64}$/),
   threadId: z.string().min(1),
@@ -679,8 +700,23 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       return { workspaceId, caller, decision: parsed.data };
     },
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    authorize: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly caller: StorageCaller;
+        readonly decision: ControlWorkspaceReviewDecision;
+      }
+    ) => {
+      if (
+        input.caller.kind === 'user' &&
+        input.decision.actor?.kind === 'user' &&
+        input.decision.actor.id !== input.caller.userId
+      ) {
+        return { allowed: false, code: WORKSPACE_ACCESS_DENIED.code } as const;
+      }
+      return authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
+    },
     validateOutput: (value: unknown) => value as WorkspaceSyncReviewItem,
     answer: {
       requested: (_ctx, input: { readonly decision: ControlWorkspaceReviewDecision }) =>
@@ -722,10 +758,33 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       return { workspaceId, caller, finish: parsed.data };
     },
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as { readonly ok: true },
-    answer: ANSWERS_NO_RECORD,
+    authorize: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly caller: StorageCaller;
+        readonly finish: ControlWorkspaceReviewFinish;
+      }
+    ) => {
+      if (
+        input.caller.kind === 'user' &&
+        input.finish.actor?.kind === 'user' &&
+        input.finish.actor.id !== input.caller.userId
+      ) {
+        return { allowed: false, code: WORKSPACE_ACCESS_DENIED.code } as const;
+      }
+      return authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
+    },
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly review: StagedWorkspaceReview;
+        readonly workspaceApplyResult: WorkspaceApplyResult;
+      },
+    answer: {
+      requested: (_ctx, input: { readonly finish: ControlWorkspaceReviewFinish }) =>
+        input.finish.reviewId,
+      key: (result: { readonly review: StagedWorkspaceReview }) => result.review.id,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -733,13 +792,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     ) => {
       try {
         const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
-        recordWorkspaceApplyResult(db, {
+        const workspaceApplyResult = recordWorkspaceApplyResult(db, {
           ...(input.finish.actor ? { actor: input.finish.actor } : {}),
           ...(input.finish.authentication ? { authentication: input.finish.authentication } : {}),
           requestId: input.finish.requestId,
           result: input.finish.result,
         });
-        updateWorkspaceSyncReviewDecision(db, {
+        const updatedReview = updateWorkspaceSyncReviewDecision(db, {
           workspaceId: input.finish.workspaceId,
           reviewId: input.finish.reviewId,
           status: 'accepted',
@@ -748,7 +807,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           ...(input.finish.actor ? { actor: input.finish.actor } : {}),
           ...(input.finish.authentication ? { authentication: input.finish.authentication } : {}),
         });
-        return { ok: true as const };
+        return {
+          review: updatedReview.review,
+          workspaceApplyResult,
+        };
       } catch (error: unknown) {
         return mapFilesError(error, 'execute');
       }
@@ -880,6 +942,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     ):
       | WorkspaceSyncReviewItem[]
       | WorkspaceSyncReviewItem
+      | FilesSyncReviewDecisionContext
       | WorkspaceInputSnapshot[]
       | WorkspaceMaterializationRecord[]
       | BackendWorkspaceHandle[]
@@ -899,6 +962,29 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             return listWorkspaceSyncReviews(db, input.workspaceId);
           case 'review':
             return getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
+          case 'review-decision-context': {
+            const review = getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
+            if (!review) return null;
+            const conflictRow = ctx.tx.get<{ readonly ok: number }>(
+              'SELECT 1 AS ok FROM artifact_reviews WHERE workspace_id = ? AND artifact_id = ? LIMIT 1',
+              input.workspaceId,
+              review.artifactId
+            );
+            return {
+              review,
+              hasConflictingArtifactReview: conflictRow !== undefined,
+              applyResult: getWorkspaceApplyResult(
+                db,
+                input.workspaceId,
+                `war_${input.query.reviewId}`
+              ),
+              staging: getFilesystemWorkspaceStagingRoot(
+                db,
+                input.workspaceId,
+                input.query.reviewId
+              ),
+            };
+          }
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId);
           case 'materializations':
@@ -1177,10 +1263,22 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       }
     },
   },
+});
+
+/** History-backed Artifact version commit operation: atomically records Turn, artifact-reference Item, and head row. */
+export const artifactLineageStorageOperations = defineOwnerStorageOperations('History', {
   artifactVersionCommit: {
     kind: 'write',
     op: 'files.artifact.version-commit',
     families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (
+      _ctx,
+      input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> }
+    ) => [
+      { object: 'Turn', subjectKey: { id: input.commit.turnId }, endsIn: ['Completed'] },
+      { object: 'Item', subjectKey: { id: input.commit.referenceId }, endsIn: ['Complete'] },
+    ],
     validateInput: (payload: unknown) => {
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
       const parsed = ArtifactVersionCommitPayloadSchema.safeParse(
@@ -1285,9 +1383,21 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     },
     handler: (
       ctx,
-      input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> }
+      input: {
+        readonly caller: StorageCaller;
+        readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema>;
+      }
     ): void => {
       try {
+        const owner = { kind: 'workspace' as const, workspaceId: input.commit.workspaceId };
+        const thread = readThreadRow(ctx.tx, owner, input.commit.threadId);
+        if (!thread || !mayReadThreadRecord(thread.thread, input.caller)) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Files',
+            check: 'artifact-thread',
+            stage: 'execute',
+          });
+        }
         const latest = ctx.tx.get<{ readonly version: number | null }>(
           'SELECT MAX(accepted_version_id) AS version FROM artifact_version_heads WHERE artifact_id = ?',
           input.commit.artifactId
@@ -1308,6 +1418,52 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           });
         }
         const nextVersion = input.commit.expectedArtifactVersion + 1;
+        const writer: HistoryWriter = {
+          tx: ctx.tx,
+          owner,
+          contentRoot: input.commit.contentRoot,
+          requestId: input.commit.requestId,
+          now: ctx.now,
+        };
+        createTurn(writer, thread, {
+          turn: {
+            id: input.commit.turnId,
+            owner,
+            threadId: input.commit.threadId,
+            triggerActor: input.commit.actor,
+            triggerSource: { kind: 'user-input', summary: null },
+            error: null,
+            agentId: null,
+            agentProfileId: null,
+            configVersion: null,
+            startedAt: ctx.now,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: input.commit.title,
+          start: true,
+          captureCoverage: null,
+        });
+        const referenceItem: Item = {
+          id: input.commit.referenceId,
+          owner,
+          threadId: input.commit.threadId,
+          turnId: input.commit.turnId,
+          type: 'artifact-reference',
+          status: 'completed',
+          artifactId: input.commit.artifactId,
+          artifactVersion: nextVersion,
+          lastMutationRequestId: input.commit.requestId,
+          title: input.commit.title,
+          summary: input.commit.summary,
+          createdAt: ctx.now,
+          completedAt: ctx.now,
+        };
+        endTurn(writer, input.commit.turnId, {
+          outcome: 'completed',
+          completedAt: ctx.now,
+          items: [referenceItem],
+        });
         ctx.tx.run(
           `INSERT INTO artifact_version_heads (
              artifact_id, accepted_version_id, previous_version_id, content_digest,
@@ -1334,4 +1490,5 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
 export const filesStorageBundles: readonly SealedStorageOperationBundle[] = [
   materialStorageOperations,
   filesSyncStorageOperations,
+  artifactLineageStorageOperations,
 ];
