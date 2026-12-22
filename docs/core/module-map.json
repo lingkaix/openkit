@@ -1106,6 +1106,7 @@
         "apps/nanocore/src/internal-agents/server-history.ts",
         "apps/nanocore/src/internal-agents/task-shapes.ts",
         "apps/nanocore/src/pending-request-operations.ts",
+        "apps/nanocore/src/runtime/approved-commands.ts",
         "apps/nanocore/src/runtime/captured-pending-call.ts",
         "apps/nanocore/src/runtime/conversation-identity.ts",
         "apps/nanocore/src/runtime/feedback.ts",

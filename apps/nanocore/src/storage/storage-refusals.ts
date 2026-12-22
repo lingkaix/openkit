@@ -22,6 +22,14 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Pending request has already been decided.',
   },
+  pending_request_not_approved: {
+    status: 409,
+    message: 'Pending request has not been approved.',
+  },
+  pending_request_used: {
+    status: 409,
+    message: 'The approval was already used. Inspect its outcome; the command does not run again.',
+  },
   pending_request_expired: { status: 409, message: 'Pending request has expired.' },
   pending_request_not_expired: {
     status: 409,

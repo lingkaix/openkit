@@ -561,7 +561,7 @@ function parseAuthorizationContext(raw: string | null): {
   }
 }
 
-function rowToGateRecord(row: StoredGateRow): GateRecord {
+export function rowToGateRecord(row: StoredGateRow): GateRecord {
   const authContext = parseAuthorizationContext(row.authorization_context_json);
   return {
     requestId: row.request_id,
@@ -815,6 +815,18 @@ function hasLiveWorkspaceMemberAuthority(
   return readActiveWorkspaceMemberRevision(tx, workspaceId, actorId) !== null;
 }
 
+/** Whether the responsible person is still the member that they were when the request was raised. */
+export function isResponsibleUserCurrent(tx: StorageReadTx, row: StoredGateRow): boolean {
+  const { responsibleMembershipRevision } = parseAuthorizationContext(
+    row.authorization_context_json
+  );
+  const current = readActiveWorkspaceMemberRevision(tx, row.workspace_id, row.responsible_user_id);
+  return (
+    current !== null &&
+    (responsibleMembershipRevision === null || current === responsibleMembershipRevision)
+  );
+}
+
 /**
  * Enforces real deciding authority inside the SQLite transaction (A-PRT-54/61, A-POL-65/104/105, G-A1, RG-TA-4):
  * - Policy must currently permit `approval.respond` (with a valid non-empty `policyVersionId`), AND
@@ -846,20 +858,7 @@ function authorizeGateDecider(
     if (authCtx.policyVersionId !== null && authority.policyVersionId !== authCtx.policyVersionId) {
       return false;
     }
-    const responsibleRev = readActiveWorkspaceMemberRevision(
-      tx,
-      row.workspace_id,
-      row.responsible_user_id
-    );
-    if (responsibleRev === null) {
-      return false;
-    }
-    if (
-      authCtx.responsibleMembershipRevision !== null &&
-      responsibleRev !== authCtx.responsibleMembershipRevision
-    ) {
-      return false;
-    }
+    if (!isResponsibleUserCurrent(tx, row)) return false;
   }
   if (actorId === row.responsible_user_id) {
     return hasLiveWorkspaceMemberAuthority(tx, row.workspace_id, actorId);
@@ -1269,7 +1268,7 @@ function transitionOwningTurnT5(
   });
 }
 
-function mapGateLifecycleError(error: unknown): never {
+export function mapGateLifecycleError(error: unknown): never {
   if (error instanceof LifecycleGateError) {
     if (error.code === 'authority_denied') {
       throw new StorageOperationRefusalError(
@@ -3080,7 +3079,7 @@ export function workspaceStorageTarget(
   };
 }
 
-function workspaceIdFromTarget(target: StorageDbTarget<'workspace'>): string {
+export function workspaceIdFromTarget(target: StorageDbTarget<'workspace'>): string {
   if (!target.dbKey.startsWith('workspace:')) {
     throw new PendingRequestCommandError('invalid_request', 'Invalid workspace target key.', 400);
   }

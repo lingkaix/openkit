@@ -16,6 +16,7 @@ import {
   type EvaluateGateActorAuthority,
   passesCommandIntentCheck,
 } from '../pending-request-operations.js';
+import { settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
@@ -84,6 +85,7 @@ export function createHistoryModule(services: CoreServices): CoreModule {
       registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
       registerTurnEventRoutes({ app, owner: admission, mayReadReference });
     },
+    recover: () => settleInterruptedCommands(dataRoot),
     start: () => {
       expiry.stop = startGateExpirySweep({
         dataRoot,
