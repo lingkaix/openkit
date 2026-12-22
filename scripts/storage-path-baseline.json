@@ -68,12 +68,6 @@
     "native-database": 4,
     "second-writer": 2
   },
-  "auth/workspace-membership-native.ts": {
-    "native-database": 13,
-    "transaction": 2,
-    "receipt-write": 2,
-    "second-writer": 2
-  },
   "bootstrap/boot-workspace-walk.ts": {
     "native-database": 1
   },
@@ -540,11 +534,6 @@
     "native-database": 5,
     "retired-path": 1
   },
-  "storage/test-support/control-store-pool.fixture.ts": {
-    "native-database": 1,
-    "receipt-write": 1,
-    "retired-path": 2
-  },
   "storage/test-support/credential-carrier.fixture.ts": {
     "native-database": 2
   },
@@ -629,8 +618,7 @@
     "retired-path": 1
   },
   "storage/workspace-owner-records.ts": {
-    "native-database": 6,
-    "transaction": 1
+    "native-database": 3
   },
   "storage/workspace-restore-inventory.ts": {
     "native-database": 1
@@ -679,18 +667,10 @@
   "workspace-materials.ts": {
     "native-database": 2
   },
-  "workspace-membership.ts": {
-    "native-database": 2
-  },
   "workspace-operation-implementations.ts": {
     "retired-path": 1
   },
-  "workspace-sharing-operations.ts": {
-    "native-database": 3,
-    "retired-path": 1
-  },
   "workspace-sharing.ts": {
-    "native-database": 17,
-    "second-writer": 8
+    "native-database": 5
   }
 }
