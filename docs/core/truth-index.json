@@ -2129,7 +2129,7 @@
       "kind": "rule",
       "source": "AGENTS.md:84",
       "projection": true,
-      "enforcedBy": "check:scripts/check-module-deps.mjs (`privateImports` ratchet, package-to-app imports)",
+      "enforcedBy": "check:scripts/check-package-boundaries.mjs (package-to-app imports, runtime-neutral schema packages) + to-build:module-port-lint (cross-module public entry points)",
       "traces": "D-P8, D-P11"
     },
     {
@@ -2659,7 +2659,7 @@
       "kind": "rule",
       "source": "AGENTS.md:96",
       "projection": true,
-      "enforcedBy": "to-build:test-tag-lint + check:scripts/check-convergence-ratchet.mjs (public imports)",
+      "enforcedBy": "to-build:test-tag-lint + to-build:public-seam-lint (public imports)",
       "traces": "D-P6, D-P7, D-P8"
     },
     {

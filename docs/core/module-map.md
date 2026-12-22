@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Module Map
 
-This document describes the 20 owner modules of the NanoCore, NanoHost and shared-package production code. The machine-readable map is `docs/core/module-map.json`, and `scripts/check-module-deps.mjs` is its executable check. The map assigns each production path to one accountable owner and names each owner's public port. It does not move code, change behavior or own any persisted shape.
+This document describes the 20 owner modules of the NanoCore, NanoHost and shared-package production code. The machine-readable map is `docs/core/module-map.json`; package-to-app and schema-package boundaries are enforced by `scripts/check-package-boundaries.mjs`, bridge-file and shared-decision rules are enforced by `scripts/check-structure.mjs`, and cross-module port verification is `to-build:module-port-lint`. The map assigns each production path to one accountable owner and names each owner's public port. It does not move code, change behavior or own any persisted shape.
 
 ## Perimeter
 
@@ -79,7 +79,7 @@ These conditions are identity keys:
 - `rustDirection`: importer and target, for a Rust cross-owner pair whose owner pair is not allowed.
 - `cycleEdges`: importer and target, for a value import inside a strongly connected component of the value-import graph.
 
-`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the four totals as diagnostics.
+`scripts/check-package-boundaries.mjs` enforces the hard package-to-app and runtime-neutral schema-package rules (`Q-3`) without a count baseline; `scripts/check-structure.mjs` enforces shared-decision ownership, value-import cycles, and bridge-file boundaries (`scripts/structure-baseline.json` shrinks only). Cross-module private-import and direction checking against `docs/core/module-map.json` is tracked as `to-build:module-port-lint` (`Q-3`) after the legacy count-ratchet scripts were retired in `CLEAN-BASE-1222`.
 
 ## Operations
 
