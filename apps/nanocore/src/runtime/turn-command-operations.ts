@@ -1,7 +1,8 @@
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
-import { deriveEntityId } from '@openkit/protocol';
+import { deriveEntityId, TurnIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
   StorageOperationRefusalError,
@@ -14,10 +15,22 @@ import {
   StoredCaptureCoverageV1Schema,
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
-import type { HistoryWriter } from './history-events.js';
+import type { ShownOutcome } from './gate-outcomes.js';
+import type { HistoryReader, HistoryWriter } from './history-events.js';
 import { isOpenEffect, putItems, readOpenItems } from './history-items.js';
-import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
-import { readTurnRow, type ThreadRow, type TurnMetadata, type TurnRow } from './history-records.js';
+import {
+  authorizeHistoryCaller,
+  type HistoryRequest,
+  historyDbKey,
+  parseHistoryRequest,
+} from './history-operations.js';
+import {
+  readActiveTurnRow,
+  readTurnRow,
+  type ThreadRow,
+  type TurnMetadata,
+  type TurnRow,
+} from './history-records.js';
 import { cancelTurn, cancelTurnEffects, createTurn, isEndedTurn } from './history-turns.js';
 import {
   audit,
@@ -29,10 +42,19 @@ import {
   visibleThread,
   writerOf,
 } from './thread-command-operations.js';
+import {
+  type DeliveredOutcomes,
+  freezeOutcomes,
+  freezeOutcomesEffects,
+  outcomesInTurn,
+  outcomeTrigger,
+  readyForWorker,
+} from './worker-outcomes.js';
 
 /** What a Worker shall do in a Turn, as its admission decided it. */
 export interface WorkerTurnFacts {
-  readonly text: string;
+  /** The message of the person. Null when the Turn only brings the outcomes of earlier requests. */
+  readonly text: string | null;
   readonly agentId: string;
   readonly agentProfileId: string | null;
   readonly configVersion: number | null;
@@ -88,7 +110,7 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
   const skills = StoredTurnPayloadV1Shape.skillSelections.safeParse(given.skillSelections);
   if (!effort.success || !skills.success) return refuse('invalid_request', 'worker-choices');
   return {
-    text: text(given, 'text'),
+    text: given.text === null ? null : text(given, 'text'),
     agentId: text(given, 'agentId'),
     agentProfileId: given.agentProfileId == null ? null : text(given, 'agentProfileId'),
     configVersion: Number.isSafeInteger(given.configVersion) ? given.configVersion! : null,
@@ -99,18 +121,33 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
 }
 
 /** Lifecycle subjects of the admission of one Worker Turn. */
-export function admitWorkerTurnEffects(turnId: string): LifecycleEffect[] {
+export function admitWorkerTurnEffects(
+  reader: HistoryReader,
+  turn: { readonly id: string; readonly threadId: string },
+  { agentId, text: message }: Pick<WorkerTurnFacts, 'agentId' | 'text'>
+): LifecycleEffect[] {
   return [
-    { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Queued'] },
-    { object: 'Item', subjectKey: { id: workerInputId(turnId) }, endsIn: ['Complete'] },
+    { object: 'Turn', subjectKey: { id: turn.id }, endsIn: ['Queued'] },
+    ...(message === null
+      ? []
+      : [
+          {
+            object: 'Item',
+            subjectKey: { id: workerInputId(turn.id) },
+            endsIn: ['Complete'],
+          } satisfies LifecycleEffect,
+        ]),
+    ...freezeOutcomesEffects(reader, turn.id, readyForWorker(reader.tx, turn.threadId, agentId)),
   ];
 }
 
 /**
  * Admits a queued Worker Turn with its input, inside the transaction of the command that asked.
  *
- * A Turn that exists therefore always shows what it was asked. Nothing runs yet: Execution takes the
- * Turn over after the commit. Refuses with `thread_busy` while another Turn of the Thread is open.
+ * A Turn that exists therefore always shows what it was asked. Its input is the message of the person
+ * and what became of the requests that the same Agent made before in this Thread. Nothing runs yet:
+ * Execution takes the Turn over after the commit. Refuses with `thread_busy` while another Turn of the
+ * Thread is open.
  */
 export function admitWorkerTurn(
   writer: HistoryWriter,
@@ -124,7 +161,9 @@ export function admitWorkerTurn(
   const threadId = thread.thread.id;
   // The other kinds of Thread belong to an Assistant that Core runs itself.
   if (thread.thread.entryPath !== 'conversation') refuse('invalid_request', 'thread-entry-path');
-  createTurn(writer, thread, {
+  const outcomes = readyForWorker(writer.tx, threadId, facts.agentId);
+  if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
+  const row = createTurn(writer, thread, {
     turn: {
       ...turn,
       owner,
@@ -139,24 +178,27 @@ export function admitWorkerTurn(
       completedAt: null,
       durationMs: null,
     },
-    preview: facts.text.slice(0, 120),
+    preview: facts.text?.slice(0, 120) ?? thread.thread.preview ?? '',
     start: false,
     captureCoverage: facts.captureCoverage,
   });
-  const message: z.infer<typeof UserMessageItemSchema> = {
-    id: workerInputId(turn.id),
-    owner,
-    threadId,
-    turnId: turn.id,
-    type: 'user-message',
-    ingress: 'api',
-    status: 'completed',
-    actor: turn.triggerActor,
-    text: facts.text,
-    createdAt: now,
-    completedAt: now,
-  };
-  putItems(writer, turn.id, [message as Item]);
+  if (facts.text !== null) {
+    const message: z.infer<typeof UserMessageItemSchema> = {
+      id: workerInputId(turn.id),
+      owner,
+      threadId,
+      turnId: turn.id,
+      type: 'user-message',
+      ingress: 'api',
+      status: 'completed',
+      actor: turn.triggerActor,
+      text: facts.text,
+      createdAt: now,
+      completedAt: now,
+    };
+    putItems(writer, turn.id, [message as Item]);
+  }
+  freezeOutcomes(writer, row, outcomes, facts.text === null ? 'outcome' : 'carried');
 }
 
 /** A Turn of the addressed Thread that the caller may see; any other one is reported as missing. */
@@ -204,10 +246,14 @@ function startCommand(command: StartCommand) {
     kind: 'write',
     op: `history.turn-command.${command}`,
     families: ['workspace'],
-    lifecycleObjects: ['Turn', 'Item'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
-    effects: (_ctx: StorageReadContext, input: StartTurnInput) =>
-      admitWorkerTurnEffects(startedTurnId(command, input)),
+    effects: ({ tx }: StorageReadContext, input: StartTurnInput) =>
+      admitWorkerTurnEffects(
+        { ...input, tx },
+        { id: startedTurnId(command, input), threadId: input.threadId },
+        input.facts
+      ),
     validateInput: (payload: unknown): StartTurnInput => {
       const { facts, choices } = payload as Partial<StartTurnInput>;
       const request = parseCommand(payload);
@@ -271,10 +317,101 @@ function startCommand(command: StartCommand) {
   } as const;
 }
 
+/** A Turn that Core starts, because a Worker did not get the outcome of its request yet. */
+export interface StartForOutcomesInput extends HistoryRequest {
+  readonly contentRoot: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  /** The person that the Worker acts for. The caller is the same person. */
+  readonly userId: string;
+  readonly facts: WorkerTurnFacts;
+}
+
+type OutcomesInput = HistoryRequest & { readonly threadId: string; readonly turnId: string };
+
+/** The outcomes that this Turn would bring. Without any, or in a busy Thread, no Turn starts. */
+function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): readonly ShownOutcome[] {
+  const { thread } = visibleThread(tx, input, input.threadId);
+  return thread.status === 'active' && !readActiveTurnRow(tx, input.owner, input.threadId)
+    ? readyForWorker(tx, input.threadId, input.facts.agentId)
+    : [];
+}
+
 /** The commands of a person on Worker Turns, each with its receipt and its Audit record. */
 export const turnCommandOperations = defineOwnerStorageOperations('History', {
   start: startCommand('turn.start'),
   startTask: startCommand('task.start'),
+  /** Admits a Worker Turn for outcomes that wait, and tells whether there was one to admit. */
+  startForOutcomes: {
+    kind: 'write',
+    op: 'history.turn-command.start-for-outcomes',
+    families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
+    authorize: authorizeHistoryCaller,
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    validateInput: (payload: unknown): StartForOutcomesInput => {
+      const request = parseHistoryRequest(payload);
+      const userId = text(payload, 'userId');
+      if (request.caller.kind !== 'user' || request.caller.userId !== userId)
+        refuse('invalid_request', 'caller');
+      return {
+        ...request,
+        contentRoot: text(payload, 'contentRoot'),
+        threadId: text(payload, 'threadId'),
+        turnId: TurnIdSchema.parse(text(payload, 'turnId')),
+        userId,
+        facts: parseWorkerTurnFacts({
+          ...(payload as Partial<StartForOutcomesInput>).facts,
+          text: null,
+        }),
+      };
+    },
+    validateOutput: (value: unknown) => value as boolean,
+    effects: ({ tx }: StorageReadContext, input: StartForOutcomesInput): LifecycleEffect[] =>
+      outcomesToStart(tx, input).length > 0
+        ? admitWorkerTurnEffects(
+            { ...input, tx },
+            { id: input.turnId, threadId: input.threadId },
+            input.facts
+          )
+        : [],
+    handler: ({ tx, now }: StorageWriteContext, input: StartForOutcomesInput): boolean => {
+      const outcomes = outcomesToStart(tx, input);
+      if (outcomes.length === 0) return false;
+      const approvals = outcomes.filter(({ gate }) => gate.kind === 'approval').length;
+      admitWorkerTurn(
+        { tx, now, owner: input.owner, contentRoot: input.contentRoot, requestId: null },
+        visibleThread(tx, input, input.threadId),
+        {
+          id: input.turnId,
+          triggerActor: { kind: 'user', id: input.userId },
+          triggerSource: outcomeTrigger(approvals, outcomes.length - approvals),
+        },
+        input.facts
+      );
+      return true;
+    },
+  },
+  /** The part of the input of a Turn that comes from earlier requests of its Worker. */
+  outcomes: {
+    kind: 'read',
+    op: 'history.turn-command.outcomes',
+    families: ['workspace'],
+    bindSubject: (input: OutcomesInput) => historyDbKey(input.owner),
+    authorize: authorizeHistoryCaller,
+    validateInput: (payload: unknown): OutcomesInput => ({
+      ...parseHistoryRequest(payload),
+      threadId: text(payload, 'threadId'),
+      turnId: text(payload, 'turnId'),
+    }),
+    validateOutput: (value: unknown) => value as DeliveredOutcomes | null,
+    handler: ({ tx }: StorageReadContext, input: OutcomesInput): DeliveredOutcomes | null => {
+      visibleThread(tx, input, input.threadId);
+      return outcomesInTurn(tx, input.turnId);
+    },
+  },
   /**
    * Accepts that a person stops a Turn.
    *

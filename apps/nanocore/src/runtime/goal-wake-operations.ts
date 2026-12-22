@@ -26,7 +26,7 @@ import {
   isCoordinatorTurn,
   SERVER_STOPPED,
 } from './core-run-turns.js';
-import { decidedGateEffect } from './gate-delivery-operations.js';
+import { decidedGateEffect } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import { putItems } from './history-items.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';

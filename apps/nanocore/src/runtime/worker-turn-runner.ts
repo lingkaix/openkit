@@ -70,7 +70,7 @@ import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-reco
 import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
-import { workerInputId } from './turn-command-operations.js';
+import { readWorkerInput } from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, recordTurn } from './work-history-writes.js';
@@ -1983,16 +1983,9 @@ export function createWorkerTurnRunner(deps: {
       if (isTurnTerminalStatus(storedTurn.status)) {
         return;
       }
-      const inputItemId = workerInputId(turn.turnId);
-      const inputItem = storedTurn.items.find(
-        (item) => item.id === inputItemId && item.type === 'user-message'
-      );
-      if (!inputItem || inputItem.type !== 'user-message' || typeof inputItem.text !== 'string') {
-        throw new OperationError(
-          'recovery_required',
-          'Admitted Worker Turn is missing its required input Item.',
-          409
-        );
+      const input = await readWorkerInput(history, storedTurn);
+      if (!input) {
+        throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
       const claim = await claimWorkerTurnOffMain(
         dataRoot,
@@ -2002,8 +1995,8 @@ export function createWorkerTurnRunner(deps: {
           workspaceId: turn.workspaceId,
           threadId: turn.threadId,
           turnId: turn.turnId,
-          inputId: inputItem.id,
-          inputDigest: sha256HexText(inputItem.text),
+          inputId: input.itemId,
+          inputDigest: sha256HexText(input.text),
           triggerActor: storedTurn.triggerActor,
           requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
           profileRef: storedTurn.agentProfileId ?? null,
@@ -2022,7 +2015,7 @@ export function createWorkerTurnRunner(deps: {
       queue.push({
         turn,
         start,
-        inputText: inputItem.text,
+        inputText: input.text,
         claim,
         storedTurn,
       });
@@ -2333,18 +2326,11 @@ export function createWorkerTurnRunner(deps: {
               }
               const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
               const storedTurn = await getTurn(history, row.turnId);
-              const inputItemId = workerInputId(row.turnId);
-              const inputItem = storedTurn.items.find(
-                (item) => item.id === inputItemId && item.type === 'user-message'
-              );
-              if (
-                !inputItem ||
-                inputItem.type !== 'user-message' ||
-                typeof inputItem.text !== 'string'
-              ) {
+              const input = await readWorkerInput(history, storedTurn);
+              if (!input) {
                 throw new OperationError(
                   'recovery_required',
-                  'Queued Worker Turn is missing its input Item after restart.',
+                  'Queued Worker Turn has no input after restart.',
                   409
                 );
               }
@@ -2374,8 +2360,8 @@ export function createWorkerTurnRunner(deps: {
                         workspaceId: row.workspaceId,
                         threadId: row.threadId,
                         turnId: row.turnId,
-                        inputId: inputItem.id,
-                        inputDigest: sha256HexText(inputItem.text),
+                        inputId: input.itemId,
+                        inputDigest: sha256HexText(input.text),
                         triggerActor: storedTurn.triggerActor,
                         requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
                         profileRef: storedTurn.agentProfileId ?? null,
@@ -2400,7 +2386,7 @@ export function createWorkerTurnRunner(deps: {
                   credential: parsedCredential,
                   serverAdminTokenId: attempt?.serverAdminTokenId ?? null,
                 },
-                inputText: inputItem.text,
+                inputText: input.text,
                 claim,
                 storedTurn,
               });

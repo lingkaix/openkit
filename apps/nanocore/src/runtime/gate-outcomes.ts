@@ -98,8 +98,6 @@ const DISPOSITION_TEXT: Readonly<Record<NonNullable<StoredGateRow['disposition']
   'outcome-unknown': 'It is not known whether the approved call took effect.',
 };
 
-type Place = Pick<HistoryWriter, 'owner' | 'now'>;
-
 /** What the Item of an ended request says: what ended it, who did that, and when. */
 export function endingFields(
   gate: Pick<
@@ -128,8 +126,8 @@ export function endingFields(
 }
 
 /** The Items that show one request, in the order in which they happened. */
-function outcomeItems(
-  { owner, now }: Place,
+export function outcomeItems(
+  { owner, now }: Pick<HistoryWriter, 'owner' | 'now'>,
   turn: { readonly id: string; readonly actor: ActorRef },
   shown: ShownOutcome
 ): Item[] {
@@ -215,6 +213,36 @@ function outcomeItems(
     );
   }
   return items;
+}
+
+/** What the agent that asked is told about one request. Its own request id names it. */
+export function outcomeText(gate: StoredGateRow): string {
+  const lines = [`Request ${gate.request_id}${gate.title ? ` (${gate.title})` : ''}:`];
+  if (gate.state === 'ended') {
+    lines.push(ENDING_TEXT[gate.invalidating_event ?? gate.ending ?? ''] ?? 'It has ended.');
+  } else if (gate.kind === 'approval') {
+    lines.push(gate.resolution === 'granted' ? 'It was approved.' : 'It was denied.');
+    if (gate.disposition && !approvesCommand(gate)) lines.push(DISPOSITION_TEXT[gate.disposition]);
+  } else {
+    const answers = JSON.parse(gate.answer_map_json ?? '{}') as Record<string, readonly string[]>;
+    const questions = JSON.parse(gate.questions_json ?? '[]') as {
+      readonly id: string;
+      readonly question: string;
+    }[];
+    for (const { id, question } of questions)
+      lines.push(`Question: ${question}`, `Answer: ${answers[id]?.join(', ') || 'none'}`);
+  }
+  return lines.join('\n');
+}
+
+/** The lifecycle subject of a write that changes a fact of a decided request. */
+export function decidedGateEffect(gate: StoredGateRow): LifecycleEffect {
+  const approved = gate.resolution === 'granted' || gate.resolution === 'answered';
+  return {
+    object: 'Gate',
+    subjectKey: { requestId: gate.request_id },
+    endsIn: [approved ? 'Approved' : 'Denied'],
+  };
 }
 
 /** The approved call that Core made for an agent. Its arguments stay on the request. */

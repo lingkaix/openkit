@@ -14,6 +14,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
+import { outcomesInTurn } from '../runtime/worker-outcomes.js';
 import {
   parseSchedulerWorkerStorageChoice,
   SchedulerCredentialRefSchema,
@@ -1317,7 +1318,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
               row.id,
               workerInputId(row.id)
-            ) !== undefined;
+            ) !== undefined ||
+            outcomesInTurn(ctx.tx, row.id) !== null;
           if (!hasWorkerInput) continue;
           result.push({
             workspaceId: input.workspaceId,
@@ -1470,7 +1472,7 @@ export async function listOpenExecutionSandboxesOffMain(
   }
 }
 
-/** Lists all unfinished Worker Turns (identified by `workerInputId`) in one Workspace. */
+/** Lists all unfinished Worker Turns (identified by their input) in one Workspace. */
 export async function listUnfinishedWorkerTurnsOffMain(
   dataRoot: string,
   workspaceId: string,

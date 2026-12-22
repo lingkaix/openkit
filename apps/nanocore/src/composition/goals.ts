@@ -36,7 +36,7 @@ export function createGoalsModule(
     start: async () => {
       stopListening = onThreadSettled(
         dataRoot,
-        (workspaceId, threadId) => void coordinator.changed(workspaceId, threadId)
+        ({ workspaceId, threadId }) => void coordinator.changed(workspaceId, threadId)
       );
       await coordinator.start();
     },

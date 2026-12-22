@@ -1,3 +1,4 @@
+import type { Turn } from '@openkit/protocol';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { deliverOutcomes } from './gate-delivery.js';
@@ -5,8 +6,10 @@ import type { TurnMetadata } from './history-records.js';
 import {
   type InterruptTurnInput,
   type StartCommand,
+  type StartForOutcomesInput,
   type StartTurnInput,
   turnCommandOperations,
+  workerInputId,
 } from './turn-command-operations.js';
 import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
@@ -36,6 +39,43 @@ export async function admitStartedTurn(
     options
   );
   return { turn: value, replayed };
+}
+
+/** Admits a queued Worker Turn for outcomes that wait. Answers false when none waits any more. */
+export async function admitOutcomeTurn(
+  scope: WorkspaceHistoryScope,
+  command: Omit<StartForOutcomesInput, 'owner' | 'caller' | 'contentRoot'>
+): Promise<boolean> {
+  const { client, target, request, options } = await writer(scope);
+  const { startForOutcomes } = turnCommandOperations.ops;
+  return (await client.write(target, startForOutcomes, { ...command, ...request }, options)).value;
+}
+
+/** What a Worker is told in one Turn. It is the same at every read. */
+export interface WorkerInput {
+  readonly itemId: string;
+  readonly text: string;
+}
+
+/**
+ * Reads the input of a Worker Turn: the message of the person, and what became of the requests that
+ * the Worker made earlier. Answers null for a Turn without any.
+ */
+export async function readWorkerInput(
+  scope: WorkspaceHistoryScope,
+  { id: turnId, threadId, items }: Turn
+): Promise<WorkerInput | null> {
+  const target = (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>;
+  const outcomes = await getCoreStorageClient(scope.dataRoot).read(
+    target,
+    turnCommandOperations.ops.outcomes,
+    { owner: scope.owner, caller: scope.caller, threadId, turnId },
+    { signal: scope.signal }
+  );
+  const message = items.find(({ id }) => id === workerInputId(turnId));
+  const parts = [message?.type === 'user-message' ? message.text : undefined, outcomes?.text];
+  const itemId = message?.id ?? outcomes?.requestItemId;
+  return itemId ? { itemId, text: parts.filter(Boolean).join('\n\n') } : null;
 }
 
 /**

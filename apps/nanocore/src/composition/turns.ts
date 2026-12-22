@@ -5,6 +5,7 @@ import { projectTask } from '../runtime/task-projection.js';
 import { createTurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
+import { createWorkerOutcomeDelivery } from '../runtime/worker-outcome-delivery.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { projectProductTurn } from '../turn-error-presentation.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -24,10 +25,12 @@ export function createTurnsModule(
     assistantTurns,
     execution,
   });
+  const delivery = execution && createWorkerOutcomeDelivery(services, admission, execution);
   const { dataRoot } = services;
   const evaluate = authorityOf(services);
   return {
     owner: 'Turn commands',
+    ...(delivery ? { start: delivery.start, stop: delivery.stop } : {}),
     operations: {
       'turn.start': async (input, context) => {
         const { id } = await admission.start('turn.start', input, context);

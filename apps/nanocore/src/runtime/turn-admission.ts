@@ -98,9 +98,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     workspaceId: string,
     request: WorkerTurnRequest
   ): WorkerTurnFacts {
-    const { supportedFeatures } = requireExecution();
-    const snapshot = runtimeConfig.current();
-    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
     const mayLaunch = authorizeWorkspace(admission, actor, workspaceId, {
       mutating: true,
       policyOperation: 'runtime.launch',
@@ -109,9 +106,21 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
       throw new OperationError(code, message, status);
     }
+    return checkSetup(command, actor.userId, workspaceId, request);
+  }
 
+  /** Checks a request of a person who may start a Worker. */
+  function checkSetup(
+    command: StartCommand,
+    userId: string,
+    workspaceId: string,
+    request: WorkerTurnRequest
+  ): WorkerTurnFacts {
+    const { supportedFeatures } = requireExecution();
+    const snapshot = runtimeConfig.current();
+    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
     const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
-    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
+    const userConfig = snapshot.userConfigs.find((user) => user.userId === userId)?.config;
     const setupOf = (manifest: AgentManifest) =>
       resolveAgentSetup(manifest, {
         supportedRequiredFeatures: supportedFeatures,
@@ -128,7 +137,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     const forTask = command === 'task.start';
     const notReady = (message: string) =>
       new OperationError(forTask ? 'task_mode_not_delegated' : 'agent_not_ready', message, 409);
-    const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, actor.userId);
+    const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, userId);
     /** The choice of the Workflow Coordinator: the first ready Agent, the default one before others. */
     const firstReady = () => {
       const rank = ({ id }: AgentManifest) => (id === defaultAgentId ? 0 : 1);
@@ -220,6 +229,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
   return {
     checkWorkerTurn,
+    checkSetup,
     begin,
 
     /** Starts a Worker in a Thread that exists, and answers before it has finished. */
@@ -254,8 +264,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         choices,
         facts,
       });
-      // Only the request that admitted the Turn hands it over. A repeat starts nothing.
-      if (!replayed)
+      // A repeat hands a Turn over that the first request could not. Execution knows any other one.
+      if (!replayed || turn.status === 'pending')
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
           ...request,
           requestId,
@@ -285,9 +295,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       // nobody: it ends with the request.
       if (found?.status === 'running' && !ports.assistantTurns.runs(turnId))
         requireExecution('Nothing on this server can stop the Turn now. It was not changed.');
-      const { turn, replayed } = await recordTurnInterruption(history, command);
-      if (replayed || turn.completedAt !== null || (await ports.assistantTurns.interrupt(turnId)))
-        return;
+      const { replayed } = await recordTurnInterruption(history, command);
+      if (replayed || (await ports.assistantTurns.interrupt(turnId))) return;
+      // Execution also holds a place in its queue for a Turn that has ended before it started.
       ports.execution
         ?.stop({ workspaceId, threadId, turnId })
         .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));

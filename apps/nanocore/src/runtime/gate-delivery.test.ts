@@ -164,10 +164,8 @@ it('shows after a restart what an earlier process decided', async () => {
 
 it('puts more than sixteen outcomes on more than one Turn', async () => {
   // A-PRT-67
-  const gates: GateRecord[] = [];
-  for (let index = 0; index < 17; index += 1) gates.push(await ask(raisingTurnId));
+  for (let index = 0; index < 17; index += 1) await decide(await ask(raisingTurnId), 'denied');
   await endTurn(core(), raisingTurnId, { outcome: 'completed' });
-  for (const gate of gates) await decide(gate, 'denied');
   await deliver();
   const shown = (await laterTurns()).map((turn) => turn.items.length);
   expect(shown.sort((a, b) => b - a)).toEqual([16, 1]);

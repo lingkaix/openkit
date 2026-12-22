@@ -1,0 +1,80 @@
+import { allocateEntityId } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { CoreServices } from '../composition/core-module.js';
+import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import {
+  deliverOutcomes,
+  deliverWaitingOutcomes,
+  onThreadSettled,
+  type SettledThread,
+  waitingWorker,
+} from './gate-delivery.js';
+import type { TurnAdmission } from './turn-admission.js';
+import { admitOutcomeTurn } from './turn-commands.js';
+import type { TurnExecution } from './turn-execution.js';
+import { workspaceHistory } from './work-history.js';
+
+/**
+ * Starts a Worker again when the outcome of its request is ready and its Thread is idle (`A-PRT-66`).
+ *
+ * The Turn runs on the current authority of the person that the Worker acts for. When that person or
+ * the Agent is gone, no Worker starts in anybody's name: the Thread only shows the outcome
+ * (`A-PRT-70`). An Agent that is only not ready now gets the outcome with the next Turn of the Thread.
+ */
+export function createWorkerOutcomeDelivery(
+  { dataRoot, runtimeConfig, shutdown }: CoreServices,
+  admission: Pick<TurnAdmission, 'checkSetup'>,
+  execution: TurnExecution
+) {
+  async function start({ workspaceId, threadId, held }: SettledThread): Promise<void> {
+    const waiting = await waitingWorker(dataRoot, workspaceId, threadId);
+    if (!waiting) return;
+    const { agentId, userId, profileId } = waiting;
+    const triggerActor = { kind: 'user' as const, id: userId };
+    const authority = { workspaceId, triggerActor, credentialRef: null, serverAdminTokenId: null };
+    const exists = runtimeConfig.current().agentManifests.some(({ id }) => id === agentId);
+    if (!exists || !(await withSchedulerLaunchAuthority({ dataRoot }, authority, (may) => may))) {
+      await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
+      return;
+    }
+    if (held) return;
+    const facts = admission.checkSetup('turn.start', userId, workspaceId, {
+      input: '',
+      agentId,
+      ...(profileId ? { profileId } : {}),
+    });
+    const turnId = allocateEntityId('tu');
+    const caller = { kind: 'user', userId, isDeploymentAdministrator: false } as const;
+    const history = workspaceHistory(dataRoot, workspaceId, caller);
+    if (!(await admitOutcomeTurn(history, { threadId, turnId, userId, facts }))) return;
+    await execution.begin(
+      { workspaceId, threadId, turnId },
+      {
+        requestId: turnId,
+        modelId: null,
+        storageChoice: null,
+        credential: null,
+        serverAdminTokenId: null,
+      }
+    );
+  }
+
+  const offer = (thread: SettledThread) =>
+    start(thread).catch((error: unknown) => {
+      // The outcome stays ready, and the next event of the Thread or a restart offers it again.
+      if (!shutdown.aborted)
+        logRedactedErrorCause('worker_outcome_not_delivered', error, { ...thread });
+    });
+
+  let stopListening = () => {};
+  return {
+    /** Listens from now on, and offers what an earlier process left. */
+    start: async (): Promise<void> => {
+      stopListening = onThreadSettled(dataRoot, (thread) => void offer(thread));
+      for (const { dbKey } of await activeWorkspaceTargets(dataRoot))
+        await deliverWaitingOutcomes(dataRoot, dbKey.slice('workspace:'.length));
+    },
+    stop: async (): Promise<void> => stopListening(),
+  };
+}

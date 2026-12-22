@@ -8,10 +8,11 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
-import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
+import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
+  decidedGateEffect,
   hasUnshownInvalidation,
   isUnfinished,
   type ShownOutcome,
@@ -21,18 +22,24 @@ import {
 } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';
-import { readActiveTurnRow, readThreadRow } from './history-records.js';
+import { readActiveTurnRow, readThreadRow, readTurnRow } from './history-records.js';
+import {
+  endedDeliveries,
+  OUTCOMES_PER_TURN,
+  outcomeTrigger,
+  READY_FOR_WORKER,
+  recordDelivery,
+  settleDelivery,
+} from './worker-outcomes.js';
 
 /*
- * Delivery of outcomes that no agent receives (`A-PRT-65`, `A-PRT-66`, `A-PRT-69`).
+ * Delivery of outcomes that no agent receives (`A-PRT-65`, `A-PRT-66`, `A-PRT-69`, `A-PRT-70`).
  *
- * The requester is a person or an Automation, or an approval of anybody lost its ground before it was
- * used. A Core-local Turn shows them, and its completion in the same write is the proof of delivery.
- * An outcome for an agent stays undelivered here: a Turn of that agent takes it as input.
+ * The requester is a person or an Automation, or a Worker that cannot run any more, or an approval of
+ * anybody lost its ground before it was used. A Core-local Turn shows them, and its completion in the
+ * same write is the proof of delivery. Any other outcome for an agent stays undelivered here: a Turn
+ * of that agent takes it as input.
  */
-
-/** How many outcomes one Turn carries. The rest wait for the next one. */
-const OUTCOMES_PER_TURN = 16;
 
 /**
  * Rows that may owe their Thread an Item. A decision that a waiting Turn received itself is not one of
@@ -51,31 +58,65 @@ interface DeliverRequest extends HistoryRequest {
   readonly contentRoot: string;
   readonly threadId: string;
   readonly turnId: string;
+  /** Whose outcomes nobody can receive any more. */
+  readonly lost: LostRequester | null;
+}
+
+/** An Agent that is gone, or that may not act for this person any more. */
+export interface LostRequester {
+  readonly agentId: string;
+  readonly userId: string;
+}
+
+/** What one step of a delivery did. */
+export interface DeliveryStep {
+  /** Another step can find more to do. */
+  readonly more: boolean;
+  /** A Turn that existed only for its outcomes never started, so none may follow it at once. */
+  readonly held: boolean;
+}
+
+/** The outcome of a Worker that Core offers to that Worker next. */
+export interface WaitingWorker extends LostRequester {
+  /** The setup of the Turn that asked. */
+  readonly profileId: string | null;
 }
 
 interface ReadyOutcome extends ShownOutcome {
-  /** This Turn delivers the outcome itself, and not only a later invalidation. */
-  readonly delivers: boolean;
+  /** What this Turn does with the outcome itself. Null when it shows only a later invalidation. */
+  readonly delivery: 'delivered' | 'closed-out' | null;
 }
+
+type WaitingWorkerRequest = HistoryRequest & { readonly threadId: string };
 
 function readyOutcomes(tx: StorageReadTx, input: DeliverRequest): ReadyOutcome[] {
   const thread = readThreadRow(tx, input.owner, input.threadId);
   if (thread?.thread.status !== 'active' || readActiveTurnRow(tx, input.owner, input.threadId))
     return [];
+  const lost = input.lost ?? { agentId: '', userId: '' };
   return tx
     .all<StoredGateRow>(
-      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE thread_id = ? AND ${CANDIDATE}
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE thread_id = ? AND (${CANDIDATE}
+         OR (${READY_FOR_WORKER} AND agent_id = ? AND responsible_user_id = ?))
        ORDER BY coalesce(decided_at, ended_at), request_id LIMIT ${OUTCOMES_PER_TURN}`,
-      input.threadId
+      input.threadId,
+      lost.agentId,
+      lost.userId
     )
-    .flatMap((gate) => {
+    .flatMap((gate): ReadyOutcome[] => {
+      const isLost =
+        gate.requester_kind === 'worker' &&
+        gate.delivery === 'undelivered' &&
+        gate.agent_id === lost.agentId &&
+        gate.responsible_user_id === lost.userId;
       const forPerson = gate.requester_kind === 'person' || gate.requester_kind === 'automation';
-      const open = forPerson && gate.delivery === 'undelivered' && !isUnfinished(gate);
+      const open = isLost || (forPerson && gate.delivery === 'undelivered' && !isUnfinished(gate));
       const parts = open ? unshownParts(tx, gate) : { outcome: false, result: false };
       const unusedBecause = hasUnshownInvalidation(gate) ? (gate.disposition_reason ?? '') : null;
       const delivers = parts.outcome || parts.result;
-      return delivers || unusedBecause !== null
-        ? [{ gate, delivers, ...parts, unusedBecause }]
+      const delivery = isLost ? 'closed-out' : delivers ? 'delivered' : null;
+      return delivery || unusedBecause !== null
+        ? [{ gate, delivery, ...parts, unusedBecause }]
         : [];
     });
 }
@@ -99,18 +140,8 @@ const authorize = (
     ? { allowed: true, grant: caller }
     : { allowed: false, refusal: 'forbidden' };
 
-/** The lifecycle subject of a write that changes a fact of a decided request. */
-export function decidedGateEffect(gate: StoredGateRow): LifecycleEffect {
-  const approved = gate.resolution === 'granted' || gate.resolution === 'answered';
-  return {
-    object: 'Gate',
-    subjectKey: { requestId: gate.request_id },
-    endsIn: [approved ? 'Approved' : 'Denied'],
-  };
-}
-
 export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
-  /** Shows the next ready outcomes of an idle Thread, and tells whether there were any. */
+  /** Settles what the last Turn did with its outcomes, or shows the next ready ones of an idle Thread. */
   deliver: {
     kind: 'write',
     op: 'history.outcomes.deliver',
@@ -125,22 +156,32 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       contentRoot: text(payload, 'contentRoot'),
       threadId: text(payload, 'threadId'),
       turnId: TurnIdSchema.parse(text(payload, 'turnId')),
+      lost: (payload as Partial<DeliverRequest>).lost ?? null,
     }),
-    validateOutput: (value: unknown) => value as boolean,
+    validateOutput: (value: unknown) => value as DeliveryStep,
     effects: (ctx: StorageReadContext, input: DeliverRequest): LifecycleEffect[] => {
+      const ended = endedDeliveries(ctx.tx, input.owner, input.threadId);
+      if (ended.length > 0) return ended.map(({ gate }) => decidedGateEffect(gate));
       const ready = readyOutcomes(ctx.tx, input);
       return [
         ...showOutcomesEffects({ tx: ctx.tx, owner: input.owner }, input.turnId, ready),
         ...ready.map(({ gate }) => decidedGateEffect(gate)),
       ];
     },
-    handler: (ctx: StorageWriteContext, input: DeliverRequest): boolean => {
+    handler: (ctx: StorageWriteContext, input: DeliverRequest): DeliveryStep => {
       const { tx, now } = ctx;
       const { owner, contentRoot, threadId, turnId } = input;
-      const ready = readyOutcomes(tx, input);
       const thread = readThreadRow(tx, owner, threadId);
+      // First what the last Turn did with its input: it can free outcomes that are shown next.
+      const ended = endedDeliveries(tx, owner, threadId);
+      if (ended.length > 0) {
+        const isActive = thread?.thread.status === 'active';
+        const held = ended.map((one) => settleDelivery({ tx, now }, one, isActive));
+        return { more: true, held: held.includes(true) };
+      }
+      const ready = readyOutcomes(tx, input);
       const [first] = ready;
-      if (!first || !thread) return false;
+      if (!first || !thread) return { more: false, held: false };
       const approvals = ready.filter(({ gate }) => gate.kind === 'approval').length;
       showOutcomes(
         { tx, owner, contentRoot, requestId: null, now },
@@ -148,38 +189,24 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
         {
           id: turnId,
           actor: { kind: 'user', id: first.gate.responsible_user_id },
-          source: {
-            kind: approvals > 0 ? 'approval-resolution' : 'user-input',
-            summary: `Outcomes of requests: ${approvals} approvals, ${ready.length - approvals} questions.`,
-          },
+          source: outcomeTrigger(approvals, ready.length - approvals),
         },
         ready
       );
-      for (const { gate, delivers, outcome, unusedBecause } of ready) {
-        const patch: GateFactPatch = {
+      for (const { gate, delivery, outcome, unusedBecause } of ready)
+        recordDelivery({ tx, now }, gate, {
           ...(outcome ? { publicationTurnId: turnId } : {}),
-          ...(delivers
-            ? { delivery: 'delivered', deliveryTurnId: turnId, deliveryCause: 'outcome' }
-            : {}),
+          ...(delivery === 'delivered'
+            ? { delivery, deliveryTurnId: turnId, deliveryCause: 'outcome' }
+            : delivery
+              ? { delivery }
+              : {}),
           ...(unusedBecause === null ? {} : { invalidationTurnId: turnId }),
-          updatedAt: now,
-        };
-        runObjectFactWrite(tx, {
-          kind: 'fact',
-          object: 'Gate',
-          ownerModule: 'History',
-          subjectKey: { requestId: gate.request_id },
-          expectedVersion: gate.updated_at,
-          originalKey: `gate-delivery:${gate.request_id}:${turnId}`,
-          requestId: gate.request_id,
-          committedAt: now,
-          decide: () => ({ authorized: true, patch }),
         });
-      }
-      return true;
+      return { more: true, held: false };
     },
   },
-  /** Threads with an outcome that `deliver` would show, also those whose Turn still runs. */
+  /** Threads with an outcome that has not arrived, also those whose Turn still runs. */
   waiting: {
     kind: 'read',
     op: 'history.outcomes.waiting',
@@ -191,8 +218,40 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
     handler: (ctx: StorageReadContext): readonly string[] =>
       ctx.tx
         .all<{ readonly thread_id: string }>(
-          `SELECT DISTINCT thread_id FROM pending_requests WHERE ${CANDIDATE}`
+          `SELECT DISTINCT thread_id FROM pending_requests
+           WHERE ${CANDIDATE} OR ${READY_FOR_WORKER} OR delivery = 'frozen'`
         )
         .map((row) => row.thread_id),
+  },
+  /** The Worker that a Turn has to be started for now, or null. */
+  waitingWorker: {
+    kind: 'read',
+    op: 'history.outcomes.waiting-worker',
+    families: ['workspace'],
+    bindSubject: (input: WaitingWorkerRequest) => historyDbKey(input.owner),
+    authorize,
+    validateInput: (payload: unknown): WaitingWorkerRequest => ({
+      ...parseHistoryRequest(payload),
+      threadId: text(payload, 'threadId'),
+    }),
+    validateOutput: (value: unknown) => value as WaitingWorker | null,
+    handler: ({ tx }: StorageReadContext, input: WaitingWorkerRequest): WaitingWorker | null => {
+      const { owner, threadId } = input;
+      if (readThreadRow(tx, owner, threadId)?.thread.status !== 'active') return null;
+      if (readActiveTurnRow(tx, owner, threadId)) return null;
+      const gate = tx.get<StoredGateRow>(
+        `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+         WHERE thread_id = ? AND agent_id IS NOT NULL AND ${READY_FOR_WORKER}
+         ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
+        threadId
+      );
+      return gate?.agent_id
+        ? {
+            agentId: gate.agent_id,
+            userId: gate.responsible_user_id,
+            profileId: readTurnRow(tx, owner, gate.raising_turn_id)?.turn.agentProfileId ?? null,
+          }
+        : null;
+    },
   },
 });
