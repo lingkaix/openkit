@@ -42,14 +42,15 @@ import {
   retainDataRootLock,
 } from '../bootstrap/lock.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import {
   assertCoreBaseline,
   inspectServerOwnerFile,
+  invalidateWorkspaceLifecycleProjection,
   openSupportedScopeReadOnlySqlite,
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
-import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
   assertNativeBaseline,
   SPLIT_STORAGE_JOURNALS,
@@ -567,7 +568,8 @@ export async function restoreDataRootBackup(
         ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
         publicationLock = acquireDataRootLock(stagingRoot, { bootId: randomUUID() });
       }
-      closeWorkspaceProductReadHandles(input.dataRoot);
+      await shutdownCoreStorageClient(input.dataRoot, { drain: true });
+      invalidateWorkspaceLifecycleProjection(input.dataRoot);
       syncCanonicalTree(stagingRoot);
       syncCanonicalDirectory(stagingParent);
       if (existsSync(input.dataRoot)) {

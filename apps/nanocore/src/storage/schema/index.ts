@@ -108,12 +108,7 @@ export {
   workspaceMembers,
   workspaceRegistry,
 } from './workspace-membership.js';
-export { workspaceQuarantineRecords } from './workspace-quarantine-records.js';
 export { workspaceReconciliationRecords } from './workspace-reconciliation-records.js';
-export {
-  workspaceSnapshotCollections,
-  workspaceSnapshotCursors,
-} from './workspace-snapshot-chain.js';
 export {
   backendWorkspaceHandles,
   stagedWorkspaceReviews,

@@ -80,7 +80,7 @@ import {
   type RecordedWorkerContextHandoffRead,
   withWorkerContextHandoffsAndReader,
 } from './context-handoff-snapshots.js';
-import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import { openSupportedScopeReadOnlySqlite } from './db.js';
 import {
   resolveDataRootPath,
   serverKnowledgeRoot,
@@ -441,15 +441,14 @@ function listCanonicalWorkspaces(dataRoot: string): CanonicalWorkspaceDirectory[
 function assertNativeWorkspaceRecord(dataRoot: string, workspaceId: string): void {
   const path = workspaceDbPath(dataRoot, workspaceId);
   if (!existsSync(path)) throw new Error(`Native Workspace metadata is missing: ${workspaceId}`);
-  const reader = openControlStoreProductReadHandle(path, {
-    kind: 'workspace',
-    workspaceId,
-  });
+  const sqlite = openSupportedScopeReadOnlySqlite(path, 'workspace');
   try {
-    if (!reader.get('workspace', workspaceId))
-      throw new Error(`Native Workspace metadata is missing: ${workspaceId}`);
+    const present = sqlite
+      .prepare('SELECT 1 FROM control_workspaces WHERE id = ? LIMIT 1')
+      .get(workspaceId);
+    if (!present) throw new Error(`Native Workspace metadata is missing: ${workspaceId}`);
   } finally {
-    reader.close();
+    sqlite.close();
   }
 }
 

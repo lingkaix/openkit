@@ -3,7 +3,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   type CoreDb,
   isScopeAdmitted,
@@ -45,10 +45,10 @@ export function vaultOrigin(core: CoreDb, owner: VaultOwner): VaultOrigin {
       selected &&
       (registryStatus !== 'active' || selected.state !== 'active' || !selected.generation)
     )
-      throw new ControlProductPreconditionError();
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     return { scope, id: owner.workspaceId, generation: selected?.generation ?? 1 };
   }
-  throw new ControlProductPreconditionError();
+  throw new ControlStoreWorkerError('precondition', 'not-committed');
 }
 
 export function tenantPath(core: CoreDb, origin: VaultOrigin) {
@@ -111,7 +111,9 @@ export async function warmVaultHomes(core: CoreDb, routing: Routing) {
 }
 
 function unavailable(core: CoreDb) {
-  return serving.get(core)?.unavailable() ?? new ControlProductPreconditionError();
+  return (
+    serving.get(core)?.unavailable() ?? new ControlStoreWorkerError('precondition', 'not-committed')
+  );
 }
 
 // Remember directories, not row existence. A vanished admitted file cannot turn
@@ -140,7 +142,8 @@ function* vaultHomes(core: CoreDb): Generator<VaultOrigin> {
     const registryStatus = selected ? readWorkspaceRegistryStatus(core, id) : undefined;
     if (selected?.state === 'deleted' || registryStatus === 'retired') known.delete(id);
     if (!selected || (registryStatus === 'active' && selected.state === 'active')) {
-      if (selected && !selected.generation) throw new ControlProductPreconditionError();
+      if (selected && !selected.generation)
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
       count++;
       yield { scope: 'workspace', id, generation: selected?.generation ?? 1 };
     }
@@ -315,7 +318,7 @@ function resolveHomeById(core: CoreDb, sql: string, id: string) {
     if (value === undefined) skipped = true;
     if (value == null) continue;
     if (match || (prior && prior.home.scope !== 'server' && home.scope === 'server'))
-      throw new ControlProductPreconditionError();
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     match = { home, value };
   }
   // An unrelated unavailable home need not block a Main read. The Worker
@@ -339,7 +342,7 @@ export function orderVaultRows(rows: QueryRow[], key: string) {
   const seen = new Set<string>();
   for (const row of rows) {
     const id = String(row[key]);
-    if (seen.has(id)) throw new ControlProductPreconditionError();
+    if (seen.has(id)) throw new ControlStoreWorkerError('precondition', 'not-committed');
     seen.add(id);
   }
   return rows.sort((a, b) => {

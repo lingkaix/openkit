@@ -12,7 +12,7 @@ import {
   WorkOwnerSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { UserDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 
@@ -269,9 +269,10 @@ export function assertImmutableItemAttribution(previousRecord: Item, nextRecord:
 /** Checks the existing User physical binding without introducing a retained product owner. */
 export function nativeUserDatabasePath(db: UserDb): string {
   if (db.scope !== 'user' || !UserIdSchema.safeParse(db.userId).success)
-    throw new ControlProductPreconditionError();
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   const path = userDbPath(db.dataRoot, db.userId);
-  if (resolve(db.sqlite.name) !== path) throw new ControlProductPreconditionError();
+  if (resolve(db.sqlite.name) !== path)
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   return path;
 }
 
@@ -281,6 +282,6 @@ export const preparedControlEntryPayloads = new WeakMap<object, unknown>();
 /** Reads only an actual native-prepared payload so dependent SQL owners can validate its exact tuple before writing. */
 export function readPreparedControlEntry(entry: object): unknown {
   if (isMainThread || !preparedControlEntryPayloads.has(entry))
-    throw new ControlProductPreconditionError();
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   return preparedControlEntryPayloads.get(entry);
 }

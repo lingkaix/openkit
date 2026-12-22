@@ -301,7 +301,6 @@ storage/workspace-file-records.ts b1fee17e4fd3932a d7c35e9e075298c5 | Workspace 
 storage/workspace-file-records.ts 87c1851d1b8a4b0c | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.
 storage/workspace-file-records.ts 047414c2ad36b816 | File publication unwraps the canonical publication error to its original failure.
 storage/workspace-file-records.ts cc174cad567efbbb cc174cad567efbbb | The snapshot error constructor already accepts the original failure directly.
-storage/workspace-review-finish.ts 331bf97e53ef93dc | Review completion reports a changed base through the existing conflict result.
 storage/workspace-stage-review-native.ts 5dc9044010627366 | Native stage review may translate the failure into a Review refusal.
 turn-operation-implementations.ts 969c16738e47a62f d6ace7208641ead8 0c5a2dfa68b83efa | Turn classification can return an owner refusal before using the fallback.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.

@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
-import { ControlProductPreconditionError } from './control-product-writer.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { openSupportedScopeReadOnlySqlite } from './db.js';
 
 // Keep headroom for sockets, the Worker and ordinary Workspace connections. Each
@@ -61,7 +61,8 @@ export function vaultHomeReader(
     closeVaultReaders(key);
   }
   if (!stat) return undefined;
-  if (!stat.isFile() || realpathSync(key) !== key) throw new ControlProductPreconditionError();
+  if (!stat.isFile() || realpathSync(key) !== key)
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   // The Core and Workspace writers may live on different Workers. A Workspace
   // checkpoint cannot evict a Core Worker's reader before leaving WAL mode.
   const retain = isMainThread || scope === 'user';

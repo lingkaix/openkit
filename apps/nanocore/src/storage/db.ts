@@ -23,10 +23,6 @@ import { resolveDataRoot } from '../config/data-root.js';
 import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
-  getWorkspaceProductReadHandle,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
-import {
   bindWorkspaceGenerationReader,
   coreDbPath,
   type DataRootLayoutMarker,
@@ -43,17 +39,10 @@ import {
   workspaceDbPath,
 } from './fs-layout.js';
 import {
-  adoptServingCoreReader,
-  bindWorkspaceProductReaderResetHook,
-  ownMainScopeReadHandle,
-  registerScopeLifetime,
-} from './main-read-handles.js';
-import {
   assertCurrentCoreBaseline,
   assertCurrentServerOwnerSchema,
   assertSupportedNativeLedger,
   ServerOwnerAdmissionError,
-  SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
 } from './migrate.js';
@@ -116,7 +105,7 @@ function openServerOwnerQueryOnly(path: string): Database.Database {
   const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
   try {
     sqlite.pragma('query_only = ON');
-    return ownMainScopeReadHandle(sqlite);
+    return sqlite;
   } catch (error) {
     sqlite.close();
     throw error;
@@ -175,13 +164,13 @@ export function bindCoreSqlite(
   dataRoot: string,
   canInitializeLocalUser = false
 ): CoreDb {
-  return registerScopeLifetime({
+  return {
     scope: 'core',
     canInitializeLocalUser,
     sqlite,
     db: drizzle(sqlite, { schema }),
     dataRoot,
-  });
+  };
 }
 
 /** Binds a supplied Workspace connection; raw-only readers avoid ORM construction, while the admitting caller owns identity and lifetime. */
@@ -191,7 +180,7 @@ export function bindWorkspaceSqlite(
   workspaceId: string
 ): WorkspaceDb {
   let db: WorkspaceDb['db'] | undefined;
-  return registerScopeLifetime({
+  return {
     scope: 'workspace',
     sqlite,
     get db() {
@@ -200,7 +189,7 @@ export function bindWorkspaceSqlite(
     },
     dataRoot,
     workspaceId,
-  });
+  };
 }
 
 let singleton: CoreDb | undefined;
@@ -439,17 +428,20 @@ export async function recordDataRootDeploymentMove(
 
 /** Opens an existing Core reader without layout creation or migration; the caller owns its lifetime. */
 export function openCoreReadDb(dataRoot: string): CoreDb {
-  const reader = openControlStoreProductReadHandle(coreDbPath(dataRoot), { kind: 'server' });
-  return bindCoreSqlite(reader.sqlite, dataRoot);
+  const sqlite = openOwnedSqlite(coreDbPath(dataRoot), 'core', {
+    fileMustExist: true,
+    readonly: true,
+  });
+  return bindCoreSqlite(sqlite, dataRoot);
 }
 
 /** Transfer the serving connection to the Core handle retained by boot services. */
 export function finishCoreBoot(boot: CoreDb, serving: CoreDb): void {
-  try {
-    adoptServingCoreReader(boot, serving);
-  } catch (error) {
-    serving.sqlite.close();
-    throw error;
+  const previous = boot.sqlite;
+  boot.sqlite = serving.sqlite;
+  boot.db = serving.db;
+  if (previous !== serving.sqlite && previous.open) {
+    previous.close();
   }
 }
 
@@ -503,6 +495,7 @@ export function invalidateWorkspaceLifecycleProjection(
   dataRoot: string,
   workspaceId?: string
 ): void {
+  closeVaultReaders(dataRoot);
   const corePath = resolve(coreDbPath(dataRoot));
   if (workspaceId === undefined) {
     workspaceLifecycleProjection.delete(corePath);
@@ -534,23 +527,6 @@ export function enterWorkspaceLifecycleTransition(
   };
 }
 
-bindWorkspaceProductReaderResetHook((selected) => {
-  closeVaultReaders(selected);
-  if (selected === undefined) {
-    workspaceLifecycleProjection.clear();
-    return;
-  }
-  for (const corePath of workspaceLifecycleProjection.keys()) {
-    if (
-      corePath === selected ||
-      corePath.startsWith(`${selected}${sep}`) ||
-      selected.startsWith(`${dirname(dirname(corePath))}${sep}`)
-    ) {
-      workspaceLifecycleProjection.delete(corePath);
-    }
-  }
-});
-
 /** Selects the Workspace row from M2's transition-maintained Main projection, hydrating once on cold miss. */
 export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
   const path = coreDbPath(dataRoot);
@@ -559,9 +535,9 @@ export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: stri
     return undefined;
   }
   if (!isMainThread) {
-    const core = openControlStoreProductReadHandle(path, { kind: 'server' });
+    const core = openOwnedSqlite(path, 'core', { fileMustExist: true, readonly: true });
     try {
-      return readWorkspaceLifecycle(core.sqlite, workspaceId);
+      return readWorkspaceLifecycle(core, workspaceId);
     } finally {
       core.close();
     }
@@ -575,9 +551,9 @@ export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: stri
     if (projected !== undefined) return projected;
   }
   // Generation selection uses raw SQL on cold miss; steady-state reads hit the transition projection.
-  const core = openControlStoreProductReadHandle(path, { kind: 'server' });
+  const core = openOwnedSqlite(path, 'core', { fileMustExist: true, readonly: true });
   try {
-    const row = readWorkspaceLifecycle(core.sqlite, workspaceId);
+    const row = readWorkspaceLifecycle(core, workspaceId);
     if (row !== undefined && !transitioning) {
       let byWorkspace = workspaceLifecycleProjection.get(corePath);
       if (!byWorkspace) {
@@ -685,7 +661,7 @@ export function openUserDb(dataRoot: string, userId: string): UserDb {
 
   const sqlite = openOwnedSqlite(userDbPath(dataRoot, userId), 'user');
 
-  return registerScopeLifetime({ scope: 'user', sqlite, dataRoot, userId });
+  return { scope: 'user', sqlite, dataRoot, userId };
 }
 
 /**
@@ -703,13 +679,7 @@ export function openUserReadDb(dataRoot: string, userId: string): UserDb {
     readonly: true,
     fileMustExist: true,
   });
-  try {
-    ownMainScopeReadHandle(sqlite);
-    return registerScopeLifetime({ scope: 'user', sqlite, dataRoot, userId });
-  } catch (error) {
-    sqlite.close();
-    throw error;
-  }
+  return { scope: 'user', sqlite, dataRoot, userId };
 }
 
 /** Enforces the retained writer fence on stopped and bootstrap Workspace maintenance open paths. */
@@ -743,11 +713,11 @@ export function openWorkspaceDb(dataRoot: string, workspaceId: string): Workspac
  * @returns Scoped raw SQLite and ORM read views on the same connection.
  */
 export function openWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  const reader = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
-    kind: 'workspace',
-    workspaceId,
+  const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace', {
+    fileMustExist: true,
+    readonly: true,
   });
-  return bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
+  return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
 }
 
 /**
@@ -794,26 +764,17 @@ export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: strin
   return openWorkspaceReadDb(dataRoot, workspaceId);
 }
 
-/** Borrows the retained Main Workspace product read handle for one synchronous read; never close it. */
+/** Opens a short-lived read-only Workspace handle for pre-migration / boot inspection. */
 export function borrowWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  const reader = getWorkspaceProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
-    kind: 'workspace',
-    workspaceId,
-  });
-  return bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
+  return openWorkspaceReadDb(dataRoot, workspaceId);
 }
 
-/** Borrows an exact Workspace generation's retained Main product reader, or null when unavailable. */
+/** Main-thread retained Workspace SQLite handles are retired; serving reads execute off-Main. */
 export function tryBorrowWorkspaceGenerationSqliteOnMain(
-  path: string,
-  workspaceId: string
+  _path: string,
+  _workspaceId: string
 ): Database.Database | null {
-  if (!isMainThread) return null;
-  try {
-    return getWorkspaceProductReadHandle(path, { kind: 'workspace', workspaceId }).sqlite;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /** Borrows the retained Main Workspace product read handle for one synchronous admitted read; never close it. */
