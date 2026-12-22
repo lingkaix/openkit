@@ -124,17 +124,20 @@ interface ToolCall {
   readonly input: unknown;
 }
 
-/** What the checks before a call decided: who may do what, or how the call ends without an effect. */
-type CallCheck = { readonly policyRevision: string } & (
+/** What a check before a call decided: what the call can use, or how it ends without an effect. */
+type Checked<T> = { readonly policyRevision: string } & (
   | { readonly refusal: CallEnd }
-  | {
-      readonly refusal?: undefined;
-      readonly worker: CallingWorker;
-      readonly call: CheckedCall;
-      readonly schemaSnapshotId: string | null;
-      readonly needsApproval: boolean;
-    }
+  | ({ readonly refusal?: undefined } & T)
 );
+/** A call that this Worker may ask for, as far as Core knows without the server. */
+type AdmittedCall = Checked<{ readonly worker: CallingWorker; readonly needsApproval: boolean }>;
+/** A call that can run now. */
+type RunnableCall = Checked<{
+  readonly worker: CallingWorker;
+  readonly needsApproval: boolean;
+  readonly call: CheckedCall;
+  readonly schemaSnapshotId: string | null;
+}>;
 
 /** The method of the protocol that all these calls use. */
 const TOOL_CALL = 'tools/call';
@@ -300,11 +303,13 @@ export function createWorkerTools(
   /**
    * Answers a call that was started before. Its effect never runs a second time: the answer comes
    * from the request that the call raised or joined, or from how the call ended.
+   *
+   * @param answerOf Reads what the arguments of a call that succeeded tell about its result.
    */
   async function repeated(
     worker: CallingWorker,
     { id, ended: end }: Pick<StartedCapabilityCall, 'id' | 'ended'>,
-    { answer }: CheckedCall,
+    answerOf: () => Promise<ToolResult | undefined>,
     signal: AbortSignal
   ): Promise<CallEnd> {
     const { client, target, request } = await connectWorker(dataRoot, worker, signal);
@@ -316,7 +321,8 @@ export function createWorkerTools(
         ? { status: 'denied', code: 'approval_required', result }
         : { status: 'succeeded', code: null, result };
     }
-    if (end?.status === 'succeeded')
+    if (end?.status === 'succeeded') {
+      const answer = await answerOf();
       return answer
         ? { status: 'succeeded', code: null, result: answer }
         : ended(
@@ -324,6 +330,7 @@ export function createWorkerTools(
             'already_ran',
             'This call succeeded before, and it did not run again. Its result was given then and is not kept.'
           );
+    }
     if (end?.status === 'failed' || end?.status === 'denied')
       return ended(
         end.status,
@@ -334,8 +341,8 @@ export function createWorkerTools(
   }
 
   /**
-   * Answers one call of a Tool and records it. Its start is stored before anything happens, and only
-   * the call that stored it has the effect.
+   * Answers one call of a Tool and records it. Its start is stored before a server can be contacted,
+   * also to find the Tool, and only the call that stored it goes on.
    *
    * @param approval The request in which a person approved this exact call, or null. Everything else
    * is still checked, and what these checks decide is stored with the start of the call.
@@ -351,15 +358,28 @@ export function createWorkerTools(
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
     const { agentId } = environment.agent;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
+    let isSending = false;
     const use: ToolUse = {
       signal,
-      authorize,
+      authorize: async (operation) => {
+        const worker = await authorize(operation);
+        if (!isSending) return worker;
+        const conditions = toolConditions(worker, await readPolicy(), server.id)(toolName);
+        if (conditions.includes('prohibit') || (conditions.length > 0 && !approval))
+          throw new OperationError(
+            'tool_unavailable',
+            'The Policy of this Tool changed before the call was sent, so nothing was sent.',
+            409
+          );
+        return worker;
+      },
       approvedBy: approval && {
         kind: 'user',
         id: approval.decidingActorId ?? approval.responsibleUserId,
       },
     };
-    const check = async (): Promise<CallCheck> => {
+    /** Checks what Core knows itself. No tool server is contacted. */
+    const admit = async (): Promise<AdmittedCall> => {
       let policyRevision = 'unknown';
       try {
         const worker = await authorize();
@@ -376,6 +396,17 @@ export function createWorkerTools(
           return { policyRevision, refusal };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
+        return { policyRevision, worker, needsApproval: conditions.length > 0 };
+      } catch (error) {
+        return { policyRevision, refusal: endFor(error) };
+      }
+    };
+    /** Checks everything. A running Turn that uses a server first makes Core read its definitions. */
+    const check = async (): Promise<RunnableCall> => {
+      const admitted = await admit();
+      if (admitted.refusal) return admitted;
+      const { policyRevision, worker, needsApproval } = admitted;
+      try {
         const tool = await server.find(toolName, use);
         if (!tool)
           return {
@@ -387,9 +418,9 @@ export function createWorkerTools(
         return {
           policyRevision,
           worker,
+          needsApproval,
           call: tool.check(worker, input),
           schemaSnapshotId: tool.schemaSnapshotId,
-          needsApproval: conditions.length > 0,
         };
       } catch (error) {
         return { policyRevision, refusal: endFor(error) };
@@ -397,7 +428,7 @@ export function createWorkerTools(
     };
     /** The decision about an approved call, under the identity that its approval gives it. */
     const decisionOf = (
-      { policyRevision, refusal }: CallCheck,
+      { policyRevision, refusal }: Checked<unknown>,
       { requestId, responsibleUserId }: NonNullable<typeof approval>,
       isFirst: boolean
     ): PreparedControlPermissionDecision => ({
@@ -425,7 +456,9 @@ export function createWorkerTools(
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
     });
-    const first = await check();
+    // The decision about an approved call is stored with its start, and finding its Tool contacts nobody.
+    const approved = approval && (await check());
+    const first = approved ?? (await admit());
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -441,14 +474,27 @@ export function createWorkerTools(
         // A name that is no Tool comes from the model, so it does not go into the record.
         capabilityId: `mcp.${server.id}${server.supplies(toolName) ? `.${toolName}` : ''}`,
         serviceRef: server.id,
-        schemaSnapshotId: first.refusal ? null : first.schemaSnapshotId,
+        schemaSnapshotId: approved && !approved.refusal ? approved.schemaSnapshotId : null,
         redactionClass: 'metadata-only',
       },
       ...(approval ? { decision: decisionOf(first, approval, true) } : {}),
     });
     if (!started.inserted)
-      return first.refusal ?? repeated(first.worker, started, first.call, signal);
+      return (
+        first.refusal ??
+        repeated(
+          first.worker,
+          started,
+          async () => {
+            // Only a Tool of OpenKit has such an answer, and finding one contacts nobody.
+            const now = server.needsRunningTurn ? await check() : null;
+            return now && !now.refusal ? now.call.answer : undefined;
+          },
+          signal
+        )
+      );
     let used = false;
+    let schemaSnapshotId: string | null = null;
     const end =
       first.refusal ??
       (await endOf(async () => {
@@ -464,17 +510,19 @@ export function createWorkerTools(
           return now.refusal;
         }
         const { worker, call, needsApproval } = now;
+        schemaSnapshotId = now.schemaSnapshotId;
         if (needsApproval && !approval) {
           const result = await requestApproval(
             worker,
             server,
-            now.schemaSnapshotId,
+            schemaSnapshotId,
             { id, toolName, input },
             signal
           );
           return { status: 'denied', code: 'approval_required', result };
         }
         try {
+          isSending = true;
           const result = await call.run(id);
           used = true;
           return { status: 'succeeded', code: null, result };
@@ -487,6 +535,7 @@ export function createWorkerTools(
       callId: started.id,
       status: end.status,
       errorCode: end.code,
+      ...(schemaSnapshotId ? { schemaSnapshotId } : {}),
       ...(used
         ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
         : {}),

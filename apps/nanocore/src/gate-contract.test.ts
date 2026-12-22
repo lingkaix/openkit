@@ -570,6 +570,9 @@ afterEach(async () => {
 // Block 1: Composed Public Operation Route & Public Owner Observations
 // ---------------------------------------------------------------------------
 
+/** A command that a request asks for. An approval without any effect cannot be granted. */
+const ACCESS_CHANGE = { operation: 'workspace.resource-access-change', target: 'th_1' };
+
 describe('Gate public operation contract on the one off-Main shape', () => {
   it('commits G_1 with T4/T5 parent transitions, request/decision Items, truthful claim, and terminal immutability', async () => {
     const fixture = createPublicGateFixture();
@@ -2088,6 +2091,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         title: 'PRIVATE-APPROVAL-TITLE-SECRET',
         description: 'PRIVATE-APPROVAL-DESCRIPTION-SECRET',
       },
+      governedIntent: ACCESS_CHANGE,
     });
 
     const first = await fixture.postOperation('approval.respond', {
@@ -2290,6 +2294,7 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
             title: `Workload gate ${i}`,
             description: 'Latency workload sample.',
           },
+          governedIntent: ACCESS_CHANGE,
         });
 
         const res = await fixture.postOperation('approval.respond', {
@@ -2842,6 +2847,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       expectedGeneration: fixture.generation,
       expectedTurnRevision: 1,
       approval: { kind: 'permission', title: 'Gate A', description: 'A' },
+      governedIntent: ACCESS_CHANGE,
     });
     const reqId = randomUUID();
     const first = await fixture.postOperation('approval.respond', {
@@ -4269,6 +4275,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
       expectedTurnRevision: 1,
       policyVersionId: 'pol_v1',
       approval: { kind: 'permission', title: 'Policy-bound', description: 'Bound to pol_v1.' },
+      governedIntent: ACCESS_CHANGE,
     });
     // Rotate Policy v1 -> v2: even verified deployment administrator MUST be refused 403!
     fixture.state.policyVersionId = 'pol_v2';
@@ -4358,7 +4365,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
       expectedGeneration: fixture.generation,
       expectedTurnRevision: 1,
       policyVersionId: 'pol_v1',
-      governedIntent: { operation: 'workspace.resource-access-change', target: 'th_1' },
+      governedIntent: ACCESS_CHANGE,
       approval: {
         kind: 'permission',
         title: 'Command intent',
@@ -4399,6 +4406,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
       expectedTurnRevision: 1,
       blocking: true,
       approval: { kind: 'permission', title: 'Blocking A', description: 'Owns waiting turn.' },
+      governedIntent: ACCESS_CHANGE,
     });
     await createGate(fixture.dataRoot, fixture.target, {
       requestId: nonblockingB,

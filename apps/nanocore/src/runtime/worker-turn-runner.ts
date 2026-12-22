@@ -80,11 +80,12 @@ import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
-import { readTeamToolSupply } from './team-tools.js';
+import { type ReadToolGrant, readTeamToolSupply } from './team-tools.js';
+import type { ToolGrants } from './tool-definition-review.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
-import { endTurn, recordTurn } from './work-history-writes.js';
+import { endTurn, startWorkerTurn } from './work-history-writes.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
@@ -237,6 +238,8 @@ interface ActiveWorkerRun {
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
   /** The credentials that this process gave to the Worker. */
   readonly secrets: readonly string[];
+  /** What the Turn may use of its tool servers, from the write that started it. */
+  toolGrants?: ToolGrants | undefined;
   interruptSent: boolean;
   interruptedByStop: boolean;
   armInterruptDeadline?: (() => void) | undefined;
@@ -255,6 +258,7 @@ export interface WorkerTurnRunner {
   /** Copies one file that a running Worker finished, or answers null when it does not exist. */
   readonly captureFile: WorkerToolPorts['captureFile'];
   readonly secretsOf: WorkerToolPorts['secretsOf'];
+  readonly toolGrantOf: ReadToolGrant;
   steer(input: {
     readonly turnId: string;
     readonly input: string;
@@ -2008,7 +2012,14 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
-        await recordTurn(history, turnId, { start: true, requestId: start.requestId });
+        activeRunRecord.toolGrants = (
+          await startWorkerTurn(
+            history,
+            turnId,
+            environmentPackage.supply.mcpServers,
+            start.requestId
+          )
+        ).toolGrants;
         await bindWorkerCheckpointOffMain(dataRoot, {
           workspaceId,
           threadId,
@@ -3022,6 +3033,13 @@ export function createWorkerTurnRunner(deps: {
     beginAutomationTurn,
 
     secretsOf: (turnId) => activeRuns.get(turnId)?.secrets ?? [],
+
+    toolGrantOf({ scope: { turnId, launchId }, snapshotId }, serverId) {
+      const run = activeRuns.get(turnId);
+      return run?.launchId === launchId && run.snapshotId === snapshotId
+        ? (run.toolGrants?.[serverId] ?? null)
+        : null;
+    },
 
     async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
       const run = activeRuns.get(turnId);

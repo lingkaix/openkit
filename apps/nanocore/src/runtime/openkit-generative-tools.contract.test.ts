@@ -204,3 +204,52 @@ it('A-PRT-73: a call that its operation would refuse asks nobody for an approval
   });
   expect((await read('attention.list')).items).toEqual([]);
 });
+
+it('A-PRT-59, A-PRT-63: a person sees the effect of every request that waits, and can grant each', async () => {
+  const { core, worker, owner, task, workspaceId, read } = await runWorker(
+    await restrictTool(seed, 'kernel_apps_create', 'require_approval', SERVER)
+  );
+  const { threadId, turnId } = task;
+  const waiting = new Map<string, string>();
+  const bound = 16;
+  // Together they are far longer than one answer of the dashboard may be without them.
+  const purpose = 'Keep notes. '.repeat(300);
+  for (let index = 0; index < bound; index++) {
+    const title = `App ${index}`;
+    const held = await call(worker, 'kernel_apps_create', { ...NOTES, title, purpose }, index);
+    waiting.set(held.structuredContent.requestId, title);
+  }
+  expect(waiting.size).toBe(bound);
+  expect(await call(worker, 'kernel_apps_create', NOTES, bound)).toMatchObject({ isError: true });
+
+  const shown = async () =>
+    (await read('thread.dashboard', { threadId })).pendingRequests.filter(
+      ({ state }: { state: string }) => state === 'pending'
+    ) as { requestId: string; approvalEffect: { status: string; detail: string } }[];
+  const first = await shown();
+  expect(first.map(({ requestId }) => requestId).sort()).toEqual([...waiting.keys()].sort());
+  for (const { requestId, approvalEffect } of first) {
+    expect(approvalEffect.status).toBe('available');
+    expect(JSON.parse(approvalEffect.detail).arguments).toMatchObject({
+      title: waiting.get(requestId),
+      purpose,
+    });
+  }
+
+  const respond = async (approvalRequestId: string, decision: string) => {
+    const requestId = randomUUID();
+    const input = { workspaceId, threadId, turnId, approvalRequestId, requestId, decision };
+    ok(await core.call('approval.respond', input, owner.session, requestId));
+  };
+  const ids = [...waiting.keys()];
+  // The oldest, and one in the middle. Neither needs a decision about another request first.
+  await respond(ids[0]!, 'granted');
+  await respond(ids[8]!, 'granted');
+  const titles = (await read('kernel.apps.list')).items.map(
+    ({ title }: { title: string }) => title
+  );
+  expect(titles.sort()).toEqual(['App 0', 'App 8']);
+  // Requests that were decided take no place from those that still wait.
+  for (const id of ids.slice(9)) await respond(id, 'denied');
+  expect((await shown()).map(({ requestId }) => requestId).sort()).toEqual(ids.slice(1, 8).sort());
+});

@@ -10,7 +10,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
-import { type GateRecord, rowToGateRecord } from './gate.js';
+import { type GateRecord, OPEN_REQUESTS_PER_THREAD, rowToGateRecord } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import {
   authorizeHistoryCaller,
@@ -35,8 +35,8 @@ import {
   typesOf,
 } from './thread-timeline-windows.js';
 
-/** Most requests and Artifacts that one dashboard shows. */
-const LIMITS = { requests: 8, artifacts: 8, planBytes: 4608 } as const;
+/** Most settled requests and Artifacts that one dashboard shows. */
+const LIMITS = { settledRequests: 8, artifacts: 8, planBytes: 4608 } as const;
 
 interface DashboardRequest extends HistoryRequest {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
@@ -64,7 +64,7 @@ export interface StoredDashboard {
   readonly latestPlan: TimelineItem | null;
   /** Outputs that the Thread named last, newest first. */
   readonly artifacts: readonly { readonly artifactId: string; readonly version: number }[];
-  /** Open requests that this person may answer, and those of the current run. */
+  /** Every open request that this person may answer, and the newest settled ones of the current run. */
   readonly requests: readonly GateRecord[];
 }
 
@@ -204,24 +204,32 @@ function readNewestOutputs(reader: TimelineReader) {
   return [...outputs].map(([artifactId, version]) => ({ artifactId, version }));
 }
 
+/**
+ * Every request that waits and that this person may decide, and after them the newest settled ones of
+ * the current run. Nobody can grant what they cannot see, so no other limit takes a waiting one away.
+ */
 function readRequests(
   { tx, owner, threadId }: TimelineReader,
   caller: StorageCaller,
   turnId: string | null
 ): GateRecord[] {
   if (caller.kind !== 'user') return [];
-  return tx
-    .all<StoredGateRow>(
-      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-       WHERE workspace_id = ? AND thread_id = ? AND (responsible_user_id = ? OR ?)
-         AND (state = 'pending' OR raising_turn_id = ?)
-       ORDER BY state = 'pending' DESC, created_at DESC, request_id LIMIT ?`,
-      owner.workspaceId,
-      threadId,
-      caller.userId,
-      caller.isDeploymentAdministrator ? 1 : 0,
-      turnId,
-      LIMITS.requests
-    )
-    .map(rowToGateRecord);
+  const read = (which: string, limit: number, ...values: readonly (string | null)[]) =>
+    tx
+      .all<StoredGateRow>(
+        `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+         WHERE workspace_id = ? AND thread_id = ? AND (responsible_user_id = ? OR ?) AND ${which}
+         ORDER BY created_at DESC, request_id LIMIT ?`,
+        owner.workspaceId,
+        threadId,
+        caller.userId,
+        caller.isDeploymentAdministrator ? 1 : 0,
+        ...values,
+        limit
+      )
+      .map(rowToGateRecord);
+  return [
+    ...read(`state = 'pending'`, OPEN_REQUESTS_PER_THREAD),
+    ...read(`state <> 'pending' AND raising_turn_id = ?`, LIMITS.settledRequests, turnId),
+  ];
 }

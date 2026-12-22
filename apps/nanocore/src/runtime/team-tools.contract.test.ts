@@ -34,6 +34,7 @@ const SECRET = `fixture-secret-${randomUUID()}`;
 const received: string[] = [];
 
 let upstream: McpHttpStub;
+let listFails = false;
 let provider: ModelProvider;
 let seed: WorkerSeed;
 
@@ -43,6 +44,9 @@ beforeAll(async () => {
     toolNames: ['echo', 'erase'],
     onCall: (message) => received.push(message),
     callFaults: true,
+    beforeList: async () => {
+      if (listFails) throw new Error('Injected list failure.');
+    },
   });
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
@@ -445,7 +449,7 @@ it('holds a Tool whose definition changed until an administrator accepts exactly
   expect(received).toEqual(['hello']);
 });
 
-it('keeps an accepted definition from a Turn that only listed the servers, or did nothing yet', async () => {
+it('A-POL-118: keeps an accepted definition from a Turn that only listed the servers, or did nothing yet', async () => {
   const { core, host, task, worker, start } = await running();
   const admin = seed.team.administrator.session;
   const finish = async (last: typeof task, ending: WorkerTurn) => {
@@ -479,6 +483,25 @@ it('keeps an accepted definition from a Turn that only listed the servers, or di
     await finish(next.task, next.worker);
   }
   expect(received).toEqual([]);
+});
+
+it('A-FLT-60: a call is recorded before Core contacts the server to find its Tool', async () => {
+  const { worker, calls } = await running();
+  received.length = 0;
+  listFails = true;
+  const failed = await call(worker, 'hello', 5);
+  expect(failed).toMatchObject({ isError: true });
+  const { code } = failed.structuredContent;
+  listFails = false;
+  // The server works again, and the repeat still gets the end of the call that it repeats.
+  expect(await call(worker, 'hello', 5)).toMatchObject({
+    isError: true,
+    structuredContent: { code },
+  });
+  expect(received).toEqual([]);
+  expect((await calls()).statusOf).toMatchObject({ [idOf(worker, 5, 'hello')]: 'failed' });
+  expect(await call(worker, 'hello', 6)).not.toHaveProperty('isError');
+  expect(received).toEqual(['hello']);
 });
 
 it('shows a long change whole to the administrator who may accept it', async () => {

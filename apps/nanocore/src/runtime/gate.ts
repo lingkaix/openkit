@@ -1437,7 +1437,7 @@ export function gateCreationEffects(
 }
 
 /** How many requests of one Thread may wait for a person at the same time (`A-PRT-63`). */
-const OPEN_REQUESTS_PER_THREAD = 16;
+export const OPEN_REQUESTS_PER_THREAD = 16;
 
 /**
  * Raises a request in the transaction of its cause: the Gate, its Item and, when it blocks, the Turn

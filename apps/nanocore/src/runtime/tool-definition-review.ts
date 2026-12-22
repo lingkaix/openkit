@@ -1,6 +1,8 @@
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import {
   approveMcpDefinitionInTx,
+  canonicalMcpToolSchemas,
   type McpToolDefinitionAdmission,
   readMcpToolDefinitionAdmissionInTx,
   readRetainedMcpSchemaInTx,
@@ -26,7 +28,7 @@ const definitionReview = z.strictObject({
   catalogDigest: z.string().min(1),
   schemaSnapshotId: z.string().min(1),
   schemaDigest: digest,
-  /** What an administrator accepted before, or null. A Turn that runs keeps to it. */
+  /** What was accepted before, or null when nothing was. The person decides about this difference. */
   acceptedDigest: digest.nullable(),
 });
 export type DefinitionReview = z.output<typeof definitionReview>;
@@ -45,49 +47,81 @@ export const definitionReviewOf = (
     ? readDefinitionReview(JSON.parse(gate.governed_intent_json))
     : null;
 
-/** The definitions that a server gave last, and what was accepted, now and when a Turn started. */
-export interface TurnToolDefinitions extends McpToolDefinitionAdmission {
-  readonly acceptedAtStart: McpToolDefinitionAdmission['tools'] | null;
+/** What one Turn may use of a tool server at most. It is fixed in the write that starts the Turn. */
+export interface ToolServerGrant {
+  /** Whether Core had read definitions of this server before the Turn started. */
+  readonly wasObserved: boolean;
+  /** The digest of each supplied definition that was accepted then, by the name of its Tool. */
+  readonly tools: Readonly<Record<string, string>>;
 }
+export type ToolGrants = Readonly<Record<string, ToolServerGrant>>;
 
-/**
- * Reads the definitions of a server for one Turn. The first grant after the Turn started names what
- * was accepted until then.
- */
-export function readTurnToolDefinitions(
+type Tools = McpToolDefinitionAdmission['tools'];
+
+/** Names one definition by its name, its description and its complete input schema. */
+export const toolDefinitionDigest = (tool: Tools[number]) =>
+  sha256CanonicalJson(canonicalMcpToolSchemas([tool]));
+
+/** Reads what a Turn that starts in this transaction gets of the servers of its package. */
+export const readToolGrants = (
   tx: StorageReadTx,
   workspaceId: string,
-  serverId: string,
-  startedAt: string
-): TurnToolDefinitions | null {
+  servers: readonly { readonly id: string; readonly allowedTools: readonly string[] }[]
+): ToolGrants =>
+  Object.fromEntries(
+    servers.map(({ id, allowedTools }) => {
+      const latest = readMcpToolDefinitionAdmissionInTx(tx, workspaceId, id);
+      const accepted = (latest?.approvedTools ?? []).filter(({ name }) =>
+        allowedTools.includes(name)
+      );
+      return [
+        id,
+        {
+          wasObserved: latest !== null,
+          tools: Object.fromEntries(
+            accepted.map((tool) => [tool.name, toolDefinitionDigest(tool)])
+          ),
+        },
+      ];
+    })
+  );
+
+/** The definitions that a server gave last, what is accepted now, and what was accepted first. */
+export interface ServerToolDefinitions extends McpToolDefinitionAdmission {
+  /** The first definitions of a server count as accepted. A review names what it replaced. */
+  readonly firstTools: Tools | null;
+}
+
+export function readServerToolDefinitions(
+  tx: StorageReadTx,
+  workspaceId: string,
+  serverId: string
+): ServerToolDefinitions | null {
   const latest = readMcpToolDefinitionAdmissionInTx(tx, workspaceId, serverId);
   if (!latest) return null;
-  const replaced = tx
-    .all<StoredGateRow>(
-      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-       WHERE workspace_id = ? AND decided_at >= ? AND resolution = 'granted' AND server_id IS NULL
-         AND json_extract(governed_intent_json, '$.operation') = ?
-       ORDER BY decided_at, request_id`,
-      workspaceId,
-      startedAt,
-      DEFINITION_REVIEW
-    )
-    .map(definitionReviewOf)
-    .find((review) => review?.catalogEntryId === serverId);
-  if (!replaced) return { ...latest, acceptedAtStart: latest.approvedTools };
-  const { acceptedDigest } = replaced;
-  return {
-    ...latest,
-    acceptedAtStart:
-      acceptedDigest === null
-        ? null
-        : (readRetainedMcpSchemaInTx(
-            tx,
-            workspaceId,
-            serverId,
-            definitionSnapshotId(serverId, acceptedDigest)
-          )?.tools ?? null),
-  };
+  const replaced = tx.get<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE workspace_id = ? AND resolution = 'granted' AND server_id IS NULL
+       AND json_extract(governed_intent_json, '$.operation') = ?
+       AND json_extract(governed_intent_json, '$.catalogEntryId') = ?
+     ORDER BY rowid LIMIT 1`,
+    workspaceId,
+    DEFINITION_REVIEW,
+    serverId
+  );
+  const review = replaced && definitionReviewOf(replaced);
+  if (!review) return { ...latest, firstTools: latest.approvedTools };
+  const { acceptedDigest } = review;
+  const first =
+    acceptedDigest === null
+      ? null
+      : readRetainedMcpSchemaInTx(
+          tx,
+          workspaceId,
+          serverId,
+          definitionSnapshotId(serverId, acceptedDigest)
+        );
+  return { ...latest, firstTools: first?.tools ?? null };
 }
 
 /** The id under which the definitions of a server are kept. */
@@ -98,11 +132,12 @@ export const definitionSnapshotId = (serverId: string, contentDigest: string) =>
 export function acceptReviewedDefinition(tx: StorageWriteTx, gate: StoredGateRow): void {
   const review = definitionReviewOf(gate);
   if (!review) return;
-  const { catalogEntryId, schemaSnapshotId, schemaDigest } = review;
+  const { catalogEntryId, schemaSnapshotId, schemaDigest, acceptedDigest } = review;
   approveMcpDefinitionInTx(tx, {
     workspaceId: gate.workspace_id,
     catalogEntryId,
     schemaSnapshotId,
     schemaDigest,
+    replacedDigest: acceptedDigest,
   });
 }

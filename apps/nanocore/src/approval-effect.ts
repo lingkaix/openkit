@@ -14,22 +14,15 @@ const DETAIL_BYTES = 524_288;
 const unavailable = (reason: string): ApprovalEffectPreview => ({ status: 'unavailable', reason });
 
 /**
- * Operations whose request does not hold everything that an approval does. Their owner shows the
- * rest; the captured intent alone would mislead the person who decides.
+ * Operations whose request only refers to what an approval does. The captured intent alone would
+ * mislead the person who decides, so such a request can only be denied.
  */
-const SHOWN_BY_OWNER: Readonly<Record<string, string>> = {
+const ONLY_REFERS: Readonly<Record<string, string>> = {
   'channel.publish': 'The exact publication body is not available here.',
-  'memory.forget': 'The Memory that would be forgotten is not available here.',
 };
 
-/**
- * Refuses a grant whose exact effect nobody can see. A denial needs no effect, and a request that
- * holds neither a call nor a command has none beyond its own text.
- */
+/** Refuses a grant whose complete effect cannot be shown. A denial needs no effect. */
 export async function requireExactEffect(dataRoot: string, gate: GateRecord): Promise<void> {
-  if (!gate.serverId && !gate.governedIntent) return;
-  const operation = gate.serverId ? undefined : gate.governedIntent?.operation;
-  if (typeof operation === 'string' && Object.hasOwn(SHOWN_BY_OWNER, operation)) return;
   const effect = await approvalEffect(dataRoot, gate);
   if (effect.status === 'unavailable')
     throw new OperationError('approval_preview_unavailable', effect.reason, 409);
@@ -44,7 +37,7 @@ type Tools = McpToolDefinitionAdmission['tools'];
 async function reviewedTools(
   dataRoot: string,
   { workspaceId, state }: GateRecord,
-  { catalogEntryId, schemaSnapshotId }: DefinitionReview
+  { catalogEntryId, schemaSnapshotId, acceptedDigest }: DefinitionReview
 ) {
   if (state !== 'pending') {
     const stored = (await readMcpToolSchemaSnapshotOffMain(dataRoot, {
@@ -57,7 +50,10 @@ async function reviewedTools(
   }
   const definitions = await readToolDefinitions(dataRoot, workspaceId, catalogEntryId);
   if (definitions?.schemaSnapshotId !== schemaSnapshotId) return null;
-  const { tools, approvedTools } = definitions;
+  const { tools, approvedTools, approvedSchemaDigest } = definitions;
+  // Without the accepted definitions, a changed Tool would look like a new one.
+  if (approvedSchemaDigest !== acceptedDigest || (acceptedDigest !== null && !approvedTools))
+    return null;
   const named = (from: Tools | null, name: string) => from?.find((tool) => tool.name === name);
   const names = new Set([...(approvedTools ?? []), ...tools].map(({ name }) => name));
   const changes = [...names].sort().map((name) => ({
@@ -81,7 +77,7 @@ export async function approvalEffect(
 ): Promise<ApprovalEffectPreview> {
   const { governedIntent, serverId, toolName, argumentsDigest, canonicalArgumentsJson } = gate;
   const operation = governedIntent?.operation;
-  const elsewhere = typeof operation === 'string' ? SHOWN_BY_OWNER[operation] : undefined;
+  const elsewhere = typeof operation === 'string' ? ONLY_REFERS[operation] : undefined;
   if (elsewhere) return unavailable(elsewhere);
   const review = serverId ? null : readDefinitionReview(governedIntent);
   const reviewed = review && (await reviewedTools(dataRoot, gate, review));

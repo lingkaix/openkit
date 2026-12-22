@@ -435,6 +435,8 @@ const CallFinishInputSchema = ScopeTargetSchema.extend({
   upstreamHttpStatus: z.number().int().optional(),
   refusedResultBytes: z.number().int().nonnegative().optional(),
   deliveredKnowledgeAnswer: z.string().optional(),
+  /** The definitions that the call used, when they were read after its start. */
+  schemaSnapshotId: z.string().min(1).optional(),
   auditLineage: AuditLineageSchema.optional(),
   clearItem: z.boolean().optional(),
   usage: z
@@ -603,6 +605,11 @@ const McpSchemaApproveInputSchema = z
     catalogEntryId: z.string().min(1),
     schemaSnapshotId: z.string().min(1),
     schemaDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    /** What was accepted when the person was asked. The decision is about exactly this change. */
+    replacedDigest: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable(),
   })
   .strict();
 
@@ -2429,6 +2436,7 @@ export function approveMcpDefinitionInTx(
     !admission ||
     admission.schemaSnapshotId !== input.schemaSnapshotId ||
     admission.contentDigest !== input.schemaDigest ||
+    admission.approvedSchemaDigest !== input.replacedDigest ||
     admission.approvedSchemaDigest === admission.contentDigest
   ) {
     refuse('approval_preview_unavailable', 'mcp-definition-candidate');
@@ -2796,6 +2804,8 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       ) {
         refuse('capability_call_not_found', 'finish-call-missing');
       }
+      if (payload.schemaSnapshotId !== undefined)
+        stampCapabilityCallSchemaSnapshotInTx(ctx.tx, payload.callId, payload.schemaSnapshotId);
       const usageIds = payload.usage
         ? recordUsageInTx(ctx.tx, payload.scope, workspaceId, {
             call: payload.usage.call as StartedCapabilityCall<
@@ -3718,6 +3728,7 @@ export async function finishCapabilityCallOffMain(
     readonly upstreamHttpStatus?: number | undefined;
     readonly refusedResultBytes?: number | undefined;
     readonly deliveredKnowledgeAnswer?: string | undefined;
+    readonly schemaSnapshotId?: string | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly clearItem?: boolean | undefined;
     readonly usage?: {
@@ -3748,6 +3759,7 @@ export async function finishCapabilityCallOffMain(
       ...(input.deliveredKnowledgeAnswer !== undefined
         ? { deliveredKnowledgeAnswer: input.deliveredKnowledgeAnswer }
         : {}),
+      ...(input.schemaSnapshotId !== undefined ? { schemaSnapshotId: input.schemaSnapshotId } : {}),
       ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
       ...(input.clearItem !== undefined ? { clearItem: input.clearItem } : {}),
       ...(input.usage !== undefined

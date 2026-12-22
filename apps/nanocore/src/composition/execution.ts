@@ -606,7 +606,7 @@ export function createExecutionModule(
     readWorkerAdmission,
     captureFile: turnRunner.captureFile,
     secretsOf: turnRunner.secretsOf,
-    teamServer: createTeamToolServers(services, gateway.workerMcpGateway),
+    teamServer: createTeamToolServers(services, gateway.workerMcpGateway, turnRunner.toolGrantOf),
   });
 
   const resolveAutomationSelection = async (

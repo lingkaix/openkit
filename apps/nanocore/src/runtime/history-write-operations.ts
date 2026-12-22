@@ -10,7 +10,7 @@ import {
   ThreadSchema,
   TurnSchema,
 } from '@openkit/protocol';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { recordOccurrenceAcceptanceInTx } from '../storage/automation-storage-ops.js';
@@ -68,6 +68,7 @@ import {
   updateThread,
   updateTurnFacts,
 } from './history-turns.js';
+import { readToolGrants, type ToolGrants } from './tool-definition-review.js';
 import { WorkerTranscriptCheckSchema } from './worker-transcript-evidence.js';
 
 /** A History write also names its cause and the directory that holds the owner's large bodies. */
@@ -166,6 +167,21 @@ interface CreateTurnInput extends HistoryWriteRequest {
   readonly preview: string;
   readonly start: boolean;
   readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
+}
+
+const SUPPLIED_SERVERS = z.array(
+  z.strictObject({ id: z.string().min(1), allowedTools: z.array(z.string().min(1)) })
+);
+
+interface StartWorkerTurnInput extends HistoryWriteRequest {
+  readonly turnId: string;
+  readonly servers: z.output<typeof SUPPLIED_SERVERS>;
+}
+
+/** A Worker Turn that runs now, with the most that it may use of its tool servers. */
+export interface StartedWorkerTurn {
+  readonly turn: TurnMetadata;
+  readonly toolGrants: ToolGrants;
 }
 
 interface CreateAutomationTurnInput extends HistoryWriteRequest {
@@ -595,6 +611,49 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       updateTurnFacts(writer, turn.id, input.facts);
       if (input.start) startTurn(writer, turn.id);
       putItems(writer, turn.id, input.items);
+    },
+  },
+  /**
+   * Starts the queued Turn of a Worker. The same write reads which Tools of its tool servers are
+   * accepted, so what an administrator accepts later reaches only a Turn that starts after it.
+   */
+  turnStartWorker: {
+    ...shared,
+    op: 'history.turn.start-worker',
+    lifecycleObjects: ['Turn', 'Agent'],
+    effects: (ctx: StorageReadContext, input: StartWorkerTurnInput): LifecycleEffect[] => {
+      const turn = readTurnRow(ctx.tx, input.owner, input.turnId);
+      if (!turn) return [];
+      return [
+        { object: 'Turn', subjectKey: { id: input.turnId }, endsIn: ['Running'] },
+        ...(turn.stored.agentScope ? [] : claimEffects(ctx.tx, turn.turn, ctx.generation)),
+      ];
+    },
+    validateInput: (payload: unknown): StartWorkerTurnInput => ({
+      ...parseWriteRequest(payload, ['turnId', 'servers']),
+      turnId: text(payload, 'turnId'),
+      servers: parsed('servers', () =>
+        SUPPLIED_SERVERS.parse((payload as { servers?: unknown }).servers)
+      ),
+    }),
+    authorize: (_ctx: unknown, input: StartWorkerTurnInput) => authorizeCore(input),
+    validateOutput: (value: unknown) => value as StartedWorkerTurn,
+    answer: {
+      requested: turnAnswer.requested,
+      key: ({ turn }: StartedWorkerTurn) => turn.id,
+      project: (tx: StorageReadTx, input: StartWorkerTurnInput): StartedWorkerTurn => ({
+        turn: storedTurn(tx, input, input.turnId),
+        toolGrants:
+          input.owner.kind === 'workspace'
+            ? readToolGrants(tx, input.owner.workspaceId, input.servers)
+            : {},
+      }),
+    },
+    handler: (ctx: StorageWriteContext, input: StartWorkerTurnInput): void => {
+      const { turn, state } = requireVisibleTurn(ctx, input, input.turnId);
+      // A second start would read what was accepted since the first one.
+      if (state !== 'Queued') refuseHistoryConflict('turn-not-queued');
+      startTurn(writerOf(ctx, input), turn.id);
     },
   },
   turnCancel: {

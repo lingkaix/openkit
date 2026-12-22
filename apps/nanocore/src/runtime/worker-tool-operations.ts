@@ -50,8 +50,8 @@ import {
   DEFINITION_REVIEW,
   type DefinitionReview,
   definitionReviewOf,
-  readTurnToolDefinitions,
-  type TurnToolDefinitions,
+  readServerToolDefinitions,
+  type ServerToolDefinitions,
 } from './tool-definition-review.js';
 
 /*
@@ -131,7 +131,6 @@ const DefinitionsInput = z.strictObject({
   threadId: ThreadIdSchema,
   caller: artifactRequestShape.caller,
   serverId: z.string().min(1),
-  startedAt: z.iso.datetime(),
 });
 type Approval = z.output<typeof ApprovalInput>;
 type Review = z.output<typeof ReviewInput>;
@@ -401,17 +400,17 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
       return request && { requestId: request.request_id, kind: request.kind };
     },
   },
-  /** The definitions of a server, as a Turn that started then may use them. */
+  /** The definitions of a server, with what is accepted now and what was accepted first. */
   toolDefinitions: {
     ...shared,
     kind: 'read',
     op: 'history.worker-tool.definitions',
     validateInput: (payload: unknown) => parseArtifactInput(DefinitionsInput, payload),
-    validateOutput: (value: unknown) => value as TurnToolDefinitions | null,
+    validateOutput: (value: unknown) => value as ServerToolDefinitions | null,
     handler: (
       { tx }: StorageReadContext,
-      { workspaceId, serverId, startedAt }: z.output<typeof DefinitionsInput>
-    ) => readTurnToolDefinitions(tx, workspaceId, serverId, startedAt),
+      { workspaceId, serverId }: z.output<typeof DefinitionsInput>
+    ) => readServerToolDefinitions(tx, workspaceId, serverId),
   },
   /** Asks a person to approve one exact call of a Tool. Nothing of the call happens before. */
   requestApproval: {

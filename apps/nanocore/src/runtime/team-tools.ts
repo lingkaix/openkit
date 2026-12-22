@@ -1,7 +1,7 @@
 import type { AgentEnvironmentPackage, ResolvedWorkspaceMcpServer } from '@openkit/config-schema';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
-import { allocateEntityId, canonicalJsonText, deriveEntityId } from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import {
@@ -23,7 +23,9 @@ import { openToolCredentials, type ToolServerOperation } from './team-tool-crede
 import {
   definitionSnapshotId,
   readDefinitionReview,
-  type TurnToolDefinitions,
+  type ServerToolDefinitions,
+  type ToolServerGrant,
+  toolDefinitionDigest,
 } from './tool-definition-review.js';
 import {
   type WorkerMcpGateway,
@@ -36,11 +38,19 @@ import type { ToolDescription, ToolServer, ToolUse } from './worker-tool-server.
 /*
  * The tool servers that a team registered, for the Workers of the Agents that name them.
  *
- * The package of a Turn fixes which servers and Tools it has. The definitions of a server are read
- * when the Turn uses it first, and they stay the same until the Turn ends. A definition that changed
- * since an administrator last accepted it is not offered, and neither is one that the server no longer
- * has. Core makes every connection itself, so no address and no credential reaches a Worker.
+ * The package of a Turn fixes which servers and Tools it has, and the write that starts the Turn fixes
+ * which of their definitions were accepted. Everything after that only narrows it, in one place
+ * (`usable`), whichever way the Worker comes: a definition that changed, that is not accepted any more
+ * or that the server no longer has is not offered. The definitions are read when the Turn uses the
+ * server first, and they stay the same until it ends. Core makes every connection itself, so no
+ * address and no credential reaches a Worker.
  */
+
+/** Reads what a running Turn may use of a server at most, or null when this Core did not start it. */
+export type ReadToolGrant = (
+  environment: AgentEnvironmentPackage,
+  serverId: string
+) => ToolServerGrant | null;
 
 type SuppliedServer = AgentEnvironmentPackage['supply']['mcpServers'][number];
 type Snapshot = Pick<McpToolDefinitionAdmission, 'schemaSnapshotId' | 'tools'>;
@@ -123,7 +133,8 @@ export async function requireCurrentDefinitionReview(
 /** Opens the tool servers of the team for the package of one Worker. */
 export function createTeamToolServers(
   { dataRoot, runtimeConfig, vault }: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>,
-  gateway: Pick<WorkerMcpGateway, 'listTools' | 'callTool' | 'getServerHealth'>
+  gateway: Pick<WorkerMcpGateway, 'listTools' | 'callTool' | 'getServerHealth'>,
+  grantOf: ReadToolGrant
 ): (environment: AgentEnvironmentPackage, supplied: SuppliedServer) => ToolServer {
   return (environment, supplied) => {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
@@ -166,7 +177,8 @@ export function createTeamToolServers(
       operation: ToolServerOperation,
       callId: string,
       use: ToolUse,
-      act: (connection: WorkerMcpGatewayServerInput) => Promise<T>
+      act: (connection: WorkerMcpGatewayServerInput) => Promise<T>,
+      recheck: () => Promise<void> = async () => {}
     ): Promise<T> {
       const server = await requireCurrent(use);
       const needs = server.credentialBindings.length > 0 ? 'vault.use' : 'tool.use';
@@ -183,6 +195,7 @@ export function createTeamToolServers(
         await use.authorize();
         if (needs === 'vault.use') await use.authorize(needs);
         await requireCurrent(use);
+        await recheck();
         await credentials.check();
       };
       // The first request of a new connection carries the credentials already.
@@ -319,43 +332,60 @@ export function createTeamToolServers(
       }
     }
 
-    /** What this server has, and what was accepted when this Turn started. */
-    const readDefinitions = async ({ signal }: ToolUse): Promise<TurnToolDefinitions | null> =>
+    /** What this server has now, what is accepted now, and what was accepted first. */
+    const readDefinitions = async ({ signal }: ToolUse): Promise<ServerToolDefinitions | null> =>
       getCoreStorageClient(dataRoot).read(
         await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
         workerToolOperations.ops.toolDefinitions,
-        { workspaceId, threadId, caller: CORE_CALLER, serverId, startedAt: environment.createdAt },
+        { workspaceId, threadId, caller: CORE_CALLER, serverId },
         { signal }
       );
 
     /**
-     * The Tools of these definitions that the server still has, as an administrator accepted them. What
-     * was accepted after the Turn started reaches only the next one, and a call that a person approved.
+     * What the start of this Turn allows. A server that nobody had used by then gets its first
+     * definitions, which count as accepted: storage proves that no review came before them.
+     */
+    const allowedByStart = ({ firstTools }: ServerToolDefinitions) => {
+      const grant = grantOf(environment, serverId);
+      if (!grant)
+        throw new OperationError(
+          'mcp-server-unavailable',
+          'It is not known which Tools this Turn was given.',
+          409
+        );
+      return (tool: Snapshot['tools'][number]) => {
+        const first = firstTools?.find(({ name }) => name === tool.name);
+        const digest = grant.wasObserved
+          ? grant.tools[tool.name]
+          : first && toolDefinitionDigest(first);
+        return digest === toolDefinitionDigest(tool);
+      };
+    };
+
+    /**
+     * The Tools of these definitions that this Turn can use now. An approved call that runs later has
+     * the definition that its Worker saw, so only what is accepted now can still take it away.
      */
     const usable = (
-      { tools }: Pick<Snapshot, 'tools'>,
-      latest: TurnToolDefinitions,
+      { schemaSnapshotId, tools }: Snapshot,
+      latest: ServerToolDefinitions,
       { approvedBy }: ToolUse
     ): Snapshot['tools'] => {
-      const named = (from: Snapshot['tools'] | null, name: string) =>
-        from?.find((tool) => tool.name === name);
-      return tools.filter((tool) => {
-        const isAcceptedIn = (from: Snapshot['tools'] | null) => {
-          const accepted = named(from, tool.name);
-          return (
-            accepted !== undefined &&
-            isEqual(canonicalMcpToolSchemas([accepted]), canonicalMcpToolSchemas([tool]))
-          );
-        };
-        const current = named(latest.tools, tool.name);
-        return (
+      if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== schemaSnapshotId)
+        throw drifted();
+      const isAllowed = approvedBy ? () => true : allowedByStart(latest);
+      const isIn = (from: Snapshot['tools'] | null, tool: Snapshot['tools'][number]) =>
+        from?.some(
+          (other) =>
+            other.name === tool.name && toolDefinitionDigest(other) === toolDefinitionDigest(tool)
+        ) ?? false;
+      return tools.filter(
+        (tool) =>
           supplied.allowedTools.includes(tool.name) &&
-          isAcceptedIn(latest.approvedTools) &&
-          (approvedBy !== null || isAcceptedIn(latest.acceptedAtStart)) &&
-          current !== undefined &&
-          isEqual(current.inputSchema, tool.inputSchema)
-        );
-      });
+          isAllowed(tool) &&
+          isIn(latest.approvedTools, tool) &&
+          isIn(latest.tools, tool)
+      );
     };
 
     /** The Tools that this Turn can use. Its first use of the server reads them. */
@@ -370,8 +400,6 @@ export function createTeamToolServers(
       const latest = await readDefinitions(use);
       if (!bound || !latest) return { schemaSnapshotId: '', tools: [] };
       if (observation) await requestReview(observation, use);
-      if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== bound.schemaSnapshotId)
-        throw drifted();
       return { schemaSnapshotId: bound.schemaSnapshotId, tools: usable(bound, latest, use) };
     }
 
@@ -414,8 +442,21 @@ export function createTeamToolServers(
             const arguments_ = requireArguments(tool.inputSchema, input);
             return {
               run: (callId) =>
-                contact('mcp.call-tool', callId, use, (connection) =>
-                  gateway.callTool({ ...connection, toolName, arguments: arguments_ })
+                contact(
+                  'mcp.call-tool',
+                  callId,
+                  use,
+                  (connection) =>
+                    gateway.callTool({ ...connection, toolName, arguments: arguments_ }),
+                  async () => {
+                    const now = (await offered(use)).tools.find(({ name }) => name === toolName);
+                    if (!now || toolDefinitionDigest(now) !== toolDefinitionDigest(tool))
+                      throw new OperationError(
+                        'tool_unavailable',
+                        'This Tool changed before the call was sent, so nothing was sent.',
+                        409
+                      );
+                  }
                 ),
             };
           },
@@ -424,9 +465,6 @@ export function createTeamToolServers(
     };
   };
 }
-
-const isEqual = (left: unknown, right: unknown) =>
-  canonicalJsonText(left) === canonicalJsonText(right);
 
 const codeOf = (error: unknown) =>
   error instanceof WorkerMcpGatewayCallError ? error.code : 'mcp-server-unavailable';
