@@ -13,6 +13,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import {
   evaluateOwnedUserOperation,
   evaluateProductAuthorization,
@@ -25,16 +26,14 @@ import {
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
 } from '../config/runtime-config-files.js';
-import { readCurrentMcpToolSchemaSnapshot } from '../runtime/mcp-tool-schema-snapshots.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
   OPENKIT_GENERATIVE_TOOLS,
 } from '../runtime/openkit-generative-supply.js';
 import { OPENKIT_WORK_MCP_ID, OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
-  listServerPermissionDecisions,
+  listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,
   type StoredPermissionDecisionRecord,
@@ -109,16 +108,19 @@ function preservesRestriction(
   );
 }
 
-/** Native preparation preserves unrelated server configuration and stamps the real author. */
-export function preparePolicyConfiguration(input: {
+/** Native preparation preserves unrelated server configuration and stamps the real author off Main. */
+export async function preparePolicyConfiguration(input: {
   readonly request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>;
   readonly actor: Actor;
-  readonly coreDb: CoreDb;
+  readonly coreDb: AuthorityDataRoot;
   readonly files: Pick<RuntimeConfigFileService, 'readFile' | 'validate'>;
   readonly candidate?: z.infer<typeof PolicyWriteProposalV1Schema>;
   readonly loadedPolicy: unknown;
   readonly store?: unknown;
-  readonly repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
+  readonly readMcpToolNames?: (
+    workspaceId: string,
+    serverId: string
+  ) => Promise<readonly { readonly name: string }[] | undefined>;
   readonly shadowEvidenceByWorkspace?: Readonly<Record<string, PolicyShadowEvidence>> | undefined;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
@@ -144,7 +146,12 @@ export function preparePolicyConfiguration(input: {
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
   // A working default is reviewed in the first human's exact candidate, never written at boot.
   // A prior native human policy-write admission also prevents backfill after explicit removal.
-  const reviewed = listServerPermissionDecisions(input.coreDb, { kind: 'policy-write' }).length > 0;
+  const reviewed =
+    (
+      await listServerPermissionDecisionsOffMain(input.coreDb.dataRoot, CORE_CALLER, {
+        kind: 'policy-write',
+      })
+    ).length > 0;
   if (
     !reviewed &&
     !proposed.statements.some(
@@ -353,12 +360,7 @@ export function preparePolicyConfiguration(input: {
           ? OPENKIT_WORK_TOOLS
           : resource.serverId === OPENKIT_GENERATIVE_MCP_ID
             ? OPENKIT_GENERATIVE_TOOLS
-            : readCurrentMcpToolSchemaSnapshot({
-                catalogEntryId: resource.serverId,
-                pinnedSchemaSnapshotId: null,
-                workspaceDb: input.repositoryWorkspaceDb(resource.workspaceId),
-                workspaceId: resource.workspaceId,
-              })?.tools;
+            : await input.readMcpToolNames?.(resource.workspaceId, resource.serverId);
       if (!tools?.some((tool) => tool.name === resource.toolName)) {
         if (statement.effect !== 'prohibit' && statement.effect !== 'require_approval')
           throw new RuntimeConfigFileServiceError(
@@ -453,14 +455,9 @@ export function preparePolicyConfiguration(input: {
         409
       );
     const workspaceId = anchor.owner.workspaceId;
-    const shadowEvidence = input.shadowEvidenceByWorkspace?.[workspaceId];
-    if (!shadowEvidence) {
-      throw new RuntimeConfigFileServiceError(
-        'policy_shadow_evidence_unavailable',
-        'Agent activation requires off-Main shadow evidence.',
-        503
-      );
-    }
+    const shadowEvidence =
+      input.shadowEvidenceByWorkspace?.[workspaceId] ??
+      (await readPolicyShadowEvidenceOffMain(input.coreDb.dataRoot, workspaceId));
     const completed = shadowEvidence.permissionDecisions.some(
       (decision) =>
         decision.mediation?.role === 'gate' &&
@@ -529,7 +526,7 @@ export function preparePolicyConfiguration(input: {
 
 /** Records the current human admission before the existing file writer can persist Policy. */
 export async function recordPolicyWriteDecision(input: {
-  readonly coreDb: CoreDb;
+  readonly coreDb: AuthorityDataRoot;
   readonly actor: Actor;
   readonly candidate: { readonly artifactId: string; readonly contentDigest: string };
   readonly proposal: z.infer<typeof PolicyWriteProposalV1Schema>;

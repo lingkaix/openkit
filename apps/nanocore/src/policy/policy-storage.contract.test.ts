@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordUserAuditEvent } from '../audit-events.js';
 import {
   authorizedWorkspaceSet,
@@ -36,6 +36,8 @@ import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, openCoreDb, type UserDb } from '../storage/db.js';
 import { userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
+import { preparePolicyConfiguration } from './configuration.js';
+import { PolicyInterception } from './interception.js';
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
@@ -711,5 +713,410 @@ describe('Policy Tier 1 storage contracts', () => {
         )
       ).toBeNull();
     });
+  });
+
+  it('enforces admitted Policy revision identically across owner shapes with zero Main SQLite reads and loads shadow evidence off Main', async () => {
+    const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId } =
+      setupCoreWithUserAndWorkspace('openkit-pol-contract-admitted-');
+    // Match a local baseline deployment where the active owner is a local User.
+    coreDb.sqlite.prepare("UPDATE users SET kind = 'local' WHERE id = ?").run(ownerUserId);
+    const ownerOnly = { dataRoot };
+    const localActor = { kind: 'local' as const, userId: ownerUserId };
+    const threadId = allocateEntityId('th');
+    const nowIso = '2026-12-22T00:00:00.000Z';
+
+    const threadStore = {
+      getThread: () => ({
+        id: threadId,
+        owner: { kind: 'workspace' as const, workspaceId },
+        title: 'Private owner thread',
+        status: 'active' as const,
+        visibility: 'private' as const,
+        privateOwnerUserId: ownerUserId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }),
+    };
+
+    const ownerDirectPolicy = {
+      schemaVersion: 1 as const,
+      statements: [
+        {
+          id: 'context-preset.owner-direct',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'allow' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: ownerUserId },
+          authority: { kind: 'human' as const, userId: ownerUserId },
+          authoredAt: nowIso,
+          scope: {
+            subjects: [{ kind: 'human' as const, id: ownerUserId }],
+            actions: ['workspace.configure' as const],
+            resources: [
+              {
+                kind: 'container' as const,
+                container: {
+                  owner: { kind: 'server' as const },
+                  kind: 'context-preset' as const,
+                  id: 'owner-direct',
+                },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' },
+          },
+        },
+      ],
+    };
+
+    const exposureSwitchPolicy = {
+      schemaVersion: 1 as const,
+      statements: [
+        {
+          id: 'route-group-switch.channel',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'prohibit' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: ownerUserId },
+          authority: { kind: 'human' as const, userId: ownerUserId },
+          authoredAt: nowIso,
+          scope: {
+            subjects: [{ kind: 'human' as const, id: ownerUserId }],
+            actions: ['workspace.configure' as const],
+            resources: [
+              {
+                kind: 'container' as const,
+                container: {
+                  owner: { kind: 'server' as const },
+                  kind: 'route-group-switch' as const,
+                  id: 'channel',
+                },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' },
+          },
+        },
+      ],
+    };
+    const channelExposure = {
+      kind: 'switchable' as const,
+      owner: 'channel',
+      group: 'channel',
+    };
+
+    const prepareSpy = vi.spyOn(coreDb.sqlite, 'prepare');
+    const wsPrepareSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
+
+    // 1. Outside any loaded snapshot, BOTH { dataRoot } and CoreDb fail closed with 503 (zero Main SQLite reads).
+    for (const owner of [ownerOnly, coreDb]) {
+      expect(() =>
+        PolicyInterception.isConversationAvailable({
+          coreDb: owner,
+          policy: ownerDirectPolicy,
+          store: threadStore,
+          actor: localActor,
+          workspaceId,
+          threadId,
+        })
+      ).toThrow(OperationError);
+      expect(() =>
+        PolicyInterception.isExposureAvailable({
+          coreDb: owner,
+          policy: exposureSwitchPolicy,
+          exposure: channelExposure,
+        })
+      ).toThrow(OperationError);
+    }
+    expect(prepareSpy).not.toHaveBeenCalled();
+
+    // 2. Inside withWorkerWorkspaceMembership: with no statement both return false/true; with unadmitted statement BOTH throw identically.
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
+      for (const owner of [ownerOnly, coreDb]) {
+        expect(
+          PolicyInterception.isConversationAvailable({
+            coreDb: owner,
+            policy: { schemaVersion: 1, statements: [] },
+            store: threadStore,
+            actor: localActor,
+            workspaceId,
+            threadId,
+          })
+        ).toBe(false);
+        expect(
+          PolicyInterception.isExposureAvailable({
+            coreDb: owner,
+            policy: { schemaVersion: 1, statements: [] },
+            exposure: channelExposure,
+          })
+        ).toBe(true);
+        expect(() =>
+          PolicyInterception.isConversationAvailable({
+            coreDb: owner,
+            policy: ownerDirectPolicy,
+            store: threadStore,
+            actor: localActor,
+            workspaceId,
+            threadId,
+          })
+        ).toThrow('Loaded Policy revision has no admitted native Policy change.');
+        expect(() =>
+          PolicyInterception.isExposureAvailable({
+            coreDb: owner,
+            policy: exposureSwitchPolicy,
+            exposure: channelExposure,
+          })
+        ).toThrow('Loaded Policy revision has no admitted native Policy change.');
+      }
+    });
+    expect(prepareSpy).not.toHaveBeenCalled();
+
+    // 3. Record matching server policy.write admissions through the registered worker.
+    for (const doc of [ownerDirectPolicy, exposureSwitchPolicy]) {
+      const admittedRevision = policyDigest(doc);
+      await recordProductPermissionDecision({
+        coreDb,
+        decisionId: allocateEntityId('pd'),
+        ownerScope: 'server',
+        policyEngineVersion: 'openkit-policy-kernel:v1',
+        policySnapshotId: admittedRevision,
+        subjectSummary: { kind: 'human', id: ownerUserId },
+        action: 'workspace.configure',
+        resourceSummary: { kind: 'policy-document', policyRevision: admittedRevision },
+        contextSummary: { operation: 'policy.write' },
+        result: 'allow',
+        reasonCode: 'policy_write_admitted',
+        enforcementPoint: 'administration.configuration.apply',
+      });
+    }
+
+    // 4. Reload snapshot: BOTH { dataRoot } and CoreDb return admitted answers with ZERO Main SQLite prepares.
+    prepareSpy.mockClear();
+    wsPrepareSpy.mockClear();
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
+      for (const owner of [ownerOnly, coreDb]) {
+        expect(
+          PolicyInterception.isConversationAvailable({
+            coreDb: owner,
+            policy: ownerDirectPolicy,
+            store: threadStore,
+            actor: localActor,
+            workspaceId,
+            threadId,
+          })
+        ).toBe(true);
+        expect(
+          PolicyInterception.isExposureAvailable({
+            coreDb: owner,
+            policy: exposureSwitchPolicy,
+            exposure: channelExposure,
+          })
+        ).toBe(false);
+      }
+    });
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(wsPrepareSpy).not.toHaveBeenCalled();
+
+    // 5. preparePolicyConfiguration runs async off Main with { dataRoot } only and automatically loads shadow evidence (B1).
+    const mcpToolResource = {
+      kind: 'mcp-tool' as const,
+      workspaceId,
+      serverId: 'issues',
+      toolName: 'read',
+    };
+    const agentPrincipal = {
+      id: 'reviewer-agent-principal',
+      kind: 'agent-principal' as const,
+      state: 'active' as const,
+      author: { kind: 'human' as const, id: ownerUserId },
+      authoredAt: nowIso,
+      authority: { kind: 'human' as const, userId: ownerUserId },
+      lifetime: {
+        anchor: {
+          owner: { kind: 'workspace' as const, workspaceId },
+          kind: 'workspace' as const,
+          id: workspaceId,
+        },
+      },
+      agentId: 'reviewer-agent',
+      creator: { kind: 'human' as const, id: ownerUserId },
+      responsibleHumanId: ownerUserId,
+      responsibility: { kind: 'human' as const, id: ownerUserId },
+      scope: {
+        subjects: [{ kind: 'agent' as const, id: 'reviewer-agent' }],
+        actions: ['tool.use' as const],
+        resources: [mcpToolResource],
+      },
+    };
+    const participantVersion = policyDigest(agentPrincipal);
+    const shadowBinding = {
+      id: 'binding.shadow-gate-1',
+      kind: 'binding' as const,
+      state: 'shadow' as const,
+      operation: 'mcp.call-tool',
+      mode: 'gate' as const,
+      stage: 'decide' as const,
+      failure: 'escalate-to-human' as const,
+      participant: { kind: 'agent' as const, id: 'reviewer-agent', version: participantVersion },
+      author: { kind: 'human' as const, id: ownerUserId },
+      authority: { kind: 'human' as const, userId: ownerUserId },
+      authoredAt: nowIso,
+      order: 0,
+      timeoutMs: 5000,
+      circuit: { failures: 3, recoveryAfterMs: 60_000 },
+      scope: {
+        subjects: [{ kind: 'human' as const, id: ownerUserId }],
+        actions: ['tool.use' as const],
+        resources: [mcpToolResource],
+      },
+      inputDisclosure: {
+        subjects: [{ kind: 'human' as const, id: ownerUserId }],
+        actions: ['tool.use' as const],
+        resources: [mcpToolResource],
+      },
+      lifetime: {
+        anchor: {
+          owner: { kind: 'workspace' as const, workspaceId },
+          kind: 'workspace' as const,
+          id: workspaceId,
+        },
+      },
+    };
+    const currentShadowPolicy = {
+      schemaVersion: 1 as const,
+      statements: [agentPrincipal, shadowBinding],
+    };
+    const proposedActivePolicy = {
+      schemaVersion: 1 as const,
+      statements: [agentPrincipal, { ...shadowBinding, state: 'active' as const }],
+    };
+    const serverConfigJson = JSON.stringify({
+      schemaVersion: 1,
+      policy: { mediation: currentShadowPolicy },
+    });
+    const fakeFiles = {
+      readFile: () => ({
+        file: {
+          id: 'server.jsonc',
+          kind: 'server' as const,
+          path: 'server.jsonc',
+          revision: 'rev-1',
+        },
+        content: serverConfigJson,
+      }),
+      validate: () => ({
+        valid: true,
+        plan: {
+          warnings: [],
+          requiresRestart: [],
+          restartRequired: false,
+          changes: [],
+          effectiveConfig: {},
+        },
+      }),
+    };
+
+    prepareSpy.mockClear();
+    wsPrepareSpy.mockClear();
+    // Before shadow evidence exists, preparePolicyConfiguration loads Workspace evidence off Main and refuses with 409 (not 503).
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, async () => {
+      await expect(
+        preparePolicyConfiguration({
+          request: {
+            targetFamily: 'policy',
+            targetId: 'server',
+            expectedRevision: 'rev-1',
+            changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
+          },
+          actor: localActor,
+          coreDb: ownerOnly,
+          files: fakeFiles as never,
+          loadedPolicy: currentShadowPolicy,
+        })
+      ).rejects.toMatchObject({ code: 'policy_shadow_evidence_required', status: 409 });
+    });
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(wsPrepareSpy).not.toHaveBeenCalled();
+
+    // Record real shadow gate decision + linked completed audit off Main, then re-run: succeeds with 0 Main SQLite prepares!
+    const shadowPolicyRevision = policyDigest(currentShadowPolicy);
+    const shadowBindingDigest = policyDigest(shadowBinding);
+    const shadowDecisionId = allocateEntityId('pd');
+    const shadowSubject = {
+      actor: { kind: 'user' as const, id: ownerUserId },
+      principal: { kind: 'human' as const, id: ownerUserId },
+      onBehalfOf: null,
+      responsibleHumanId: ownerUserId,
+      credentialKind: 'local' as const,
+      process: null,
+    };
+    const shadowDigest = `sha256:${'b'.repeat(64)}`;
+    await recordProductPermissionDecision({
+      workspaceDb,
+      workspaceId,
+      decisionId: shadowDecisionId,
+      ownerScope: 'workspace',
+      policyEngineVersion: 'openkit-policy-kernel:v1',
+      policySnapshotId: shadowPolicyRevision,
+      subjectSummary: { kind: 'human', id: ownerUserId },
+      action: 'tool.use',
+      resourceSummary: mcpToolResource,
+      contextSummary: { enforcementPoint: 'mcp.call-tool@decide' },
+      result: 'allow',
+      reasonCode: 'shadow_completed',
+      enforcementPoint: 'mcp.call-tool@decide',
+      mediation: {
+        operation: 'mcp.call-tool',
+        role: 'gate',
+        stage: 'decide',
+        proposalDigest: shadowDigest,
+        authorizationRevision: shadowDigest,
+        subject: shadowSubject,
+        binding: { id: shadowBinding.id, digest: shadowBindingDigest },
+        consumedStatements: [],
+        invocations: [],
+      },
+      policyInvocation: {
+        binding: { id: shadowBinding.id, digest: shadowBindingDigest },
+        operation: 'mcp.call-tool',
+        stage: 'decide',
+        mode: 'gate',
+        policyRevision: shadowPolicyRevision,
+        authorizationRevision: shadowDigest,
+        proposalDigest: shadowDigest,
+        subject: shadowSubject,
+        participant: { id: 'reviewer-agent', version: participantVersion },
+        inputDigest: shadowDigest,
+        outputDigest: shadowDigest,
+        outcome: 'completed',
+        startedAt: nowIso,
+        completedAt: nowIso,
+        capabilityCallId: null,
+      },
+    });
+
+    prepareSpy.mockClear();
+    wsPrepareSpy.mockClear();
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, async () => {
+      const prepared = await preparePolicyConfiguration({
+        request: {
+          targetFamily: 'policy',
+          targetId: 'server',
+          expectedRevision: 'rev-1',
+          changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
+        },
+        actor: localActor,
+        coreDb: ownerOnly,
+        files: fakeFiles as never,
+        loadedPolicy: currentShadowPolicy,
+      });
+      expect(prepared.policyProposal.validation).toBe('valid');
+    });
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(wsPrepareSpy).not.toHaveBeenCalled();
   });
 });

@@ -19,9 +19,10 @@ import {
 } from '../auth/operation-authorizer.js';
 import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { OperationError } from '../operation-error-core.js';
+import type { WorkspaceDb } from '../storage/db.js';
 import type { UserScope } from '../storage/user-memory-records.js';
-import { readAdmittedPolicyDocument } from './admitted-document.js';
+import { readAdmittedPolicyDocument, withAdmittedPolicySnapshot } from './admitted-document.js';
 import {
   type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCountOffMain,
@@ -205,7 +206,7 @@ export class PolicyInterception {
 
   /** Resource availability only: an open group supplies no caller or Kernel authority. */
   static isExposureAvailable(input: {
-    readonly coreDb: AuthorityDataRoot | CoreDb | undefined;
+    readonly coreDb: AuthorityDataRoot | undefined;
     readonly policy: unknown;
     readonly exposure:
       | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
@@ -222,14 +223,35 @@ export class PolicyInterception {
     if (!policy.prohibitions?.length) return true;
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
-    if (input.coreDb && 'sqlite' in input.coreDb)
-      readAdmittedPolicyDocument(input.coreDb, document);
+    if (!input.coreDb) {
+      throw new OperationError(
+        'policy_admission_unavailable',
+        'Admitted Policy revision snapshot is unavailable.',
+        503
+      );
+    }
+    readAdmittedPolicyDocument(input.coreDb, document);
     return false;
+  }
+
+  /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
+  static async isExposureAvailableOffMain(input: {
+    readonly coreDb: AuthorityDataRoot | undefined;
+    readonly policy: unknown;
+    readonly exposure:
+      | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
+      | { readonly kind: 'independent'; readonly owner: string }
+      | undefined;
+  }): Promise<boolean> {
+    if (!input.coreDb) return PolicyInterception.isExposureAvailable(input);
+    return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
+      PolicyInterception.isExposureAvailable(input)
+    );
   }
 
   /** Native requested conversation only; fixed activation adds a required, narrowing Kernel class. */
   static isConversationAvailable(input: {
-    readonly coreDb: AuthorityDataRoot | CoreDb | undefined;
+    readonly coreDb: AuthorityDataRoot | undefined;
     readonly policy: unknown;
     readonly store: Pick<ThreadVisibilityReadPort, 'getThread'>;
     readonly actor: Parameters<typeof evaluateProductAuthorization>[1];
@@ -259,8 +281,23 @@ export class PolicyInterception {
     );
     if (decision.effect !== 'allow') return false;
     // File presence is not human admission. Only the original confirmed native change enables it.
-    if ('sqlite' in input.coreDb) readAdmittedPolicyDocument(input.coreDb, document);
+    readAdmittedPolicyDocument(input.coreDb, document);
     return true;
+  }
+
+  /** Async off-Main convenience wrapper for `isConversationAvailable` outside an active authority snapshot. */
+  static async isConversationAvailableOffMain(input: {
+    readonly coreDb: AuthorityDataRoot | undefined;
+    readonly policy: unknown;
+    readonly store: Pick<ThreadVisibilityReadPort, 'getThread'>;
+    readonly actor: Parameters<typeof evaluateProductAuthorization>[1];
+    readonly workspaceId: string;
+    readonly threadId: string;
+  }): Promise<boolean> {
+    if (!input.coreDb) return false;
+    return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
+      PolicyInterception.isConversationAvailable(input)
+    );
   }
 
   /** Repeats the existing whole-volume audience meaning using actual native SQL readers. */

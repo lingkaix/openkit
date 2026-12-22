@@ -1,3 +1,8 @@
+import {
+  type PolicyAdmissionSnapshot,
+  readAdmittedPolicyRevisionsOffMain,
+  runWithAdmittedPolicySnapshot,
+} from '../policy/admitted-document.js';
 import { readCoreAuthorityOffMain, readWorkspaceMembershipOffMain } from './identity-storage.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
@@ -120,12 +125,17 @@ export async function withWorkerWorkspaceMembership<T>(
   }
   const workspaceId = selector.mode === 'workspace' ? selector.workspaceId : undefined;
   let generation: number | null = null;
+  let policySnapshot: PolicyAdmissionSnapshot | undefined;
   return runWithWorkspaceMembershipContext(
     coreDb.dataRoot,
     workspaceId,
     async () => {
-      const result = await fetchWorkerWorkspaceAuthority(coreDb, selector);
+      const [result, loadedPolicy] = await Promise.all([
+        fetchWorkerWorkspaceAuthority(coreDb, selector),
+        readAdmittedPolicyRevisionsOffMain(coreDb.dataRoot).catch(() => undefined),
+      ]);
       generation = result.snapshots[0]?.generation ?? null;
+      policySnapshot = loadedPolicy;
       return result;
     },
     () => {
@@ -136,7 +146,7 @@ export async function withWorkerWorkspaceMembership<T>(
       ) {
         onMissingSnapshot();
       }
-      return fn();
+      return policySnapshot ? runWithAdmittedPolicySnapshot(policySnapshot, fn) : fn();
     },
     selector
   );

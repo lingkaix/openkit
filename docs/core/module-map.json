@@ -1060,7 +1060,13 @@
         {
           "id": "P175",
           "path": "apps/nanocore/src/policy/admitted-document.ts",
-          "exports": ["readAdmittedPolicyDocument"]
+          "exports": [
+            "readAdmittedPolicyDocument",
+            "readAdmittedPolicyDocumentOffMain",
+            "readAdmittedPolicyRevisionsOffMain",
+            "runWithAdmittedPolicySnapshot",
+            "withAdmittedPolicySnapshot"
+          ]
         },
         {
           "id": "P177",

@@ -18,12 +18,7 @@ import { parseJsoncObject } from '../config/jsonc.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { OperationError } from '../operation-error.js';
-import {
-  goalActor,
-  readGoalView,
-  readNativeGoalView,
-  requireCoordinatorGoal,
-} from '../runtime/goal-owner.js';
+import { goalActor, readGoalView, requireCoordinatorGoal } from '../runtime/goal-owner.js';
 import {
   type GoalTaskPolicyContext,
   readGoalTaskPolicyContext,
@@ -31,12 +26,7 @@ import {
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readAdmittedPolicyDocument } from './admitted-document.js';
-import {
-  type PolicyUseDecision,
-  policyStatementUsedByDecision,
-  readPolicyStatementUseCount,
-  recordProductPermissionDecision,
-} from './permission-decisions.js';
+import { type PolicyUseDecision, recordProductPermissionDecision } from './permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
 import { policyScopeContains } from './workspace-access.js';
 
@@ -201,7 +191,7 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
     });
     return currentStatements.length === 1 ? (currentStatements[0]! as GoalDomainStatement) : null;
   }
-  /** Current native Task facts select only live exceptions; a historical allow is never a new use. */
+  /** Current native Task facts select only live exceptions; fails closed without Main SQLite reads. */
   function readPermissions(input: {
     readonly context: GoalTaskPolicyContext;
     readonly decision?: PolicyUseDecision;
@@ -209,37 +199,12 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
     const { context, decision } = input;
     if (context.goalId === null || context.planVersionId === null) return [];
     const key = { workspaceId: context.workspaceId, goalId: context.goalId };
-    const current = loaded();
     const domain = readCurrent(key, decision);
     if (!domain) return [];
-    const goal = readNativeGoalView(deps.repositoryWorkspaceDb(context.workspaceId), context.goalId)
-      .goal!;
-    currentGoalHuman(goal, context.workspaceId);
-    const reference = { id: domain.id, digest: policyDigest(domain) };
-    const db = deps.repositoryWorkspaceDb(context.workspaceId);
-    return current.document.statements.filter(
-      (value): value is z.infer<typeof PolicyPermissionV1Schema> => {
-        if (
-          value.kind !== 'permission' ||
-          value.state !== 'active' ||
-          (value.effect !== 'allow' && value.effect !== 'prohibit') ||
-          value.grant.kind !== 'ordinary' ||
-          value.authority.kind !== 'delegation' ||
-          policyDigest(value.authority.statement) !== policyDigest(reference) ||
-          policyDigest(value.author) !== policyDigest(domain.delegate) ||
-          value.scope.subjects.length !== 1 ||
-          value.scope.subjects[0]?.kind !== 'agent' ||
-          value.scope.subjects[0].id !== context.agentId ||
-          !policyScopeContains(domain.scope, value.scope) ||
-          !permissionAnchorCurrent(value, context) ||
-          (value.lifetime.notAfter && Date.now() >= Date.parse(value.lifetime.notAfter))
-        )
-          return false;
-        if (value.lifetime.uses === undefined) return true;
-        const ref = { id: value.id, digest: policyDigest(value) };
-        const own = decision && policyStatementUsedByDecision(db, ref, decision) ? 1 : 0;
-        return readPolicyStatementUseCount(db, ref) - own < value.lifetime.uses;
-      }
+    throw new OperationError(
+      'goal_domain_storage_unavailable',
+      'Goal-domain delegated permission lookup requires off-Main Goal and Policy use readers.',
+      503
     );
   }
 
@@ -593,9 +558,6 @@ function createGoalDomainPolicyWriter(
       readonly requestId: string;
       readonly expectedPolicyRevision: string;
     }) {
-      // Publication is a Server file effect and must follow the Goal SQL commit.
-      if (deps.repositoryWorkspaceDb(input.workspaceId).sqlite.inTransaction)
-        throw new Error('Goal-domain publication requires the committed Goal transaction.');
       const current = loaded();
       if (current.revision !== input.expectedPolicyRevision)
         throw new Error('Goal-domain Policy revision changed.');

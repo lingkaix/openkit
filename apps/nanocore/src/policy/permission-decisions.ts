@@ -9,11 +9,11 @@ import {
   PolicyStatementReferenceV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
 import { executionCallIdForGate, type PendingRequestRecord } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
-import { userDbPath } from '../storage/fs-layout.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
@@ -90,8 +90,8 @@ export interface RecordPermissionDecisionInput {
 
 /** Input for recording one already-mapped product permission decision. */
 export interface RecordProductPermissionDecisionInput<User extends UserScope = UserDb> {
-  /** Server-scope database handle when recording a server-owned decision. */
-  coreDb?: CoreDb;
+  /** Server-scope database handle or dataRoot when recording a server-owned decision. */
+  coreDb?: AuthorityDataRoot;
   /** Workspace-scope database handle when recording a workspace-owned decision. */
   workspaceDb?: WorkspaceDb;
   /** User database for an actual User-owned decision. */
@@ -235,51 +235,6 @@ interface PermissionDecisionRow {
   readonly created_at: string;
 }
 
-/** Exact policy decision that opened one approval Gate. */
-export interface PolicyApprovalSourceDecision {
-  /** Product action that requires approval. */
-  readonly action: string;
-  /** Redacted context summary. */
-  readonly contextSummary: unknown;
-  /** Required Approval kind. */
-  readonly requiredApprovalKind: string | null;
-  /** Redacted resource summary. */
-  readonly resourceSummary: unknown;
-  /** Redacted subject summary. */
-  readonly subjectSummary: unknown;
-}
-
-/**
- * Lists every source decision that claims to open one policy Approval.
- *
- * @param workspaceDb Open workspace-scope database handle.
- * @param workspaceId Workspace that owns the Approval.
- * @param approvalId Approval request id.
- * @returns Source decisions in stable creation order.
- */
-export function listPolicyApprovalSourceDecisions(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  approvalId: string
-): PolicyApprovalSourceDecision[] {
-  const rows = workspaceDb.sqlite
-    .prepare(`SELECT * FROM permission_decisions
-      WHERE owner_scope = 'workspace' AND workspace_id = ?
-        AND result = 'require_approval' AND approval_id = ?
-      ORDER BY created_at, decision_id`)
-    .all(workspaceId, approvalId);
-  return rows.map((row) => {
-    const decision = readPermissionDecisionRowV1(row);
-    return {
-      action: decision.action,
-      contextSummary: decision.contextSummary,
-      requiredApprovalKind: decision.requiredApprovalKind,
-      resourceSummary: decision.resourceSummary,
-      subjectSummary: decision.subjectSummary,
-    };
-  });
-}
-
 /** Input for recording one LLM gateway policy decision. */
 export interface RecordGatewayPolicyDecisionInput {
   /** Server-scope database handle. */
@@ -296,24 +251,6 @@ export interface RecordGatewayPolicyDecisionInput {
   reasonCode: 'gateway_allowed' | 'gateway_disabled' | 'gateway_provider_not_allowed';
   /** OpenAI-compatible route being handled. */
   route: '/v1/chat/completions' | '/v1/responses';
-  /** Creation time. */
-  now?: Date;
-}
-
-/** Input for recording one worker-turn launch decision. */
-export interface RecordWorkerTurnLaunchDecisionInput {
-  /** Workspace-scope database handle. */
-  workspaceDb: WorkspaceDb;
-  /** Workspace that owns the worker launch. */
-  workspaceId: string;
-  /** Thread that owns the worker launch. */
-  threadId: string;
-  /** Worker turn being launched. */
-  turnId: string;
-  /** Goal associated with the worker launch, when any. */
-  goalId?: string | null;
-  /** Goal task associated with the worker launch, when any. */
-  taskId?: string | null;
   /** Creation time. */
   now?: Date;
 }
@@ -488,52 +425,6 @@ export interface PolicyUseDecision {
   readonly authorizationRevision: string;
 }
 
-/** Checks this effect's own atomic consumption without granting another use or changing records. */
-export function policyStatementUsedByDecision(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>,
-  reference: PolicyDecisionV1['consumedStatements'][number],
-  expected: PolicyUseDecision
-): boolean {
-  const statement = PolicyStatementReferenceV1Schema.parse(reference);
-  const row = workspaceDb.sqlite
-    .prepare(
-      "SELECT * FROM permission_decisions WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?"
-    )
-    .get(expected.decisionId, workspaceDb.workspaceId);
-  if (!row) return false;
-  const decision = readPermissionDecisionRowV1(row);
-  const mediation = decision.mediation;
-  if (
-    decision.result !== 'allow' ||
-    decision.policySnapshotId !== expected.policyRevision ||
-    mediation?.role !== 'final' ||
-    mediation.stage !== 'decide' ||
-    mediation.kernel?.effect !== 'allow' ||
-    mediation.proposalDigest !== expected.proposalDigest ||
-    mediation.authorizationRevision !== expected.authorizationRevision ||
-    !mediation.consumedStatements.some(
-      ({ id, digest }) => id === statement.id && digest === statement.digest
-    )
-  )
-    return false;
-  const auditRow = workspaceDb.sqlite
-    .prepare('SELECT * FROM audit_events WHERE audit_event_id = ?')
-    .get(decision.auditEventId);
-  if (!auditRow) return false;
-  const audit = readAuditEventRowV1(auditRow);
-  return (
-    audit.permissionDecisionId === decision.decisionId &&
-    audit.workspaceId === workspaceDb.workspaceId &&
-    audit.action === 'permission.decision' &&
-    audit.outcome === 'succeeded' &&
-    audit.resource === `permission:${decision.action}` &&
-    audit.capabilityCallId === optionalStringField(decision.contextSummary, 'capabilityCallId') &&
-    (mediation.subject.process === null ||
-      (audit.threadId === mediation.subject.process.threadId &&
-        audit.turnId === mediation.subject.process.turnId))
-  );
-}
-
 /**
  * Lists workspace-scoped permission decisions for export.
  *
@@ -575,126 +466,6 @@ export function listExportableWorkspacePermissionDecisions(
   ).map(mapPermissionDecisionRow);
 }
 
-const SERVER_PERMISSION_DECISION_COLUMNS = `
-  decision_id,
-  schema_version,
-  owner_scope,
-  workspace_id,
-  policy_engine_version,
-  policy_snapshot_id,
-  subject_summary_json,
-  action,
-  resource_summary_json,
-  context_summary_json,
-  result,
-  reason_code,
-  enforcement_point,
-  mediation_json,
-  required_approval_kind,
-  approval_id,
-  audit_event_id,
-  created_at
-`;
-
-/**
- * Lists server-scoped permission decisions, optionally narrowed by an indexed admission predicate.
- *
- * @param coreDb Open server-scope database handle.
- * @param filter Optional exact admission predicate for policy-write or containment lookup.
- * @returns Matching validated server permission decisions in oldest-first order.
- */
-export function listServerPermissionDecisions(
-  coreDb: CoreDb,
-  filter?:
-    | { readonly kind: 'policy-write'; readonly policyRevision?: string }
-    | { readonly kind: 'containment'; readonly decisionId: string }
-): ServerPermissionDecisionRecord[] {
-  if (filter?.kind === 'containment') {
-    const row = coreDb.sqlite
-      .prepare(
-        `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
-         FROM permission_decisions
-         WHERE decision_id = ?
-           AND owner_scope = 'server'
-           AND action = 'security.containment'
-           AND result = 'allow'`
-      )
-      .get(filter.decisionId) as PermissionDecisionRow | undefined;
-    return row ? [mapServerPermissionDecisionRow(row)] : [];
-  }
-  if (filter?.kind === 'policy-write') {
-    const rows = (
-      filter.policyRevision === undefined
-        ? coreDb.sqlite
-            .prepare(
-              `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
-               FROM permission_decisions
-               WHERE owner_scope = 'server'
-                 AND action = 'workspace.configure'
-                 AND result = 'allow'
-                 AND json_extract(context_summary_json, '$.operation') = 'policy.write'
-               ORDER BY created_at ASC, decision_id ASC`
-            )
-            .all()
-        : coreDb.sqlite
-            .prepare(
-              `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
-               FROM permission_decisions
-               WHERE owner_scope = 'server'
-                 AND action = 'workspace.configure'
-                 AND result = 'allow'
-                 AND json_extract(context_summary_json, '$.operation') = 'policy.write'
-                 AND json_extract(resource_summary_json, '$.policyRevision') = ?
-               ORDER BY created_at ASC, decision_id ASC`
-            )
-            .all(filter.policyRevision)
-    ) as PermissionDecisionRow[];
-    return rows.map(mapServerPermissionDecisionRow);
-  }
-  return (
-    coreDb.sqlite
-      .prepare(
-        `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
-        FROM permission_decisions
-        WHERE owner_scope = 'server'
-        ORDER BY created_at ASC, decision_id ASC`
-      )
-      .all() as PermissionDecisionRow[]
-  ).map(mapServerPermissionDecisionRow);
-}
-
-/** Reads the same retained decision family from its actual User home. */
-export function listUserPermissionDecisions(userDb: UserDb) {
-  if (userDb.scope !== 'user' || !userDbPath(userDb.dataRoot, userDb.userId)) {
-    throw new Error('User permission decisions require a User database.');
-  }
-  return userDb.sqlite
-    .prepare(`SELECT * FROM permission_decisions ORDER BY created_at ASC, decision_id ASC`)
-    .all()
-    .map((row) => {
-      const decision = readPermissionDecisionRowV1(row);
-      if (decision.ownerScope !== 'user' || decision.workspaceId !== null)
-        throw new Error('User permission decision row must be User-scoped.');
-      return { ...decision, ownerScope: 'user' as const, workspaceId: null };
-    });
-}
-
-/**
- * Reads an optional string field from a redacted summary object.
- *
- * @param value Summary value.
- * @param field Field name.
- * @returns String field value when present.
- */
-function optionalStringField(value: unknown, field: string): string | null {
-  if (!value || typeof value !== 'object') {
-    return null;
-  }
-
-  const fieldValue = (value as Record<string, unknown>)[field];
-  return typeof fieldValue === 'string' ? fieldValue : null;
-}
-
 /**
  * Maps one permission decision storage row to the export shape.
  *
@@ -707,22 +478,6 @@ function mapPermissionDecisionRow(row: PermissionDecisionRow): ExportedWorkspace
     throw new Error('Exported permission decision row must be workspace-scoped.');
   }
   return { ...decision, ownerScope: 'workspace', workspaceId: decision.workspaceId };
-}
-
-/**
- * Maps one permission decision storage row to the server public shape.
- *
- * @param row Permission decision storage row.
- * @returns Public server permission decision.
- */
-function mapServerPermissionDecisionRow(
-  row: PermissionDecisionRow
-): ServerPermissionDecisionRecord {
-  const decision = readPermissionDecisionRowV1(row);
-  if (decision.ownerScope !== 'server' || decision.workspaceId !== null) {
-    throw new Error('Server permission decision row must be server-scoped.');
-  }
-  return { ...decision, ownerScope: 'server', workspaceId: null };
 }
 
 /**

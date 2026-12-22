@@ -41,7 +41,7 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
-import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration, recordPolicyWriteDecision } from '../policy/configuration.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import {
@@ -140,17 +140,16 @@ export function createAdministrationConfiguration(options: AdministrationConfigu
   }
 
   /** Validates one exact revision and merged candidate using the existing whole-config loader. */
-  function prepare(
+  async function prepare(
     request: ProposeAdministrationConfigurationRequest | ConfigurationCandidateArtifact
   ) {
     if (request.targetFamily === 'policy') {
-      return preparePolicyConfiguration({
+      return await preparePolicyConfiguration({
         request,
         actor,
         coreDb,
         files,
         store,
-        repositoryWorkspaceDb: options.repositoryWorkspaceDb,
         loadedPolicy: options.runtimeConfig().openKitConfig.policy?.mediation,
         ...('policyProposal' in request ? { candidate: request.policyProposal } : {}),
       });
@@ -314,7 +313,7 @@ export function createAdministrationConfiguration(options: AdministrationConfigu
         ]);
         if (store.listThreadItems(workspaceId, threadId).some((item) => item.id === markerId))
           fail('configuration_recovery_required');
-        const prepared = prepare(body);
+        const prepared = await prepare(body);
         // Warnings describe proposal-time uncertainty. Later discovery must not invalidate the confirmed restriction.
         if (
           JSON.stringify(prepared.after) !== JSON.stringify(body.after) ||
@@ -469,7 +468,7 @@ export function createAdministrationConfiguration(options: AdministrationConfigu
         }
         // Native evidence cannot preserve a stale Home, actor or confirmed candidate.
         requireHome(threadId, turnId);
-        const currentPrepared = prepare(body);
+        const currentPrepared = await prepare(body);
         if (JSON.stringify(currentPrepared.after) !== JSON.stringify(prepared.after))
           fail('configuration_candidate_conflict');
         const timestamp = new Date().toISOString();
@@ -525,8 +524,8 @@ export function createAdministrationConfiguration(options: AdministrationConfigu
             activePolicyRevision = `sha256:${createHash('sha256')
               .update(
                 canonicalIdentifierName(
-                  readAdmittedPolicyDocument(
-                    coreDb,
+                  await readAdmittedPolicyDocumentOffMain(
+                    coreDb.dataRoot,
                     options.runtimeConfig().openKitConfig.policy?.mediation
                   )
                 )
@@ -752,7 +751,7 @@ export function createAdministrationConfiguration(options: AdministrationConfigu
           };
         }
       }
-      const prepared = prepare(request);
+      const prepared = await prepare(request);
       const body = ConfigurationCandidateArtifactSchema.parse({
         ...request,
         changes: prepared.changes,
