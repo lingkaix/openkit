@@ -88,7 +88,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   /**
    * Checks a request against the current authority, Agents, models and setup.
    *
-   * @param command A Task may leave the Agent to Core. A Turn names it or has a configured default.
+   * @param command The Workflow Coordinator chooses the Agent of a Task, and only a ready one. A Turn
+   * names its Agent or has a configured default.
    * @returns What the command stores with the Turn.
    */
   function checkWorkerTurn(
@@ -124,28 +125,45 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         ...(workspaceConfig ? { workspaceConfig } : {}),
         ...(userConfig ? { userConfig } : {}),
       });
-    /** The choice of the Workflow Coordinator: the first Agent by its id that can do the Task now. */
-    const firstReady = () =>
-      [...snapshot.agentManifests]
-        .sort((left, right) => (left.id < right.id ? -1 : 1))
+    const forTask = command === 'task.start';
+    const notReady = (message: string) =>
+      new OperationError(forTask ? 'task_mode_not_delegated' : 'agent_not_ready', message, 409);
+    const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, actor.userId);
+    /** The choice of the Workflow Coordinator: the first ready Agent, the default one before others. */
+    const firstReady = () => {
+      const rank = ({ id }: AgentManifest) => (id === defaultAgentId ? 0 : 1);
+      return [...snapshot.agentManifests]
+        .sort((left, right) => rank(left) - rank(right) || (left.id < right.id ? -1 : 1))
         .find((manifest) => {
           if (!isAgentLaunchable(computeReadiness(manifest))) return false;
           const { setup, diagnostics } = setupOf(manifest);
           return setup !== null && diagnostics.length === 0;
-        })?.id;
-    const agent = selectAgent(
-      {
-        defaultAgentId:
-          resolveDefaultAgentId(snapshot, workspaceId, actor.userId) ??
-          (command === 'task.start' && !request.agentId ? (firstReady() ?? null) : null),
-      },
-      request.agentId ? { agentId: request.agentId } : {},
-      snapshot.agentManifests
-    );
-    if (!('id' in agent)) throw new OperationError(agent.error.code, agent.error.message, 409);
-    const { status } = computeReadiness(agent);
-    if (status === 'disabled')
-      throw new OperationError('agent_not_ready', agentNotReadyMessage(agent.id, status), 409);
+        });
+    };
+    let agent: AgentManifest | undefined;
+    if (forTask) {
+      agent = request.agentId
+        ? snapshot.agentManifests.find(({ id }) => id === request.agentId)
+        : firstReady();
+      if (!agent)
+        throw notReady(
+          request.agentId
+            ? `Agent not found: ${request.agentId}.`
+            : 'No Agent is ready for this Task.'
+        );
+    } else {
+      const selected = selectAgent(
+        { defaultAgentId },
+        request.agentId ? { agentId: request.agentId } : {},
+        snapshot.agentManifests
+      );
+      if (!('id' in selected))
+        throw new OperationError(selected.error.code, selected.error.message, 409);
+      agent = selected;
+    }
+    const readiness = computeReadiness(agent);
+    if (!isAgentLaunchable(readiness))
+      throw notReady(agentNotReadyMessage(agent.id, readiness.status));
 
     const { allowedLogicalModelIds } = agent.models;
     if (
@@ -161,11 +179,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
     const { setup, diagnostics } = setupOf(agent);
     if (!setup || diagnostics.length > 0)
-      throw new OperationError(
-        'agent_not_ready',
-        diagnostics.map(({ message }) => message).join(' '),
-        409
-      );
+      throw notReady(diagnostics.map(({ message }) => message).join(' '));
     const included = new Set((setup.manifest.skills ?? []).map(({ id }) => id));
     if (request.skillSelections?.some(({ skillId }) => !included.has(skillId)))
       throw new OperationError(
