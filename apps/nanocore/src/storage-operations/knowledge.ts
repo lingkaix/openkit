@@ -17,7 +17,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { appendAuditEvent } from '../audit-events.js';
 import {
   type ControlKnowledgeHead,
   type ControlKnowledgeProposal,
@@ -36,10 +36,8 @@ import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
   ANSWERS_NO_RECORD,
-  compareWithEarlier,
   defineOwnerStorageOperations,
   type EarlierRequest,
-  onlyReceiptTells,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -70,6 +68,9 @@ interface RawProposalRow {
   readonly record_json: string;
   readonly reviews_json: string;
 }
+
+/** What the Audit of an applied schema names: the stored report, by its digest. */
+export const SCHEMA_REPORT_RESOURCE = 'knowledge-schema-report:';
 
 /** Thread visibility check returned by `knowledge.head.read`. */
 export interface KnowledgeThreadVisibility {
@@ -153,6 +154,30 @@ const ProposalReviewPayloadSchema = z.strictObject({
   semanticInput: z.record(z.string(), z.unknown()),
   audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
 });
+
+const SchemaApplyPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  requestId: RequestIdSchema,
+  actor: ActorRefSchema,
+  reportDigest: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .optional(),
+  semanticInput: z.record(z.string(), z.unknown()),
+  audits: z.array(KernelAuditEventSchema).length(1).optional(),
+});
+
+interface SchemaApplyInput extends z.infer<typeof SchemaApplyPayloadSchema> {
+  readonly caller: StorageCaller;
+  readonly expectedHead?: ControlKnowledgeHead | undefined;
+  readonly nextHead?: ControlKnowledgeHead | undefined;
+}
+
+export interface SchemaApplyOutput {
+  /** The stored report of what the change did. */
+  readonly reportDigest: string;
+  readonly head: ControlKnowledgeHead;
+}
 
 interface HeadReadInput {
   readonly workspaceId: string;
@@ -1398,6 +1423,117 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
     'knowledge.proposal.reverse-commit',
     'knowledge.proposal.reverse'
   ),
+  schemaApplyCommit: {
+    kind: 'write',
+    op: 'knowledge.schema.apply-commit',
+    families: ['workspace'],
+    validateInput: (payload: unknown): SchemaApplyInput => {
+      const {
+        caller: rawCaller,
+        expectedHead,
+        nextHead,
+        ...rest
+      } = payload as Record<string, unknown>;
+      const caller = parseStorageCaller(rawCaller);
+      const parsed = SchemaApplyPayloadSchema.safeParse(rest);
+      if (!parsed.success) invalidRequest('schema-apply-payload');
+      if (parsed.data.actor.kind !== 'user') invalidRequest('schema-apply-human-only');
+      assertActorIsCaller(parsed.data.actor, caller);
+      const { workspaceId, audits } = parsed.data;
+      if (audits) validateAuditsForWorkspace(workspaceId, audits);
+      if (expectedHead === undefined || nextHead === undefined) return { ...parsed.data, caller };
+      const head = (value: unknown): ControlKnowledgeHead => {
+        try {
+          return decodeControlKnowledgeHead({ ...(value as object), requiredFeatures: [] });
+        } catch {
+          return invalidRequest('schema-apply-head');
+        }
+      };
+      const expected = head(expectedHead);
+      const next = head(nextHead);
+      if (
+        expected.workspaceId !== workspaceId ||
+        next.workspaceId !== workspaceId ||
+        expected.notebookCommit !== next.notebookCommit
+      )
+        invalidRequest('schema-apply-head-changes-notebook');
+      return { ...parsed.data, caller, expectedHead: expected, nextHead: next };
+    },
+    bindSubject: (input: SchemaApplyInput) => `workspace:${input.workspaceId}`,
+    authorize: (ctx: StorageReadContext, input: SchemaApplyInput) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as SchemaApplyOutput,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: SchemaApplyInput) => input.reportDigest ?? null,
+      key: (result: SchemaApplyOutput) => result.reportDigest,
+      project: (
+        tx: StorageReadTx,
+        input: SchemaApplyInput,
+        source: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): SchemaApplyOutput => {
+        const reportDigest = source.receipt?.responseId ?? input.reportDigest;
+        if (!reportDigest)
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Knowledge',
+            check: 'missing-schema-report',
+            stage: 'project',
+          });
+        requireExactWorkspaceAuditRow(tx, {
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          action: 'knowledge.schema.apply',
+          resource: `${SCHEMA_REPORT_RESOURCE}${reportDigest}`,
+          actor: input.actor,
+        });
+        return { reportDigest, head: requireHeadRowInTx(tx, input.workspaceId) };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'knowledge.schema.apply',
+      allocatedIdField: 'reportDigest',
+      keyFromInput: (input: SchemaApplyInput) => ({
+        requestId: input.requestId,
+        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
+        semanticInput: input.semanticInput,
+        responseKind: 'knowledge_schema_report',
+        responseId: input.reportDigest ?? 'replay-probe',
+      }),
+      authorizeReplay: (ctx: StorageReadContext, input: SchemaApplyInput) =>
+        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+      // Every application leaves one Audit row, which outlives the receipt and names its report.
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: SchemaApplyInput,
+        expired: StoredIdempotencyReceipt | null
+      ): EarlierRequest => {
+        const { completionRows } = collectScopedWorkspaceAuditRows(tx, {
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          commandName: 'knowledge.schema.apply',
+          actor: input.actor,
+        });
+        if (completionRows.length === 0 && !expired) return 'never-happened';
+        if (
+          !expired ||
+          completionRows.length !== 1 ||
+          completionRows[0]?.resource !== `${SCHEMA_REPORT_RESOURCE}${expired.responseId}`
+        )
+          return 'unknown';
+        return semanticInputDigest(input.semanticInput) === `sha256:${expired.inputHash}`
+          ? { repeats: expired.responseId }
+          : 'key-used';
+      },
+    },
+    handler: (ctx: StorageWriteContext, input: SchemaApplyInput): { readonly ok: true } => {
+      const { expectedHead, nextHead, audits, reportDigest } = input;
+      if (!expectedHead || !nextHead || !audits || !reportDigest)
+        return invalidRequest('schema-apply-commit-required', 'apply');
+      casUpdateHeadInTx(ctx.tx, expectedHead, nextHead);
+      for (const audit of audits) appendAuditEvent(ctx.tx, audit);
+      return { ok: true };
+    },
+  },
   packageImportCommit: defineNotebookHeadPublishOp(
     'knowledge.package.import-commit',
     'knowledge.package.import'
@@ -2026,180 +2162,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
       return { ok: true };
     },
   },
-
-  schemaApplyCommit: {
-    kind: 'write',
-    op: 'knowledge.schema.apply-commit',
-    families: ['workspace'],
-    validateInput: (payload: unknown): SchemaApplyInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = SchemaApplyPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        baseRevision: record?.baseRevision,
-        baseSchemaDigest: record?.baseSchemaDigest,
-        candidateSchemaDigest: record?.candidateSchemaDigest,
-        reportDigest: record?.reportDigest,
-      });
-      if (!parsed.success) invalidRequest('schema-apply-payload');
-      let heads: Pick<SchemaApplyInput, 'expectedHead' | 'nextHead'> = {};
-      if (record?.expectedHead !== undefined || record?.nextHead !== undefined) {
-        try {
-          heads = {
-            expectedHead: decodeControlKnowledgeHead({
-              ...(record?.expectedHead as Record<string, unknown>),
-              requiredFeatures: [],
-            }),
-            nextHead: decodeControlKnowledgeHead({
-              ...(record?.nextHead as Record<string, unknown>),
-              requiredFeatures: [],
-            }),
-          };
-        } catch {
-          invalidRequest('schema-apply-head');
-        }
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      return { ...parsed.data, caller, ...heads };
-    },
-    bindSubject: (input: SchemaApplyInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: SchemaApplyInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as SchemaApplyOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: SchemaApplyInput) => input.reportDigest,
-      key: (result: SchemaApplyOutput) => result.reportDigest,
-      // The answer is the immutable facts that the request names. Audit proves that it happened.
-      project: (tx: StorageReadTx, input: SchemaApplyInput): SchemaApplyOutput => {
-        if (earlierSchemaApply(tx, input) !== input.reportDigest) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'schema-apply-audit',
-            stage: 'project',
-          });
-        }
-        return {
-          workspaceId: input.workspaceId,
-          notebookRevision: input.baseRevision,
-          baseSchemaDigest: input.baseSchemaDigest,
-          candidateSchemaDigest: input.candidateSchemaDigest,
-          reportDigest: input.reportDigest,
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.schema.apply',
-      // The report digest fixes the whole input: the report names the base revision and the digest
-      // of the schema text, and the caller checks both before this call.
-      keyFromInput: (input: SchemaApplyInput) => ({
-        requestId: input.requestId,
-        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
-        semanticInput: {
-          baseRevision: input.baseRevision,
-          candidateSchemaDigest: input.candidateSchemaDigest,
-          reportDigest: input.reportDigest,
-        },
-        responseKind: 'knowledge_schema_report',
-        responseId: input.reportDigest,
-      }),
-      authorizeReplay: (ctx: StorageReadContext, input: SchemaApplyInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      // The head change, its Audit and the receipt commit together. With no Audit nothing changed,
-      // and a new attempt still has to match the current head (A-PRT-104).
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: SchemaApplyInput,
-        expired: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const earlier = earlierSchemaApply(tx, input);
-        return earlier === null
-          ? onlyReceiptTells(expired)
-          : compareWithEarlier(input.reportDigest, earlier, input.reportDigest);
-      },
-    },
-    handler: (ctx: StorageWriteContext, input: SchemaApplyInput): void => {
-      const { expectedHead, nextHead } = input;
-      if (
-        !expectedHead ||
-        !nextHead ||
-        expectedHead.workspaceId !== input.workspaceId ||
-        nextHead.workspaceId !== input.workspaceId ||
-        nextHead.knowledgeBaseId !== expectedHead.knowledgeBaseId ||
-        expectedHead.notebookCommit !== input.baseRevision ||
-        nextHead.notebookCommit !== input.baseRevision ||
-        expectedHead.schemaContent.reference.contentDigest !== input.baseSchemaDigest ||
-        nextHead.schemaContent.reference.contentDigest !== input.candidateSchemaDigest
-      ) {
-        invalidRequest('schema-apply-head', 'apply');
-      }
-      casUpdateHeadInTx(ctx.tx, expectedHead, nextHead);
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          actor: input.actor,
-          category: 'knowledge',
-          action: 'knowledge.schema.apply',
-          outcome: 'succeeded',
-          resource: `knowledge-schema-report:${input.reportDigest}`,
-          summary: 'Reviewed Workspace schema applied.',
-        })
-      );
-    },
-  },
 });
-
-const Sha256DigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-
-const SchemaApplyPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  baseRevision: z.string().min(1),
-  baseSchemaDigest: Sha256DigestSchema,
-  candidateSchemaDigest: Sha256DigestSchema,
-  reportDigest: Sha256DigestSchema,
-});
-
-interface SchemaApplyInput extends z.infer<typeof SchemaApplyPayloadSchema> {
-  readonly caller: StorageCaller;
-  /** The head that the report was made from, and the same head with the new schema. */
-  readonly expectedHead?: ControlKnowledgeHead | undefined;
-  readonly nextHead?: ControlKnowledgeHead | undefined;
-}
-
-interface SchemaApplyOutput {
-  readonly workspaceId: string;
-  readonly notebookRevision: string;
-  readonly baseSchemaDigest: string;
-  readonly candidateSchemaDigest: string;
-  readonly reportDigest: string;
-}
-
-/** The report digest of the schema change that this actor made under this request ID, or null. */
-function earlierSchemaApply(tx: StorageReadTx, input: SchemaApplyInput): string | null {
-  const prefix = 'knowledge-schema-report:';
-  for (const { resource, actorJson } of tx.all<{
-    readonly resource: string | null;
-    readonly actorJson: string | null;
-  }>(
-    `SELECT resource, actor_json AS actorJson
-     FROM audit_events
-     WHERE workspace_id = ? AND action = 'knowledge.schema.apply' AND request_id = ?`,
-    input.workspaceId,
-    input.requestId
-  )) {
-    const actor = actorJson === null ? null : (JSON.parse(actorJson) as { id?: unknown } | null);
-    if (actor?.id !== input.actor.id) continue;
-    // A record that names no report shows a change whose input nothing tells.
-    return resource?.startsWith(prefix) ? resource.slice(prefix.length) : '';
-  }
-  return null;
-}
 
 const ProposalIdPattern = /^kp_[a-f0-9]{64}$/;
 

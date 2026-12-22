@@ -33,6 +33,9 @@ import {
  * A page is open when everything that it cites is open, through every step: a page made from a
  * private conversation stays closed to everybody who may not read that conversation. What closes a
  * page is never told to the reader.
+ *
+ * A page that only cites something broken is not open either, but it keeps nothing from the reader.
+ * Whoever looks after the notebook has to find it. `withheldPages` names the pages that they may not.
  */
 
 /** The page that gives an overview of a notebook. */
@@ -65,15 +68,26 @@ export interface NotebookPages {
   readonly revision: string;
   readonly knowledgeBaseId: string;
   readonly pageScopeId: string;
-  /** The exact scope schema of this revision. */
-  readonly scopeSchemaText: string;
   /** Who made this revision, from what. */
   readonly metadata: NotebookCommitMetadata;
   /** Every page except the ones for navigation. */
   readonly pages: ReadonlyMap<string, NotebookPage>;
   readonly overview: NotebookPage | null;
+  /** The pages for navigation, by id. */
+  readonly navigationIds: readonly string[];
+  /** The Scope Schema that belongs to this revision. */
+  readonly scopeSchemaText: string;
   /** The Sources that this answer may use. */
   readonly sources: ReadonlyMap<string, SourcePointer>;
+  /** The stored text of each of these Sources. */
+  readonly sourceTexts: ReadonlyMap<string, string>;
+  /** Whether the notebook has Sources that this answer may not use. */
+  readonly withholdsSources: boolean;
+  /**
+   * The pages that came, through any step, from something that this answer may not show. When a model
+   * reads the answer, sensitive pages and what cites them count too.
+   */
+  readonly withheldPages: (toModel: boolean) => ReadonlySet<string>;
   /** Why a page cannot be used as a fact in one of these states, or null when it can. */
   readonly exclusionOf: (
     page: NotebookPage,
@@ -101,8 +115,12 @@ function readPage(id: string, content: string): Omit<NotebookPage, 'isOpen'> {
   };
 }
 
+/** Whether a page is kept from every model. */
+const isSensitive = ({ sensitivity }: Pick<NotebookPage, 'sensitivity'>): boolean =>
+  sensitivity === 'restricted' || sensitivity === 'confidential';
+
 /** The record of work that a reference names, or null for a reference of another kind. */
-function workReference(
+export function workReference(
   reference: string
 ): { readonly kind: keyof WorkSources; readonly id: string } | null {
   const [, turnOrItem, id] = /^(turn|item):([^@]+)$/.exec(reference) ?? [];
@@ -146,7 +164,9 @@ interface StoredNotebook {
   readonly scopeSchemaText: string;
   readonly metadata: NotebookCommitMetadata;
   readonly read: readonly Omit<NotebookPage, 'isOpen'>[];
+  readonly navigationIds: readonly string[];
   readonly pointers: ReadonlyMap<string, SourcePointer>;
+  readonly pointerTexts: Readonly<Record<string, string>>;
 }
 
 async function readStored(
@@ -156,21 +176,32 @@ async function readStored(
   const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   const { notebook, scopeSchemaText } = await loadNotebookForHead(workspaceRoot, head, signal);
   const { entries } = await notebook.inspectRevisionAsync(head.notebookCommit);
-  const pageIds = Object.keys(entries)
-    .map((path) => path.slice(0, -'.md'.length))
-    .filter((id) => id === OVERVIEW_PAGE_ID || !['index', 'log'].includes(basename(id)));
-  const { files, metadata, sources } = await notebook.readRevisionWithSourcesAsync(
-    head.notebookCommit,
-    { pageIds, sources: true }
-  );
+  const allIds = Object.keys(entries).map((path) => path.slice(0, -'.md'.length));
+  const isNavigation = (id: string) => ['index', 'log'].includes(basename(id));
+  const pageIds = allIds.filter((id) => id === OVERVIEW_PAGE_ID || !isNavigation(id));
+  const {
+    files,
+    metadata,
+    sources: pointerTexts = {},
+  } = await notebook.readRevisionWithSourcesAsync(head.notebookCommit, { pageIds, sources: true });
   const read: Omit<NotebookPage, 'isOpen'>[] = [];
   for (const id of pageIds) {
     read.push(readPage(id, files[`${id}.md`] as string));
     if (read.length % PAGES_PER_STEP === 0) await yieldToMain();
   }
-  const pointers = decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, sources ?? {});
+  const pointers = decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, pointerTexts);
   signal?.throwIfAborted();
-  return { head, workspaceRoot, notebook, scopeSchemaText, metadata, read, pointers };
+  return {
+    head,
+    workspaceRoot,
+    notebook,
+    scopeSchemaText,
+    metadata,
+    read,
+    navigationIds: allIds.filter(isNavigation),
+    pointers,
+    pointerTexts,
+  };
 }
 
 /**
@@ -206,7 +237,8 @@ async function readCurrent(
     ));
   const stored =
     earlier && isDeepStrictEqual(earlier.head, head) ? earlier : await readStored(scope, head);
-  const { workspaceRoot, notebook, scopeSchemaText, metadata, read, pointers } = stored;
+  const { workspaceRoot, notebook, scopeSchemaText, metadata, read, pointers, pointerTexts } =
+    stored;
   const revision = head.notebookCommit;
   const open = await readOpenSources(scope, outputThreadId, workBehind(read, pointers.values()));
   const openWork = {
@@ -255,7 +287,7 @@ async function readCurrent(
             target !== undefined &&
             (!cited.contentDigest || cited.contentDigest === target.contentDigest) &&
             target.sensitivity !== null &&
-            !['restricted', 'confidential'].includes(target.sensitivity) &&
+            !isSensitive(target) &&
             isOpen(target)
           );
         }
@@ -268,6 +300,28 @@ async function readCurrent(
   const all = new Map(read.map((page) => [page.id, { ...page, isOpen: isOpen(page) }]));
   const overview = all.get(OVERVIEW_PAGE_ID) ?? null;
   all.delete(OVERVIEW_PAGE_ID);
+
+  function withheldPages(toModel: boolean): ReadonlySet<string> {
+    const citedBy = new Map<string, string[]>();
+    const withheld = new Set<string>();
+    for (const page of read) {
+      if (toModel && isSensitive(page)) withheld.add(page.id);
+      for (const reference of page.sourceReferences) {
+        const work = workReference(reference);
+        const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());
+        const cited = parseKnowledgePageSourceReference(reference, pageScopeId);
+        if (work && !openWork[work.kind].has(work.id)) withheld.add(page.id);
+        if (targetId && pointers.has(targetId) && !sources.has(targetId)) withheld.add(page.id);
+        if (cited) {
+          const { objectId } = cited.reference;
+          citedBy.set(objectId, [...(citedBy.get(objectId) ?? []), page.id]);
+        }
+      }
+    }
+    // A set visits what is added during the visit, so this follows every step.
+    for (const id of withheld) for (const citing of citedBy.get(id) ?? []) withheld.add(citing);
+    return withheld;
+  }
 
   const contradicted = unresolvedNotebookSubjects(all, pageScopeId);
   const knowledgeIds = new Set(
@@ -291,9 +345,8 @@ async function readCurrent(
     page: NotebookPage,
     states: readonly PageState[]
   ): Promise<PageExclusion | null> {
-    const { document, sensitivity } = page;
-    if (sensitivity === 'restricted' || sensitivity === 'confidential')
-      return { reason: 'sensitive_content', contentDigest: null };
+    const { document } = page;
+    if (isSensitive(page)) return { reason: 'sensitive_content', contentDigest: null };
     const contentDigest = page.isOpen ? page.contentDigest : null;
     const lower = (
       eligibilityReason: NonNullable<PageExclusion['eligibilityReason']>
@@ -345,11 +398,15 @@ async function readCurrent(
     revision,
     knowledgeBaseId: head.knowledgeBaseId,
     pageScopeId,
-    scopeSchemaText,
     metadata,
     pages: all,
     overview,
+    navigationIds: stored.navigationIds,
+    scopeSchemaText,
     sources,
+    sourceTexts: new Map([...sources.keys()].map((id) => [id, pointerTexts[id] as string])),
+    withholdsSources: sources.size < pointers.size,
+    withheldPages,
     exclusionOf,
     refresh: () => readCurrent(scope, outputThreadId, stored),
   };

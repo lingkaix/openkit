@@ -755,6 +755,8 @@ export function validateKnowledgePageCandidate(input: {
   content: string;
   /** Current scope schema text, or the default schema when absent. */
   scopeSchemaText?: string;
+  /** The same schema when it was read before, for a caller that checks many pages. */
+  scopeSchema?: ParseScopeKnowledgeSchemaResult;
   /** Exact owner resolved by trusted operation admission; page metadata grants no permission. */
   expectedOwnerScope?: KnowledgeOwnerScope;
   /** Registered Source ids and digests in the owning scope. */
@@ -779,9 +781,10 @@ export function validateKnowledgePageCandidate(input: {
   }
 
   const parsedSchema =
-    input.scopeSchemaText !== undefined
+    input.scopeSchema ??
+    (input.scopeSchemaText !== undefined
       ? parseScopeKnowledgeSchema(input.scopeSchemaText)
-      : { ok: true as const, schema: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA, errors: [] as [] };
+      : { ok: true as const, schema: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA, errors: [] as [] });
 
   if (!parsedSchema.ok) {
     return buildReport('OpenKit-profile-valid', parsedSchema.errors);

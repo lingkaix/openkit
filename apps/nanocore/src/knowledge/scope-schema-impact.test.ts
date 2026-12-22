@@ -2,8 +2,14 @@ import { createHash } from 'node:crypto';
 import { formatReferenceUri } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
-import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT, updateOkfFrontmatter } from './okf.js';
-import { previewSchemaIndexImpact, schemaCandidateTreeNeedsReview } from './scope-schema-impact.js';
+import {
+  DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
+  parseScopeKnowledgeSchema,
+  updateOkfFrontmatter,
+} from './okf.js';
+import { checkSchemaRecords, previewSchemaIndexImpact } from './scope-schema-impact.js';
+
+/* What a report says about content that a candidate schema would change. */
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const ownerScope = { kind: 'workspace', workspaceId } as const;
@@ -44,220 +50,98 @@ const stale = serializeKnowledgePageFixture(
   ownerScope
 );
 
-it('classifies complete candidate trees against valid, restrictive and invalid schema content', () => {
-  const files = {
-    'index.md': '---\nokf_version: "0.2"\n---\n# Notebook\n',
-    'alpha.md': alpha,
-  };
-  const input = { workspaceId, files, candidateSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT };
-  expect(schemaCandidateTreeNeedsReview(input)).toBe(false);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      candidateSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace(
-        /^allowed_types:.*$/m,
-        'allowed_types: [Observation]'
-      ),
-    })
-  ).toBe(true);
-  expect(
-    schemaCandidateTreeNeedsReview({ ...input, candidateSchemaText: 'schema_version: [broken' })
-  ).toBe(true);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      files: { ...files, 'unchanged-malformed.md': '---\ntype: [broken\n---\n' },
-    })
-  ).toBe(true);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      files: { ...files, 'foreign.md': alpha.replace(workspaceId, `${workspaceId}-foreign`) },
-    })
-  ).toBe(true);
-  expect(files['alpha.md']).toBe(alpha);
+/** The default schema with other allowed types. */
+const allowing = (types: string) =>
+  DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace(/^allowed_types:.*$/m, `allowed_types: [${types}]`);
+const ofType = (path: string, type: string, extra: Record<string, string> = {}) =>
+  updateOkfFrontmatter({ path, content: alpha, updates: { type, ...extra } });
+
+it('checks each page and Source against the candidate, and says what is wrong but not with what', async () => {
+  const sourcePath = `@sources/${sourceId}.md`;
+  const files = new Map([
+    ['alpha.md', alpha],
+    ['malformed.md', '---\ntype: [broken\n---\n'],
+    ['foreign.md', alpha.replaceAll(workspaceId, workspaceId.replace(/1$/, '2'))],
+    ['observation.md', ofType('observation.md', 'Observation')],
+    ['draft.md', ofType('draft.md', 'Observation', { openkit_status: 'draft', status: 'draft' })],
+    [sourcePath, ofType(sourcePath, 'SourceSummary')],
+  ]);
+  const check = async (schemaText: string) =>
+    Object.fromEntries(
+      (await checkSchemaRecords(workspaceId, files, parseScopeKnowledgeSchema(schemaText))).map(
+        ({ path, status, diagnostics }) => [path, [status, ...diagnostics.map(({ code }) => code)]]
+      )
+    );
+  expect(await check(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT)).toMatchObject({
+    'alpha.md': ['valid'],
+    'malformed.md': ['needs-review', 'okf.invalid_yaml', 'okf.missing_type'],
+    'foreign.md': ['needs-review', expect.any(String)],
+    'observation.md': ['valid'],
+    'draft.md': ['valid'],
+    [sourcePath]: ['valid'],
+  });
+  const refused = 'scope_schema.type_not_allowed';
+  expect(await check(allowing('KnowledgePage'))).toMatchObject({
+    'alpha.md': ['valid'],
+    'observation.md': ['needs-review', refused],
+    'draft.md': ['invalid-draft', refused],
+    [sourcePath]: ['needs-review', refused],
+  });
+  expect((await check('schema_version: [broken'))['alpha.md']?.[0]).toBe('needs-review');
 });
 
-it('includes SourceSummary members and unchanged Pages in full candidate-tree eligibility', () => {
-  const candidateSchemaText = DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace(
-    /^allowed_types:.*$/m,
-    'allowed_types: [KnowledgePage]'
+const notebook = (files: Record<string, string>) => ({
+  pages: new Map(Object.entries(files)),
+  pageScopeId,
+  registeredSources: new Map([[sourceId, sourceDigest]]),
+  scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
+});
+const rows = ({ impact }: Awaited<ReturnType<typeof previewSchemaIndexImpact>>) =>
+  impact.map(({ id, changes, needsReview }) => [id, changes, needsReview]);
+
+it('finds no impact on the indexes when only a comment changes', async () => {
+  const result = await previewSchemaIndexImpact(
+    notebook({ zeta, stale, alpha }),
+    `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}\n# Same constraints.\n`,
+    true
   );
-  // These are pure schema inputs. Current Source descriptor/provenance admission stays with preview.
-  const sourceSummary = updateOkfFrontmatter({
-    path: `@sources/${sourceId}.md`,
-    content: alpha,
-    updates: { type: 'SourceSummary' },
-  });
-  const input = { workspaceId, candidateSchemaText, files: { 'alpha.md': alpha } };
-  expect(schemaCandidateTreeNeedsReview(input)).toBe(false);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      candidateSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-      files: { ...input.files, [`@sources/${sourceId}.md`]: sourceSummary },
-    })
-  ).toBe(false);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      files: { ...input.files, [`@sources/${sourceId}.md`]: sourceSummary },
-    })
-  ).toBe(true);
-  const unchangedObservation = updateOkfFrontmatter({
-    path: 'unchanged-observation.md',
-    content: alpha,
-    updates: { type: 'Observation' },
-  });
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      files: { ...input.files, 'unchanged-observation.md': unchangedObservation },
-    })
-  ).toBe(true);
+  expect(rows(result)).toEqual([
+    ['validation', false, false],
+    ['source-references', false, false],
+    ['links', false, false],
+  ]);
+  expect(result.after).toEqual(result.before);
 });
 
-it('preserves the reserved-only and empty-tree predicate for an invalid schema', () => {
-  const input = { workspaceId, candidateSchemaText: 'schema_version: [broken' };
-  expect(schemaCandidateTreeNeedsReview({ ...input, files: {} })).toBe(false);
-  expect(
-    schemaCandidateTreeNeedsReview({
-      ...input,
-      files: { 'index.md': '---\nokf_version: "0.2"\n---\n# Notebook\n' },
-    })
-  ).toBe(false);
+it('asks for a review when pages and links would no longer be found', async () => {
+  const result = await previewSchemaIndexImpact(
+    notebook({ zeta, alpha }),
+    allowing('Observation'),
+    true
+  );
+  expect(rows(result)).toEqual([
+    ['validation', true, true],
+    ['source-references', false, false],
+    ['links', true, true],
+  ]);
+  expect(result.before.edges).toHaveLength(2);
+  expect(result.after.edges).toEqual([]);
 });
 
-it('retains exact validation, source-reference and link facts for a comment-only schema change', () => {
-  const files = {
-    'zeta.md': zeta,
-    'stale.md': stale,
-    'alpha.md': alpha,
-    // Source descriptor admission occurs before this content-only Page index projection.
-    [`@sources/${sourceId}.md`]: 'Source members must not become indexed Pages.',
-  };
-  const registeredSources = new Map([[sourceId, sourceDigest]]);
-  const originalFiles = { ...files };
-  const originalSources = [...registeredSources];
-  const impact = previewSchemaIndexImpact({
-    files,
-    scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-    candidateSchemaText: `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}\n# Same constraints.\n`,
-    pageScopeId,
-    registeredSources,
-  });
-  expect(impact.map(({ id, needsReview }) => [id, needsReview])).toEqual([
-    ['validation', false],
-    ['source-references', false],
-    ['links', false],
-  ]);
-  const [validation, references, links] = impact;
-  expect(validation!.before).toEqual([
-    expect.objectContaining({
-      conceptId: 'alpha',
-      path: 'knowledge/pages/alpha.md',
-      contentDigest: alphaDigest,
-      conformance: 'scope-schema-valid',
-      active: true,
-      indexed: true,
-      errors: [],
-    }),
-    expect.objectContaining({ conceptId: 'stale', indexed: false }),
-    expect.objectContaining({ conceptId: 'zeta', indexed: true, errors: [] }),
-  ]);
-  expect(references!.before).toEqual([
-    {
-      conceptId: 'stale',
-      path: 'knowledge/pages/stale.md',
-      reference: staleSourcePin,
-      kind: 'registered-source',
-      targetId: sourceId,
-      resolved: false,
-    },
-    {
-      conceptId: 'zeta',
-      path: 'knowledge/pages/zeta.md',
-      reference: pagePin,
-      kind: 'workspace-knowledge',
-      targetId: 'alpha',
-      resolved: true,
-    },
-    {
-      conceptId: 'zeta',
-      path: 'knowledge/pages/zeta.md',
-      reference: sourcePin,
-      kind: 'registered-source',
-      targetId: sourceId,
-      resolved: true,
-    },
-  ]);
-  expect(links!.before).toEqual([
-    { fromId: 'zeta', target: 'alpha.md', toId: 'alpha', resolved: true },
-    { fromId: 'zeta', target: 'missing.md', toId: 'missing', resolved: false },
-  ]);
-  for (const row of impact) expect(row.after).toEqual(row.before);
-  expect(files).toEqual(originalFiles);
-  expect([...registeredSources]).toEqual(originalSources);
+it('does not hold back a schema that only makes more pages valid', async () => {
+  const recipe = ofType('recipe.md', 'Recipe');
+  const allowed = parseScopeKnowledgeSchema(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT).schema;
+  const result = await previewSchemaIndexImpact(
+    notebook({ recipe, alpha }),
+    allowing([...(allowed?.allowedTypes ?? []), 'Recipe'].join(', ')),
+    true
+  );
+  expect(rows(result)[0]).toEqual(['validation', true, false]);
+  expect(result.before.records.map(({ indexed }) => indexed)).toEqual([true, false]);
+  expect(result.after.records.map(({ indexed }) => indexed)).toEqual([true, true]);
 });
 
-it('keeps broad indexChanged review flags even when source-reference facts do not change', () => {
-  const files = { 'zeta.md': zeta, 'alpha.md': alpha };
-  const impact = previewSchemaIndexImpact({
-    files,
-    scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-    candidateSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace(
-      /^allowed_types:.*$/m,
-      'allowed_types: [Observation]'
-    ),
-    pageScopeId,
-    registeredSources: new Map([[sourceId, sourceDigest]]),
-  });
-  // Characterize the existing broad flag; this extraction must not introduce class admission.
-  expect(impact.map(({ id, needsReview }) => [id, needsReview])).toEqual([
-    ['validation', true],
-    ['source-references', true],
-    ['links', true],
-  ]);
-  const [validation, references, links] = impact;
-  expect(validation!.after).toEqual([
-    expect.objectContaining({
-      conceptId: 'alpha',
-      contentDigest: alphaDigest,
-      active: true,
-      indexed: false,
-      errors: expect.arrayContaining([
-        expect.objectContaining({ code: 'scope_schema.type_not_allowed', field: 'type' }),
-      ]),
-    }),
-    expect.objectContaining({ conceptId: 'zeta', indexed: false }),
-  ]);
-  expect(references!.after).toEqual(references!.before);
-  expect(references!.before).toHaveLength(2);
-  expect(links!.before).toHaveLength(2);
-  expect(links!.after).toEqual([]);
-});
-
-it('marks each index for review under an invalid candidate even when all projections are empty', () => {
-  const input = {
-    scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-    candidateSchemaText: 'schema_version: [broken',
-    pageScopeId,
-    registeredSources: new Map<string, string | null>(),
-  };
-  expect(previewSchemaIndexImpact({ ...input, files: {} })).toEqual([
-    { id: 'validation', needsReview: true, before: [], after: [] },
-    { id: 'source-references', needsReview: true, before: [], after: [] },
-    { id: 'links', needsReview: true, before: [], after: [] },
-  ]);
-  const populated = previewSchemaIndexImpact({ ...input, files: { 'alpha.md': alpha } });
-  expect(populated.map(({ needsReview }) => needsReview)).toEqual([true, true, true]);
-  expect(populated[0]!.after).toEqual([
-    expect.objectContaining({
-      conceptId: 'alpha',
-      contentDigest: alphaDigest,
-      indexed: false,
-      errors: expect.arrayContaining([expect.objectContaining({ code: 'okf.invalid_yaml' })]),
-    }),
-  ]);
-  expect(populated[2]!.after).toEqual([]);
+it('asks for a review of every index when the candidate is no schema, also in an empty notebook', async () => {
+  const result = await previewSchemaIndexImpact(notebook({}), 'schema_version: [broken', false);
+  expect(result.impact.map(({ needsReview }) => needsReview)).toEqual([true, true, true]);
 });

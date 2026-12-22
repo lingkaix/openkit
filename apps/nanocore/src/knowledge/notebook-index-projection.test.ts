@@ -5,7 +5,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { projectWorkspaceKnowledgeIndexes } from './notebook-index-projection.js';
 import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT } from './okf.js';
 
-it('projects proposed schema eligibility from exact pinned inputs without changing their bytes', () => {
+it('projects proposed schema eligibility from exact pinned inputs without changing their bytes', async () => {
   const ownerScope = {
     kind: 'workspace',
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -44,11 +44,14 @@ it('projects proposed schema eligibility from exact pinned inputs without changi
     'allowed_types: [Observation]'
   );
   const input = { pages, pageScopeId, registeredSources };
-  const current = projectWorkspaceKnowledgeIndexes({
+  const current = await projectWorkspaceKnowledgeIndexes({
     ...input,
     scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
   });
-  const proposed = projectWorkspaceKnowledgeIndexes({ ...input, scopeSchemaText: proposedSchema });
+  const proposed = await projectWorkspaceKnowledgeIndexes({
+    ...input,
+    scopeSchemaText: proposedSchema,
+  });
 
   expect(current.records.map(({ conceptId, indexed }) => [conceptId, indexed])).toEqual([
     ['alpha', true],
@@ -98,4 +101,26 @@ it('projects proposed schema eligibility from exact pinned inputs without changi
   );
   expect([...pages]).toEqual(originalPages);
   expect([...registeredSources]).toEqual(originalSources);
+});
+
+it('lets other work run while it goes through a large notebook', async () => {
+  const pages = new Map(
+    Array.from({ length: 80 }, (_, index) => [`page-${index}`, `---\ntype: "Topic"\n---\n${index}`])
+  );
+  let turns = 0;
+  let isDone = false;
+  const count = () => {
+    turns += 1;
+    if (!isDone) setImmediate(count);
+  };
+  setImmediate(count);
+  const { records } = await projectWorkspaceKnowledgeIndexes({
+    pages,
+    pageScopeId: 'page/workspace/ws_x/kb_x',
+    registeredSources: new Map(),
+  });
+  isDone = true;
+  expect(records).toHaveLength(80);
+  // Eight pages for each turn, in each of the two passes.
+  expect(turns).toBeGreaterThanOrEqual(18);
 });

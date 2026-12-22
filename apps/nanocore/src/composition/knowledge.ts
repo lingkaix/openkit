@@ -17,7 +17,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
-/** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, review attention, and self User Memory. */
+/** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, care for the notebook, review attention, and self User Memory. */
 export function createKnowledgeModule(
   services: CoreServices,
   gateway: GatewayModule,

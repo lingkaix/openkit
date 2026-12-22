@@ -1,22 +1,24 @@
 import { posix } from 'node:path';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
-  DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
-  isActiveOpenKitKnowledgePage,
   type KnowledgeConformance,
   type KnowledgeValidationError,
   knowledgeReferenceErrors,
-  type OkfDocument,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
-  type ScopeKnowledgeSchema,
   stringFrontmatterField,
   stringListFrontmatterField,
   validateKnowledgePageCandidate,
 } from './okf.js';
+
+/*
+ * What the pages of one notebook revision say about themselves and each other: whether each page
+ * passes its checks, what it cites, and where it links to. The computation reads and stores nothing.
+ */
 
 /** Directed Markdown link edge between knowledge concepts. */
 export interface WorkspaceKnowledgeLinkEdge {
@@ -72,420 +74,175 @@ export interface WorkspaceKnowledgeSourceReference {
   resolved: boolean;
 }
 
-/** Content-only projection inputs; neither the current head nor caller authority is selected here. */
+/** The exact content to project. The caller decides which revision, and which pages a reader may see. */
 export interface NotebookIndexProjectionInput {
+  /** The text of each page by its id. */
   readonly pages: ReadonlyMap<string, string>;
+  /** Navigation pages that a link can lead to. They are not checked as Knowledge. */
+  readonly navigationIds?: Iterable<string> | undefined;
   readonly pageScopeId: string;
   readonly scopeSchemaText?: string | undefined;
   readonly registeredSources: ReadonlyMap<string, string | null>;
+  /** Cited records of work that their owner has found. */
+  readonly resolvedWork?: ReadonlySet<string> | undefined;
 }
 
-/** Reuses the one validation/reference/link implementation without reading or publishing an index. */
-export function projectWorkspaceKnowledgeIndexes(input: NotebookIndexProjectionInput): {
-  records: WorkspaceKnowledgeValidationRecord[];
-  references: WorkspaceKnowledgeSourceReference[];
-  edges: WorkspaceKnowledgeLinkEdge[];
-} {
-  return {
-    records: buildKnowledgeValidationRecords(input),
-    references: buildKnowledgeSourceReferences(input),
-    edges: buildKnowledgeLinkEdges(input),
-  };
+export interface WorkspaceKnowledgeIndexes {
+  readonly records: WorkspaceKnowledgeValidationRecord[];
+  readonly references: WorkspaceKnowledgeSourceReference[];
+  readonly edges: WorkspaceKnowledgeLinkEdge[];
 }
 
-/**
- * Reads Knowledge ids from one pinned Notebook tree.
- *
- * @param pages Exact page bytes from one Notebook revision.
- * @returns Knowledge ids available for canonical same-base Page references.
- */
-export function readKnowledgePageIds(pages: ReadonlyMap<string, string>): Set<string> {
-  const ids = new Set<string>();
+/** How many pages one step computes before other work gets its turn. */
+const PAGES_PER_STEP = 8;
 
-  for (const [knowledgePageId, content] of pages) {
-    const path = `knowledge/pages/${knowledgePageId}.md`;
-    const parsed = parseOkfDocument({ path, content });
-
-    if (parsed.ok) {
-      ids.add(
-        stringFrontmatterField(parsed.document, 'openkit_entry_id') ??
-          parsed.document.conceptId ??
-          knowledgePageId
-      );
-    }
-  }
-
-  return ids;
-}
-
-/** Checks only exact same-base page bytes in the selected Notebook tree; native retrieval still owns current access. */
-export function verifiedKnowledgePageSourceReferences(
-  references: readonly string[],
-  pages: ReadonlyMap<string, string>,
-  pageScopeId: string
-): ReadonlySet<string> {
-  return new Set(
-    references.filter((reference) => {
-      const parsed = parseKnowledgePageSourceReference(reference, pageScopeId);
-      if (!parsed) return false;
-      const content = pages.get(parsed.reference.objectId);
-      return (
-        content !== undefined &&
-        (parsed.contentDigest === undefined ||
-          `sha256:${sha256Hex(content)}` === parsed.contentDigest)
-      );
-    })
-  );
-}
-
-/**
- * Returns whether source-prefixed references resolve to registered sources.
- *
- * @param document Parsed OKF document.
- * @param registeredSources Registered Source ids and digests for the Workspace.
- * @returns True when all source-prefixed references resolve.
- */
-function sourceReferencesResolve(
-  document: OkfDocument,
-  registeredSources: ReadonlyMap<string, string | null>,
-  knowledgeIds: ReadonlySet<string>,
-  resolvedReferences?: ReadonlySet<string>,
-  pageScopeId?: string
-): boolean {
-  if (stringListFrontmatterField(document, 'source_refs') === null) {
-    return false;
-  }
-
-  return (
-    knowledgeReferenceErrors(
-      document,
-      registeredSources,
-      knowledgeIds,
-      resolvedReferences,
-      pageScopeId
-    ).length === 0
-  );
-}
-
-/**
- * Returns whether one Page may enter proof-neutral persisted search projections.
- *
- * Accepted Pages require request-scoped Proposal/Review or import proof and are added only by the
- * governed retrieval owner; user-authored Pages can be indexed from their file-owned authority.
- *
- * @param document Parsed authoritative Page.
- * @param schema Current Workspace Knowledge schema.
- * @param registeredSources Current registered Source identities and digests.
- * @param knowledgeIds Current Workspace Knowledge identities.
- * @param pageScopeId Exact retained Workspace page collection.
- * @param resolvedReferences Page references verified against the exact selected tree.
- * @returns True only for an active, valid, directly user-authored Page.
- */
-function isStaticKnowledgeIndexPage(
-  document: OkfDocument,
-  schema: ScopeKnowledgeSchema,
-  registeredSources: ReadonlyMap<string, string | null>,
-  knowledgeIds: ReadonlySet<string>,
-  pageScopeId: string,
-  resolvedReferences: ReadonlySet<string>
-): boolean {
-  return (
-    stringFrontmatterField(document, 'review_state') === 'user-authored' &&
-    isActiveOpenKitKnowledgePage(document, schema) &&
-    sourceReferencesResolve(
-      document,
-      registeredSources,
-      knowledgeIds,
-      resolvedReferences,
-      pageScopeId
-    )
-  );
-}
-
-/**
- * Builds validation report records for file-backed knowledge pages.
- *
- * @param input Exact pinned Page/Source bytes and proposed or current schema.
- * @returns Validation records for knowledge pages.
- */
-function buildKnowledgeValidationRecords({
+/** Computes the validation report, the source references and the links of these pages. */
+export async function projectWorkspaceKnowledgeIndexes({
   pages,
+  navigationIds = [],
   pageScopeId,
   scopeSchemaText,
   registeredSources,
-}: NotebookIndexProjectionInput): WorkspaceKnowledgeValidationRecord[] {
-  const knowledgeIds = readKnowledgePageIds(pages);
-  const records: WorkspaceKnowledgeValidationRecord[] = [];
-
-  for (const [knowledgePageId, content] of pages) {
-    const path = `knowledge/pages/${knowledgePageId}.md`;
-    const workspacePath = `knowledge/pages/${knowledgePageId}.md`;
-    const contentDigest = `sha256:${sha256Hex(content)}`;
+  resolvedWork = new Set(),
+}: NotebookIndexProjectionInput): Promise<WorkspaceKnowledgeIndexes> {
+  const read = [];
+  const digests = new Map<string, string>();
+  const knowledgeIds = new Set<string>();
+  const conceptIds = new Set(navigationIds);
+  for (const [id, content] of pages) {
+    const path = `knowledge/pages/${id}.md`;
     const parsed = parseOkfDocument({ path, content });
+    const contentDigest = `sha256:${sha256Hex(content)}`;
+    digests.set(id, contentDigest);
+    if (parsed.ok) {
+      const { conceptId } = parsed.document;
+      knowledgeIds.add(stringFrontmatterField(parsed.document, 'openkit_entry_id') ?? conceptId);
+      conceptIds.add(conceptId);
+    }
+    read.push({ id, path, content, contentDigest, document: parsed.document });
+    if (read.length % PAGES_PER_STEP === 0) await yieldToMain();
+  }
 
-    const report = validateKnowledgePageCandidate({
+  const scopeSchema = scopeSchemaText ? parseScopeKnowledgeSchema(scopeSchemaText) : undefined;
+  const records: WorkspaceKnowledgeValidationRecord[] = [];
+  const references: WorkspaceKnowledgeSourceReference[] = [];
+  const edges: WorkspaceKnowledgeLinkEdge[] = [];
+  for (const { id, path, content, contentDigest, document } of read) {
+    const conceptId = document?.conceptId ?? id;
+    const cited = (document && stringListFrontmatterField(document, 'source_refs')) ?? [];
+    const resolvedReferences = new Set(
+      cited.filter((reference) => {
+        if (resolvedWork.has(reference)) return true;
+        const target = parseKnowledgePageSourceReference(reference, pageScopeId);
+        const current = target && digests.get(target.reference.objectId);
+        return Boolean(current) && (!target?.contentDigest || target.contentDigest === current);
+      })
+    );
+    const { conformance, errors } = validateKnowledgePageCandidate({
       pageScopeId,
-      resolvedReferences: verifiedKnowledgePageSourceReferences(
-        parsed.document ? (stringListFrontmatterField(parsed.document, 'source_refs') ?? []) : [],
-        pages,
-        pageScopeId
-      ),
+      resolvedReferences,
       path,
       content,
-      ...(scopeSchemaText ? { scopeSchemaText } : {}),
+      ...(scopeSchema ? { scopeSchema } : {}),
       registeredSources,
       knowledgeIds,
     });
-    const active = parsed.document?.frontmatter.openkit_status === 'active';
-    const reviewState = parsed.document
-      ? stringFrontmatterField(parsed.document, 'review_state')
-      : null;
-    const title = parsed.document ? stringFrontmatterField(parsed.document, 'title') : null;
-
+    const active = document?.frontmatter.openkit_status === 'active';
+    const title = document && stringFrontmatterField(document, 'title');
+    // Whether an accepted page counts depends on its review, which retrieval checks for each answer.
+    const indexed =
+      active &&
+      stringFrontmatterField(document, 'review_state') === 'user-authored' &&
+      conformance === 'scope-schema-valid' &&
+      errors.length === 0;
     records.push({
-      conceptId: parsed.document?.conceptId ?? knowledgePageId,
-      path: workspacePath,
+      conceptId,
+      path,
       contentDigest,
       ...(title ? { title } : {}),
-      conformance: report.conformance,
+      conformance,
       active,
-      indexed:
-        active &&
-        reviewState === 'user-authored' &&
-        report.conformance === 'scope-schema-valid' &&
-        report.errors.length === 0,
-      errors: report.errors,
+      indexed,
+      errors,
     });
-  }
-
-  return records.sort((left, right) => compareCodeUnits(left.conceptId, right.conceptId));
-}
-
-/**
- * Builds source-reference index records for parseable file-backed knowledge pages.
- *
- * @param input Exact pinned Page/Source bytes and proposed or current schema.
- * @returns Source-reference records declared by knowledge pages.
- */
-function buildKnowledgeSourceReferences({
-  pages,
-  pageScopeId,
-  registeredSources,
-}: NotebookIndexProjectionInput): WorkspaceKnowledgeSourceReference[] {
-  const knowledgeIds = readKnowledgePageIds(pages);
-  const references: WorkspaceKnowledgeSourceReference[] = [];
-
-  for (const [knowledgePageId, content] of pages) {
-    const path = `knowledge/pages/${knowledgePageId}.md`;
-    const parsed = parseOkfDocument({ path, content });
-    const document = parsed.document;
-    const sourceRefs = document ? stringListFrontmatterField(document, 'source_refs') : null;
-
-    if (!document || sourceRefs === null) {
-      continue;
-    }
-
-    const conceptId = document.conceptId ?? knowledgePageId;
-    const workspacePath = `knowledge/pages/${knowledgePageId}.md`;
-    const resolvedReferences = verifiedKnowledgePageSourceReferences(
-      sourceRefs,
-      pages,
-      pageScopeId
-    );
-
-    for (const reference of sourceRefs) {
-      references.push(
-        classifyKnowledgeSourceReference({
-          conceptId,
-          path: workspacePath,
+    for (const reference of cited)
+      references.push({
+        conceptId,
+        path,
+        reference,
+        ...classifyReference(
           reference,
-          registeredSources,
-          knowledgeIds,
-          pageScopeId,
-          resolvedReferences,
-        })
-      );
-    }
+          { pageScopeId, registeredSources, knowledgeIds },
+          resolvedReferences
+        ),
+      });
+    if (indexed)
+      for (const target of extractMarkdownLinkTargets(document.body)) {
+        const toId = normalizeKnowledgeLinkTarget(conceptId, target);
+        if (toId) edges.push({ fromId: conceptId, target, toId, resolved: conceptIds.has(toId) });
+      }
+    if (records.length % PAGES_PER_STEP === 0) await yieldToMain();
   }
 
-  return references.sort((left, right) =>
-    compareCodeUnits(
-      `${left.conceptId}\u0000${left.reference}`,
-      `${right.conceptId}\u0000${right.reference}`
-    )
-  );
+  return {
+    records: records.sort((left, right) => compareCodeUnits(left.conceptId, right.conceptId)),
+    references: references.sort((left, right) =>
+      compareCodeUnits(
+        `${left.conceptId}\u0000${left.reference}`,
+        `${right.conceptId}\u0000${right.reference}`
+      )
+    ),
+    edges: edges.sort((left, right) =>
+      compareCodeUnits(`${left.fromId}\u0000${left.target}`, `${right.fromId}\u0000${right.target}`)
+    ),
+  };
 }
 
-/**
- * Classifies one knowledge page source reference against local workspace indexes.
- *
- * @param input Reference and local target sets.
- * @returns Classified source-reference index record.
- */
-function classifyKnowledgeSourceReference(input: {
-  /** Concept id declaring the reference. */
-  conceptId: string;
-  /** Workspace-relative page path declaring the reference. */
-  path: string;
-  /** Raw source reference. */
-  reference: string;
-  /** Registered Workspace Source ids and digests. */
-  registeredSources: ReadonlyMap<string, string | null>;
-  /** File-backed workspace knowledge ids. */
-  knowledgeIds: ReadonlySet<string>;
-  /** Exact current Workspace page collection. */
-  pageScopeId: string;
-  /** Page references verified against the exact selected tree. */
-  resolvedReferences: ReadonlySet<string>;
-}): WorkspaceKnowledgeSourceReference {
-  if (input.reference.startsWith('source:')) {
-    const resolution = resolveRegisteredKnowledgeSourceReference(
-      input.reference,
-      input.registeredSources
-    );
-
+/** Says what kind of thing a page cites, and whether it is there. */
+function classifyReference(
+  reference: string,
+  notebook: {
+    readonly pageScopeId: string;
+    readonly registeredSources: ReadonlyMap<string, string | null>;
+    readonly knowledgeIds: ReadonlySet<string>;
+  },
+  resolvedReferences: ReadonlySet<string>
+): Pick<WorkspaceKnowledgeSourceReference, 'kind' | 'targetId' | 'resolved'> {
+  const { pageScopeId, registeredSources, knowledgeIds } = notebook;
+  if (reference.startsWith('source:'))
     return {
-      conceptId: input.conceptId,
-      path: input.path,
-      reference: input.reference,
       kind: 'registered-source',
-      ...resolution,
+      ...resolveRegisteredKnowledgeSourceReference(reference, registeredSources),
     };
-  }
-
-  if (input.reference.startsWith('openkit:')) {
+  if (reference.startsWith('openkit:')) {
     const targetId =
-      parseKnowledgePageSourceReference(input.reference, input.pageScopeId)?.reference.objectId ??
-      null;
-
+      parseKnowledgePageSourceReference(reference, pageScopeId)?.reference.objectId ?? null;
     return {
-      conceptId: input.conceptId,
-      path: input.path,
-      reference: input.reference,
       kind: 'workspace-knowledge',
       targetId,
       resolved:
-        targetId !== null &&
-        input.knowledgeIds.has(targetId) &&
-        input.resolvedReferences.has(input.reference),
+        targetId !== null && knowledgeIds.has(targetId) && resolvedReferences.has(reference),
     };
   }
-
-  const resolved =
-    knowledgeReferenceErrors(
-      {
-        path: input.path,
-        conceptId: input.conceptId,
-        frontmatter: { source_refs: [input.reference] },
-        body: '',
-        reserved: false,
-      },
-      input.registeredSources,
-      input.knowledgeIds,
-      input.resolvedReferences,
-      input.pageScopeId
-    ).length === 0;
-
+  const document = {
+    path: '',
+    conceptId: '',
+    frontmatter: { source_refs: [reference] },
+    body: '',
+    reserved: false,
+  };
   return {
-    conceptId: input.conceptId,
-    path: input.path,
-    reference: input.reference,
     kind: 'external-reference',
     targetId: null,
-    resolved,
-  };
-}
-
-/**
- * Builds directed knowledge-page link edges from active Markdown bodies.
- *
- * @param input Exact pinned Page/Source bytes and proposed or current schema.
- * @returns Directed knowledge link edges.
- */
-function buildKnowledgeLinkEdges({
-  pages,
-  pageScopeId,
-  scopeSchemaText,
-  registeredSources,
-}: NotebookIndexProjectionInput): WorkspaceKnowledgeLinkEdge[] {
-  const parsedSchema = scopeSchemaText ? parseScopeKnowledgeSchema(scopeSchemaText) : null;
-  const schema = parsedSchema
-    ? parsedSchema.ok
-      ? parsedSchema.schema
-      : null
-    : DEFAULT_SCOPE_KNOWLEDGE_SCHEMA;
-  const knowledgeIds = readKnowledgePageIds(pages);
-  const conceptIds = readKnowledgePageConceptIds(pages);
-  const edges: WorkspaceKnowledgeLinkEdge[] = [];
-
-  if (!schema) {
-    return edges;
-  }
-
-  for (const [knowledgePageId, content] of pages) {
-    const path = `knowledge/pages/${knowledgePageId}.md`;
-    const parsed = parseOkfDocument({ path, content });
-
-    if (
-      !parsed.ok ||
-      !isStaticKnowledgeIndexPage(
-        parsed.document,
-        schema,
+    resolved:
+      knowledgeReferenceErrors(
+        document,
         registeredSources,
         knowledgeIds,
-        pageScopeId,
-        verifiedKnowledgePageSourceReferences(
-          stringListFrontmatterField(parsed.document, 'source_refs') ?? [],
-          pages,
-          pageScopeId
-        )
-      )
-    ) {
-      continue;
-    }
-
-    const fromId = parsed.document.conceptId ?? knowledgePageId;
-
-    for (const target of extractMarkdownLinkTargets(parsed.document.body)) {
-      const toId = normalizeKnowledgeLinkTarget(parsed.document.conceptId, target);
-
-      if (!toId) {
-        continue;
-      }
-
-      edges.push({
-        fromId,
-        target,
-        toId,
-        resolved: conceptIds.has(toId),
-      });
-    }
-  }
-
-  return edges.sort((left, right) =>
-    compareCodeUnits(`${left.fromId}\u0000${left.target}`, `${right.fromId}\u0000${right.target}`)
-  );
-}
-
-/**
- * Reads concept ids from one pinned Notebook tree.
- *
- * @param pages Exact page bytes from one Notebook revision.
- * @returns Concept ids available for Markdown link resolution.
- */
-function readKnowledgePageConceptIds(pages: ReadonlyMap<string, string>): Set<string> {
-  const ids = new Set<string>();
-
-  for (const [knowledgePageId, content] of pages) {
-    const path = `knowledge/pages/${knowledgePageId}.md`;
-    const parsed = parseOkfDocument({ path, content });
-
-    if (parsed.ok) {
-      ids.add(parsed.document.conceptId ?? knowledgePageId);
-    }
-  }
-
-  return ids;
+        resolvedReferences,
+        pageScopeId
+      ).length === 0,
+  };
 }
 
 /**

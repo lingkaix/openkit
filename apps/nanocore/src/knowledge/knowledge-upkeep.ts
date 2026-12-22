@@ -1,45 +1,58 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import {
-  ApplyKnowledgeSchemaResponseSchema,
-  KnowledgeDerivedIndexesResponseSchema,
-  KnowledgeManagerHealthCheckResponseSchema,
-  KnowledgeManagerSuggestRepairResponseSchema,
+import type {
+  ApplyKnowledgeSchemaResponse,
+  KnowledgeManagerSuggestRepairResponse,
+  PreviewKnowledgeSchemaResponse,
 } from '@openkit/app-api-schemas';
-import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import {
-  type KnowledgeSchemaReviewReport,
-  KnowledgeSchemaReviewReportSchema,
-} from '@openkit/protocol/retained';
+  canonicalJsonText,
+  compareCodeUnits,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { KnowledgeSchemaReviewReportSchema } from '@openkit/protocol/retained';
+import { z } from 'zod';
+import { prepareAuditEvent } from '../audit-events.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
+import {
+  fileWorkerReadVerifiedText,
+  fileWorkerWriteAtomic,
+} from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { knowledgeStorageOperations } from '../storage-operations/knowledge.js';
 import {
-  assertPagesUnchanged,
+  knowledgeStorageOperations,
+  SCHEMA_REPORT_RESOURCE,
+} from '../storage-operations/knowledge.js';
+import {
   type KnowledgeAsker,
   knowledgeAsker,
   pageTitle,
+  receiveNotebookInfluence,
 } from './knowledge-retrieval.js';
 import { NotebookError } from './notebook-error.js';
-import { projectWorkspaceKnowledgeIndexes } from './notebook-index-projection.js';
+import {
+  type NotebookIndexProjectionInput,
+  projectWorkspaceKnowledgeIndexes,
+} from './notebook-index-projection.js';
 import {
   type NotebookPage,
   type NotebookPages,
-  OVERVIEW_PAGE_ID,
   readNotebookPages,
+  workReference,
 } from './notebook-pages.js';
-import { stringFrontmatterField } from './okf.js';
+import { parseScopeKnowledgeSchema, stringFrontmatterField } from './okf.js';
 import {
-  previewNotebookSchemaContent,
+  checkSchemaRecords,
   previewSchemaIndexImpact,
-  schemaCandidateTreeNeedsReview,
+  schemaDiagnostics,
 } from './scope-schema-impact.js';
 import {
+  loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
   withWorkspaceKnowledgeWrite,
@@ -47,358 +60,259 @@ import {
 } from './workspace-knowledge-service.js';
 
 /*
- * How a person looks after a Workspace notebook: its derived indexes, its health, repair suggestions,
- * and changes of its scope schema.
+ * Care for the notebook of a Workspace: what its pages look like as a whole, what is wrong with them,
+ * and how a change of its Scope Schema is checked and applied.
  *
- * A read shows only the pages and Sources that are open to the caller, and says so. A schema change
- * needs a report on the complete notebook, so a caller who cannot read all of it gets no report.
+ * A reader learns nothing about pages that came from something that they may not see. In the lists
+ * such a page is absent. A schema report says that it is incomplete, and an incomplete report cannot
+ * be applied.
  */
 
-type Inventory = KnowledgeSchemaReviewReport['dependencyInventory'][number];
-type Suggestion = ReturnType<
-  typeof KnowledgeManagerSuggestRepairResponseSchema.parse
->['suggestions'][number];
+type SchemaReport = PreviewKnowledgeSchemaResponse;
+type RepairSuggestions = KnowledgeManagerSuggestRepairResponse['suggestions'];
 
-const digestOf = (value: unknown): string => `sha256:${sha256Hex(canonicalJsonText(value))}`;
-
-/** The current notebook, and the pages of it that the caller may read. */
-async function readOpenPages(asker: KnowledgeAsker): Promise<{
-  readonly notebook: NotebookPages;
-  readonly open: readonly NotebookPage[];
-}> {
-  await asker.assertCurrent();
-  const notebook = await readNotebookPages(asker.scope, asker.work?.threadId ?? null);
-  const all = notebook.overview
-    ? [notebook.overview, ...notebook.pages.values()]
-    : [...notebook.pages.values()];
-  return { notebook, open: all.filter(({ isOpen }) => isOpen) };
+/** The part of a notebook that its reader may see. */
+interface VisibleNotebook {
+  readonly pages: readonly NotebookPage[];
+  readonly isComplete: boolean;
+  /** The same as input for the indexes. */
+  readonly projected: NotebookIndexProjectionInput & { readonly scopeSchemaText: string };
 }
 
-/** Throws unless the caller may still read these pages and they did not change. */
-async function assertStillCurrent(
+function visiblePart(notebook: NotebookPages, toModel: boolean): VisibleNotebook {
+  const withheld = notebook.withheldPages(toModel);
+  const pages = [...notebook.pages.values()].filter(({ id }) => !withheld.has(id));
+  return {
+    pages,
+    isComplete: withheld.size === 0 && !notebook.withholdsSources,
+    projected: {
+      pages: new Map(pages.map(({ id, content }) => [id, content])),
+      navigationIds: notebook.navigationIds,
+      pageScopeId: notebook.pageScopeId,
+      scopeSchemaText: notebook.scopeSchemaText,
+      registeredSources: new Map(
+        [...notebook.sources].map(([id, { source }]) => [id, source.contentDigest])
+      ),
+      // A visible page cites only work that its reader may see, so that work was found.
+      resolvedWork: new Set(
+        pages.flatMap(({ sourceReferences }) => sourceReferences.filter(workReference))
+      ),
+    },
+  };
+}
+
+/** Computes an answer from the notebook, and gives it out only while the asker may still have it. */
+async function inspectNotebook<T>(
   asker: KnowledgeAsker,
-  notebook: NotebookPages,
-  pages: Iterable<NotebookPage>
-): Promise<void> {
+  inspect: (notebook: NotebookPages) => Promise<T>
+): Promise<T> {
+  const { scope, toModel, work } = asker;
+  const pinned = await readNotebookPages(scope, work?.threadId ?? null);
+  const answer = await inspect(pinned);
   await asker.assertCurrent();
-  const current = await notebook.refresh();
-  if (current.revision !== notebook.revision) throw new NotebookError('conflict', current.revision);
-  assertPagesUnchanged(current, pages);
+  const now = await pinned.refresh();
+  const known = pinned.withheldPages(toModel);
+  if (
+    now.revision !== pinned.revision ||
+    now.scopeSchemaText !== pinned.scopeSchemaText ||
+    now.sources.size < pinned.sources.size ||
+    [...now.withheldPages(toModel)].some((id) => !known.has(id))
+  )
+    throw new OperationError(
+      'conflict',
+      'The notebook changed during this request. Ask again.',
+      409,
+      { details: { currentRevision: now.revision } }
+    );
+  if (toModel) await receiveNotebookInfluence(scope, work?.turnId, pinned);
+  return answer;
 }
 
-const sourceDigests = ({ sources }: NotebookPages): ReadonlyMap<string, string> =>
-  new Map([...sources].map(([id, { source }]) => [id, source.contentDigest]));
+const collapsed = (title: string) => title.replace(/\s+/g, ' ').trim();
 
-/** The derived indexes of the pages that the caller may read, built now from the notebook. */
-async function readIndexes(asker: KnowledgeAsker) {
-  const { workspaceId } = asker.scope.owner;
-  const { notebook, open } = await readOpenPages(asker);
-  const { records, references, edges } = projectWorkspaceKnowledgeIndexes({
-    pages: new Map(open.map(({ id, content }) => [id, content])),
-    pageScopeId: notebook.pageScopeId,
-    scopeSchemaText: notebook.scopeSchemaText,
-    registeredSources: sourceDigests(notebook),
-  });
-  await assertStillCurrent(asker, notebook, open);
-  const index = { schemaVersion: 1, workspaceId, rebuiltAt: new Date().toISOString() } as const;
-  return KnowledgeDerivedIndexesResponseSchema.parse({
-    linkGraph: { ...index, edges },
-    validation: { ...index, records },
-    sourceReferences: { ...index, references },
-  });
-}
-
-/** Pages that share one title. Archived and superseded pages keep their titles on purpose. */
-function duplicateTitles(pages: readonly NotebookPage[]): Suggestion[] {
-  const groups = new Map<string, NotebookPage[]>();
+/** Finds pages that share a title. Pages that were put aside do not count. */
+function duplicateTitles(pages: readonly NotebookPage[]): RepairSuggestions {
+  const byTitle = new Map<string, NotebookPage[]>();
   for (const page of pages) {
     const state = page.document && stringFrontmatterField(page.document, 'openkit_status');
-    if (page.id === OVERVIEW_PAGE_ID || state === 'archived' || state === 'superseded') continue;
-    const key = pageTitle(page).replace(/\s+/g, ' ').trim().toLowerCase();
-    const group = groups.get(key);
-    if (group) group.push(page);
-    else groups.set(key, [page]);
+    if (!page.document || ['archived', 'superseded', 'deleted'].includes(state ?? '')) continue;
+    const key = collapsed(pageTitle(page)).toLowerCase();
+    byTitle.set(key, [...(byTitle.get(key) ?? []), page]);
   }
-  return [...groups]
-    .filter(([, group]) => group.length > 1)
+  return [...byTitle]
+    .filter(([, same]) => same.length > 1)
     .sort(([left], [right]) => compareCodeUnits(left, right))
-    .map(([key, group]) => ({
+    .map(([key, same]) => ({
       id: `repair_duplicate_title_${sha256Hex(key).slice(0, 16)}`,
-      kind: 'duplicate-title' as const,
-      title: `Duplicate title: ${pageTitle(group[0]!).replace(/\s+/g, ' ').trim()}`,
-      detail: `${group.length} pages share this title.`,
-      affectedKnowledgeEntryIds: group.map(({ id }) => id).sort(compareCodeUnits),
-      autoApplicable: false as const,
-      reviewRequired: true as const,
+      kind: 'duplicate-title',
+      title: `Duplicate title: ${collapsed(pageTitle(same[0] as NotebookPage))}`,
+      detail: `${same.length} pages have the same title.`,
+      affectedKnowledgeEntryIds: same.map(({ id }) => id).sort(compareCodeUnits),
+      autoApplicable: false,
+      reviewRequired: true,
     }));
 }
 
-/** Repair suggestions for the pages that the caller may read. Nothing is changed. */
-async function inspectHealth(asker: KnowledgeAsker) {
-  const { notebook, open } = await readOpenPages(asker);
-  const pages = open.filter(({ id }) => id !== OVERVIEW_PAGE_ID);
-  const suggestions = duplicateTitles(pages);
-  await assertStillCurrent(asker, notebook, open);
-  return { pages: pages.length, suggestions };
-}
+const counted = (count: number, one: string, many = `${one}s`) =>
+  `${count} ${count === 1 ? one : many}`;
 
-const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+const digestOf = (text: string) => `sha256:${sha256Hex(text)}`;
 
-async function suggestRepairs(asker: KnowledgeAsker, limit: number) {
-  const { suggestions } = await inspectHealth(asker);
-  return KnowledgeManagerSuggestRepairResponseSchema.parse({
-    operationId: randomUUID(),
-    operation: 'suggest-repair',
-    workspaceId: asker.scope.owner.workspaceId,
-    caller: asker.caller,
-    outcome: suggestions.length > 0 ? 'suggested' : 'healthy',
-    suggestions: suggestions.slice(0, limit),
-  });
-}
-
-async function checkHealth(asker: KnowledgeAsker, limit: number) {
-  const { pages, suggestions } = await inspectHealth(asker);
-  const found = suggestions.length;
-  const shown = suggestions.slice(0, limit);
-  const read = plural(pages, 'page that you can read', 'pages that you can read');
-  return KnowledgeManagerHealthCheckResponseSchema.parse({
-    operationId: randomUUID(),
-    operation: 'health-check',
-    workspaceId: asker.scope.owner.workspaceId,
-    caller: asker.caller,
-    outcome: found > 0 ? 'needs-attention' : 'healthy',
-    summary: `Checked ${read}: ${plural(found, 'repair suggestion', 'repair suggestions')}.`,
-    checks: [
-      {
-        code: 'knowledge-present',
-        status: pages > 0 ? 'pass' : 'warn',
-        detail: pages > 0 ? `${read}.` : 'No page that you can read.',
-      },
-      {
-        code: 'repair-suggestions',
-        status: found > 0 ? 'warn' : 'pass',
-        detail:
-          found > shown.length
-            ? `${plural(found, 'repair suggestion', 'repair suggestions')}, ${shown.length} shown.`
-            : found > 0
-              ? `${plural(found, 'repair suggestion', 'repair suggestions')}.`
-              : 'No repair suggestion.',
-      },
-    ],
-    repairSuggestions: shown,
-  });
-}
-
-/** One family of records that may depend on the scope schema, all of them read. */
-function inventory(
-  family: Inventory['family'],
-  rows: readonly { readonly id: string; readonly needsReview: boolean; readonly fact: unknown }[]
-): Inventory {
-  const sorted = [...rows].sort((left, right) => compareCodeUnits(left.id, right.id));
-  return {
-    family,
-    complete: true,
-    records: sorted.map(({ id, needsReview }) => ({
-      id,
-      status: needsReview ? 'needs-review' : 'valid',
-      diagnostics: needsReview ? [{ code: 'schema.eligibility_changed' }] : [],
-    })),
-    diagnostics: [],
-    inventoryDigest: digestOf(sorted.map(({ fact }) => fact)),
-  };
-}
-
-/**
- * Reports what a candidate schema does to the current notebook, without a change.
- *
- * Maintenance runs and retrieval traces are history that a schema change does not alter. A trace
- * needs review only when a page that it cites changes its state, and the page records show that.
- * So these two families have no record that depends on the schema.
- */
-async function inspectSchema(
+/** Checks a candidate schema against everything in the current notebook that depends on a schema. */
+async function reportOnSchema(
   asker: KnowledgeAsker,
-  dataRoot: string,
-  baseRevision: string,
-  candidateSchemaText: string
-): Promise<KnowledgeSchemaReviewReport> {
-  const { workspaceId } = asker.scope.owner;
-  const { signal, caller } = asker.scope;
-  const { notebook, open } = await readOpenPages(asker);
-  if (notebook.revision !== baseRevision) throw new NotebookError('conflict', notebook.revision);
-  const files = await notebook.notebook.readContentAsync(notebook.revision);
-  const pageCount = notebook.pages.size + (notebook.overview ? 1 : 0);
-  const closedSource = Object.keys(files).some(
-    (path) => path.startsWith('@sources/') && !notebook.sources.has(path.slice(9, -3))
-  );
-  if (open.length !== pageCount || closedSource)
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      'A schema report covers the whole notebook, and some of it is closed to you.',
-      WORKSPACE_ACCESS_DENIED.status
-    );
-  const facts = {
-    files,
-    scopeSchemaText: notebook.scopeSchemaText,
-    candidateSchemaText,
-    pageScopeId: notebook.pageScopeId,
-    registeredSources: sourceDigests(notebook),
-  };
-  const pages = previewNotebookSchemaContent({
-    ...facts,
+  notebook: NotebookPages,
+  schemaText: string
+): Promise<SchemaReport> {
+  const { dataRoot, owner, caller, signal } = asker.scope;
+  const { workspaceId } = owner;
+  const { revision, scopeSchemaText } = notebook;
+  const candidate = parseScopeKnowledgeSchema(schemaText);
+  const { pages, isComplete, projected } = visiblePart(notebook, asker.toModel);
+  const records = await checkSchemaRecords(
     workspaceId,
-    notebookRevision: baseRevision,
-  });
-  const indexes = previewSchemaIndexImpact(facts).map(({ id, needsReview, before, after }) => ({
-    id,
-    needsReview,
-    fact: { id, before, after },
-  }));
+    new Map([
+      ...pages.map(({ id, content }) => [`${id}.md`, content] as const),
+      ...[...notebook.sourceTexts].map(([id, text]) => [`@sources/${id}.md`, text] as const),
+    ]),
+    candidate
+  );
+  const { before, after, impact } = await previewSchemaIndexImpact(
+    projected,
+    schemaText,
+    candidate.ok
+  );
 
-  // Undecided Proposals publish later; each complete candidate tree is checked against the candidate.
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-  const listed = await getCoreStorageClient(dataRoot).read(
+  const { proposals } = await getCoreStorageClient(dataRoot).read(
     target,
     knowledgeStorageOperations.ops.proposalListRows,
     { workspaceId, caller },
     { signal }
   );
-  const proposals: { id: string; needsReview: boolean; fact: unknown }[] = [];
-  for (const { proposal, reviews } of listed.proposals) {
-    const decision = reviews.at(-1)?.decision;
-    if (decision === 'accepted' || decision === 'rejected') continue;
-    const { proposalId, baseRevision: base, candidateRevision } = proposal;
-    const candidate = await notebook.notebook.readContentAsync(candidateRevision);
-    proposals.push({
+  const pending = proposals
+    .filter(({ reviews }) => {
+      const decision = reviews.at(-1)?.decision;
+      return decision !== 'accepted' && decision !== 'rejected';
+    })
+    .map(({ proposal }) => proposal)
+    // A Proposal for an earlier revision can never be accepted, so no schema matters to it.
+    .filter(({ baseRevision }) => baseRevision === revision);
+  const proposalRecords = [];
+  for (const { proposalId, candidateRevision, target } of pending) {
+    const { files } = await notebook.notebook.readRevisionWithSourcesAsync(candidateRevision, {
+      pageIds: 'knowledgePageId' in target ? [target.knowledgePageId] : target.changedPageIds,
+      sources: false,
+    });
+    const checked = await checkSchemaRecords(
+      workspaceId,
+      new Map(Object.entries(files)),
+      candidate
+    );
+    proposalRecords.push({
       id: proposalId,
-      needsReview: schemaCandidateTreeNeedsReview({
-        workspaceId,
-        files: candidate,
-        candidateSchemaText,
-      }),
-      fact: { proposalId, baseRevision: base, candidateRevision, decision: decision ?? null },
+      status: checked.every(({ status }) => status === 'valid')
+        ? ('valid' as const)
+        : ('needs-review' as const),
+      diagnostics: checked.flatMap(({ diagnostics }) => diagnostics),
     });
   }
 
-  await assertStillCurrent(asker, notebook, open);
-  return KnowledgeSchemaReviewReportSchema.parse({
-    ...pages,
-    coverage: 'workspace',
-    inventoryComplete: true,
-    dependencyInventory: [
-      inventory('maintenance', []),
-      inventory('proposals', proposals),
-      inventory('indexes', indexes),
-      inventory('trace-references', []),
-    ],
+  const complete = (
+    family: SchemaReport['dependencyInventory'][number]['family'],
+    entries: SchemaReport['dependencyInventory'][number]['records'],
+    facts: unknown
+  ) => ({
+    family,
+    complete: true,
+    records: entries,
+    diagnostics: [],
+    inventoryDigest: `sha256:${sha256CanonicalJson(facts)}`,
   });
+  return {
+    workspaceId,
+    notebookRevision: revision,
+    baseSchemaDigest: digestOf(scopeSchemaText),
+    candidateSchemaDigest: digestOf(schemaText),
+    coverage: 'workspace',
+    inventoryComplete: isComplete,
+    dependencyInventory: [
+      // A record of maintenance names what an Agent did, and never the schema that applied then. So
+      // no schema can make one invalid, and there is nothing to list.
+      complete('maintenance', [], []),
+      complete(
+        'proposals',
+        proposalRecords,
+        pending.map(({ proposalId, candidateRevision }) => ({ proposalId, candidateRevision }))
+      ),
+      isComplete
+        ? complete(
+            'indexes',
+            impact.map(({ id, changes, needsReview }) => ({
+              id,
+              status: needsReview ? 'needs-review' : 'valid',
+              diagnostics: changes || needsReview ? [{ code: 'schema.eligibility_changed' }] : [],
+            })),
+            { before, after }
+          )
+        : {
+            family: 'indexes',
+            complete: false,
+            records: [],
+            // What is missing would tell the reader about something that they may not see.
+            diagnostics: [{ code: 'schema.inventory_unavailable' }],
+          },
+      // A trace is history: it names the exact bytes that were selected. A schema changes no history.
+      complete('trace-references', [], []),
+    ],
+    completeMigration: false,
+    schemaDiagnostics: schemaDiagnostics(candidate.errors),
+    records,
+  };
 }
 
-/** A report can be applied only when every record in it is valid. */
-const applicable = (report: KnowledgeSchemaReviewReport): boolean =>
+/** Whether every record stays usable under the candidate, as far as the report knows. */
+const allowsApplication = (report: SchemaReport): boolean =>
   report.inventoryComplete &&
   report.schemaDiagnostics.length === 0 &&
-  [...report.records, ...report.dependencyInventory.flatMap(({ records }) => records)].every(
-    ({ status, diagnostics }) => status === 'valid' && diagnostics.length === 0
-  ) &&
-  report.dependencyInventory.every(({ diagnostics }) => diagnostics.length === 0);
+  report.records.every(({ status }) => status === 'valid') &&
+  report.dependencyInventory.every(({ records }) =>
+    records.every(({ status }) => status === 'valid')
+  );
 
-/**
- * Applies a candidate schema whose report a person reviewed, when the notebook still gives exactly
- * that report. The notebook pages do not change.
- */
-async function applySchema(
-  asker: KnowledgeAsker,
-  dataRoot: string,
-  context: AdmittedOperationContext,
-  input: {
+/** What stays behind after a change of the schema: the report that a person read, and the real one. */
+const appliedReportSchema = z.object({
+  requiredFeatures: z.array(z.string()).max(0),
+  reviewedReport: KnowledgeSchemaReviewReportSchema,
+  actualReport: KnowledgeSchemaReviewReportSchema,
+});
+
+const invalid = (message: string) => new OperationError('invalid_request', message, 400);
+
+/** Refuses a report that does not belong to this request, or that no schema can be applied on. */
+function assertReviewed(
+  report: SchemaReport,
+  request: {
     readonly workspaceId: string;
-    readonly requestId: string;
     readonly baseRevision: string;
     readonly schemaText: string;
-    readonly reviewedReport: KnowledgeSchemaReviewReport;
   }
-) {
-  const { workspaceId, requestId, baseRevision, schemaText, reviewedReport } = input;
-  const { signal } = context;
-  const candidateSchemaDigest = `sha256:${sha256Hex(schemaText)}`;
-  if (
-    reviewedReport.workspaceId !== workspaceId ||
-    reviewedReport.notebookRevision !== baseRevision ||
-    reviewedReport.candidateSchemaDigest !== candidateSchemaDigest
-  )
-    throw new OperationError(
-      'invalid_request',
-      'The reviewed report belongs to another schema or revision.',
-      400
+): void {
+  if (report.workspaceId !== request.workspaceId)
+    throw invalid('The reviewed report belongs to another Workspace.');
+  if (report.notebookRevision !== request.baseRevision)
+    throw invalid('The reviewed report belongs to another revision than baseRevision.');
+  if (report.candidateSchemaDigest !== digestOf(request.schemaText))
+    throw invalid('The reviewed report belongs to another schema text.');
+  if (!report.inventoryComplete)
+    throw invalid(
+      'The reviewed report is incomplete. Somebody who sees every page has to apply it.'
     );
-  if (!applicable(reviewedReport))
-    throw new OperationError(
-      'invalid_request',
-      'Only a report in which every record is valid can be applied.',
-      400
-    );
-  const request = {
-    workspaceId,
-    caller: context.caller,
-    requestId,
-    actor: context.actorRef,
-    baseRevision,
-    baseSchemaDigest: reviewedReport.baseSchemaDigest,
-    candidateSchemaDigest,
-    reportDigest: digestOf(reviewedReport),
-  };
-  const apply = knowledgeStorageOperations.ops.schemaApplyCommit;
-  return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async () => {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-    const client = getCoreStorageClient(dataRoot);
-    const replay = await client.findReplay(target, apply, request, { signal });
-    if (replay) return ApplyKnowledgeSchemaResponseSchema.parse(replay.value);
-
-    const { head } = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
-      target,
-      signal,
-    });
-    if (
-      !head ||
-      head.notebookCommit !== baseRevision ||
-      head.schemaContent.reference.contentDigest !== request.baseSchemaDigest
-    )
-      throw new NotebookError('conflict', head?.notebookCommit);
-    const report = await inspectSchema(asker, dataRoot, baseRevision, schemaText);
-    if (digestOf(report) !== request.reportDigest)
-      throw new OperationError(
-        'conflict',
-        'The notebook gives another schema report now. Review the new report.',
-        409,
-        { details: { report } }
-      );
-    const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
-    const schemaContent = await writeImmutableContentFileAsync(
-      workspaceRoot,
-      head.knowledgeBaseId,
-      workspaceId,
-      Buffer.from(schemaText, 'utf8'),
-      'text/yaml',
-      signal
-    );
-    await asker.assertCurrent();
-    const committed = await client.write(
-      target,
-      apply,
-      { ...request, expectedHead: head, nextHead: { ...head, schemaContent } },
-      { signal }
-    );
-    // The readable copy of the schema beside the notebook follows the head.
-    await fileWorkerWriteAtomic(
-      join(workspaceRoot, 'knowledge', 'schema', 'scope-schema.yaml'),
-      schemaText,
-      { signal }
-    );
-    return ApplyKnowledgeSchemaResponseSchema.parse(committed.value);
-  });
+  if (!allowsApplication(report))
+    throw invalid('The reviewed report has records that are not valid under this schema.');
 }
 
-/** The operations with which a person looks after a Workspace notebook. */
+/** The operations that inspect the notebook as a whole and change its Scope Schema. */
 export function createKnowledgeUpkeepOperations({
   dataRoot,
   serverId,
@@ -408,27 +322,256 @@ export function createKnowledgeUpkeepOperations({
 }): Pick<
   OperationImplementations,
   | 'knowledge.indexes'
-  | 'knowledge.health.check'
   | 'knowledge.repair.suggest'
+  | 'knowledge.health.check'
   | 'knowledge.schema.preview'
   | 'knowledge.schema.apply'
 > {
-  const asker = (workspaceId: string, context: AdmittedOperationContext) =>
+  const askerOf = (workspaceId: string, context: AdmittedOperationContext) =>
     knowledgeAsker(dataRoot, serverId, workspaceId, context);
+
   return {
-    'knowledge.indexes': ({ workspaceId }, context) =>
-      readIndexes(asker(workspaceId, context)).catch(mapKnowledgeError),
-    'knowledge.health.check': ({ workspaceId, limit }, context) =>
-      checkHealth(asker(workspaceId, context), limit).catch(mapKnowledgeError),
-    'knowledge.repair.suggest': ({ workspaceId, limit }, context) =>
-      suggestRepairs(asker(workspaceId, context), limit).catch(mapKnowledgeError),
-    'knowledge.schema.preview': ({ workspaceId, baseRevision, schemaText }, context) =>
-      inspectSchema(asker(workspaceId, context), dataRoot, baseRevision, schemaText).catch(
-        mapKnowledgeError
-      ),
-    'knowledge.schema.apply': (input, context) =>
-      applySchema(asker(input.workspaceId, context), dataRoot, context, input).catch(
-        mapKnowledgeError
-      ),
+    'knowledge.indexes': async ({ workspaceId }, context) => {
+      const asker = askerOf(workspaceId, context);
+      const { records, references, edges } = await inspectNotebook(asker, (notebook) =>
+        projectWorkspaceKnowledgeIndexes(visiblePart(notebook, asker.toModel).projected)
+      ).catch(mapKnowledgeError);
+      const index = {
+        schemaVersion: 1 as const,
+        workspaceId,
+        rebuiltAt: new Date().toISOString(),
+      };
+      return {
+        linkGraph: { ...index, edges },
+        validation: {
+          ...index,
+          records: records.map(({ contentDigest: _digest, ...record }) => record),
+        },
+        sourceReferences: { ...index, references },
+      };
+    },
+
+    'knowledge.repair.suggest': async ({ workspaceId, limit }, context) => {
+      const asker = askerOf(workspaceId, context);
+      const found = await inspectNotebook(asker, async (notebook) =>
+        duplicateTitles(visiblePart(notebook, asker.toModel).pages)
+      ).catch(mapKnowledgeError);
+      return {
+        operationId: randomUUID(),
+        operation: 'suggest-repair',
+        workspaceId,
+        caller: asker.caller,
+        outcome: found.length > 0 ? 'suggested' : 'healthy',
+        suggestions: found.slice(0, limit),
+      };
+    },
+
+    'knowledge.health.check': async ({ workspaceId, limit }, context) => {
+      const asker = askerOf(workspaceId, context);
+      const { pageCount, broken, repairs } = await inspectNotebook(asker, async (notebook) => {
+        const { pages, projected } = visiblePart(notebook, asker.toModel);
+        const { records } = await projectWorkspaceKnowledgeIndexes(projected);
+        return {
+          pageCount: pages.length,
+          // A draft may be unfinished. An active page, or one that nobody can read, may not.
+          broken: records.filter(
+            ({ active, conformance, errors }) =>
+              errors.length > 0 && (active || conformance === 'invalid')
+          ).length,
+          repairs: duplicateTitles(pages),
+        };
+      }).catch(mapKnowledgeError);
+      const problems = [
+        ...(broken > 0
+          ? [counted(broken, 'page that fails its checks', 'pages that fail their checks')]
+          : []),
+        ...(repairs.length > 0 ? [counted(repairs.length, 'repair suggestion')] : []),
+      ];
+      return {
+        operationId: randomUUID(),
+        operation: 'health-check',
+        workspaceId,
+        caller: asker.caller,
+        outcome: problems.length > 0 ? 'needs-attention' : 'healthy',
+        summary:
+          problems.length > 0
+            ? `The notebook has ${problems.join(' and ')}.`
+            : pageCount > 0
+              ? 'The notebook has no known problems.'
+              : 'The notebook has no pages yet.',
+        checks: [
+          {
+            code: 'knowledge-present',
+            status: pageCount > 0 && broken === 0 ? 'pass' : 'warn',
+            detail:
+              broken > 0
+                ? `${broken} of ${counted(pageCount, 'page')} cannot be used as Knowledge. knowledge.indexes names the errors of each.`
+                : pageCount > 0
+                  ? `The notebook has ${counted(pageCount, 'page')}.`
+                  : 'The notebook has no pages.',
+          },
+          {
+            code: 'repair-suggestions',
+            status: repairs.length > 0 ? 'warn' : 'pass',
+            detail:
+              repairs.length > limit
+                ? `${counted(repairs.length, 'repair suggestion')}, of which the first ${limit} are listed.`
+                : `${counted(repairs.length, 'repair suggestion')}.`,
+          },
+        ],
+        repairSuggestions: repairs.slice(0, limit),
+      };
+    },
+
+    'knowledge.schema.preview': async ({ workspaceId, baseRevision, schemaText }, context) => {
+      const asker = askerOf(workspaceId, context);
+      return inspectNotebook(asker, (notebook) => {
+        if (notebook.revision !== baseRevision)
+          throw new NotebookError('conflict', notebook.revision);
+        return reportOnSchema(asker, notebook, schemaText);
+      }).catch(mapKnowledgeError);
+    },
+
+    'knowledge.schema.apply': async (request, context) => {
+      const { workspaceId, requestId, baseRevision, schemaText, reviewedReport } = request;
+      const { actorRef: actor, caller, signal } = context;
+      if (actor.kind !== 'user')
+        throw new OperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'Only a person can apply a Knowledge schema. An Agent can preview it.',
+          WORKSPACE_ACCESS_DENIED.status
+        );
+      const asker = askerOf(workspaceId, context);
+      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+      const contentRoot = join(workspaceRoot, 'knowledge', 'content');
+      const storage = getCoreStorageClient(dataRoot);
+      const { schemaApplyCommit } = knowledgeStorageOperations.ops;
+      const command = {
+        workspaceId,
+        caller,
+        requestId,
+        actor,
+        semanticInput: {
+          workspaceId,
+          baseRevision,
+          candidateSchemaDigest: digestOf(schemaText),
+          reviewedReportDigest: `sha256:${sha256CanonicalJson(reviewedReport)}`,
+        },
+      };
+
+      /** Answers from what storage holds, for the first request and for every repeat. */
+      async function answer({
+        reportDigest,
+        head,
+      }: Awaited<ReturnType<typeof commit>>): Promise<ApplyKnowledgeSchemaResponse> {
+        // The file is a copy for people. The head decides, so a failure here loses nothing.
+        await loadNotebookForHead(workspaceRoot, head, signal)
+          .then(({ scopeSchemaText }) =>
+            fileWorkerWriteAtomic(
+              join(workspaceRoot, 'knowledge', 'schema', 'scope-schema.yaml'),
+              scopeSchemaText,
+              { signal }
+            )
+          )
+          .catch(() => undefined);
+        const stored = await fileWorkerReadVerifiedText(
+          {
+            root: contentRoot,
+            relativePath: `sha256/${reportDigest.slice('sha256:'.length)}`,
+            expectedDigest: reportDigest,
+          },
+          signal
+        );
+        const { actualReport } = readRetainedV1(JSON.parse(stored), (value) =>
+          appliedReportSchema.parse(value)
+        );
+        const { notebookRevision, baseSchemaDigest, candidateSchemaDigest } = actualReport;
+        return {
+          workspaceId,
+          notebookRevision,
+          baseSchemaDigest,
+          candidateSchemaDigest,
+          reportDigest,
+        };
+      }
+
+      async function commit(target: Awaited<ReturnType<typeof workspaceTarget>>) {
+        assertReviewed(reviewedReport, request);
+        const { head } = await readHeadOffMain(dataRoot, workspaceId, caller, { target, signal });
+        // Without a notebook nobody can have read a report about it.
+        if (!head) throw new NotebookError('conflict');
+        const notebook = await readNotebookPages(asker.scope, null);
+        const currentSchemaDigest = digestOf(notebook.scopeSchemaText);
+        if (currentSchemaDigest !== reviewedReport.baseSchemaDigest)
+          throw new OperationError(
+            'conflict',
+            'The schema changed after this report. Preview the change again.',
+            409,
+            {
+              details: {
+                baseSchemaDigest: reviewedReport.baseSchemaDigest,
+                currentSchemaDigest,
+              },
+            }
+          );
+        const actualReport = await reportOnSchema(asker, notebook, schemaText);
+        await asker.assertCurrent();
+        if (!allowsApplication(actualReport))
+          throw new OperationError(
+            'conflict',
+            'The notebook changed after this report, and some of it is not valid under this schema. Review the current report.',
+            409,
+            { details: { reviewedReport, actualReport } }
+          );
+        const store = (text: string, mediaType: string) =>
+          writeImmutableContentFileAsync(
+            workspaceRoot,
+            head.knowledgeBaseId,
+            workspaceId,
+            Buffer.from(text),
+            mediaType,
+            signal
+          );
+        const schemaContent = await store(schemaText, 'text/yaml');
+        // The earlier schema stays where it is: content is never removed or replaced.
+        const report = await store(
+          canonicalJsonText(
+            writeRetainedV1({ requiredFeatures: [], reviewedReport, actualReport })
+          ),
+          'application/json'
+        );
+        const reportDigest = report.reference.contentDigest;
+        const { value } = await storage.write(
+          target,
+          schemaApplyCommit,
+          {
+            ...command,
+            reportDigest,
+            expectedHead: head,
+            nextHead: { ...head, schemaContent },
+            audits: [
+              prepareAuditEvent({
+                workspaceId,
+                requestId,
+                actor,
+                category: 'knowledge',
+                action: 'knowledge.schema.apply',
+                outcome: 'succeeded',
+                resource: `${SCHEMA_REPORT_RESOURCE}${reportDigest}`,
+                summary: 'Applied a reviewed Scope Schema.',
+              }),
+            ],
+          },
+          { signal }
+        );
+        return value;
+      }
+
+      return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async () => {
+        const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+        const earlier = await storage.findReplay(target, schemaApplyCommit, command, { signal });
+        return answer(earlier ? earlier.value : await commit(target));
+      }).catch(mapKnowledgeError);
+    },
   };
 }

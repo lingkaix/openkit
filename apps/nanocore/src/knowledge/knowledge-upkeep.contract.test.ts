@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
-
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import {
   type Core,
   disposeCores,
@@ -14,9 +16,9 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { page } from '../test-support/workspace-content.js';
+import { contentDigest, page } from '../test-support/workspace-content.js';
 
-/* How a person looks after the notebook of a Workspace, through the public operations. */
+/* How a person looks after the notebook of a Workspace: its indexes, its health and its Scope Schema. */
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -26,196 +28,499 @@ beforeAll(async () => {
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 });
 
-afterAll(disposeCores);
-
-const call = (
-  operation: string,
-  input: object,
-  person: Person = team.owner,
-  requestId = randomUUID()
-) => core.call(operation, { workspaceId: team.workspaceId, ...input }, person.session, requestId);
-
-const revision = async (): Promise<string> =>
-  ok(await call('knowledge.notebook.list', {})).notebookRevision;
-
-/** The readable copy of the scope schema beside the notebook. */
-const schemaText = () =>
-  readFileSync(
-    join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'),
-    'utf8'
-  );
-
-async function write(id: string, title: string, change = (bytes: string) => bytes) {
-  const content = change(
-    page(title, `About ${title}.`, { kind: 'workspace', workspaceId: team.workspaceId })
-  );
-  ok(
-    await call('knowledge.notebook.create', {
-      baseRevision: await revision(),
-      path: `${id}.md`,
-      summary: `Add ${id}`,
-      content,
-    })
-  );
-}
-
-it('shows indexes, health and repair suggestions without a change', async () => {
-  await write('lantern', 'Lantern');
-  await write('lantern-shed', '  lantern ');
-  await write('ferry', 'Ferry');
-  const before = await revision();
-
-  const health = ok(await call('knowledge.health.check', {}));
-  expect(health).toMatchObject({ operation: 'health-check', outcome: 'needs-attention' });
-  expect(health.summary).toContain('3 pages that you can read');
-  expect(health.repairSuggestions).toMatchObject([
-    {
-      kind: 'duplicate-title',
-      affectedKnowledgeEntryIds: ['lantern', 'lantern-shed'],
-      autoApplicable: false,
-      reviewRequired: true,
-    },
-  ]);
-  const repair = ok(await call('knowledge.repair.suggest', { limit: 1 }));
-  expect(repair).toMatchObject({ outcome: 'suggested', suggestions: health.repairSuggestions });
-
-  const indexes = ok(await call('knowledge.indexes', {}));
-  const indexed = indexes.validation.records.map(
-    ({ conceptId }: { conceptId: string }) => conceptId
-  );
-  expect(indexed).toEqual(expect.arrayContaining(['ferry', 'lantern', 'lantern-shed']));
-  expect(indexes.linkGraph.workspaceId).toBe(team.workspaceId);
-  expect(await revision()).toBe(before);
+afterAll(async () => {
+  await shutdownAllCoreStorageClients();
+  await shutdownFileWorker();
+  await disposeCores();
 });
 
-it('keeps a page that is closed to a member out of what the member sees', async () => {
+/** The schema operations name their request in the input too. */
+const named = (operation: string, requestId: string) =>
+  operation.startsWith('knowledge.schema.') ? { requestId } : {};
+
+/** One Workspace of its own, so that no case depends on the pages of another. */
+async function workspace(person: Person = team.owner) {
+  const { id: workspaceId } = ok(
+    await core.call('workspace.create', { name: 'Notebook' }, person.session)
+  );
+  const call = (
+    operation: string,
+    input: object = {},
+    requestId: string = randomUUID(),
+    by = person
+  ) =>
+    core.call(
+      operation,
+      { workspaceId, ...named(operation, requestId), ...input },
+      by.session,
+      requestId
+    );
+  const revision = async (): Promise<string> =>
+    ok(await call('knowledge.notebook.list')).notebookRevision;
+  const text = (
+    title: string,
+    body: string,
+    change: (bytes: string) => string = (bytes) => bytes
+  ) => change(page(title, body, { kind: 'workspace', workspaceId }));
+  const write = async (id: string, content: string) =>
+    ok(
+      await call('knowledge.notebook.create', {
+        baseRevision: await revision(),
+        path: `${id}.md`,
+        summary: `Add ${id}`,
+        content,
+      })
+    );
+  /** The text of the schema in force, as Core keeps it for people. */
+  const schema = () =>
+    readFile(
+      join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'),
+      'utf8'
+    );
+  const preview = async (schemaText: string) =>
+    ok(await call('knowledge.schema.preview', { baseRevision: await revision(), schemaText }));
+  return { workspaceId, call, revision, text, write, schema, preview };
+}
+
+const set = (field: string, value: unknown) => (bytes: string) =>
+  bytes.replace(new RegExp(`^${field}: .*$`, 'm'), `${field}: ${JSON.stringify(value)}`);
+const put = (state: string, status: string) => (bytes: string) =>
+  set('status', status)(set('openkit_status', state)(bytes));
+const cites = (reference: string) => set('source_refs', [reference]);
+const withoutType = (schemaText: string, type: string) =>
+  schemaText.replace(`"${type}",`, '').replace(`,"${type}"`, '');
+const family = (report: { dependencyInventory: { family: string }[] }, name: string) =>
+  report.dependencyInventory.find((row) => row.family === name);
+
+it('knowledge.indexes: tells which pages count, what they cite and where they lead', async () => {
+  const { call, write, text } = await workspace();
+  await write('harbour', text('Harbour', 'The harbour opens at six.'));
+  await write('ferry', text('Ferry', 'See [the harbour](harbour.md) and [home](index.md).'));
+  await write('plan', text('Plan', 'Not ready.', put('draft', 'draft')));
+  const { validation, sourceReferences, linkGraph } = ok(await call('knowledge.indexes'));
+  expect(
+    validation.records.map(({ conceptId, title, active, indexed }: Record<string, unknown>) => [
+      conceptId,
+      title,
+      active,
+      indexed,
+    ])
+  ).toEqual([
+    ['ferry', 'Ferry', true, true],
+    ['harbour', 'Harbour', true, true],
+    ['plan', 'Plan', false, false],
+  ]);
+  expect(sourceReferences.references).toEqual([]);
+  expect(linkGraph.edges).toEqual([
+    { fromId: 'ferry', target: 'harbour.md', toId: 'harbour', resolved: true },
+    { fromId: 'ferry', target: 'index.md', toId: 'index', resolved: true },
+  ]);
+});
+
+it('knowledge.health.check: names duplicate titles and suggests their repair, within the limit', async () => {
+  const { call, write, text } = await workspace();
+  const health = async (input: object = {}) => ok(await call('knowledge.health.check', input));
+  expect(await health()).toMatchObject({
+    outcome: 'healthy',
+    checks: [{ code: 'knowledge-present', status: 'warn' }, { status: 'pass' }],
+    repairSuggestions: [],
+  });
+  await write('bread', text('Bread', 'Knead it.'));
+  await write('old-bread', text('Bread', 'Buy it.', put('archived', 'deprecated')));
+  expect(await health()).toMatchObject({
+    outcome: 'healthy',
+    checks: [{ status: 'pass' }, { status: 'pass' }],
+  });
+
+  await write('bread-again', text('  bread ', 'Bake it.'));
+  await write('oven', text('Oven', 'Hot.'));
+  await write('oven-two', text('Oven', 'Hotter.'));
+  const { outcome, suggestions } = ok(await call('knowledge.repair.suggest'));
+  expect(outcome).toBe('suggested');
+  expect(suggestions).toMatchObject([
+    { kind: 'duplicate-title', affectedKnowledgeEntryIds: ['bread', 'bread-again'] },
+    { kind: 'duplicate-title', affectedKnowledgeEntryIds: ['oven', 'oven-two'] },
+  ]);
+  // The same problem keeps its name, so that a person can come back to it.
+  expect(ok(await call('knowledge.repair.suggest', { limit: 1 })).suggestions).toEqual([
+    suggestions[0],
+  ]);
+  const limited = await health({ limit: 1 });
+  expect(limited).toMatchObject({
+    outcome: 'needs-attention',
+    repairSuggestions: [suggestions[0]],
+  });
+  expect(limited.checks[1].detail).toContain('2 repair suggestions');
+});
+
+it('Scope And Relationships: a page made from a private conversation is absent for the others', async () => {
+  const call = (operation: string, input: object, person: Person = team.owner) => {
+    const requestId = randomUUID();
+    const { workspaceId } = team;
+    const complete = { workspaceId, ...named(operation, requestId), ...input };
+    return core.call(operation, complete, person.session, requestId);
+  };
   const { id: threadId } = ok(await call('thread.create', { name: 'Private' }));
   const { source } = ok(
     await call('knowledge.source.register', {
       kind: 'transcript',
       title: 'Notes',
-      content: 'Private notes.',
+      content: 'The comet returns.',
       originatingThreadId: threadId,
     })
   );
-  await write('ferry-private', 'Ferry', (bytes) =>
-    bytes.replace(
-      'source_refs: []',
-      `source_refs: ${JSON.stringify([`source:${source.id}@${source.contentDigest}`])}`
+  const write = async (id: string, title: string, change: (bytes: string) => string) => {
+    const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
+    const { notebookRevision } = ok(await call('knowledge.notebook.list', {}));
+    const content = change(page(title, 'Text.', owner));
+    ok(
+      await call('knowledge.notebook.create', {
+        baseRevision: notebookRevision,
+        path: `${id}.md`,
+        summary: 'Add',
+        content,
+      })
+    );
+    return contentDigest(content);
+  };
+  await write('comet', 'Comet', cites(`source:${source.id}@${source.contentDigest}`));
+  const { pages, knowledgeBaseId } = ok(await call('knowledge.notebook.list', {}));
+  const comet = pages.find(({ id }: { id: string }) => id === 'comet');
+  const scopeId = `page/workspace/${team.workspaceId}/${knowledgeBaseId}`;
+  await write(
+    'summary',
+    'Comet',
+    cites(formatReferenceUri({ scopeId, objectId: 'comet' }, comet.contentDigest))
+  );
+  await write('open', 'Open', (bytes) => bytes);
+
+  const seen = async (person: Person) =>
+    ok(await call('knowledge.indexes', {}, person)).validation.records.map(
+      ({ conceptId }: { conceptId: string }) => conceptId
+    );
+  expect(await seen(team.owner)).toEqual(['comet', 'open', 'summary']);
+  expect(await seen(team.member)).toEqual(['open']);
+  expect(ok(await call('knowledge.repair.suggest', {})).suggestions).toHaveLength(1);
+  const others = ok(await call('knowledge.health.check', {}, team.member));
+  expect(others).toMatchObject({ outcome: 'healthy', repairSuggestions: [] });
+  expect(JSON.stringify(others)).not.toMatch(/comet/i);
+
+  // The report says that something is missing, and not what. Nobody can apply a schema on it.
+  const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
+  const schemaText = await readFile(
+    join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge/schema/scope-schema.yaml'),
+    'utf8'
+  );
+  const partial = ok(
+    await call('knowledge.schema.preview', { baseRevision, schemaText }, team.member)
+  );
+  expect(partial.inventoryComplete).toBe(false);
+  expect(partial.records.map(({ path }: { path: string }) => path)).toEqual(['open.md']);
+  expect(family(partial, 'indexes')).toEqual({
+    family: 'indexes',
+    complete: false,
+    records: [],
+    diagnostics: [{ code: 'schema.inventory_unavailable' }],
+  });
+  expect(JSON.stringify(partial)).not.toMatch(new RegExp(`comet|summary|${source.id}`));
+  expect(
+    await call(
+      'knowledge.schema.apply',
+      { baseRevision, schemaText, reviewedReport: partial },
+      team.member
     )
-  );
-  const own = ok(await call('knowledge.health.check', {}));
-  expect(own.repairSuggestions.map(({ title }: { title: string }) => title)).toContain(
-    'Duplicate title: Ferry'
-  );
-  const member = ok(await call('knowledge.health.check', {}, team.member));
-  expect(JSON.stringify(member)).not.toContain('ferry-private');
-  expect(member.summary).toContain('3 pages that you can read');
-  const indexes = ok(await call('knowledge.indexes', {}, team.member));
-  expect(JSON.stringify(indexes)).not.toContain('ferry-private');
-  // A schema report covers the whole notebook, so the member gets none.
-  const preview = await call(
-    'knowledge.schema.preview',
-    { requestId: randomUUID(), baseRevision: await revision(), schemaText: schemaText() },
-    team.member
-  );
-  expect(preview.status, preview.raw).toBe(403);
+  ).toMatchObject({ status: 400, body: { message: expect.stringContaining('incomplete') } });
 });
 
-it('previews a schema change, applies exactly the reviewed report, and answers a repeat the same', async () => {
-  const baseRevision = await revision();
-  const current = schemaText();
-  const candidate = `${current}\n# Reviewed change.\n`;
-  const preview = async (text: string, base = baseRevision) =>
-    call('knowledge.schema.preview', {
-      requestId: randomUUID(),
-      baseRevision: base,
-      schemaText: text,
-    });
-
-  const report = ok(await preview(candidate));
-  expect(report).toMatchObject({
-    workspaceId: team.workspaceId,
-    notebookRevision: baseRevision,
-    baseSchemaDigest: `sha256:${sha256Hex(current)}`,
-    candidateSchemaDigest: `sha256:${sha256Hex(candidate)}`,
-    coverage: 'workspace',
-    inventoryComplete: true,
-    completeMigration: false,
-  });
-  expect(report.records.every(({ status }: { status: string }) => status === 'valid')).toBe(true);
-  expect(schemaText()).toBe(current);
-  expect(await revision()).toBe(baseRevision);
-
-  // A report that shows a broken schema cannot be applied.
-  const broken = ok(await preview('schema: [unclosed'));
-  expect(broken.schemaDiagnostics.length).toBeGreaterThan(0);
-  const apply = (input: object, requestId = randomUUID()) =>
-    call('knowledge.schema.apply', { requestId, ...input }, team.owner, requestId);
-  const refused = await apply({
-    baseRevision,
-    schemaText: 'schema: [unclosed',
-    reviewedReport: broken,
-  });
-  expect(refused.status, refused.raw).toBe(400);
-
-  const requestId = randomUUID();
-  const input = { baseRevision, schemaText: candidate, reviewedReport: report };
-  const applied = ok(await apply(input, requestId));
-  expect(applied).toEqual({
-    workspaceId: team.workspaceId,
-    notebookRevision: baseRevision,
-    baseSchemaDigest: report.baseSchemaDigest,
-    candidateSchemaDigest: report.candidateSchemaDigest,
-    reportDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
-  });
-  expect(schemaText()).toBe(candidate);
-  expect(await revision()).toBe(baseRevision);
-  expect(ok(await preview(candidate)).baseSchemaDigest).toBe(report.candidateSchemaDigest);
-
-  // The same request again, also after a restart, is the same answer and no second change.
-  expect(ok(await apply(input, requestId))).toEqual(applied);
-  await core.stop();
-  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-  expect(ok(await apply(input, requestId))).toEqual(applied);
-
-  // The applied report no longer matches the notebook: its base schema changed.
-  const stale = await apply(input);
-  expect(stale.status, stale.raw).toBe(409);
-  expect(schemaText()).toBe(candidate);
-
-  // After the receipt ended, Audit still names the original result (A-PRT-105).
-  await core.stop();
-  core = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 8 });
-  team = { ...team, owner: await openSession(core, 'owner') };
-  expect(ok(await apply(input, requestId))).toEqual(applied);
-  expect(schemaText()).toBe(candidate);
-});
-
-it('refuses a report whose notebook changed after the review', async () => {
-  const baseRevision = await revision();
-  const candidate = `${schemaText()}\n# Second change.\n`;
-  const report = ok(
-    await call('knowledge.schema.preview', {
-      requestId: randomUUID(),
-      baseRevision,
-      schemaText: candidate,
+it('a page whose citation went out of date is reported, and does not stop a schema change', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  await write('tide', text('Tide', 'High at noon.'));
+  const { pages, knowledgeBaseId } = ok(await call('knowledge.notebook.list'));
+  const { contentDigest: digest } = pages.find(({ id }: { id: string }) => id === 'tide');
+  const scopeId = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
+  const reference = formatReferenceUri({ scopeId, objectId: 'tide' }, digest);
+  await write('plan', text('Plan', 'Leave at noon.', cites(reference)));
+  ok(
+    await call('knowledge.notebook.update', {
+      baseRevision: await revision(),
+      changes: [{ path: 'tide.md', content: text('Tide', 'High at one.') }],
+      summary: 'Correct the tide',
     })
   );
-  await write('later', 'Later');
-  const stalePreview = await call('knowledge.schema.preview', {
-    requestId: randomUUID(),
-    baseRevision,
-    schemaText: candidate,
+  expect(ok(await call('knowledge.health.check'))).toMatchObject({
+    outcome: 'needs-attention',
+    checks: [{ code: 'knowledge-present', status: 'warn' }, { status: 'pass' }],
   });
-  expect(stalePreview.status, stalePreview.raw).toBe(409);
-  const requestId = randomUUID();
-  const refused = await call(
-    'knowledge.schema.apply',
-    { requestId, baseRevision, schemaText: candidate, reviewedReport: report },
-    team.owner,
-    requestId
+  const { validation, sourceReferences } = ok(await call('knowledge.indexes'));
+  expect(validation.records[0]).toMatchObject({
+    conceptId: 'plan',
+    indexed: false,
+    errors: [{ code: 'reference.unresolved_knowledge' }],
+  });
+  expect(sourceReferences.references).toMatchObject([{ reference, resolved: false }]);
+  const same = await schema();
+  const report = await preview(`${same}# Same rules.\n`);
+  expect(report.inventoryComplete).toBe(true);
+  expect(report.records.every(({ status }: { status: string }) => status === 'valid')).toBe(true);
+});
+
+it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposals', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  const { source } = ok(
+    await call('knowledge.source.register', { kind: 'document', title: 'Log', content: 'Text.' })
   );
-  expect(refused.status, refused.raw).toBe(409);
-  expect(schemaText()).not.toBe(candidate);
+  await write('ferry', text('Ferry', 'It leaves at nine.'));
+  const propose = async (id: string, type: string) => {
+    const reference = `source:${source.id}@${source.contentDigest}`;
+    const bytes = text('Tide', 'High at noon.', (page) =>
+      cites(reference)(set('type', type)(set('review_state', 'accepted')(page)))
+    );
+    return ok(
+      await call('knowledge.proposal.draft', {
+        baseRevision: await revision(),
+        knowledgePageId: id,
+        canonicalPageBytes: bytes,
+        contentDigest: contentDigest(bytes),
+        sourceReferences: [reference],
+        rationale: 'Seen today.',
+        confidence: 0.9,
+      })
+    ).proposal.id;
+  };
+  await propose('stale', 'Observation');
+  await write('harbour', text('Harbour', 'It opens at six.'));
+  const pending = await propose('tide', 'Observation');
+  const current = await schema();
+
+  const same = await preview(current);
+  expect(same).toMatchObject({ inventoryComplete: true, schemaDiagnostics: [] });
+  expect(same.baseSchemaDigest).toBe(same.candidateSchemaDigest);
+  expect(same.records).toEqual(
+    [`@sources/${source.id}.md`, 'ferry.md', 'harbour.md'].map((path) => ({
+      path,
+      status: 'valid',
+      diagnostics: [],
+    }))
+  );
+  // Nobody can accept a Proposal for an earlier revision, so only the other one counts.
+  expect(family(same, 'proposals')).toMatchObject({
+    complete: true,
+    records: [{ id: pending, status: 'valid' }],
+  });
+  // Work selected the page before. That record is history, also when the schema would refuse the page.
+  const { id: threadId } = ok(await call('thread.create', { name: 'Trip' }));
+  const { knowledgeBaseId, notebookRevision, pages } = ok(await call('knowledge.notebook.list'));
+  const ferry = pages.find(({ id }: { id: string }) => id === 'ferry');
+  const sourceScope = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
+  const actor = { kind: 'user', id: team.owner.userId } as const;
+  const trace = await writeRetrievalTrace(core.dataRoot, {
+    traceId: allocateEntityId('krt'),
+    queryContext: { serverId: 'dep_test', workspaceId, actor, threadId },
+    sourceScope,
+    notebookRevision,
+    caller: 'assistant',
+    requestDigest: contentDigest('ferry'),
+    retrievalParameters: {
+      limit: 1,
+      states: ['active'],
+      pinnedReferences: [],
+      sourceScope: 'workspace',
+    },
+    createdAt: new Date().toISOString(),
+    selected: [
+      {
+        reference: { scopeId: sourceScope, objectId: 'ferry' },
+        revision: notebookRevision,
+        contentDigest: ferry.contentDigest,
+        sourceReferences: [],
+      },
+    ],
+    excluded: [],
+  });
+  const stored = join(core.dataRoot, 'workspaces', workspaceId, retrievalTraceRelativePath(trace));
+  const bytes = await readFile(stored, 'utf8');
+  const nothingDepends = { complete: true, records: [], diagnostics: [] };
+
+  const refused = [{ code: 'scope_schema.type_not_allowed', field: 'type' }];
+  const narrower = await preview(withoutType(current, 'Observation'));
+  expect(family(narrower, 'proposals')).toMatchObject({
+    records: [{ id: pending, status: 'needs-review', diagnostics: refused }],
+  });
+  const fewer = await preview(withoutType(current, 'KnowledgePage'));
+  expect(fewer.records[1]).toEqual({
+    path: 'ferry.md',
+    status: 'needs-review',
+    diagnostics: refused,
+  });
+  expect(family(fewer, 'indexes')).toMatchObject({
+    records: [{ id: 'validation', status: 'needs-review' }, { status: 'valid' }, {}],
+  });
+  for (const report of [await preview(current), narrower, fewer])
+    for (const name of ['maintenance', 'trace-references'])
+      expect(family(report, name)).toMatchObject(nothingDepends);
+  expect(await readFile(stored, 'utf8')).toBe(bytes);
+  const broken = await preview('schema_version: [broken');
+  expect(broken.schemaDiagnostics.length).toBeGreaterThan(0);
+
+  // A preview changes nothing.
+  expect(await schema()).toBe(current);
+  const old = await call('knowledge.schema.preview', {
+    baseRevision: '0'.repeat(40),
+    schemaText: current,
+  });
+  expect(old).toMatchObject({
+    status: 409,
+    body: { code: 'conflict', details: { currentRevision: await revision() } },
+  });
+});
+
+it('knowledge.schema.apply: puts a reviewed schema in force once, also when the request repeats', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  await write('ferry', text('Ferry', 'It leaves at nine.'));
+  const before = await schema();
+  const schemaText = before.replace('"KnowledgePage"', '"KnowledgePage","Recipe"');
+  const reviewedReport = await preview(schemaText);
+  const request = { baseRevision: reviewedReport.notebookRevision, schemaText, reviewedReport };
+  const recipe = text('Soup', 'Boil it.', set('type', 'Recipe'));
+  const addRecipe = async () =>
+    call('knowledge.notebook.create', {
+      baseRevision: await revision(),
+      path: 'soup.md',
+      summary: 'Add soup',
+      content: recipe,
+    });
+  expect(await addRecipe()).toMatchObject({ status: 400 });
+  // A page that is valid under both schemas does not make the review worthless.
+  await write('harbour', text('Harbour', 'It opens at six.'));
+
+  const requestId = randomUUID();
+  const applied = ok(await call('knowledge.schema.apply', request, requestId));
+  expect(applied).toEqual({
+    workspaceId,
+    notebookRevision: await revision(),
+    baseSchemaDigest: contentDigest(before),
+    candidateSchemaDigest: contentDigest(schemaText),
+    reportDigest: expect.stringMatching(/^sha256:/),
+  });
+  expect(await schema()).toBe(schemaText);
+  expect((await addRecipe()).status).toBe(200);
+  // The earlier schema and both reports stay.
+  const content = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/content/sha256');
+  const stored = (digest: string) => readFile(join(content, digest.slice(7)), 'utf8');
+  expect(await stored(applied.baseSchemaDigest)).toBe(before);
+  expect(JSON.parse(await stored(applied.reportDigest))).toMatchObject({
+    reviewedReport,
+    actualReport: { notebookRevision: applied.notebookRevision },
+  });
+
+  expect(ok(await call('knowledge.schema.apply', request, requestId))).toEqual(applied);
+  // A later change stays when the first request comes again, also after its receipt has expired.
+  const later = `${schemaText}# Reviewed.\n`;
+  const laterReport = await preview(later);
+  const laterRequest = {
+    baseRevision: laterReport.notebookRevision,
+    schemaText: later,
+    reviewedReport: laterReport,
+  };
+  ok(await call('knowledge.schema.apply', laterRequest));
+  expect(ok(await call('knowledge.schema.apply', request, requestId))).toEqual(applied);
+  await core.stop();
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 8 });
+  const { owner } = team;
+  const again = await openSession(core, owner.email.split('@')[0] as string);
+  const repeat = await call('knowledge.schema.apply', request, requestId, again);
+  expect(ok(repeat)).toEqual(applied);
+  expect(
+    await call('knowledge.schema.apply', { ...request, schemaText: later }, requestId, again)
+  ).toMatchObject({ status: 409, body: { code: 'idempotency_key_conflict' } });
+  expect(await schema()).toBe(later);
+  await core.stop();
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+});
+
+it('knowledge.schema.apply: refuses a wrong request and names what is wrong', async () => {
+  const { call, revision, text, write, schema, preview } = await workspace();
+  await write('ferry', text('Ferry', 'It leaves at nine.'));
+  const before = await schema();
+  const apply = (input: object) => call('knowledge.schema.apply', input);
+  const refusal = (status: number, message: string) => ({
+    status,
+    body: { message: expect.stringContaining(message) },
+  });
+
+  const schemaText = withoutType(before, 'Observation');
+  const reviewedReport = await preview(schemaText);
+  const baseRevision = await revision();
+  const request = { baseRevision, schemaText, reviewedReport };
+  expect(await apply({ ...request, schemaText: before })).toMatchObject(
+    refusal(400, 'another schema text')
+  );
+  expect(await apply({ ...request, baseRevision: '0'.repeat(40) })).toMatchObject(
+    refusal(400, 'another revision')
+  );
+  const breaking = withoutType(before, 'KnowledgePage');
+  expect(
+    await apply({ baseRevision, schemaText: breaking, reviewedReport: await preview(breaking) })
+  ).toMatchObject(refusal(400, 'not valid'));
+  expect(await call('knowledge.schema.apply', request, undefined, team.outsider)).toMatchObject({
+    status: 403,
+  });
+
+  // A page came after the review, and the schema would refuse it.
+  await write('sighting', text('Sighting', 'A seal.', set('type', 'Observation')));
+  const refused = await apply(request);
+  expect(refused).toMatchObject(refusal(409, 'changed after this report'));
+  expect(refused.body.details.actualReport.records).toContainEqual(
+    expect.objectContaining({ path: 'sighting.md', status: 'needs-review' })
+  );
+  expect(await schema()).toBe(before);
+
+  // Somebody else changed the schema after the review.
+  const other = `${before}# Another change.\n`;
+  const otherReport = await preview(other);
+  const late = `${before}# A late change.\n`;
+  const lateReport = await preview(late);
+  const current = await revision();
+  ok(await apply({ baseRevision: current, schemaText: other, reviewedReport: otherReport }));
+  expect(
+    await apply({ baseRevision: current, schemaText: late, reviewedReport: lateReport })
+  ).toMatchObject({
+    ...refusal(409, 'schema changed'),
+    body: { details: { currentSchemaDigest: contentDigest(other) } },
+  });
+  expect(await schema()).toBe(other);
+});
+
+it('the schema in force decides, and not the copy of it that people read', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  await write('ferry', text('Ferry', 'It leaves at nine.'));
+  const before = await schema();
+  const copy = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/schema/scope-schema.yaml');
+  await writeFile(copy, withoutType(before, 'KnowledgePage'));
+  expect((await preview(before)).baseSchemaDigest).toBe(contentDigest(before));
+  expect(ok(await call('knowledge.indexes')).validation.records[0].indexed).toBe(true);
+
+  // A copy that cannot be written does not turn an applied schema into a failure.
+  await rm(copy);
+  await mkdir(copy);
+  const apply = async (schemaText: string, reviewedReport: object, requestId: string) =>
+    ok(
+      await call(
+        'knowledge.schema.apply',
+        { baseRevision: await revision(), schemaText, reviewedReport },
+        requestId
+      )
+    );
+  const first = `${before}# First.\n`;
+  const firstReport = await preview(first);
+  const requestId = randomUUID();
+  const applied = await apply(first, firstReport, requestId);
+  const second = `${first}# Second.\n`;
+  const secondReport = await preview(second);
+  expect(secondReport.baseSchemaDigest).toBe(contentDigest(first));
+  await apply(second, secondReport, randomUUID());
+  // A repeat of the older request brings the copy up to date, and not back to its own text.
+  await rmdir(copy);
+  expect(await apply(first, firstReport, requestId)).toEqual(applied);
+  expect(await schema()).toBe(second);
 });
