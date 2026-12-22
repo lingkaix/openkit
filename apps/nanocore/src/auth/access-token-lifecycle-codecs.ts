@@ -1,11 +1,11 @@
 import { AccessTokenIdSchema, UserIdSchema } from '@openkit/protocol';
 import { CreateOpenKitAccessTokenRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import {
   ControlAccessTokenVerificationResultSchema,
   ControlAccessTokenVerificationSchema,
-} from '../storage/access-token-verification-codecs.js';
-import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
+} from './access-token.js';
 
 const preparedToken = z
   .object({

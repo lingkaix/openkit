@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { prepareServerAuditEvent } from '../audit-events.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreDb } from '../storage/db.js';
 
 /** E1/R2 fixed failure window; limiter state is bounded and process-local. */
@@ -105,20 +104,16 @@ export function createSignInLimiter(coreDb: CoreDb) {
         if (entry.failures !== threshold || entry.published) continue;
         entry.published = true;
         try {
-          await getControlStoreWorkerClient().standaloneAudit(coreDb, {
-            stage: 'auth.failure-threshold',
-            event: prepareServerAuditEvent({
-              coreDb,
-              action: 'auth.failure-threshold',
-              actor: null,
-              outcome: 'failed',
-              severity: 'warning',
-              summary: JSON.stringify({
-                kind: 'sign-in',
-                keyKind,
-                window: SIGN_IN_WINDOW_MS,
-                count: threshold,
-              }),
+          await recordServerAuditEvent(coreDb.dataRoot, {
+            action: 'auth.failure-threshold',
+            actor: null,
+            outcome: 'failed',
+            severity: 'warning',
+            summary: JSON.stringify({
+              kind: 'sign-in',
+              keyKind,
+              window: SIGN_IN_WINDOW_MS,
+              count: threshold,
             }),
           });
         } catch {

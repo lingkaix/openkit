@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ControlAccessTokenVerificationSchema } from '../storage/access-token-verification-codecs.js';
+import { ControlAccessTokenVerificationSchema } from './access-token.js';
 
 /** Original ENSURE hash only; no secret, lifetime override, clock, role or SQL. */
 export const ControlBootstrapEnsureSchema = z

@@ -1,20 +1,30 @@
 import type { CALLER_OPERATION_DEFINITIONS, ReadCallerResponse } from '@openkit/app-api-schemas';
 import type { Actor } from './auth/identity.js';
 import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js';
-import { isArtifactVisible, isThreadVisible } from './auth/thread-visibility.js';
-import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 import type { CoreDb } from './storage/db.js';
 import { getWorkspaceRegistryFact } from './workspace-sharing.js';
 import { readAuthorizedWorkspaceRelation } from './workspace-sharing-operations.js';
 
+/** Optional async Workspace retained-work counter supplied by History/Files once migrated. */
+export type ReadCallerWorkspaceCounts = (input: {
+  readonly workspaceId: string;
+  readonly actor: Actor;
+  readonly administratorEligible: boolean;
+  readonly recheckOwnership: () => void;
+}) => Promise<NonNullable<ReadCallerResponse['workspace']>['counts']>;
+
+/** Dependencies needed by `caller.read`. */
+export interface CallerOperationDependencies {
+  readonly coreDb?: CoreDb | undefined;
+  readonly readWorkspaceCounts?: ReadCallerWorkspaceCounts | undefined;
+}
+
 /** Joins current caller facts to existing identity, membership and source-audience owners without retaining a summary. */
-export function createCallerOperationImplementations(
-  dependencies: Pick<OperationInvocationDependencies, 'coreDb' | 'store'>
-) {
+export function createCallerOperationImplementations(dependencies: CallerOperationDependencies) {
   return {
-    'caller.read': (input, context) => {
+    'caller.read': async (input, context) => {
       const actor = publicOperationActor(context);
       const identity: ReadCallerResponse = {
         userId: actor.userId,
@@ -26,37 +36,33 @@ export function createCallerOperationImplementations(
       if (input.workspaceId === undefined) return identity;
       const workspaceId = input.workspaceId;
 
-      const coreDb = dependencies.coreDb!;
+      const coreDb = dependencies.coreDb;
+      if (!coreDb) {
+        throw new OperationError(
+          'caller_observation_unavailable',
+          'Current retained-work observation is unavailable.',
+          503
+        );
+      }
       readOwnedCallerWorkspace(coreDb, actor, workspaceId);
       const administratorEligible = isCurrentDeploymentAdministrator(coreDb, actor);
-      const store = dependencies.store!;
+      if (!dependencies.readWorkspaceCounts) {
+        throw new OperationError(
+          'caller_observation_unavailable',
+          'Current retained-work observation is unavailable.',
+          503
+        );
+      }
       let counts: NonNullable<ReadCallerResponse['workspace']>['counts'];
       try {
-        // Existence is required even when a list owner would otherwise return an empty collection.
-        store.getWorkspace(workspaceId);
-        readOwnedCallerWorkspace(coreDb, actor, workspaceId, administratorEligible);
-        const threads = store
-          .listThreads(workspaceId)
-          .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible));
-        let turns = 0;
-        let items = 0;
-        for (const thread of threads) {
-          readOwnedCallerWorkspace(coreDb, actor, workspaceId, administratorEligible);
-          turns += store.listThreadTurns(workspaceId, thread.id).length;
-          readOwnedCallerWorkspace(coreDb, actor, workspaceId, administratorEligible);
-          items += store.listThreadItems(workspaceId, thread.id).length;
-        }
-        readOwnedCallerWorkspace(coreDb, actor, workspaceId, administratorEligible);
-        counts = {
-          threads: threads.length,
-          turns,
-          items,
-          artifacts: store
-            .listArtifacts(workspaceId)
-            .filter((artifact) =>
-              isArtifactVisible(store, artifact, actor.userId, administratorEligible)
-            ).length,
-        };
+        counts = await dependencies.readWorkspaceCounts({
+          workspaceId,
+          actor,
+          administratorEligible,
+          recheckOwnership: () => {
+            readOwnedCallerWorkspace(coreDb, actor, workspaceId, administratorEligible);
+          },
+        });
       } catch (error) {
         if (error instanceof OperationError) throw error;
         throw new OperationError(

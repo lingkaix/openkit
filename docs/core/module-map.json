@@ -863,6 +863,8 @@
         "apps/nanocore/src/auth/capture-retry-context.ts",
         "apps/nanocore/src/auth/credential-operations.ts",
         "apps/nanocore/src/auth/identity-port.ts",
+        "apps/nanocore/src/auth/identity-storage.ts",
+        "apps/nanocore/src/auth/identity-tx.ts",
         "apps/nanocore/src/auth/identity.ts",
         "apps/nanocore/src/auth/local-identity-codecs.ts",
         "apps/nanocore/src/auth/loopback-host.ts",

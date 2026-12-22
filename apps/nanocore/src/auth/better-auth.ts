@@ -19,8 +19,10 @@ import {
   nativeBetterAuthAdapter,
   registrationDigest,
 } from './better-auth-adapter.js';
-import { isServerBootstrapComplete } from './bootstrap-token.js';
-import { isCanonicalUserActive } from './canonical-user-records.js';
+import {
+  isCanonicalUserActiveOffMain,
+  isServerBootstrapCompleteOffMain,
+} from './identity-storage.js';
 import type { BetterAuthServer } from './middleware.js';
 import { createSignInLimiter, SIGN_IN_SOURCE_HEADER, signInSource } from './sign-in-limiter.js';
 
@@ -246,7 +248,7 @@ function createSdk(
       user: {
         create: {
           before: async (user) => {
-            if (mode === 'server' && !isServerBootstrapComplete(coreDb)) {
+            if (mode === 'server' && !(await isServerBootstrapCompleteOffMain(coreDb.dataRoot))) {
               refuseIncompleteServerBootstrap();
             }
             enforceHumanInputLimits(user);
@@ -262,7 +264,7 @@ function createSdk(
       session: {
         create: {
           before: async (session) => {
-            if (!isCanonicalUserActive(coreDb, session.userId)) {
+            if (!(await isCanonicalUserActiveOffMain(coreDb.dataRoot, session.userId))) {
               throw new APIError('FORBIDDEN', { message: 'User is disabled.' });
             }
             await options.onActiveUserSession?.(session.userId);
@@ -306,7 +308,10 @@ function createSdk(
               matcher: (context) => context.path === '/sign-up/email',
               handler: createAuthMiddleware(async () => {
                 // disableSignUp rejects inside the route, before the user-create hook.
-                if (mode === 'server' && !isServerBootstrapComplete(coreDb)) {
+                if (
+                  mode === 'server' &&
+                  !(await isServerBootstrapCompleteOffMain(coreDb.dataRoot))
+                ) {
                   refuseIncompleteServerBootstrap();
                 }
               }),

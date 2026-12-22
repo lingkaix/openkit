@@ -1,14 +1,10 @@
 import { createHash } from 'node:crypto';
 import { getCurrentAuthContext } from '@better-auth/core/context';
-import { drizzleAdapter } from '@better-auth/drizzle-adapter';
 import { isRecord } from '@openkit/protocol';
 import { createAdapterFactory } from 'better-auth/adapters';
 import { APIError } from 'better-auth/api';
 import { OperationError } from '../operation-error.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import * as schema from '../storage/schema/better-auth/index.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   BETTER_AUTH_REFUSALS,
   BetterAuthNativeError,
@@ -16,8 +12,10 @@ import {
   type ControlBetterAuthInput,
   ControlBetterAuthInputSchema,
 } from './better-auth-codecs.js';
+import { type BetterAuthReadQuery, BetterAuthReadQuerySchema } from './better-auth-native.js';
+import { readBetterAuthOffMain, writeBetterAuthOffMain } from './identity-storage.js';
 
-/** One awaited SDK SQL stage; the existing Core physical owner owns all preparation and acknowledgement. */
+/** One awaited SDK SQL stage routed 100% off-Main through Identity's storage operation. */
 export async function commitBetterAuthStage(coreDb: CoreDb, input: ControlBetterAuthInput) {
   const context = await getCurrentAuthContext().catch(() => null);
   const authenticated =
@@ -36,8 +34,9 @@ export async function commitBetterAuthStage(coreDb: CoreDb, input: ControlBetter
   let actor: ControlBetterAuthActor | undefined;
   if (authenticated || virtualPassword) {
     const current = context?.context.session;
-    if (!current)
+    if (!current) {
       throw new APIError('UNAUTHORIZED', { message: 'Unauthorized', code: 'UNAUTHORIZED' });
+    }
     actor = { userId: current.user.id, sessionToken: current.session.token };
   }
   const admitted = ControlBetterAuthInputSchema.parse({
@@ -60,46 +59,65 @@ export async function commitBetterAuthStage(coreDb: CoreDb, input: ControlBetter
       ? { requireUnexpired: true }
       : {}),
   });
-  const client = getControlStoreWorkerClient();
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  try {
-    await client.open({
-      database,
-      path: scope.path,
-      create: false,
-      initialize: 'core',
-      dataRoot: coreDb.dataRoot,
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    return await client.betterAuth(database, admitted);
-  } catch (error) {
-    if (!(error instanceof BetterAuthNativeError)) throw error;
-    const refusal = BETTER_AUTH_REFUSALS[error.code];
-    if (input.kind === 'session-owned-delete' || input.kind === 'registration-invite')
-      throw new OperationError(error.code, refusal.message, refusal.status, { cause: error });
-    throw new APIError(
-      refusal.status === 403
-        ? 'FORBIDDEN'
-        : refusal.status === 401
-          ? 'UNAUTHORIZED'
-          : 'BAD_REQUEST',
-      { message: refusal.message, ...('apiCode' in refusal ? { code: refusal.apiCode } : {}) }
-    );
+
+  const outcome = await writeBetterAuthOffMain(coreDb.dataRoot, admitted);
+  if (outcome.ok) {
+    return outcome.result;
   }
+  const nativeError = new BetterAuthNativeError(outcome.refusal);
+  const refusal = BETTER_AUTH_REFUSALS[outcome.refusal];
+  if (input.kind === 'session-owned-delete' || input.kind === 'registration-invite') {
+    throw new OperationError(outcome.refusal, refusal.message, refusal.status, {
+      cause: nativeError,
+    });
+  }
+  throw new APIError(
+    refusal.status === 403 ? 'FORBIDDEN' : refusal.status === 401 ? 'UNAUTHORIZED' : 'BAD_REQUEST',
+    { message: refusal.message, ...('apiCode' in refusal ? { code: refusal.apiCode } : {}) }
+  );
 }
 
-/** Reuses SDK input/default/ID/output conversion while replacing every configured mutation, not its reads. */
+function normalizeWhereInput(
+  where:
+    | {
+        field: string;
+        value: unknown;
+        operator?: string | undefined;
+        connector?: string | undefined;
+        mode?: string | undefined;
+      }[]
+    | undefined
+): BetterAuthReadQuery['where'] {
+  if (!where || where.length === 0) return undefined;
+  return where.map((item) => ({
+    field: item.field,
+    value: item.value as NonNullable<BetterAuthReadQuery['where']>[number]['value'],
+    ...(item.operator !== undefined
+      ? { operator: item.operator as NonNullable<BetterAuthReadQuery['where']>[number]['operator'] }
+      : {}),
+    ...(item.connector !== undefined
+      ? {
+          connector: item.connector as NonNullable<
+            BetterAuthReadQuery['where']
+          >[number]['connector'],
+        }
+      : {}),
+    ...(item.mode !== undefined
+      ? { mode: item.mode as NonNullable<BetterAuthReadQuery['where']>[number]['mode'] }
+      : {}),
+  }));
+}
+
+/** Routes EVERY Better Auth read and write off-Main through Identity's registered storage operations. */
 export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolean) {
-  const readFactory = drizzleAdapter(coreDb.db, { provider: 'sqlite', schema });
-  const unsupported = () => {
-    throw new Error('Authentication mutation has no configured owner.');
+  const unsupported = (): never => {
+    throw new Error('Authentication operation has no configured owner.');
   };
-  const mutationFactory = createAdapterFactory({
+
+  return createAdapterFactory({
     config: {
-      adapterId: 'drizzle',
-      adapterName: 'Drizzle Adapter',
+      adapterId: 'openkit-core-storage',
+      adapterName: 'OpenKit Core Storage Adapter',
       supportsUUIDs: false,
       supportsJSON: false,
       supportsArrays: false,
@@ -110,9 +128,60 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
           : data,
     },
     adapter: () => ({
-      findOne: unsupported,
-      findMany: unsupported,
-      count: unsupported,
+      findOne: async <T>({
+        model,
+        where,
+      }: {
+        model: string;
+        where: Parameters<typeof normalizeWhereInput>[0];
+      }) => {
+        const query = BetterAuthReadQuerySchema.parse({
+          action: 'findOne',
+          model,
+          ...(where && where.length > 0 ? { where: normalizeWhereInput(where) } : {}),
+        });
+        const reply = await readBetterAuthOffMain(coreDb.dataRoot, query);
+        return (reply.kind === 'one' ? reply.record : null) as T | null;
+      },
+      findMany: async <T>({
+        model,
+        where,
+        limit,
+        sortBy,
+        offset,
+      }: {
+        model: string;
+        where?: Parameters<typeof normalizeWhereInput>[0] | undefined;
+        limit: number;
+        sortBy?: { field: string; direction: 'asc' | 'desc' } | undefined;
+        offset?: number | undefined;
+      }) => {
+        const query = BetterAuthReadQuerySchema.parse({
+          action: 'findMany',
+          model,
+          ...(where && where.length > 0 ? { where: normalizeWhereInput(where) } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+          ...(sortBy !== undefined ? { sortBy } : {}),
+        });
+        const reply = await readBetterAuthOffMain(coreDb.dataRoot, query);
+        return (reply.kind === 'many' ? reply.records : []) as T[];
+      },
+      count: async ({
+        model,
+        where,
+      }: {
+        model: string;
+        where?: Parameters<typeof normalizeWhereInput>[0] | undefined;
+      }) => {
+        const query = BetterAuthReadQuerySchema.parse({
+          action: 'count',
+          model,
+          ...(where && where.length > 0 ? { where: normalizeWhereInput(where) } : {}),
+        });
+        const reply = await readBetterAuthOffMain(coreDb.dataRoot, query);
+        return reply.kind === 'count' ? reply.count : 0;
+      },
       create: async <T extends Record<string, unknown>>({
         model,
         data,
@@ -132,7 +201,6 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
           coreDb,
           ControlBetterAuthInputSchema.parse(input)
         );
-        // The SDK factory owns the generic selected/output mapping; this wire returns the exact table row.
         return result.kind === 'mutation' || result.record === null
           ? unsupported()
           : (result.record as unknown as T);
@@ -173,7 +241,9 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
           if (update.email === undefined && update.emailVerified !== true) unsupported();
         } else if (model === 'account' && exact(['password', 'updatedAt'])) {
           input = { kind: 'account-password-update', accountId: predicate(where, 'id'), ...update };
-        } else return unsupported();
+        } else {
+          return unsupported();
+        }
         const result = await commitBetterAuthStage(
           coreDb,
           ControlBetterAuthInputSchema.parse(input)
@@ -184,8 +254,9 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
         if (
           model !== 'account' ||
           Object.keys(update).some((key) => !['password', 'updatedAt'].includes(key))
-        )
+        ) {
           return unsupported();
+        }
         if (where.length !== 3) return unsupported();
         const userId = predicate(
           where.filter((item) => item.field === 'userId'),
@@ -200,13 +271,13 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
             where.filter((item) => item.field === 'accountId'),
             'accountId'
           ) !== userId
-        )
+        ) {
           return unsupported();
+        }
         const result = await commitBetterAuthStage(
           coreDb,
           ControlBetterAuthInputSchema.parse({ kind: 'user-passwords-update', userId, ...update })
         );
-        // The configured SDK ignores this return; its adapter interface declares an affected-row count.
         if (result.kind !== 'mutation') return unsupported();
         return result.changes;
       },
@@ -216,7 +287,7 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
             ? { kind: 'session-delete', token: predicate(where, 'token') }
             : model === 'verification'
               ? { kind: 'verification-delete', identifier: predicate(where, 'identifier') }
-              : unsupported(); // Account deletion is owned by the existing before hook with its original endpoint facts.
+              : unsupported();
         await commitBetterAuthStage(coreDb, ControlBetterAuthInputSchema.parse(input));
       },
       deleteMany: async ({ model, where }) => {
@@ -256,22 +327,6 @@ export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolea
       },
     }),
   });
-  return (options: Parameters<typeof readFactory>[0]) => {
-    const reads = readFactory(options);
-    const writes = mutationFactory(options);
-    const adapter: typeof reads = {
-      ...reads,
-      create: writes.create,
-      update: writes.update,
-      updateMany: writes.updateMany,
-      delete: writes.delete,
-      deleteMany: writes.deleteMany,
-      consumeOne: writes.consumeOne,
-      // The SDK's existing as-is transaction has separate commits; it must receive this adapter.
-      transaction: async (callback) => callback(adapter),
-    };
-    return adapter;
-  };
 }
 
 /** Classifies one exact configured predicate locally; no generic predicate crosses the wire. */

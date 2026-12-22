@@ -1,359 +1,982 @@
 import { allocateEntityId } from '@openkit/protocol';
-import { and, eq, gte, like, lt, ne, sql } from 'drizzle-orm';
-import { assertControlProductWriter } from '../storage/control-product-writer.js';
-import { presentControlFacts } from '../storage/control-store-input.js';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb } from '../storage/db.js';
-import { account, session, users, verification } from '../storage/schema/better-auth/index.js';
 import { auditAuthenticationFromActor } from './audit-attribution.js';
 import {
   BetterAuthNativeError,
+  type BetterAuthRefusalCode,
   type ControlBetterAuthActor,
   type ControlBetterAuthInput,
   type ControlBetterAuthResult,
 } from './better-auth-codecs.js';
-import { isServerBootstrapComplete } from './bootstrap-token.js';
-import { isCanonicalUserActive } from './canonical-user-records.js';
+import { isServerBootstrapCompleteInTx } from './bootstrap-ensure-native.js';
+import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
 import {
-  currentAccessTokenActor,
-  evaluateProductAuthorization,
-  isCurrentDeploymentAdministrator,
-  permitsNativeEntry,
-} from './operation-authorizer.js';
+  currentAccessTokenActorInTx,
+  evaluateCoreAuthorizationInTx,
+  isCurrentDeploymentAdministratorInTx,
+  permitsNativeEntryInTx,
+  presentControlFacts,
+} from './identity-tx.js';
 
-/** Applies one configured SDK stage in the existing native Core savepoint, without async callbacks. */
-export function applyControlBetterAuth(
-  coreDb: CoreDb,
+// ============================================================================
+// Raw SQLite row <-> JS record projections for Better Auth's 4 owned tables
+// ============================================================================
+
+interface RawUserRow {
+  id: string;
+  display_name: string;
+  email: string;
+  email_verified: number;
+  image: string | null;
+  created_at: number;
+  updated_at: number;
+  kind: 'local' | 'human';
+  last_seen_at: string | null;
+  status: 'active' | 'disabled';
+  disabled_at: string | null;
+  personal_workspace_id: string | null;
+}
+
+interface RawSessionRow {
+  id: string;
+  user_id: string;
+  token: string;
+  expires_at: number;
+  created_at: number;
+  updated_at: number;
+  ip_address: string | null;
+  user_agent: string | null;
+}
+
+interface RawAccountRow {
+  id: string;
+  account_id: string;
+  provider_id: string;
+  user_id: string;
+  password: string | null;
+  access_token: string | null;
+  refresh_token: string | null;
+  id_token: string | null;
+  access_token_expires_at: number | null;
+  refresh_token_expires_at: number | null;
+  scope: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawVerificationRow {
+  id: string;
+  identifier: string;
+  value: string;
+  expires_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+function projectUser(row: RawUserRow) {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    email: row.email,
+    emailVerified: Boolean(row.email_verified),
+    image: row.image,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+    kind: row.kind,
+    lastSeenAt: row.last_seen_at,
+    status: row.status,
+    disabledAt: row.disabled_at,
+    personalWorkspaceId: row.personal_workspace_id,
+  };
+}
+
+function projectSession(row: RawSessionRow) {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    token: row.token,
+    expiresAt: new Date(row.expires_at),
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+    ipAddress: row.ip_address,
+    userAgent: row.user_agent,
+  };
+}
+
+function projectAccount(row: RawAccountRow) {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    providerId: row.provider_id,
+    userId: row.user_id,
+    password: row.password,
+    accessToken: row.access_token,
+    refreshToken: row.refresh_token,
+    idToken: row.id_token,
+    accessTokenExpiresAt:
+      row.access_token_expires_at === null ? null : new Date(row.access_token_expires_at),
+    refreshTokenExpiresAt:
+      row.refresh_token_expires_at === null ? null : new Date(row.refresh_token_expires_at),
+    scope: row.scope,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+function projectVerification(row: RawVerificationRow) {
+  return {
+    id: row.id,
+    identifier: row.identifier,
+    value: row.value,
+    expiresAt: new Date(row.expires_at),
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+type ColumnKind = 'text' | 'boolean' | 'date';
+interface ColumnMeta {
+  readonly sql: string;
+  readonly kind: ColumnKind;
+}
+
+const BETTER_AUTH_TABLES = {
+  users: {
+    table: 'users',
+    columns: {
+      id: { sql: 'id', kind: 'text' },
+      displayName: { sql: 'display_name', kind: 'text' },
+      name: { sql: 'display_name', kind: 'text' },
+      email: { sql: 'email', kind: 'text' },
+      emailVerified: { sql: 'email_verified', kind: 'boolean' },
+      image: { sql: 'image', kind: 'text' },
+      createdAt: { sql: 'created_at', kind: 'date' },
+      updatedAt: { sql: 'updated_at', kind: 'date' },
+      kind: { sql: 'kind', kind: 'text' },
+      lastSeenAt: { sql: 'last_seen_at', kind: 'text' },
+      status: { sql: 'status', kind: 'text' },
+      disabledAt: { sql: 'disabled_at', kind: 'text' },
+      personalWorkspaceId: { sql: 'personal_workspace_id', kind: 'text' },
+    } as Record<string, ColumnMeta>,
+    project: (row: unknown) => projectUser(row as RawUserRow),
+  },
+  session: {
+    table: 'session',
+    columns: {
+      id: { sql: 'id', kind: 'text' },
+      userId: { sql: 'user_id', kind: 'text' },
+      token: { sql: 'token', kind: 'text' },
+      expiresAt: { sql: 'expires_at', kind: 'date' },
+      createdAt: { sql: 'created_at', kind: 'date' },
+      updatedAt: { sql: 'updated_at', kind: 'date' },
+      ipAddress: { sql: 'ip_address', kind: 'text' },
+      userAgent: { sql: 'user_agent', kind: 'text' },
+    } as Record<string, ColumnMeta>,
+    project: (row: unknown) => projectSession(row as RawSessionRow),
+  },
+  account: {
+    table: 'account',
+    columns: {
+      id: { sql: 'id', kind: 'text' },
+      accountId: { sql: 'account_id', kind: 'text' },
+      providerId: { sql: 'provider_id', kind: 'text' },
+      userId: { sql: 'user_id', kind: 'text' },
+      password: { sql: 'password', kind: 'text' },
+      accessToken: { sql: 'access_token', kind: 'text' },
+      refreshToken: { sql: 'refresh_token', kind: 'text' },
+      idToken: { sql: 'id_token', kind: 'text' },
+      accessTokenExpiresAt: { sql: 'access_token_expires_at', kind: 'date' },
+      refreshTokenExpiresAt: { sql: 'refresh_token_expires_at', kind: 'date' },
+      scope: { sql: 'scope', kind: 'text' },
+      createdAt: { sql: 'created_at', kind: 'date' },
+      updatedAt: { sql: 'updated_at', kind: 'date' },
+    } as Record<string, ColumnMeta>,
+    project: (row: unknown) => projectAccount(row as RawAccountRow),
+  },
+  verification: {
+    table: 'verification',
+    columns: {
+      id: { sql: 'id', kind: 'text' },
+      identifier: { sql: 'identifier', kind: 'text' },
+      value: { sql: 'value', kind: 'text' },
+      expiresAt: { sql: 'expires_at', kind: 'date' },
+      createdAt: { sql: 'created_at', kind: 'date' },
+      updatedAt: { sql: 'updated_at', kind: 'date' },
+    } as Record<string, ColumnMeta>,
+    project: (row: unknown) => projectVerification(row as RawVerificationRow),
+  },
+} as const;
+
+type BetterAuthTableName = keyof typeof BETTER_AUTH_TABLES;
+
+const BetterAuthWhereItemSchema = z
+  .object({
+    field: z.string().min(1),
+    value: z.union([
+      z.string(),
+      z.number(),
+      z.boolean(),
+      z.date(),
+      z.null(),
+      z.array(z.union([z.string(), z.number(), z.boolean(), z.date()])),
+    ]),
+    operator: z
+      .enum([
+        'eq',
+        'ne',
+        'lt',
+        'lte',
+        'gt',
+        'gte',
+        'in',
+        'not_in',
+        'contains',
+        'starts_with',
+        'ends_with',
+      ])
+      .optional(),
+    connector: z.enum(['AND', 'OR']).optional(),
+    mode: z.enum(['sensitive', 'insensitive']).optional(),
+  })
+  .strict();
+
+/** Closed query envelope for off-Main Better Auth SDK reads (`findOne`, `findMany`, `count`). */
+export const BetterAuthReadQuerySchema = z
+  .object({
+    action: z.enum(['findOne', 'findMany', 'count']),
+    model: z.enum(['user', 'users', 'session', 'account', 'verification']),
+    where: z.array(BetterAuthWhereItemSchema).optional(),
+    limit: z.number().int().min(1).max(1000).optional(),
+    offset: z.number().int().min(0).optional(),
+    sortBy: z
+      .object({
+        field: z.string().min(1),
+        direction: z.enum(['asc', 'desc']),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export type BetterAuthReadQuery = z.infer<typeof BetterAuthReadQuerySchema>;
+
+function normalizeTableName(model: BetterAuthReadQuery['model']): BetterAuthTableName {
+  return model === 'user' ? 'users' : model;
+}
+
+function toSqlValue(value: unknown, kind: ColumnKind): unknown {
+  if (value === null || value === undefined) return null;
+  if (kind === 'date') {
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string') {
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : value;
+    }
+  }
+  if (kind === 'boolean') {
+    return value ? 1 : 0;
+  }
+  return value;
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+}
+
+function buildWhereClause(
+  tableMeta: (typeof BETTER_AUTH_TABLES)[BetterAuthTableName],
+  where: BetterAuthReadQuery['where']
+): { readonly clause: string; readonly params: unknown[] } {
+  if (!where || where.length === 0) return { clause: '', params: [] };
+  const parts: string[] = [];
+  const params: unknown[] = [];
+
+  for (let index = 0; index < where.length; index++) {
+    const item = where[index]!;
+    const col = Object.hasOwn(tableMeta.columns, item.field)
+      ? tableMeta.columns[item.field]
+      : undefined;
+    if (!col) {
+      throw new Error(`Unsupported Better Auth field: ${item.field}`);
+    }
+    const op = item.operator ?? 'eq';
+    const insensitive = item.mode === 'insensitive' && col.kind === 'text';
+    const lhs = insensitive ? `lower(${col.sql})` : col.sql;
+    let condition: string;
+
+    if (op === 'in' || op === 'not_in') {
+      const values = Array.isArray(item.value) ? item.value : [item.value];
+      if (values.length === 0) {
+        condition = op === 'in' ? '0 = 1' : '1 = 1';
+      } else {
+        const placeholders = values.map(() => '?').join(', ');
+        for (const v of values) {
+          const converted = toSqlValue(v, col.kind);
+          params.push(
+            insensitive && typeof converted === 'string' ? converted.toLowerCase() : converted
+          );
+        }
+        condition = `${lhs} ${op === 'in' ? 'IN' : 'NOT IN'} (${placeholders})`;
+      }
+    } else if (op === 'contains' || op === 'starts_with' || op === 'ends_with') {
+      const raw = String(item.value ?? '');
+      const normalized = insensitive ? raw.toLowerCase() : raw;
+      const escaped = escapeLike(normalized);
+      const pattern =
+        op === 'contains' ? `%${escaped}%` : op === 'starts_with' ? `${escaped}%` : `%${escaped}`;
+      params.push(pattern);
+      condition = `${lhs} LIKE ? ESCAPE '\\'`;
+    } else if (item.value === null) {
+      condition = op === 'ne' ? `${col.sql} IS NOT NULL` : `${col.sql} IS NULL`;
+    } else {
+      const sqlOp =
+        op === 'eq'
+          ? '='
+          : op === 'ne'
+            ? '!='
+            : op === 'lt'
+              ? '<'
+              : op === 'lte'
+                ? '<='
+                : op === 'gt'
+                  ? '>'
+                  : '>=';
+      const converted = toSqlValue(item.value, col.kind);
+      params.push(
+        insensitive && typeof converted === 'string' ? converted.toLowerCase() : converted
+      );
+      condition = `${lhs} ${sqlOp} ?`;
+    }
+
+    if (index === 0) {
+      parts.push(condition);
+    } else {
+      const connector = item.connector ?? 'AND';
+      parts.push(`${connector} ${condition}`);
+    }
+  }
+
+  return { clause: ` WHERE ${parts.join(' ')}`, params };
+}
+
+/** Executes one allowlisted Better Auth read (`findOne`, `findMany`, `count`) inside a read tx. */
+export function readBetterAuthInTx(
+  tx: StorageReadTx,
+  query: BetterAuthReadQuery
+):
+  | { readonly kind: 'one'; readonly record: Record<string, unknown> | null }
+  | { readonly kind: 'many'; readonly records: Record<string, unknown>[] }
+  | { readonly kind: 'count'; readonly count: number } {
+  const tableName = normalizeTableName(query.model);
+  const meta = BETTER_AUTH_TABLES[tableName];
+  const { clause, params } = buildWhereClause(meta, query.where);
+
+  if (query.action === 'count') {
+    const row = tx.get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM ${meta.table}${clause}`,
+      ...params
+    );
+    return { kind: 'count', count: row?.count ?? 0 };
+  }
+
+  let orderClause = '';
+  if (query.sortBy) {
+    const sortCol = Object.hasOwn(meta.columns, query.sortBy.field)
+      ? meta.columns[query.sortBy.field]
+      : undefined;
+    if (!sortCol) {
+      throw new Error(`Unsupported Better Auth sort field: ${query.sortBy.field}`);
+    }
+    orderClause = ` ORDER BY ${sortCol.sql} ${query.sortBy.direction === 'desc' ? 'DESC' : 'ASC'}`;
+  }
+
+  if (query.action === 'findOne') {
+    const row = tx.get<unknown>(
+      `SELECT * FROM ${meta.table}${clause}${orderClause} LIMIT 1`,
+      ...params
+    );
+    return { kind: 'one', record: row ? meta.project(row) : null };
+  }
+
+  const limitClause = query.limit !== undefined ? ` LIMIT ${query.limit}` : '';
+  const offsetClause =
+    query.offset !== undefined
+      ? query.limit !== undefined
+        ? ` OFFSET ${query.offset}`
+        : ` LIMIT -1 OFFSET ${query.offset}`
+      : '';
+  const rows = tx.all<unknown>(
+    `SELECT * FROM ${meta.table}${clause}${orderClause}${limitClause}${offsetClause}`,
+    ...params
+  );
+  return { kind: 'many', records: rows.map((row) => meta.project(row)) };
+}
+
+// ============================================================================
+// Pure StorageWriteTx execution for all 18 configured Better Auth mutations
+// ============================================================================
+
+export type BetterAuthTxOutcome =
+  | { readonly ok: true; readonly result: ControlBetterAuthResult }
+  | { readonly ok: false; readonly refusal: BetterAuthRefusalCode };
+
+function readCurrentSessionInTx(tx: StorageReadTx, actor: ControlBetterAuthActor, nowMs: number) {
+  const row = tx.get<RawSessionRow>('SELECT * FROM session WHERE token = ?', actor.sessionToken);
+  if (!row || row.user_id !== actor.userId || row.expires_at < nowMs) return null;
+  return projectSession(row);
+}
+
+function alreadyRegisteredInTx(tx: StorageReadTx, email: string): boolean {
+  return (
+    tx.get<{ id: string }>('SELECT id FROM users WHERE lower(trim(email)) = ?', email) !== undefined
+  );
+}
+
+/**
+ * Applies one configured Better Auth mutation inside an off-Main Core write transaction.
+ *
+ * All validation and refusal checks execute strictly BEFORE any SQL mutation, so returning
+ * `{ ok: false, refusal }` guarantees zero writes were performed in the transaction.
+ */
+export function applyControlBetterAuthInTx(
+  tx: StorageWriteTx,
   input: ControlBetterAuthInput,
-  auditInvitation: (event: {
-    actor: ReturnType<typeof currentAccessTokenActor>;
-    authentication: ReturnType<typeof auditAuthenticationFromActor>;
-    invitationId: string;
-  }) => void
-): ControlBetterAuthResult {
-  assertControlProductWriter(coreDb.sqlite);
-  const db = coreDb.db;
+  now = new Date()
+): BetterAuthTxOutcome {
+  const nowMs = now.getTime();
+
   if (input.kind === 'registration-invite' || input.kind === 'registration-complete') {
-    if (!isServerBootstrapComplete(coreDb)) throw new BetterAuthNativeError('bootstrap_incomplete');
-    const identifier = 'registration:' + input.digest;
-    const alreadyRegistered = (email: string) =>
-      db
-        .select({ id: users.id })
-        .from(users)
-        .where(sql`lower(trim(${users.email})) = ${email}`)
-        .get() !== undefined;
+    if (!isServerBootstrapCompleteInTx(tx)) {
+      return { ok: false, refusal: 'bootstrap_incomplete' };
+    }
+    const identifier = `registration:${input.digest}`;
+
     if (input.kind === 'registration-invite') {
       const actor = presentControlFacts(input.requestActor);
-      if (
-        !permitsNativeEntry(coreDb, actor, 'user.registration-invite') ||
-        !isCurrentDeploymentAdministrator(coreDb, actor) ||
-        evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true).effect !==
-          'allow'
-      )
-        throw new BetterAuthNativeError('registration_forbidden');
-      if (input.expiresAt.getTime() <= Date.now())
-        throw new BetterAuthNativeError('registration_expiry_invalid');
+      let authorized = false;
+      try {
+        authorized =
+          permitsNativeEntryInTx(tx, actor, 'user.registration-invite') &&
+          isCurrentDeploymentAdministratorInTx(tx, actor, now) &&
+          evaluateCoreAuthorizationInTx(tx, actor, { kind: 'server' }, 'api.call', true, now)
+            .effect === 'allow';
+      } catch {
+        authorized = false;
+      }
+      if (!authorized) {
+        return { ok: false, refusal: 'registration_forbidden' };
+      }
+      if (input.expiresAt.getTime() <= nowMs) {
+        return { ok: false, refusal: 'registration_expiry_invalid' };
+      }
       const email = input.email.toLowerCase();
-      if (alreadyRegistered(email)) throw new BetterAuthNativeError('registration_unavailable');
-      // Replacement invalidates an undelivered invitation without affecting other verification purposes.
-      db.delete(verification)
-        .where(and(like(verification.identifier, 'registration:%'), eq(verification.value, email)))
-        .run();
+      if (alreadyRegisteredInTx(tx, email)) {
+        return { ok: false, refusal: 'registration_unavailable' };
+      }
+      const auditActor =
+        actor.kind === 'token'
+          ? currentAccessTokenActorInTx(tx, actor)
+          : { kind: 'user' as const, id: actor.userId };
+      const auditAuth = auditAuthenticationFromActor(actor);
+
+      tx.run(
+        "DELETE FROM verification WHERE identifier LIKE 'registration:%' AND value = ?",
+        email
+      );
       const invitationId = allocateEntityId('verif');
-      const result = db
-        .insert(verification)
-        .values({ id: invitationId, identifier, value: email, expiresAt: input.expiresAt })
-        .run();
-      auditInvitation({
-        actor:
-          actor.kind === 'token'
-            ? currentAccessTokenActor(coreDb, actor)
-            : { kind: 'user', id: actor.userId },
-        authentication: auditAuthenticationFromActor(actor),
+      const runResult = tx.run(
+        `INSERT INTO verification (id, identifier, value, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
         invitationId,
-      });
-      return { kind: 'mutation', ...result };
+        identifier,
+        email,
+        input.expiresAt.getTime(),
+        nowMs,
+        nowMs
+      );
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          workspaceId: null,
+          action: 'user.registration-invite',
+          category: 'system',
+          actor: auditActor,
+          authentication: auditAuth,
+          outcome: 'succeeded',
+          resource: `registration-invitation:${invitationId}`,
+          severity: 'info',
+          now,
+          summary: 'Registration invitation issued.',
+        })
+      );
+      return {
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
+      };
     }
-    // The native savepoint commits redemption, User and credential together or rolls them all back.
-    const invitation = db
-      .delete(verification)
-      .where(eq(verification.identifier, identifier))
-      .returning()
-      .get();
+
+    // Check invitation validity BEFORE deleting so a refused attempt never consumes the row.
+    const existingInvite = tx.get<RawVerificationRow>(
+      'SELECT * FROM verification WHERE identifier = ?',
+      identifier
+    );
     if (
-      !invitation ||
-      invitation.expiresAt.getTime() <= Date.now() ||
-      alreadyRegistered(invitation.value)
-    )
-      throw new BetterAuthNativeError('registration_invalid');
+      !existingInvite ||
+      existingInvite.expires_at <= nowMs ||
+      alreadyRegisteredInTx(tx, existingInvite.value)
+    ) {
+      return { ok: false, refusal: 'registration_invalid' };
+    }
+    const deleted = tx.run('DELETE FROM verification WHERE id = ?', existingInvite.id);
+    if (deleted.changes !== 1) {
+      return { ok: false, refusal: 'registration_invalid' };
+    }
     const userId = allocateEntityId('usr');
-    db.insert(users)
-      .values({ id: userId, email: invitation.value, displayName: input.name, kind: 'human' })
-      .run();
-    const result = db
-      .insert(account)
-      .values({
-        id: allocateEntityId('acct'),
-        accountId: userId,
-        userId,
-        providerId: 'credential',
-        password: input.passwordHash,
-      })
-      .run();
-    return { kind: 'mutation', ...result };
-  }
-  if (input.kind === 'session-owned-delete') {
-    const requestActor = presentControlFacts(input.requestActor);
-    if (
-      evaluateProductAuthorization(coreDb, requestActor, { kind: 'user' }, 'api.call', true)
-        .effect !== 'allow'
-    )
-      throw new BetterAuthNativeError('session_invalid');
+    tx.run(
+      `INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at, status, disabled_at)
+       VALUES (?, ?, ?, 0, NULL, ?, ?, 'human', NULL, 'active', NULL)`,
+      userId,
+      input.name,
+      existingInvite.value,
+      nowMs,
+      nowMs
+    );
+    const runResult = tx.run(
+      `INSERT INTO account (id, account_id, provider_id, user_id, password, created_at, updated_at)
+       VALUES (?, ?, 'credential', ?, ?, ?, ?)`,
+      allocateEntityId('acct'),
+      userId,
+      userId,
+      input.passwordHash,
+      nowMs,
+      nowMs
+    );
     return {
-      kind: 'mutation',
-      ...db
-        .delete(session)
-        .where(and(eq(session.id, input.sessionId), eq(session.userId, requestActor.userId)))
-        .run(),
+      ok: true,
+      result: {
+        kind: 'mutation',
+        changes: runResult.changes,
+        lastInsertRowid: runResult.lastInsertRowid,
+      },
     };
   }
+
+  if (input.kind === 'session-owned-delete') {
+    const requestActor = presentControlFacts(input.requestActor);
+    let allowed = false;
+    try {
+      allowed =
+        evaluateCoreAuthorizationInTx(tx, requestActor, { kind: 'user' }, 'api.call', true, now)
+          .effect === 'allow';
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) {
+      return { ok: false, refusal: 'session_invalid' };
+    }
+    const runResult = tx.run(
+      'DELETE FROM session WHERE id = ? AND user_id = ?',
+      input.sessionId,
+      requestActor.userId
+    );
+    return {
+      ok: true,
+      result: {
+        kind: 'mutation',
+        changes: runResult.changes,
+        lastInsertRowid: runResult.lastInsertRowid,
+      },
+    };
+  }
+
   const actor = 'actor' in input ? input.actor : undefined;
   if (actor) {
-    requireCurrentSession(coreDb, actor);
+    if (!readCurrentSessionInTx(tx, actor, nowMs)) {
+      return { ok: false, refusal: 'session_invalid' };
+    }
     const targetUser =
       'userId' in input
         ? input.userId
         : input.kind === 'credential-account-create'
           ? input.record.userId
           : undefined;
-    if (targetUser !== undefined && targetUser !== actor.userId)
-      throw new BetterAuthNativeError('session_invalid');
+    if (targetUser !== undefined && targetUser !== actor.userId) {
+      return { ok: false, refusal: 'session_invalid' };
+    }
   }
+
   switch (input.kind) {
-    case 'human-create':
-      if (input.requireBootstrap && !isServerBootstrapComplete(coreDb))
-        throw new BetterAuthNativeError('bootstrap_incomplete');
+    case 'human-create': {
+      if (input.requireBootstrap && !isServerBootstrapCompleteInTx(tx)) {
+        return { ok: false, refusal: 'bootstrap_incomplete' };
+      }
+      const r = input.record;
+      tx.run(
+        `INSERT INTO users (
+          id, display_name, email, email_verified, image,
+          created_at, updated_at, kind, last_seen_at, status, disabled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        r.id,
+        r.displayName,
+        r.email,
+        r.emailVerified ? 1 : 0,
+        r.image ?? null,
+        r.createdAt.getTime(),
+        r.updatedAt.getTime(),
+        r.kind,
+        r.lastSeenAt ?? null,
+        r.status,
+        r.disabledAt ?? null
+      );
+      const saved = tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', r.id);
+      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
+    }
+
+    case 'credential-account-create': {
+      if (actor) {
+        const existing = tx.all<{ provider_id: string; password: string | null }>(
+          'SELECT provider_id, password FROM account WHERE user_id = ? LIMIT 100',
+          actor.userId
+        );
+        if (existing.some((row) => row.provider_id === 'credential' && row.password)) {
+          return { ok: false, refusal: 'password_already_set' };
+        }
+      }
+      const r = input.record;
+      tx.run(
+        `INSERT INTO account (
+          id, account_id, provider_id, user_id, password, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        r.id,
+        r.accountId,
+        r.providerId,
+        r.userId,
+        r.password,
+        r.createdAt.getTime(),
+        r.updatedAt.getTime()
+      );
+      const saved = tx.get<RawAccountRow>('SELECT * FROM account WHERE id = ?', r.id);
       return {
-        kind: 'user',
-        record: db.insert(users).values(input.record).returning().get() ?? null,
+        ok: true,
+        result: { kind: 'account', record: saved ? projectAccount(saved) : null },
       };
-    case 'credential-account-create':
-      if (
-        actor &&
-        db
-          .select()
-          .from(account)
-          .where(eq(account.userId, actor.userId))
-          .limit(100)
-          .all()
-          .some((row) => row.providerId === 'credential' && row.password)
-      )
-        throw new BetterAuthNativeError('password_already_set');
+    }
+
+    case 'session-create': {
+      if (!isCanonicalUserActiveInTx(tx, input.record.userId)) {
+        return { ok: false, refusal: 'user_disabled' };
+      }
+      const r = input.record;
+      tx.run(
+        `INSERT INTO session (
+          id, user_id, token, expires_at, created_at, updated_at, ip_address, user_agent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        r.id,
+        r.userId,
+        r.token,
+        r.expiresAt.getTime(),
+        r.createdAt.getTime(),
+        r.updatedAt.getTime(),
+        r.ipAddress ?? null,
+        r.userAgent ?? null
+      );
+      const saved = tx.get<RawSessionRow>('SELECT * FROM session WHERE id = ?', r.id);
       return {
-        kind: 'account',
-        record: db.insert(account).values(input.record).returning().get() ?? null,
+        ok: true,
+        result: { kind: 'session', record: saved ? projectSession(saved) : null },
       };
-    case 'session-create':
-      if (!isCanonicalUserActive(coreDb, input.record.userId))
-        throw new BetterAuthNativeError('user_disabled');
+    }
+
+    case 'session-refresh': {
+      const updated = input.requireUnexpired
+        ? tx.run(
+            'UPDATE session SET expires_at = ?, updated_at = ? WHERE token = ? AND expires_at >= ?',
+            input.expiresAt.getTime(),
+            input.updatedAt.getTime(),
+            input.token,
+            nowMs
+          )
+        : tx.run(
+            'UPDATE session SET expires_at = ?, updated_at = ? WHERE token = ?',
+            input.expiresAt.getTime(),
+            input.updatedAt.getTime(),
+            input.token
+          );
+      const saved =
+        updated.changes > 0
+          ? tx.get<RawSessionRow>('SELECT * FROM session WHERE token = ?', input.token)
+          : undefined;
       return {
-        kind: 'session',
-        record: db.insert(session).values(input.record).returning().get() ?? null,
+        ok: true,
+        result: { kind: 'session', record: saved ? projectSession(saved) : null },
       };
-    case 'session-refresh':
-      return {
-        kind: 'session',
-        record:
-          db
-            .update(session)
-            .set({ expiresAt: input.expiresAt, updatedAt: input.updatedAt })
-            .where(
-              and(
-                eq(session.token, input.token),
-                input.requireUnexpired ? gte(session.expiresAt, new Date()) : undefined
-              )
-            )
-            .returning()
-            .get() ?? null,
-      };
-    case 'profile-update':
-      return {
-        kind: 'user',
-        record:
-          db
-            .update(users)
-            .set({
-              displayName: input.displayName === undefined ? undefined : sql`${input.displayName}`,
-              image: input.image === undefined ? undefined : sql`${input.image}`,
-              updatedAt: input.updatedAt,
-            })
-            .where(eq(users.id, input.userId))
-            .returning()
-            .get() ?? null,
-      };
+    }
+
+    case 'profile-update': {
+      const sets: string[] = ['updated_at = ?'];
+      const params: unknown[] = [input.updatedAt.getTime()];
+      if (input.displayName !== undefined) {
+        sets.push('display_name = ?');
+        params.push(input.displayName);
+      }
+      if (input.image !== undefined) {
+        sets.push('image = ?');
+        params.push(input.image);
+      }
+      params.push(input.userId);
+      const updated = tx.run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+      const saved =
+        updated.changes > 0
+          ? tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', input.userId)
+          : undefined;
+      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
+    }
+
     case 'account-password-update': {
       if (actor) {
-        const selected = db.select().from(account).where(eq(account.id, input.accountId)).get();
+        const selected = tx.get<RawAccountRow>(
+          'SELECT * FROM account WHERE id = ?',
+          input.accountId
+        );
         if (
           !selected ||
-          selected.userId !== actor.userId ||
-          selected.providerId !== 'credential' ||
-          selected.accountId !== actor.userId ||
+          selected.user_id !== actor.userId ||
+          selected.provider_id !== 'credential' ||
+          selected.account_id !== actor.userId ||
           (!input.requireUnsetPassword && !selected.password)
-        )
-          throw new BetterAuthNativeError('credential_account_not_found');
-        if (input.requireUnsetPassword && selected.password)
-          throw new BetterAuthNativeError('password_already_set');
+        ) {
+          return { ok: false, refusal: 'credential_account_not_found' };
+        }
+        if (input.requireUnsetPassword && selected.password) {
+          return { ok: false, refusal: 'password_already_set' };
+        }
       }
-      const result: ControlBetterAuthResult = {
-        kind: 'account',
-        record:
-          db
-            .update(account)
-            .set({ password: input.password, updatedAt: input.updatedAt })
-            .where(
-              and(
-                eq(account.id, input.accountId),
-                actor
-                  ? and(
-                      eq(account.userId, actor.userId),
-                      eq(account.providerId, 'credential'),
-                      eq(account.accountId, actor.userId)
-                    )
-                  : undefined
-              )
-            )
-            .returning()
-            .get() ?? null,
+      const updated = actor
+        ? tx.run(
+            `UPDATE account SET password = ?, updated_at = ?
+             WHERE id = ? AND user_id = ? AND provider_id = 'credential' AND account_id = ?`,
+            input.password,
+            input.updatedAt.getTime(),
+            input.accountId,
+            actor.userId,
+            actor.userId
+          )
+        : tx.run(
+            'UPDATE account SET password = ?, updated_at = ? WHERE id = ?',
+            input.password,
+            input.updatedAt.getTime(),
+            input.accountId
+          );
+      const saved =
+        updated.changes > 0
+          ? tx.get<RawAccountRow>('SELECT * FROM account WHERE id = ?', input.accountId)
+          : undefined;
+      if (actor && input.revokeActorSession) {
+        tx.run('DELETE FROM session WHERE token = ?', actor.sessionToken);
+      }
+      return {
+        ok: true,
+        result: { kind: 'account', record: saved ? projectAccount(saved) : null },
       };
-      // 1.7 revokes other sessions first. Keep the initiating session current through this effect.
-      if (actor && input.revokeActorSession)
-        db.delete(session).where(eq(session.token, actor.sessionToken)).run();
-      return result;
     }
+
     case 'user-passwords-update': {
-      const result = db
-        .update(account)
-        .set({ password: input.password, updatedAt: input.updatedAt })
-        .where(
-          and(
-            eq(account.userId, input.userId),
-            eq(account.providerId, 'credential'),
-            eq(account.accountId, input.userId)
-          )
-        )
-        .run();
-      return { kind: 'mutation', ...result };
+      const runResult = tx.run(
+        `UPDATE account SET password = ?, updated_at = ?
+         WHERE user_id = ? AND provider_id = 'credential' AND account_id = ?`,
+        input.password,
+        input.updatedAt.getTime(),
+        input.userId,
+        input.userId
+      );
+      return {
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
+      };
     }
-    case 'session-delete':
+
+    case 'session-delete': {
+      const clauses = ['token = ?'];
+      const params: unknown[] = [input.token];
+      if (input.requireExpired) {
+        clauses.push('expires_at < ?');
+        params.push(nowMs);
+      }
+      if (actor) {
+        clauses.push('user_id = ?');
+        params.push(actor.userId);
+      }
+      const runResult = tx.run(`DELETE FROM session WHERE ${clauses.join(' AND ')}`, ...params);
       return {
-        kind: 'mutation',
-        ...db
-          .delete(session)
-          .where(
-            and(
-              eq(session.token, input.token),
-              input.requireExpired ? lt(session.expiresAt, new Date()) : undefined,
-              actor ? eq(session.userId, actor.userId) : undefined
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
+      };
+    }
+
+    case 'user-sessions-delete': {
+      const runResult =
+        actor && input.retainActorSession
+          ? tx.run(
+              'DELETE FROM session WHERE user_id = ? AND token != ?',
+              input.userId,
+              actor.sessionToken
             )
-          )
-          .run(),
-      };
-    case 'user-sessions-delete':
+          : tx.run('DELETE FROM session WHERE user_id = ?', input.userId);
       return {
-        kind: 'mutation',
-        ...db
-          .delete(session)
-          .where(
-            and(
-              eq(session.userId, input.userId),
-              actor && input.retainActorSession ? ne(session.token, actor.sessionToken) : undefined
-            )
-          )
-          .run(),
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
       };
-    case 'expired-verifications-delete':
+    }
+
+    case 'expired-verifications-delete': {
+      const runResult = tx.run(
+        'DELETE FROM verification WHERE expires_at < ?',
+        input.before.getTime()
+      );
       return {
-        kind: 'mutation',
-        ...db.delete(verification).where(lt(verification.expiresAt, input.before)).run(),
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
       };
-    case 'verification-consume':
+    }
+
+    case 'verification-consume': {
+      const existing = tx.get<RawVerificationRow>(
+        'SELECT * FROM verification WHERE id = ?',
+        input.verificationId
+      );
+      if (existing) {
+        tx.run('DELETE FROM verification WHERE id = ?', input.verificationId);
+      }
       return {
-        kind: 'verification',
-        record:
-          db
-            .delete(verification)
-            .where(eq(verification.id, input.verificationId))
-            .returning()
-            .get() ?? null,
+        ok: true,
+        result: { kind: 'verification', record: existing ? projectVerification(existing) : null },
       };
-    case 'verification-delete':
+    }
+
+    case 'verification-delete': {
+      const runResult = tx.run('DELETE FROM verification WHERE identifier = ?', input.identifier);
       return {
-        kind: 'mutation',
-        ...db.delete(verification).where(eq(verification.identifier, input.identifier)).run(),
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
       };
-    case 'user-mark-verified':
-      return {
-        kind: 'user',
-        record:
-          db
-            .update(users)
-            .set({ emailVerified: true, updatedAt: input.updatedAt })
-            .where(eq(users.email, input.email))
-            .returning()
-            .get() ?? null,
-      };
-    case 'user-address-replace':
-      return {
-        kind: 'user',
-        record:
-          db
-            .update(users)
-            .set({
-              email: input.nextEmail,
-              emailVerified: input.emailVerified,
-              updatedAt: input.updatedAt,
-            })
-            .where(eq(users.id, input.userId))
-            .returning()
-            .get() ?? null,
-      };
+    }
+
+    case 'user-mark-verified': {
+      const updated = tx.run(
+        'UPDATE users SET email_verified = 1, updated_at = ? WHERE email = ?',
+        input.updatedAt.getTime(),
+        input.email
+      );
+      const saved =
+        updated.changes > 0
+          ? tx.get<RawUserRow>('SELECT * FROM users WHERE email = ?', input.email)
+          : undefined;
+      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
+    }
+
+    case 'user-address-replace': {
+      const updated = tx.run(
+        'UPDATE users SET email = ?, email_verified = ?, updated_at = ? WHERE id = ?',
+        input.nextEmail,
+        input.emailVerified ? 1 : 0,
+        input.updatedAt.getTime(),
+        input.userId
+      );
+      const saved =
+        updated.changes > 0
+          ? tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', input.userId)
+          : undefined;
+      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
+    }
+
     case 'account-unlink': {
-      const selected = db.select().from(account).where(eq(account.id, input.accountId)).get();
-      // SDK deleteWithHooks does nothing if its previously selected row is already absent.
-      if (!selected) return { kind: 'mutation', changes: 0, lastInsertRowid: 0 };
-      const current = requireCurrentSession(coreDb, {
-        userId: input.userId,
-        sessionToken: input.sessionToken,
-      });
-      const now = Date.now();
+      const selected = tx.get<RawAccountRow>('SELECT * FROM account WHERE id = ?', input.accountId);
+      if (!selected) {
+        return { ok: true, result: { kind: 'mutation', changes: 0, lastInsertRowid: 0 } };
+      }
+      const current = readCurrentSessionInTx(
+        tx,
+        { userId: input.userId, sessionToken: input.sessionToken },
+        nowMs
+      );
+      if (!current) {
+        return { ok: false, refusal: 'session_invalid' };
+      }
       if (
         input.freshAgeSeconds !== 0 &&
-        now - current.createdAt.getTime() >= input.freshAgeSeconds * 1000
-      )
-        throw new BetterAuthNativeError('session_not_fresh');
-      if (selected.userId !== input.userId) throw new BetterAuthNativeError('account_not_found');
-      const count = db
-        .select({ n: sql<number>`count(*)` })
-        .from(account)
-        .where(eq(account.userId, input.userId))
-        .get()!.n;
-      if (count === 1 && !input.allowUnlinkingAll) throw new BetterAuthNativeError('last_account');
+        nowMs - current.createdAt.getTime() >= input.freshAgeSeconds * 1000
+      ) {
+        return { ok: false, refusal: 'session_not_fresh' };
+      }
+      if (selected.user_id !== input.userId) {
+        return { ok: false, refusal: 'account_not_found' };
+      }
+      const countRow = tx.get<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM account WHERE user_id = ?',
+        input.userId
+      );
+      if ((countRow?.n ?? 0) === 1 && !input.allowUnlinkingAll) {
+        return { ok: false, refusal: 'last_account' };
+      }
+      const runResult = tx.run('DELETE FROM account WHERE id = ?', input.accountId);
       return {
-        kind: 'mutation',
-        ...db.delete(account).where(eq(account.id, input.accountId)).run(),
+        ok: true,
+        result: {
+          kind: 'mutation',
+          changes: runResult.changes,
+          lastInsertRowid: runResult.lastInsertRowid,
+        },
       };
     }
   }
 }
 
-/** Repeats the original SDK session predicate at the effect after native preparation/FIFO waiting. */
-function requireCurrentSession(coreDb: CoreDb, actor: ControlBetterAuthActor) {
-  const current = coreDb.db
-    .select()
-    .from(session)
-    .where(eq(session.token, actor.sessionToken))
-    .get();
-  if (!current || current.userId !== actor.userId || current.expiresAt.getTime() < Date.now())
-    throw new BetterAuthNativeError('session_invalid');
-  return current;
+/** Direct CoreDb wrapper retained for synchronous test callers. */
+export function applyControlBetterAuth(
+  coreDb: CoreDb,
+  input: ControlBetterAuthInput
+): ControlBetterAuthResult {
+  const txAdapter: StorageWriteTx = {
+    get: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
+    all: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
+    run: (sqlText: string, ...params: unknown[]) => {
+      const result = coreDb.sqlite.prepare(sqlText).run(...params);
+      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+    },
+  };
+  const outcome = applyControlBetterAuthInTx(txAdapter, input);
+  if (!outcome.ok) {
+    throw new BetterAuthNativeError(outcome.refusal);
+  }
+  return outcome.result;
 }

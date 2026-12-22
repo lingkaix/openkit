@@ -5,25 +5,19 @@ import type {
   InboundCredentialRecord,
   OpenKitAccessTokenRecord as PublicOpenKitAccessTokenRecord,
 } from '@openkit/app-api-schemas';
-import { allocateEntityId, responsibleUserIdForActor } from '@openkit/protocol';
-import { prepareServerAuditEvent } from '../audit-events.js';
+import { type ActorRef, allocateEntityId, responsibleUserIdForActor } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
-import type { FsStore } from '../lib/store.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
 import type { TurnExecutor } from '../runtime/types.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { findSchedulerAdmissionForTurn } from '../scheduler-records.js';
-import { presentControlFacts } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import { interruptProductTurn } from '../turn-routes.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import {
   AccessTokenScopeError,
   createOpenKitAccessTokenSecret,
@@ -31,93 +25,22 @@ import {
   normalizeOpenKitAccessTokenScope,
 } from './access-token.js';
 import type { ControlAccessTokenLifecycleResult } from './access-token-lifecycle-codecs.js';
-import {
-  getOpenKitAccessTokenRecord,
-  listOpenKitAccessTokenRecords,
-  listOwnedServerAdminAccessTokens,
-  type OpenKitAccessTokenRecord,
-} from './access-token-store.js';
-import { eligibleDelegationTarget, readBootstrapAuthority } from './administrator-delegation.js';
-import { auditAuthenticationFromActor } from './audit-attribution.js';
+import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 import { commitBetterAuthStage, registrationDigest } from './better-auth-adapter.js';
 import { consumeServerBootstrapToken } from './bootstrap-token.js';
-import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
+import {
+  applyAccessTokenLifecycleOffMain,
+  getOpenKitAccessTokenRecordOffMain,
+  isCanonicalUserActiveOffMain,
+  listOwnedServerAdminTokensOffMain,
+  readCredentialSnapshotOffMain,
+  sessionExistsOffMain,
+  setDefaultServerAdminTokenOffMain,
+} from './identity-storage.js';
+import { presentControlFacts } from './identity-tx.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
-import { isCurrentDeploymentAdministrator, permitsNativeEntry } from './operation-authorizer.js';
-
-/**
- * Builds the redacted requester suffix for one access-token lifecycle audit event.
- *
- * @param actor Authenticated request actor when present.
- * @returns Summary suffix naming the user and non-secret derived or presented admin token id.
- */
-function accessTokenLifecycleActorSuffix(actor: Actor | undefined): string {
-  if (!actor?.userId) {
-    return '';
-  }
-
-  if (actor.kind === 'session' && actor.adminTokenId) {
-    return ` Requested by ${actor.userId} using derived admin ${actor.adminTokenId}.`;
-  }
-
-  if (actor.kind === 'token' && actor.tokenId) {
-    return ` Requested by ${actor.userId} using presented admin ${actor.tokenId}.`;
-  }
-
-  return ` Requested by ${actor.userId}.`;
-}
-
-/**
- * Records a server audit event for one successful access-token lifecycle operation.
- *
- * @param coreDb Server database that owns the event.
- * @param action Stable access-token lifecycle action.
- * @param record Redacted access-token record affected by the operation.
- * @param actor Request actor used for user and non-secret admin-token attribution.
- */
-async function recordAccessTokenLifecycleAuditEvent(
-  coreDb: CoreDb,
-  action: 'auth.token.issue' | 'auth.token.revoke' | 'auth.token.rotate',
-  record: OpenKitAccessTokenRecord,
-  actor: Actor | undefined
-): Promise<void> {
-  const actorSuffix = accessTokenLifecycleActorSuffix(actor);
-  let summary: string;
-  switch (action) {
-    case 'auth.token.issue':
-      summary = `Access token ${record.tokenId} issued with ${record.scope} scope for ${record.ownerUserId}.${actorSuffix}`;
-      break;
-    case 'auth.token.revoke':
-      summary = `Access token ${record.tokenId} revoked.${actorSuffix}`;
-      break;
-    case 'auth.token.rotate':
-      summary = `Access token ${record.predecessorTokenId ?? record.tokenId} rotated to ${record.tokenId}.${actorSuffix}`;
-      break;
-  }
-
-  // The canonical token mutation has already returned; only this later Audit moves.
-  await getControlStoreWorkerClient().standaloneAudit(coreDb, {
-    stage: action,
-    event: prepareServerAuditEvent({
-      action,
-      coreDb,
-      category: 'system',
-      actor:
-        actor?.kind === 'token'
-          ? { kind: 'integration', id: actor.tokenId!, responsibleUserId: actor.userId }
-          : actor
-            ? { kind: 'user', id: actor.userId }
-            : null,
-      ...(actor ? { authentication: auditAuthenticationFromActor(actor) } : {}),
-      outcome: 'succeeded',
-      resource: `auth-token:${record.tokenId}`,
-      severity: 'info',
-      summary,
-    }),
-  });
-}
 
 /** Preserves the existing public refusal codes after native current-fact revalidation. */
 function requireTokenLifecycleResult(
@@ -143,7 +66,7 @@ function requireTokenLifecycleResult(
   throw new OperationError(result.code, denied.message, denied.status);
 }
 
-/** Keep the new native issuance link private; the existing closed public record stays unchanged. */
+/** Keep the private issuance link off the public record. */
 function publicTokenRecord(record: OpenKitAccessTokenRecord): PublicOpenKitAccessTokenRecord {
   return {
     tokenId: record.tokenId,
@@ -162,9 +85,8 @@ function publicTokenRecord(record: OpenKitAccessTokenRecord): PublicOpenKitAcces
   };
 }
 
-/** Preserve the existing owned-list projection without exposing private issuer references. */
-function publicOwnedAdminTokens(coreDb: CoreDb, userId: string) {
-  const listed = listOwnedServerAdminAccessTokens(coreDb, userId);
+async function publicOwnedAdminTokens(coreDb: CoreDb, userId: string) {
+  const listed = await listOwnedServerAdminTokensOffMain(coreDb.dataRoot, userId);
   return { defaultTokenId: listed.defaultTokenId, items: listed.items.map(publicTokenRecord) };
 }
 
@@ -181,15 +103,29 @@ export interface CommunicationCredentials {
   }): Promise<StorageResult<'communication', void>>;
 }
 
+/** Minimal turn lookup/interrupt seam for worker-run credential observation & revocation. */
+export interface WorkerRunTurnPort {
+  getTurnById?(turnId: string): { readonly status: string };
+}
+
 /** Existing owners supplied by App assembly. */
 export interface InboundCredentialOwners {
   readonly coreDb: CoreDb | undefined;
   readonly mode: CoreMode;
-  readonly store?: FsStore;
-  readonly workerControlGateway?: WorkerControlGateway;
-  readonly turnExecutor?: TurnExecutor;
-  readonly inflightCommands?: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
-  readonly nanoHostSessionAuthority?: NanoHostTransportSessionAuthority;
+  readonly store?: WorkerRunTurnPort | undefined;
+  readonly workerControlGateway?: WorkerControlGateway | undefined;
+  readonly turnExecutor?: TurnExecutor | undefined;
+  readonly inflightCommands?: unknown;
+  readonly interruptWorkerTurn?:
+    | ((input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly requestId: string;
+        readonly actor: ActorRef;
+      }) => Promise<void>)
+    | undefined;
+  readonly nanoHostSessionAuthority?: NanoHostTransportSessionAuthority | undefined;
 }
 
 type TransportTokens = StorageResult<'nanohost', readonly NanoHostTransportTokenRecord[]>;
@@ -223,21 +159,23 @@ export function createCommunicationCredentialOperationImplementations(
     owners.communicationCredentials?.readBinding(userId) ?? unavailableCommunication;
   const { coreDb, mode } = owners;
   const storage = () => {
-    if (!coreDb)
+    if (!coreDb) {
       throw new OperationError(
         'access_token_storage_unavailable',
         'Access-token storage is unavailable.',
         503
       );
+    }
     return coreDb;
   };
   const administratorStorage = () => {
-    if (mode !== 'server')
+    if (mode !== 'server') {
       throw new OperationError(
         'access_token_admin_server_mode_required',
         'Access-token administration is only available in server mode.',
         404
       );
+    }
     return storage();
   };
   const missing = () => new OperationError('credential_not_found', 'Credential not found.', 404);
@@ -248,34 +186,31 @@ export function createCommunicationCredentialOperationImplementations(
       const admission = findSchedulerAdmissionForTurn(storage(), run);
       return admission && responsibleUserIdForActor(admission.triggerActor) === userId;
     }) ?? [];
+
   return {
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
+      const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
+        actor,
+        serverMode: owners.mode === 'server',
+        delivery: context.delivery,
+      });
       let transportTokens: TransportTokens = unavailableNanoHost;
-      if (
-        owners.listNanoHostTransportTokens &&
-        owners.mode === 'server' &&
-        isCurrentDeploymentAdministrator(db, actor)
-      ) {
+      let snapshot = initialSnapshot;
+      if (owners.listNanoHostTransportTokens && initialSnapshot.administrator) {
         transportTokens = await owners.listNanoHostTransportTokens(context.signal);
         context.signal?.throwIfAborted();
         await context.recheckAdmission?.();
-      }
-      const administrator = owners.mode === 'server' && isCurrentDeploymentAdministrator(db, actor);
-      const canManageOperationsDelegation =
-        administrator &&
-        context.delivery !== 'model' &&
-        permitsNativeEntry(
-          db,
+        snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
           actor,
-          'token.set-delegation',
-          {},
-          readBootstrapAuthority(db, actor)
-        );
-      const items: InboundCredentialRecord[] = listOpenKitAccessTokenRecords(db)
-        .filter((record) => administrator || record.ownerUserId === actor.userId)
-        .map((record) => ({
+          serverMode: owners.mode === 'server',
+          delivery: context.delivery,
+        });
+      }
+      const { administrator, canManageOperationsDelegation } = snapshot;
+      const items: InboundCredentialRecord[] = snapshot.tokens.map(
+        ({ record, canGrantDelegation, canRevokeDelegation }) => ({
           kind: 'access-token',
           id: record.tokenId,
           record: publicTokenRecord(record),
@@ -284,24 +219,14 @@ export function createCommunicationCredentialOperationImplementations(
             ? {
                 operationsDelegation: {
                   enabled: record.principalRef?.delegation === 'operations',
-                  canGrant:
-                    canManageOperationsDelegation &&
-                    !record.principalRef &&
-                    eligibleDelegationTarget(db, actor, record, true),
-                  canRevoke:
-                    canManageOperationsDelegation &&
-                    record.principalRef?.delegation === 'operations' &&
-                    eligibleDelegationTarget(db, actor, record, false),
+                  canGrant: canGrantDelegation,
+                  canRevoke: canRevokeDelegation,
                 },
               }
             : {}),
-        }));
-      const sessions = db.sqlite
-        .prepare(
-          'SELECT id, created_at AS issuedAt, expires_at AS expiresAt FROM session WHERE user_id = ? ORDER BY created_at, id'
-        )
-        .all(actor.userId) as { id: string; issuedAt: number; expiresAt: number }[];
-      for (const session of sessions)
+        })
+      );
+      for (const session of snapshot.sessions) {
         items.push({
           kind: 'auth-session',
           id: session.id,
@@ -310,15 +235,17 @@ export function createCommunicationCredentialOperationImplementations(
           status: session.expiresAt > Date.now() ? 'active' : 'expired',
           current: actor.kind === 'session' && actor.sessionId === session.id,
         });
+      }
       const binding = await readBinding(actor.userId);
-      if (binding.state === 'ready' && binding.value)
+      if (binding.state === 'ready' && binding.value) {
         items.push({
           kind: 'discord-pairing',
           id: binding.value.revision,
           issuedAt: new Date(binding.value.pairedAt).toISOString(),
         });
+      }
       for (const run of runs(actor.userId)) {
-        const turn = owners.store?.getTurnById(run.turnId);
+        const turn = owners.store?.getTurnById?.(run.turnId);
         items.push({
           kind: 'worker-run',
           id: run.turnId,
@@ -334,38 +261,43 @@ export function createCommunicationCredentialOperationImplementations(
           expiresAt: null,
         });
       }
-      if (administrator) {
-        if (transportTokens.state === 'ready')
-          for (const record of transportTokens.value)
-            items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
+      if (administrator && transportTokens.state === 'ready') {
+        for (const record of transportTokens.value) {
+          items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
+        }
       }
       return { items, canManageServerCredentials: administrator, canManageOperationsDelegation };
     },
+
     'credential.revoke': async (input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
       switch (input.kind) {
         case 'access-token': {
-          const current = getOpenKitAccessTokenRecord(db, input.id);
-          const administrator =
-            owners.mode === 'server' && isCurrentDeploymentAdministrator(db, actor);
-          if (!current || (current.ownerUserId !== actor.userId && !administrator)) throw missing();
+          const [current, snapshot] = await Promise.all([
+            getOpenKitAccessTokenRecordOffMain(db.dataRoot, input.id),
+            readCredentialSnapshotOffMain(db.dataRoot, {
+              actor,
+              serverMode: owners.mode === 'server',
+              delivery: context.delivery,
+            }),
+          ]);
+          if (!current || (current.ownerUserId !== actor.userId && !snapshot.administrator)) {
+            throw missing();
+          }
           const result = requireTokenLifecycleResult(
-            await getControlStoreWorkerClient().accessTokenLifecycle(db, {
+            await applyAccessTokenLifecycleOffMain(db.dataRoot, {
               kind: 'revoke',
               actor: presentControlFacts(actor),
               tokenId: input.id,
             })
           );
           if (result.kind !== 'revoke' || !result.record) throw missing();
-          await recordAccessTokenLifecycleAuditEvent(db, 'auth.token.revoke', result.record, actor);
           return { status: 'revoked' as const };
         }
         case 'auth-session': {
-          const current = db.sqlite
-            .prepare('SELECT id FROM session WHERE id = ? AND user_id = ?')
-            .get(input.id, actor.userId);
-          if (!current) throw missing();
+          const exists = await sessionExistsOffMain(db.dataRoot, input.id, actor.userId);
+          if (!exists) throw missing();
           await commitBetterAuthStage(db, {
             kind: 'session-owned-delete',
             sessionId: input.id,
@@ -385,38 +317,41 @@ export function createCommunicationCredentialOperationImplementations(
           return { status: 'revoked' as const };
         }
         case 'nanohost-transport': {
-          if (owners.mode !== 'server' || !isCurrentDeploymentAdministrator(db, actor))
-            throw missing();
-          if (!owners.revokeNanoHostTransportToken)
+          const snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
+            actor,
+            serverMode: owners.mode === 'server',
+            delivery: context.delivery,
+          });
+          if (!snapshot.administrator) throw missing();
+          if (!owners.revokeNanoHostTransportToken) {
             throw new OperationError(
               'nanohost_transport_storage_unavailable',
               'NanoHost transport administration is unavailable.',
               503
             );
+          }
           await owners.revokeNanoHostTransportToken(input.id, context);
           return { status: 'revoked' as const };
         }
         case 'worker-run': {
-          const run = runs(actor.userId).find((run) => run.turnId === input.id);
+          const run = runs(actor.userId).find((candidate) => candidate.turnId === input.id);
           if (!run) throw missing();
-          if (!owners.store || !owners.turnExecutor || !owners.inflightCommands)
+          if (!owners.interruptWorkerTurn) {
             throw new OperationError(
               'operation_storage_unavailable',
               'Worker cancellation is unavailable.',
               503
             );
+          }
           await context.recheckAdmission?.();
+          const existingTurn = owners.store?.getTurnById?.(run.turnId);
           if (
-            ['completed', 'failed', 'interrupted'].includes(
-              owners.store.getTurnById(run.turnId).status
-            )
-          )
+            existingTurn &&
+            ['completed', 'failed', 'interrupted'].includes(existingTurn.status)
+          ) {
             return { status: 'ending' as const };
-          await interruptProductTurn({
-            store: owners.store,
-            coreDb: db,
-            inflightCommands: owners.inflightCommands,
-            turnExecutor: owners.turnExecutor,
+          }
+          await owners.interruptWorkerTurn({
             workspaceId: run.workspaceId,
             threadId: run.threadId,
             turnId: run.turnId,
@@ -431,52 +366,43 @@ export function createCommunicationCredentialOperationImplementations(
         }
       }
     },
+
     'bootstrap.consume': async (input) => {
-      if (mode !== 'server')
+      if (mode !== 'server') {
         throw new OperationError(
           'not_found',
           'Server bootstrap is only available in server mode.',
           404
         );
-      if (!coreDb)
+      }
+      if (!coreDb) {
         throw new OperationError(
           'bootstrap_unavailable',
           'Server bootstrap storage is unavailable.',
           503
         );
+      }
       const consumed = await consumeServerBootstrapToken(coreDb, input);
       if (consumed.status !== 'consumed') {
-        if (consumed.status === 'admin_expiry')
+        if (consumed.status === 'admin_expiry') {
           throw new OperationError(
             'bootstrap_admin_token_expiry',
             'Administrator token expiration must be strictly after the server clock.',
             400
           );
-        if (consumed.status === 'unavailable')
+        }
+        if (consumed.status === 'unavailable') {
           throw new OperationError(
             'bootstrap_unavailable',
             'Server bootstrap is unavailable.',
             409
           );
+        }
         throw new OperationError('bootstrap_invalid', 'Invalid bootstrap token.', 401);
       }
-      const record = consumed.record;
-      const actorSuffix = accessTokenLifecycleActorSuffix(undefined);
-      await getControlStoreWorkerClient().standaloneAudit(coreDb, {
-        stage: 'auth.bootstrap.consume',
-        event: prepareServerAuditEvent({
-          coreDb,
-          action: 'auth.bootstrap.consume',
-          category: 'system',
-          actor: null,
-          outcome: 'succeeded',
-          resource: `auth-token:${record.tokenId}`,
-          severity: 'info',
-          summary: `Bootstrap token consumed for owner ${record.ownerUserId}.${actorSuffix}`,
-        }),
-      });
       return { record: publicTokenRecord(consumed.record), token: consumed.secret };
     },
+
     'user.registration-invite': async (input, context) => {
       const db = administratorStorage();
       const code = randomBytes(32).toString('base64url');
@@ -489,16 +415,18 @@ export function createCommunicationCredentialOperationImplementations(
       });
       return { code };
     },
+
     'token.create': async (input, context) => {
       const db = administratorStorage();
       const actor = publicOperationActor(context);
       const ownerUserId = input.ownerUserId ?? actor.userId;
-      if (!isCanonicalUserActive(db, ownerUserId))
+      if (!(await isCanonicalUserActiveOffMain(db.dataRoot, ownerUserId))) {
         throw new OperationError(
           'access_token_owner_invalid',
           'Access token owner must be an exact active canonical user.',
           400
         );
+      }
       let record: OpenKitAccessTokenRecord;
       let secret: string;
       try {
@@ -506,7 +434,7 @@ export function createCommunicationCredentialOperationImplementations(
         const tokenId = allocateEntityId('tok');
         secret = createOpenKitAccessTokenSecret();
         const mutation = requireTokenLifecycleResult(
-          await getControlStoreWorkerClient().accessTokenLifecycle(db, {
+          await applyAccessTokenLifecycleOffMain(db.dataRoot, {
             kind: 'issue',
             actor: presentControlFacts(actor),
             ownerUserId,
@@ -517,23 +445,25 @@ export function createCommunicationCredentialOperationImplementations(
             token: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
           })
         );
-        if (mutation.kind !== 'issue')
+        if (mutation.kind !== 'issue') {
           throw new Error('Unexpected canonical token mutation result.');
+        }
         record = mutation.record;
       } catch (error) {
-        if (error instanceof AccessTokenScopeError)
+        if (error instanceof AccessTokenScopeError) {
           throw new OperationError('access_token_issue_failed', error.message, 400, {
             cause: error,
           });
+        }
         throw error;
       }
-      await recordAccessTokenLifecycleAuditEvent(db, 'auth.token.issue', record, actor);
       return { record: publicTokenRecord(record), token: secret };
     },
+
     'token.set-delegation': async (input, context) => {
       const db = administratorStorage();
       const result = requireTokenLifecycleResult(
-        await getControlStoreWorkerClient().accessTokenLifecycle(db, {
+        await applyAccessTokenLifecycleOffMain(db.dataRoot, {
           kind: 'delegation',
           actor: presentControlFacts(publicOperationActor(context)),
           ...input,
@@ -542,12 +472,13 @@ export function createCommunicationCredentialOperationImplementations(
       if (result.kind !== 'delegation') throw new Error('Unexpected delegation result.');
       return { tokenId: result.tokenId, enabled: result.enabled };
     },
+
     'token.rotate': async (input, context) => {
       const db = administratorStorage();
       const actor = publicOperationActor(context);
       const secret = createOpenKitAccessTokenSecret();
       const mutation = requireTokenLifecycleResult(
-        await getControlStoreWorkerClient().accessTokenLifecycle(db, {
+        await applyAccessTokenLifecycleOffMain(db.dataRoot, {
           kind: 'rotate',
           actor: presentControlFacts(actor),
           tokenId: input.tokenId,
@@ -558,39 +489,45 @@ export function createCommunicationCredentialOperationImplementations(
           },
         })
       );
-      if (mutation.kind !== 'rotate')
+      if (mutation.kind !== 'rotate') {
         throw new Error('Unexpected canonical token mutation result.');
+      }
       const rotated = mutation.value;
-      if (!rotated)
+      if (!rotated) {
         throw new OperationError(
           'access_token_not_found',
           'Access token not found or not rotatable.',
           404
         );
-      await recordAccessTokenLifecycleAuditEvent(db, 'auth.token.rotate', rotated.record, actor);
+      }
       return {
         record: publicTokenRecord(rotated.record),
         rotatedRecord: publicTokenRecord(rotated.rotatedRecord),
         token: secret,
       };
     },
+
     'token.my-admin-list': (_input, context) =>
       publicOwnedAdminTokens(storage(), publicOperationActor(context).userId),
+
     'token.my-admin-default': async (input, context) => {
       const db = storage();
       const actor = publicOperationActor(context);
-      if (
-        !(await getControlStoreWorkerClient().serverAdminTokenDefault(db, {
-          ownerUserId: actor.userId,
-          tokenId: input.tokenId,
-        }))
-      )
+      const result = await setDefaultServerAdminTokenOffMain(db.dataRoot, {
+        ownerUserId: actor.userId,
+        tokenId: input.tokenId,
+      });
+      if (!result.updated) {
         throw new OperationError(
           'access_token_default_invalid',
           'Default token must be an owned usable server-admin token.',
           400
         );
-      return publicOwnedAdminTokens(db, actor.userId);
+      }
+      return {
+        defaultTokenId: result.defaultTokenId,
+        items: result.items.map(publicTokenRecord),
+      };
     },
   } satisfies FamilyImplementations<
     typeof ACCESS_TOKEN_OPERATION_DEFINITIONS & typeof INBOUND_CREDENTIAL_OPERATION_DEFINITIONS

@@ -1,6 +1,7 @@
 import { allocateEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { z } from 'zod';
-import { recordServerAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { CoreDb } from '../storage/db.js';
 import {
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,
@@ -8,10 +9,7 @@ import {
   ControlAccessTokenPrincipalRefSchema,
   type ControlAccessTokenRunSubject,
   ControlAccessTokenRunSubjectSchema,
-} from '../storage/access-token-verification-codecs.js';
-import { assertControlProductWriter } from '../storage/control-product-writer.js';
-import type { CoreDb } from '../storage/db.js';
-import {
+  type ControlAccessTokenVerification,
   createOpenKitAccessTokenSecret,
   evaluateOpenKitAccessTokenUsability,
   hashOpenKitAccessTokenSecret,
@@ -21,7 +19,6 @@ import {
 } from './access-token.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
-import { observeRunBoundAccessTokenInDb } from './run-bound-access-token-native.js';
 
 /** Stable server_settings key prefix for one user's default server-admin token id. */
 const DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX = 'auth.default_server_admin_token.';
@@ -152,28 +149,46 @@ interface OpenKitAccessTokenRow {
   last_used_source: string | null;
 }
 
-/**
- * Reports whether a caller-supplied access-token expiry is strictly after the server clock.
- *
- * A current or past instant is not a usable server-admin credential. Bootstrap must refuse it
- * before any write so consumption cannot close the ceremony and leave no administrator token.
- *
- * @param expiresAt Caller-supplied expiration timestamp.
- * @param now Server clock used for the refusal.
- * @returns True only when the instant parses and is later than `now`.
- */
+/** Exact existing hash-only insertion tuple, shared by issuance and native stopped recovery. */
+export interface InsertOpenKitAccessTokenRecordInput {
+  readonly tokenId: string;
+  readonly tokenHash: string;
+  readonly ownerUserId: string;
+  readonly scope: OpenKitAccessTokenScope;
+  readonly workspaceIds: readonly string[];
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  readonly predecessorTokenId?: string | null;
+  readonly issuerRef?: ControlAccessTokenIssuerRef | null;
+  readonly principalRef?: ControlAccessTokenPrincipalRef | null;
+  readonly runSubject?: ControlAccessTokenRunSubject;
+}
+
+/** Current non-secret deployment-administrator authority proved from durable Token state. */
+export interface CurrentDeploymentAdminAuthority {
+  /** Token id that currently grants server administration, absent only in local mode. */
+  readonly tokenId: string | null;
+  /** Canonical user that owns the authority. */
+  readonly userId: string;
+}
+
+/** Raised when an operation has no current usable deployment-administrator authority. */
+export class DeploymentAdminRequiredError extends Error {
+  public constructor() {
+    super('Current deployment administrator authority is required.');
+    this.name = 'DeploymentAdminRequiredError';
+  }
+}
+
+export { accessTokenActor } from './audit-attribution.js';
+
+/** Reports whether a caller-supplied access-token expiry is strictly after the server clock. */
 export function isAccessTokenExpiryStrictlyFuture(expiresAt: string, now: Date): boolean {
   const expiresMs = Date.parse(expiresAt);
   return Number.isFinite(expiresMs) && expiresMs > now.getTime();
 }
 
-/**
- * Creates one durable OpenKit access-token record in the server Core database.
- *
- * @param coreDb Open Core database handles.
- * @param input Token issue input.
- * @returns Token id and plaintext secret for one-time return.
- */
+/** Creates one durable OpenKit access-token record in the server Core database. */
 export function createOpenKitAccessTokenRecord(
   coreDb: CoreDb,
   input: CreateOpenKitAccessTokenRecordInput
@@ -193,21 +208,6 @@ export function createOpenKitAccessTokenRecord(
   return { record, secret, tokenId };
 }
 
-/** Exact existing hash-only insertion tuple, shared by issuance and native stopped recovery. */
-export interface InsertOpenKitAccessTokenRecordInput {
-  readonly tokenId: string;
-  readonly tokenHash: string;
-  readonly ownerUserId: string;
-  readonly scope: OpenKitAccessTokenScope;
-  readonly workspaceIds: readonly string[];
-  readonly issuedAt: string;
-  readonly expiresAt: string;
-  readonly predecessorTokenId?: string | null;
-  readonly issuerRef?: ControlAccessTokenIssuerRef | null;
-  readonly principalRef?: ControlAccessTokenPrincipalRef | null;
-  readonly runSubject?: ControlAccessTokenRunSubject;
-}
-
 /** Inserts and reads back one record without generating or transporting its plaintext material. */
 export function insertOpenKitAccessTokenRecord(
   coreDb: CoreDb,
@@ -217,7 +217,6 @@ export function insertOpenKitAccessTokenRecord(
     ? ControlAccessTokenRunSubjectSchema.parse(input.runSubject)
     : null;
   if (runSubject) {
-    assertControlProductWriter(coreDb.sqlite);
     if (
       input.scope !== 'workspace' ||
       input.workspaceIds.length !== 0 ||
@@ -225,8 +224,9 @@ export function insertOpenKitAccessTokenRecord(
       input.ownerUserId !== runSubject.responsibleUserId ||
       input.issuerRef?.kind !== 'user' ||
       input.issuerRef.id !== runSubject.responsibleUserId
-    )
+    ) {
       throw new Error('Invalid run credential binding.');
+    }
   }
   const binding = runSubject
     ? { scope: 'workspace' as const, workspaceIds: [] }
@@ -237,8 +237,9 @@ export function insertOpenKitAccessTokenRecord(
     input.principalRef == null
       ? null
       : ControlAccessTokenPrincipalRefSchema.parse(input.principalRef);
-  if (principalRef && binding.scope === 'server-admin')
+  if (principalRef && binding.scope === 'server-admin') {
     throw new Error('MCP clients cannot administer the Server.');
+  }
   coreDb.sqlite
     .prepare(
       `INSERT INTO openkit_access_tokens (
@@ -277,11 +278,10 @@ export function insertOpenKitAccessTokenRecord(
   return record;
 }
 
-/** Revalidates the current hash proof and authority, then records use in the native deciding section. */
+/** Revalidates the current hash proof and authority, then records use on CoreDb. */
 export function recordVerifiedOpenKitAccessTokenUse(
   coreDb: CoreDb,
-  input: import('../storage/access-token-verification-codecs.js').ControlAccessTokenVerification,
-  native?: Parameters<typeof observeRunBoundAccessTokenInDb>[2]
+  input: ControlAccessTokenVerification
 ): VerifiedOpenKitAccessTokenRecord | null {
   const row = coreDb.sqlite
     .prepare(
@@ -300,65 +300,60 @@ export function recordVerifiedOpenKitAccessTokenUse(
       now
     );
     if (!usability.usable) {
-      // Hash proof was checked against this native row. Guessed Token ids cannot publish incidents.
-      recordServerAuditEvent({
-        coreDb,
-        action: 'auth.revoked-credential-presented',
-        actor: null,
-        authentication: { credentialKind: 'token', credentialId: row.token_id },
-        resource: `access-token:${row.token_id}`,
-        outcome: 'denied',
-        severity: 'warning',
-        now,
-        summary: JSON.stringify({
-          tokenId: row.token_id,
-          scope: row.scope,
-          status: usability.reason,
-          source: input.source ?? 'unknown',
-        }),
-      });
+      appendAuditEvent(
+        {
+          run: (sqlText, ...params) => {
+            const res = coreDb.sqlite.prepare(sqlText).run(...params);
+            return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
+          },
+        },
+        prepareAuditEvent({
+          workspaceId: null,
+          action: 'auth.revoked-credential-presented',
+          actor: null,
+          authentication: { credentialKind: 'token', credentialId: row.token_id },
+          resource: `access-token:${row.token_id}`,
+          outcome: 'denied',
+          severity: 'warning',
+          now,
+          summary: JSON.stringify({
+            tokenId: row.token_id,
+            scope: row.scope,
+            status: usability.reason,
+            source: input.source ?? 'unknown',
+          }),
+        })
+      );
       return null;
     }
     if (!isCanonicalUserActive(coreDb, row.owner_user_id)) return null;
     const record = readOpenKitAccessTokenRecord(row);
     if (record.runSubject) {
-      observeRunBoundAccessTokenInDb(coreDb, record, native);
+      revokeOpenKitAccessTokenRecord(coreDb, record.tokenId, now);
       return null;
     }
     if (!readCurrentOpenKitAccessTokenLineage(coreDb, record, now)) return null;
     coreDb.sqlite
-      .prepare(`UPDATE openkit_access_tokens
-      SET last_used_at = ?, last_used_channel = ?, last_used_source = ? WHERE token_id = ?`)
+      .prepare(
+        `UPDATE openkit_access_tokens
+         SET last_used_at = ?, last_used_channel = ?, last_used_source = ? WHERE token_id = ?`
+      )
       .run(now.toISOString(), input.channel ?? null, input.source ?? null, row.token_id);
     return getOpenKitAccessTokenRecord(coreDb, row.token_id);
   });
 }
 
-/**
- * Lists durable OpenKit access-token records without token hashes or plaintext secrets.
- *
- * @param coreDb Open Core database handles.
- * @returns Redacted token records.
- */
+/** Lists durable OpenKit access-token records without token hashes or plaintext secrets. */
 export function listOpenKitAccessTokenRecords(coreDb: CoreDb): OpenKitAccessTokenRecord[] {
   const rows = coreDb.sqlite
     .prepare(
       'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens ORDER BY issued_at DESC, token_id DESC'
     )
     .all() as OpenKitAccessTokenRow[];
-
   return rows.map(readOpenKitAccessTokenRecord);
 }
 
-/**
- * Revokes one OpenKit access-token rotation family immediately.
- *
- * @param coreDb Open Core database handles.
- * @param tokenId Durable token id.
- * @param now Current time.
- * @returns Revoked redacted token record, or null when missing.
- * @throws When a retained token format or its workspace-binding JSON is invalid.
- */
+/** Revokes one OpenKit access-token rotation family immediately. */
 export function revokeOpenKitAccessTokenRecord(
   coreDb: CoreDb,
   tokenId: string,
@@ -370,7 +365,6 @@ export function revokeOpenKitAccessTokenRecord(
   if (!row) return null;
 
   return readRetainedV1(row, () => {
-    // Rotation preserves one credential family in both directions; issuing another client does not.
     const family = `WITH RECURSIVE rotation_family(token_id) AS (
       SELECT token_id FROM openkit_access_tokens WHERE token_id = ?
       UNION
@@ -381,9 +375,11 @@ export function revokeOpenKitAccessTokenRecord(
         OR adjacent.token_id = current.predecessor_token_id
     )`;
     const rows = coreDb.sqlite
-      .prepare(`${family}
+      .prepare(
+        `${family}
       SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
-      WHERE token_id IN (SELECT token_id FROM rotation_family)`)
+      WHERE token_id IN (SELECT token_id FROM rotation_family)`
+      )
       .all(tokenId) as OpenKitAccessTokenRow[];
     const records = rows.map(readOpenKitAccessTokenRecord);
     const selected = records.find((record) => record.tokenId === tokenId);
@@ -396,28 +392,22 @@ export function revokeOpenKitAccessTokenRecord(
           (selected.scope !== 'server-admin' &&
             record.principalRef?.id !== selected.principalRef?.id)
       )
-    )
+    ) {
       throw new Error('Access-token rotation family is inconsistent.');
+    }
     coreDb.sqlite
-      .prepare(`${family}
+      .prepare(
+        `${family}
       UPDATE openkit_access_tokens
       SET status = 'revoked', revoked_at = ?
-      WHERE token_id IN (SELECT token_id FROM rotation_family) AND status != 'revoked'`)
+      WHERE token_id IN (SELECT token_id FROM rotation_family) AND status != 'revoked'`
+      )
       .run(tokenId, now.toISOString());
-
-    // Issuer descendants retain their own records; online chain verification refuses their use.
     return getOpenKitAccessTokenRecord(coreDb, tokenId);
   });
 }
 
-/**
- * Rotates one active OpenKit access token.
- *
- * @param coreDb Open Core database handles.
- * @param tokenId Durable token id to rotate.
- * @param input Rotation input.
- * @returns Newly issued token and rotated predecessor record, or null when missing or unusable.
- */
+/** Rotates one active OpenKit access token. */
 export function rotateOpenKitAccessTokenRecord(
   coreDb: CoreDb,
   tokenId: string,
@@ -434,7 +424,6 @@ export function rotateOpenKitAccessTokenRecord(
   input: RotateOpenKitAccessTokenRecordInput | PreparedOpenKitAccessTokenRotationInput
 ): OpenKitAccessTokenRotationResult | PreparedOpenKitAccessTokenRotationResult | null {
   const predecessor = getOpenKitAccessTokenRecord(coreDb, tokenId);
-  // A grant is bound to exactly one credential. Only the principal of a client follows its rotation.
   const current = predecessor?.principalRef?.delegation
     ? { ...predecessor, principalRef: null }
     : predecessor;
@@ -465,8 +454,6 @@ export function rotateOpenKitAccessTokenRecord(
       )
       .run(graceExpiresAt, tokenId);
 
-    // Both paths share this original predecessor-update/successor-insert transaction.
-    // The legacy path still generates its secret here; native callers supply only id/hash.
     const issued =
       'successor' in input
         ? {
@@ -505,13 +492,7 @@ export function rotateOpenKitAccessTokenRecord(
   return rotate();
 }
 
-/**
- * Reads one redacted OpenKit access-token record.
- *
- * @param coreDb Open Core database handles.
- * @param tokenId Durable token id.
- * @returns Redacted token record, or null when missing.
- */
+/** Reads one redacted OpenKit access-token record. */
 export function getOpenKitAccessTokenRecord(
   coreDb: CoreDb,
   tokenId: string
@@ -521,11 +502,8 @@ export function getOpenKitAccessTokenRecord(
       'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens WHERE token_id = ?'
     )
     .get(tokenId) as OpenKitAccessTokenRow | undefined;
-
   return row ? readOpenKitAccessTokenRecord(row) : null;
 }
-
-export { accessTokenActor } from './audit-attribution.js';
 
 /** Current native lifecycle facts, not Kernel grants. NULL lineage never invents a human issuer. */
 export function readCurrentOpenKitAccessTokenLineage(
@@ -543,8 +521,9 @@ export function readCurrentOpenKitAccessTokenLineage(
       !root ||
       root.principalRef?.id !== token.principalRef.id ||
       root.ownerUserId !== token.ownerUserId
-    )
+    ) {
       return null;
+    }
   }
   const issuers: OpenKitAccessTokenRecord[] = [];
   const visited = new Set<string>();
@@ -555,24 +534,26 @@ export function readCurrentOpenKitAccessTokenLineage(
       visited.has(current.tokenId) ||
       !isCanonicalUserActive(coreDb, current.ownerUserId) ||
       !evaluateOpenKitAccessTokenUsability(current, now).usable
-    )
+    ) {
       return null;
+    }
     visited.add(current.tokenId);
     if (current.principalRef?.delegation === 'operations') {
-      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId)
+      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId) {
         return null;
+      }
       delegatedOwner = current.ownerUserId;
     }
     const issuer = current.issuerRef;
     if (!issuer) {
-      // A legacy chain has a responsible owner only through an explicit administrator grant.
       if (delegatedOwner) return { issuers, terminalUserId: delegatedOwner };
       return token.principalRef ? null : { issuers, terminalUserId: null };
     }
-    if (issuer.kind === 'user')
+    if (issuer.kind === 'user') {
       return isCanonicalUserActive(coreDb, issuer.id)
         ? { issuers, terminalUserId: issuer.id }
         : null;
+    }
     const next = getOpenKitAccessTokenRecord(coreDb, issuer.id);
     if (!next) return null;
     issuers.push(next);
@@ -581,26 +562,11 @@ export function readCurrentOpenKitAccessTokenLineage(
   return null;
 }
 
-/**
- * Builds the server_settings key that stores one user's default server-admin token id.
- *
- * @param ownerUserId Canonical user id.
- * @returns Stable per-user setting key.
- */
 function defaultServerAdminTokenSettingKey(ownerUserId: string): string {
   return `${DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX}${ownerUserId}`;
 }
 
-/**
- * Resolves the non-secret server-admin token id that currently grants a session derived deployment-admin authority.
- *
- * The stored default is used only when it is owned, server-admin, and currently usable. Otherwise the first usable owned server-admin token in issued-at then token-id descending order is selected, so a sole token is automatically effective.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @param now Current time.
- * @returns Selected token id, or null when the user is inactive or has no usable server-admin token.
- */
+/** Resolves the non-secret server-admin token id granting session derived admin authority. */
 export function resolveSessionDeploymentAdminTokenId(
   coreDb: CoreDb,
   ownerUserId: string,
@@ -623,16 +589,7 @@ export function resolveSessionDeploymentAdminTokenId(
   return usable[0]?.tokenId ?? null;
 }
 
-/**
- * Persists one owned usable server-admin token as the user's explicit default.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @param tokenId Candidate default token id.
- * @param now Current time.
- * @returns True when the default was stored.
- * @throws When a retained token or existing default setting has an unsupported format.
- */
+/** Persists one owned usable server-admin token as the user's explicit default. */
 export function setDefaultServerAdminTokenId(
   coreDb: CoreDb,
   ownerUserId: string,
@@ -650,7 +607,6 @@ export function setDefaultServerAdminTokenId(
     return false;
   }
 
-  // An explicit selection cannot overwrite an unsupported retained setting format.
   readDefaultServerAdminTokenId(coreDb, ownerUserId);
   coreDb.sqlite
     .prepare(
@@ -667,14 +623,7 @@ export function setDefaultServerAdminTokenId(
   return true;
 }
 
-/**
- * Lists the signed-in user's redacted server-admin tokens plus the effective default token id.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @param now Current time.
- * @returns Redacted owned server-admin tokens and the resolved default.
- */
+/** Lists the signed-in user's redacted server-admin tokens plus the effective default token id. */
 export function listOwnedServerAdminAccessTokens(
   coreDb: CoreDb,
   ownerUserId: string,
@@ -686,14 +635,6 @@ export function listOwnedServerAdminAccessTokens(
   };
 }
 
-/**
- * Lists currently usable server-admin tokens owned by one user, newest first.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @param now Current time.
- * @returns Usable owned server-admin records in deterministic order.
- */
 function listOwnedUsableServerAdminTokens(
   coreDb: CoreDb,
   ownerUserId: string,
@@ -706,13 +647,7 @@ function listOwnedUsableServerAdminTokens(
   );
 }
 
-/**
- * Lists server-admin tokens owned by one user, newest first.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @returns Owned server-admin records in issued-at then token-id descending order.
- */
+/** Lists server-admin tokens owned by one user, newest first. */
 export function listOwnedServerAdminTokenRecords(
   coreDb: CoreDb,
   ownerUserId: string
@@ -724,18 +659,10 @@ export function listOwnedServerAdminTokenRecords(
        ORDER BY issued_at DESC, token_id DESC`
     )
     .all(ownerUserId) as OpenKitAccessTokenRow[];
-
   return rows.map(readOpenKitAccessTokenRecord);
 }
 
-/**
- * Reads the stored per-user default server-admin token id when present.
- *
- * @param coreDb Open Core database handles.
- * @param ownerUserId Canonical user id.
- * @returns Stored token id, or null when missing or malformed.
- * @throws When the retained setting has an unsupported format.
- */
+/** Reads the stored per-user default server-admin token id when present. */
 export function readDefaultServerAdminTokenId(coreDb: CoreDb, ownerUserId: string): string | null {
   const row = coreDb.sqlite
     .prepare('SELECT schema_version AS schemaVersion, value FROM server_settings WHERE key = ?')
@@ -756,12 +683,6 @@ export function readDefaultServerAdminTokenId(coreDb: CoreDb, ownerUserId: strin
   });
 }
 
-/**
- * Converts a storage row to a redacted read model.
- *
- * @param row Storage row.
- * @returns Redacted token record.
- */
 function readOpenKitAccessTokenRecord(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
   return readRetainedV1(row, () => ({
     expiresAt: row.expires_at,
@@ -789,7 +710,6 @@ function readOpenKitAccessTokenRecord(row: OpenKitAccessTokenRow): OpenKitAccess
   }));
 }
 
-/** Missing or unsupported lineage stays unknown; ordinary legacy Token usability is unchanged. */
 function parseIssuerRef(value: string | null | undefined): ControlAccessTokenIssuerRef | null {
   if (value == null) return null;
   try {
@@ -800,12 +720,6 @@ function parseIssuerRef(value: string | null | undefined): ControlAccessTokenIss
   }
 }
 
-/**
- * Parses frozen v1 workspace bindings: retain string entries in order, or no entries for a non-array.
- *
- * @param value Stored JSON value.
- * @returns Workspace id list.
- */
 function parseWorkspaceIdsV1(value: string): string[] {
   const parsed = JSON.parse(value) as unknown;
   return Array.isArray(parsed)
@@ -813,31 +727,7 @@ function parseWorkspaceIdsV1(value: string): string[] {
     : [];
 }
 
-/** Current non-secret deployment-administrator authority proved from durable Token state. */
-export interface CurrentDeploymentAdminAuthority {
-  /** Token id that currently grants server administration, absent only in local mode. */
-  readonly tokenId: string | null;
-  /** Canonical user that owns the authority. */
-  readonly userId: string;
-}
-
-/** Raised when an operation has no current usable deployment-administrator authority. */
-export class DeploymentAdminRequiredError extends Error {
-  public constructor() {
-    super('Current deployment administrator authority is required.');
-    this.name = 'DeploymentAdminRequiredError';
-  }
-}
-
-/**
- * Rechecks current deployment-administrator authority from durable user and Token owners.
- *
- * @param coreDb Core identity and Token authority.
- * @param actor Authenticated request actor whose authority must still be usable.
- * @param now Current time for Token expiration and rotation-grace evaluation.
- * @returns Current non-secret administrator authority.
- * @throws DeploymentAdminRequiredError when the actor or its current Token authority is unusable.
- */
+/** Rechecks current deployment-administrator authority from durable user and Token owners. */
 export function requireCurrentDeploymentAdmin(
   coreDb: CoreDb,
   actor: Actor | undefined,
@@ -850,7 +740,6 @@ export function requireCurrentDeploymentAdmin(
     return { tokenId: null, userId: actor.userId };
   }
   if (actor.kind === 'session') {
-    // Only actual session authentication projects this eligibility; channel pairing does not.
     const tokenId = actor.adminTokenId
       ? resolveSessionDeploymentAdminTokenId(coreDb, actor.userId, now)
       : null;

@@ -16,21 +16,12 @@ import type {
 import type Database from 'better-sqlite3';
 import { and, asc, desc, eq, gt, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import {
-  iterateUnexpiredCommandReceipts,
-  readRawIdempotencyReceiptRow,
-} from '../storage/command-request-records.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import {
   type CoreDb,
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
 } from '../storage/db.js';
-import { runSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
-import {
-  deleteCommandReceiptsByNames,
-  insertRawIdempotencyReceiptIgnoreConflict,
-  insertRawIdempotencyReceiptRow,
-} from '../storage/receipt-table-writes.js';
 import { session, users } from '../storage/schema/better-auth/index.js';
 import {
   workspaceInvitations,
@@ -43,6 +34,11 @@ import {
   type OpenKitAccessTokenRecord,
   readDefaultServerAdminTokenId,
 } from './access-token-store.js';
+import {
+  getOpenKitAccessTokenRecordInTx,
+  listOwnedServerAdminTokenRecordsInTx,
+  readDefaultServerAdminTokenIdInTx,
+} from './identity-tx.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
   projectWorkspaceInvitationRow,
@@ -682,13 +678,7 @@ export function withWorkspaceMembershipWriteTransaction<T>(
   });
   try {
     // Reserve the writer before reading receipts so a schedule scan cannot block the upgrade.
-    const result = runSingleFileTransaction(
-      sqlite,
-      () => ({ kind: 'proceed' as const, evidence: null }),
-      () => {},
-      () => fn(sqlite),
-      'immediate'
-    );
+    const result = sqlite.transaction(() => fn(sqlite)).immediate();
     invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
     return result;
   } finally {
@@ -726,7 +716,15 @@ function readWorkspaceCommandReceiptInDb(
   wsSqlite: Database.Database,
   key: string
 ): StoredWorkspaceReceiptRow | null {
-  return readRawIdempotencyReceiptRow(wsSqlite, key) as StoredWorkspaceReceiptRow | null;
+  const row = wsSqlite
+    .prepare(
+      `SELECT request_key, command_name, request_id, scope_json, input_hash,
+              response_kind, response_id, response_json, created_at, expires_at
+       FROM idempotency_requests
+       WHERE request_key = ?`
+    )
+    .get(key) as StoredWorkspaceReceiptRow | undefined;
+  return row ?? null;
 }
 
 /** Reads one non-expired Workspace-owned idempotency receipt from the selected generation on Worker. */
@@ -754,7 +752,25 @@ function recordWorkspaceCommandReceiptInDb(
   wsSqlite: Database.Database,
   receipt: WorkspaceReceiptCommitInput
 ): void {
-  insertRawIdempotencyReceiptIgnoreConflict(wsSqlite, receipt);
+  wsSqlite
+    .prepare(
+      `INSERT OR IGNORE INTO idempotency_requests (
+        request_key, command_name, request_id, scope_json, input_hash,
+        response_kind, response_id, response_json, created_at, expires_at, schema_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+    )
+    .run(
+      receipt.key,
+      receipt.command,
+      receipt.requestId,
+      receipt.scopeJson,
+      receipt.inputHash,
+      receipt.responseKind,
+      receipt.responseId,
+      receipt.responseJson ?? null,
+      receipt.createdAt,
+      receipt.expiresAt
+    );
 }
 
 function revokePendingWorkspaceInvitation(
@@ -1584,11 +1600,16 @@ export function reconcileRestoredWorkspaceMembershipInDb(
       input.predecessorGeneration
     );
     if (!source) throw new Error('Workspace sharing receipt source is unavailable.');
-    const receipts = iterateUnexpiredCommandReceipts(
-      source,
-      sharingReceiptCommands,
-      input.nowIso
-    ) as Iterable<StoredWorkspaceReceiptRow>;
+    const placeholders = sharingReceiptCommands.map(() => '?').join(', ');
+    const receipts = source
+      .prepare(
+        `SELECT request_key, command_name, request_id, scope_json, input_hash,
+                response_kind, response_id, response_json, created_at, expires_at
+         FROM idempotency_requests
+         WHERE command_name IN (${placeholders})
+           AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .all(...sharingReceiptCommands, input.nowIso) as StoredWorkspaceReceiptRow[];
     for (const receipt of receipts) {
       const effectRetained =
         receipt.response_id !== null &&
@@ -1604,15 +1625,28 @@ export function reconcileRestoredWorkspaceMembershipInDb(
           throw new Error('Restore changes an original Workspace sharing receipt.');
         continue;
       }
-      insertRawIdempotencyReceiptRow(candidateSqlite, receipt);
+      candidateSqlite
+        .prepare(
+          `INSERT INTO idempotency_requests (
+            request_key, command_name, request_id, scope_json, input_hash,
+            response_kind, response_id, response_json, created_at, expires_at, schema_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          receipt.request_key,
+          receipt.command_name,
+          receipt.request_id,
+          receipt.scope_json,
+          receipt.input_hash,
+          receipt.response_kind,
+          receipt.response_id,
+          receipt.response_json,
+          receipt.created_at,
+          receipt.expires_at
+        );
     }
   };
-  runSingleFileTransaction(
-    candidateSqlite,
-    () => ({ kind: 'proceed' as const, evidence: null }),
-    () => {},
-    run
-  );
+  candidateSqlite.transaction(run).immediate();
 }
 
 /**
@@ -1631,7 +1665,10 @@ export function seedMovedWorkspaceMembershipInDb(
   const expectedMembers = [...new Set([input.targetOwnerId, ...input.targetMemberUserIds])].sort();
   const run = () => {
     // Source members and pending invitations from the source deployment cannot take effect on target.
-    deleteCommandReceiptsByNames(candidateSqlite, sharingReceiptCommands);
+    const deletePlaceholders = sharingReceiptCommands.map(() => '?').join(', ');
+    candidateSqlite
+      .prepare(`DELETE FROM idempotency_requests WHERE command_name IN (${deletePlaceholders})`)
+      .run(...sharingReceiptCommands);
     candidateSqlite.exec('DROP TRIGGER IF EXISTS workspace_member_tombstone_delete_guard');
     candidateSqlite
       .prepare('DELETE FROM workspace_members WHERE workspace_id = ?')
@@ -1664,12 +1701,383 @@ export function seedMovedWorkspaceMembershipInDb(
       throw new Error('Staged MOVE Workspace roster does not match explicit target mapping.');
     }
   };
-  runSingleFileTransaction(
-    candidateSqlite,
-    () => ({ kind: 'proceed' as const, evidence: null }),
-    () => {},
-    run
-  );
+  candidateSqlite.transaction(run).immediate();
+}
+
+// ============================================================================
+// Pure StorageReadTx participants for off-Main Core & Workspace authority reads
+// ============================================================================
+
+function collectCoreUserFactInTx(
+  tx: StorageReadTx,
+  userMap: Record<string, WorkspaceAuthorityUserFact>,
+  userId: string,
+  includeAdminTokens: boolean,
+  tokensById: Record<string, OpenKitAccessTokenRecord>,
+  collectTokenLineage: (token: OpenKitAccessTokenRecord) => void
+): void {
+  const existing = userMap[userId];
+  let active: boolean;
+  let kind: string | null;
+  let personalWorkspaceId: string | null;
+  if (existing) {
+    active = existing.active;
+    kind = existing.kind;
+    personalWorkspaceId = existing.personalWorkspaceId ?? null;
+  } else if (!isEntityId('usr', userId)) {
+    active = false;
+    kind = null;
+    personalWorkspaceId = null;
+  } else {
+    const row = tx.get<{
+      status: string;
+      kind: string;
+      personalWorkspaceId: string | null;
+    }>(
+      'SELECT status, kind, personal_workspace_id AS personalWorkspaceId FROM users WHERE id = ?',
+      userId
+    );
+    active = row?.status === 'active';
+    kind = row?.kind ?? null;
+    personalWorkspaceId = row?.personalWorkspaceId ?? null;
+  }
+  if (
+    !includeAdminTokens ||
+    existing?.ownedServerAdminTokens !== undefined ||
+    existing?.defaultServerAdminTokenUnsupported
+  ) {
+    if (!existing) userMap[userId] = { active, kind, personalWorkspaceId };
+    return;
+  }
+  const ownedServerAdminTokens = active ? listOwnedServerAdminTokenRecordsInTx(tx, userId) : [];
+  let defaultServerAdminTokenId: string | null = null;
+  let defaultServerAdminTokenUnsupported = false;
+  if (active && ownedServerAdminTokens.length > 0) {
+    try {
+      defaultServerAdminTokenId = readDefaultServerAdminTokenIdInTx(tx, userId);
+    } catch {
+      defaultServerAdminTokenUnsupported = true;
+    }
+  }
+  userMap[userId] = {
+    active,
+    kind,
+    personalWorkspaceId,
+    ownedServerAdminTokens,
+    defaultServerAdminTokenId,
+    ...(defaultServerAdminTokenUnsupported ? { defaultServerAdminTokenUnsupported: true } : {}),
+  };
+  for (const token of ownedServerAdminTokens) {
+    tokensById[token.tokenId] = token;
+    collectTokenLineage(token);
+  }
+}
+
+/** Reads Core registry and actor authority facts inside one off-Main Core read transaction. */
+export function readCoreAuthorityFactsInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly dataRoot: string;
+    readonly mode: 'workspace' | 'all';
+    readonly targetWorkspaceId?: string | undefined;
+    readonly actor?: WorkspaceAuthorityActorInput | undefined;
+  }
+): {
+  readonly authority: WorkspaceAuthorityCoreSnapshot;
+  readonly visibleWorkspaces: readonly {
+    readonly workspaceId: string;
+    readonly ownerUserId: string;
+    readonly generation: number;
+    readonly lifecycleState: 'active' | 'archiving' | 'archived';
+  }[];
+} {
+  const workspaces: Record<string, WorkspaceAuthorityRegistryFact> = {};
+  let workspacesComplete = false;
+  let activeWorkspaceIds: string[] | undefined;
+  const visibleWorkspaces: {
+    readonly workspaceId: string;
+    readonly ownerUserId: string;
+    readonly generation: number;
+    readonly lifecycleState: 'active' | 'archiving' | 'archived';
+  }[] = [];
+
+  interface RawRegistryRow {
+    workspaceId: string;
+    ownerUserId: string;
+    status: WorkspaceRegistryStatus;
+    lifecycleState: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+    activeDbGeneration: number | null;
+    deleteAfter: number;
+    revision: number;
+  }
+
+  const projectRegistry = (row: RawRegistryRow): WorkspaceAuthorityRegistryFact => ({
+    workspaceId: row.workspaceId,
+    ownerUserId: row.ownerUserId,
+    status: row.status,
+    lifecycleState: row.lifecycleState,
+    generation: row.activeDbGeneration,
+    deleteAfter: row.deleteAfter ? 1 : 0,
+    revision: row.revision,
+  });
+
+  if (input.mode === 'workspace' && input.targetWorkspaceId) {
+    const row = tx.get<RawRegistryRow>(
+      `SELECT workspace_id AS workspaceId, owner_user_id AS ownerUserId, status,
+              lifecycle_state AS lifecycleState, active_db_generation AS activeDbGeneration,
+              delete_after AS deleteAfter, revision
+       FROM workspace_registry
+       WHERE workspace_id = ?`,
+      input.targetWorkspaceId
+    );
+    workspacesComplete = true;
+    if (row) {
+      workspaces[row.workspaceId] = projectRegistry(row);
+      if (
+        row.status === 'active' &&
+        (row.lifecycleState === 'active' ||
+          row.lifecycleState === 'archiving' ||
+          row.lifecycleState === 'archived') &&
+        row.activeDbGeneration !== null
+      ) {
+        visibleWorkspaces.push({
+          workspaceId: row.workspaceId,
+          ownerUserId: row.ownerUserId,
+          generation: row.activeDbGeneration,
+          lifecycleState: row.lifecycleState,
+        });
+      }
+    }
+  } else {
+    const rows = tx.all<RawRegistryRow>(
+      `SELECT workspace_id AS workspaceId, owner_user_id AS ownerUserId, status,
+              lifecycle_state AS lifecycleState, active_db_generation AS activeDbGeneration,
+              delete_after AS deleteAfter, revision
+       FROM workspace_registry
+       WHERE status = 'active' AND lifecycle_state != 'deleted'
+       ORDER BY workspace_id ASC
+       LIMIT ?`,
+      maxAuthorityWorkspaceRows + 1
+    );
+    if (rows.length <= maxAuthorityWorkspaceRows) {
+      workspacesComplete = true;
+      activeWorkspaceIds = [];
+      for (const row of rows) {
+        workspaces[row.workspaceId] = projectRegistry(row);
+        activeWorkspaceIds.push(row.workspaceId);
+        if (
+          (row.lifecycleState === 'active' ||
+            row.lifecycleState === 'archiving' ||
+            row.lifecycleState === 'archived') &&
+          row.activeDbGeneration !== null
+        ) {
+          visibleWorkspaces.push({
+            workspaceId: row.workspaceId,
+            ownerUserId: row.ownerUserId,
+            generation: row.activeDbGeneration,
+            lifecycleState: row.lifecycleState,
+          });
+        }
+      }
+    }
+  }
+
+  const userMap: Record<string, WorkspaceAuthorityUserFact> = {};
+  const tokensById: Record<string, OpenKitAccessTokenRecord> = {};
+  let presentedSession: { readonly userId: string; readonly expiresAt: number } | null | undefined;
+
+  if (input.actor) {
+    const walkedTokens = new Set<string>();
+    const collectTokenLineage = (start: OpenKitAccessTokenRecord): void => {
+      const loadToken = (tokenId: string): OpenKitAccessTokenRecord | null => {
+        if (Object.hasOwn(tokensById, tokenId)) return tokensById[tokenId]!;
+        const loaded = getOpenKitAccessTokenRecordInTx(tx, tokenId);
+        if (loaded) tokensById[tokenId] = loaded;
+        return loaded;
+      };
+      if (start.principalRef && !start.principalRef.delegation) {
+        loadToken(start.principalRef.id);
+      }
+      let current: OpenKitAccessTokenRecord | null = start;
+      let delegatedOwner: string | null = null;
+      for (let depth = 0; depth < 64 && current; depth += 1) {
+        if (walkedTokens.has(current.tokenId)) break;
+        walkedTokens.add(current.tokenId);
+        collectCoreUserFactInTx(
+          tx,
+          userMap,
+          current.ownerUserId,
+          false,
+          tokensById,
+          collectTokenLineage
+        );
+        if (current.principalRef?.delegation === 'operations') {
+          delegatedOwner = current.ownerUserId;
+        }
+        const issuer = current.issuerRef;
+        if (!issuer) {
+          if (delegatedOwner) {
+            collectCoreUserFactInTx(
+              tx,
+              userMap,
+              delegatedOwner,
+              true,
+              tokensById,
+              collectTokenLineage
+            );
+          }
+          break;
+        }
+        if (issuer.kind === 'user') {
+          collectCoreUserFactInTx(tx, userMap, issuer.id, true, tokensById, collectTokenLineage);
+          break;
+        }
+        current = loadToken(issuer.id);
+      }
+    };
+
+    collectCoreUserFactInTx(
+      tx,
+      userMap,
+      input.actor.userId,
+      input.actor.kind === 'session' && Boolean(input.actor.adminTokenId),
+      tokensById,
+      collectTokenLineage
+    );
+
+    if (input.actor.kind === 'session' && input.actor.sessionId) {
+      const row = tx.get<{ userId: string; expiresAt: number }>(
+        'SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?',
+        input.actor.sessionId
+      );
+      presentedSession = row ? { userId: row.userId, expiresAt: row.expiresAt } : null;
+    }
+
+    if (input.actor.kind === 'token' && input.actor.tokenId) {
+      const token = getOpenKitAccessTokenRecordInTx(tx, input.actor.tokenId);
+      if (token) {
+        tokensById[token.tokenId] = token;
+        collectTokenLineage(token);
+      }
+    }
+  }
+
+  return {
+    authority: {
+      dataRoot: input.dataRoot,
+      mode: input.mode,
+      ...(input.targetWorkspaceId ? { targetWorkspaceId: input.targetWorkspaceId } : {}),
+      workspaces,
+      workspacesComplete,
+      ...(activeWorkspaceIds !== undefined ? { activeWorkspaceIds } : {}),
+      ...(input.actor ? { actor: input.actor } : {}),
+      ...(presentedSession !== undefined ? { presentedSession } : {}),
+      users: userMap,
+      tokensById,
+    },
+    visibleWorkspaces,
+  };
+}
+
+/** Reads selected membership & invitation rows from one Workspace DB generation inside a read tx. */
+export function readWorkspaceMembershipSnapshotInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly generation: number;
+    readonly selection: WorkspaceMembershipSelection;
+  }
+): WorkspaceMembershipSnapshot {
+  const { selection, workspaceId } = input;
+  let invitations: WorkspaceInvitationRowData[] = [];
+  if (
+    selection.listInvitations ||
+    selection.inviteeUserId ||
+    selection.invitationId ||
+    selection.codeDigest
+  ) {
+    if (selection.listInvitations) {
+      invitations = tx.all<WorkspaceInvitationRowData>(
+        `SELECT * FROM workspace_invitations
+         WHERE workspace_id = ?
+         ORDER BY created_at DESC, invitation_id DESC
+         LIMIT ?`,
+        workspaceId,
+        maxMembershipListRows + 1
+      );
+    } else {
+      const ors: string[] = [];
+      const params: unknown[] = [workspaceId];
+      if (selection.inviteeUserId) {
+        ors.push('invitee_user_id = ?');
+        params.push(selection.inviteeUserId);
+      }
+      if (selection.invitationId) {
+        ors.push('invitation_id = ?');
+        params.push(selection.invitationId);
+      }
+      if (selection.codeDigest) {
+        ors.push('code_digest = ?');
+        params.push(selection.codeDigest);
+      }
+      params.push(maxMembershipListRows + 1);
+      invitations = tx.all<WorkspaceInvitationRowData>(
+        `SELECT * FROM workspace_invitations
+         WHERE workspace_id = ? AND (${ors.join(' OR ')})
+         ORDER BY created_at DESC, invitation_id DESC
+         LIMIT ?`,
+        ...params
+      );
+    }
+    if (invitations.length > maxMembershipListRows) {
+      throw new WorkspaceMembershipListLimit('Workspace invitation list exceeds its limit.');
+    }
+  }
+
+  const inviterUserId = selection.invitationId
+    ? invitations.find((row) => row.invitation_id === selection.invitationId)?.inviter_user_id
+    : selection.codeDigest
+      ? invitations.find((row) => row.code_digest === selection.codeDigest)?.inviter_user_id
+      : undefined;
+
+  const userIds = [
+    ...new Set([...(selection.memberUserIds ?? []), ...(inviterUserId ? [inviterUserId] : [])]),
+  ];
+
+  let members: WorkspaceMemberRowData[] = [];
+  if (selection.listMembers) {
+    members = tx.all<WorkspaceMemberRowData>(
+      `SELECT * FROM workspace_members
+       WHERE workspace_id = ?
+       ORDER BY user_id ASC
+       LIMIT ?`,
+      workspaceId,
+      maxMembershipListRows + 1
+    );
+  } else if (userIds.length > 0) {
+    const placeholders = userIds.map(() => '?').join(', ');
+    members = tx.all<WorkspaceMemberRowData>(
+      `SELECT * FROM workspace_members
+       WHERE workspace_id = ? AND user_id IN (${placeholders})
+       ORDER BY user_id ASC
+       LIMIT ?`,
+      workspaceId,
+      ...userIds,
+      maxMembershipListRows + 1
+    );
+  }
+  if (members.length > maxMembershipListRows) {
+    throw new WorkspaceMembershipListLimit('Workspace member list exceeds its limit.');
+  }
+
+  return {
+    dataRoot: input.dataRoot,
+    workspaceId,
+    generation: input.generation,
+    members,
+    invitations,
+  };
 }
 
 let workerRegistered = false;

@@ -6,7 +6,7 @@ import { allocateEntityId } from '@openkit/protocol';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { revokeOpenKitAccessTokenRecord } from './access-token-store.js';
@@ -109,8 +109,8 @@ describe('createBetterAuth', () => {
           expect(stored === name).toBe(true);
         }
       } finally {
-        await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
+        await shutdownAllCoreStorageClients();
         rmSync(dataRoot, { recursive: true, force: true });
       }
     }
@@ -153,8 +153,8 @@ describe('createBetterAuth', () => {
       }
     } finally {
       vi.unstubAllEnvs();
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
@@ -236,8 +236,8 @@ describe('createBetterAuth', () => {
       }
     } finally {
       vi.unstubAllEnvs();
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
@@ -338,8 +338,8 @@ describe('createBetterAuth', () => {
         expect(userCount()).toBe(permitted ? 3 : 1);
       } finally {
         vi.useRealTimers();
-        await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
+        await shutdownAllCoreStorageClients();
         rmSync(dataRoot, { recursive: true, force: true });
       }
     }
@@ -464,8 +464,8 @@ describe('createBetterAuth', () => {
       expect(disabledBody.message).toBe('Email and password sign up is not enabled');
       expect(userCount()).toBe(1);
     } finally {
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
@@ -513,8 +513,8 @@ describe('createBetterAuth', () => {
         coreDb.sqlite.prepare('SELECT id FROM users WHERE email = ?').get('disabled@example.com')
       ).toBeUndefined();
     } finally {
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
     }
   });
 
@@ -587,8 +587,8 @@ describe('createBetterAuth', () => {
         kind: 'human',
       });
     } finally {
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
     }
   });
 
@@ -662,8 +662,8 @@ describe('createBetterAuth', () => {
           .get(user.id)
       ).toEqual({ count: 0 });
     } finally {
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
     }
   });
 });

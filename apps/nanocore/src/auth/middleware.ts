@@ -6,9 +6,8 @@ import {
 import type { OpenKitConfig } from '@openkit/config-schema';
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import type { MiddlewareHandler } from 'hono';
-import { prepareServerAuditEvent } from '../audit-events.js';
+import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreMode } from '../config/mode.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type Actor,
@@ -132,18 +131,14 @@ export function createAuthMiddleware(
     if (entry.count === 100 && !entry.publication) {
       // One in-flight publication per crossing, also for concurrent rejected requests.
       entry.publication = (async () => {
-        await getControlStoreWorkerClient().standaloneAudit(coreDb, {
-          stage: 'auth.failure-threshold',
-          event: prepareServerAuditEvent({
-            coreDb,
-            action: 'auth.failure-threshold',
-            category: 'system',
-            actor: null,
-            outcome: 'failed',
-            resource: null,
-            severity: 'warning',
-            summary: '{"kind":"bearer","keyKind":"source","window":900000,"count":100}',
-          }),
+        await recordServerAuditEvent(coreDb.dataRoot, {
+          action: 'auth.failure-threshold',
+          category: 'system',
+          actor: null,
+          outcome: 'failed',
+          resource: null,
+          severity: 'warning',
+          summary: '{"kind":"bearer","keyKind":"source","window":900000,"count":100}',
         });
       })().catch((error: unknown) => {
         // Publication failure never converts credential refusal into admission or throttling.

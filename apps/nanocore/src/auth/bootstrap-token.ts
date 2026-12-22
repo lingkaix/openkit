@@ -2,17 +2,15 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { hashPassword } from 'better-auth/crypto';
-import { z } from 'zod';
-import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
+import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
-  verifyOpenKitAccessTokenSecret,
+  isOpenKitAccessTokenSecret,
 } from './access-token.js';
 import {
-  insertOpenKitAccessTokenRecord,
   isAccessTokenExpiryStrictlyFuture,
   type OpenKitAccessTokenIssueResult,
 } from './access-token-store.js';
@@ -20,9 +18,17 @@ import type {
   ControlBootstrapConsume,
   ControlBootstrapConsumeResult,
 } from './bootstrap-consume-codecs.js';
-
-const BOOTSTRAP_SETTING_KEY = 'auth.bootstrap_token';
-const BOOTSTRAP_TTL_MS = 86_400_000;
+import {
+  BOOTSTRAP_SETTING_KEY,
+  BOOTSTRAP_TTL_MS,
+  type BootstrapSetting,
+  BootstrapSettingV1Schema,
+  consumeServerBootstrapTokenInTx,
+} from './bootstrap-ensure-native.js';
+import {
+  consumeServerBootstrapTokenOffMain,
+  precheckBootstrapTokenOffMain,
+} from './identity-storage.js';
 
 /** One-time server bootstrap token emission. */
 export interface ServerBootstrapTokenIssue {
@@ -71,25 +77,7 @@ export type ConsumeServerBootstrapTokenResult =
   | ({ status: 'consumed' } & OpenKitAccessTokenIssueResult)
   | { status: 'admin_expiry' | 'invalid' | 'unavailable' };
 
-/** Fixed v1 bootstrap fields retain inert annotations across consumption; lifetime and hash checks stay native. */
-const BootstrapSettingV1Schema = z
-  .object({
-    consumedAt: z.string().nullable(),
-    expiresAt: z.string(),
-    issuedAt: z.string(),
-    tokenHash: z.string(),
-  })
-  .passthrough();
-type BootstrapSetting = z.infer<typeof BootstrapSettingV1Schema>;
-
-/**
- * Ensures a fresh server-mode deployment has one unconsumed bootstrap token.
- *
- * @param coreDb Open Core database handles.
- * @param options Optional clock and TTL.
- * @returns One-time plaintext token when newly emitted.
- * @throws When a retained bootstrap format or its required payload is invalid.
- */
+/** Ensures a fresh server-mode deployment has one unconsumed bootstrap token (CoreDb helper). */
 export function ensureServerBootstrapToken(
   coreDb: CoreDb,
   options: { now?: Date; ttlMs?: number },
@@ -132,13 +120,7 @@ export function isServerBootstrapComplete(coreDb: CoreDb): boolean {
   return Boolean(readBootstrapSetting(coreDb)?.consumedAt);
 }
 
-/**
- * Writes the one-time bootstrap token to an owner-only operator file.
- *
- * @param dataRoot NanoCore data root.
- * @param issue Token issue payload.
- * @returns Emission file summary without secret material.
- */
+/** Writes the one-time bootstrap token to an owner-only operator file. */
 export function writeServerBootstrapTokenEmission(
   dataRoot: string,
   issue: ServerBootstrapTokenIssue
@@ -173,159 +155,96 @@ function writeServerBootstrapTokenFile(
 }
 
 /**
- * Consumes a server bootstrap token and returns the first server-admin token.
+ * Consumes a server bootstrap token off-Main and returns the first server-admin token.
  *
- * @param coreDb Open Core database handles.
- * @param input Consume input.
- * @returns Consumption result without echoing the bootstrap token.
- * @throws When a retained bootstrap format or its required payload is invalid.
+ * Prechecks expiry/hash/user-count off-Main before password hashing, re-checks after hashing,
+ * clears the operator emission file before committing, and executes the atomic Core write off-Main.
  */
 export async function consumeServerBootstrapToken(
   coreDb: CoreDb,
   input: ConsumeServerBootstrapTokenInput
 ): Promise<ConsumeServerBootstrapTokenResult> {
   const now = input.now ?? new Date();
-  // Refuse a current or past administrator expiry before password hashing or any write.
   if (!isAccessTokenExpiryStrictlyFuture(input.tokenExpiresAt, now)) {
     return { status: 'admin_expiry' };
   }
-  const setting = readBootstrapSetting(coreDb);
-  if (countUsers(coreDb) > 0) {
-    return { status: 'unavailable' };
-  }
-
-  if (
-    !setting ||
-    setting.consumedAt ||
-    Date.parse(setting.expiresAt) <= now.getTime() ||
-    !verifyOpenKitAccessTokenSecret(input.token, setting.tokenHash)
-  ) {
+  if (!isOpenKitAccessTokenSecret(input.token)) {
     return { status: 'invalid' };
+  }
+  const bootstrapHash = hashOpenKitAccessTokenSecret(input.token);
+  const initialPrecheck = await precheckBootstrapTokenOffMain(coreDb.dataRoot, {
+    bootstrapHash,
+    tokenExpiresAt: input.tokenExpiresAt,
+    now: now.toISOString(),
+  });
+  if (initialPrecheck !== 'ready') {
+    return { status: initialPrecheck };
   }
 
   const passwordHash = await hashPassword(input.password);
-  const tokenId = allocateEntityId('tok');
-  const secret = createOpenKitAccessTokenSecret();
-  const { getControlStoreWorkerClient } = await import('../storage/control-store-worker-client.js');
-  const result = await getControlStoreWorkerClient().bootstrapConsume(coreDb, {
-    bootstrapHash: hashOpenKitAccessTokenSecret(input.token),
-    ownerUserId: input.ownerUserId,
-    displayName: input.displayName,
-    email: input.email,
-    passwordHash,
+  const consumeNow = input.now ?? new Date();
+  const postHashPrecheck = await precheckBootstrapTokenOffMain(coreDb.dataRoot, {
+    bootstrapHash,
     tokenExpiresAt: input.tokenExpiresAt,
-    administrator: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
-    ...(input.now ? { now: input.now.toISOString() } : {}),
+    now: consumeNow.toISOString(),
   });
-  return result.status === 'consumed' ? { ...result, secret, tokenId } : result;
-}
+  if (postHashPrecheck !== 'ready') {
+    return { status: postHashPrecheck };
+  }
 
-/** Runs the original complete file/SQL consume closure synchronously in the native Core savepoint. */
-export function applyControlBootstrapConsume(
-  coreDb: CoreDb,
-  input: ControlBootstrapConsume
-): ControlBootstrapConsumeResult {
-  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction)
-    throw new ControlProductPreconditionError();
-  const current = readBootstrapSetting(coreDb);
-  if (countUsers(coreDb) > 0) {
-    return { status: 'unavailable' };
-  }
-  const consumeNow = input.now ? new Date(input.now) : new Date();
-  if (
-    !current ||
-    current.consumedAt ||
-    Date.parse(current.expiresAt) <= consumeNow.getTime() ||
-    current.tokenHash !== input.bootstrapHash
-  ) {
-    return { status: 'invalid' };
-  }
-  if (!isAccessTokenExpiryStrictlyFuture(input.tokenExpiresAt, consumeNow)) {
-    return { status: 'admin_expiry' };
-  }
   // Clear delivery material before database writes so cleanup failure cannot discard an issued credential.
   try {
     writeServerBootstrapTokenFile(coreDb.dataRoot, '');
   } catch {
     return { status: 'unavailable' };
   }
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO users (
-          id,
-          display_name,
-          email,
-          email_verified,
-          image,
-          created_at,
-          updated_at,
-          kind,
-          last_seen_at
-        )
-         VALUES (?, ?, ?, false, NULL, ?, ?, 'human', ?)`
-    )
-    .run(
-      input.ownerUserId,
-      input.displayName,
-      input.email.toLowerCase(),
-      consumeNow.getTime(),
-      consumeNow.getTime(),
-      null
-    );
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO account (
-          id,
-          account_id,
-          provider_id,
-          user_id,
-          password,
-          created_at,
-          updated_at
-        )
-         VALUES (?, ?, 'credential', ?, ?, ?, ?)`
-    )
-    .run(
-      allocateEntityId('acct'),
-      input.ownerUserId,
-      input.ownerUserId,
-      input.passwordHash,
-      consumeNow.getTime(),
-      consumeNow.getTime()
-    );
-  writeBootstrapSetting(coreDb, { ...current, consumedAt: consumeNow.toISOString() });
 
-  return {
-    record: insertOpenKitAccessTokenRecord(coreDb, {
-      ...input.administrator,
-      expiresAt: input.tokenExpiresAt,
-      issuedAt: consumeNow.toISOString(),
-      ownerUserId: input.ownerUserId,
-      scope: 'server-admin',
-      workspaceIds: [],
-    }),
-    status: 'consumed',
-  };
+  const tokenId = allocateEntityId('tok');
+  const secret = createOpenKitAccessTokenSecret();
+  const result = await consumeServerBootstrapTokenOffMain(coreDb.dataRoot, {
+    bootstrapHash,
+    ownerUserId: input.ownerUserId,
+    displayName: input.displayName,
+    email: input.email,
+    passwordHash,
+    tokenExpiresAt: input.tokenExpiresAt,
+    administrator: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
+    now: consumeNow.toISOString(),
+  });
+  return result.status === 'consumed' ? { ...result, secret, tokenId } : result;
 }
 
-/**
- * Counts OpenKit user records.
- *
- * @param coreDb Open Core database handles.
- * @returns User count.
- */
+/** Direct CoreDb wrapper retained for synchronous tests. */
+export function applyControlBootstrapConsume(
+  coreDb: CoreDb,
+  input: ControlBootstrapConsume
+): ControlBootstrapConsumeResult {
+  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction) {
+    throw new Error('Bootstrap consume requires an open Core transaction.');
+  }
+  try {
+    writeServerBootstrapTokenFile(coreDb.dataRoot, '');
+  } catch {
+    return { status: 'unavailable' };
+  }
+  const txAdapter: StorageWriteTx = {
+    get: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
+    all: <T>(sqlText: string, ...params: unknown[]) =>
+      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
+    run: (sqlText: string, ...params: unknown[]) => {
+      const result = coreDb.sqlite.prepare(sqlText).run(...params);
+      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+    },
+  };
+  return consumeServerBootstrapTokenInTx(txAdapter, input);
+}
+
 function countUsers(coreDb: CoreDb): number {
   return (coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number })
     .count;
 }
 
-/**
- * Reads the current bootstrap setting.
- *
- * @param coreDb Open Core database handles.
- * @returns Stored bootstrap setting when present.
- * @throws When a retained bootstrap format or its required payload is invalid.
- */
 function readBootstrapSetting(coreDb: CoreDb): BootstrapSetting | null {
   const row = coreDb.sqlite
     .prepare('SELECT schema_version AS schemaVersion, value FROM server_settings WHERE key = ?')
@@ -336,12 +255,6 @@ function readBootstrapSetting(coreDb: CoreDb): BootstrapSetting | null {
     : null;
 }
 
-/**
- * Writes the bootstrap setting payload.
- *
- * @param coreDb Open Core database handles.
- * @param setting Bootstrap setting.
- */
 function writeBootstrapSetting(coreDb: CoreDb, setting: BootstrapSetting): void {
   coreDb.sqlite
     .prepare(

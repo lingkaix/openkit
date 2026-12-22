@@ -1,10 +1,11 @@
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
-import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
 import { ensureUserLayout } from '../storage/fs-layout.js';
-import { users } from '../storage/schema/index.js';
+import { users } from '../storage/schema/better-auth/index.js';
 import type { OpenKitAccessTokenScope } from './access-token.js';
+import { ensureLocalUserOffMain } from './identity-storage.js';
 import type { ControlLocalIdentity } from './local-identity-codecs.js';
 
 /**
@@ -39,35 +40,15 @@ export type ThreadPolicyActor =
       readonly processId: string;
     };
 
-/**
- * Checks whether one actor may administer deployment-wide state.
- *
- * @param actor Authenticated or implicit request actor.
- * @returns True for the local actor, a server-admin bearer token, or a session that currently carries a resolved admin token id.
- */
+/** Checks whether one actor may administer deployment-wide state. */
 export function isDeploymentAdminActor(actor: Actor | undefined): boolean {
-  if (!actor) {
-    return false;
-  }
-
-  if (actor.kind === 'local') {
-    return true;
-  }
-
-  if (actor.kind === 'token' && actor.tokenScope === 'server-admin') {
-    return true;
-  }
-
+  if (!actor) return false;
+  if (actor.kind === 'local') return true;
+  if (actor.kind === 'token' && actor.tokenScope === 'server-admin') return true;
   return actor.kind === 'session' && Boolean(actor.adminTokenId);
 }
 
-/**
- * Resolves the request actor for the current auth mode.
- *
- * @param _request HTTP request being authenticated.
- * @param mode Resolved NanoCore runtime mode.
- * @returns Local actor in local mode.
- */
+/** Resolves the request actor for the current auth mode. */
 export function actorFromRequest(_request: Request, mode: CoreMode, localUserId: string): Actor {
   if (mode !== 'local' || !isEntityId('usr', localUserId)) {
     throw new Error('Canonical local User authority is unavailable.');
@@ -75,9 +56,7 @@ export function actorFromRequest(_request: Request, mode: CoreMode, localUserId:
   return { userId: localUserId, kind: 'local' };
 }
 
-/**
- * Minimal Better Auth session shape needed by the identity facade.
- */
+/** Minimal Better Auth session shape needed by the identity facade. */
 export interface AuthSessionIdentity {
   /** Non-secret session record identity, separate from its cookie or bearer value. */
   session?: { id: string };
@@ -88,15 +67,11 @@ export interface AuthSessionIdentity {
   };
 }
 
-/**
- * Converts a Better Auth session payload into the internal actor shape.
- *
- * @param session Better Auth session payload.
- * @returns Session actor used by product code.
- */
+/** Converts a Better Auth session payload into the internal actor shape. */
 export function actorFromSession(session: AuthSessionIdentity): Actor {
-  if (!isEntityId('usr', session.user.id))
+  if (!isEntityId('usr', session.user.id)) {
     throw new Error('Canonical session User authority is unavailable.');
+  }
   return {
     userId: session.user.id,
     kind: 'session',
@@ -106,19 +81,20 @@ export function actorFromSession(session: AuthSessionIdentity): Actor {
 
 /** Reads the unique recorded local User without creating or changing its lifecycle. */
 export function getLocalUserId(coreDb: CoreDb): string {
-  const users = coreDb.sqlite.prepare("SELECT id FROM users WHERE kind = 'local'").all() as Array<{
+  const rows = coreDb.sqlite.prepare("SELECT id FROM users WHERE kind = 'local'").all() as Array<{
     id: string;
   }>;
-  if (users.length !== 1 || !isEntityId('usr', users[0]?.id)) {
+  if (rows.length !== 1 || !isEntityId('usr', rows[0]?.id)) {
     throw new Error('Canonical local User authority is missing or ambiguous.');
   }
-  return users[0]!.id;
+  return rows[0]!.id;
 }
 
-/** Applies the original unique-local lookup and fresh-only allocation in the native Core savepoint. */
+/** Applies the unique-local lookup and fresh-only allocation inside a Core transaction. */
 export function applyControlLocalIdentity(coreDb: CoreDb, input: ControlLocalIdentity): string {
-  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction)
-    throw new ControlProductPreconditionError();
+  if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction) {
+    throw new Error('Local identity ensure requires an open Core transaction.');
+  }
   const existing = coreDb.sqlite.prepare("SELECT id FROM users WHERE kind = 'local'").all();
   if (existing.length > 0) return getLocalUserId(coreDb);
   const count = coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as {
@@ -147,27 +123,23 @@ export function applyControlLocalIdentity(coreDb: CoreDb, input: ControlLocalIde
 }
 
 /**
- * Joins canonical local initialization before boot recovery, then completes the existing User layout.
+ * Joins canonical local initialization off-Main, then completes the existing User layout.
  * Reopen and disabled state reuse the recorded identity; an uncertain result cannot renew allocation authority.
  */
 export async function ensureLocalUser(coreDb: CoreDb): Promise<string> {
-  // Keep Main orchestration out of the native deciding section's static import graph.
-  const { getControlStoreWorkerClient, ControlStoreWorkerError } = await import(
-    '../storage/control-store-worker-client.js'
-  );
   const freshInitialization = coreDb.canInitializeLocalUser;
   coreDb.canInitializeLocalUser = false;
   let id: string;
   try {
-    id = await getControlStoreWorkerClient().localIdentity(coreDb, { freshInitialization });
+    id = await ensureLocalUserOffMain(coreDb.dataRoot, { freshInitialization });
   } catch (error) {
-    // Only proved rollback retains the original proof; a lost ACK must never permit reminting.
     if (
       freshInitialization &&
       error instanceof ControlStoreWorkerError &&
       error.commit === 'not-committed'
-    )
+    ) {
       coreDb.canInitializeLocalUser = true;
+    }
     throw error;
   }
   ensureUserLayout(coreDb.dataRoot, id);

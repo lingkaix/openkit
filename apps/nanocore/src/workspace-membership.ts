@@ -1,18 +1,10 @@
 import { fetchWorkerWorkspaceMembershipSnapshots } from './auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
-import type { FsStore } from './lib/store.js';
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import {
-  type CoreDb,
-  enterWorkspaceLifecycleTransition,
-  readWorkspaceLifecycle,
-  readWorkspaceLifecycleAtRoot,
-} from './storage/db.js';
+import { OperationError } from './operation-error.js';
+import { type CoreDb, readWorkspaceLifecycle, readWorkspaceLifecycleAtRoot } from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
-import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   assertPublishedPersonalWorkspaceOwner,
-  beginWorkspaceInitialization,
   type RecordWorkspaceOwnerMembershipInput,
 } from './storage/workspace-owner-records.js';
 
@@ -22,33 +14,30 @@ export {
   WorkspaceOwnerMembershipRemovedError,
 } from './storage/workspace-owner-records.js';
 
-/** Publishes one exact Core stage; no Main SQL or filesystem work spans its acknowledgement. */
+/** Typed callback supplied by Workspace/History when publishing a personal Workspace home. */
+export interface QuickChatWorkspacePublisher {
+  ensureQuickChatWorkspace(
+    userId: string,
+    options: { readonly workspaceId: string; readonly publish: () => Promise<void> }
+  ): Promise<unknown>;
+}
+
+/**
+ * Publishes one Core Workspace lifecycle stage (RG-A2).
+ *
+ * Workspace owns `workspace_registry` mutations via its lifecycle binding (N1). Until N1 exposes
+ * the registered off-Main Workspace private-provisioning operation, refuse fail-closed with a
+ * typed error rather than writing `workspace_registry` from Identity or returning false success.
+ */
 async function publishPrivateWorkspace(
-  core: CoreDb,
-  input: ControlPrivateWorkspaceInput
+  _core: CoreDb,
+  _input: ControlPrivateWorkspaceInput
 ): Promise<string | null> {
-  const client = getControlStoreWorkerClient();
-  const scope = nativeProductScope(core.dataRoot, { kind: 'server' });
-  const path = scope.path;
-  const database = `core:${path}`;
-  const releaseProjection =
-    'workspaceId' in input && typeof input.workspaceId === 'string'
-      ? enterWorkspaceLifecycleTransition(core.dataRoot, input.workspaceId)
-      : undefined;
-  try {
-    await client.open({
-      database,
-      path,
-      dataRoot: core.dataRoot,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    return await client.privateWorkspace(database, input);
-  } finally {
-    releaseProjection?.();
-  }
+  throw new OperationError(
+    'workspace_storage_unavailable',
+    'Workspace provisioning operation is not wired yet (RG-A2).',
+    503
+  );
 }
 
 /** Reserves ordinary ownership without admitting Workspace readers. */
@@ -82,66 +71,58 @@ export async function publishWorkspaceOwnerMembership(
 export interface EnsureUserQuickChatWorkspaceInput {
   /** Core database that owns canonical user and Workspace relationships. */
   coreDb: CoreDb;
-  /** Shared process-level Workspace store. */
-  store: FsStore;
+  /** Shared Workspace publisher when available. */
+  store?: QuickChatWorkspacePublisher | undefined;
   /** Active canonical user that owns the private Workspace. */
   userId: string;
 }
 
 /**
- * Reserves owner membership and publishes the user's built-in personal Workspace through W1.
- *
- * @param input Canonical user, Core relationship store, and shared Workspace store.
- * @returns Resolves after provisioning, or without opening a known unavailable home whose Core ownership remains valid.
- * @throws WorkspaceOwnerMembershipRemovedError when the retained owner membership is removed.
- * @throws Error when the user is inactive or the reserved Workspace identity is contradictory.
+ * Reserves owner membership and publishes the user's built-in personal Workspace through W1 (RG-A2).
  */
 export async function ensureUserQuickChatWorkspace(
   input: EnsureUserQuickChatWorkspaceInput
 ): Promise<void> {
-  const release = beginWorkspaceInitialization(
-    getControlStoreWorkerClient(),
-    input.coreDb.dataRoot
-  );
-  try {
-    // The native deciding section reserves one successor before physical publication can begin.
-    // Its covering ACK keeps concurrent and restarted callers on that same selected identity.
-    const workspaceId = await publishPrivateWorkspace(input.coreDb, {
-      action: 'reserve',
-      userId: input.userId,
-    });
-    if (!workspaceId) throw new Error('Personal Workspace reservation returned no identity.');
-    const registry = input.coreDb.sqlite
-      .prepare('SELECT owner_user_id AS ownerUserId FROM workspace_registry WHERE workspace_id = ?')
-      .get(workspaceId) as { ownerUserId: string } | undefined;
-    if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId)) {
-      if (registry?.ownerUserId !== input.userId)
-        throw new Error('Personal Workspace ownership is unavailable or contradictory.');
-      // Valid Core relationships permit authentication, but never replace a quarantined home.
-      return;
+  const workspaceId = await publishPrivateWorkspace(input.coreDb, {
+    action: 'reserve',
+    userId: input.userId,
+  });
+  if (!workspaceId) throw new Error('Personal Workspace reservation returned no identity.');
+  const registry = input.coreDb.sqlite
+    .prepare('SELECT owner_user_id AS ownerUserId FROM workspace_registry WHERE workspace_id = ?')
+    .get(workspaceId) as { ownerUserId: string } | undefined;
+  if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId)) {
+    if (registry?.ownerUserId !== input.userId) {
+      throw new Error('Personal Workspace ownership is unavailable or contradictory.');
     }
-    const selected = readWorkspaceLifecycle(input.coreDb.sqlite, workspaceId);
-    if (selected?.generation != null) {
-      const [snapshot] = await fetchWorkerWorkspaceMembershipSnapshots(input.coreDb, {
-        mode: 'workspace',
-        workspaceId,
-        memberUserIds: [input.userId],
-      });
-      assertPublishedPersonalWorkspaceOwner(input.coreDb, workspaceId, input.userId, snapshot);
-    }
-    await input.store.ensureQuickChatWorkspace(input.userId, {
-      workspaceId,
-      publish: async () => {
-        await publishPrivateWorkspace(input.coreDb, {
-          action: 'bind',
-          userId: input.userId,
-          expectedWorkspaceId: workspaceId,
-          workspaceId,
-          at: new Date().toISOString(),
-        });
-      },
-    });
-  } finally {
-    release();
+    return;
   }
+  const selected = readWorkspaceLifecycle(input.coreDb.sqlite, workspaceId);
+  if (selected?.generation != null) {
+    const [snapshot] = await fetchWorkerWorkspaceMembershipSnapshots(input.coreDb, {
+      mode: 'workspace',
+      workspaceId,
+      memberUserIds: [input.userId],
+    });
+    assertPublishedPersonalWorkspaceOwner(input.coreDb, workspaceId, input.userId, snapshot);
+  }
+  if (!input.store) {
+    throw new OperationError(
+      'workspace_storage_unavailable',
+      'Workspace publisher is unavailable.',
+      503
+    );
+  }
+  await input.store.ensureQuickChatWorkspace(input.userId, {
+    workspaceId,
+    publish: async () => {
+      await publishPrivateWorkspace(input.coreDb, {
+        action: 'bind',
+        userId: input.userId,
+        expectedWorkspaceId: workspaceId,
+        workspaceId,
+        at: new Date().toISOString(),
+      });
+    },
+  });
 }

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import {
   ControlAccessTokenVerificationResultSchema,
   ControlAccessTokenVerificationSchema,
-} from '../storage/access-token-verification-codecs.js';
+} from './access-token.js';
 
 const request = ConsumeOpenKitBootstrapTokenRequestSchema.shape;
 

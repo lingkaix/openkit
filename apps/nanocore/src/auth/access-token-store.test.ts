@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -693,8 +693,8 @@ async function createFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-keyed-token-authority-'));
   const coreDb = createTestCoreDb(dataRoot);
   onTestFinished(async () => {
-    await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
+    await shutdownAllCoreStorageClients();
     rmSync(dataRoot, { recursive: true, force: true });
   });
   const userId = ensureLocalUser(coreDb);

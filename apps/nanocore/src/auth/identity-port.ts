@@ -5,6 +5,18 @@ export { auditAuthenticationFromActor } from './audit-attribution.js';
 export { isCanonicalUserActive, lookupCanonicalUser } from './canonical-user-records.js';
 export type { Actor } from './identity.js';
 export {
+  type CoreAuthorityReadResult,
+  coreStorageTarget,
+  disableCanonicalUserOffMain,
+  isCanonicalUserActiveOffMain,
+  lookupCanonicalUserOffMain,
+  readCoreAuthorityOffMain,
+  readLocalUserIdOffMain,
+  readWorkspaceMembershipOffMain,
+  resolveSessionDeploymentAdminTokenIdOffMain,
+  workspaceIdentityTarget,
+} from './identity-storage.js';
+export {
   hasRegisteredWorkspaceMembershipReader,
   invalidateWorkspaceMembershipSnapshot,
   listWorkspaceDeletionInvitationClosureRows,

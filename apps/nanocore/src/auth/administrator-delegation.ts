@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
-import type { ControlAccessTokenPrincipalRef } from '../storage/access-token-verification-codecs.js';
 import type { CoreDb } from '../storage/db.js';
+import type { ControlAccessTokenPrincipalRef } from './access-token.js';
 import {
   getOpenKitAccessTokenRecord,
   type OpenKitAccessTokenRecord,

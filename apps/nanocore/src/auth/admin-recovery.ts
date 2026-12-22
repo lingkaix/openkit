@@ -13,25 +13,24 @@ import {
 import { dirname, isAbsolute } from 'node:path';
 import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
+import { OperationError } from '../operation-error.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import {
-  AdminRecoveryError,
-  recoveryAuditSummary,
-  recoveryRequired,
-} from '../storage/admin-recovery-codecs.js';
-import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
   isOpenKitAccessTokenSecret,
 } from './access-token.js';
-
-export { AdminRecoveryError } from '../storage/admin-recovery-codecs.js';
-
+import {
+  AdminRecoveryError,
+  recoveryAuditSummary,
+  recoveryRequired,
+} from './admin-recovery-native.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
+import { applyAdminRecoveryOffMain } from './identity-storage.js';
+
+export { AdminRecoveryError } from './admin-recovery-native.js';
 
 const MAX_RECOVERY_LIFETIME_MS = 24 * 60 * 60 * 1_000;
 const MAX_RECOVERY_ENVELOPE_BYTES = 4_096;
@@ -224,32 +223,15 @@ async function runLocked<T>(
     const coreDb = openExistingCoreDbWithIntegrityCheck(dataRoot);
     let result: T;
     try {
-      const native = nativeRecovery ? getControlStoreWorkerClient() : undefined;
-      const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-      const database = `core:${scope.path}`;
       try {
-        if (native) {
-          native.setFileStorageAdmission(dataRoot, configuredFileStorageAdmission(dataRoot));
-          await native.open({
-            database,
-            path: scope.path,
-            dataRoot: coreDb.dataRoot,
-            create: false,
-            productOwner: scope.owner,
-          });
-        }
         result = await command(coreDb);
       } finally {
-        if (native) {
-          await native.close(database).catch(async (error: unknown) => {
-            // A failed close cannot release the root lock with a surviving writer.
-            await native.shutdown();
-            throw error;
-          });
-        }
+        coreDb.sqlite.close();
       }
     } finally {
-      coreDb.sqlite.close();
+      if (nativeRecovery) {
+        await shutdownCoreStorageClient(dataRoot, { drain: true });
+      }
     }
     (options.write ?? ((line) => process.stdout.write(line)))(`${JSON.stringify(result)}\n`);
     return result;
@@ -330,22 +312,28 @@ async function recoverAdminAccess(
   }
 }
 
-/** Commits the pre-published Token and AuditEvent atomically. */
+/** Commits the pre-published Token and AuditEvent atomically off-Main. */
 async function commitRecovery(
   coreDb: CoreDb,
   envelope: AdminRecoveryEnvelope,
   now: Date
 ): Promise<AdminRecoverySummary> {
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-  const auditEventId = await getControlStoreWorkerClient().adminRecovery(`core:${scope.path}`, {
-    requestId: envelope.requestId,
-    tokenId: envelope.tokenId,
-    ownerUserId: envelope.ownerUserId,
-    tokenHash: hashOpenKitAccessTokenSecret(envelope.token),
-    issuedAt: now.toISOString(),
-    expiresAt: envelope.expiresAt,
-  });
-  return recoverySummary(envelope, auditEventId);
+  try {
+    const auditEventId = await applyAdminRecoveryOffMain(coreDb.dataRoot, {
+      requestId: envelope.requestId,
+      tokenId: envelope.tokenId,
+      ownerUserId: envelope.ownerUserId,
+      tokenHash: hashOpenKitAccessTokenSecret(envelope.token),
+      issuedAt: now.toISOString(),
+      expiresAt: envelope.expiresAt,
+    });
+    return recoverySummary(envelope, auditEventId);
+  } catch (error) {
+    if (error instanceof OperationError && error.code === 'recovery_required') {
+      throw recoveryRequired();
+    }
+    throw error;
+  }
 }
 
 /** Rejects any pre-existing durable state before first file publication. */

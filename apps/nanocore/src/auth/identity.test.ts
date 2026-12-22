@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -132,8 +132,8 @@ describe('ensureLocalUser', () => {
         kind: 'local',
       });
     } finally {
-      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
@@ -142,8 +142,8 @@ describe('ensureLocalUser', () => {
 const roots: string[] = [];
 const databases: ReturnType<typeof openCoreDb>[] = [];
 afterEach(async () => {
-  await shutdownControlStoreWorkerClient();
   for (const db of databases.splice(0)) if (db.sqlite.open) db.sqlite.close();
+  await shutdownAllCoreStorageClients();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 /** Opens a fresh owned SQLite fixture with the real migration and identity owners. */
@@ -162,9 +162,9 @@ describe('canonical local User authority', () => {
     const id = await ensureLocalUser(db);
     expect(id).toMatch(/^usr_[0-9a-f-]{14}7[0-9a-f-]{21}$/);
     expect(await ensureLocalUser(db)).toBe(id);
-    await shutdownControlStoreWorkerClient();
     db.sqlite.prepare("UPDATE users SET status = 'disabled' WHERE id = ?").run(id);
     db.sqlite.close();
+    await shutdownAllCoreStorageClients();
     const reopened = openCoreDb(root);
     databases.push(reopened);
     applyMigrations(reopened);
@@ -183,9 +183,9 @@ describe('canonical local User authority', () => {
   it('does not recreate missing local authority after reopen', async () => {
     const { root, db } = fixture();
     await ensureLocalUser(db);
-    await shutdownControlStoreWorkerClient();
     db.sqlite.prepare("DELETE FROM users WHERE kind = 'local'").run();
     db.sqlite.close();
+    await shutdownAllCoreStorageClients();
     const reopened = openCoreDb(root);
     databases.push(reopened);
     applyMigrations(reopened);

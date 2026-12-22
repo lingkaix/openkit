@@ -1,4 +1,4 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readCoreAuthorityOffMain, readWorkspaceMembershipOffMain } from './identity-storage.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
   resolveWorkspaceMembershipSnapshot,
@@ -17,51 +17,71 @@ interface DataRootOwner {
   readonly dataRoot: string;
 }
 
-/** Fetches current generation-pinned membership snapshots and optional Core authority facts off Main via the read worker. */
+/**
+ * Fetches current Core authority facts and generation-pinned Workspace membership snapshots
+ * off-Main through Identity's registered CoreStorageClient read operations (RG-TA-1).
+ */
 async function fetchWorkerWorkspaceAuthority(
   coreDb: DataRootOwner,
   selector: WorkspaceMembershipQuerySelector
 ): Promise<{
   readonly snapshots: WorkspaceMembershipSnapshot[];
-  readonly authority?: WorkspaceAuthorityCoreSnapshot | undefined;
+  readonly authority: WorkspaceAuthorityCoreSnapshot;
 }> {
-  const client = getControlStoreWorkerClient();
   const { mode, actor, ...scope } = selector;
   const { workspaceId, memberUserIds, ...selection } =
     'workspaceId' in scope ? scope : { ...scope, workspaceId: undefined };
+
+  const coreResult = await readCoreAuthorityOffMain(coreDb.dataRoot, {
+    dataRoot: coreDb.dataRoot,
+    mode,
+    ...(workspaceId ? { targetWorkspaceId: workspaceId } : {}),
+    ...(actor ? { actor } : {}),
+  });
+
   const snapshots: WorkspaceMembershipSnapshot[] = [];
-  let authority: WorkspaceAuthorityCoreSnapshot | undefined;
-  let afterWorkspaceId: string | undefined;
   let rowCount = 0;
-  for (let page = 0; page < 128; page += 1) {
-    const snapshotReply = await client.readCoreSnapshotAtRoot(
-      coreDb.dataRoot,
-      'core.workspace-authority-read',
-      {
-        mode,
-        selection: { ...selection, ...(memberUserIds && { memberUserIds: [...memberUserIds] }) },
-        ...(workspaceId && { targetWorkspaceId: workspaceId }),
-        ...(afterWorkspaceId && { afterWorkspaceId }),
-        ...(page === 0 && actor && { actor }),
+
+  for (const entry of coreResult.visibleWorkspaces) {
+    const mergedUserIds = memberUserIds
+      ? [...new Set([...memberUserIds, entry.ownerUserId])]
+      : [entry.ownerUserId];
+    let snapshot: WorkspaceMembershipSnapshot | null = null;
+    try {
+      snapshot = await readWorkspaceMembershipOffMain(coreDb.dataRoot, {
+        dataRoot: coreDb.dataRoot,
+        workspaceId: entry.workspaceId,
+        generation: entry.generation,
+        selection: {
+          ...selection,
+          memberUserIds: mergedUserIds,
+        },
+      });
+    } catch (error) {
+      // Archiving/archived Workspaces may be rejected by worker selection until archived reads are enabled.
+      if (mode === 'workspace' && entry.lifecycleState === 'active') {
+        throw error;
       }
-    );
-    if (snapshotReply.state !== 'value') {
-      throw new Error(`Workspace membership query is unavailable (${snapshotReply.state}).`);
+      continue;
     }
-    const reply = snapshotReply.value;
-    if (page === 0 && reply.authority) authority = reply.authority;
-    for (const snapshot of reply.snapshots) {
+    if (
+      mode === 'workspace' ||
+      snapshot.invitations.length > 0 ||
+      selection.listMembers ||
+      snapshot.members.some((member) => memberUserIds?.includes(member.user_id))
+    ) {
       rowCount += snapshot.members.length + snapshot.invitations.length;
-      if (rowCount > 4096) throw new Error('Workspace membership query exceeds its row limit.');
+      if (rowCount > 4096) {
+        throw new Error('Workspace membership query exceeds its row limit.');
+      }
       snapshots.push(snapshot);
     }
-    if (!reply.nextWorkspaceId) return { snapshots, ...(authority && { authority }) };
-    afterWorkspaceId = reply.nextWorkspaceId;
   }
-  throw new Error('Workspace membership query exceeds its Workspace limit.');
+
+  return { snapshots, authority: coreResult.authority };
 }
 
-/** Fetches current generation-pinned membership snapshots off the Main thread via the Storage Read Worker. */
+/** Fetches current generation-pinned membership snapshots off the Main thread via CoreStorageClient. */
 export async function fetchWorkerWorkspaceMembershipSnapshots(
   coreDb: DataRootOwner,
   selector: WorkspaceMembershipQuerySelector
@@ -100,8 +120,9 @@ export async function withWorkerWorkspaceMembership<T>(
         onMissingSnapshot &&
         workspaceId &&
         !resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation)
-      )
+      ) {
         onMissingSnapshot();
+      }
       return fn();
     },
     selector
