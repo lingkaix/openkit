@@ -235,7 +235,7 @@ import {
   workerProviderBackendSummary,
 } from './provider-credential-binding.js';
 import type { PublicNetworkConfiguration } from './public-network-grants.js';
-import { readFrozenSchedulerInput } from './scheduler-dispatch-frozen-input.js';
+import { readFrozenSchedulerInputOffMain } from './scheduler-dispatch-frozen-input.js';
 import { readFrozenSchedulerInputForTurn } from './scheduler-dispatch-input.js';
 import type {
   CommitPreparedLaunchForTurnInput,
@@ -3633,8 +3633,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         throw new Error('Original Worker admission is unavailable.');
       const members =
         admission.inputRef.inputId === scope.turnId
-          ? readFrozenSchedulerInput(this.coreDb.dataRoot, scope, admission.inputRef)
-          : readFrozenSchedulerInputForTurn(this.coreDb.dataRoot, scope);
+          ? await readFrozenSchedulerInputOffMain(this.coreDb.dataRoot, scope, admission.inputRef)
+          : await readFrozenSchedulerInputForTurn(this.coreDb.dataRoot, scope);
       if (!members) throw new Error('Original Pending delivery is incomplete.');
       carriesOutcomes = members.length > 0;
       if (carriesOutcomes) workerInput = workerOutcomeInput(input, members);

@@ -307,7 +307,7 @@ export async function runSchedulerDispatchLoop(
           if (!authorized) return deny();
           if (entry.backendId !== input.executionBackend.id)
             throw new Error('Queued admission does not name the configured execution backend.');
-          const turnInput = readScheduledAdmissionText(input.coreDb, entry);
+          const turnInput = await readScheduledAdmissionText(input.coreDb, entry);
           const publication =
             turnInput !== null && schedulerEntryPublicationComplete(input, entry, turnInput);
           if (!publication)
@@ -646,7 +646,7 @@ async function dispatchSchedulerAdmission(
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
     if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) throw authorityDenial;
     const freshLaunchId = (input.createLaunchId ?? (() => allocateEntityId('launch')))();
-    const turnInput = readScheduledAdmissionText(input.coreDb, entry);
+    const turnInput = await readScheduledAdmissionText(input.coreDb, entry);
     if (turnInput === null) throw new WorkerInputRecoveryRequiredError();
     const preparation: PrepareLaunchForTurnInput = {
       attemptId: attempt.attemptId,

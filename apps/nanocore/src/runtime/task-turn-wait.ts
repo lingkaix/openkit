@@ -1,18 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isSettledForWaitersTurnStatus, type StopReason, type Turn } from '@openkit/protocol';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { getTurn, getTurnMetadata, watchTurnEvents, workspaceHistory } from './work-history.js';
+import {
+  readWorkspaceTaskSettlementForTurnOffMain,
+  type WorkspaceTaskSettlementSnapshot,
+} from '../storage/workspace-work-inputs-storage-ops.js';
+import { getTurn, watchTurnEvents, workspaceHistory } from './work-history.js';
+
+export type { WorkspaceTaskSettlementSnapshot };
 
 const WORKER_TURN_AWAIT_TIMEOUT_MS = 30 * 60 * 1000;
-
-/** Minimal Workspace Task projection inspected while waiting for terminal Task settlement. */
-export interface WorkspaceTaskSettlementSnapshot {
-  readonly taskId: string;
-  readonly state: 'Completed' | 'Cancelled' | 'Failed' | string;
-  readonly terminalReceiptKey: string | null;
-  readonly terminalReason: string | null;
-  readonly cleanup_unresolved?: boolean | undefined;
-}
 
 /** Source of `dataRoot` accepted by off-Main worker Task wait helpers. */
 export type WorkerTaskWaitRoot = string | { getDataRoot(): string | null | undefined };
@@ -26,8 +23,8 @@ function resolveWaitDataRoot(source: WorkerTaskWaitRoot): string {
 }
 
 /**
- * Waits for the original Task owner (or, when no Task reader is supplied, the Turn's durable
- * terminal state in History) after admission.
+ * Waits for the original Task owner's durable terminal receipt (K5/K6) off-Main after admission.
+ * Never substitutes Turn status when the original Task binding is absent.
  */
 export async function waitForTerminalWorkerTask(
   store: WorkerTaskWaitRoot,
@@ -38,61 +35,33 @@ export async function waitForTerminalWorkerTask(
     turnId: string
   ) => WorkspaceTaskSettlementSnapshot | null | Promise<WorkspaceTaskSettlementSnapshot | null>
 ): Promise<{ stopReason: StopReason; diagnosticsSummary: string | null }> {
+  const reader =
+    readTaskForTurn ??
+    ((wsId: string, tId: string) =>
+      readWorkspaceTaskSettlementForTurnOffMain(resolveWaitDataRoot(store), wsId, tId));
   const deadline = performance.now() + WORKER_TURN_AWAIT_TIMEOUT_MS;
-  if (readTaskForTurn) {
-    for (;;) {
-      const task = await readTaskForTurn(workspaceId, turnId);
-      if (!task) throw new Error('Admitted worker Turn has no original Task binding.');
-      if (task.terminalReceiptKey === `task-terminal:${task.taskId}`) {
-        if (task.state === 'Completed')
-          return { stopReason: 'completed', diagnosticsSummary: null };
-        if (task.state === 'Cancelled')
-          return { stopReason: 'aborted', diagnosticsSummary: task.terminalReason };
-        if (task.state === 'Failed')
-          return {
-            // K6 can also record unresolved cleanup after a length stop.
-            // That receipt must still project as an error.
-            stopReason:
-              !task.cleanup_unresolved && task.terminalReason === 'length' ? 'length' : 'error',
-            diagnosticsSummary: task.cleanup_unresolved
-              ? 'Task cleanup remains unresolved.'
-              : task.terminalReason,
-          };
-      }
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error('The original worker Task has not settled.');
-      // A Task can settle on a Native ACK or restart without publishing another Turn event.
-      await delay(Math.min(250, remaining), undefined, { ref: false });
-    }
-  }
-
-  const dataRoot = resolveWaitDataRoot(store);
-  const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-  const watch = watchTurnEvents(dataRoot, turnId);
-  try {
-    for (;;) {
-      const turn = await getTurnMetadata(scope, turnId);
-      if (turn.status === 'completed') {
-        return { stopReason: 'completed', diagnosticsSummary: null };
-      }
-      if (turn.status === 'cancelled' || turn.status === 'interrupted') {
-        return { stopReason: 'aborted', diagnosticsSummary: turn.error?.message ?? null };
-      }
-      if (turn.status === 'failed') {
+  for (;;) {
+    const task = await reader(workspaceId, turnId);
+    if (!task) throw new Error('Admitted worker Turn has no original Task binding.');
+    if (task.terminalReceiptKey === `task-terminal:${task.taskId}`) {
+      if (task.state === 'Completed') return { stopReason: 'completed', diagnosticsSummary: null };
+      if (task.state === 'Cancelled')
+        return { stopReason: 'aborted', diagnosticsSummary: task.terminalReason };
+      if (task.state === 'Failed')
         return {
-          stopReason: 'error',
-          diagnosticsSummary: turn.error?.message ?? null,
+          // K6 can also record unresolved cleanup after a length stop.
+          // That receipt must still project as an error.
+          stopReason:
+            !task.cleanup_unresolved && task.terminalReason === 'length' ? 'length' : 'error',
+          diagnosticsSummary: task.cleanup_unresolved
+            ? 'Task cleanup remains unresolved.'
+            : task.terminalReason,
         };
-      }
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error('The original worker Task has not settled.');
-      await Promise.race([
-        watch.added(),
-        delay(Math.min(250, remaining), undefined, { ref: false }),
-      ]);
     }
-  } finally {
-    watch.end();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error('The original worker Task has not settled.');
+    // A Task can settle on a Native ACK or restart without publishing another Turn event.
+    await delay(Math.min(250, remaining), undefined, { ref: false });
   }
 }
 

@@ -1614,7 +1614,7 @@ async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'com
     return await joinTaskCheckpointRepair(input, 'classification', () =>
       classifyConversationWorkerCheckpoint(input)
     );
-  const turnInput = readScheduledAdmissionText(input.coreDb, admission);
+  const turnInput = await readScheduledAdmissionText(input.coreDb, admission);
   if (turnInput === null)
     throw directTaskModeRecoveryError('The boot Task admission input requires recovery.');
   const outcomeSource = readAssistantTaskHandoffSource(input.store, input.workspaceDb, {
@@ -1986,7 +1986,7 @@ async function recoverSessionlessTaskAdmission(input: {
     throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.', cause);
   }
   const attempt = attempts[0];
-  const turnInput = readScheduledAdmissionText(input.coreDb, admission);
+  const turnInput = await readScheduledAdmissionText(input.coreDb, admission);
   if (turnInput === null)
     throw directTaskModeRecoveryError('The sessionless Task admission input requires recovery.');
   let workerRequest: ReturnType<typeof StructuredWorkerDelegationRequestSchema.parse>;
