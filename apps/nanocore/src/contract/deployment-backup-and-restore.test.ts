@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { existsSync } from 'node:fs';
-import { appendFile, readdir, stat, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { appendFile, readdir, readFile, unlink } from 'node:fs/promises';
+import { dirname, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -68,14 +68,17 @@ async function filesIn(root: string): Promise<string[]> {
     .map(({ parentPath, name }) => join(parentPath, name));
 }
 
-/** The largest file of a backup, which holds accepted records or content. */
-async function largestFile(root: string): Promise<string> {
-  let largest = { path: '', size: -1 };
+/** The largest database and the largest other file of a backup that hold accepted content. */
+async function contentFiles(root: string): Promise<string[]> {
+  const largest = new Map<boolean, { readonly path: string; readonly size: number }>();
   for (const path of await filesIn(root)) {
-    const { size } = await stat(path);
-    if (size > largest.size) largest = { path, size };
+    const bytes = await readFile(path);
+    const database = bytes.subarray(0, 15).toString() === 'SQLite format 3';
+    if (!database && !content.some(({ marker }) => bytes.includes(marker))) continue;
+    if (bytes.length > (largest.get(database)?.size ?? -1))
+      largest.set(database, { path: relative(root, path), size: bytes.length });
   }
-  return largest.path;
+  return [...largest.values()].map(({ path }) => path);
 }
 
 beforeAll(async () => {
@@ -124,15 +127,19 @@ describe('a backup of the whole deployment', () => {
 
   it.each(['changed', 'missing'])('is refused when one of its files is %s', async (how) => {
     // A-FLT-58, A-STO-31
-    const target = await workCopy();
-    const path = await largestFile(target.backupRoot);
-    await (how === 'changed' ? appendFile(path, 'x') : unlink(path));
-    const { code, output } = await restore(target);
-    expect(code, output).not.toBe(0);
-    expect(await filesIn(target.dataRoot)).toEqual([]);
-    // The refusal does not stand in the way of an intact backup.
-    const retry = await restore({ backupRoot: made.backupRoot, dataRoot: target.dataRoot });
-    expect(retry.code, retry.output).toBe(0);
+    const paths = await contentFiles(made.backupRoot);
+    expect(paths).not.toEqual([]);
+    for (const path of paths) {
+      const target = await workCopy();
+      const file = join(target.backupRoot, path);
+      await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
+      const { code, output } = await restore(target);
+      expect(code, `${path}: ${output}`).not.toBe(0);
+      expect(await filesIn(target.dataRoot)).toEqual([]);
+      // The refusal does not stand in the way of an intact backup.
+      const retry = await restore({ backupRoot: made.backupRoot, dataRoot: target.dataRoot });
+      expect(retry.code, retry.output).toBe(0);
+    }
   });
 
   it('does not touch a deployment that is running', async () => {
