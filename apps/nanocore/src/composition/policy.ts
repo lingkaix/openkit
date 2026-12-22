@@ -1,12 +1,13 @@
-import { compareCodeUnits, PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
-  listServerPermissionDecisionsOffMain,
-  listWorkspacePermissionDecisionsOffMain,
+  readServerPermissionDecisionsPageOffMain,
+  readWorkspacePermissionDecisionsPageOffMain,
 } from '../policy/permission-decisions.js';
 import { createResourcePolicyOperationImplementations } from '../policy/resource-policy-operations.js';
 import { checkResourcePolicyCommandIntentAsync } from '../policy/resource-policy-requests.js';
@@ -25,48 +26,6 @@ const serverPermissionCursorSchema = z.tuple([
   z.string().datetime(),
   PermissionDecisionIdSchema,
 ]);
-
-function comparePermissionDecisionPositions(
-  left: { createdAt: string; decisionId: string },
-  right: { createdAt: string; decisionId: string }
-): number {
-  return (
-    compareCodeUnits(right.createdAt, left.createdAt) ||
-    compareCodeUnits(right.decisionId, left.decisionId)
-  );
-}
-
-function decodeWorkspacePermissionCursor(cursor: string | undefined, workspaceId: string) {
-  if (cursor === undefined) return undefined;
-  try {
-    const bytes = Buffer.from(cursor, 'base64url');
-    const position = workspacePermissionCursorSchema.parse(JSON.parse(bytes.toString('utf8')));
-    if (bytes.toString('base64url') !== cursor || position[1] !== workspaceId) {
-      throw new Error('Invalid permission decision continuation.');
-    }
-    return { createdAt: position[2], decisionId: position[3] };
-  } catch (cause) {
-    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400, {
-      cause,
-    });
-  }
-}
-
-function decodeServerPermissionCursor(cursor: string | undefined) {
-  if (cursor === undefined) return undefined;
-  try {
-    const bytes = Buffer.from(cursor, 'base64url');
-    const position = serverPermissionCursorSchema.parse(JSON.parse(bytes.toString('utf8')));
-    if (bytes.toString('base64url') !== cursor) {
-      throw new Error('Invalid permission decision continuation.');
-    }
-    return { createdAt: position[1], decisionId: position[2] };
-  } catch (cause) {
-    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400, {
-      cause,
-    });
-  }
-}
 
 function policyReadFailure(error: unknown): never {
   if (error instanceof OperationError) throw error;
@@ -121,35 +80,37 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
       'permission.workspace-list': async (input, context) => {
         try {
           const workspaceId = input.workspaceId;
-          const position = decodeWorkspacePermissionCursor(input.cursor, workspaceId);
-          const remaining = (
-            await listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, context.caller)
-          )
-            .map((decision) => ({
-              ...decision,
-              ownerScope: 'workspace' as const,
-              workspaceId,
-            }))
-            .sort(comparePermissionDecisionPositions)
-            .filter(
-              (decision) => !position || comparePermissionDecisionPositions(decision, position) > 0
-            );
-          const permissionDecisions =
-            input.limit === undefined ? remaining : remaining.slice(0, input.limit);
+          const position = decodeContinuation(
+            input.cursor,
+            workspacePermissionCursorSchema,
+            ([, scope]) => scope === workspaceId
+          );
+          const { decisions, more } = await readWorkspacePermissionDecisionsPageOffMain(
+            dataRoot,
+            workspaceId,
+            context.caller,
+            {
+              ...(position ? { after: { createdAt: position[2], decisionId: position[3] } } : {}),
+              ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            }
+          );
+          const permissionDecisions = decisions.map((decision) => ({
+            ...decision,
+            ownerScope: 'workspace' as const,
+            workspaceId,
+          }));
           const last = permissionDecisions.at(-1);
           return {
             workspaceId,
             permissionDecisions,
             nextCursor:
-              last && permissionDecisions.length < remaining.length
-                ? Buffer.from(
-                    JSON.stringify([
-                      'permission.workspace-list',
-                      workspaceId,
-                      last.createdAt,
-                      last.decisionId,
-                    ])
-                  ).toString('base64url')
+              last && more
+                ? encodeContinuation([
+                    'permission.workspace-list',
+                    workspaceId,
+                    last.createdAt,
+                    last.decisionId,
+                  ])
                 : null,
           };
         } catch (error) {
@@ -158,27 +119,26 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
       },
       'permission.server-list': async (input, context) => {
         try {
-          const position = decodeServerPermissionCursor(input.cursor);
-          const remaining = (await listServerPermissionDecisionsOffMain(dataRoot, context.caller))
-            .map((decision) => ({
-              ...decision,
-              ownerScope: 'server' as const,
-              workspaceId: null,
-            }))
-            .sort(comparePermissionDecisionPositions)
-            .filter(
-              (decision) => !position || comparePermissionDecisionPositions(decision, position) > 0
-            );
-          const permissionDecisions =
-            input.limit === undefined ? remaining : remaining.slice(0, input.limit);
+          const position = decodeContinuation(input.cursor, serverPermissionCursorSchema);
+          const { decisions, more } = await readServerPermissionDecisionsPageOffMain(
+            dataRoot,
+            context.caller,
+            {
+              ...(position ? { after: { createdAt: position[1], decisionId: position[2] } } : {}),
+              ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            }
+          );
+          const permissionDecisions = decisions.map((decision) => ({
+            ...decision,
+            ownerScope: 'server' as const,
+            workspaceId: null,
+          }));
           const last = permissionDecisions.at(-1);
           return {
             permissionDecisions,
             nextCursor:
-              last && permissionDecisions.length < remaining.length
-                ? Buffer.from(
-                    JSON.stringify(['permission.server-list', last.createdAt, last.decisionId])
-                  ).toString('base64url')
+              last && more
+                ? encodeContinuation(['permission.server-list', last.createdAt, last.decisionId])
                 : null,
           };
         } catch (error) {

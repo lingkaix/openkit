@@ -20,8 +20,11 @@ import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-ta
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
+  type PermissionDecisionPage,
   type PreparedControlPermissionDecision,
   readPolicyStatementUseCountOffMain,
+  readServerPermissionDecisionsPageOffMain,
+  readWorkspacePermissionDecisionsPageOffMain,
   recordBootPolicySelfCheckDecisionsInTx,
   recordBootPolicySelfCheckOffMain,
   recordPermissionDecisionOffMain,
@@ -33,8 +36,11 @@ import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-rec
 export {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
+  type PermissionDecisionPage,
   type PreparedControlPermissionDecision,
   readPolicyStatementUseCountOffMain,
+  readServerPermissionDecisionsPageOffMain,
+  readWorkspacePermissionDecisionsPageOffMain,
   recordBootPolicySelfCheckDecisionsInTx,
   recordProductPermissionDecisionInTx,
   type StoredPermissionDecisionRecord,

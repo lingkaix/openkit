@@ -20,6 +20,7 @@ import {
   requireAdministratorOperation,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
+import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import {
   type RuntimeConfigFileService,
@@ -342,6 +343,21 @@ export async function preparePolicyConfiguration(input: {
     }
   }
   // Restrictions may precede discovery. Their exact-name uncertainty belongs to the confirmed candidate, not a grant.
+  const readMcpTools =
+    input.readMcpToolNames ??
+    (async (workspaceId: string, serverId: string) => {
+      try {
+        const snapshot = (await readMcpToolSchemaSnapshotOffMain(input.coreDb.dataRoot, {
+          kind: 'current',
+          workspaceId,
+          catalogEntryId: serverId,
+          pinnedSchemaSnapshotId: null,
+        })) as { readonly tools?: readonly { readonly name: string }[] } | null;
+        return snapshot?.tools;
+      } catch {
+        return undefined;
+      }
+    });
   const warnings: PolicyConfigurationWarning[] = [];
   const changedToolConditions = new Set([...prepared.diff.added, ...prepared.diff.changed]);
   for (const statement of prepared.document.statements) {
@@ -360,7 +376,7 @@ export async function preparePolicyConfiguration(input: {
           ? OPENKIT_WORK_TOOLS
           : resource.serverId === OPENKIT_GENERATIVE_MCP_ID
             ? OPENKIT_GENERATIVE_TOOLS
-            : await input.readMcpToolNames?.(resource.workspaceId, resource.serverId);
+            : await readMcpTools(resource.workspaceId, resource.serverId);
       if (!tools?.some((tool) => tool.name === resource.toolName)) {
         if (statement.effect !== 'prohibit' && statement.effect !== 'require_approval')
           throw new RuntimeConfigFileServiceError(

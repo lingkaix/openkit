@@ -1,6 +1,7 @@
 import { createAgentsModule } from './agents.js';
 import { createAssistantModule } from './assistant.js';
 import { createChannelsModule } from './channels.js';
+import { createConfigModule } from './config.js';
 import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
@@ -44,6 +45,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     execution,
     createLightAppsModule(services),
     createChannelsModule(services),
+    createConfigModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
     createConversationsModule(

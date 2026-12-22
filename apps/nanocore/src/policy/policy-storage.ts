@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   ActorRefSchema,
+  ArtifactIdSchema,
+  AuditAuthenticationSchema,
   allocateEntityId,
   isEntityId,
   PermissionDecisionIdSchema,
@@ -8,12 +10,17 @@ import {
   PolicyDecisionV1Schema,
   PolicyInvocationV1Schema,
   PolicyStatementReferenceV1Schema,
+  PolicyWriteOutcomeV1Schema,
+  RequestIdSchema,
   TimestampSchema,
+  UserIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { readThreadRow } from '../runtime/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -23,10 +30,13 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
+  storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
 import {
+  assertActorIsCaller,
   authorizeServerCaller,
   authorizeWorkspaceCaller,
+  mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
@@ -211,6 +221,208 @@ type PermissionDecisionListInput = {
 
 /** Projected immutable permission decision row returned from off-Main reads. */
 export type StoredPermissionDecisionRecord = ReturnType<typeof readPermissionDecisionRowV1>;
+
+const PERMISSION_PAGE_STEP = 200;
+
+/** One page of permission decisions, newest first, filtered to caller-visible Threads. */
+export interface PermissionDecisionPage {
+  readonly decisions: readonly StoredPermissionDecisionRecord[];
+  readonly more: boolean;
+}
+
+const PermissionDecisionPageInputSchema = z
+  .object({
+    ownerScope: z.enum(['server', 'workspace']),
+    dbKey: z.string().min(1),
+    workspaceId: WorkspaceIdSchema.nullable(),
+    caller: z.unknown(),
+    after: z
+      .strictObject({
+        createdAt: z.string().min(1),
+        decisionId: PermissionDecisionIdSchema,
+      })
+      .optional(),
+    limit: z.number().int().positive().optional(),
+  })
+  .strict();
+
+type PermissionDecisionPageInput = Omit<
+  z.output<typeof PermissionDecisionPageInputSchema>,
+  'caller'
+> & {
+  readonly caller: StorageCaller;
+};
+
+const ConfigApplyScopeSchema = z.strictObject({
+  actorId: UserIdSchema,
+  workspaceId: WorkspaceIdSchema,
+});
+
+const ConfigApplySenderSchema = z.strictObject({
+  actor: ActorRefSchema,
+  authentication: AuditAuthenticationSchema.optional(),
+});
+
+const ConfigApplyCheckInputSchema = z.strictObject({
+  caller: z.unknown(),
+  requestId: RequestIdSchema,
+  scope: ConfigApplyScopeSchema,
+  inputHash: z.string().min(1),
+});
+
+type ConfigApplyCheckInput = Omit<z.output<typeof ConfigApplyCheckInputSchema>, 'caller'> & {
+  readonly caller: StorageCaller;
+};
+
+const ConfigApplyCheckResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('miss') }),
+  z.strictObject({ status: z.literal('hit'), outcomeArtifactId: ArtifactIdSchema }),
+]);
+
+export type ConfigApplyCheckResult = z.output<typeof ConfigApplyCheckResultSchema>;
+
+const ConfigApplyStartInputSchema = z.strictObject({
+  caller: z.unknown(),
+  sender: ConfigApplySenderSchema,
+  requestId: RequestIdSchema,
+  scope: ConfigApplyScopeSchema,
+  inputHash: z.string().min(1),
+  resource: z.string().min(1),
+  summary: z.string().min(1),
+});
+
+type ConfigApplyStartInput = Omit<z.output<typeof ConfigApplyStartInputSchema>, 'caller'> & {
+  readonly caller: StorageCaller;
+};
+
+const ConfigApplyFinishInputSchema = z.strictObject({
+  caller: z.unknown(),
+  sender: ConfigApplySenderSchema,
+  requestId: RequestIdSchema,
+  scope: ConfigApplyScopeSchema,
+  semanticInput: z.record(z.string(), z.unknown()),
+  outcomeArtifactId: ArtifactIdSchema,
+  action: z.enum(['policy.write', 'administration.configuration.apply']),
+  resource: z.string().min(1),
+  outcome: z.enum(['succeeded', 'failed', 'unknown']),
+  summary: z.string().min(1),
+  permissionDecisionId: PermissionDecisionIdSchema.nullable().optional(),
+  policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
+});
+
+type ConfigApplyFinishInput = Omit<z.output<typeof ConfigApplyFinishInputSchema>, 'caller'> & {
+  readonly caller: StorageCaller;
+};
+
+const ConfigApplyFinishResultSchema = z.strictObject({
+  outcomeArtifactId: ArtifactIdSchema,
+});
+
+function readPermissionDecisionThreadId(decision: StoredPermissionDecisionRecord): string | null {
+  const fromContext = optionalStringField(decision.contextSummary, 'threadId');
+  if (fromContext) return fromContext;
+  if (decision.contextSummary && typeof decision.contextSummary === 'object') {
+    const nested = optionalStringField(
+      (decision.contextSummary as Record<string, unknown>).process,
+      'threadId'
+    );
+    if (nested) return nested;
+  }
+  if (decision.subjectSummary && typeof decision.subjectSummary === 'object') {
+    const nested = optionalStringField(
+      (decision.subjectSummary as Record<string, unknown>).process,
+      'threadId'
+    );
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function readPermissionDecisionPageInTx(
+  tx: StorageReadTx,
+  payload: PermissionDecisionPageInput
+): PermissionDecisionPage {
+  const { ownerScope, workspaceId, caller, limit = Number.POSITIVE_INFINITY } = payload;
+  const decisions: StoredPermissionDecisionRecord[] = [];
+  const visibleThreads = new Map<string, boolean>();
+  const mayReadThread = (threadId: string): boolean => {
+    let answer = visibleThreads.get(threadId);
+    if (answer === undefined) {
+      const row = workspaceId
+        ? readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)
+        : null;
+      answer = row !== null && mayReadThreadRecord(row.thread, caller);
+      visibleThreads.set(threadId, answer);
+    }
+    return answer;
+  };
+  let after = payload.after;
+  for (;;) {
+    const baseConditions =
+      ownerScope === 'workspace' ? ['owner_scope = ?', 'workspace_id = ?'] : ['owner_scope = ?'];
+    const baseParams: unknown[] =
+      ownerScope === 'workspace' ? ['workspace', workspaceId] : ['server'];
+    const conditions = [
+      ...baseConditions,
+      ...(after ? ['(created_at, decision_id) < (?, ?)'] : []),
+    ];
+    const rows = tx.all<PermissionDecisionRow>(
+      `SELECT ${PERMISSION_DECISION_COLUMNS}
+       FROM permission_decisions
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY created_at DESC, decision_id DESC
+       LIMIT ${PERMISSION_PAGE_STEP}`,
+      ...baseParams,
+      ...(after ? [after.createdAt, after.decisionId] : [])
+    );
+    for (const row of rows) {
+      const decision = readPermissionDecisionRowV1(row);
+      if (ownerScope === 'workspace') {
+        const threadId = readPermissionDecisionThreadId(decision);
+        if (threadId && !mayReadThread(threadId)) continue;
+      }
+      if (decisions.length === limit) return { decisions, more: true };
+      decisions.push(decision);
+    }
+    const last = rows.at(-1);
+    if (!last || rows.length < PERMISSION_PAGE_STEP) return { decisions, more: false };
+    after = { createdAt: last.created_at, decisionId: last.decision_id };
+  }
+}
+
+function hasConfigApplyStartAudit(
+  tx: StorageReadTx,
+  requestId: string,
+  scope: z.output<typeof ConfigApplyScopeSchema>
+): boolean {
+  return (
+    tx.get<{ readonly present: number }>(
+      `SELECT 1 AS present FROM audit_events
+       WHERE request_id = ? AND action = 'administration.configuration.apply.start' AND actor_json = ?
+       LIMIT 1`,
+      requestId,
+      JSON.stringify({ kind: 'user', id: scope.actorId })
+    ) !== undefined
+  );
+}
+
+function hasConfigApplyFinishAudit(
+  tx: StorageReadTx,
+  requestId: string,
+  action: 'policy.write' | 'administration.configuration.apply',
+  scope: z.output<typeof ConfigApplyScopeSchema>
+): boolean {
+  return (
+    tx.get<{ readonly present: number }>(
+      `SELECT 1 AS present FROM audit_events
+       WHERE request_id = ? AND action = ? AND actor_json = ?
+       LIMIT 1`,
+      requestId,
+      action,
+      JSON.stringify({ kind: 'user', id: scope.actorId })
+    ) !== undefined
+  );
+}
 
 function optionalStringField(value: unknown, field: string): string | null {
   if (!value || typeof value !== 'object') return null;
@@ -813,6 +1025,265 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       return listServerPermissionDecisionsInTx(ctx.tx, payload.filter);
     },
   },
+
+  permissionDecisionPage: {
+    kind: 'read',
+    op: 'policy.permission-decision.page',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): PermissionDecisionPageInput => {
+      const parsed = PermissionDecisionPageInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'permission-page-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      if (parsed.data.ownerScope === 'workspace' && !parsed.data.workspaceId) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Policy',
+          check: 'permission-page-workspace',
+          stage: 'validate',
+        });
+      }
+      return {
+        ...parsed.data,
+        caller: parseStorageCaller(parsed.data.caller),
+      };
+    },
+    bindSubject: (payload: PermissionDecisionPageInput) => payload.dbKey,
+    authorize: (ctx: StorageReadContext, payload: PermissionDecisionPageInput) =>
+      payload.ownerScope === 'workspace'
+        ? authorizeWorkspaceCaller(ctx, payload.workspaceId!, payload.caller)
+        : authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => value as PermissionDecisionPage,
+    handler: (
+      ctx: StorageReadContext,
+      payload: PermissionDecisionPageInput
+    ): PermissionDecisionPage => readPermissionDecisionPageInTx(ctx.tx, payload),
+  },
+
+  configApplyCheck: {
+    kind: 'read',
+    op: 'policy.config-apply.check',
+    families: ['core'],
+    validateInput: (payload: unknown): ConfigApplyCheckInput => {
+      const parsed = ConfigApplyCheckInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'config-apply-check-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return { ...parsed.data, caller: parseStorageCaller(parsed.data.caller) };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ConfigApplyCheckInput) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => ConfigApplyCheckResultSchema.parse(value),
+    handler: (ctx: StorageReadContext, payload: ConfigApplyCheckInput): ConfigApplyCheckResult => {
+      const requestKey = storageIdempotencyKey(
+        'administration.configuration.apply',
+        payload.requestId,
+        payload.scope
+      );
+      const existing = ctx.tx.get<{
+        readonly inputHash: string;
+        readonly responseId: string;
+        readonly expiresAt: string | null;
+      }>(
+        `SELECT input_hash AS inputHash, response_id AS responseId, expires_at AS expiresAt
+         FROM idempotency_requests
+         WHERE request_key = ?`,
+        requestKey
+      );
+      if (
+        existing &&
+        (existing.expiresAt === null || Date.parse(existing.expiresAt) > Date.now())
+      ) {
+        if (existing.inputHash !== payload.inputHash) {
+          throw new StorageOperationRefusalError('idempotency_key_conflict', {
+            owner: 'Policy',
+            check: 'config-apply-receipt-hash',
+            stage: 'replay',
+          });
+        }
+        return { status: 'hit', outcomeArtifactId: existing.responseId };
+      }
+      if (hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Policy',
+          check: 'config-apply-interrupted',
+          stage: 'load',
+        });
+      }
+      return { status: 'miss' };
+    },
+  },
+
+  configApplyStart: {
+    kind: 'write',
+    op: 'policy.config-apply.start',
+    families: ['core'],
+    validateInput: (payload: unknown): ConfigApplyStartInput => {
+      const parsed = ConfigApplyStartInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'config-apply-start-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      const caller = parseStorageCaller(parsed.data.caller);
+      assertActorIsCaller(parsed.data.sender.actor, caller);
+      return { ...parsed.data, caller };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ConfigApplyStartInput) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: ConfigApplyStartInput): null => {
+      const requestKey = storageIdempotencyKey(
+        'administration.configuration.apply',
+        payload.requestId,
+        payload.scope
+      );
+      const existing = ctx.tx.get<{
+        readonly inputHash: string;
+        readonly expiresAt: string | null;
+      }>(
+        `SELECT input_hash AS inputHash, expires_at AS expiresAt
+         FROM idempotency_requests
+         WHERE request_key = ?`,
+        requestKey
+      );
+      if (
+        existing &&
+        (existing.expiresAt === null || Date.parse(existing.expiresAt) > Date.now())
+      ) {
+        throw new StorageOperationRefusalError(
+          existing.inputHash !== payload.inputHash ? 'idempotency_key_conflict' : 'conflict',
+          { owner: 'Policy', check: 'config-apply-start-receipt', stage: 'load' }
+        );
+      }
+      if (hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Policy',
+          check: 'config-apply-start-prior',
+          stage: 'load',
+        });
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          actor: payload.sender.actor,
+          ...(payload.sender.authentication
+            ? { authentication: payload.sender.authentication }
+            : {}),
+          requestId: payload.requestId,
+          action: 'administration.configuration.apply.start',
+          category: 'system',
+          resource: payload.resource,
+          outcome: 'succeeded',
+          summary: payload.summary,
+          now: new Date(ctx.now),
+        })
+      );
+      return null;
+    },
+  },
+
+  configApplyFinish: {
+    kind: 'write',
+    op: 'policy.config-apply.finish',
+    families: ['core'],
+    validateInput: (payload: unknown): ConfigApplyFinishInput => {
+      const parsed = ConfigApplyFinishInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'config-apply-finish-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      const caller = parseStorageCaller(parsed.data.caller);
+      assertActorIsCaller(parsed.data.sender.actor, caller);
+      return { ...parsed.data, caller };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => ConfigApplyFinishResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.configuration.apply',
+      keyFromInput: (payload: ConfigApplyFinishInput) => ({
+        requestId: payload.requestId,
+        scope: payload.scope,
+        semanticInput: payload.semanticInput,
+        responseKind: 'artifact',
+        responseId: payload.outcomeArtifactId,
+      }),
+      authorizeReplay: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
+        authorizeServerCaller(payload.caller),
+      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: ConfigApplyFinishInput) => {
+        if (hasConfigApplyFinishAudit(tx, payload.requestId, payload.action, payload.scope)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Policy',
+            check: 'config-apply-finish-prior',
+            stage: 'load',
+          });
+        }
+      },
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
+        payload.outcomeArtifactId,
+      key: (result: z.output<typeof ConfigApplyFinishResultSchema>) => result.outcomeArtifactId,
+      project: (tx: StorageReadTx, payload: ConfigApplyFinishInput, { receipt }) => {
+        if (!hasConfigApplyFinishAudit(tx, payload.requestId, payload.action, payload.scope)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Policy',
+            check: 'config-apply-finish-project',
+            stage: 'project',
+          });
+        }
+        return { outcomeArtifactId: receipt?.responseId ?? payload.outcomeArtifactId };
+      },
+    },
+    handler: (ctx: StorageWriteContext, payload: ConfigApplyFinishInput) => {
+      if (!hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Policy',
+          check: 'config-apply-finish-missing-start',
+          stage: 'apply',
+        });
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          actor: payload.sender.actor,
+          ...(payload.sender.authentication
+            ? { authentication: payload.sender.authentication }
+            : {}),
+          requestId: payload.requestId,
+          ...(payload.permissionDecisionId
+            ? { permissionDecisionId: payload.permissionDecisionId }
+            : {}),
+          ...(payload.policyWriteOutcome ? { policyWriteOutcome: payload.policyWriteOutcome } : {}),
+          action: payload.action,
+          category: 'system',
+          resource: payload.resource,
+          outcome: payload.outcome,
+          summary: payload.summary,
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
 });
 
 const ops = policyStorageOperations.ops;
@@ -891,4 +1362,115 @@ export async function listWorkspacePermissionDecisionsOffMain(
     workspaceId,
     caller,
   });
+}
+
+/** Reads one newest-first page of server permission decisions off-Main. */
+export async function readServerPermissionDecisionsPageOffMain(
+  dataRoot: string,
+  caller: StorageCaller,
+  options: {
+    readonly after?: { readonly createdAt: string; readonly decisionId: string } | undefined;
+    readonly limit?: number | undefined;
+  } = {}
+): Promise<PermissionDecisionPage> {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), ops.permissionDecisionPage, {
+    ownerScope: 'server',
+    dbKey: 'core',
+    workspaceId: null,
+    caller,
+    ...(options.after ? { after: options.after } : {}),
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+  });
+}
+
+/** Reads one newest-first page of workspace permission decisions off-Main, omitting hidden Threads. */
+export async function readWorkspacePermissionDecisionsPageOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  options: {
+    readonly after?: { readonly createdAt: string; readonly decisionId: string } | undefined;
+    readonly limit?: number | undefined;
+  } = {}
+): Promise<PermissionDecisionPage> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, ops.permissionDecisionPage, {
+    ownerScope: 'workspace',
+    dbKey: target.dbKey,
+    workspaceId,
+    caller,
+    ...(options.after ? { after: options.after } : {}),
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+  });
+}
+
+/** Checks for a live configuration-apply receipt or interrupted start audit on Core off-Main. */
+export async function checkConfigApplyReceiptOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly requestId: string;
+    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
+    readonly semanticInput: Record<string, unknown>;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<ConfigApplyCheckResult> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.configApplyCheck,
+    {
+      caller: input.caller,
+      requestId: input.requestId,
+      scope: input.scope,
+      inputHash: sha256CanonicalJson(input.semanticInput),
+    },
+    { signal: input.signal }
+  );
+}
+
+/** Records the start fence audit for a configuration apply before mutating authored files. */
+export async function recordConfigApplyStartOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: z.output<typeof ConfigApplySenderSchema>;
+    readonly requestId: string;
+    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
+    readonly semanticInput: Record<string, unknown>;
+    readonly resource: string;
+    readonly summary: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    ops.configApplyStart,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      requestId: input.requestId,
+      scope: input.scope,
+      inputHash: sha256CanonicalJson(input.semanticInput),
+      resource: input.resource,
+      summary: input.summary,
+    },
+    { signal: input.signal }
+  );
+}
+
+/** Records the completion audit and command receipt for a configuration apply atomically on Core. */
+export async function finishConfigApplyOffMain(
+  dataRoot: string,
+  input: Omit<ConfigApplyFinishInput, 'caller'> & {
+    readonly caller: StorageCaller;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly replayed: boolean; readonly value: { readonly outcomeArtifactId: string } }> {
+  const { signal, ...payload } = input;
+  return getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    ops.configApplyFinish,
+    payload,
+    { signal }
+  );
 }

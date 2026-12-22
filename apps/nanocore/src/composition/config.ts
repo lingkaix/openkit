@@ -1,0 +1,100 @@
+import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import type { Actor } from '../auth/identity.js';
+import { authorizedWorkspaceSet } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
+import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
+import { workspaceAuthority } from '../operation-admission.js';
+import { publicOperationActor } from '../operation-contract.js';
+import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
+import type { CoreModule, CoreServices } from './core-module.js';
+
+/** Configuration: runtime file administration, safe reload, and confirmed configuration apply. */
+export function createConfigModule(services: CoreServices): CoreModule {
+  const { admission, dataRoot, runtimeConfig, vault } = services;
+  const filesForActor = (actor: Actor) => {
+    const workspaceIds = authorizedWorkspaceSet({ dataRoot }, actor, {
+      mutating: false,
+      policyOperation: 'workspace.read',
+    });
+    const authentication = auditAuthenticationFromActor(actor);
+    return new RuntimeConfigFileService({
+      actor: { kind: 'user', id: actor.userId },
+      dataRoot,
+      userId: actor.userId,
+      workspaceIds: [...workspaceIds],
+      runtimeConfigManager: runtimeConfig,
+      readRuntimeConfigStatus: () => runtimeConfig.status(),
+      revokeProviderSecret: (secretRef) =>
+        revokeVaultProviderCredential(
+          { coreDb: { dataRoot }, vaultBackend: () => vault.backend() },
+          secretRef
+        ),
+      onCredentialBindingChange: async (change) => {
+        await recordWorkspaceAuditEvent(dataRoot, {
+          workspaceId: change.workspaceId,
+          category: 'system',
+          action: 'workspace.credential-binding.update',
+          actor: { kind: 'user', id: actor.userId },
+          ...(authentication ? { authentication } : {}),
+          agentId: change.agentId,
+          vaultGrantId: change.nextGrantId,
+          resource: `workspace-credential-binding:${change.agentId}:${change.requirementId}`,
+          outcome: 'succeeded',
+          severity: 'info',
+          summary: `Preferred credential binding ${change.requirementId} changed from ${change.previousGrantId ?? 'none'} to ${change.nextGrantId ?? 'none'}; Kernel authorization allowed.`,
+        });
+      },
+      onDataSourceAuthorityChange: async (change) => {
+        await recordWorkspaceAuditEvent(dataRoot, {
+          workspaceId: change.workspaceId,
+          category: 'system',
+          action: 'data_source_catalog.authority.update',
+          actor: { kind: 'user', id: actor.userId },
+          ...(authentication ? { authentication } : {}),
+          resource: `data-source-catalog:${change.sourceId}`,
+          outcome: 'succeeded',
+          severity: 'info',
+          summary: `Workspace data source catalog authority changed for ${change.sourceId}: ${change.fields.join(', ')}.${change.nextPublicCommit ? ` Public commit: ${change.nextPublicCommit}.` : ''}`,
+        });
+      },
+    });
+  };
+  const runtimeOps = createRuntimeConfigOperationImplementations({
+    filesForActor,
+    manager: runtimeConfig,
+  });
+  const withAllWorkspaces = <I, O>(
+    op: (
+      input: I,
+      context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]
+    ) => O | Promise<O>
+  ) => {
+    return (input: I, context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]) =>
+      withWorkerWorkspaceMembership(
+        { dataRoot },
+        { ...workspaceAuthority(admission, publicOperationActor(context)), mode: 'all' },
+        () => op(input, context)
+      );
+  };
+
+  return {
+    owner: 'Config',
+    operations: {
+      'administration.configuration-apply': (request, context) =>
+        applyAdministrationConfiguration(services, request, context),
+      'runtime.agent-environment-read': runtimeOps['runtime.agent-environment-read'],
+      'runtime.agent-environment-update': runtimeOps['runtime.agent-environment-update'],
+      'runtime.reload': runtimeOps['runtime.reload'],
+      'runtime.schemas': withAllWorkspaces(runtimeOps['runtime.schemas']),
+      'runtime.file-list': withAllWorkspaces(runtimeOps['runtime.file-list']),
+      'runtime.file-read': withAllWorkspaces(runtimeOps['runtime.file-read']),
+      'runtime.file-create': withAllWorkspaces(runtimeOps['runtime.file-create']),
+      'runtime.file-update': withAllWorkspaces(runtimeOps['runtime.file-update']),
+      'runtime.file-delete': withAllWorkspaces(runtimeOps['runtime.file-delete']),
+      'runtime.validate': withAllWorkspaces(runtimeOps['runtime.validate']),
+    },
+  };
+}
