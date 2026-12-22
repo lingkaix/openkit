@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
-import { digestOpenKitTree } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
 import { allocateEntityId } from '@openkit/protocol';
 import { recordServerAuditEvent } from '../audit-events.js';
@@ -14,7 +12,11 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { loadResourceCatalog, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
+import { mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
+import {
+  readResourceCatalogOffMain,
+  verifyWorkspacePluginPackageDigestOffMain,
+} from '../catalog/supply-storage.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -25,7 +27,7 @@ import {
   type WorkerMcpGatewayServerInput,
 } from '../runtime/worker-mcp-gateway.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { isActiveWorkspaceGeneration, resolveDataRootPath } from '../storage/fs-layout.js';
+import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
@@ -117,7 +119,12 @@ export async function previewMcpDiscovery(
             throw new OperationError('not_found', 'MCP preview Workspace is unavailable.', 404);
           }
         }
-        const catalog = loadResourceCatalog(dataRoot, scope);
+        const catalog = await readResourceCatalogOffMain(
+          dataRoot,
+          scope,
+          context.caller,
+          context.signal
+        );
         const entry = catalog.mcp.entries.find((candidate) => candidate.id === input.mcpId);
         const version = catalog.mcp.versions.find(
           (candidate) =>
@@ -277,22 +284,17 @@ export async function previewMcpDiscovery(
       if (!workspaceId || !plugin) {
         throw new OperationError('not_found', 'MCP preview package is unavailable.', 404);
       }
-      const packageRoot = resolveDataRootPath(
-        dataRoot,
-        'workspaces',
+      const digestState = await verifyWorkspacePluginPackageDigestOffMain(dataRoot, {
+        caller: context.caller,
         workspaceId,
-        'catalog',
-        'plugin-snapshots',
-        plugin.entryId,
-        plugin.digest.slice('sha256:'.length)
-      );
-      if (!existsSync(packageRoot)) {
+        entryId: plugin.entryId,
+        packageRootDigest: source.version.packageRootDigest,
+        signal: context.signal,
+      });
+      if (digestState === 'missing') {
         throw new OperationError('not_found', 'MCP preview package is unavailable.', 404);
       }
-      if (
-        digestOpenKitTree(packageRoot, { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 }).digest !==
-        source.version.packageRootDigest
-      ) {
+      if (digestState === 'mismatch') {
         throw new OperationError(
           'mcp_preview_unavailable',
           'MCP preview package integrity is unavailable.',

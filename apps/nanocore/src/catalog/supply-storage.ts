@@ -6,12 +6,19 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
   CatalogProducerSchema,
+  digestOpenKitTree,
+  type McpBindingRecord,
   type ResourceCatalogDocument,
   ResourceCatalogIdSchema,
   ResourceDigestSchema,
   type SkillEntryRecord,
   type SkillVersionRecord,
 } from '@openkit/config-schema';
+import {
+  type ConnectorConnection,
+  ConnectorConnectionSchema,
+  type ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
 import {
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
@@ -60,11 +67,12 @@ import {
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
+  authorizeServerCaller,
   authorizeWorkspaceCaller,
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -74,6 +82,7 @@ import {
   CatalogNotFoundError,
   CatalogRetentionError,
   type CatalogTreeFile,
+  connectorCatalog,
   createMcpConfig,
   decideWorkspaceSkillCandidate,
   importWorkspacePlugin,
@@ -91,6 +100,7 @@ import {
   inspectWorkspaceSkillPin,
   inspectWorkspaceSkillPurge,
   inspectWorkspaceSkillRemove,
+  loadResourceCatalog,
   loadWorkspaceResourceCatalog,
   McpBindingValidationError,
   materializeCatalogTree,
@@ -103,6 +113,7 @@ import {
   removeWorkspaceSkill,
   selectMcpVersion,
   selectWorkspaceSkillDefault,
+  setSharedMcpDisabled,
   setWorkspaceSkillPin,
   skillIdFromDisplayName,
   submitWorkspaceSkillCandidate,
@@ -1374,7 +1385,118 @@ function inspectSupplyAdmission(
   }
 }
 
-/** Registered off-Main Workspace storage operations owned by Supply. */
+type ConnectorPublishAction =
+  | { readonly kind: 'stage'; readonly declaration: unknown }
+  | {
+      readonly kind: 'select';
+      readonly versionDigest: string;
+      readonly connection: ConnectorConnection;
+      readonly authorized: boolean;
+    }
+  | { readonly kind: 'disable' | 'remove' };
+
+interface ServerCatalogReadPayload {
+  readonly caller: StorageCaller;
+}
+
+interface VerifyPluginPackageDigestPayload {
+  readonly caller: StorageCaller;
+  readonly workspaceId: string;
+  readonly entryId: string;
+  readonly packageRootDigest: string;
+}
+
+interface WorkspaceConnectorPublishPayload {
+  readonly caller: StorageCaller;
+  readonly workspaceId: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly action: ConnectorPublishAction;
+}
+
+interface ServerConnectorPublishPayload {
+  readonly caller: StorageCaller;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly action: ConnectorPublishAction;
+}
+
+type ServerMcpMutation =
+  | {
+      readonly kind: 'create';
+      readonly id?: string | undefined;
+      readonly displayName: string;
+      readonly declaration: unknown;
+      readonly allowedTools?: readonly string[] | undefined;
+      readonly expectedRevision: number;
+    }
+  | {
+      readonly kind: 'stage';
+      readonly mcpId: string;
+      readonly displayName: string;
+      readonly declaration: unknown;
+      readonly allowedTools?: readonly string[] | undefined;
+      readonly expectedRevision: number;
+    }
+  | {
+      readonly kind: 'select-version';
+      readonly mcpId: string;
+      readonly digest: string;
+      readonly expectedRevision: number;
+      readonly expectedCurrentDigest?: string | null | undefined;
+    }
+  | {
+      readonly kind: 'update-binding';
+      readonly mcpId: string;
+      readonly expectedRevision: number;
+      readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
+        readonly packageDataKey?: string;
+      };
+    }
+  | {
+      readonly kind: 'remove';
+      readonly mcpId: string;
+      readonly expectedRevision: number;
+    };
+
+interface ServerMcpPublishPayload {
+  readonly caller: StorageCaller;
+  readonly mutation: ServerMcpMutation;
+}
+
+type ServerMcpPublishResult =
+  | {
+      readonly kind: 'entry';
+      readonly entry: ReturnType<typeof mcpEntries>[number];
+      readonly revision: number;
+      readonly versionDigest: string;
+    }
+  | {
+      readonly kind: 'revision';
+      readonly revision: number;
+    };
+
+interface SharedMcpSetDisabledPayload {
+  readonly caller: StorageCaller;
+  readonly workspaceId: string;
+  readonly mcpId: string;
+  readonly expectedRevision: number;
+  readonly disabled: boolean;
+}
+
+const ConnectorPublishActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('stage'), declaration: z.unknown() }),
+  z.strictObject({
+    kind: z.literal('select'),
+    versionDigest: ResourceDigestSchema,
+    connection: ConnectorConnectionSchema,
+    authorized: z.boolean(),
+  }),
+  z.strictObject({ kind: z.literal('disable') }),
+  z.strictObject({ kind: z.literal('remove') }),
+]);
+
+/** Registered off-Main Workspace and Server catalog storage operations owned by Supply. */
 export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
   catalogRead: {
     kind: 'read',
@@ -3444,9 +3566,540 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       }
     },
   },
+
+  serverCatalogRead: {
+    kind: 'read',
+    op: 'supply.server-catalog.read',
+    families: ['core'],
+    validateInput: (value: unknown): ServerCatalogReadPayload => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Supply',
+          check: 'server-catalog-read-input',
+          stage: 'validate',
+        });
+      }
+      const raw = value as Record<string, unknown>;
+      return { caller: parseStorageCaller(raw.caller) };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ServerCatalogReadPayload) => ({
+      allowed: true as const,
+      grant: payload.caller,
+    }),
+    validateOutput: (value: unknown) => CatalogDocumentResultSchema.parse(value),
+    handler: (ctx: StorageReadContext) =>
+      runSupplyCatalog('server-catalog-read', () =>
+        loadResourceCatalog(requireDataRoot(ctx), { kind: 'server' })
+      ),
+  },
+
+  verifyPluginPackageDigest: {
+    kind: 'read',
+    op: 'supply.plugin-package.verify-digest',
+    families: ['workspace'],
+    validateInput: (value: unknown): VerifyPluginPackageDigestPayload => {
+      const parsed = z
+        .strictObject({
+          caller: z.unknown(),
+          workspaceId: WorkspaceIdSchema,
+          entryId: ResourceCatalogIdSchema,
+          packageRootDigest: ResourceDigestSchema,
+        })
+        .safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'verify-plugin-package-digest-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return {
+        caller: parseStorageCaller(parsed.data.caller),
+        workspaceId: parsed.data.workspaceId,
+        entryId: parsed.data.entryId,
+        packageRootDigest: parsed.data.packageRootDigest,
+      };
+    },
+    bindSubject: (payload: VerifyPluginPackageDigestPayload) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: VerifyPluginPackageDigestPayload) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown): 'ok' | 'missing' | 'mismatch' =>
+      z.enum(['ok', 'missing', 'mismatch']).parse(value),
+    handler: (
+      ctx: StorageReadContext,
+      payload: VerifyPluginPackageDigestPayload
+    ): 'ok' | 'missing' | 'mismatch' => {
+      const packageRoot = resolveDataRootPath(
+        requireDataRoot(ctx),
+        'workspaces',
+        payload.workspaceId,
+        'catalog',
+        'plugin-snapshots',
+        payload.entryId,
+        payload.packageRootDigest.slice('sha256:'.length)
+      );
+      if (!existsSync(packageRoot)) return 'missing';
+      const digest = digestOpenKitTree(packageRoot, {
+        maxBytes: 64 * 1024 * 1024,
+        maxEntries: 4096,
+      }).digest;
+      return digest === payload.packageRootDigest ? 'ok' : 'mismatch';
+    },
+  },
+
+  workspaceConnectorPublish: {
+    kind: 'write',
+    op: 'supply.workspace-connector.publish',
+    families: ['workspace'],
+    validateInput: (value: unknown): WorkspaceConnectorPublishPayload => {
+      const parsed = z
+        .strictObject({
+          caller: z.unknown(),
+          workspaceId: WorkspaceIdSchema,
+          entryId: ResourceCatalogIdSchema,
+          expectedRevision: z.number().int().nonnegative(),
+          action: ConnectorPublishActionSchema,
+        })
+        .safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'workspace-connector-publish-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return {
+        caller: parseStorageCaller(parsed.data.caller),
+        workspaceId: parsed.data.workspaceId,
+        entryId: parsed.data.entryId,
+        expectedRevision: parsed.data.expectedRevision,
+        action: parsed.data.action,
+      };
+    },
+    bindSubject: (payload: WorkspaceConnectorPublishPayload) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorPublishPayload) => {
+      const serverDecision = authorizeServerCaller(payload.caller);
+      if (!serverDecision.allowed) return serverDecision;
+      return authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller);
+    },
+    validateOutput: (value: unknown): { readonly revision: number } =>
+      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
+    answer: {
+      requested: (_ctx, payload: WorkspaceConnectorPublishPayload) => payload.entryId,
+      key: (_result, payload: WorkspaceConnectorPublishPayload) => payload.entryId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: WorkspaceConnectorPublishPayload
+    ): { readonly revision: number } =>
+      runSupplyCatalog('workspace-connector-publish', () => {
+        const base = {
+          dataRoot: requireDataRoot(ctx),
+          owner: { kind: 'workspace' as const, workspaceId: payload.workspaceId },
+          entryId: payload.entryId,
+          expectedRevision: payload.expectedRevision,
+        };
+        const result = connectorCatalog.publishConnector(
+          payload.action.kind === 'select'
+            ? {
+                ...base,
+                kind: 'select',
+                versionDigest: payload.action.versionDigest,
+                connection: payload.action.connection,
+                authorize: () => payload.action.kind === 'select' && payload.action.authorized,
+              }
+            : { ...base, ...payload.action }
+        );
+        return { revision: result.revision };
+      }),
+  },
+
+  serverConnectorPublish: {
+    kind: 'write',
+    op: 'supply.server-connector.publish',
+    families: ['core'],
+    validateInput: (value: unknown): ServerConnectorPublishPayload => {
+      const parsed = z
+        .strictObject({
+          caller: z.unknown(),
+          entryId: ResourceCatalogIdSchema,
+          expectedRevision: z.number().int().nonnegative(),
+          action: ConnectorPublishActionSchema,
+        })
+        .safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'server-connector-publish-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return {
+        caller: parseStorageCaller(parsed.data.caller),
+        entryId: parsed.data.entryId,
+        expectedRevision: parsed.data.expectedRevision,
+        action: parsed.data.action,
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ServerConnectorPublishPayload) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown): { readonly revision: number } =>
+      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
+    answer: {
+      requested: (_ctx, payload: ServerConnectorPublishPayload) => payload.entryId,
+      key: (_result, payload: ServerConnectorPublishPayload) => payload.entryId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: ServerConnectorPublishPayload
+    ): { readonly revision: number } =>
+      runSupplyCatalog('server-connector-publish', () => {
+        const base = {
+          dataRoot: requireDataRoot(ctx),
+          owner: { kind: 'server' as const },
+          entryId: payload.entryId,
+          expectedRevision: payload.expectedRevision,
+        };
+        const result = connectorCatalog.publishConnector(
+          payload.action.kind === 'select'
+            ? {
+                ...base,
+                kind: 'select',
+                versionDigest: payload.action.versionDigest,
+                connection: payload.action.connection,
+                authorize: () => payload.action.kind === 'select' && payload.action.authorized,
+              }
+            : { ...base, ...payload.action }
+        );
+        return { revision: result.revision };
+      }),
+  },
+
+  serverMcpPublish: {
+    kind: 'write',
+    op: 'supply.server-mcp.publish',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpPublishPayload => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Supply',
+          check: 'server-mcp-publish-input',
+          stage: 'validate',
+        });
+      }
+      const raw = value as { caller?: unknown; mutation?: ServerMcpMutation };
+      if (!raw.mutation || typeof raw.mutation !== 'object') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Supply',
+          check: 'server-mcp-publish-mutation',
+          stage: 'validate',
+        });
+      }
+      return {
+        caller: parseStorageCaller(raw.caller),
+        mutation: raw.mutation,
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: ServerMcpPublishPayload) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown): ServerMcpPublishResult => value as ServerMcpPublishResult,
+    answer: {
+      requested: (_ctx, payload: ServerMcpPublishPayload) =>
+        payload.mutation.kind === 'create'
+          ? (payload.mutation.id ?? null)
+          : (payload.mutation.mcpId ?? null),
+      key: (result: ServerMcpPublishResult, payload: ServerMcpPublishPayload) =>
+        result.kind === 'entry'
+          ? result.entry.id
+          : payload.mutation.kind === 'create'
+            ? (payload.mutation.id ?? null)
+            : (payload.mutation.mcpId ?? null),
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpPublishPayload): ServerMcpPublishResult =>
+      runSupplyCatalog(`server-mcp-${payload.mutation.kind}`, () => {
+        const dataRoot = requireDataRoot(ctx);
+        const owner = { kind: 'server' as const };
+        const { mutation } = payload;
+        if (mutation.kind === 'create' || mutation.kind === 'stage') {
+          const isStage = mutation.kind === 'stage';
+          if (
+            isStage &&
+            !loadResourceCatalog(dataRoot, owner).mcp.entries.some(
+              (item) => item.id === mutation.mcpId
+            )
+          ) {
+            throw new CatalogNotFoundError('Server MCP entry not found.');
+          }
+          const result = createMcpConfig({
+            ...(mutation.allowedTools !== undefined ? { allowedTools: mutation.allowedTools } : {}),
+            declaration: mutation.declaration,
+            displayName: mutation.displayName,
+            expectedRevision: mutation.expectedRevision,
+            ...(mutation.kind === 'create' && mutation.id !== undefined ? { id: mutation.id } : {}),
+            dataRoot,
+            owner,
+            createdAt: ctx.now,
+            selectCurrent: !isStage,
+            ...(mutation.kind === 'stage' ? { id: mutation.mcpId } : {}),
+          });
+          const entry = mcpEntries(result.catalog).find(
+            (item) => item.id === result.version.entryId
+          );
+          if (!entry) throw new CatalogNotFoundError('Server MCP entry not found.');
+          return {
+            kind: 'entry',
+            entry,
+            revision: result.catalog.revision,
+            versionDigest: result.version.digest,
+          };
+        }
+        if (mutation.kind === 'select-version') {
+          const result = selectMcpVersion({
+            dataRoot,
+            owner,
+            entryId: mutation.mcpId,
+            digest: mutation.digest,
+            expectedRevision: mutation.expectedRevision,
+            ...(mutation.expectedCurrentDigest !== undefined
+              ? { expectedCurrentDigest: mutation.expectedCurrentDigest }
+              : {}),
+          });
+          return { kind: 'revision', revision: result.revision };
+        }
+        if (mutation.kind === 'update-binding') {
+          const result = updateMcpBinding({
+            dataRoot,
+            owner,
+            entryId: mutation.mcpId,
+            expectedRevision: mutation.expectedRevision,
+            binding: mutation.binding,
+          });
+          return { kind: 'revision', revision: result.revision };
+        }
+        const result = removeMcpEntry({
+          dataRoot,
+          owner,
+          mcpId: mutation.mcpId,
+          expectedRevision: mutation.expectedRevision,
+        });
+        return { kind: 'revision', revision: result.revision };
+      }),
+  },
+
+  sharedMcpSetDisabled: {
+    kind: 'write',
+    op: 'supply.shared-mcp.set-disabled',
+    families: ['workspace'],
+    validateInput: (value: unknown): SharedMcpSetDisabledPayload => {
+      const parsed = z
+        .strictObject({
+          caller: z.unknown(),
+          workspaceId: WorkspaceIdSchema,
+          mcpId: ResourceCatalogIdSchema,
+          expectedRevision: z.number().int().nonnegative(),
+          disabled: z.boolean(),
+        })
+        .safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'shared-mcp-set-disabled-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return {
+        caller: parseStorageCaller(parsed.data.caller),
+        workspaceId: parsed.data.workspaceId,
+        mcpId: parsed.data.mcpId,
+        expectedRevision: parsed.data.expectedRevision,
+        disabled: parsed.data.disabled,
+      };
+    },
+    bindSubject: (payload: SharedMcpSetDisabledPayload) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown): { readonly revision: number } =>
+      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
+    answer: {
+      requested: (_ctx, payload: SharedMcpSetDisabledPayload) => payload.mcpId,
+      key: (_result, payload: SharedMcpSetDisabledPayload) => payload.mcpId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: SharedMcpSetDisabledPayload
+    ): { readonly revision: number } =>
+      runSupplyCatalog('shared-mcp-set-disabled', () => {
+        const result = setSharedMcpDisabled({
+          dataRoot: requireDataRoot(ctx),
+          workspaceId: payload.workspaceId,
+          mcpId: payload.mcpId,
+          expectedRevision: payload.expectedRevision,
+          disabled: payload.disabled,
+        });
+        return { revision: result.revision };
+      }),
+  },
 });
 
 const ops = supplyStorageOperations.ops;
+
+/** Reads the Server resource catalog off Main through the shared storage worker. */
+export async function readServerCatalogOffMain(
+  dataRoot: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<ResourceCatalogDocument> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.serverCatalogRead,
+    { caller },
+    { signal }
+  );
+}
+
+/** Reads either the Server or Workspace resource catalog off Main through the shared storage worker. */
+export async function readResourceCatalogOffMain(
+  dataRoot: string,
+  owner: ResourceCatalogOwner,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<ResourceCatalogDocument> {
+  return owner.kind === 'server'
+    ? readServerCatalogOffMain(dataRoot, caller, signal)
+    : readWorkspaceCatalogOffMain(dataRoot, owner.workspaceId, caller, signal);
+}
+
+/** Verifies one Workspace plugin snapshot directory digest off Main through the shared storage worker. */
+export async function verifyWorkspacePluginPackageDigestOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly entryId: string;
+    readonly packageRootDigest: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<'ok' | 'missing' | 'mismatch'> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'read',
+    signal: input.signal,
+  });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    ops.verifyPluginPackageDigest,
+    {
+      caller: input.caller,
+      workspaceId: input.workspaceId,
+      entryId: input.entryId,
+      packageRootDigest: input.packageRootDigest,
+    },
+    { signal: input.signal }
+  );
+}
+
+/** Publishes one Connector catalog mutation off Main through the shared storage worker. */
+export async function publishConnectorOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly owner: ResourceCatalogOwner;
+    readonly entryId: string;
+    readonly expectedRevision: number;
+    readonly action: ConnectorPublishAction;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly revision: number }> {
+  if (input.owner.kind === 'server') {
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      ops.serverConnectorPublish,
+      {
+        caller: input.caller,
+        entryId: input.entryId,
+        expectedRevision: input.expectedRevision,
+        action: input.action,
+      },
+      { signal: input.signal }
+    );
+    return value;
+  }
+  const target = await workspaceTarget(dataRoot, input.owner.workspaceId, {
+    access: 'write',
+    signal: input.signal,
+  });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    ops.workspaceConnectorPublish,
+    {
+      caller: input.caller,
+      workspaceId: input.owner.workspaceId,
+      entryId: input.entryId,
+      expectedRevision: input.expectedRevision,
+      action: input.action,
+    },
+    { signal: input.signal }
+  );
+  return value;
+}
+
+/** Publishes one Server MCP catalog mutation off Main through the shared storage worker. */
+export async function publishServerMcpOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly mutation: ServerMcpMutation;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<ServerMcpPublishResult> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    ops.serverMcpPublish,
+    {
+      caller: input.caller,
+      mutation: input.mutation,
+    },
+    { signal: input.signal }
+  );
+  return value;
+}
+
+/** Updates one Workspace's disabled Server-shared MCP override off Main through the shared storage worker. */
+export async function setSharedMcpDisabledOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly mcpId: string;
+    readonly expectedRevision: number;
+    readonly disabled: boolean;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly revision: number }> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'write',
+    signal: input.signal,
+  });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    ops.sharedMcpSetDisabled,
+    {
+      caller: input.caller,
+      workspaceId: input.workspaceId,
+      mcpId: input.mcpId,
+      expectedRevision: input.expectedRevision,
+      disabled: input.disabled,
+    },
+    { signal: input.signal }
+  );
+  return value;
+}
 
 /** Reads the Workspace resource catalog off Main through the shared storage worker. */
 export async function readWorkspaceCatalogOffMain(

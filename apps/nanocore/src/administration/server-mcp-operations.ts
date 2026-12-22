@@ -34,15 +34,18 @@ import {
   CatalogIntegrityError,
   CatalogNotFoundError,
   connectorCatalog,
-  createMcpConfig,
   loadResourceCatalog,
   McpBindingValidationError,
   mcpEntries,
-  removeMcpEntry,
-  selectMcpVersion,
-  setSharedMcpDisabled,
-  updateMcpBinding,
 } from '../catalog/resource-catalog.js';
+import {
+  publishConnectorOffMain,
+  publishServerMcpOffMain,
+  readResourceCatalogOffMain,
+  readServerCatalogOffMain,
+  readWorkspaceCatalogOffMain,
+  setSharedMcpDisabledOffMain,
+} from '../catalog/supply-storage.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -124,7 +127,8 @@ export function createServerMcpOperationImplementations(
     return dataRoot;
   };
   const owner = (): AuthorityDataRoot => ({ dataRoot: root() });
-  const server = () => loadResourceCatalog(root(), { kind: 'server' });
+  const readServerCatalog = (context: AdmittedOperationContext) =>
+    readServerCatalogOffMain(root(), context.caller, context.signal);
 
   async function canSelectServerConnector(selection: ConnectorSelection): Promise<boolean> {
     const vault = dependencies.vaultUnlockState?.backend();
@@ -195,13 +199,6 @@ export function createServerMcpOperationImplementations(
     };
   };
 
-  const entry = (id: string) => {
-    const catalog = server();
-    const value = mcpEntries(catalog).find((item) => item.id === id);
-    if (!value) throw new CatalogNotFoundError('Server MCP entry not found.');
-    return value;
-  };
-
   const backend = () => {
     const value = dependencies.vaultUnlockState?.backend();
     if (!value || value.health().state !== 'available') {
@@ -243,24 +240,40 @@ export function createServerMcpOperationImplementations(
     const subject = connector ? 'Connector' : 'Server MCP';
     const requestId = input.requestId ?? randomUUID();
 
-    const checkAuthority = () => {
-      if (connector || !workspaceId) {
-        requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
-      }
-      if (
-        workspaceId &&
-        !authorizeWorkspace(authorityOwner, actor, workspaceId, {
-          mutating: true,
-          policyOperation: 'workspace.configure',
-        })
-      ) {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          WORKSPACE_ACCESS_DENIED.message,
-          WORKSPACE_ACCESS_DENIED.status
-        );
-      }
-    };
+    const checkAuthority = () =>
+      withWorkerWorkspaceMembership(
+        authorityOwner,
+        workspaceId
+          ? {
+              mode: 'workspace',
+              workspaceId,
+              memberUserIds: [actor.userId],
+              actor: authorityActorFromActor(actor),
+            }
+          : {
+              mode: 'none',
+              memberUserIds: [actor.userId],
+              actor: authorityActorFromActor(actor),
+            },
+        () => {
+          if (connector || !workspaceId) {
+            requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
+          }
+          if (
+            workspaceId &&
+            !authorizeWorkspace(authorityOwner, actor, workspaceId, {
+              mutating: true,
+              policyOperation: 'workspace.configure',
+            })
+          ) {
+            throw new OperationError(
+              WORKSPACE_ACCESS_DENIED.code,
+              WORKSPACE_ACCESS_DENIED.message,
+              WORKSPACE_ACCESS_DENIED.status
+            );
+          }
+        }
+      );
 
     const scope = {
       actorId: actor.userId,
@@ -269,7 +282,7 @@ export function createServerMcpOperationImplementations(
     const marker = `mcp-command:${commandInputHash({ name, scope, requestId })}`;
 
     try {
-      checkAuthority();
+      await checkAuthority();
       if (input.requestId) {
         const audits = await listServerAuditEvents(dataRoot, CORE_CALLER);
         if (audits.some((event) => event.resource === marker)) {
@@ -292,7 +305,7 @@ export function createServerMcpOperationImplementations(
         summary: `${subject} command started; inspect the current resource if no receipt is available.`,
       });
       await context.recheckAdmission?.();
-      checkAuthority();
+      await checkAuthority();
 
       const result = await execute();
 
@@ -306,7 +319,7 @@ export function createServerMcpOperationImplementations(
         outcome: 'succeeded',
         summary: `${subject} command completed.`,
       });
-      checkAuthority();
+      await checkAuthority();
       return result;
     } catch (error) {
       if (error instanceof DeploymentAdminRequiredError) {
@@ -331,26 +344,35 @@ export function createServerMcpOperationImplementations(
       stage ? 'administration.server-mcp-stage-version' : 'administration.server-mcp-create',
       'catalog_mcp',
       async () => {
-        if (stage && !server().mcp.entries.some((item) => item.id === input.mcpId)) {
-          throw new CatalogNotFoundError('Server MCP entry not found.');
-        }
-        const result = createMcpConfig({
-          allowedTools: input.allowedTools,
-          declaration: input.declaration,
-          displayName: input.displayName,
-          expectedRevision: input.expectedRevision,
-          ...(input.id ? { id: input.id } : {}),
-          dataRoot: root(),
-          owner: { kind: 'server' },
-          createdAt: new Date().toISOString(),
-          selectCurrent: !stage,
-          ...(stage ? { id: input.mcpId! } : {}),
+        const published = await publishServerMcpOffMain(root(), {
+          caller: context.caller,
+          signal: context.signal,
+          mutation: stage
+            ? {
+                kind: 'stage',
+                mcpId: input.mcpId!,
+                ...(input.allowedTools !== undefined ? { allowedTools: input.allowedTools } : {}),
+                declaration: input.declaration,
+                displayName: input.displayName,
+                expectedRevision: input.expectedRevision,
+              }
+            : {
+                kind: 'create',
+                ...(input.allowedTools !== undefined ? { allowedTools: input.allowedTools } : {}),
+                declaration: input.declaration,
+                displayName: input.displayName,
+                expectedRevision: input.expectedRevision,
+                ...(input.id !== undefined ? { id: input.id } : {}),
+              },
         });
-        await dependencies.closeServerMcpSessions?.(undefined, result.version.entryId);
+        if (published.kind !== 'entry') {
+          throw new OperationError('not_found', 'Server MCP entry not found.', 404);
+        }
+        await dependencies.closeServerMcpSessions?.(undefined, published.entry.id);
         return {
-          entry: entry(result.version.entryId),
-          revision: result.catalog.revision,
-          versionDigest: result.version.digest,
+          entry: published.entry,
+          revision: published.revision,
+          versionDigest: published.versionDigest,
         };
       },
       (result) => result.entry.id
@@ -409,9 +431,12 @@ export function createServerMcpOperationImplementations(
   }
 
   async function inspect(input: Target, context: AdmittedOperationContext) {
-    const catalog = loadResourceCatalog(
-      await checkConnector(input, context, false),
-      input.catalogScope
+    const dataRoot = await checkConnector(input, context, false);
+    const catalog = await readResourceCatalogOffMain(
+      dataRoot,
+      input.catalogScope,
+      context.caller,
+      context.signal
     );
     const found = catalog.connectors?.entries.find((item) => item.id === input.entryId);
     if (!found) throw new OperationError('not_found', 'Connector not found.', 404);
@@ -430,25 +455,34 @@ export function createServerMcpOperationImplementations(
     const { catalogScope: catalogOwner, entryId, expectedRevision } = input;
     const dataRoot = await checkConnector(input, context, true);
     const workspaceId = catalogOwner.kind === 'workspace' ? catalogOwner.workspaceId : undefined;
-    let preAuthorizedSelection: boolean | undefined;
-    if ('connection' in input && catalogOwner.kind === 'server') {
-      const catalog = loadResourceCatalog(dataRoot, catalogOwner);
+
+    const evaluateSelectionAuthorization = async (): Promise<boolean> => {
+      if (!('connection' in input)) return false;
+      const catalog = await readResourceCatalogOffMain(
+        dataRoot,
+        catalogOwner,
+        context.caller,
+        context.signal
+      );
       const version = catalog.connectors?.versions.find(
         (v) => v.entryId === entryId && v.digest === input.versionDigest
       );
-      if (version) {
-        const candidateSelection: ConnectorSelection = {
-          owner: catalogOwner,
-          entryId,
-          version,
-          connection: input.connection,
-        };
-        const custom = dependencies.authorizeConnectorSelection;
-        preAuthorizedSelection =
-          (!custom || custom(candidateSelection, context) === true) &&
-          (await canSelectServerConnector(candidateSelection));
+      if (!version) return false;
+      const candidateSelection: ConnectorSelection = {
+        owner: catalogOwner,
+        entryId,
+        version,
+        connection: input.connection,
+      };
+      const custom = dependencies.authorizeConnectorSelection;
+      if (catalogOwner.kind === 'workspace') {
+        return custom?.(candidateSelection, context) === true;
       }
-    }
+      return (
+        (!custom || custom(candidateSelection, context) === true) &&
+        (await canSelectServerConnector(candidateSelection))
+      );
+    };
 
     return runAuditedCommand(
       input,
@@ -457,29 +491,27 @@ export function createServerMcpOperationImplementations(
       'catalog_connector',
       async () => {
         await checkConnector(input, context, true);
-        const base = { dataRoot, owner: catalogOwner, entryId, expectedRevision };
-        const result = connectorCatalog.publishConnector(
-          'declaration' in input
-            ? { ...base, kind: 'stage', declaration: input.declaration }
-            : 'connection' in input
-              ? {
-                  ...base,
-                  kind: 'select',
-                  connection: input.connection,
-                  versionDigest: input.versionDigest,
-                  authorize: (selection) => {
-                    const authorize = dependencies.authorizeConnectorSelection;
-                    if (catalogOwner.kind === 'workspace') {
-                      return authorize?.(selection, context) === true;
-                    }
-                    return preAuthorizedSelection === true;
+        const authorized = 'connection' in input ? await evaluateSelectionAuthorization() : false;
+        const result = await publishConnectorOffMain(dataRoot, {
+          caller: context.caller,
+          owner: catalogOwner,
+          entryId,
+          expectedRevision,
+          signal: context.signal,
+          action:
+            'declaration' in input
+              ? { kind: 'stage', declaration: input.declaration }
+              : 'connection' in input
+                ? {
+                    kind: 'select',
+                    connection: input.connection,
+                    versionDigest: input.versionDigest,
+                    authorized,
+                  }
+                : {
+                    kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
                   },
-                }
-              : {
-                  ...base,
-                  kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
-                }
-        );
+        });
         return { revision: result.revision };
       },
       () => entryId,
@@ -512,12 +544,15 @@ export function createServerMcpOperationImplementations(
 
     'administration.mcp-discovery-preview': (input, context) =>
       previewMcpDiscovery(dependencies, input, context),
-    'administration.server-mcp-list': () => ({
-      entries: mcpEntries(server()),
-      revision: server().revision,
-    }),
-    'administration.server-mcp-read': (input) => {
-      const catalog = server();
+    'administration.server-mcp-list': async (_input, context) => {
+      const catalog = await readServerCatalog(context);
+      return {
+        entries: mcpEntries(catalog),
+        revision: catalog.revision,
+      };
+    },
+    'administration.server-mcp-read': async (input, context) => {
+      const catalog = await readServerCatalog(context);
       const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
       if (!selected) throw new OperationError('not_found', 'Server MCP entry not found.', 404);
       const binding = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
@@ -545,11 +580,15 @@ export function createServerMcpOperationImplementations(
         'administration.server-mcp-select-version',
         'catalog_mcp',
         async () => {
-          const result = selectMcpVersion({
-            ...input,
-            dataRoot: root(),
-            owner: { kind: 'server' },
-            entryId: input.mcpId,
+          const result = await publishServerMcpOffMain(root(), {
+            caller: context.caller,
+            signal: context.signal,
+            mutation: {
+              kind: 'select-version',
+              mcpId: input.mcpId,
+              digest: input.digest,
+              expectedRevision: input.expectedRevision,
+            },
           });
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };
@@ -563,7 +602,7 @@ export function createServerMcpOperationImplementations(
         'administration.server-mcp-update-binding',
         'catalog_mcp',
         async () => {
-          const catalog = server();
+          const catalog = await readServerCatalog(context);
           const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
           if (selected?.availability !== 'available') {
             throw new CatalogNotFoundError('Server MCP entry not found.');
@@ -585,22 +624,25 @@ export function createServerMcpOperationImplementations(
               );
             }
           }
-          const result = updateMcpBinding({
-            dataRoot: root(),
-            owner: { kind: 'server' },
-            entryId: input.mcpId,
-            expectedRevision: input.expectedRevision,
-            binding: {
-              allowedTools: input.allowedTools,
-              credentialBindings: credentials,
-              enabled: input.enabled,
-              revision: input.bindingRevision,
-              pinnedSchemaSnapshotId:
-                input.pinnedSchemaSnapshotId !== undefined
-                  ? input.pinnedSchemaSnapshotId
-                  : (previous?.pinnedSchemaSnapshotId ?? null),
-              schemaPolicy: input.schemaPolicy,
-              timeoutMs: input.timeoutMs,
+          const result = await publishServerMcpOffMain(root(), {
+            caller: context.caller,
+            signal: context.signal,
+            mutation: {
+              kind: 'update-binding',
+              mcpId: input.mcpId,
+              expectedRevision: input.expectedRevision,
+              binding: {
+                allowedTools: input.allowedTools,
+                credentialBindings: credentials,
+                enabled: input.enabled,
+                revision: input.bindingRevision,
+                pinnedSchemaSnapshotId:
+                  input.pinnedSchemaSnapshotId !== undefined
+                    ? input.pinnedSchemaSnapshotId
+                    : (previous?.pinnedSchemaSnapshotId ?? null),
+                schemaPolicy: input.schemaPolicy,
+                timeoutMs: input.timeoutMs,
+              },
             },
           });
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
@@ -615,20 +657,28 @@ export function createServerMcpOperationImplementations(
         'administration.server-mcp-remove',
         'catalog_mcp',
         async () => {
-          const result = removeMcpEntry({ ...input, dataRoot: root(), owner: { kind: 'server' } });
+          const result = await publishServerMcpOffMain(root(), {
+            caller: context.caller,
+            signal: context.signal,
+            mutation: {
+              kind: 'remove',
+              mcpId: input.mcpId,
+              expectedRevision: input.expectedRevision,
+            },
+          });
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };
         },
         () => input.mcpId
       ),
-    'catalog.shared-mcp-list': (input) => {
-      const local = loadResourceCatalog(root(), {
-        kind: 'workspace',
-        workspaceId: input.workspaceId,
-      });
+    'catalog.shared-mcp-list': async (input, context) => {
+      const [local, serverCatalog] = await Promise.all([
+        readWorkspaceCatalogOffMain(root(), input.workspaceId, context.caller, context.signal),
+        readServerCatalog(context),
+      ]);
       return {
         revision: local.revision,
-        items: mcpEntries(server()).map((item) => ({
+        items: mcpEntries(serverCatalog).map((item) => ({
           ...item,
           disabled: local.mcp.disabledServerIds.includes(item.id),
           shadowed: local.mcp.entries.some((candidate) => candidate.id === item.id),
@@ -642,7 +692,14 @@ export function createServerMcpOperationImplementations(
         'catalog.shared-mcp-set-disabled',
         'catalog_mcp',
         async () => {
-          const result = setSharedMcpDisabled({ ...input, dataRoot: root() });
+          const result = await setSharedMcpDisabledOffMain(root(), {
+            caller: context.caller,
+            workspaceId: input.workspaceId,
+            mcpId: input.mcpId,
+            expectedRevision: input.expectedRevision,
+            disabled: input.disabled,
+            signal: context.signal,
+          });
           await dependencies.closeServerMcpSessions?.(input.workspaceId, input.mcpId);
           return { revision: result.revision };
         },
@@ -722,7 +779,15 @@ export const actionDiscovery = {
 
 /** Never publish backend messages, which can contain material or credential-bearing endpoints. */
 function fail(error: unknown): never {
-  if (error instanceof OperationError) throw error;
+  if (error instanceof OperationError) {
+    if (error.code === 'catalog_not_found') {
+      throw new OperationError('not_found', 'Server MCP entry not found.', 404, { cause: error });
+    }
+    if (error.code === 'catalog_forbidden') {
+      throw new OperationError('forbidden', 'Server MCP operation denied.', 403, { cause: error });
+    }
+    throw error;
+  }
   if (error instanceof CatalogConflictError) {
     throw new OperationError('conflict', 'Catalog revision conflict.', 409, { cause: error });
   }

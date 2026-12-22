@@ -21,11 +21,9 @@ import {
   permitsEntry,
   type WorkspaceAuthority,
 } from './auth/operation-authorizer.js';
+import { listLoadedWorkspaceMembershipSnapshots } from './auth/workspace-membership-context.js';
 import {
-  listLoadedWorkspaceMembershipSnapshots,
-  type WorkspaceAuthorityActorInput,
-} from './auth/workspace-membership-context.js';
-import {
+  authorityActorFromActor,
   type WorkspaceMembershipQuerySelector,
   withWorkerWorkspaceMembership,
 } from './auth/workspace-membership-worker-read.js';
@@ -308,19 +306,6 @@ function requireCredential(
   throw definition.scope.kind === 'server' ? administratorRequired() : denied();
 }
 
-/** The presented credential, as the authority read needs it. */
-function authorityActor(actor: Actor): WorkspaceAuthorityActorInput {
-  return {
-    kind: actor.kind,
-    userId: actor.userId,
-    ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
-    ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
-    ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
-    ...(actor.tokenWorkspaceIds ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] } : {}),
-    ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
-  };
-}
-
 /** Selects the human authors of the loaded Policy: a statement counts only while its author is current. */
 function authorFacts(
   owner: OperationAdmissionOwner,
@@ -349,7 +334,7 @@ export function workspaceAuthority(
 ): WorkspaceMembershipQuerySelector {
   const selection = {
     memberUserIds: [actor.userId],
-    actor: authorityActor(actor),
+    actor: authorityActorFromActor(actor),
     ...authorFacts(owner, workspaceId),
   };
   return workspaceId
@@ -421,7 +406,7 @@ function selectAuthority(
   const invitationId = input.invitationId;
   const selection = {
     memberUserIds,
-    ...(entry.kind === 'worker' ? {} : { actor: authorityActor(entry.actor) }),
+    ...(entry.kind === 'worker' ? {} : { actor: authorityActorFromActor(entry.actor) }),
     ...(typeof invitationId === 'string' && invitationId.length > 0 && invitationId.length <= 128
       ? { invitationId }
       : {}),
