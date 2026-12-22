@@ -1,0 +1,227 @@
+// openkit-test-platform: posix
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { disposeCores, startCore } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  CANCELLED,
+  completeTurn,
+  endOfTask,
+  eventually,
+  type OutsideHost,
+  openWorkers,
+  readTask,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+const ANSWER = 'The answer of the Worker';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const running = (turn: WorkerTurn) => turn.start();
+const moment = (ms = 3000) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The answers that a person reads in one Turn. */
+const answers = (turn: { items: { type: string; text?: string }[] }) =>
+  turn.items.filter(({ type }) => type === 'assistant-message').map(({ text }) => text);
+
+describe('the end that a person sees of a Worker Turn', () => {
+  it('stays completed with its answer, also when an interrupt comes too late', async () => {
+    // A-FLT-59, A-STO-44
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say(ANSWER);
+      await turn.finish();
+    };
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject({ status: 'completed', error: null });
+    expect(answers(turn)).toEqual([ANSWER]);
+
+    const late = await core.call('turn.interrupt', { ...task }, owner.session);
+    expect(late.status).toBe(409);
+    expect(await readTask(core, task, owner)).toEqual(turn);
+  });
+
+  it('is a failure when Core cannot read what the Worker left', async () => {
+    // A-FLT-59, A-FLT-87
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.exported = (path, turn) =>
+      path.endsWith('events.jsonl') ? Buffer.from('not a transcript\n') : turn.transcript(path);
+    const task = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'failed',
+      error: { code: expect.any(String), message: expect.any(String) },
+    });
+  });
+
+  it.each([
+    [
+      'the record of its work',
+      (host: OutsideHost, asked: () => void) => {
+        host.exported = () => {
+          asked();
+          return null;
+        };
+      },
+    ],
+    [
+      'the files that it changed',
+      (host: OutsideHost, asked: () => void) => {
+        host.collected = (mode) => {
+          if (mode === 'baseline') return undefined;
+          asked();
+          return { outcome: 'effect_failed' };
+        };
+      },
+    ],
+  ])('is not completed when %s did not arrive', async (_what, lose) => {
+    // A-FLT-87, A-STO-44
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    let missing = 0;
+    lose(host, () => {
+      missing += 1;
+    });
+    const task = await startTask(core, workspaceId, owner);
+    await eventually('the collection', async () => missing || undefined, host);
+    await moment();
+    expect((await readTask(core, task, owner)).status).not.toBe('completed');
+  });
+
+  it('names the part that could not be collected, and keeps the answer that arrived', async () => {
+    // A-FLT-87
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say(ANSWER);
+      await turn.finish();
+    };
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await eventually(
+      'a report of the missing part',
+      async () => {
+        const seen = await readTask(core, task, owner);
+        return seen.error ? seen : undefined;
+      },
+      host
+    );
+    expect(turn.error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
+    expect(turn.status).not.toBe('completed');
+    expect(answers(turn)).toEqual([ANSWER]);
+  });
+
+  it('stays open while the connection to the Host is broken, and is the real one afterwards', async () => {
+    // A-FLT-59, A-FLT-60
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = running;
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+    await host.disconnect();
+    await moment();
+    expect(await readTask(core, task, owner)).toMatchObject({ status: 'running', error: null });
+
+    await host.connect();
+    worker.say(ANSWER);
+    await worker.finish();
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject({ status: 'completed', error: null });
+    expect(answers(turn)).toEqual([ANSWER]);
+    expect(host.turns).toHaveLength(1);
+  });
+
+  it('is an interruption only after the Worker confirmed that it stopped', async () => {
+    // A-FLT-59
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = running;
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+    await eventually('the first report', async () =>
+      (await readTask(core, task, owner)).status === 'running' ? true : undefined
+    );
+    const { status } = await core.call('turn.interrupt', { ...task }, owner.session);
+    expect(status).toBe(200);
+    await eventually(
+      'the interrupt at the Worker',
+      async () => host.commands.find(({ operation }) => operation === 'turn.interrupt'),
+      host
+    );
+    expect((await readTask(core, task, owner)).completedAt).toBeNull();
+
+    await worker.finish(CANCELLED);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
+  });
+});
+
+describe('a Worker Task after a crash of Core', () => {
+  it('is reported as unfinished and never runs a second time, also when a person asks for a retry', async () => {
+    // A-FLT-2, A-FLT-59, A-FLT-60
+    const { workspaceId, owner, member, outsider } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = running;
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+    await core.kill();
+    await host.disconnect();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    host.worker = completeTurn;
+    await host.connect();
+    const turn = await endOfTask(next, host, task, owner);
+    expect(turn.status).not.toBe('completed');
+    expect(turn.error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
+    expect(answers(turn)).toEqual([]);
+
+    // Nobody knows what the lost Worker did, so no retry can start the same work again.
+    for (const person of [owner, member, outsider]) {
+      const requestId = crypto.randomUUID();
+      const retry = await next.call(
+        'recovery.checkpoint-retry',
+        { ...task, requestId },
+        person.session,
+        requestId
+      );
+      expect(retry.status).toBe(person === outsider ? 403 : 409);
+    }
+    await moment();
+    expect(host.failure).toBeUndefined();
+    expect(host.turns).toHaveLength(1);
+    expect(await readTask(next, task, owner)).toEqual(turn);
+  });
+
+  it('runs once when no Worker had it before the crash', async () => {
+    // A-FLT-60, A-STO-44
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await host.disconnect();
+    const task = await startTask(core, workspaceId, owner);
+    await core.kill();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
+    await moment();
+    expect(host.turns).toHaveLength(1);
+  });
+});
