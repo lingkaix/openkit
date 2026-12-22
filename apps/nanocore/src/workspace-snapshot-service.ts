@@ -1,12 +1,9 @@
-import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
-import { allocateEntityId, compareCodeUnits, RequestIdSchema } from '@openkit/protocol';
+import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceSnapshotReport,
@@ -23,8 +20,11 @@ import { getCoreStorageClient, type WorkspaceFreeze } from './storage/core-write
 import {
   FileWorkerError,
   fileWorkerCaptureWorkspaceBackup,
+  fileWorkerCloseBackupDownloadStream,
   fileWorkerEstimateWorkspaceBackup,
   fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerPrepareBackupDownloadStream,
+  fileWorkerReadBackupDownloadChunk,
   fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
@@ -40,12 +40,10 @@ import {
   assertWorkspaceArchiveFilePath,
   workspaceArchiveHeader,
 } from './storage/workspace-archive.js';
-import {
-  type ServerWorkspaceBackupManifest,
-  type ServerWorkspaceBackupPurpose,
-  type ServerWorkspaceBackupRequestBinding,
-  WORKSPACE_BACKUP_MANIFEST_FILE,
-  WORKSPACE_BACKUP_SEAL_FILE,
+import type {
+  ServerWorkspaceBackupManifest,
+  ServerWorkspaceBackupPurpose,
+  ServerWorkspaceBackupRequestBinding,
 } from './storage/workspace-backup-bundle.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
@@ -472,7 +470,8 @@ export async function verifyWorkspaceBackupOffMain(
   }
 }
 
-/** Streams a verified sealed Workspace backup bundle incrementally as Zstd tar (`workspace.backup-download`). */
+/** Streams a verified sealed Workspace backup bundle incrementally as Zstd tar (`workspace.backup-download`),
+ * keeping inventory sorting, file reads, and consumed-byte SHA-256 verification strictly off-Main. */
 export async function downloadWorkspaceBackupOffMain(
   dataRoot: string,
   input: {
@@ -484,113 +483,60 @@ export async function downloadWorkspaceBackupOffMain(
 ): Promise<Response> {
   requireAdministratorCaller(input.caller);
   try {
-    const verified = await fileWorkerVerifyWorkspaceBackup(
+    const plan = await fileWorkerPrepareBackupDownloadStream(
       { dataRoot, workspaceId: input.workspaceId, backupId: input.backupId },
       input.signal
     );
-    const { bundleDir, manifest } = verified;
     const signal = input.signal;
-    const filesToStream: ReadonlyArray<{
-      readonly path: string;
-      readonly bytes: number;
-      readonly mode: number;
-      readonly sha256: string;
-    }> = [
-      {
-        path: WORKSPACE_BACKUP_MANIFEST_FILE,
-        bytes: verified.manifestByteLength,
-        mode: 0o600,
-        sha256: verified.manifestSha256,
-      },
-      {
-        path: WORKSPACE_BACKUP_SEAL_FILE,
-        bytes: verified.sealByteLength,
-        mode: 0o600,
-        sha256: verified.sealSha256,
-      },
-      ...manifest.inventory.map((entry) => ({
-        path: entry.path,
-        bytes: entry.bytes,
-        mode: entry.mode,
-        sha256: entry.sha256,
-      })),
-    ];
-
-    const dirModeByPath = new Map(manifest.directories.map((dir) => [dir.path, dir.mode]));
-    const orderedDirs = [...manifest.directories].sort(
-      (a, b) =>
-        a.path.split('/').length - b.path.split('/').length || compareCodeUnits(a.path, b.path)
-    );
+    const dirModeByPath = new Map(plan.orderedDirs.map((dir) => [dir.path, dir.mode]));
 
     const chunks = async function* (): AsyncGenerator<Buffer> {
-      const emittedDirs = new Set<string>();
-      for (const dir of orderedDirs) {
-        if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
-        assertWorkspaceArchiveFilePath(dir.path);
-        const dirTar = `${dir.path}/`;
-        if (!emittedDirs.has(dirTar)) {
-          emittedDirs.add(dirTar);
-          yield workspaceArchiveHeader(dirTar, 'directory', 0, dir.mode);
-        }
-      }
-      for (const entry of filesToStream) {
-        if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
-        assertWorkspaceArchiveFilePath(entry.path);
-        const parts = entry.path.split('/');
-        for (let i = 1; i < parts.length; i += 1) {
-          const dirPath = parts.slice(0, i).join('/');
-          const dirTar = `${dirPath}/`;
+      try {
+        const emittedDirs = new Set<string>();
+        for (const dir of plan.orderedDirs) {
+          if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
+          assertWorkspaceArchiveFilePath(dir.path);
+          const dirTar = `${dir.path}/`;
           if (!emittedDirs.has(dirTar)) {
             emittedDirs.add(dirTar);
-            yield workspaceArchiveHeader(dirTar, 'directory', 0, dirModeByPath.get(dirPath));
+            yield workspaceArchiveHeader(dirTar, 'directory', 0, dir.mode);
           }
         }
-        const fullPath = join(bundleDir, ...parts);
-        const handle = await open(
-          fullPath,
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-        );
-        try {
-          const before = await handle.stat({ bigint: true });
-          if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(entry.bytes)) {
-            throw new Error(`Workspace backup member changed before stream: ${entry.path}`);
+        for (let fileIndex = 0; fileIndex < plan.files.length; fileIndex += 1) {
+          const entry = plan.files[fileIndex]!;
+          if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
+          assertWorkspaceArchiveFilePath(entry.path);
+          const parts = entry.path.split('/');
+          for (let i = 1; i < parts.length; i += 1) {
+            const dirPath = parts.slice(0, i).join('/');
+            const dirTar = `${dirPath}/`;
+            if (!emittedDirs.has(dirTar)) {
+              emittedDirs.add(dirTar);
+              yield workspaceArchiveHeader(dirTar, 'directory', 0, dirModeByPath.get(dirPath));
+            }
           }
-          const memberHash = createHash('sha256');
           yield workspaceArchiveHeader(entry.path, 'file', entry.bytes, entry.mode);
-          let remaining = entry.bytes;
-          let readTotal = 0;
-          while (remaining > 0) {
+          let done = false;
+          while (!done) {
             if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
-            const chunkBuf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, remaining));
-            const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.byteLength, null);
-            if (bytesRead === 0) break;
-            const slice =
-              bytesRead === chunkBuf.byteLength ? chunkBuf : chunkBuf.subarray(0, bytesRead);
-            memberHash.update(slice);
-            readTotal += bytesRead;
-            remaining -= bytesRead;
-            yield slice;
-          }
-          const after = await handle.stat({ bigint: true });
-          if (
-            readTotal !== entry.bytes ||
-            before.dev !== after.dev ||
-            before.ino !== after.ino ||
-            before.mtimeNs !== after.mtimeNs ||
-            before.ctimeNs !== after.ctimeNs ||
-            before.size !== after.size ||
-            after.nlink !== 1n ||
-            `sha256:${memberHash.digest('hex')}` !== entry.sha256
-          ) {
-            throw new Error(`Workspace backup member changed during stream: ${entry.path}`);
+            const part = await fileWorkerReadBackupDownloadChunk(
+              { streamId: plan.streamId, fileIndex, maxBytes: STREAM_CHUNK_BYTES },
+              signal
+            );
+            if (part.chunk.byteLength > 0) {
+              yield Buffer.from(part.chunk.buffer, part.chunk.byteOffset, part.chunk.byteLength);
+            }
+            done = part.done;
           }
           const pad = (512 - (entry.bytes % 512)) % 512;
           if (pad > 0) yield Buffer.alloc(pad);
-        } finally {
-          await handle.close();
         }
+        yield Buffer.alloc(1024);
+      } finally {
+        await fileWorkerCloseBackupDownloadStream({ streamId: plan.streamId }).catch(
+          () => undefined
+        );
       }
-      yield Buffer.alloc(1024);
     };
 
     const archive = Readable.from(chunks(), {

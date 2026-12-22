@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, type Hash, randomUUID } from 'node:crypto';
 import {
+  type BigIntStats,
   chmodSync,
   closeSync,
   constants,
@@ -12,6 +13,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  readSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -24,6 +26,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { parentPort } from 'node:worker_threads';
 import {
   type AgentEnvironmentPackage,
+  digestOpenKitTree,
+  parseResourceCatalogDocument,
   parseWorkspaceDataSourceCatalog,
   parseWorkspaceExportManifest,
   type RequiredFeatureId,
@@ -83,7 +87,11 @@ import {
   readConfigTreeSync,
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
-import { decodeControlKnowledgeHead } from '../knowledge/knowledge-records.js';
+import {
+  decodeControlKnowledgeHead,
+  decodeControlKnowledgeProposal,
+  validateProposalReviews,
+} from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { decodeSourcePointer } from '../knowledge/source-pointers.js';
@@ -93,9 +101,19 @@ import type {
   WorkspaceExportSnapshotOutput,
   WorkspaceExportWorkerAdmission,
 } from '../storage-operations/workspace.js';
+import { readArtifactVersionRecord } from './artifacts/artifact-version-records.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
-import { CONTENT_BODY_LIMITS, type ContentOwner, contentMount } from './content-body.js';
+import {
+  CONTENT_BODY_LIMITS,
+  ContentBodySchema,
+  type ContentOwner,
+  contentMount,
+  readInlineContentBody,
+  readVerifiedFile,
+} from './content-body.js';
 import type {
+  FileWorkerBackupDownloadChunkResult,
+  FileWorkerBackupDownloadPlan,
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
@@ -137,8 +155,7 @@ import {
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   snapshotSqliteToPortableCopy,
   verifyPortableSqliteIntegrity,
-  verifyWorkspaceBackupLocalReferenceClosureSync,
-  verifyWorkspaceTreeLocalReferenceClosureSync,
+  withReadOnlySqliteInWorker,
 } from './migrate.js';
 import {
   RECURRING_PORTABLE_FEATURE,
@@ -162,7 +179,6 @@ import {
   verifyServerWorkspaceBackupBundleSync,
   verifyServerWorkspaceBackupSealSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
-  WORKSPACE_BACKUP_MAX_METADATA_BYTES,
   WORKSPACE_BACKUP_SEAL_FILE,
 } from './workspace-backup-bundle.js';
 
@@ -1913,6 +1929,475 @@ function ensureDirectoriesTrackingCreated(
   return created;
 }
 
+const LIGHT_APP_DB_EXT = LIGHT_APP_DB_BASENAME.slice(LIGHT_APP_DB_BASENAME.lastIndexOf('.'));
+const UUID_STEM_RE = /^[a-f0-9-]{36}$/;
+
+/**
+ * Shared local reference closure verifier for both server Workspace backup bundles and placed
+ * restored Workspace roots (review2-n1-93062c5e2 A1, review2-n1-b3b95754f A3, review2-n1-8e7dd44fa A1):
+ * verifies every installed Light App DB + snapshot pair, every retained Catalog Skill/Plugin
+ * snapshot tree digest, every committed Artifact version (current AND historical) payload and
+ * version record via the Artifact owner plus all `artifact-reference` Items and `artifact_reviews`,
+ * every Knowledge Notebook head, schema, Git tree, raw source file, Proposal document, and Review,
+ * and every inline or file-backed `ContentBody` in `control_product_entries` and
+ * `control_work_observations` against exact owner digests.
+ */
+function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
+  readonly treeDir: string;
+  readonly workspaceDbPath: string;
+  readonly workspaceId: string;
+  readonly filePathSet: ReadonlySet<string>;
+}): void {
+  const {
+    treeDir: bundleDir,
+    workspaceDbPath: wsDbPath,
+    workspaceId,
+    filePathSet: inventoryPathSet,
+  } = input;
+  const owner: ContentOwner = { kind: 'workspace', workspaceId };
+  const requiredLightAppIds = new Set<string>();
+
+  // 1. Every entry under bundleDir/light-apps/ represents an installed Light App directory whose
+  //    live database (and any recovery snapshot pair) must be present in the tree.
+  const lightAppsDir = join(bundleDir, 'light-apps');
+  const lightAppsStat = lstatSync(lightAppsDir, { throwIfNoEntry: false });
+  if (lightAppsStat) {
+    if (!lightAppsStat.isDirectory() || lightAppsStat.isSymbolicLink()) {
+      throw new Error('Workspace backup light-apps entry is not a directory.');
+    }
+    for (const entry of readdirSync(lightAppsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        throw new Error(`Workspace backup light-apps contains invalid entry: ${entry.name}`);
+      }
+      requiredLightAppIds.add(entry.name);
+    }
+  }
+
+  // 2. If catalog/catalog.json is present, verify every retained Skill/Plugin snapshot tree.
+  if (inventoryPathSet.has('catalog/catalog.json')) {
+    const catalogPath = join(bundleDir, 'catalog', 'catalog.json');
+    const catalog = parseResourceCatalogDocument(JSON.parse(readCanonicalTextFile(catalogPath)));
+    for (const version of catalog.skills.versions) {
+      if (version.contentState !== 'retained') continue;
+      const digestHex = version.digest.startsWith('sha256:')
+        ? version.digest.slice('sha256:'.length)
+        : version.digest;
+      const snapshotRelPrefix = `catalog/skill-snapshots/${version.entryId}/${digestHex}`;
+      const snapshotDir = join(bundleDir, 'catalog', 'skill-snapshots', version.entryId, digestHex);
+      const snapshotStat = lstatSync(snapshotDir, { throwIfNoEntry: false });
+      if (!snapshotStat || !snapshotStat.isDirectory() || snapshotStat.isSymbolicLink()) {
+        throw new Error(
+          `Workspace backup omits retained Skill snapshot: ${version.entryId}/${version.digest}`
+        );
+      }
+      assertCanonicalDirectory(snapshotDir);
+      const tree = digestOpenKitTree(snapshotDir);
+      if (tree.digest !== version.digest) {
+        throw new Error(
+          `Workspace backup Skill snapshot digest mismatch: ${version.entryId}/${version.digest}`
+        );
+      }
+      for (const item of version.inventory) {
+        if (item.kind === 'file') {
+          const itemRel = `${snapshotRelPrefix}/${item.path}`;
+          if (!inventoryPathSet.has(itemRel)) {
+            throw new Error(`Workspace backup inventory omits Skill file: ${itemRel}`);
+          }
+        }
+      }
+    }
+    for (const version of catalog.plugins.versions) {
+      if (!version.digest) continue;
+      const digestHex = version.digest.startsWith('sha256:')
+        ? version.digest.slice('sha256:'.length)
+        : version.digest;
+      const snapshotDir = join(
+        bundleDir,
+        'catalog',
+        'plugin-snapshots',
+        version.entryId,
+        digestHex
+      );
+      const snapshotStat = lstatSync(snapshotDir, { throwIfNoEntry: false });
+      if (!snapshotStat || !snapshotStat.isDirectory() || snapshotStat.isSymbolicLink()) {
+        throw new Error(
+          `Workspace backup omits retained Plugin snapshot: ${version.entryId}/${version.digest}`
+        );
+      }
+      assertCanonicalDirectory(snapshotDir);
+      const tree = digestOpenKitTree(snapshotDir, { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 });
+      if (tree.digest !== version.digest) {
+        throw new Error(
+          `Workspace backup Plugin snapshot digest mismatch: ${version.entryId}/${version.digest}`
+        );
+      }
+    }
+  }
+
+  // 3. Inspect the selected Workspace DB read-only for every local owner reference closure and
+  //    exact content-digest integrity.
+  withReadOnlySqliteInWorker(wsDbPath, (sqlite) => {
+    const wsRow = sqlite
+      .prepare('SELECT id FROM control_workspaces WHERE id = ?')
+      .get(workspaceId) as { readonly id: string } | undefined;
+    if (!wsRow) {
+      throw new Error('Workspace backup database does not belong to the declared Workspace.');
+    }
+
+    // 3a. Presentations referencing Light Apps.
+    const presentations = sqlite
+      .prepare('SELECT source_json FROM generative_presentations WHERE workspace_id = ?')
+      .all(workspaceId) as Array<{ readonly source_json: string }>;
+    for (const row of presentations) {
+      const parsed = JSON.parse(row.source_json) as { readonly appId?: unknown };
+      if (typeof parsed.appId === 'string' && parsed.appId.length > 0) {
+        requiredLightAppIds.add(parsed.appId);
+      }
+    }
+
+    // 3b. Every committed Artifact version (current AND historical) -> verify record AND exact
+    //     payload digest via the Artifact owner, plus verify artifact_reviews lineage.
+    const artifactHeads = sqlite
+      .prepare(
+        'SELECT artifact_id, accepted_version_id, content_digest FROM artifact_version_heads'
+      )
+      .all() as Array<{
+      readonly artifact_id: string;
+      readonly accepted_version_id: number;
+      readonly content_digest: string;
+    }>;
+    const verifiedArtifactVersions = new Set<string>();
+    for (const head of artifactHeads) {
+      const payloadRel = `artifacts/${head.artifact_id}/versions/${head.accepted_version_id}/payload`;
+      const recordRel = `artifacts/${head.artifact_id}/versions/${head.accepted_version_id}/version-record.json`;
+      if (!inventoryPathSet.has(payloadRel) || !inventoryPathSet.has(recordRel)) {
+        throw new Error(
+          `Workspace backup omits committed Artifact version files: ${head.artifact_id} v${head.accepted_version_id}`
+        );
+      }
+      const record = readArtifactVersionRecord(
+        bundleDir,
+        head.artifact_id,
+        head.accepted_version_id
+      );
+      if (
+        record.artifact.workspaceId !== workspaceId ||
+        record.artifact.contentDigest !== head.content_digest
+      ) {
+        throw new Error(
+          `Workspace backup Artifact record disagrees with accepted owner head: ${head.artifact_id} v${head.accepted_version_id}`
+        );
+      }
+      const payloadMeasured = measureCanonicalFile(join(bundleDir, ...payloadRel.split('/')));
+      if (
+        payloadMeasured.contentDigest !== head.content_digest ||
+        (record.artifact.content.format === 'file' &&
+          payloadMeasured.byteLength !== record.artifact.content.byteLength)
+      ) {
+        throw new Error(
+          `Workspace backup Artifact payload disagrees with accepted digest: ${head.artifact_id} v${head.accepted_version_id}`
+        );
+      }
+      verifiedArtifactVersions.add(`${head.artifact_id}:${head.accepted_version_id}`);
+    }
+    const artifactReviews = sqlite
+      .prepare('SELECT artifact_id, artifact_version FROM artifact_reviews')
+      .all() as Array<{ readonly artifact_id: string; readonly artifact_version: number }>;
+    for (const review of artifactReviews) {
+      if (!verifiedArtifactVersions.has(`${review.artifact_id}:${review.artifact_version}`)) {
+        throw new Error(
+          `Workspace backup Artifact Review references missing committed version: ${review.artifact_id} v${review.artifact_version}`
+        );
+      }
+    }
+
+    // 3c. Knowledge Notebook heads and Proposals -> verify schema/proposal content digests,
+    //     Git revision trees, Review records, and managed raw source file digests.
+    const knowledgeHeads = sqlite
+      .prepare(
+        'SELECT knowledge_base_id, record_json FROM knowledge_notebook_heads WHERE workspace_id = ?'
+      )
+      .all(workspaceId) as Array<{
+      readonly knowledge_base_id: string;
+      readonly record_json: string;
+    }>;
+    for (const row of knowledgeHeads) {
+      if (!inventoryPathSet.has('knowledge/notebook.git/HEAD')) {
+        throw new Error(
+          `Workspace backup omits Knowledge Notebook repository for ${row.knowledge_base_id}.`
+        );
+      }
+      const head = readRetainedV1(JSON.parse(row.record_json), decodeControlKnowledgeHead);
+      if (head.workspaceId !== workspaceId || head.knowledgeBaseId !== row.knowledge_base_id) {
+        throw new Error(
+          `Workspace backup Knowledge head identity mismatch: ${row.knowledge_base_id}.`
+        );
+      }
+      const fullSchemaRel = `knowledge/content/${head.schemaContent.reference.locator.path}`;
+      if (!inventoryPathSet.has(fullSchemaRel)) {
+        throw new Error(`Workspace backup omits Knowledge schema content: ${fullSchemaRel}`);
+      }
+      const schemaAbs = join(bundleDir, ...fullSchemaRel.split('/'));
+      const schemaMeasured = measureCanonicalFile(schemaAbs);
+      if (
+        schemaMeasured.byteLength !== head.schemaContent.byteLength ||
+        schemaMeasured.contentDigest !== head.schemaContent.reference.contentDigest
+      ) {
+        throw new Error(
+          `Workspace backup Knowledge schema bytes disagree with head digest: ${fullSchemaRel}`
+        );
+      }
+      const scopeSchemaText = readCanonicalTextFile(schemaAbs);
+      if (!parseScopeKnowledgeSchema(scopeSchemaText).ok) {
+        throw new Error(`Workspace backup Knowledge scope schema is invalid: ${fullSchemaRel}`);
+      }
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: join(bundleDir, 'knowledge', 'notebook.git'),
+        selectedRevision: head.notebookCommit,
+      });
+      notebook.readRevision(head.notebookCommit);
+      const rawSources = notebook.readSourcePointers(head.notebookCommit);
+      for (const [sourceId, pointerRaw] of Object.entries(rawSources)) {
+        const pointer = decodeSourcePointer({
+          ownerScope: { kind: 'workspace', workspaceId },
+          knowledgeBaseId: head.knowledgeBaseId,
+          scopeSchemaText,
+          id: sourceId,
+          content: pointerRaw,
+        });
+        const ref = pointer.fields.contentRef;
+        if (ref.availability !== 'available' || !ref.locator.path.startsWith('sources/')) {
+          continue;
+        }
+        const rawRel = `knowledge/raw/${ref.locator.path}`;
+        if (!inventoryPathSet.has(rawRel)) {
+          throw new Error(`Workspace backup omits Knowledge source raw original: ${rawRel}`);
+        }
+        const rawMeasured = measureCanonicalFile(join(bundleDir, ...rawRel.split('/')));
+        if (
+          rawMeasured.byteLength !== pointer.fields.byteLength ||
+          rawMeasured.contentDigest !== ref.contentDigest
+        ) {
+          throw new Error(
+            `Workspace backup Knowledge source bytes disagree with pointer digest: ${rawRel}`
+          );
+        }
+      }
+    }
+
+    const knowledgeProposals = sqlite
+      .prepare(
+        'SELECT knowledge_base_id, proposal_id, record_json, reviews_json FROM knowledge_notebook_proposals WHERE workspace_id = ?'
+      )
+      .all(workspaceId) as Array<{
+      readonly knowledge_base_id: string;
+      readonly proposal_id: string;
+      readonly record_json: string;
+      readonly reviews_json: string;
+    }>;
+    for (const row of knowledgeProposals) {
+      if (!inventoryPathSet.has('knowledge/notebook.git/HEAD')) {
+        throw new Error(
+          `Workspace backup omits Knowledge Notebook repository for Proposal ${row.proposal_id}.`
+        );
+      }
+      const proposal = readRetainedV1(JSON.parse(row.record_json), decodeControlKnowledgeProposal);
+      if (
+        proposal.workspaceId !== workspaceId ||
+        proposal.knowledgeBaseId !== row.knowledge_base_id ||
+        proposal.proposalId !== row.proposal_id
+      ) {
+        throw new Error(
+          `Workspace backup Knowledge Proposal identity mismatch: ${row.proposal_id}.`
+        );
+      }
+      const docRel = `knowledge/content/${proposal.documentContent.reference.locator.path}`;
+      if (!inventoryPathSet.has(docRel)) {
+        throw new Error(`Workspace backup omits Knowledge Proposal document: ${docRel}`);
+      }
+      const docMeasured = measureCanonicalFile(join(bundleDir, ...docRel.split('/')));
+      if (
+        docMeasured.byteLength !== proposal.documentContent.byteLength ||
+        docMeasured.contentDigest !== proposal.documentContent.reference.contentDigest
+      ) {
+        throw new Error(
+          `Workspace backup Knowledge Proposal document disagrees with owner digest: ${docRel}`
+        );
+      }
+      validateProposalReviews(proposal, JSON.parse(row.reviews_json) as unknown[]);
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: join(bundleDir, 'knowledge', 'notebook.git'),
+      });
+      notebook.readRevision(proposal.baseRevision);
+      notebook.readRevision(proposal.candidateRevision);
+    }
+
+    // 3d. Work bodies in control_product_entries and control_work_observations -> verify exact
+    //     inline and file-backed owner digests, plus artifact-reference Item lineage.
+    const verifyContentBody = (rawBody: unknown): string => {
+      const content = ContentBodySchema.parse(rawBody);
+      const inline = readInlineContentBody(owner, content);
+      if (inline !== undefined) return inline;
+      const ref = content.reference;
+      if ('representation' in ref) {
+        throw new Error('Unexpected inline ContentBody state.');
+      }
+      if (ref.availability !== 'available') {
+        throw new Error(
+          'Workspace backup contains unavailable file-backed work content reference.'
+        );
+      }
+      if (
+        ref.locator.mount !== 'backend-evidence' ||
+        ref.locator.ownerScope.kind !== 'workspace' ||
+        ref.locator.ownerScope.workspaceId !== workspaceId
+      ) {
+        throw new Error('Workspace backup work content reference belongs to another owner.');
+      }
+      const expectedRel = `evidence/backend/${ref.locator.path}`;
+      if (!inventoryPathSet.has(expectedRel)) {
+        throw new Error(`Workspace backup omits file-backed work content: ${expectedRel}`);
+      }
+      const fullPath = join(bundleDir, ...expectedRel.split('/'));
+      const measured = measureCanonicalFile(fullPath);
+      if (
+        measured.contentDigest !== ref.contentDigest ||
+        measured.byteLength !== content.byteLength
+      ) {
+        throw new Error(
+          `Workspace backup file-backed work content disagrees with owner digest: ${expectedRel}`
+        );
+      }
+      return readVerifiedFile(fullPath, {
+        contentDigest: ref.contentDigest,
+        byteLength: content.byteLength,
+      }).toString('utf8');
+    };
+
+    const productEntries = sqlite
+      .prepare('SELECT kind, content_json, identity_json FROM control_product_entries')
+      .all() as Array<{
+      readonly kind: string;
+      readonly content_json: string;
+      readonly identity_json: string;
+    }>;
+    for (const row of productEntries) {
+      // control_product_entries adds Item `status` beside the ContentBody descriptor (history-records.ts:413).
+      const { status: _status, ...descriptor } = JSON.parse(row.content_json) as Record<
+        string,
+        unknown
+      >;
+      const verifiedJson = verifyContentBody(descriptor);
+      if (row.kind === 'item') {
+        const identity = JSON.parse(row.identity_json) as { readonly type?: unknown };
+        if (identity.type === 'artifact-reference') {
+          const item = JSON.parse(verifiedJson) as {
+            readonly artifactId?: unknown;
+            readonly artifactVersion?: unknown;
+          };
+          if (
+            typeof item.artifactId !== 'string' ||
+            typeof item.artifactVersion !== 'number' ||
+            !verifiedArtifactVersions.has(`${item.artifactId}:${item.artifactVersion}`)
+          ) {
+            throw new Error(
+              `Workspace backup artifact-reference Item points to unverified Artifact version: ${String(item.artifactId)} v${String(item.artifactVersion)}`
+            );
+          }
+        }
+      }
+    }
+    const observations = sqlite
+      .prepare('SELECT record_json FROM control_work_observations')
+      .all() as Array<{ readonly record_json: string }>;
+    for (const row of observations) {
+      const parsed = JSON.parse(row.record_json) as {
+        readonly body?: unknown;
+        readonly reference?: unknown;
+      };
+      if (parsed.body !== undefined) {
+        verifyContentBody(parsed.body);
+      } else if (parsed.reference !== undefined) {
+        verifyContentBody(parsed);
+      }
+    }
+  });
+
+  // 4. Verify every collected Light App has its live database in inventory, matching app_metadata
+  //    identity, and intact snapshot metadata/database pairs.
+  for (const appId of requiredLightAppIds) {
+    const appDbRel = `light-apps/${appId}/${LIGHT_APP_DB_BASENAME}`;
+    if (!inventoryPathSet.has(appDbRel)) {
+      throw new Error(`Workspace backup omits required Light App database: ${appDbRel}`);
+    }
+    const appDbPath = join(bundleDir, 'light-apps', appId, LIGHT_APP_DB_BASENAME);
+    withReadOnlySqliteInWorker(appDbPath, (appSqlite) => {
+      const meta = appSqlite
+        .prepare('SELECT workspace_id, app_id FROM app_metadata LIMIT 1')
+        .get() as { readonly workspace_id: string; readonly app_id: string } | undefined;
+      if (!meta || meta.workspace_id !== workspaceId || meta.app_id !== appId) {
+        throw new Error(`Workspace backup Light App database identity mismatch: ${appId}`);
+      }
+    });
+    const snapshotsDir = join(bundleDir, 'light-apps', appId, 'snapshots');
+    const snapshotsStat = lstatSync(snapshotsDir, { throwIfNoEntry: false });
+    if (snapshotsStat && snapshotsStat.isDirectory() && !snapshotsStat.isSymbolicLink()) {
+      for (const snapEntry of readdirSync(snapshotsDir, { withFileTypes: true })) {
+        if (!snapEntry.isFile() || snapEntry.isSymbolicLink()) continue;
+        if (
+          snapEntry.name.endsWith('.json') &&
+          UUID_STEM_RE.test(snapEntry.name.slice(0, -'.json'.length))
+        ) {
+          const snapMeta = JSON.parse(
+            readCanonicalTextFile(join(snapshotsDir, snapEntry.name))
+          ) as { readonly snapshotId?: unknown; readonly digest?: unknown };
+          if (
+            typeof snapMeta.snapshotId !== 'string' ||
+            `${snapMeta.snapshotId}.json` !== snapEntry.name ||
+            typeof snapMeta.digest !== 'string'
+          ) {
+            throw new Error(
+              `Workspace backup Light App snapshot metadata is invalid: ${appId}/${snapEntry.name}`
+            );
+          }
+          const snapDbRel = `light-apps/${appId}/snapshots/${snapMeta.snapshotId}${LIGHT_APP_DB_EXT}`;
+          if (!inventoryPathSet.has(snapDbRel)) {
+            throw new Error(`Workspace backup omits Light App snapshot database: ${snapDbRel}`);
+          }
+          const measured = measureCanonicalFile(
+            join(snapshotsDir, `${snapMeta.snapshotId}${LIGHT_APP_DB_EXT}`)
+          );
+          if (measured.contentDigest !== snapMeta.digest) {
+            throw new Error(`Workspace backup Light App snapshot digest mismatch: ${snapDbRel}`);
+          }
+        } else if (
+          snapEntry.name.endsWith(LIGHT_APP_DB_EXT) &&
+          UUID_STEM_RE.test(snapEntry.name.slice(0, -LIGHT_APP_DB_EXT.length))
+        ) {
+          const snapMetaRel = `light-apps/${appId}/snapshots/${snapEntry.name.slice(0, -LIGHT_APP_DB_EXT.length)}.json`;
+          if (!inventoryPathSet.has(snapMetaRel)) {
+            throw new Error(`Workspace backup omits Light App snapshot metadata: ${snapMetaRel}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Verifies complete local reference closure of one sealed or staged server Workspace backup bundle. */
+function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
+  readonly bundleDir: string;
+  readonly workspaceId: string;
+  readonly inventoryPathSet: ReadonlySet<string>;
+}): void {
+  verifyWorkspaceTreeLocalReferenceClosureSync({
+    treeDir: input.bundleDir,
+    workspaceDbPath: join(input.bundleDir, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/')),
+    workspaceId: input.workspaceId,
+    filePathSet: input.inventoryPathSet,
+  });
+}
+
 async function captureWorkspaceBackupAsync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
@@ -1942,9 +2427,10 @@ async function captureWorkspaceBackupAsync(input: {
   ]);
   const backupParent = join(backupsRoot, 'workspaces', input.workspaceId);
   const finalBundleDir = join(backupParent, input.backupId);
-  // Under the Workspace freeze, scan existing sealed manifests using the SAME 16 MiB metadata
-  // ceiling as the verifier and FAIL CLOSED on any unreadable, oversized, or malformed backup
-  // directory so an uncertain inspection can never be bypassed to publish twice (review2-n1-93062c5e2 A2).
+  // Under the Workspace freeze, scan existing sealed backups verifying BOTH manifest AND seal
+  // under the same 16 MiB ceiling, failing closed on ANY missing, oversized, unreadable,
+  // schema-invalid, or seal-mismatched bundle so damaged metadata never skips a prior request
+  // (review2-n1-93062c5e2 A2, review2-n1-8e7dd44fa B1).
   if (input.request !== null) {
     const existingEntries = readdirSync(backupParent, { withFileTypes: true }).sort((a, b) =>
       compareCodeUnits(a.name, b.name)
@@ -1958,43 +2444,28 @@ async function captureWorkspaceBackupAsync(input: {
           `Unexpected non-directory entry in Workspace backups root requires inspection: ${entry.name}`
         );
       }
-      const candidateManifestPath = join(entryAbs, WORKSPACE_BACKUP_MANIFEST_FILE);
-      const manifestStat = lstatSync(candidateManifestPath, { throwIfNoEntry: false });
-      if (
-        !manifestStat ||
-        !manifestStat.isFile() ||
-        manifestStat.isSymbolicLink() ||
-        manifestStat.size > WORKSPACE_BACKUP_MAX_METADATA_BYTES
-      ) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Existing backup directory "${entry.name}" has missing, oversized, or unsafe manifest and requires inspection.`
-        );
-      }
-      let parsedManifest: ReturnType<typeof ServerWorkspaceBackupManifestSchema.safeParse>;
+      let sealedExisting: ReturnType<typeof verifyServerWorkspaceBackupSealSync>;
       try {
-        parsedManifest = ServerWorkspaceBackupManifestSchema.safeParse(
-          JSON.parse(readCanonicalTextFile(candidateManifestPath)) as unknown
-        );
+        sealedExisting = verifyServerWorkspaceBackupSealSync({
+          bundleDir: entryAbs,
+          expectedWorkspaceId: input.workspaceId,
+          expectedBackupId: entry.name,
+          expectedDeploymentId: marker.deploymentId,
+        });
       } catch (inspectError) {
         throw new WorkerTaskError(
           'recovery_required',
-          `Existing backup manifest "${entry.name}" could not be parsed and requires inspection: ${inspectError instanceof Error ? inspectError.message : 'invalid JSON'}`
+          `Existing backup "${entry.name}" failed manifest/seal inspection and requires recovery: ${inspectError instanceof Error ? inspectError.message : 'invalid bundle metadata'}`
         );
       }
-      if (!parsedManifest.success) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Existing backup manifest "${entry.name}" failed schema inspection.`
-        );
-      }
+      const existingReq = sealedExisting.manifest.request;
       if (
-        parsedManifest.data.request !== null &&
-        parsedManifest.data.request.command === input.request.command &&
-        parsedManifest.data.request.requestId === input.request.requestId &&
-        parsedManifest.data.request.actorId === input.request.actorId
+        existingReq !== null &&
+        existingReq.command === input.request.command &&
+        existingReq.requestId === input.request.requestId &&
+        existingReq.actorId === input.request.actorId
       ) {
-        if (parsedManifest.data.request.inputHash !== input.request.inputHash) {
+        if (existingReq.inputHash !== input.request.inputHash) {
           throw new WorkerTaskError(
             'idempotency_key_conflict',
             'A sealed backup already exists for this requestId with different input.'
@@ -2535,7 +3006,7 @@ async function stageWorkspaceRestoreTreeAsync(input: {
   };
 }
 
-const SANITIZED_CONTENT_BLOB_PATTERN = /^content\/sha256\/[0-9a-f]{64}$/;
+const SANITIZED_CONTENT_BLOB_PATTERN = /^(?:content|evidence\/backend)\/sha256\/[0-9a-f]{64}$/;
 
 /**
  * Verifies the complete placed restored Workspace tree at live root `L` off-Main immediately before
@@ -2647,7 +3118,12 @@ function verifyPlacedWorkspaceRestoreSync(input: {
   for (const dirPath of actualDirs.keys()) {
     if (expectedDirs.has(dirPath)) continue;
     if (permittedExtraEmptyDirs.has(dirPath)) continue;
-    if (dirPath === 'content/sha256') continue;
+    if (
+      dirPath === 'content/sha256' ||
+      dirPath === 'evidence/backend' ||
+      dirPath === 'evidence/backend/sha256'
+    )
+      continue;
     throw new WorkerTaskError(
       'recovery_required',
       `Placed Workspace contains unexpected directory: ${dirPath}.`
@@ -2744,6 +3220,206 @@ function verifyPlacedWorkspaceRestoreSync(input: {
     fileCount: verifiedInventory.length,
     totalBytes,
   };
+}
+
+interface BackupDownloadFileMember {
+  readonly path: string;
+  readonly fullPath: string;
+  readonly bytes: number;
+  readonly mode: number;
+  readonly sha256: string;
+}
+
+interface ActiveBackupDownloadStream {
+  readonly files: readonly BackupDownloadFileMember[];
+  openFileIndex: number | null;
+  fd: number | null;
+  before: BigIntStats | null;
+  hash: Hash | null;
+  remaining: number;
+  readTotal: number;
+}
+
+const activeBackupDownloadStreams = new Map<string, ActiveBackupDownloadStream>();
+const MAX_ACTIVE_BACKUP_DOWNLOAD_STREAMS = 64;
+
+function closeBackupDownloadStreamSync(streamId: string): void {
+  const session = activeBackupDownloadStreams.get(streamId);
+  if (!session) return;
+  activeBackupDownloadStreams.delete(streamId);
+  if (session.fd !== null) {
+    try {
+      closeSync(session.fd);
+    } catch {
+      // Ignore close failure during teardown.
+    }
+    session.fd = null;
+  }
+}
+
+/**
+ * Verifies a backup bundle, sorts directories top-down, and registers an off-Main streaming read
+ * session so Main never opens bundle files, hashes bytes, or sorts inventories (review2-n1-8e7dd44fa A2).
+ */
+function prepareBackupDownloadStreamSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly backupId: string;
+}): FileWorkerBackupDownloadPlan {
+  if (activeBackupDownloadStreams.size >= MAX_ACTIVE_BACKUP_DOWNLOAD_STREAMS) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Too many concurrent Workspace backup download streams.'
+    );
+  }
+  const verified = verifyWorkspaceBackupSync({
+    dataRoot: input.dataRoot,
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+  });
+  const orderedDirs = [...verified.manifest.directories]
+    .sort(
+      (a, b) =>
+        a.path.split('/').length - b.path.split('/').length || compareCodeUnits(a.path, b.path)
+    )
+    .map((dir) => ({ path: dir.path, mode: dir.mode }));
+  const files: BackupDownloadFileMember[] = [
+    {
+      path: WORKSPACE_BACKUP_MANIFEST_FILE,
+      fullPath: join(verified.bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE),
+      bytes: verified.manifestByteLength,
+      mode: 0o600,
+      sha256: verified.manifestSha256,
+    },
+    {
+      path: WORKSPACE_BACKUP_SEAL_FILE,
+      fullPath: join(verified.bundleDir, WORKSPACE_BACKUP_SEAL_FILE),
+      bytes: verified.sealByteLength,
+      mode: 0o600,
+      sha256: verified.sealSha256,
+    },
+    ...verified.manifest.inventory.map((entry) => ({
+      path: entry.path,
+      fullPath: join(verified.bundleDir, ...entry.path.split('/')),
+      bytes: entry.bytes,
+      mode: entry.mode,
+      sha256: entry.sha256,
+    })),
+  ];
+  const streamId = randomUUID();
+  activeBackupDownloadStreams.set(streamId, {
+    files,
+    openFileIndex: null,
+    fd: null,
+    before: null,
+    hash: null,
+    remaining: 0,
+    readTotal: 0,
+  });
+  return {
+    streamId,
+    orderedDirs,
+    files: files.map(({ path, bytes, mode }) => ({ path, bytes, mode })),
+  };
+}
+
+/** Reads one bounded chunk and verifies consumed bytes against the pinned SHA-256 off-Main. */
+function readBackupDownloadChunkSync(input: {
+  readonly streamId: string;
+  readonly fileIndex: number;
+  readonly maxBytes: number;
+}): FileWorkerBackupDownloadChunkResult {
+  const session = activeBackupDownloadStreams.get(input.streamId);
+  if (!session) {
+    throw new WorkerTaskError('recovery_required', 'Workspace backup download stream is closed.');
+  }
+  const member = session.files[input.fileIndex];
+  if (!member) {
+    closeBackupDownloadStreamSync(input.streamId);
+    throw new WorkerTaskError('invalid_request', 'Workspace backup download member out of range.');
+  }
+  const maxBytes = Math.max(1, Math.min(262_144, Math.floor(input.maxBytes)));
+  try {
+    if (session.openFileIndex !== input.fileIndex) {
+      if (session.fd !== null) {
+        closeSync(session.fd);
+        session.fd = null;
+      }
+      const fd = openSync(
+        member.fullPath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+      );
+      const before = fstatSync(fd, { bigint: true });
+      if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(member.bytes)) {
+        closeSync(fd);
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace backup member changed before stream: ${member.path}`
+        );
+      }
+      session.openFileIndex = input.fileIndex;
+      session.fd = fd;
+      session.before = before;
+      session.hash = createHash('sha256');
+      session.remaining = member.bytes;
+      session.readTotal = 0;
+    }
+
+    const fd = session.fd!;
+    const before = session.before!;
+    const hash = session.hash!;
+    let chunk: Uint8Array;
+    if (session.remaining > 0) {
+      const toRead = Math.min(maxBytes, session.remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, null);
+      if (bytesRead === 0) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace backup member truncated during stream: ${member.path}`
+        );
+      }
+      const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+      hash.update(slice);
+      session.readTotal += bytesRead;
+      session.remaining -= bytesRead;
+      chunk = new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength);
+    } else {
+      chunk = new Uint8Array(0);
+    }
+
+    const done = session.remaining === 0;
+    if (done) {
+      const after = fstatSync(fd, { bigint: true });
+      closeSync(fd);
+      session.fd = null;
+      session.openFileIndex = null;
+      const digest = `sha256:${hash.digest('hex')}`;
+      if (
+        session.readTotal !== member.bytes ||
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.mtimeNs !== after.mtimeNs ||
+        before.ctimeNs !== after.ctimeNs ||
+        before.size !== after.size ||
+        after.nlink !== 1n ||
+        digest !== member.sha256
+      ) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace backup member changed during stream: ${member.path}`
+        );
+      }
+    }
+    return { chunk, done };
+  } catch (error) {
+    closeBackupDownloadStreamSync(input.streamId);
+    if (error instanceof WorkerTaskError) throw error;
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error ? error.message : `Workspace backup stream failed: ${member.path}`
+    );
+  }
 }
 
 /**
@@ -3873,6 +4549,19 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'read-workspace-config-files': {
       return readWorkspaceConfigFilesSync(request);
+    }
+
+    case 'prepare-backup-download-stream': {
+      return prepareBackupDownloadStreamSync(request);
+    }
+
+    case 'read-backup-download-chunk': {
+      return readBackupDownloadChunkSync(request);
+    }
+
+    case 'close-backup-download-stream': {
+      closeBackupDownloadStreamSync(request.streamId);
+      return { ok: true };
     }
   }
 }

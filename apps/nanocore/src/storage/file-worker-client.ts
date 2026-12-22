@@ -24,6 +24,8 @@ import type {
   WorkspaceExportWorkerAdmission,
 } from '../storage-operations/workspace.js';
 import type {
+  FileWorkerBackupDownloadChunkResult,
+  FileWorkerBackupDownloadPlan,
   FileWorkerErrorCode,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
@@ -103,7 +105,10 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'retire-workspace-restore-slot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'prepare-backup-download-stream' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-backup-download-chunk' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'close-backup-download-stream' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -874,4 +879,41 @@ export function fileWorkerReadWorkspaceConfigFiles(
     { kind: 'read-workspace-config-files', ...input },
     signal
   );
+}
+
+export function fileWorkerPrepareBackupDownloadStream(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly backupId: string;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerBackupDownloadPlan> {
+  return sharedFileWorker.call<FileWorkerBackupDownloadPlan>(
+    { kind: 'prepare-backup-download-stream', ...input },
+    signal
+  );
+}
+
+export function fileWorkerReadBackupDownloadChunk(
+  input: {
+    readonly streamId: string;
+    readonly fileIndex: number;
+    readonly maxBytes: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerBackupDownloadChunkResult> {
+  return sharedFileWorker.call<FileWorkerBackupDownloadChunkResult>(
+    { kind: 'read-backup-download-chunk', ...input },
+    signal
+  );
+}
+
+export function fileWorkerCloseBackupDownloadStream(
+  input: { readonly streamId: string },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'close-backup-download-stream', ...input }, signal)
+    .then(() => undefined);
 }

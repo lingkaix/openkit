@@ -137,7 +137,6 @@ import {
   stageRestoredWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
   verifyPortableSqliteIntegrity,
-  verifyWorkspaceBackupLocalReferenceClosureSync,
   withReadOnlySqliteInWorker,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
@@ -168,7 +167,6 @@ import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import {
   ServerWorkspaceBackupPurposeSchema,
-  verifyServerWorkspaceBackupBundleSync,
   verifyServerWorkspaceBackupSealSync,
 } from '../storage/workspace-backup-bundle.js';
 import type {
@@ -2540,10 +2538,11 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       if (holdIds.length > 0) {
         throw refusal('workspace_deletion_blocked', 'workspace-delete-legal-hold', 'execute');
       }
+      // Fast metadata-only seal and identity proof on the shared writer (full verification runs on the file worker).
       let verifiedBackup: { readonly manifestDigest: string };
       try {
         const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-        verifiedBackup = verifyServerWorkspaceBackupBundleSync({
+        verifiedBackup = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
             'server',
@@ -2556,8 +2555,6 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           expectedBackupId: del.recoveryBackupId,
           expectedDeploymentId,
           expectedSourceGeneration: row.active_db_generation,
-          verifySqlite: verifyPortableSqliteIntegrity,
-          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
         });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
@@ -7817,7 +7814,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   tx,
                   now,
                   owner: { kind: 'workspace', workspaceId: task.workspaceId },
-                  contentRoot: join(task.stageDir, 'content'),
+                  contentRoot: join(task.stageDir, 'evidence', 'backend'),
                   requestId: null,
                 },
                 task.workspaceId,

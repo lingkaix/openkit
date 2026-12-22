@@ -326,6 +326,25 @@ export type FileWorkerRequest =
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly rootDir?: string | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'prepare-backup-download-stream';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-backup-download-chunk';
+      readonly streamId: string;
+      readonly fileIndex: number;
+      readonly maxBytes: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'close-backup-download-stream';
+      readonly streamId: string;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -403,6 +422,23 @@ export interface FileWorkerVerifyPlacedRestoreResult {
   readonly placedInventoryDigest: string;
   readonly fileCount: number;
   readonly totalBytes: number;
+}
+
+/** Off-Main verified and pre-sorted tar stream plan for `workspace.backup-download`. */
+export interface FileWorkerBackupDownloadPlan {
+  readonly streamId: string;
+  readonly orderedDirs: readonly { readonly path: string; readonly mode: number }[];
+  readonly files: readonly {
+    readonly path: string;
+    readonly bytes: number;
+    readonly mode: number;
+  }[];
+}
+
+/** One bounded chunk read and verified off-Main for `workspace.backup-download`. */
+export interface FileWorkerBackupDownloadChunkResult {
+  readonly chunk: Uint8Array;
+  readonly done: boolean;
 }
 
 export type { RawWorkspaceConfigFiles };

@@ -17,12 +17,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { Readable } from 'node:stream';
 import { zstdDecompressSync } from 'node:zlib';
 import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { importArtifact, withUploadedFile } from './artifacts.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import {
   importWorkspaceSkill,
@@ -31,10 +33,11 @@ import {
 } from './catalog/resource-catalog.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
+import { createKnowledgeOperationImplementations } from './knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
-import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
+import { createThread, createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
@@ -2490,13 +2493,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(tarDirModes.get('custom-notes/')).toBe(0o750);
     expect(tarDirModes.get('custom-notes/nested/')).toBe(0o750);
 
-    // B2: same-size mutation between fileWorkerVerifyWorkspaceBackup and opening the member fails the stream.
-    const origVerify = fileWorkerClient.fileWorkerVerifyWorkspaceBackup;
+    // B2 + review2-n1-8e7dd44fa A2: same-size mutation between off-Main prepare and reading the
+    // member fails the stream strictly inside the file worker (no Main-thread hashing).
+    const origPrepare = fileWorkerClient.fileWorkerPrepareBackupDownloadStream;
     const bundleNotePath = join(bundleNestedDir, 'entry.txt');
-    const verifySpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerVerifyWorkspaceBackup')
+    const prepareSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerPrepareBackupDownloadStream')
       .mockImplementationOnce(async (req, signal) => {
-        const res = await origVerify(req, signal);
+        const res = await origPrepare(req, signal);
         // Same byte length (16 bytes), different content, mutated in the timing window after verification.
         writeFileSync(bundleNotePath, 'TAMPERED-BYTES!!');
         chmodSync(bundleNotePath, 0o640);
@@ -2510,7 +2514,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
       await expect(resp.arrayBuffer()).rejects.toThrow(/changed during stream/i);
     } finally {
-      verifySpy.mockRestore();
+      prepareSpy.mockRestore();
       // Put original bytes back so restore test below uses the intact sealed bundle.
       writeFileSync(bundleNotePath, 'exact-16-bytes!!');
       chmodSync(bundleNotePath, 0o640);
@@ -2844,7 +2848,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // B1: fileAdmission refuses staging when destination space cannot hold backup + DB copy.
     const tinyAdmission = new FileStorageAdmission(
       dataRoot,
-      () => 100n * 1024n * 1024n * 1024n * 1024n
+      () => 0n,
+      () => 64n
     );
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
@@ -2982,5 +2987,311 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       acknowledgeLostSafety: true,
     });
     expect(replayBStillValid.disposition).toBe('restored');
+  });
+
+  it('review2-n1-8e7dd44fa A1: refuses 1-byte same-length tampering of Artifact payloads, file-backed work bodies, and Knowledge raw sources at capture and resealed verify', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-8e7d-a1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Owner Digest Closure',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+
+    // 1. Artifact file (6 bytes): 1-byte flip keeping exact length & mode refuses capture AND resealed verify.
+    const admission = new FileStorageAdmission(dataRoot, () => 0n);
+    const originalPayload = Buffer.from('abc123', 'utf8');
+    const payloadDigest = `sha256:${sha256Hex(originalPayload)}`;
+    const scope = workspaceHistory(dataRoot, ws.id, admin);
+    const imported = await withUploadedFile(
+      {
+        dataRoot,
+        workspaceId: ws.id,
+        admission,
+        source: Readable.from([originalPayload]),
+        byteLength: originalPayload.byteLength,
+        contentDigest: payloadDigest,
+      },
+      (payloadPath) =>
+        importArtifact(scope, {
+          actor: { kind: 'user', id: adminId },
+          requestId: randomUUID(),
+          title: 'Six Byte File',
+          mediaType: 'text/plain',
+          byteLength: originalPayload.byteLength,
+          contentDigest: payloadDigest,
+          payloadPath,
+        })
+    );
+    const artifactPayloadPath = join(
+      wsRoot,
+      'artifacts',
+      imported.artifactId,
+      'versions',
+      String(imported.artifactVersion),
+      'payload'
+    );
+    const origArtMode = lstatSync(artifactPayloadPath).mode & 0o777;
+    chmodSync(artifactPayloadPath, 0o600);
+    writeFileSync(artifactPayloadPath, 'abc124', 'utf8');
+    chmodSync(artifactPayloadPath, origArtMode);
+
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
+    expect(existsSync(backupsRoot) ? readdirSync(backupsRoot) : []).toEqual([]);
+
+    // Restore original Artifact bytes -> capture succeeds.
+    chmodSync(artifactPayloadPath, 0o600);
+    writeFileSync(artifactPayloadPath, originalPayload);
+    chmodSync(artifactPayloadPath, origArtMode);
+
+    const goodBakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: goodBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    // Tamper the Artifact payload INSIDE the sealed backup AND rewrite manifest.json + seal.json
+    // to match the tampered file without touching the Workspace DB -> verify MUST still refuse!
+    const goodBundleDir = join(backupsRoot, goodBakId);
+    const bundleArtRel = `artifacts/${imported.artifactId}/versions/${imported.artifactVersion}/payload`;
+    const bundleArtAbs = join(goodBundleDir, ...bundleArtRel.split('/'));
+    const bundleArtMode = lstatSync(bundleArtAbs).mode & 0o777;
+    chmodSync(bundleArtAbs, 0o600);
+    writeFileSync(bundleArtAbs, 'abc124', 'utf8');
+    chmodSync(bundleArtAbs, bundleArtMode);
+    const manifestPath = join(goodBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      inventory: Array<{ path: string; sha256: string }>;
+    };
+    const fileEntry = manifest.inventory.find((entry) => entry.path === bundleArtRel);
+    expect(fileEntry).toBeDefined();
+    fileEntry!.sha256 = `sha256:${sha256Hex('abc124')}`;
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    const sealPath = join(goodBundleDir, WORKSPACE_BACKUP_SEAL_FILE);
+    const seal = JSON.parse(readFileSync(sealPath, 'utf8')) as { manifestDigest: string };
+    seal.manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
+    writeFileSync(sealPath, `${JSON.stringify(seal, null, 2)}\n`, 'utf8');
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: goodBakId,
+      })
+    ).rejects.toThrow();
+
+    // 2. File-backed work ContentBody (>64 KiB under evidence/backend/sha256/): 1-byte flip refuses capture.
+    const coreScope = workspaceHistory(dataRoot, ws.id, CORE_CALLER);
+    const threadId = allocateEntityId('th');
+    const now = new Date().toISOString();
+    await createThread(coreScope, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: ws.id },
+      name: 'Large Body Thread',
+      status: 'active',
+      visibility: 'workspace',
+      entryPath: 'conversation',
+      createdAt: now,
+      updatedAt: now,
+      preview: 'large body',
+    } as never);
+    const turnId = allocateEntityId('tu');
+    await createTurn(coreScope, {
+      turn: {
+        id: turnId,
+        owner: { kind: 'workspace', workspaceId: ws.id },
+        threadId,
+        triggerActor: { kind: 'user', id: adminId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'large body',
+      start: true,
+    });
+    await recordTurn(coreScope, turnId, {
+      requestId: randomUUID(),
+      items: [
+        {
+          id: allocateEntityId('it'),
+          owner: { kind: 'workspace', workspaceId: ws.id },
+          threadId,
+          turnId,
+          type: 'user-message',
+          status: 'completed',
+          actor: { kind: 'user', id: adminId },
+          text: 'A'.repeat(70_000),
+          createdAt: now,
+          completedAt: now,
+        },
+      ],
+    });
+    await endTurn(coreScope, turnId, { outcome: 'completed', completedAt: now });
+
+    const shaDir = join(wsRoot, 'evidence', 'backend', 'sha256');
+    const bodyFiles = readdirSync(shaDir);
+    expect(bodyFiles.length).toBeGreaterThanOrEqual(1);
+    const bodyFilePath = join(shaDir, bodyFiles[0]!);
+    const origBodyBytes = readFileSync(bodyFilePath);
+    const origBodyMode = lstatSync(bodyFilePath).mode & 0o777;
+    const tamperedBody = Buffer.from(origBodyBytes);
+    tamperedBody[tamperedBody.length - 1] = tamperedBody[tamperedBody.length - 1]! ^ 0x01;
+    chmodSync(bodyFilePath, 0o600);
+    writeFileSync(bodyFilePath, tamperedBody);
+    chmodSync(bodyFilePath, origBodyMode);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    chmodSync(bodyFilePath, 0o600);
+    writeFileSync(bodyFilePath, origBodyBytes);
+    chmodSync(bodyFilePath, origBodyMode);
+
+    // 3. Knowledge managed raw source file: 1-byte flip keeping exact length & mode refuses capture.
+    const kbOps = createKnowledgeOperationImplementations({ dataRoot });
+    const kbContext: AdmittedOperationContext = {
+      kind: 'user',
+      caller: admin,
+      actorRef: { kind: 'user', id: adminId },
+      requestId: randomUUID(),
+      signal: undefined,
+    };
+    await kbOps['knowledge.source.register'](
+      {
+        workspaceId: ws.id,
+        requestId: randomUUID(),
+        kind: 'document',
+        title: 'Managed Source',
+        content: 'source-bytes-v1',
+      },
+      kbContext
+    );
+    const sourcesRoot = join(wsRoot, 'knowledge', 'raw', 'sources');
+    const sourceDirs = readdirSync(sourcesRoot);
+    expect(sourceDirs.length).toBeGreaterThanOrEqual(1);
+    const sourceDirPath = join(sourcesRoot, sourceDirs[0]!);
+    const rawFiles = readdirSync(sourceDirPath);
+    expect(rawFiles.length).toBeGreaterThanOrEqual(1);
+    const rawFilePath = join(sourceDirPath, rawFiles[0]!);
+    const origRawBytes = readFileSync(rawFilePath);
+    const origRawMode = lstatSync(rawFilePath).mode & 0o777;
+    const tamperedRaw = Buffer.from(origRawBytes);
+    tamperedRaw[tamperedRaw.length - 1] = tamperedRaw[tamperedRaw.length - 1]! ^ 0x01;
+    chmodSync(rawFilePath, 0o600);
+    writeFileSync(rawFilePath, tamperedRaw);
+    chmodSync(rawFilePath, origRawMode);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toThrow();
+    chmodSync(rawFilePath, 0o600);
+    writeFileSync(rawFilePath, origRawBytes);
+    chmodSync(rawFilePath, origRawMode);
+
+    // Once restored, capture succeeds cleanly across Artifact + large ContentBody + Knowledge source.
+    const cleanBakId = allocateEntityId('wsbak');
+    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: cleanBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    expect(captured.disposition).toBe('sealed');
+    const verified = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: cleanBakId,
+    });
+    expect(verified.disposition).toBe('verified');
+  });
+
+  it('review2-n1-8e7dd44fa B1: refuses retry with recovery_required when an unreceipted bundle manifest requestId disagrees with its seal', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-8e7d-b1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Seal Mismatch Recovery Scan',
+    });
+    const reqId = randomUUID();
+    const bak1 = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bak1,
+      purpose: 'backup',
+      requestId: reqId,
+    });
+
+    // Model pre-receipt cut (delete receipt + audit) and alter manifest.json request.requestId
+    // to another valid UUID WITHOUT updating seal.json.
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      coreDb.sqlite.prepare('DELETE FROM idempotency_requests').run();
+      coreDb.sqlite.prepare('DELETE FROM audit_events').run();
+    } finally {
+      coreDb.sqlite.close();
+    }
+    const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
+    const manifestPath = join(backupsRoot, bak1, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      request: { requestId: string };
+    };
+    manifest.request.requestId = randomUUID();
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+    // Verification refuses the damaged bundle.
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak1,
+      })
+    ).rejects.toThrow();
+
+    // Repeating the original request with another backupId MUST fail closed with recovery_required
+    // and MUST NOT publish a second backup directory.
+    const bak2 = allocateEntityId('wsbak');
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: reqId,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    expect(readdirSync(backupsRoot)).toEqual([bak1]);
   });
 });
