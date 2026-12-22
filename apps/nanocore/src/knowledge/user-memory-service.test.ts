@@ -1,17 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { type ActorRef, allocateEntityId } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { type ActorRef, allocateEntityId, deriveEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
+import { createThread } from '../runtime/work-history-writes.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { CoreStorageClient } from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
 } from '../test-support/storage-fixture.js';
+import { knowledgeProposalId } from './knowledge-records.js';
+import { KnowledgeNotebook } from './notebook.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -72,6 +83,8 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
   const fixtures: StorageFixture[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    await shutdownFileWorker();
     while (fixtures.length > 0) {
       await fixtures.pop()!.close();
     }
@@ -371,5 +384,536 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       caller: { kind: 'user', userId: bobId, isDeploymentAdministrator: false },
     };
     await expect(ops['memory.list']({}, mismatchedCtx)).rejects.toThrow(OperationError);
+  });
+
+  it('A1: registers a Source as the very first operation on a fresh user database without deadlocking, followed by a page create', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+
+    const firstSourceReqId = randomUUID();
+    const firstSourceInput = {
+      requestId: firstSourceReqId,
+      kind: 'document' as const,
+      title: 'First Source On Fresh User DB',
+      content: 'Initial source content.',
+    };
+    const registered = await ops['memory.source.register'](firstSourceInput, aliceCtx);
+    expect(registered.source.id).toMatch(/^ks_/);
+
+    // Verify aged memory.source.register replay + changed input conflict after 7-day expiry.
+    const userDbSrc = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      userDbSrc
+        .prepare(
+          'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+        )
+        .run('2019-12-25T00:00:00.000Z', '2020-01-01T00:00:00.000Z', firstSourceReqId);
+    } finally {
+      userDbSrc.close();
+    }
+    expect(await ops['memory.source.register'](firstSourceInput, aliceCtx)).toEqual(registered);
+    await expect(
+      ops['memory.source.register']({ ...firstSourceInput, title: 'Mutated title' }, aliceCtx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    const listed = await ops['memory.list']({}, aliceCtx);
+    const pageContent = makeUserMemoryPage(aliceId, 'FromSource', 'Grounded in first source.', [
+      `source:${registered.source.id}@${registered.source.contentDigest}`,
+    ]);
+    const created = await ops['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: listed.notebookRevision,
+        pageId: 'from-source',
+        content: pageContent,
+        summary: 'Create page after first source registration',
+      },
+      aliceCtx
+    );
+    expect(created.outcome).toBe('published');
+    expect((await ops['memory.read']({ pageId: 'from-source' }, aliceCtx)).page?.content).toContain(
+      'Grounded in first source.'
+    );
+  });
+
+  it('A2: keeps publication governed by user.sqlite on commit failure, expired receipts, deleted Audit, and ordinary stale-base conflicts', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+
+    const reqCreate = randomUUID();
+    const v1 = makeUserMemoryPage(aliceId, 'Notes', 'Version one.');
+    const createInput = {
+      requestId: reqCreate,
+      baseRevision: null,
+      pageId: 'notes',
+      content: v1,
+      summary: 'Create notes v1',
+    };
+    const created = await ops['memory.create'](createInput, aliceCtx);
+
+    // 1. Fail updateCommit once after Git candidate prep -> memory.read MUST still show v1, and exact retry MUST succeed.
+    const reqV2 = randomUUID();
+    const v2 = makeUserMemoryPage(aliceId, 'Notes', 'Version two.');
+    const v2Input = {
+      requestId: reqV2,
+      baseRevision: created.notebookRevision,
+      pageId: 'notes',
+      content: v2,
+      summary: 'Update notes to v2',
+    };
+    const origWrite = CoreStorageClient.prototype.write;
+    let failedOnce = false;
+    vi.spyOn(CoreStorageClient.prototype, 'write').mockImplementation(function (
+      this: CoreStorageClient,
+      target,
+      operation,
+      payload,
+      options
+    ) {
+      if (!failedOnce && operation.op === 'knowledge.memory.update-commit') {
+        failedOnce = true;
+        return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
+      }
+      return origWrite.call(this, target, operation, payload, options);
+    });
+    await expect(ops['memory.update'](v2Input, aliceCtx)).rejects.toBeInstanceOf(OperationError);
+    expect(failedOnce).toBe(true);
+    expect((await ops['memory.read']({ pageId: 'notes' }, aliceCtx)).page?.content).toContain(
+      'Version one.'
+    );
+
+    const updatedV2 = await ops['memory.update'](v2Input, aliceCtx);
+    expect(updatedV2.outcome).toBe('published');
+    expect((await ops['memory.read']({ pageId: 'notes' }, aliceCtx)).page?.content).toContain(
+      'Version two.'
+    );
+
+    // 2. Move BOTH initial create (baseRevision: null) and later update receipts past the 7-day retention window.
+    const userDb = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      const pastCreated = '2019-12-25T00:00:00.000Z';
+      const pastExpires = '2020-01-01T00:00:00.000Z';
+      userDb
+        .prepare(
+          'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id IN (?, ?)'
+        )
+        .run(pastCreated, pastExpires, reqCreate, reqV2);
+    } finally {
+      userDb.close();
+    }
+
+    // Exact repeat of initial memory.create (baseRevision: null) after expiry returns original revision.
+    expect(await ops['memory.create'](createInput, aliceCtx)).toEqual(created);
+    // Changed summary on initial memory.create (both null and current baseRevision) returns 409 idempotency_key_conflict.
+    await expect(
+      ops['memory.create']({ ...createInput, summary: 'Mutated create summary' }, aliceCtx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    await expect(
+      ops['memory.create'](
+        {
+          ...createInput,
+          baseRevision: updatedV2.notebookRevision,
+          summary: 'Mutated create base',
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    // Exact repeat of later memory.update after expiry returns the exact committed result (never conflict or recovery_required).
+    expect(await ops['memory.update'](v2Input, aliceCtx)).toEqual(updatedV2);
+
+    // Reusing reqV2 with current base and changed page MUST refuse without changing memory.read!
+    await expect(
+      ops['memory.update'](
+        {
+          requestId: reqV2,
+          baseRevision: updatedV2.notebookRevision,
+          pageId: 'notes',
+          content: makeUserMemoryPage(aliceId, 'Notes', 'Changed payload on expired key.'),
+          summary: 'Mutated payload',
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    expect((await ops['memory.read']({ pageId: 'notes' }, aliceCtx)).page?.content).toContain(
+      'Version two.'
+    );
+
+    // Control: removing ONLY knowledge.notebook.admit for aged reqCreate fails closed with recovery_required.
+    const userDbRemoveAdmit = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      userDbRemoveAdmit
+        .prepare(
+          `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.notebook.admit'`
+        )
+        .run(reqCreate);
+    } finally {
+      userDbRemoveAdmit.close();
+    }
+    await expect(ops['memory.create'](createInput, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
+    // 3. Distinct command (memory.create) reusing reqV2 MUST succeed without colliding with memory.update's admission Audit.
+    const createdSibling = await ops['memory.create'](
+      {
+        requestId: reqV2,
+        baseRevision: updatedV2.notebookRevision,
+        pageId: 'sibling',
+        content: makeUserMemoryPage(aliceId, 'Sibling', 'Created with same requestId.'),
+        summary: 'Create sibling page',
+      },
+      aliceCtx
+    );
+    expect(createdSibling.outcome).toBe('published');
+    expect(await ops['memory.update'](v2Input, aliceCtx)).toEqual(updatedV2);
+
+    // 4. Ordinary stale-base conflict with a fresh requestId still returns 409 conflict.
+    await expect(
+      ops['memory.update'](
+        {
+          requestId: randomUUID(),
+          baseRevision: created.notebookRevision,
+          pageId: 'notes',
+          content: makeUserMemoryPage(aliceId, 'Notes', 'Stale write.'),
+          summary: 'Stale base',
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+
+    // 5. Deleting ONLY the receipt row (missing live receipt) fails closed with recovery_required.
+    const reqMissingReceipt = randomUUID();
+    const missingReceiptInput = {
+      requestId: reqMissingReceipt,
+      baseRevision: createdSibling.notebookRevision,
+      pageId: 'notes',
+      content: makeUserMemoryPage(aliceId, 'Notes', 'Version missing receipt.'),
+      summary: 'Update notes for missing receipt probe',
+    };
+    const updatedMR = await ops['memory.update'](missingReceiptInput, aliceCtx);
+    const userDbMR = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      userDbMR
+        .prepare('DELETE FROM idempotency_requests WHERE request_id = ?')
+        .run(reqMissingReceipt);
+    } finally {
+      userDbMR.close();
+    }
+    await expect(ops['memory.update'](missingReceiptInput, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
+    // 6. Tampering ONLY with completion Audit notebookAdmission.inputDigest fails closed with recovery_required.
+    const reqTamper = randomUUID();
+    const tamperInput = {
+      requestId: reqTamper,
+      baseRevision: updatedMR.notebookRevision,
+      pageId: 'notes',
+      content: makeUserMemoryPage(aliceId, 'Notes', 'Version tamper check.'),
+      summary: 'Update notes for completion Audit check',
+    };
+    const updatedTamper = await ops['memory.update'](tamperInput, aliceCtx);
+    expect(await ops['memory.update'](tamperInput, aliceCtx)).toEqual(updatedTamper);
+    const userDbTamper = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      const row = userDbTamper
+        .prepare(
+          `SELECT audit_event_id, notebook_admission_json FROM audit_events
+           WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.notebook.update'`
+        )
+        .get(reqTamper) as { audit_event_id: string; notebook_admission_json: string };
+      const parsed = JSON.parse(row.notebook_admission_json) as Record<string, unknown>;
+      parsed.inputDigest = `sha256:${'f'.repeat(64)}`;
+      userDbTamper
+        .prepare('UPDATE audit_events SET notebook_admission_json = ? WHERE audit_event_id = ?')
+        .run(JSON.stringify(parsed), row.audit_event_id);
+    } finally {
+      userDbTamper.close();
+    }
+    await expect(ops['memory.update'](tamperInput, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
+    // 7. Deleting ONLY the Audit rows of a committed update causes exact replay to fail closed with recovery_required.
+    const reqV3 = randomUUID();
+    const v3Input = {
+      requestId: reqV3,
+      baseRevision: updatedTamper.notebookRevision,
+      pageId: 'notes',
+      content: makeUserMemoryPage(aliceId, 'Notes', 'Version three.'),
+      summary: 'Update notes to v3',
+    };
+    const updatedV3 = await ops['memory.update'](v3Input, aliceCtx);
+    expect(await ops['memory.update'](v3Input, aliceCtx)).toEqual(updatedV3);
+    const userDb2 = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      userDb2
+        .prepare('DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ?')
+        .run(reqV3);
+    } finally {
+      userDb2.close();
+    }
+    await expect(ops['memory.update'](v3Input, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+  });
+
+  it('A3: refuses an uncommitted accepted Review file on read and decide, and commits user.sqlite before review persistence on real acceptance', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+
+    const basePage = makeUserMemoryPage(aliceId, 'Base', 'Initial memory.');
+    const created = await ops['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: null,
+        pageId: 'base',
+        content: basePage,
+        summary: 'Seed base page',
+      },
+      aliceCtx
+    );
+
+    // Stage a valid Agent Proposal + retained candidate commit.
+    const draftReqId = randomUUID();
+    const ownerScope = { kind: 'user' as const, userId: aliceId };
+    const proposalId = knowledgeProposalId(ownerScope, draftReqId);
+    const proposedBytes = makeUserMemoryPage(aliceId, 'Proposed', 'Agent suggested preference.');
+    const memoryRoot = userMemoryRoot(dataRoot, aliceId);
+    const nb = new KnowledgeNotebook({
+      repositoryPath: join(memoryRoot, 'notebook.git'),
+      selectedRevision: created.notebookRevision,
+    });
+    const candidateRevision = await nb.prepareAsync({
+      baseRevision: created.notebookRevision,
+      changes: { 'proposed.md': proposedBytes },
+      metadata: {
+        summary: 'Propose new preference page',
+        producer: { kind: 'agent', id: 'memory-agent', responsibleUserId: aliceId },
+        authority: { kind: 'proposal', proposalId },
+        changeRequest: {
+          requestId: draftReqId,
+          inputDigest: sha256(proposedBytes),
+        },
+        sourceReferences: [],
+        externallyInfluenced: false,
+      },
+    });
+    await nb.retainCandidateAsync({ proposalId, candidateRevision });
+    const proposalsDir = join(memoryRoot, 'proposals');
+    mkdirSync(proposalsDir, { recursive: true });
+    const proposalDoc = [
+      '---',
+      'type: "proposal"',
+      'review_required: true',
+      'created_at: "2026-12-22T00:00:00.000Z"',
+      '---',
+      'Propose new preference page',
+      '',
+    ].join('\n');
+    writeFileSync(join(proposalsDir, `${proposalId}.md`), proposalDoc, 'utf8');
+    const preview = await ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx);
+
+    // Simulate a crash/stop that left an accepted Review file WITHOUT committing user.sqlite or publishing Git.
+    const decideReqId = randomUUID();
+    const reviewsDir = join(memoryRoot, 'reviews');
+    mkdirSync(reviewsDir, { recursive: true });
+    const reviewFilePath = join(reviewsDir, `${proposalId}.json`);
+    writeFileSync(
+      reviewFilePath,
+      JSON.stringify({
+        ownerScope,
+        proposalId,
+        decisions: [
+          {
+            reviewId: deriveEntityId('kr', {
+              ownerScope,
+              proposalId,
+              requestId: decideReqId,
+            }),
+            proposalId,
+            ownerScope,
+            requestId: decideReqId,
+            decision: 'accepted',
+            actor: { kind: 'user', id: aliceId },
+            proposalDigest: preview.proposalDigest,
+            baseRevision: preview.baseRevision,
+            candidateRevision: preview.candidateRevision,
+            changedPageIds: ['proposed'],
+            contentDigest: sha256(
+              JSON.stringify([{ path: 'proposed.md', content: proposedBytes }])
+            ),
+            targetAbsentAtDecision: true,
+            decidedAt: '2026-12-22T00:01:00.000Z',
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    // Read path and repeat decide MUST both fail closed with recovery_required (never report applied!).
+    await expect(
+      ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx)
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await expect(
+      ops['memory.proposal.decide'](
+        {
+          proposalId,
+          requestId: decideReqId,
+          decision: 'accepted',
+          proposalDigest: preview.proposalDigest,
+          baseRevision: preview.baseRevision,
+          candidateRevision: preview.candidateRevision,
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect((await ops['memory.read']({ pageId: 'proposed' }, aliceCtx)).page).toBeNull();
+
+    // Remove the uncommitted Review file and run a real acceptance -> commits user.sqlite, publishes, replays cleanly.
+    rmSync(reviewFilePath);
+    const decideInput = {
+      proposalId,
+      requestId: randomUUID(),
+      decision: 'accepted' as const,
+      proposalDigest: preview.proposalDigest,
+      baseRevision: preview.baseRevision,
+      candidateRevision: preview.candidateRevision,
+    };
+    const accepted = await ops['memory.proposal.decide'](decideInput, aliceCtx);
+    expect(accepted.status).toBe('accepted');
+    expect(accepted.application?.notebookRevision).toBe(candidateRevision);
+    expect((await ops['memory.read']({ pageId: 'proposed' }, aliceCtx)).page?.content).toContain(
+      'Agent suggested preference.'
+    );
+    expect(await ops['memory.proposal.decide'](decideInput, aliceCtx)).toEqual(accepted);
+
+    // Age accepted proposal decision receipt past 7 days -> exact repeat returns accepted, changed decision returns 409 idempotency_key_conflict.
+    const userDbProp = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      userDbProp
+        .prepare(
+          'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+        )
+        .run('2019-12-25T00:00:00.000Z', '2020-01-01T00:00:00.000Z', decideInput.requestId);
+    } finally {
+      userDbProp.close();
+    }
+    expect(await ops['memory.proposal.decide'](decideInput, aliceCtx)).toEqual(accepted);
+    await expect(
+      ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, aliceCtx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+  });
+
+  it('A4 + A5: searches unpinned literal queries in both Latin and non-Latin scripts and keeps Main-loop latency within budget', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+
+    // Create private Assistant Timeline for memory.search.
+    await createThread(
+      {
+        dataRoot,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        caller: aliceCtx.caller,
+      },
+      {
+        id: allocateEntityId('th'),
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Private Timeline',
+        preview: 'Private Timeline',
+        entryPath: 'conversation',
+        visibility: 'private',
+        privateOwnerUserId: aliceId,
+        status: 'active',
+        createdAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      }
+    );
+
+    const samples: number[] = [];
+    const intervalMs = 5;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      samples.push(Math.max(0, now - lastTick - intervalMs));
+      lastTick = now;
+    }, intervalMs);
+
+    try {
+      const bilingual = makeUserMemoryPage(
+        aliceId,
+        'Bilingual',
+        'Deploy checklist: wren checklist and 部署规范 notes.'
+      );
+      await ops['memory.create'](
+        {
+          requestId: randomUUID(),
+          baseRevision: null,
+          pageId: 'bilingual',
+          content: bilingual,
+          summary: 'Add bilingual memory page',
+        },
+        aliceCtx
+      );
+
+      const latinSearch = await ops['memory.search'](
+        {
+          workspaceId: fixture.workspaceId,
+          query: 'wren',
+          limit: 5,
+          pinnedReferences: [],
+          states: ['active'],
+        },
+        aliceCtx
+      );
+      expect(latinSearch.selected.map((hit) => hit.reference.objectId)).toEqual(['bilingual']);
+
+      const cjkSearch = await ops['memory.search'](
+        {
+          workspaceId: fixture.workspaceId,
+          query: '部署规范',
+          limit: 5,
+          pinnedReferences: [],
+          states: ['active'],
+        },
+        aliceCtx
+      );
+      expect(cjkSearch.selected.map((hit) => hit.reference.objectId)).toEqual(['bilingual']);
+    } finally {
+      clearInterval(timer);
+    }
+
+    const sorted = [...samples].sort((a, b) => a - b);
+    const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] ?? 0;
+    const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
+    expect(p99).toBeLessThanOrEqual(20);
+    expect(p999).toBeLessThanOrEqual(50);
   });
 });

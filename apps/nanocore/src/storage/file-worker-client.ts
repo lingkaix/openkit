@@ -49,16 +49,23 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-save' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'user-kb-config' }>, 'id'>;
 
-const MUTATING_REQUEST_KINDS = new Set<FileWorkerRequest['kind']>([
-  'write-atomic',
-  'write-content-verified',
-  'sync-tree',
-  'ensure-workspace-kb-config',
-  'config-save',
-  'config-delete',
-]);
+function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
+  if (request.kind === 'user-kb-config') return request.ensure;
+  return (
+    request.kind === 'write-atomic' ||
+    request.kind === 'write-content-verified' ||
+    request.kind === 'sync-tree' ||
+    request.kind === 'ensure-workspace-kb-config' ||
+    request.kind === 'config-save' ||
+    request.kind === 'config-delete' ||
+    request.kind === 'append-text-durable'
+  );
+}
 
 type WorkerOutcome =
   | { readonly ok: true; readonly value: unknown }
@@ -167,7 +174,7 @@ class SharedFileWorkerClient {
     }
     const slot = this.ensureWorker();
     const id = this.nextId++;
-    const mutating = MUTATING_REQUEST_KINDS.has(request.kind);
+    const mutating = isMutatingFileWorkerRequest(request);
     const activeScope = postedFileWorkScope.getStore();
 
     let settleWorker!: PendingTask['settle'];
@@ -422,4 +429,47 @@ export function fileWorkerDeleteConfigFile(
   signal?: AbortSignal
 ): Promise<ConfigDeleteResult> {
   return sharedFileWorker.call<ConfigDeleteResult>({ kind: 'config-delete', input }, signal);
+}
+
+export function fileWorkerAppendTextDurable(
+  input: {
+    readonly parentDir: string;
+    readonly dir: string;
+    readonly fileName: string;
+    readonly text: string;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'append-text-durable', ...input }, signal)
+    .then(() => undefined);
+}
+
+export function fileWorkerReadJsonlDir(
+  input: {
+    readonly parentDir: string;
+    readonly dir: string;
+    readonly filePattern: string;
+  },
+  signal?: AbortSignal
+): Promise<readonly { readonly name: string; readonly text: string }[]> {
+  return sharedFileWorker
+    .call<{ readonly files: readonly { readonly name: string; readonly text: string }[] }>(
+      { kind: 'read-jsonl-dir', ...input },
+      signal
+    )
+    .then((res) => res.files);
+}
+
+export function fileWorkerUserKnowledgeConfig(
+  input: {
+    readonly configPath: string;
+    readonly memoryRoot: string;
+    readonly ensure: boolean;
+  },
+  signal?: AbortSignal
+): Promise<string | null> {
+  return sharedFileWorker
+    .call<{ readonly knowledgeBaseId: string | null }>({ kind: 'user-kb-config', ...input }, signal)
+    .then((res) => res.knowledgeBaseId);
 }

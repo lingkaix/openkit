@@ -1,16 +1,28 @@
-import { constants, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  writeSync,
+} from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parentPort } from 'node:worker_threads';
-import { WorkspaceConfigSchema } from '@openkit/config-schema';
+import { UserConfigSchema, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  compareCodeUnits,
   KnowledgeBaseIdSchema,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
+  assertCanonicalDirectory,
   readCanonicalTextFile,
   STORAGE_LIMITS,
   syncCanonicalDirectory,
@@ -338,6 +350,95 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'config-delete':
       return deleteConfigFileSync(request.input);
+
+    case 'append-text-durable': {
+      assertCanonicalDirectory(request.parentDir);
+      if (!lstatSync(request.dir, { throwIfNoEntry: false })) {
+        mkdirSync(request.dir, { mode: 0o700 });
+      }
+      assertCanonicalDirectory(request.dir);
+      const targetPath = join(request.dir, request.fileName);
+      const flags =
+        constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+      const fd = openSync(targetPath, flags, 0o600);
+      try {
+        writeSync(fd, request.text, undefined, 'utf8');
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      syncCanonicalDirectory(request.dir);
+      return { ok: true };
+    }
+
+    case 'read-jsonl-dir': {
+      if (!lstatSync(request.parentDir, { throwIfNoEntry: false })) {
+        return { files: [] };
+      }
+      assertCanonicalDirectory(request.parentDir);
+      if (!lstatSync(request.dir, { throwIfNoEntry: false })) {
+        return { files: [] };
+      }
+      assertCanonicalDirectory(request.dir);
+      const pattern = new RegExp(request.filePattern);
+      const entries = readdirSync(request.dir, { withFileTypes: true }).sort((a, b) =>
+        compareCodeUnits(a.name, b.name)
+      );
+      const files: Array<{ readonly name: string; readonly text: string }> = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || !pattern.test(entry.name)) {
+          throw new WorkerTaskError('recovery_required', 'Unexpected file in durable ledger dir.');
+        }
+        files.push({
+          name: entry.name,
+          text: readCanonicalTextFile(join(request.dir, entry.name)),
+        });
+      }
+      return { files };
+    }
+
+    case 'user-kb-config': {
+      const { configPath, memoryRoot, ensure } = request;
+      const readExisting = (): string | null => {
+        if (!lstatSync(configPath, { throwIfNoEntry: false })) return null;
+        try {
+          const parsed = readRetainedV1(
+            parseJsoncObject(readCanonicalTextFile(configPath)),
+            (val) => UserConfigSchema.parse(val)
+          );
+          return parsed.defaultKnowledgeBaseId ?? null;
+        } catch {
+          throw new WorkerTaskError('recovery_required', 'User config is unreadable.');
+        }
+      };
+      const existing = readExisting();
+      if (!ensure) {
+        return { knowledgeBaseId: existing };
+      }
+      if (existing) {
+        if (!lstatSync(memoryRoot, { throwIfNoEntry: false })) {
+          throw new WorkerTaskError('recovery_required', 'Orphaned user Knowledge Base config.');
+        }
+        return { knowledgeBaseId: KnowledgeBaseIdSchema.parse(existing) };
+      }
+      const knowledgeBaseId = allocateEntityId('kb');
+      const mount = creationManagedKnowledgeMount(knowledgeBaseId);
+      const configDir = dirname(configPath);
+      mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      const rawText = existsSync(configPath)
+        ? readCanonicalTextFile(configPath)
+        : `${JSON.stringify(writeRetainedV1({}))}\n`;
+      const options = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
+      let updated = applyEdits(
+        rawText,
+        modify(rawText, ['defaultKnowledgeBaseId'], knowledgeBaseId, options)
+      );
+      updated = applyEdits(updated, modify(updated, ['knowledgeMounts'], [mount], options));
+      readRetainedV1(parseJsoncObject(updated), (value) => UserConfigSchema.parse(value));
+      atomicWrite(configPath, updated);
+      syncCanonicalDirectory(configDir);
+      return { knowledgeBaseId };
+    }
   }
 }
 

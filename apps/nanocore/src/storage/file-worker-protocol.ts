@@ -92,6 +92,28 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'config-delete';
       readonly input: ConfigDeleteInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'append-text-durable';
+      readonly parentDir: string;
+      readonly dir: string;
+      readonly fileName: string;
+      readonly text: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-jsonl-dir';
+      readonly parentDir: string;
+      readonly dir: string;
+      readonly filePattern: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'user-kb-config';
+      readonly configPath: string;
+      readonly memoryRoot: string;
+      readonly ensure: boolean;
     };
 
 /** One Knowledge search match projected strictly inside the file worker (no page body on Main). */
