@@ -134,7 +134,7 @@ Humans own maintenance delegation and required decisions. The Knowledge Store ow
 
 One fixed-base edit can change several files, repair links and update page states. Final validation prevents invalid active content, broken affected references, source disclosure and silent overwrites; temporary draft inconsistencies are allowed. Notebook history retains exact old/new content and responsible actor/producer history. There is no separate page-counter/full-byte archive or merge/split workflow. A content version is not proof of truth or authorization for future operations.
 
-Success requires published content plus the existing command and audit evidence. Failure before publication leaves the earlier version intact; missing or contradictory post-publication command evidence is explicit recovery-required, not permission to replay or fabricate a receipt. Exact historical reads still require current scope/source permissions.
+Failure before publication leaves the earlier version intact. Exact historical reads still require current scope/source permissions.
 
 Archival excludes a retained page from ordinary retrieval. Explicit removal/forgetting retains its required human confirmation. Forgetting blocks active and normal historical retrieval, stale candidate application and automatic resurrection from the same sources; independently retained evidence and backup bytes remain subject to their disclosed retention. Ordinary forgetting does not promise physical erasure. User restoration and import cannot bypass suppression or revoked source authority.
 
@@ -190,7 +190,7 @@ Knowledge and personal Memory written from an externally influenced agent contex
 - Workspace Knowledge MUST expose one typed OKF Notebook page contract for direct human list/create/edit/delete and history. A second KnowledgeEntry type system or `openkit_entry_kind` metadata MUST NOT be retained; the existing OKF type owns page meaning. The Notebook owner defines public projections and one publication mechanism.
 - Generated learning MUST retain source lineage and explicit publication authority; a model MUST NOT self-authorize or self-confirm its factual claims.
 - Ordinary delegated publication requires explicit current maintenance authority; only an authorized human can supply a required Knowledge Review.
-- A required Review is not proof of publication. Published revision, exact content and existing operation evidence must agree; missing Audit or command receipt prevents a success or replay claim even when the content ref advanced.
+- A required Review alone cannot prove publication. The published revision, exact content, required Audit and command evidence MUST agree even when the content ref advanced. [Command Idempotency](protocol.md#command-idempotency) governs receipt validity and replay.
 - Restore and reversal create new exact-base revisions; they preserve old evidence and cannot silently overwrite later edits or undo external effects.
 - Workspace-only, imported, reconstructed, or standalone Knowledge provenance MUST NOT masquerade as completed worker output.
 - Worker receipt of selected Knowledge requires its owning Context Package delivery trace or the exact answer bytes in its existing Knowledge Manager capability call.

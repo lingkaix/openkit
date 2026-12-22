@@ -501,7 +501,7 @@
       "versionMarkerOrIdentity": "J(app), through 0004_audit_authentication; ordinary Audit requires schema_version 1; kernel_format_version 2; schema_digest is definitionVersion; app/schema/record revisions and write_schema_revision",
       "readerBoundary": "API/light-apps.ts and C/generative-kernel/{native,commands}.ts require the admitted definition and exact native columns. definition_source_json records optional selected-template provenance",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "Direct schema edits clear template provenance. The implementation has no schema_revisions table or down migration. Pre-stable Kernel receipt lookup is actor-free. Earlier actor-scoped rows remain stored and do not serve replay or reuse detection; there is no migration or dual lookup. The candidate release notes disclose that discontinuity and add no upgrade step. Expired App request identities remain until App retention ends and return recovery_required on reuse; ordinary native pruning never removes them."
+      "gapOrLimit": "Direct schema edits clear template provenance. The implementation has no schema_revisions table or down migration. Pre-stable Kernel receipt lookup is actor-free. Earlier actor-scoped rows remain stored and do not serve replay or reuse detection; there is no migration or dual lookup. The candidate release notes disclose that discontinuity and add no upgrade step. App request identities remain until App retention ends. Ordinary native pruning preserves them. Command replay follows docs/core/protocol.md#command-idempotency."
     },
     {
       "family": "Light App immutable definitions",

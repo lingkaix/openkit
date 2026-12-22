@@ -202,13 +202,7 @@ Strict protocol schemas remain the conformance source of truth. Browser and SDK 
 
 ## Command Reliability Projection
 
-Transport bindings MUST preserve command idempotency semantics from `docs/core/protocol.md`.
-
-Communication owns retry placement and transport failure handling, not the idempotency ledger definition.
-
-If an HTTP request, SSE reconnect, bridge retry, agent retry, or client retry repeats the same command with the same `requestId`, Core must not create duplicate turns, items, approvals, artifacts, knowledge records, or Worker launches.
-
-Transport-specific retry behavior is allowed only when the semantic command result remains idempotent.
+Communication owns retry placement and transport failure handling. Transport bindings MUST follow [Command Idempotency](protocol.md#command-idempotency).
 
 ## Acknowledged Command Delivery
 
