@@ -7,7 +7,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { isConversationTurn, isCoordinatorTurn } from '../runtime/core-run-turns.js';
+import { isAnsweredByCore, isCoordinatorTurn } from '../runtime/core-run-turns.js';
 import { StoredGoalV1Schema } from '../runtime/goal-retained-v1.js';
 import type { StorageReadTx } from './control-store.js';
 import {
@@ -120,7 +120,7 @@ export function requiresAgent(
   turnId: string,
   agentId: string | null | undefined
 ) {
-  return !!agentId && !isConversationTurn(tx, turnId);
+  return !!agentId && !isAnsweredByCore(tx, turnId);
 }
 
 export type GoalFact = z.output<typeof StoredGoalV1Schema>;

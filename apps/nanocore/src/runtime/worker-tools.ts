@@ -160,7 +160,7 @@ export function createWorkerTools(
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
   const { admission, dataRoot, runtimeConfig, shutdown } = services;
   const builtIn = new Map([
-    [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(dataRoot, ports.captureFile)],
+    [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(services, ports.captureFile)],
     [OPENKIT_GENERATIVE_MCP_ID, createOpenkitGenerativeTools(services)],
   ]);
 

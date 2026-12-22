@@ -10,6 +10,7 @@ import {
 import {
   conversationAnswerId,
   GOAL_COORDINATOR_AGENT_ID,
+  KNOWLEDGE_MANAGER_AGENT_ID,
   SERVER_STOPPED,
 } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
@@ -54,6 +55,12 @@ export function assistantResultItem(turn: Turn): Item | undefined {
 function refusalItemId(turnId: string): string {
   return deriveEntityId('it', ['assistant-refusal', turnId]);
 }
+
+/** Names of the Agents that are Core itself and no Assistant of a person. */
+const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
+  [GOAL_COORDINATOR_AGENT_ID, 'Coordinator'],
+  [KNOWLEDGE_MANAGER_AGENT_ID, 'Knowledge Manager'],
+]);
 
 export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
 
@@ -146,13 +153,22 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       : end(input.turn, role.name, outcome, 'failed'));
   }
 
-  /** Runs a Turn that has started, and returns at once. Its end shows in the stored Turn. */
-  function start(turn: TurnMetadata, history: WorkspaceHistoryScope, role: AssistantRole): void {
+  /**
+   * Runs a Turn that has started. The run goes on whether or not anybody waits for it.
+   *
+   * @returns When the run has ended. How it ended shows only in the stored Turn.
+   */
+  function start(
+    turn: TurnMetadata,
+    history: WorkspaceHistoryScope,
+    role: AssistantRole
+  ): Promise<void> {
     const stop = new AbortController();
     const ended = run(role, { turn, history }, stop.signal)
       .catch((error) => logRedactedErrorCause('assistant_turn_not_ended', error))
       .finally(() => runs.delete(turn.id));
     runs.set(turn.id, { stop, ended });
+    return ended;
   }
 
   return {
@@ -201,7 +217,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         for (const turn of await listUnfinishedCoreTurns(history)) {
           await end(
             turn,
-            turn.agentId === GOAL_COORDINATOR_AGENT_ID ? 'Coordinator' : 'Assistant',
+            CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant',
             {
               kind: 'refused',
               code: SERVER_STOPPED,

@@ -1,0 +1,186 @@
+// openkit-test-platform: posix
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  type ModelRequest,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import { page } from '../test-support/workspace-content.js';
+
+/* What a person gets who asks the Knowledge Manager, by the promises of docs/core/knowledge.md. */
+
+let core: Core;
+let provider: ModelProvider;
+let team: Awaited<ReturnType<typeof seedTeam>>;
+const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+
+beforeAll(async () => {
+  team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  core = await start();
+  await write('ferry', 'Ferry timetable', 'The ferry to the island leaves at nine.');
+  await write('bread', 'Bread', 'Knead the dough for ten minutes.');
+});
+beforeEach(() => {
+  provider.requests.length = 0;
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const call = (operation: string, input: object, person: Person = team.owner) =>
+  core.call(operation, { workspaceId: team.workspaceId, ...input }, person.session);
+
+async function write(id: string, title: string, text: string) {
+  const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
+  const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
+  const content = page(title, text, owner);
+  ok(
+    await call('knowledge.notebook.create', {
+      baseRevision,
+      path: `${id}.md`,
+      summary: `Add ${id}`,
+      content,
+    })
+  );
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
+const resultOf = (request: ModelRequest) => lastToolResult(request) as any;
+const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: input }] });
+const handIn = (answer: string, citationIds: string[], uncertainty: string | null = null) =>
+  use('knowledge_result', { answer, citationIds, uncertainty });
+
+/** A model that searches, reads the first page that it finds, and answers with it. */
+const reader = (answer: string, query: string) => (request: ModelRequest) => {
+  const result = resultOf(request);
+  if (result === undefined) return use('knowledge_retrieval', { query });
+  if (result.selected)
+    return use('knowledge_page_read', { pageId: result.selected[0]?.pageId ?? 'none' });
+  return handIn(answer, [result.pageId]);
+};
+
+it('Knowledge Manager: answers from pages that the model read, in a Turn of its own', async () => {
+  provider.answer = reader('It leaves at nine.', 'island ferry');
+  const question = 'When does the island ferry leave?';
+  const answer = ok(await call('knowledge.ask', { question }));
+  const { pages, notebookRevision } = ok(await call('knowledge.notebook.list', {}));
+  const { contentDigest } = pages.find(({ id }: { id: string }) => id === 'ferry');
+  expect(answer).toMatchObject({
+    answer: 'It leaves at nine.',
+    uncertainty: null,
+    citations: [{ revision: notebookRevision, contentDigest, sourceReferences: [] }],
+  });
+  expect(answer.citations[0].reference).toContain('/ferry');
+  const { threadId, turnId } = answer;
+  const turn = ok(await call('turn.read', { threadId, turnId }));
+  expect(turn).toMatchObject({ status: 'completed', agentId: 'knowledge-manager' });
+  expect(JSON.stringify(turn.items)).toContain(question);
+  // Nothing is asked of the model after the answer.
+  expect(provider.requests).toHaveLength(3);
+  // The question of one person stays with that person.
+  expect(await call('turn.read', { threadId, turnId }, team.member)).toMatchObject({ status: 404 });
+
+  const projected = ok(await call('knowledge.answer', { query: question }));
+  expect(projected).toMatchObject({
+    operation: 'answer',
+    caller: 'app-api',
+    outcome: 'answered',
+    answer: 'It leaves at nine.',
+    citations: [
+      {
+        title: 'Ferry timetable',
+        excerpt: 'The ferry to the island leaves at nine.',
+        contentDigest,
+      },
+    ],
+  });
+});
+
+it('Retrieval And Context: refuses a citation without evidence, and says once that an answer is missing', async () => {
+  const refusals: unknown[] = [];
+  const steps = [
+    () => ({ text: 'It leaves at noon.' }),
+    () => handIn('It leaves at noon.', [], 'Nothing was found.'),
+    () => use('knowledge_retrieval', { query: 'dough' }),
+    (found: { selected: { pageId: string }[] }) => handIn('At noon.', [found.selected[0]!.pageId]),
+    () => handIn('The notebook does not tell.', []),
+    () => handIn('The notebook does not tell.', [], 'No page speaks about it.'),
+  ];
+  provider.answer = (request) => {
+    const result = resultOf(request);
+    if (typeof result === 'string') refusals.push(result);
+    return steps.shift()!(result);
+  };
+  const answer = ok(await call('knowledge.ask', { question: 'When does the moon ferry leave?' }));
+  expect(answer).toMatchObject({
+    answer: 'The notebook does not tell.',
+    citations: [],
+    uncertainty: 'No page speaks about it.',
+  });
+  expect(refusals).toHaveLength(3);
+
+  provider.answer = () => ({ text: 'I will not use the Tool.' });
+  provider.requests.length = 0;
+  const failed = await call('knowledge.ask', { question: 'When does the ferry leave?' });
+  expect(failed).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
+  expect(provider.requests).toHaveLength(2);
+  const { threadId, turnId } = failed.body.details;
+  expect(ok(await call('turn.read', { threadId, turnId }))).toMatchObject({ status: 'failed' });
+});
+
+it('Retrieval And Context: gives no answer from a page that changed while the model wrote it', async () => {
+  let pageId = '';
+  provider.answer = (request) => {
+    const result = resultOf(request);
+    if (result?.content) {
+      ({ pageId } = result);
+      return { text: 'Let me think.', hold: true };
+    }
+    return pageId ? handIn('It leaves at nine.', [pageId]) : reader('', 'island ferry')(request);
+  };
+  const asked = call('knowledge.ask', { question: 'When does the island ferry leave?' });
+  await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
+  const text = 'The ferry to the island leaves at ten.';
+  const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
+  ok(
+    await call('knowledge.notebook.update', {
+      baseRevision,
+      summary: 'New time',
+      changes: [{ path: 'ferry.md', content: page('Ferry timetable', text, owner) }],
+    })
+  );
+  provider.settle('complete');
+  expect(await asked).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
+});
+
+it('Knowledge Manager: a question that a crash cut off ends, and its model is not asked again', async () => {
+  provider.answer = () => ({ text: 'Thinking', hold: true });
+  const asked = call('knowledge.ask', { question: 'When does the ferry leave?' }).catch(() => null);
+  await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  await core.kill();
+  await asked;
+  core = await start();
+  const { items: threads } = ok(await call('thread.list', {}));
+  const states = threads
+    .filter(({ entryPath }: { entryPath: string }) => entryPath === 'knowledge-manager')
+    .map(({ id }: { id: string }) => call('thread.items', { threadId: id }));
+  const items = (await Promise.all(states)).flatMap((reply) => ok(reply).items);
+  expect(
+    items.filter(({ title }: { title?: string }) => title?.startsWith('Knowledge Manager request'))
+  ).toHaveLength(1);
+  expect(provider.requests).toHaveLength(1);
+});

@@ -2,7 +2,11 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
@@ -41,23 +45,51 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
   accepted(reply);
   const { tools } = JSON.parse(reply.text).result;
   expect(tools.map(({ name }: { name: string }) => name).sort()).toEqual([
+    'knowledge_ask',
     SUBMIT,
     'work_input_request',
   ]);
   expect(tools.find(({ name }: { name: string }) => name === SUBMIT).description).toContain(
     `/openkit/sessions/${worker.lineage.launchId}/outputs`
   );
-  expect(await use(worker, 'knowledge_ask', { question: 'Which bird?' })).toMatchObject({
+  expect(await use(worker, 'knowledge_tell', { content: 'A bird.' })).toMatchObject({
     code: 'tool_unavailable',
   });
   expect((await worker.tools('another-server')).status).toBe(404);
+});
+
+it('A-POL-118: a Worker gets the answer of the Knowledge Manager, whose work the team can read', async () => {
+  const { worker, read } = await runningWorker();
+  provider.answer = (request) =>
+    lastToolResult(request) === undefined
+      ? { toolCalls: [{ name: 'knowledge_retrieval', arguments: { query: 'bird' } }] }
+      : {
+          toolCalls: [
+            {
+              name: 'knowledge_result',
+              arguments: { answer: 'Unknown.', citationIds: [], uncertainty: 'No page tells.' },
+            },
+          ],
+        };
+  const answer = await use(worker, 'knowledge_ask', { question: 'Which bird?' });
+  expect(answer).toMatchObject({
+    answer: 'Unknown.',
+    citations: [],
+    uncertainty: 'No page tells.',
+  });
+  const { threadId, turnId } = answer;
+  expect(await read('turn.read', { threadId, turnId })).toMatchObject({
+    status: 'completed',
+    agentId: 'knowledge-manager',
+  });
+  expect(await read('thread.read', { threadId })).toMatchObject({ visibility: 'workspace' });
 });
 
 it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', async () => {
   const { worker, read } = await runningWorker(await restricted('work_input_request', 'prohibit'));
   const reply = await worker.tools('openkit-work');
   const names = JSON.parse(reply.text).result.tools.map(({ name }: { name: string }) => name);
-  expect(names).toEqual([SUBMIT]);
+  expect(names.sort()).toEqual(['knowledge_ask', SUBMIT]);
   const question = { id: 'side', header: 'Side', question: 'Left or right?', options: null };
   const questions = [{ ...question, isOther: true, isSecret: false }];
   const input = { requestId: randomUUID(), prompt: 'The path divides.', questions };

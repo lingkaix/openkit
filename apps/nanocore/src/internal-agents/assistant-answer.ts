@@ -56,6 +56,13 @@ export interface AssistantQuestion {
   readonly refusalOf?: (error: unknown) => AssistantRefusal | null;
   /** Reads the answer from the messages of the run. By default it is the last text. */
   readonly readAnswer?: (messages: readonly AgentMessage[]) => string;
+  /** For an answer that the model hands in with a Tool. */
+  readonly handedIn?: {
+    /** Whether the answer is there. The model is not called again after it. */
+    readonly isDone: () => boolean;
+    /** What the model is told, once, when it stops without handing in an answer. */
+    readonly reminder: string;
+  };
   /** How the use of the model is attributed. */
   readonly usage: {
     readonly agentId: string;
@@ -64,6 +71,8 @@ export interface AssistantQuestion {
     readonly endpoint: 'quick_chat' | 'responses';
   };
 }
+
+const isToolCall = ({ type }: { readonly type: string }): boolean => type === 'toolCall';
 
 /** The text of the last message of a run. */
 export function lastAnswerText(messages: readonly AgentMessage[]): string {
@@ -199,20 +208,37 @@ export async function answerWithModel(
       callProvider: provider,
     });
     answering = true;
-    const exit = await runInternalAgentLoop(
-      {
-        systemPrompt,
-        tools,
-        model,
-        messages: window.messages,
-        limits: window.limits,
-        signal: window.signal,
-      },
-      async (call) => {
-        await window.assertCurrent();
-        return provider(call);
-      }
-    );
+    const { handedIn } = question;
+    const ask = (messages: readonly AgentMessage[], limits: InternalAgentLoopInput['limits']) =>
+      runInternalAgentLoop(
+        { systemPrompt, tools, model, messages, limits, signal: window.signal },
+        async (call) => {
+          if (handedIn?.isDone())
+            return { message: { role: 'assistant', content: [], truncated: false } };
+          await window.assertCurrent();
+          return provider(call);
+        }
+      );
+    let exit = await ask(window.messages, window.limits);
+    if (handedIn && exit.kind === 'quiescent' && !handedIn.isDone()) {
+      const answers = exit.messages
+        .slice(window.messages.length)
+        .flatMap((message) => (message.role === 'assistant' ? [message] : []));
+      const toolCalls = answers.flatMap(({ content }) => content).filter(isToolCall).length;
+      const { maxModelTurns, maxToolCalls } = window.limits;
+      if (answers.length < maxModelTurns && toolCalls < maxToolCalls)
+        exit = await ask(
+          [
+            ...exit.messages,
+            { role: 'user', content: [{ type: 'text', text: handedIn.reminder }] },
+          ],
+          {
+            ...window.limits,
+            maxModelTurns: maxModelTurns - answers.length,
+            maxToolCalls: maxToolCalls - toolCalls,
+          }
+        );
+    }
     await window.assertCurrent();
     if (exit.kind === 'quiescent') {
       const text = (question.readAnswer ?? lastAnswerText)(exit.messages);

@@ -19,7 +19,7 @@ import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import {
   conversationMessageId,
   hasAssistantAnswer,
-  isConversationTurn,
+  isAnsweredByCore,
   isCoordinatorTurn,
 } from './core-run-turns.js';
 import { putItems } from './history-items.js';
@@ -339,9 +339,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     validateOutput: (value: unknown) => value as readonly TurnMetadata[],
     handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
       listUnfinishedTurnRows(ctx.tx, owner)
-        .filter(
-          ({ turn: { id } }) => isConversationTurn(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id)
-        )
+        .filter(({ turn: { id } }) => isAnsweredByCore(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id))
         .map((row) => row.turn),
   },
 });

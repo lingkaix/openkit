@@ -1,4 +1,6 @@
+import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
+import { createKnowledgeQuestionOperations } from '../knowledge/knowledge-questions.js';
 import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retrieval.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import {
@@ -12,9 +14,14 @@ import {
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
+import type { GatewayModule } from './gateway.js';
 
 /** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, review attention, and self User Memory. */
-export function createKnowledgeModule(services: CoreServices): CoreModule {
+export function createKnowledgeModule(
+  services: CoreServices,
+  gateway: GatewayModule,
+  turns: AssistantTurns
+): CoreModule {
   return {
     owner: 'Knowledge',
     operations: {
@@ -23,6 +30,7 @@ export function createKnowledgeModule(services: CoreServices): CoreModule {
         dataRoot: services.dataRoot,
         runtimeConfig: services.runtimeConfig,
       }),
+      ...createKnowledgeQuestionOperations(services, gateway, turns),
       ...createKnowledgeRetrievalOperations({
         dataRoot: services.dataRoot,
         serverId: services.deploymentId,

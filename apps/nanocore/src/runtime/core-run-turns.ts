@@ -12,6 +12,9 @@ import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 /** The Agent of a Goal that plans its work. */
 export const GOAL_COORDINATOR_AGENT_ID = 'goal-coordinator';
 
+/** The Agent that answers questions from the Knowledge of a Workspace and maintains it. */
+export const KNOWLEDGE_MANAGER_AGENT_ID = 'knowledge-manager';
+
 /** Error of a Turn that Core ran and that ended only because the server stopped. */
 export const SERVER_STOPPED = 'server_stopped';
 
@@ -23,6 +26,11 @@ export function conversationMessageId(turnId: string): string {
 /** The Item that tells why a Turn of the Goal Coordinator started. */
 export function goalWakeItemId(turnId: string): string {
   return deriveEntityId('it', ['goal-wake', turnId]);
+}
+
+/** The Item that tells what the Knowledge Manager was asked for. */
+export function knowledgeWorkItemId(turnId: string): string {
+  return deriveEntityId('it', ['knowledge-work', turnId]);
 }
 
 /** The Item that holds the answer of a Turn that Core runs. */
@@ -47,9 +55,9 @@ export function hasAssistantAnswer(tx: StorageReadTx, threadId: string): boolean
     );
 }
 
-/** Whether a Turn answers a message of a person. It is no work of an Agent of the Thread. */
-export function isConversationTurn(tx: StorageReadTx, turnId: string): boolean {
-  return hasItem(tx, conversationMessageId(turnId));
+/** Whether a Turn has no Agent of its Thread: Core answers a message or a request for Knowledge. */
+export function isAnsweredByCore(tx: StorageReadTx, turnId: string): boolean {
+  return hasItem(tx, conversationMessageId(turnId)) || hasItem(tx, knowledgeWorkItemId(turnId));
 }
 
 /** Whether a Turn is the Coordinator of the Goal that owns the Thread. It holds the Goal's Agent. */

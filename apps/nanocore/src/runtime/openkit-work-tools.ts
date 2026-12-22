@@ -1,10 +1,17 @@
 import { createReadStream } from 'node:fs';
 import { posix } from 'node:path';
+import {
+  type JsonOperationId,
+  KnowledgeAskRequestSchema,
+  OPERATION_DEFINITIONS,
+  operationToolName,
+} from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { deriveEntityId, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { z } from 'zod';
+import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -18,6 +25,7 @@ import {
   WorkSubmitArtifactArgsSchema,
 } from './openkit-work-supply.js';
 import { createSecretCheck } from './worker-file-secrets.js';
+import { availableOperations, requestOfCall, workerEntry } from './worker-operation-entry.js';
 import { workerToolOperations } from './worker-tool-operations.js';
 import type {
   CallingWorker,
@@ -34,6 +42,10 @@ import type {
 
 /** What a person can be asked in one request. */
 const QUESTION_BYTES = 16 * 1024;
+
+const KNOWLEDGE_ASK = 'knowledge.ask' satisfies JsonOperationId;
+const KNOWLEDGE_ASK_TOOL = operationToolName(KNOWLEDGE_ASK);
+const KnowledgeQuestionArgsSchema = KnowledgeAskRequestSchema.omit({ workspaceId: true });
 
 /** One finished file that the Host copied out of the Sandbox of a running Worker. */
 export interface CapturedWorkerFile {
@@ -81,9 +93,10 @@ export async function connectWorker(
 
 /** Opens the Tools of OpenKit for the package of one Worker. */
 export function createOpenkitWorkTools(
-  dataRoot: string,
+  services: CoreServices,
   captureFile: CaptureWorkerFile
 ): (environment: AgentEnvironmentPackage) => ToolServer {
+  const { dataRoot } = services;
   const ask: Tool = (worker, value, { signal }) => {
     const { requestId, prompt, questions } = parse(WorkRequestInputArgsSchema, value);
     if (questions.some(({ isSecret }) => isSecret))
@@ -181,11 +194,32 @@ export function createOpenkitWorkTools(
     return { answer: { artifactId }, run };
   };
 
+  const askKnowledge: Tool = ({ environment }, value, use) => {
+    const input = parse(KnowledgeQuestionArgsSchema, value);
+    const run = async (callId: string) => {
+      const definition = OPERATION_DEFINITIONS[KNOWLEDGE_ASK];
+      const entry = workerEntry(environment, definition, requestOfCall(callId), use);
+      return services.invoke(KNOWLEDGE_ASK, input, entry);
+    };
+    return { run };
+  };
+
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
     ['work_artifact_submit', submit],
+    [KNOWLEDGE_ASK_TOOL, askKnowledge],
   ]);
+
+  /** The Tools that no administrator turned off. */
+  async function offered(): Promise<ReadonlySet<string>> {
+    const available = await availableOperations(services, [KNOWLEDGE_ASK]);
+    return new Set(
+      [...tools.keys()].filter(
+        (name) => name !== KNOWLEDGE_ASK_TOOL || available.has(KNOWLEDGE_ASK)
+      )
+    );
+  }
 
   return (environment) => ({
     id: OPENKIT_WORK_MCP_ID,
@@ -193,9 +227,14 @@ export function createOpenkitWorkTools(
     needsRunningTurn: true,
     givesMcpResults: false,
     supplies: (toolName) => tools.has(toolName),
-    describe: async () => ({ transport: 'builtin', health: 'ready', toolNames: [...tools.keys()] }),
-    list: async () =>
-      OPENKIT_WORK_TOOLS.filter(({ name }) => tools.has(name)).map(
+    describe: async () => ({
+      transport: 'builtin',
+      health: 'ready',
+      toolNames: [...(await offered())],
+    }),
+    list: async () => {
+      const names = await offered();
+      return OPENKIT_WORK_TOOLS.filter(({ name }) => names.has(name)).map(
         ({ name, description, inputSchema }) => ({
           name,
           description:
@@ -204,7 +243,8 @@ export function createOpenkitWorkTools(
               : description,
           inputSchema,
         })
-      ),
+      );
+    },
     find: async (toolName, use) => {
       const tool = tools.get(toolName);
       return tool

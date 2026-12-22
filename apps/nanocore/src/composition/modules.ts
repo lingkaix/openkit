@@ -46,7 +46,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createAgentsModule(services),
     createGoalsModule(services, gateway, assistant.turns),
     createFilesModule(services),
-    createKnowledgeModule(services),
+    createKnowledgeModule(services, gateway, assistant.turns),
     hosts,
     execution,
     createLightAppsModule(services),
