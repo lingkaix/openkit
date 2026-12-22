@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createRuntimeConfigManager } from './config/runtime-config.js';
+import type { AdmittedOperationContext } from './operation-contract.js';
 import { createGate, getGate } from './runtime/gate.js';
 import { goalOperations } from './runtime/goal-commands.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
@@ -21,6 +23,7 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from './runtime/worker-storage-binding-records.js';
+import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
@@ -44,6 +47,7 @@ import {
   recoverWorkspaceLifecyclesOffMain,
   unarchiveWorkspaceOffMain,
 } from './workspace-lifecycle-service.js';
+import { createWorkspaceOperations } from './workspace-operations.js';
 import { createWorkspaceOffMain } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
@@ -766,4 +770,232 @@ it('W4 and W1 both deny a pending approval and retain distinct reasons', async (
     status: 'failed',
     error: { code: 'restored_from_snapshot' },
   });
+});
+
+function makePublicArchiveContext(requestId: string): AdmittedOperationContext {
+  return {
+    kind: 'public',
+    delivery: 'human',
+    actor: {
+      userId: caller.userId,
+      kind: 'local',
+      isDeploymentAdministrator: true,
+      roles: ['deployment_administrator'],
+    },
+    caller,
+    actorRef: { kind: 'user', id: caller.userId },
+    requestId,
+    publicRequestId: requestId,
+    authentication: { kind: 'session', credentialId: null },
+    scope: { kind: 'authorized-workspace-set', workspaceIds: [workspaceId] },
+    signal: undefined,
+  } as AdmittedOperationContext;
+}
+
+function listIfPresent(dir: string): string[] {
+  return existsSync(dir) ? readdirSync(dir) : [];
+}
+
+function committedWorkspaceEdges(targetWorkspaceId: string): string[] {
+  const db = openCoreDb(dataRoot);
+  try {
+    return (
+      db.sqlite
+        .prepare(
+          `SELECT edge_id FROM lifecycle_original_commits WHERE json_extract(intent_json, '$.subjectId') = ? ORDER BY edge_id`
+        )
+        .all(targetWorkspaceId) as Array<{ edge_id: string }>
+    ).map((row) => row.edge_id);
+  } finally {
+    db.sqlite.close();
+  }
+}
+
+it('public workspace.archive with deleteAfter reserves destination space and skips final publication and W8 on low space', async () => {
+  let admissionChecks = 0;
+  const tinyAdmission = new FileStorageAdmission(
+    dataRoot,
+    () => 0n,
+    () => {
+      admissionChecks++;
+      return 64n;
+    }
+  );
+  const ops = createWorkspaceOperations({
+    dataRoot,
+    runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    fileAdmission: tinyAdmission,
+  });
+  const requestId = randomUUID();
+  const result = await ops['workspace.archive']!(
+    { workspaceId, deleteAfter: true },
+    makePublicArchiveContext(requestId)
+  );
+  expect(result).toEqual({ workspaceId, state: 'archived', deletionPending: true });
+  expect(admissionChecks).toBeGreaterThan(0);
+
+  const backupDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+  const closureDir = join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId);
+  const liveRoot = join(dataRoot, 'workspaces', workspaceId);
+  expect(listIfPresent(backupDir)).toEqual([]);
+  expect(listIfPresent(closureDir)).toEqual([]);
+  expect(existsSync(liveRoot)).toBe(true);
+
+  const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId });
+  expect(reg.kind === 'registry' && reg.record).toMatchObject({
+    lifecycleState: 'archived',
+    deleteAfter: true,
+  });
+  await shutdownAllCoreStorageClients();
+  expect(committedWorkspaceEdges(workspaceId)).not.toContain('W8');
+
+  // Once space returns, boot completes the pending deletion cleanly.
+  const healthyAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+  await recoverWorkspaceLifecyclesOffMain(dataRoot, undefined, {
+    fileAdmission: healthyAdmission,
+  });
+  expect(await lifecycleState()).toBe('deleted');
+  expect(existsSync(liveRoot)).toBe(false);
+  expect(listIfPresent(backupDir)).toHaveLength(1);
+  expect(listIfPresent(closureDir)).toHaveLength(1);
+});
+
+it('boot finishing Archiving with deleteAfter reserves destination space and skips final publication and W8 on low space', async () => {
+  const before = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId,
+  });
+  if (before.kind !== 'registry' || !before.record) throw new Error('Missing Workspace registry');
+  const requestId = randomUUID();
+  const client = getCoreStorageClient(dataRoot);
+  await client.withWorkspaceFreeze(workspaceId, async () => {
+    await client.write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.lifecycleArchiveCommit,
+      {
+        caller,
+        commit: {
+          dataRoot,
+          workspaceId,
+          edgeId: 'W4',
+          expectedRegistryRevision: before.record!.registryRevision,
+          deleteAfter: true,
+          requestId,
+        },
+      }
+    );
+  });
+  expect(await lifecycleState()).toBe('archiving');
+
+  await shutdownAllCoreStorageClients();
+  let admissionChecks = 0;
+  const tinyAdmission = new FileStorageAdmission(
+    dataRoot,
+    () => 0n,
+    () => {
+      admissionChecks++;
+      return 64n;
+    }
+  );
+  await recoverWorkspaceLifecyclesOffMain(dataRoot, undefined, { fileAdmission: tinyAdmission });
+  expect(admissionChecks).toBeGreaterThan(0);
+
+  const backupDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+  const closureDir = join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId);
+  const liveRoot = join(dataRoot, 'workspaces', workspaceId);
+  const afterBoot = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId,
+  });
+  expect(afterBoot.kind === 'registry' && afterBoot.record).toMatchObject({
+    lifecycleState: 'archived',
+    deleteAfter: true,
+  });
+  expect(listIfPresent(backupDir)).toEqual([]);
+  expect(listIfPresent(closureDir)).toEqual([]);
+  expect(existsSync(liveRoot)).toBe(true);
+  await shutdownAllCoreStorageClients();
+  expect(committedWorkspaceEdges(workspaceId)).not.toContain('W8');
+
+  // A subsequent boot while already Archived with deleteAfter still refuses on low space.
+  const checksBeforeRetry = admissionChecks;
+  await recoverWorkspaceLifecyclesOffMain(dataRoot, undefined, { fileAdmission: tinyAdmission });
+  expect(admissionChecks).toBeGreaterThan(checksBeforeRetry);
+  expect(await lifecycleState()).toBe('archived');
+  expect(listIfPresent(backupDir)).toEqual([]);
+  expect(listIfPresent(closureDir)).toEqual([]);
+  expect(existsSync(liveRoot)).toBe(true);
+
+  // When space returns, boot completes the pending deletion.
+  const healthyAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+  await recoverWorkspaceLifecyclesOffMain(dataRoot, undefined, {
+    fileAdmission: healthyAdmission,
+  });
+  expect(await lifecycleState()).toBe('deleted');
+  expect(existsSync(liveRoot)).toBe(false);
+  expect(listIfPresent(backupDir)).toHaveLength(1);
+  expect(listIfPresent(closureDir)).toHaveLength(1);
+});
+
+it('deferred watchDrain archive-delete wakeup preserves destination admission on low space', async () => {
+  const { turnId, item } = await openCall();
+  let admissionChecks = 0;
+  const tinyAdmission = new FileStorageAdmission(
+    dataRoot,
+    () => 0n,
+    () => {
+      admissionChecks++;
+      return 64n;
+    }
+  );
+  const ops = createWorkspaceOperations({
+    dataRoot,
+    runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    fileAdmission: tinyAdmission,
+  });
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(
+      ops['workspace.archive']!(
+        { workspaceId, deleteAfter: true },
+        makePublicArchiveContext(randomUUID())
+      )
+    ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect(await lifecycleState()).toBe('archiving');
+
+    const final = {
+      ...item,
+      status: 'completed' as const,
+      result: 'published',
+      completedAt: new Date().toISOString(),
+    };
+    await endTurn(history(), turnId, { outcome: 'completed', items: [final] });
+    await expect.poll(lifecycleState, { timeout: 3000, interval: 50 }).toBe('archived');
+    await expect
+      .poll(
+        () =>
+          admissionChecks > 0 &&
+          warnSpy.mock.calls.some(
+            (call) => call[0] === 'Workspace deletion remains pending.' && call[1] === workspaceId
+          ),
+        { timeout: 3000, interval: 50 }
+      )
+      .toBe(true);
+  } finally {
+    warnSpy.mockRestore();
+  }
+
+  const backupDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+  const closureDir = join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId);
+  const liveRoot = join(dataRoot, 'workspaces', workspaceId);
+  expect(listIfPresent(backupDir)).toEqual([]);
+  expect(listIfPresent(closureDir)).toEqual([]);
+  expect(existsSync(liveRoot)).toBe(true);
+  const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId });
+  expect(reg.kind === 'registry' && reg.record).toMatchObject({
+    lifecycleState: 'archived',
+    deleteAfter: true,
+  });
+  await shutdownAllCoreStorageClients();
+  expect(committedWorkspaceEdges(workspaceId)).not.toContain('W8');
 });

@@ -1593,6 +1593,8 @@ export function createWorkspaceOperations(
           workspaceId: value.workspaceId,
           deleteAfter: value.deleteAfter,
           requestId: lifecycleRequestId(context),
+          fileAdmission,
+          signal: context.signal,
         });
       } catch (error) {
         throwWorkspaceError(error);

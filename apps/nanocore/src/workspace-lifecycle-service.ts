@@ -56,11 +56,20 @@ async function requireOwnerOrAdminForLifecycle(
 
 type ArchiveWait = { readonly turnId: string; readonly deadline: string };
 type ArchiveRevision = Pick<CoreWorkspaceRegistryRecord, 'workspaceId' | 'registryRevision'>;
+type ArchiveContinuationOptions = {
+  readonly fileAdmission?: FileStorageAdmission | undefined;
+  readonly signal?: AbortSignal | undefined;
+};
 
 // A wakeup is only a hint. The W4 original and current selection decide on every pass.
 const waits = new WeakMap<CoreStorageClient, Map<string, () => void>>();
 const shutdownSignals = new WeakMap<CoreStorageClient, AbortSignal>();
-function watchDrain(dataRoot: string, record: ArchiveRevision, pending: readonly ArchiveWait[]) {
+function watchDrain(
+  dataRoot: string,
+  record: ArchiveRevision,
+  pending: readonly ArchiveWait[],
+  fileAdmission?: FileStorageAdmission
+) {
   const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
   const active = waits.get(client) ?? new Map<string, () => void>();
@@ -93,7 +102,10 @@ function watchDrain(dataRoot: string, record: ArchiveRevision, pending: readonly
         current.record.registryRevision !== registryRevision
       )
         return;
-      await finishArchive(dataRoot, current.record, CORE_CALLER);
+      await finishArchive(dataRoot, current.record, CORE_CALLER, {
+        fileAdmission,
+        signal: shutdown,
+      });
     }).catch((error) => {
       if (!(error instanceof OperationError && error.code === 'workspace_lifecycle_conflict'))
         console.warn('Workspace archive is still pending.', workspaceId);
@@ -112,7 +124,8 @@ function watchDrain(dataRoot: string, record: ArchiveRevision, pending: readonly
 async function finishArchive(
   dataRoot: string,
   record: CoreWorkspaceRegistryRecord,
-  caller: StorageCaller
+  caller: StorageCaller,
+  options?: ArchiveContinuationOptions
 ) {
   const { workspaceId, registryRevision, activeDbGeneration } = record;
   if (activeDbGeneration === null)
@@ -124,7 +137,8 @@ async function finishArchive(
   const { evidence, actorUserId, requestId } = await measureWorkspaceDrainEvidenceOffMain(
     dataRoot,
     record,
-    activeDbGeneration
+    activeDbGeneration,
+    options?.fileAdmission
   );
   const client = getCoreStorageClient(dataRoot);
   const operation = record.deleteAfter
@@ -145,13 +159,14 @@ async function finishArchive(
     })
   );
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
-  return w5.value.deleteAfter ? continueArchiveDeletion(dataRoot, w5.value) : w5.value;
+  return w5.value.deleteAfter ? continueArchiveDeletion(dataRoot, w5.value, options) : w5.value;
 }
 
 async function measureWorkspaceDrainEvidenceOffMain(
   dataRoot: string,
   record: { readonly workspaceId: string; readonly registryRevision: number },
-  generation: number
+  generation: number,
+  fileAdmission?: FileStorageAdmission
 ): Promise<{ evidence: WorkspaceEdgeEvidence; requestId: string; actorUserId: string }> {
   const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
@@ -163,7 +178,7 @@ async function measureWorkspaceDrainEvidenceOffMain(
     revision: registryRevision,
     caller: CORE_CALLER,
   });
-  const resume = watchDrain(dataRoot, record, waiting);
+  const resume = watchDrain(dataRoot, record, waiting, fileAdmission);
   const { actorUserId, requestId } = await client.read(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.archiveOriginRead,
@@ -220,6 +235,8 @@ type LifecycleRequest = {
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly deleteAfter?: boolean | undefined;
+  readonly fileAdmission?: FileStorageAdmission | undefined;
+  readonly signal?: AbortSignal | undefined;
 };
 async function checkAttempt(
   dataRoot: string,
@@ -302,7 +319,10 @@ export async function archiveWorkspaceOffMain(
       }
 
       if (currentRecord.lifecycleState === 'archiving')
-        currentRecord = await finishArchive(dataRoot, currentRecord, input.caller);
+        currentRecord = await finishArchive(dataRoot, currentRecord, input.caller, {
+          fileAdmission: input.fileAdmission,
+          signal: input.signal,
+        });
       if (
         currentRecord.lifecycleState !== 'archived' &&
         currentRecord.lifecycleState !== 'deleted'
@@ -397,7 +417,7 @@ type ArchiveDelete = Omit<DirectDelete, 'confirmation'>;
 async function continueArchiveDeletion(
   dataRoot: string,
   record: CoreWorkspaceRegistryRecord,
-  options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
+  options?: ArchiveContinuationOptions
 ): Promise<CoreWorkspaceRegistryRecord> {
   const { workspaceId, registryRevision } = record;
   try {
@@ -414,6 +434,7 @@ async function continueArchiveDeletion(
         caller,
         expectedRegistryRevision: registryRevision,
         fileAdmission: options?.fileAdmission,
+        signal: options?.signal,
       },
       true
     );
@@ -893,12 +914,16 @@ export async function recoverWorkspaceLifecyclesOffMain(
   options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
 ): Promise<void> {
   if (shutdown) shutdownSignals.set(getCoreStorageClient(dataRoot), shutdown);
+  const continuationOptions: ArchiveContinuationOptions = {
+    fileAdmission: options?.fileAdmission,
+    signal: shutdown,
+  };
   const pending = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'delete-after-list' });
   if (pending.kind === 'delete-after-list') {
     for (const record of pending.records) {
       try {
         await withWorkspacePublisherGate(dataRoot, record.workspaceId, () =>
-          continueArchiveDeletion(dataRoot, record, options)
+          continueArchiveDeletion(dataRoot, record, continuationOptions)
         );
       } catch {
         // Isolate local failure per Workspace; preserve healthy Workspaces.
@@ -910,7 +935,7 @@ export async function recoverWorkspaceLifecyclesOffMain(
     for (const record of archiving.records) {
       if (record.activeDbGeneration === null) continue;
       try {
-        await finishArchive(dataRoot, record, CORE_CALLER);
+        await finishArchive(dataRoot, record, CORE_CALLER, continuationOptions);
       } catch {
         // Leave for operator inspection if transition fails.
       }
