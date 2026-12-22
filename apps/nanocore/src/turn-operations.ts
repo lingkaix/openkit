@@ -1,0 +1,79 @@
+import type {
+  GOVERNANCE_OPERATION_DEFINITIONS,
+  OperationInput,
+  OperationOutput,
+  TURN_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
+import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
+import { OperationError } from './operation-error.js';
+import { listEvidenceBundles } from './runtime/evidence-bundle-reads.js';
+import { submitTurnFeedback } from './runtime/feedback.js';
+import { getTurn, type WorkspaceHistoryScope, workspaceHistory } from './runtime/work-history.js';
+import { projectProductTurn } from './turn-error-presentation.js';
+
+/** What Execution knows about a Turn that History does not store. */
+export interface TurnExecutionFacts {
+  readonly contextPackageDigest: string | null;
+  readonly preparation?: OperationOutput<'turn.read'>['preparation'];
+}
+
+export type ReadTurnExecutionFacts = (
+  input: OperationInput<'turn.read'>,
+  context: AdmittedOperationContext
+) => Promise<TurnExecutionFacts>;
+
+type TurnFamily = Pick<
+  FamilyImplementations<
+    typeof TURN_OPERATION_DEFINITIONS & typeof GOVERNANCE_OPERATION_DEFINITIONS
+  >,
+  'turn.read' | 'turn.feedback' | 'evidence.bundle-list'
+>;
+
+/** Reports a missing record and one that this caller may not see in the same way. */
+export async function foundRecord<T>(read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (error) {
+    if (error instanceof StoreRecordNotFoundError)
+      throw new OperationError('not_found', error.message, 404, { cause: error });
+    throw error;
+  }
+}
+
+/** Reads and feedback of one Turn, and the evidence that Turns left behind. */
+export function createTurnOperations(
+  dataRoot: string,
+  readExecutionFacts: ReadTurnExecutionFacts = async () => ({ contextPackageDigest: null })
+): TurnFamily {
+  const historyOf = (
+    workspaceId: string,
+    context: AdmittedOperationContext
+  ): WorkspaceHistoryScope => ({
+    ...workspaceHistory(dataRoot, workspaceId, context.caller),
+    signal: context.signal,
+  });
+  return {
+    'turn.read': async (input, context) => {
+      const turn = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
+      if (turn.threadId !== input.threadId)
+        throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
+      const { contextPackageDigest, preparation } = await readExecutionFacts(input, context);
+      return {
+        ...projectProductTurn(turn),
+        contextPackageDigest,
+        ...(preparation ? { preparation } : {}),
+      };
+    },
+    'turn.feedback': async ({ turnId, ...submission }, context) => {
+      if (context.scope.kind !== 'workspace')
+        throw new OperationError('not_found', `Turn not found: ${turnId}`, 404);
+      const scope = historyOf(context.scope.workspaceId, context);
+      return foundRecord(submitTurnFeedback(scope, turnId, submission, context.actorRef));
+    },
+    'evidence.bundle-list': async ({ workspaceId }, context) => ({
+      workspaceId,
+      evidenceBundles: await listEvidenceBundles(historyOf(workspaceId, context)),
+    }),
+  };
+}

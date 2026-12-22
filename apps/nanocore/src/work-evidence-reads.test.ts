@@ -1,0 +1,132 @@
+import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { recordWorkspaceAuditEvent } from './audit-events.js';
+import { createAuditOperations } from './audit-operations.js';
+import type { AdmittedOperationContext } from './operation-contract.js';
+import { openThread } from './runtime/thread-commands.js';
+import { workspaceHistory } from './runtime/work-history.js';
+import { createTurn } from './runtime/work-history-writes.js';
+import { CORE_CALLER } from './storage/storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { createTurnOperations } from './turn-operations.js';
+
+const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
+const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
+
+let fixture: StorageFixture;
+let privateThread: string;
+let turnId: string;
+
+const contextOf = (userId: string) => {
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  return {
+    kind: 'public',
+    actor: { userId, kind: 'session' },
+    actorRef: { kind: 'user', id: userId },
+    caller,
+    scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+  } as AdmittedOperationContext;
+};
+
+beforeEach(async () => {
+  fixture = createStorageFixture([OWNER, MEMBER]);
+  const { dataRoot, workspaceId } = fixture;
+  ({ id: privateThread } = await openThread(
+    workspaceHistory(dataRoot, workspaceId, contextOf(OWNER).caller),
+    {
+      actor: { kind: 'user', id: OWNER },
+      authentication: null,
+      userId: OWNER,
+      visibility: 'private',
+      requestId: randomUUID(),
+      name: 'Mine',
+    }
+  ));
+  ({ id: turnId } = await createTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner: { kind: 'workspace', workspaceId },
+      threadId: privateThread,
+      triggerActor: { kind: 'user', id: OWNER },
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Do it',
+    start: true,
+  }));
+});
+afterEach(() => fixture.close());
+
+it('leaves the audit of a private Thread out of the list of another member', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.', workspaceId } as const;
+  const [inPrivate, general] = [
+    await recordWorkspaceAuditEvent(dataRoot, { ...event, threadId: privateThread }),
+    await recordWorkspaceAuditEvent(dataRoot, event),
+  ];
+  const list = createAuditOperations(dataRoot)['audit.workspace-list'];
+  const ids = async (userId: string) =>
+    (await list({ workspaceId }, contextOf(userId))).auditEvents.map(({ id }) => id);
+  expect(await ids(OWNER)).toEqual(expect.arrayContaining([inPrivate.id, general.id]));
+  const seen = await ids(MEMBER);
+  expect(seen).toContain(general.id);
+  expect(seen).not.toContain(inPrivate.id);
+});
+
+it('gives every audit event once over the pages, newest first', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  for (let index = 0; index < 205; index += 1)
+    await recordWorkspaceAuditEvent(dataRoot, {
+      action: `probe.${index}`,
+      outcome: 'succeeded',
+      summary: 'Probe.',
+      workspaceId,
+    });
+  const list = createAuditOperations(dataRoot)['audit.workspace-list'];
+  const whole = (await list({ workspaceId }, contextOf(OWNER))).auditEvents.map(({ id }) => id);
+  const paged: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await list({ workspaceId, limit: 60, cursor }, contextOf(OWNER));
+    paged.push(...page.auditEvents.map(({ id }) => id));
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  expect(whole.length).toBeGreaterThanOrEqual(205);
+  expect(paged).toEqual(whole);
+  await expect(
+    Promise.resolve(list({ workspaceId, cursor: 'x' }, contextOf(OWNER)))
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+});
+
+it('keeps each feedback of a Turn, also of two at once, and hides the Turn from others', async () => {
+  const feedback = createTurnOperations(fixture.dataRoot)['turn.feedback'];
+  await Promise.all([
+    feedback({ turnId, rating: 'good', note: 'First' }, contextOf(OWNER)),
+    feedback({ turnId, rating: 'bad', note: 'Second' }, contextOf(OWNER)),
+  ]);
+  const last = await feedback({ turnId, rating: null, note: null }, contextOf(OWNER));
+  expect(last).toMatchObject({ turnId, rating: null, note: null });
+  expect(last.history.map(({ note }) => note)).toEqual(['First', 'Second', null]);
+  await expect(
+    Promise.resolve(feedback({ turnId, rating: 'good', note: null }, contextOf(MEMBER)))
+  ).rejects.toMatchObject({ code: 'not_found', status: 404 });
+});
+
+it('reads a Turn only through its own Thread', async () => {
+  const read = createTurnOperations(fixture.dataRoot)['turn.read'];
+  const input = { workspaceId: fixture.workspaceId, threadId: privateThread, turnId };
+  expect(await read(input, contextOf(OWNER))).toMatchObject({
+    id: turnId,
+    status: 'running',
+    contextPackageDigest: null,
+  });
+  for (const attempt of [
+    read({ ...input, threadId: allocateEntityId('th') }, contextOf(OWNER)),
+    read(input, contextOf(MEMBER)),
+  ])
+    await expect(attempt).rejects.toMatchObject({ code: 'not_found' });
+});

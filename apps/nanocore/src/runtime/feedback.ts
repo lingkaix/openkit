@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   type SubmitTurnFeedbackRequest,
   type TurnFeedbackResponse,
@@ -10,17 +10,13 @@ import {
   AutomationIdSchema,
   readRetainedV1,
   TurnIdSchema,
-  type TurnSchema,
   UserIdSchema,
-  workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { FsStore } from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-
-type Turn = import('zod').infer<typeof TurnSchema>;
+import { writeFileAtomicAsync } from '../storage/canonical-write-capacity.js';
+import { resolveDataRootPath } from '../storage/fs-layout.js';
+import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
 
 // Frozen feedback meaning stays separate from the current response projection.
 const StoredFeedbackActorV1Schema = z.union([
@@ -62,147 +58,70 @@ const StoredTurnFeedbackV1Schema = z
   })
   .passthrough();
 
+/** The last submission for each feedback file, so that two submissions never replace each other. */
+const submissions = new Map<string, Promise<unknown>>();
+
 /**
- * Returns the feedback file path for one turn.
+ * Adds one submission to the feedback of a Turn that the caller may see, and makes it the current one.
  *
- * @param store Store that owns the turn.
- * @param turn Turn record.
- * @returns Feedback file path.
- * @throws Error when the store is not file-backed.
+ * Every earlier submission stays in the history with its author.
  */
-export function feedbackFilePath(store: FsStore, turn: Turn): string {
-  const dataRoot = store.getDataRoot();
-
-  if (!dataRoot) {
-    throw new OperationError('not_found', 'Turn feedback requires a file-backed data root.', 404);
-  }
-
-  return join(
-    dataRoot,
+export async function submitTurnFeedback(
+  scope: WorkspaceHistoryScope,
+  turnId: string,
+  { rating, note }: SubmitTurnFeedbackRequest,
+  actor: ActorRef
+): Promise<TurnFeedbackResponse> {
+  const turn = await getTurnMetadata(scope, turnId);
+  const path = resolveDataRootPath(
+    scope.dataRoot,
     'workspaces',
-    workspaceIdForOwner(turn.owner),
+    scope.owner.workspaceId,
     'threads',
     turn.threadId,
     'turns',
     turn.id,
     'feedback.json'
   );
-}
-
-/**
- * Creates the initial feedback file for a completed turn when missing.
- *
- * @param store Store that owns the turn.
- * @param turn Completed turn record.
- * @param agentId Agent id selected for the turn.
- * @returns Feedback record, or null for in-memory stores.
- */
-export function ensureTurnFeedback(
-  store: FsStore,
-  turn: Turn,
-  agentId: string | null
-): TurnFeedbackResponse | null {
-  if (!store.getDataRoot()) {
-    return null;
-  }
-
-  const path = feedbackFilePath(store, turn);
-
-  if (existsSync(path)) {
-    return TurnFeedbackResponseSchema.parse(readFeedbackFile(path, turn.id));
-  }
-
-  const feedback: TurnFeedbackResponse = {
-    createdAt: new Date().toISOString(),
-    note: null,
-    rating: null,
-    turnId: turn.id,
-    agentId,
-    history: [],
+  const submit = async (): Promise<TurnFeedbackResponse> => {
+    const submittedAt = new Date().toISOString();
+    const current = (await readFeedback(path, turn.id)) ?? {
+      createdAt: submittedAt,
+      turnId: turn.id,
+      agentId: turn.agentId ?? null,
+      history: [],
+    };
+    const updated = {
+      ...current,
+      note,
+      rating,
+      history: [...current.history, { actor, submittedAt, rating, note }],
+    };
+    await mkdir(dirname(path), { recursive: true });
+    await writeFileAtomicAsync(path, `${JSON.stringify(writeRetainedV1(updated), null, 2)}\n`);
+    return TurnFeedbackResponseSchema.parse(updated);
   };
-
-  writeFeedbackFile(path, feedback);
-  return feedback;
-}
-
-/**
- * Reads feedback for a turn.
- *
- * @param store Store that owns the turn.
- * @param turnId Turn id.
- * @returns Feedback record.
- */
-export function readTurnFeedback(store: FsStore, turnId: string): TurnFeedbackResponse {
-  return TurnFeedbackResponseSchema.parse(
-    readFeedbackFile(feedbackFilePath(store, store.getTurnById(turnId)), turnId)
-  );
-}
-
-/**
- * Atomically appends an attributable submission and updates the current feedback view.
- *
- * @param store Store that owns the turn.
- * @param turnId Turn id.
- * @param input Feedback update.
- * @param actor Authenticated submitting actor from trusted invocation context.
- * @returns Updated feedback record.
- */
-export function updateTurnFeedback(
-  store: FsStore,
-  turnId: string,
-  input: SubmitTurnFeedbackRequest,
-  actor: ActorRef
-): TurnFeedbackResponse {
-  const turn = store.getTurnById(turnId);
-  const existing =
-    store.getDataRoot() && existsSync(feedbackFilePath(store, turn))
-      ? readFeedbackFile(feedbackFilePath(store, turn), turnId)
-      : ensureTurnFeedback(store, turn, turn.agentId ?? null);
-
-  if (!existing) {
-    throw new OperationError('not_found', 'Turn feedback requires a file-backed data root.', 404);
+  const submission = (submissions.get(path) ?? Promise.resolve()).then(submit, submit);
+  submissions.set(path, submission);
+  try {
+    return await submission;
+  } finally {
+    if (submissions.get(path) === submission) submissions.delete(path);
   }
-
-  const updated: TurnFeedbackResponse = {
-    ...existing,
-    note: input.note,
-    rating: input.rating,
-    history: [
-      ...existing.history,
-      { actor, submittedAt: new Date().toISOString(), rating: input.rating, note: input.note },
-    ],
-  };
-
-  writeFeedbackFile(feedbackFilePath(store, turn), updated);
-  return TurnFeedbackResponseSchema.parse(updated);
 }
 
-/**
- * Reads and validates one feedback file.
- *
- * @param path Feedback file path.
- * @param turnId Identity supplied by the owning canonical Turn.
- * @returns Feedback record.
- */
-function readFeedbackFile(path: string, turnId: string): TurnFeedbackResponse {
-  const feedback = readRetainedV1(JSON.parse(readFileSync(path, 'utf8')), (value) =>
+async function readFeedback(path: string, turnId: string) {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const feedback = readRetainedV1(JSON.parse(text), (value) =>
     StoredTurnFeedbackV1Schema.parse(value)
   );
   if (feedback.turnId !== turnId)
     throw new Error('Feedback Turn identity does not match its owner.');
   return feedback;
-}
-
-/**
- * Commits feedback bytes and the replacement directory entry before returning.
- *
- * @param path Feedback file path.
- * @param feedback Feedback record.
- */
-function writeFeedbackFile(path: string, feedback: TurnFeedbackResponse): void {
-  writeFileAtomic(
-    path,
-    `${JSON.stringify(writeRetainedV1(feedback), null, 2)}\n`,
-    0o666 & ~process.umask()
-  );
 }

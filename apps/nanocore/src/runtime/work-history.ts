@@ -28,12 +28,17 @@ export interface HistoryScope {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** The History of one Workspace. */
+export type WorkspaceHistoryScope = HistoryScope & {
+  readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+};
+
 /** Scope of one Workspace's History. */
 export function workspaceHistory(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller
-): HistoryScope {
+): WorkspaceHistoryScope {
   return { dataRoot, owner: { kind: 'workspace', workspaceId }, caller };
 }
 

@@ -13,16 +13,19 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
+import { readThreadRow } from './runtime/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
+  StorageOperationRefusalError,
   type StorageReadTx,
   type StorageWriteTx,
 } from './storage/core-write-operation-table.js';
 import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
+  mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
 } from './storage/storage-caller.js';
@@ -255,6 +258,78 @@ interface AuditRecordPayload {
   readonly event: PreparedAuditEvent;
 }
 
+/** Which audit events a page takes, newest first. */
+export interface AuditPageRequest {
+  readonly filter: {
+    readonly turnId?: string | undefined;
+    readonly itemId?: string | undefined;
+    readonly capabilityCallId?: string | undefined;
+  };
+  readonly after?: { readonly createdAt: string; readonly id: string } | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface AuditPage {
+  readonly events: readonly KernelAuditEvent[];
+  readonly more: boolean;
+}
+
+/** Rows that one step of a page reads from the database. */
+const AUDIT_PAGE_STEP = 200;
+
+/** Reads one page. An event of a Thread that the caller may not see, or that is gone, is left out. */
+function readPage(tx: StorageReadTx, payload: AuditPagePayload): AuditPage {
+  const { workspaceId, caller, filter, limit = Number.POSITIVE_INFINITY } = payload;
+  const events: KernelAuditEvent[] = [];
+  const visible = new Map<string, boolean>();
+  const mayRead = (threadId: string): boolean => {
+    let answer = visible.get(threadId);
+    if (answer === undefined) {
+      const row = workspaceId
+        ? readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)
+        : null;
+      answer = row !== null && mayReadThreadRecord(row.thread, caller);
+      visible.set(threadId, answer);
+    }
+    return answer;
+  };
+  const selectors = Object.entries({
+    workspace_id: workspaceId,
+    turn_id: filter.turnId,
+    item_id: filter.itemId,
+    capability_call_id: filter.capabilityCallId,
+  }).filter(([, value]) => value != null);
+  let after = payload.after;
+  for (;;) {
+    const conditions = [
+      ...selectors.map(([column]) => `${column} = ?`),
+      ...(after ? ['(created_at, audit_event_id) < (?, ?)'] : []),
+    ];
+    const rows = tx.all<{ readonly created_at: string; readonly audit_event_id: string }>(
+      `SELECT * FROM audit_events ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY created_at DESC, audit_event_id DESC LIMIT ${AUDIT_PAGE_STEP}`,
+      ...selectors.map(([, value]) => value),
+      ...(after ? [after.createdAt, after.id] : [])
+    );
+    for (const row of rows) {
+      const event = auditEventFromRow(row);
+      // Core's own database holds no Thread of a Workspace, so only a Workspace page needs the check.
+      if (workspaceId && event.threadId && !mayRead(event.threadId)) continue;
+      if (events.length === limit) return { events, more: true };
+      events.push(event);
+    }
+    const last = rows.at(-1);
+    if (!last || rows.length < AUDIT_PAGE_STEP) return { events, more: false };
+    after = { createdAt: last.created_at, id: last.audit_event_id };
+  }
+}
+
+interface AuditPagePayload extends AuditPageRequest {
+  readonly dbKey: string;
+  readonly workspaceId: string | null;
+  readonly caller: StorageCaller;
+}
+
 interface AuditListPayload {
   readonly dbKey: string;
   readonly workspaceId?: string | undefined;
@@ -304,6 +379,29 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
         : authorizeServerCaller(payload.caller),
     validateOutput: (value: unknown) => value as KernelAuditEvent[],
     handler: (ctx, payload: AuditListPayload) => readAuditEvents(ctx.tx, payload.workspaceId),
+  },
+  page: {
+    kind: 'read',
+    op: 'audit.page',
+    families: ['core', 'workspace'],
+    validateInput: (value: unknown): AuditPagePayload => {
+      const payload = value as AuditPagePayload;
+      const { limit } = payload;
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'limit',
+          stage: 'validate',
+        });
+      return { ...payload, caller: parseStorageCaller(payload.caller) };
+    },
+    bindSubject: (payload: AuditPagePayload) => payload.dbKey,
+    authorize: (ctx, { workspaceId, caller }: AuditPagePayload) =>
+      workspaceId === null
+        ? authorizeServerCaller(caller)
+        : authorizeWorkspaceCaller(ctx, workspaceId, caller),
+    validateOutput: (value: unknown) => value as AuditPage,
+    handler: (ctx, payload: AuditPagePayload) => readPage(ctx.tx, payload),
   },
 });
 
@@ -374,6 +472,25 @@ export async function listWorkspaceAuditEvents(
 ): Promise<KernelAuditEvent[]> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
   return await getCoreStorageClient(dataRoot).read(target, auditStorageOperations.ops.list, {
+    dbKey: target.dbKey,
+    workspaceId,
+    caller,
+  });
+}
+
+/** Reads one page of the audit of one Workspace, or of the server when `workspaceId` is null. */
+export async function readAuditPage(
+  dataRoot: string,
+  workspaceId: string | null,
+  caller: StorageCaller,
+  request: AuditPageRequest
+): Promise<AuditPage> {
+  const target =
+    workspaceId === null
+      ? coreTarget(dataRoot)
+      : await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(target, auditStorageOperations.ops.page, {
+    ...request,
     dbKey: target.dbKey,
     workspaceId,
     caller,

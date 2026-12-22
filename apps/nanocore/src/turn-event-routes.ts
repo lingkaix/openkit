@@ -40,7 +40,10 @@ export interface TurnStreamScope {
  * Tells whether the reader may see an Item that names another record, such as an Artifact.
  * Without this check the stream leaves such Items out.
  */
-export type ReferenceAudience = (item: Item, scope: TurnStreamScope) => Promise<boolean>;
+export type ReferenceAudience = (
+  item: Item,
+  scope: Omit<TurnStreamScope, 'actor'>
+) => Promise<boolean>;
 
 /** Registers the replay and live stream of one Turn's events. */
 export function registerTurnEventRoutes(input: {

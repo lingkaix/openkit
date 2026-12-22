@@ -10,6 +10,7 @@ import { isCommandIntentApproval, startGateExpirySweep } from '../runtime/gate.j
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadOperations } from '../thread-operations.js';
 import { registerTurnEventRoutes } from '../turn-event-routes.js';
+import { createTurnOperations } from '../turn-operations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
@@ -20,6 +21,7 @@ export function createHistoryModule(services: CoreServices): CoreModule {
     owner: 'History',
     operations: {
       ...createThreadOperations(dataRoot),
+      ...createTurnOperations(dataRoot),
       ...createPendingRequestOperationImplementations({
         dataRoot,
         resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),
