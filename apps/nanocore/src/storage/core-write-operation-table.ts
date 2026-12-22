@@ -260,6 +260,8 @@ export type StorageReadHandler<TPayload = unknown, TResult = unknown, TGrant = u
  */
 const COUPLED_OBJECTS: Readonly<Partial<Record<CoreOwnerModuleId, readonly CoreObjectName[]>>> = {
   Hosts: ['Sandbox', 'SandboxParticipant', 'Volume'],
+  // The end of a membership ends the requests that waited for that person.
+  Workspace: ['Gate', 'Turn', 'Item'],
 };
 
 /** Declared write operation spec bound to its deciding owner, authority decision, families, validators, receipt, and lifecycle objects. */

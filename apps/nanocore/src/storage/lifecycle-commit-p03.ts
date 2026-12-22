@@ -1422,19 +1422,22 @@ export function appendControlProductEvent(
   }
 }
 
-/** Threads and Turn events have no lifecycle edge; only a History operation on their database writes them. */
+/**
+ * Threads and Turn events have no lifecycle edge. A History operation on their database writes them,
+ * and so does an operation that declares a Turn, because each change of a Turn leaves its events.
+ */
 function assertHistoryRecordWriter(tx: StorageWriteTx, object: 'Item' | 'Thread'): void {
   const binding = getStorageTxBinding(tx);
   if (
     binding &&
-    (binding.ownerModule !== 'History' ||
+    ((binding.ownerModule !== 'History' && !binding.allowedObjects?.includes('Turn')) ||
       (binding.scope !== 'workspace' && binding.scope !== 'core'))
   ) {
     throw new LifecycleGateError(
       'History',
       object,
       'owner_mismatch',
-      'Only a History operation may write Threads and Turn events.'
+      'Only an operation of History, or one that declares a Turn, may write Threads and Turn events.'
     );
   }
 }

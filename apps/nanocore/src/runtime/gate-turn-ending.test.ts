@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
@@ -9,6 +11,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createGate,
@@ -21,6 +24,7 @@ import {
 import { getTurn, getTurnEvents, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn } from './work-history-writes.js';
 
+const GUEST_ID = 'usr_00000000-0000-7000-8000-000000000002';
 const TIME = '2026-12-22T00:00:00.000Z';
 const USER_ID = 'usr_00000000-0000-7000-8000-000000000001';
 const AUTHORITY = {
@@ -34,7 +38,7 @@ let threadId: string;
 let turnId: string;
 
 beforeEach(async () => {
-  fixture = createStorageFixture([USER_ID]);
+  fixture = createStorageFixture([USER_ID, GUEST_ID]);
   const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
   threadId = allocateEntityId('th');
   turnId = allocateEntityId('tu');
@@ -77,7 +81,9 @@ function turnRow() {
     .get(turnId) as { status: string; revision: number };
 }
 
-async function approval(options: { blocking?: boolean; expiresAt?: string } = {}) {
+async function approval(
+  options: { blocking?: boolean; expiresAt?: string; responsibleUserId?: string } = {}
+) {
   return createGate(fixture.dataRoot, await target(), {
     requestId: allocateEntityId('ar'),
     workspaceId: fixture.workspaceId,
@@ -186,6 +192,71 @@ it('keeps a request that did not block its completed Turn, for a later decision'
   // The ended Turn keeps the history that it ended with.
   expect((await getTurn(history(), turnId)).status).toBe('completed');
   expect(await getTurnEvents(history(), turnId)).toHaveLength(items);
+});
+
+const guestLeaves = async () =>
+  getCoreStorageClient(fixture.dataRoot).write(
+    await target(),
+    workspaceStorageOperations.ops.memberRemove,
+    {
+      caller: {
+        kind: 'user',
+        userId: GUEST_ID,
+        isDeploymentAdministrator: false,
+        activeMemberWorkspaceIds: [fixture.workspaceId],
+      },
+      remove: {
+        mode: 'leave',
+        workspaceId: fixture.workspaceId,
+        memberUserId: GUEST_ID,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+      },
+    } as never
+  );
+
+function storedEndings() {
+  return fixture.workspace
+    .prepare(
+      `SELECT request_id AS id, state, invalidating_event AS event, ending_actor_id AS actor
+       FROM pending_requests ORDER BY created_at, request_id`
+    )
+    .all();
+}
+
+it('ends the requests of a person who leaves, and leaves a Turn that does not wait for them', async () => {
+  // A-PRT-61
+  const own = await approval({ blocking: false, responsibleUserId: GUEST_ID });
+  const other = await approval({ blocking: false });
+  await guestLeaves();
+  expect(storedEndings()).toEqual(
+    expect.arrayContaining([
+      { id: own.requestId, state: 'ended', event: 'member-removed', actor: GUEST_ID },
+      { id: other.requestId, state: 'pending', event: null, actor: null },
+    ])
+  );
+  expect(turnRow().status).toBe('Running');
+});
+
+it('fails the Turn that waits for a person who leaves, together with its other requests', async () => {
+  // A-PRT-61, A-PRT-68
+  const other = await approval({ blocking: false });
+  const second = await approval({ blocking: false, responsibleUserId: GUEST_ID });
+  const owning = await approval({ responsibleUserId: GUEST_ID });
+  await guestLeaves();
+  expect(storedEndings()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: other.requestId, state: 'ended', event: 'turn_ended' }),
+      expect.objectContaining({ id: second.requestId, state: 'ended', event: 'member-removed' }),
+      expect.objectContaining({ id: owning.requestId, state: 'ended', event: 'member-removed' }),
+    ])
+  );
+  const turn = await getTurn(history(), turnId);
+  expect(turn).toMatchObject({
+    status: 'failed',
+    error: { code: 'pending_request_invalidated' },
+  });
+  expect(turn.items.at(-1)).toMatchObject({ type: 'status', title: 'Request ended' });
 });
 
 it('ends a request that did not block when its Turn fails', async () => {

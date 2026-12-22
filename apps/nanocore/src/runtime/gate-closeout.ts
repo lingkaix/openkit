@@ -152,6 +152,7 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   expired: 'Nobody answered in time.',
   turn_ended: 'Its Turn ended before it was answered.',
   'thread-archived': 'Its Thread was archived.',
+  'member-removed': 'The person responsible for it left the Workspace.',
 };
 
 const DISPOSITION_TEXT: Readonly<Record<NonNullable<StoredGateRow['disposition']>, string>> = {

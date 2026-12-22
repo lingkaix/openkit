@@ -346,7 +346,7 @@ export function endTurn(
   if (writer.owner.kind === 'workspace' && edgeId !== 'T9') {
     endPendingGatesOfTurn(writer.tx, {
       turnId,
-      reason: edgeId === 'T6' ? 'expired' : 'cancelled',
+      reason: 'cancelled',
       endingActor: { kind: 'system', id: 'system:turn-ending' },
       now: writer.now,
     });

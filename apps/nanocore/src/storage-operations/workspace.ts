@@ -38,6 +38,7 @@ import {
 } from '../auth/workspace-membership-context.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
 import {
   decodeItemBody,
   listThreadRows,
@@ -2275,6 +2276,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     op: 'workspace.sharing.member-remove',
     families: ['workspace'],
     readsCore: true,
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx, input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }) =>
+      memberRequestEffects(ctx.tx, input.remove.memberUserId),
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
         parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
@@ -2428,6 +2432,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (updated.changes !== 1) {
         throw refusal('revision_conflict', 'member-remove-cas', 'execute');
       }
+      endRequestsOfMember(ctx.tx, {
+        workspaceId: remove.workspaceId,
+        userId: remove.memberUserId,
+        actor: { kind: 'user', id: actorUserId },
+        now: ctx.now,
+      });
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({

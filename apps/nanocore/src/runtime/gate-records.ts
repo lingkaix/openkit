@@ -97,9 +97,18 @@ export function writeGateAuditInTx(
 
 const INVALIDATING_EVENTS = {
   cancelled: 'turn_ended',
-  expired: 'expired',
   'thread-archived': 'thread-archived',
+  'member-removed': 'member-removed',
 } as const;
+
+/** Why a pending Gate ends without a decision, who caused it, and when. */
+interface PendingGateEnding {
+  readonly reason: keyof typeof INVALIDATING_EVENTS;
+  readonly endingActor: { readonly kind: 'user' | 'system'; readonly id: string };
+  readonly now: string;
+  /** The Turn that waits for this Gate and shows the ending. */
+  readonly publicationTurnId?: string | null;
+}
 
 /**
  * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
@@ -108,56 +117,63 @@ const INVALIDATING_EVENTS = {
  */
 export function endPendingGatesOfTurn(
   tx: StorageWriteTx,
-  input: {
-    readonly turnId: string;
-    readonly reason: 'cancelled' | 'expired' | 'thread-archived';
-    readonly endingActor: { readonly kind: 'user' | 'system'; readonly id: string };
-    readonly now: string;
-  }
+  { turnId, ...ending }: PendingGateEnding & { readonly turnId: string }
 ): void {
-  const pending = tx.all<{ readonly request_id: string }>(
-    `SELECT request_id FROM pending_requests WHERE raising_turn_id = ? AND state = 'pending'`,
-    input.turnId
+  const pending = tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE raising_turn_id = ? AND state = 'pending'`,
+    turnId
   );
-  for (const { request_id: requestId } of pending) {
-    const gate = selectGateRow(tx, requestId) as StoredGateRow;
-    const { after } = runLifecycleTransition(tx, {
-      object: 'Gate',
-      ownerModule: 'History',
-      edgeId: 'G_2',
-      subjectKey: { requestId },
-      expectedVersion: gate.updated_at,
-      originalKey: `gate:G_2:turn-ended:${requestId}`,
-      requestId,
-      committedAt: input.now,
-      decide: () => ({
-        authorized: true,
-        patch: {
-          outcome: 'invalidated',
-          invalidatingEvent: INVALIDATING_EVENTS[input.reason],
-          endingActorKind: input.endingActor.kind,
-          endingActorId: input.endingActor.id,
-          endedAt: input.now,
-          claim: 'finished',
-          disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
-          dispositionReason: input.reason,
-          updatedAt: input.now,
-        },
-      }),
-      intent: () => ({ requestId, ending: 'invalidated', reason: input.reason }),
-    });
-    writeGateAuditInTx(tx, {
-      workspaceId: after.workspace_id,
-      threadId: after.thread_id,
-      turnId: after.raising_turn_id,
-      itemId: after.request_item_id,
-      requestId,
-      actorKind: input.endingActor.kind,
-      actorId: input.endingActor.id,
-      action: 'gate.invalidate',
-      outcome: 'denied',
-      summary: 'Pending request ended with its Turn.',
-      now: input.now,
-    });
-  }
+  for (const gate of pending) endPendingGate(tx, gate, ending);
+}
+
+/** Ends one pending Gate without a decision. The step that causes it is in the same transaction. */
+export function endPendingGate(
+  tx: StorageWriteTx,
+  gate: StoredGateRow,
+  { reason, endingActor, now, publicationTurnId = null }: PendingGateEnding
+): void {
+  const requestId = gate.request_id;
+  const { after } = runLifecycleTransition(tx, {
+    object: 'Gate',
+    ownerModule: 'History',
+    edgeId: 'G_2',
+    subjectKey: { requestId },
+    expectedVersion: gate.updated_at,
+    originalKey: `gate:G_2:turn-ended:${requestId}`,
+    requestId,
+    committedAt: now,
+    decide: () => ({
+      authorized: true,
+      patch: {
+        publicationTurnId,
+        outcome: 'invalidated',
+        invalidatingEvent: INVALIDATING_EVENTS[reason],
+        endingActorKind: endingActor.kind,
+        endingActorId: endingActor.id,
+        endedAt: now,
+        claim: 'finished',
+        disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
+        dispositionReason: reason,
+        updatedAt: now,
+      },
+    }),
+    intent: () => ({ requestId, ending: 'invalidated', reason }),
+  });
+  writeGateAuditInTx(tx, {
+    workspaceId: after.workspace_id,
+    threadId: after.thread_id,
+    turnId: after.raising_turn_id,
+    itemId: after.request_item_id,
+    requestId,
+    actorKind: endingActor.kind,
+    actorId: endingActor.id,
+    action: 'gate.invalidate',
+    outcome: 'denied',
+    summary:
+      reason === 'member-removed'
+        ? 'Pending request ended with the membership of its responsible person.'
+        : 'Pending request ended with its Turn.',
+    now,
+  });
 }
