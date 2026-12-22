@@ -26,7 +26,12 @@ export function updateSchema(
     throw new KernelCommandError('conflict', 'App revision is stale.');
   if (!dataRoot || !input.proof)
     throw new KernelCommandError('unavailable', 'The recovery copy is unavailable.');
-  const next = admitLightAppSchema(input.schema, app.appId, app.schemaRevision + 1, previous);
+  const next = admitLightAppSchema(
+    input.schema,
+    app.appId,
+    input.proof.highestSchemaRevision + 1,
+    previous
+  );
   const statements = additiveSchemaDdl(previous, next);
   const schemaJson = JSON.stringify(next);
   const digest = sha256Hex(schemaJson);

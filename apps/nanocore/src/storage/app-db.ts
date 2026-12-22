@@ -139,14 +139,14 @@ export function assertAppDefinitionMatches(db: AppDb): void {
   const row = db.sqlite
     .prepare('SELECT schema_digest AS schemaDigest FROM app_metadata LIMIT 1')
     .get() as { schemaDigest: string } | undefined;
-  assertAppDefinitionDigestMatches(db, row?.schemaDigest);
+  readVerifiedAppDefinition(db, row?.schemaDigest);
 }
 
 /** Rechecks exact retained definition authority without reopening or retaining a SQLite handle. */
-export function assertAppDefinitionDigestMatches(
+export function readVerifiedAppDefinition(
   db: Pick<AppDb, 'dataRoot' | 'workspaceId' | 'appId'>,
   schemaDigest: string | undefined
-): void {
+): Buffer {
   if (!schemaDigest || !/^sha256:[0-9a-f]{64}$/.test(schemaDigest)) {
     throw new KernelCommandError('unavailable', 'App authority is incomplete.');
   }
@@ -164,6 +164,7 @@ export function assertAppDefinitionDigestMatches(
   if (digest !== schemaDigest) {
     throw new KernelCommandError('unavailable', 'App definition digest does not match.');
   }
+  return bytes;
 }
 
 /**

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
+import { LightAppAdmittedSchemaSchema } from '@openkit/protocol/retained';
 import { copyVerifiedFile, syncVerifiedFile } from '@openkit/storage';
 import {
   type AppMetadataRow,
@@ -16,9 +17,39 @@ import {
   snapshotRoot,
   snapshotStage,
 } from '../generative-kernel/snapshots.js';
-import { lightAppRoot, openAppDbReadOnly, openExistingAppDb } from './app-db.js';
+import {
+  lightAppRoot,
+  openAppDbReadOnly,
+  openExistingAppDb,
+  readVerifiedAppDefinition,
+} from './app-db.js';
 
 class TooLarge extends Error {}
+
+/** Only the current marker and snapshots taken while a definition was current prove admission.
+ * An unreferenced file left by a failed migration must not consume a revision. */
+function highestRevision(request: SnapshotRequest, app: AppMetadataRow, activations: number) {
+  const { dataRoot, workspaceId, appId } = request;
+  const versions = new Map([[app.schemaRevision, app.schemaDigest]]);
+  let highest = app.schemaRevision;
+  for (const { schemaRevision, definitionVersion } of readLightAppSnapshots(
+    dataRoot,
+    workspaceId,
+    appId
+  )) {
+    const known = versions.get(schemaRevision);
+    if (known === definitionVersion) continue;
+    if (known) throw new Error('Conflicting retained Light App definitions.');
+    const bytes = readVerifiedAppDefinition(request, definitionVersion);
+    const retained = LightAppAdmittedSchemaSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (retained.appId !== appId || retained.schemaRevision !== schemaRevision)
+      throw new Error('Wrong retained Light App definition.');
+    versions.set(schemaRevision, definitionVersion);
+    highest = Math.max(highest, schemaRevision);
+  }
+  if (versions.size < activations + 1) throw new Error('Incomplete Light App definition history.');
+  return highest;
+}
 
 /** Verify an independent copy. No SQL from a selected snapshot is run on the live database. */
 async function verifySelected(request: SnapshotRequest, snapshotId: string) {
@@ -88,6 +119,7 @@ async function copy(request: SnapshotRequest) {
   const copy = openAppDbReadOnly(path);
   let app: AppMetadataRow;
   let lastEvent: unknown;
+  let highestSchemaRevision: number;
   try {
     assertSnapshotRelations(copy);
     app = verifyMetadata(
@@ -96,6 +128,12 @@ async function copy(request: SnapshotRequest) {
       workspaceId,
       appId
     );
+    const { count } = copy
+      .prepare<[], { count: number }>(
+        "SELECT count(*) AS count FROM audit_events WHERE action IN ('kernel.schema.update','kernel.schema.activate') AND outcome='succeeded'"
+      )
+      .get()!;
+    highestSchemaRevision = highestRevision(request, app, count);
     lastEvent = copy
       .prepare('SELECT audit_event_id FROM audit_events ORDER BY rowid DESC LIMIT 1')
       .pluck()
@@ -121,6 +159,7 @@ async function copy(request: SnapshotRequest) {
     bytes: file.size,
     mtimeMs: file.mtimeMs,
     lastEvent,
+    highestSchemaRevision,
     restore,
     metadata: {
       snapshotId,

@@ -11,7 +11,7 @@ import {
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
 } from '@openkit/protocol/retained';
-import { assertAppDefinitionDigestMatches, isSqliteBusy } from '../storage/app-db.js';
+import { isSqliteBusy, readVerifiedAppDefinition } from '../storage/app-db.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { KernelCommandError } from './errors.js';
 import { collectionTableName, fieldColumnName, quoteIdent } from './native.js';
@@ -257,7 +257,7 @@ export function verifyMetadata(
       'unavailable',
       'Light App definition does not match its metadata.'
     );
-  assertAppDefinitionDigestMatches({ dataRoot, workspaceId, appId }, row.schemaDigest);
+  readVerifiedAppDefinition({ dataRoot, workspaceId, appId }, row.schemaDigest);
   return row;
 }
 

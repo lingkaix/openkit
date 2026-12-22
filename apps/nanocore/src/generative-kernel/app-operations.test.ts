@@ -266,6 +266,73 @@ async function twoRevisions() {
   return { key, restore, target, create, record };
 }
 
+it('A-GEN-21: a new definition after rollback never reuses the abandoned revision', async () => {
+  const { restore, target, key } = await twoRevisions();
+  const restored = await operations['kernel.snapshots.rollback'](restore, caller);
+  const { appId: _id, schemaRevision: _revision, ...schema } = restored.schema!;
+  const changed = await operations['kernel.schema.update'](
+    {
+      ...key,
+      requestId: randomUUID(),
+      schema: { ...schema, title: 'Different meaning' },
+      expectedSchemaRevision: 1,
+      expectedAppRevision: 3,
+    },
+    caller
+  );
+  expect.soft(changed).toMatchObject({ appRevision: 4, schemaRevision: 3 });
+  await expect(
+    operations['kernel.records.create'](
+      { ...target, schemaRevision: 2, requestId: randomUUID(), data: { note: 'stale' } },
+      caller
+    )
+  ).rejects.toMatchObject({ code: 'schema_stale' });
+  expect(
+    (await operations['kernel.records.list']({ ...target, schemaRevision: 3 }, caller)).items
+  ).toHaveLength(1);
+}, 15000);
+
+it('A-GEN-20/21: an uncommitted definition is not history, and missing committed history blocks migration', async () => {
+  const { restore, key } = await twoRevisions();
+  const restored = await operations['kernel.snapshots.rollback'](restore, caller);
+  const { appId: _id, schemaRevision: _revision, ...schema } = restored.schema!;
+  const next = {
+    ...key,
+    expectedSchemaRevision: 1,
+    expectedAppRevision: 3,
+    requestId: randomUUID(),
+    schema: { ...schema, title: 'Aborted' },
+  };
+  const db = new Database(lightAppTarget(fixture.dataRoot, key.workspaceId, key.appId).dbPath, {
+    fileMustExist: true,
+  });
+  try {
+    db.exec(
+      `CREATE TRIGGER fail_edit BEFORE INSERT ON audit_events WHEN NEW.action='kernel.schema.update' BEGIN SELECT RAISE(ABORT,'edit refused'); END`
+    );
+    await expect(operations['kernel.schema.update'](next, caller)).rejects.toThrow();
+    db.exec('DROP TRIGGER fail_edit');
+    const changed = await operations['kernel.schema.update'](
+      { ...next, schema: { ...schema, title: 'Admitted' }, requestId: randomUUID() },
+      caller
+    );
+    expect(changed.schemaRevision).toBe(3);
+    const { snapshots } = await operations['kernel.snapshots.list'](key, caller);
+    const previous = snapshots.find((s) => s.schemaRevision === 2)!;
+    const root = lightAppRoot(fixture.dataRoot, key.workspaceId, key.appId);
+    truncateSync(join(root, 'definitions', `${previous.definitionVersion.slice(7)}.json`), 10);
+    await expect(
+      operations['kernel.schema.update'](
+        { ...next, requestId: randomUUID(), expectedSchemaRevision: 3, expectedAppRevision: 4 },
+        caller
+      )
+    ).rejects.toMatchObject({ code: 'unavailable' });
+    expect((await operations['kernel.apps.get'](key, caller)).appRevision).toBe(4);
+  } finally {
+    db.close();
+  }
+}, 20000);
+
 it('A-GEN-21: restores once, keeps receipts, and can undo a rollback', async () => {
   const { key, restore, target, create, record } = await twoRevisions();
   const result = await operations['kernel.snapshots.rollback'](restore, caller);

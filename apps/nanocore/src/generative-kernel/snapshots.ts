@@ -55,6 +55,7 @@ export const SnapshotProofSchema = z.strictObject({
   bytes: z.int().positive(),
   mtimeMs: z.number(),
   lastEvent: z.string().min(1),
+  highestSchemaRevision: z.int().positive(),
   restore: z
     .strictObject({
       identity: z.string(),
