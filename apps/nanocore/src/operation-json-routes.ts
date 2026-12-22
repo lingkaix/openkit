@@ -90,6 +90,24 @@ export function registerOperationJsonRoutes(input: {
       }
     });
   }
+
+  // Unmatched operation POSTs (including retired IDs) return a typed operation error (A-EVO-44).
+  input.app.post('/api/app/operations/*', async (c) => {
+    c.res.headers.set('Cache-Control', 'no-store');
+    try {
+      requireSameRetryIdentity(c);
+      const id = c.req.path.slice('/api/app/operations/'.length);
+      await input.invoke(id as JsonOperationId, undefined, {
+        kind: 'public',
+        actor: c.get('actor'),
+        delivery: 'human',
+        signal: c.req.raw.signal,
+      });
+      throw new OperationError('unsupported_operation', 'Unknown operation.', 400);
+    } catch (error) {
+      return asOperationError(error, projectOperationError(error), c.get('actor'));
+    }
+  });
 }
 
 /** A client that retries must still be the person and session that was refused. */
