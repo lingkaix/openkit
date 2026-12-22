@@ -1,7 +1,7 @@
 import type { APP_SEARCH_OPERATION_DEFINITIONS, AppSearchResult } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 
 /** What a person looks for in one Workspace. */
 export interface SearchRequest {
@@ -22,8 +22,10 @@ export function createAppSearchOperation(
     'app.search': async (input, context) => {
       const query = input.query.trim().toLowerCase();
       if (!query) return { items: [] };
-      if (context.scope.kind !== 'authorized-workspace-set')
-        throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+      if (context.scope.kind !== 'authorized-workspace-set') {
+        const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+        throw new OperationError(code, message, status);
+      }
       const items: AppSearchResult[] = [];
       for (const workspaceId of context.scope.workspaceIds) {
         try {
