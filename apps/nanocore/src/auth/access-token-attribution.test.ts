@@ -6,6 +6,7 @@ import { listServerAuditEvents } from '../audit-events.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createCredentialOperationImplementations } from './credential-operations.js';
@@ -40,7 +41,7 @@ describe('Token lifecycle attribution', () => {
         },
         context
       );
-      const event = listServerAuditEvents(coreDb).find(
+      const event = (await listServerAuditEvents(coreDb.dataRoot, CORE_CALLER)).find(
         (item) => item.action === 'auth.token.issue'
       );
       expect(event).toMatchObject({

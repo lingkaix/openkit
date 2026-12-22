@@ -565,15 +565,6 @@
   "storage/core-write-reads.ts": {
     "retired-path": 1
   },
-  "storage/core-write-witness-host.fixture.ts": {
-    "native-database": 4,
-    "retired-path": 1
-  },
-  "storage/core-write-witness-journal.fixture.ts": {
-    "native-database": 4,
-    "transaction": 1,
-    "retired-path": 2
-  },
   "storage/data-root-admin-operations.ts": {
     "retired-path": 1
   },
@@ -655,9 +646,6 @@
   },
   "storage/test-support/data-root-admission.ts": {
     "native-database": 4
-  },
-  "storage/test-support/nanohost-worker-client.fixture.ts": {
-    "retired-path": 1
   },
   "storage/test-support/native-environment.fixture.ts": {
     "native-database": 2
