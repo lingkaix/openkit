@@ -11,8 +11,6 @@ import { StoredTurnRowV1Schema, TurnStateSchema } from '../storage/retained-work
 import {
   beginWorkerCheckpointOffMain,
   bindWorkerCheckpointOffMain,
-  type CollectWorkerCheckpointResult,
-  collectWorkerCheckpointOffMain,
   deriveWorkerCheckpointStage,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
@@ -24,8 +22,6 @@ import {
 export {
   beginWorkerCheckpointOffMain,
   bindWorkerCheckpointOffMain,
-  type CollectWorkerCheckpointResult,
-  collectWorkerCheckpointOffMain,
   deriveWorkerCheckpointStage,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
@@ -417,19 +413,4 @@ export async function bindWorkerCheckpoint(
       : {}),
     timestamp: input.now?.() ?? new Date().toISOString(),
   });
-}
-
-/** Collects a checkpoint for an ended, collectable Turn through the registered Execution operation off-Main. */
-export async function collectWorkerCheckpoint(
-  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
-  input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): Promise<CollectWorkerCheckpointResult> {
-  if (db.workspaceId !== input.workspaceId) {
-    throw new OperationError(
-      'invalid_request',
-      'Checkpoint workspace does not match selected Workspace scope.',
-      400
-    );
-  }
-  return collectWorkerCheckpointOffMain(db.dataRoot, db.workspaceId, input.threadId, input.turnId);
 }

@@ -22,7 +22,6 @@ import { cancelTurn, createThread, createTurn, endTurn } from '../runtime/work-h
 import {
   beginWorkerCheckpoint,
   bindWorkerCheckpoint,
-  collectWorkerCheckpoint,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
   listExportableWorkerCheckpointsOffMain,
@@ -54,7 +53,10 @@ import {
   readHarnessAdapterIdOffMain,
   readWorkerBackendSessionOffMain,
 } from './worker-backend-session-storage-ops.js';
-import { workerCheckpointStorageOps } from './worker-checkpoint-storage-ops.js';
+import {
+  workerCheckpointStorageOperations,
+  workerCheckpointStorageOps,
+} from './worker-checkpoint-storage-ops.js';
 import {
   listWorkerStorageBindingsOffMain,
   mutateWorkerStorageBindingOffMain,
@@ -1978,7 +1980,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     }
   });
 
-  it('derives worker checkpoint stage from Turn and bound session (begin/bind/collect), enforces A1-A3 and interrupted collectability, and survives restart before collect', async () => {
+  it('derives worker checkpoint stage from Turn and bound session (begin/bind only), keeps checkpoint rows after Turn end without a collection path, and survives restart', async () => {
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([memberId]);
     roots.push(fixture.dataRoot);
@@ -2049,7 +2051,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       await seedTurn(limitTurnId, limitThreadId, true);
       await seedTurn(failedTurnId, failedThreadId, true);
 
-      // Selected Workspace mismatch refuses invalid_request 400 on begin, bind, collect.
+      // Selected Workspace mismatch refuses invalid_request 400 on begin and bind.
       const otherWorkspaceId = allocateEntityId('ws');
       await expect(
         beginWorkerCheckpoint(scope, {
@@ -2068,15 +2070,14 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           workerSessionId: launchId,
         })
       ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
-      await expect(
-        collectWorkerCheckpoint(scope, {
-          workspaceId: otherWorkspaceId,
-          threadId,
-          turnId,
-        })
-      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
 
-      // Caller-supplied stage / stopReason / workerSessionId on begin or stage / stopReason on bind/collect are refused as invalid_request.
+      // Collection operation is removed per landing-worker-ckpt-1222 Step 1.
+      expect('execution.worker-checkpoint.collect' in workerCheckpointStorageOperations.ops).toBe(
+        false
+      );
+      expect('collect' in workerCheckpointStorageOps).toBe(false);
+
+      // Caller-supplied stage / stopReason / workerSessionId on begin or stage / stopReason on bind are refused as invalid_request.
       const writeTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
         access: 'write',
       });
@@ -2332,9 +2333,13 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           (row) => row.turnId === turnId
         )
       ).toEqual(bound);
-      const execModule = createExecutionModule({
-        dataRoot: fixture.dataRoot,
-      } as unknown as CoreServices);
+      const execModule = createExecutionModule(
+        {
+          dataRoot: fixture.dataRoot,
+        } as unknown as CoreServices,
+        { objectExchange: undefined } as never,
+        {} as never
+      );
       expect(await execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, turnId)).toEqual({
         workspaceId: fixture.workspaceId,
         threadId,
@@ -2343,12 +2348,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, allocateEntityId('tu'))
       ).rejects.toMatchObject({ code: 'not_found', status: 404 });
 
-      // Collect refuses while Turn is still Running.
-      await expect(
-        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-
-      // Reviewer A2: ending the Turn via History derives completed/completed immediately without any terminal write or worker.checkpoint.terminal Audit!
+      // Ending the Turn via History derives completed/completed immediately without any terminal write or worker.checkpoint.terminal Audit.
       await endTurn(historyScope, turnId, {
         outcome: 'completed',
         completedAt: '2026-12-22T02:01:00.000Z',
@@ -2386,8 +2386,8 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
 
-      // Restart between Turn end and collect: close Main handles, drain/shut down the storage worker, and re-read from disk.
-      const wsPath = fixture.workspace.name;
+      // Restart after Turn end: close Main handles, drain/shut down the storage worker, and re-read from disk.
+      // The checkpoint row stays intact with derived terminal stage and stopReason.
       fixture.core.close();
       fixture.workspace.close();
       await shutdownAllCoreStorageClients();
@@ -2399,82 +2399,20 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         workerSessionId: launchId,
       });
 
-      // Collect refuses while the Core execution attempt is still open or scheduler admission is still queued.
-      await expect(
-        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-
-      await shutdownAllCoreStorageClients();
-      const coreCloseAttempt = new Database(coreDbPath(fixture.dataRoot));
-      try {
-        coreCloseAttempt
-          .prepare(
-            `UPDATE scheduler_execution_attempts
-             SET phase = 'closed', terminal_cause = 'completed'
-             WHERE attempt_id = ?`
-          )
-          .run(attemptId);
-      } finally {
-        coreCloseAttempt.close();
-      }
-      // Still refuses while scheduler_admission_entries is queued.
-      await expect(
-        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-
-      await shutdownAllCoreStorageClients();
-      const coreSettleAdmission = new Database(coreDbPath(fixture.dataRoot));
-      try {
-        coreSettleAdmission
-          .prepare(
-            `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
-          )
-          .run(queueEntryId);
-      } finally {
-        coreSettleAdmission.close();
-      }
-
-      // Once closeout facts are stored, collect succeeds and removes the row; repeat answers already_collected directly from the Turn.
-      const collected = await collectWorkerCheckpoint(scope, {
-        workspaceId: fixture.workspaceId,
-        threadId,
-        turnId,
-      });
-      expect(collected).toEqual({
-        status: 'collected',
-        checkpointId: `${fixture.workspaceId}:${threadId}:${turnId}`,
-        workspaceId: fixture.workspaceId,
-        threadId,
-        turnId,
-        stage: 'completed',
-        stopReason: 'completed',
-      });
-      expect(
-        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toBeNull();
-      const collectedRepeat = await collectWorkerCheckpoint(scope, {
-        workspaceId: fixture.workspaceId,
-        threadId,
-        turnId,
-      });
-      expect(collectedRepeat).toEqual({
-        ...collected,
-        status: 'already_collected',
-      });
-
-      // Reviewer A1: delayed retry of the original begin after collect MUST refuse 409 and never resurrect the checkpoint!
+      // Delayed retry of begin on an ended Turn refuses 409 and leaves the retained row unchanged.
       await expect(beginWorkerCheckpoint(scope, originalBegin)).rejects.toMatchObject({
         code: 'worker_checkpoint_conflict',
         status: 409,
       });
       expect(
         await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toBeNull();
-      expect(
-        await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
-      ).toBeNull();
+      ).toMatchObject({
+        stage: 'completed',
+        stopReason: 'completed',
+        workerSessionId: launchId,
+      });
 
-      // docs/core/protocol.md A-PRT-23: interrupted Turn derives aborted/aborted and is NOT collectable.
+      // Interrupted Turn derives aborted/aborted and keeps its checkpoint row.
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId: otherThreadId,
@@ -2492,23 +2430,8 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           interruptedTurnId
         )
       ).toMatchObject({ stage: 'aborted', stopReason: 'aborted' });
-      await expect(
-        collectWorkerCheckpoint(scope, {
-          workspaceId: fixture.workspaceId,
-          threadId: otherThreadId,
-          turnId: interruptedTurnId,
-        })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-      expect(
-        await getWorkerCheckpointOffMain(
-          fixture.dataRoot,
-          fixture.workspaceId,
-          otherThreadId,
-          interruptedTurnId
-        )
-      ).not.toBeNull();
 
-      // Cancelled Turn IS collectable (aborted/aborted).
+      // Cancelled Turn derives aborted/aborted and keeps its checkpoint row.
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId: cancelledThreadId,
@@ -2519,14 +2442,15 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       });
       await cancelTurn(historyScope, cancelledTurnId, { outcome: 'cancelled' });
       expect(
-        await collectWorkerCheckpoint(scope, {
-          workspaceId: fixture.workspaceId,
-          threadId: cancelledThreadId,
-          turnId: cancelledTurnId,
-        })
-      ).toMatchObject({ status: 'collected', stage: 'aborted', stopReason: 'aborted' });
+        await getWorkerCheckpointOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          cancelledThreadId,
+          cancelledTurnId
+        )
+      ).toMatchObject({ stage: 'aborted', stopReason: 'aborted' });
 
-      // Completed Turn with limit='budget_exhausted' derives completed/budget_exhausted.
+      // Completed Turn with limit='budget_exhausted' derives completed/budget_exhausted and keeps its checkpoint row.
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId: limitThreadId,
@@ -2548,15 +2472,8 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           limitTurnId
         )
       ).toMatchObject({ stage: 'completed', stopReason: 'budget_exhausted' });
-      expect(
-        await collectWorkerCheckpoint(scope, {
-          workspaceId: fixture.workspaceId,
-          threadId: limitThreadId,
-          turnId: limitTurnId,
-        })
-      ).toMatchObject({ status: 'collected', stage: 'completed', stopReason: 'budget_exhausted' });
 
-      // Failed Turn derives failed/error, refuses collect while an open pending request remains, and collects cleanly once closed.
+      // Failed Turn derives failed/error and keeps its checkpoint row.
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId: failedThreadId,
@@ -2578,57 +2495,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           failedTurnId
         )
       ).toMatchObject({ stage: 'failed', stopReason: 'error' });
-      const gateId = 'req_ckpt_gate_1';
-      await shutdownAllCoreStorageClients();
-      const wsOpenGate = new Database(wsPath);
-      try {
-        wsOpenGate
-          .prepare(
-            `INSERT INTO pending_requests (
-              request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
-              kind, requester_kind, responsible_user_id, state, claim, delivery,
-              created_at, updated_at, schema_version
-            ) VALUES (?, ?, ?, ?, ?, 'user-input', 'worker', ?, 'pending', 'unclaimed', 'undelivered', '2026-12-22T02:05:10.000Z', '2026-12-22T02:05:10.000Z', 1)`
-          )
-          .run(
-            gateId,
-            fixture.workspaceId,
-            failedThreadId,
-            failedTurnId,
-            allocateEntityId('it'),
-            memberId
-          );
-      } finally {
-        wsOpenGate.close();
-      }
-      await expect(
-        collectWorkerCheckpoint(scope, {
-          workspaceId: fixture.workspaceId,
-          threadId: failedThreadId,
-          turnId: failedTurnId,
-        })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-      await shutdownAllCoreStorageClients();
-      const wsCloseGate = new Database(wsPath);
-      try {
-        wsCloseGate
-          .prepare(
-            `UPDATE pending_requests
-             SET state = 'ended', ending = 'withdrawn', ending_actor_kind = 'system',
-                 ending_actor_id = 'system:turn-ending', ended_at = '2026-12-22T02:05:30.000Z'
-             WHERE request_id = ?`
-          )
-          .run(gateId);
-      } finally {
-        wsCloseGate.close();
-      }
-      expect(
-        await collectWorkerCheckpoint(scope, {
-          workspaceId: fixture.workspaceId,
-          threadId: failedThreadId,
-          turnId: failedTurnId,
-        })
-      ).toMatchObject({ status: 'collected', stage: 'failed', stopReason: 'error' });
     } finally {
       await fixture.close();
     }

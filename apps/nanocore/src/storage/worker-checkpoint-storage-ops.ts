@@ -1,13 +1,8 @@
-import {
-  isCheckpointCollectableTurnStatus,
-  LaunchIdSchema,
-  type StopReason,
-  WorkerStorageTargetIdSchema,
-} from '@openkit/protocol';
+import { LaunchIdSchema, type StopReason, WorkerStorageTargetIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { SandboxTurnAdmissionSchema } from '../runtime/execution-step-journal.js';
 import { readTurnRow, type TurnRow } from '../runtime/history-records.js';
-import type { TerminalWorkerTurnStage, WorkerTurnStage } from '../runtime/worker-stage.js';
+import type { WorkerTurnStage } from '../runtime/worker-stage.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -62,24 +57,6 @@ export interface WorkerCheckpointRecord {
   readonly createdAt: string;
   /** ISO timestamp for latest checkpoint update. */
   readonly updatedAt: string;
-}
-
-/** Result of collecting a worker checkpoint for an ended, collectable Turn. */
-export interface CollectWorkerCheckpointResult {
-  /** Whether this write removed a remaining row or answered from an already-collected ended Turn. */
-  readonly status: 'collected' | 'already_collected';
-  /** Stable checkpoint id derived from workspace, thread, and turn ids. */
-  readonly checkpointId: string;
-  /** Workspace that owns the worker turn. */
-  readonly workspaceId: string;
-  /** Thread that owns the worker turn. */
-  readonly threadId: string;
-  /** Turn represented by the checkpoint. */
-  readonly turnId: string;
-  /** Terminal stage derived from the stored Turn. */
-  readonly stage: TerminalWorkerTurnStage;
-  /** Terminal stop reason derived from the stored Turn. */
-  readonly stopReason: StopReason;
 }
 
 interface WorkerCheckpointRow {
@@ -154,13 +131,6 @@ interface BindCheckpointPayload {
   readonly timestamp: string;
 }
 
-interface CollectCheckpointPayload {
-  readonly caller: StorageCaller;
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly turnId: string;
-}
-
 const LaunchEvidenceSchema = z.strictObject({
   launchId: LaunchIdSchema,
   packageSnapshotId: z.string().min(1),
@@ -198,8 +168,6 @@ const BIND_ALLOWED_KEYS = new Set([
   'diagnosticsSummary',
   'timestamp',
 ]);
-
-const COLLECT_ALLOWED_KEYS = new Set(['caller', 'workspaceId', 'threadId', 'turnId']);
 
 const CHECKPOINT_SELECT_SQL = `SELECT
   checkpoint_id,
@@ -269,24 +237,6 @@ export function deriveWorkerCheckpointStage(
     return { stage: 'running_worker', stopReason: null };
   }
   return { stage: 'preparing', stopReason: null };
-}
-
-function deriveTerminalCheckpointOutcome(turnRow: Pick<TurnRow, 'state' | 'stored'>): {
-  readonly stage: TerminalWorkerTurnStage;
-  readonly stopReason: StopReason;
-} {
-  const derived = deriveWorkerCheckpointStage({ worker_session_id: null }, turnRow);
-  if (
-    (derived.stage !== 'completed' && derived.stage !== 'failed' && derived.stage !== 'aborted') ||
-    derived.stopReason === null
-  ) {
-    throw new StorageOperationRefusalError('worker_checkpoint_conflict', {
-      owner: 'Execution',
-      check: 'turn-not-ended',
-      stage: 'execute',
-    });
-  }
-  return { stage: derived.stage, stopReason: derived.stopReason };
 }
 
 function projectCheckpointWithTurn(
@@ -601,122 +551,6 @@ function assertStoredLaunchBindingForTurnInTx(
   }
 }
 
-/**
- * Verifies the stored closeout facts required before collecting a checkpoint for an ended Turn:
- * closed and fenced execution attempts, no queued/claimed scheduler admission, no open pending
- * requests on non-completed Turns, and no contradicting checkpoint runtime evidence.
- */
-function assertCheckpointCloseoutStoredInTx(
-  tx: StorageReadTx,
-  coreTx: StorageReadTx,
-  row: WorkerCheckpointRow,
-  turnRow: TurnRow,
-  derived: { readonly stage: TerminalWorkerTurnStage; readonly stopReason: StopReason }
-): void {
-  const attempts = coreTx.all<StoredAttemptRow>(
-    `SELECT attempt_id, launch_id, phase, disposition, operation_id, terminal_cause
-     FROM scheduler_execution_attempts
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-     ORDER BY created_at ASC, attempt_id ASC`,
-    row.workspace_id,
-    row.thread_id,
-    row.turn_id
-  );
-  for (const attempt of attempts) {
-    if (attempt.phase !== 'closed') {
-      conflict('attempt-not-closed');
-    }
-  }
-  const nonBusyAttempts = attempts.filter((attempt) => !isBusyRefusalAttemptRow(attempt));
-  const nonBusyLaunchIds = new Set(
-    nonBusyAttempts
-      .map((attempt) => attempt.launch_id)
-      .filter((launchId): launchId is string => launchId !== null && launchId.length > 0)
-  );
-  if (nonBusyLaunchIds.size > 1) {
-    conflict('attempt-ambiguous');
-  }
-  for (const attempt of nonBusyAttempts) {
-    if (
-      row.worker_session_id !== null &&
-      attempt.launch_id !== null &&
-      attempt.launch_id !== row.worker_session_id
-    ) {
-      conflict('attempt-launch-mismatch');
-    }
-    if (attempt.disposition !== 'not_accepted' && attempt.terminal_cause === null) {
-      const fenced = coreTx.get<{ readonly fenced: number }>(
-        `SELECT 1 AS fenced
-         FROM control_execution_steps AS step, json_each(step.control_json, '$.outputRefs') AS ref
-         WHERE step.execution_id = ?
-           AND step.state = 'completed'
-           AND json_extract(step.control_json, '$.kind') = 'release'
-           AND json_extract(step.control_json, '$.operationId') IS ?
-           AND ref.value GLOB 'fence:*'
-         LIMIT 1`,
-        `scheduler-lifecycle:${attempt.attempt_id}`,
-        attempt.operation_id
-      );
-      if (fenced?.fenced !== 1) {
-        conflict('attempt-not-fenced');
-      }
-    }
-  }
-
-  const activeAdmission = coreTx.get<{ readonly status: string }>(
-    `SELECT status
-     FROM scheduler_admission_entries
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-       AND status IN ('queued', 'claimed')
-     LIMIT 1`,
-    row.workspace_id,
-    row.thread_id,
-    row.turn_id
-  );
-  if (activeAdmission) {
-    conflict('scheduler-admission-active');
-  }
-
-  if (turnRow.state !== 'Completed') {
-    const openGate = tx.get<{ readonly request_id: string }>(
-      `SELECT request_id
-       FROM pending_requests
-       WHERE workspace_id = ? AND thread_id = ? AND raising_turn_id = ?
-         AND state = 'pending'
-       LIMIT 1`,
-      row.workspace_id,
-      row.thread_id,
-      row.turn_id
-    );
-    if (openGate) {
-      conflict('open-pending-request');
-    }
-  }
-
-  const evidenceRows = tx.all<{
-    readonly launch_id: string | null;
-    readonly outcome: string;
-    readonly stop_reason: string | null;
-  }>(
-    `SELECT launch_id, outcome, stop_reason
-     FROM runtime_evidence
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND phase = 'checkpoint'`,
-    row.workspace_id,
-    row.thread_id,
-    row.turn_id
-  );
-  const expectedOutcome = derived.stage === 'completed' ? 'succeeded' : 'failed';
-  for (const evidence of evidenceRows) {
-    if (
-      evidence.launch_id !== row.worker_session_id ||
-      evidence.outcome !== expectedOutcome ||
-      evidence.stop_reason !== derived.stopReason
-    ) {
-      conflict('evidence-contradiction');
-    }
-  }
-}
-
 function authorizeCoreOnly(
   _ctx: StorageReadContext,
   payload: { readonly caller: StorageCaller }
@@ -882,31 +716,6 @@ function bindCheckpointInTx(
     p.timestamp,
     existing.checkpoint_id
   );
-}
-
-function collectCheckpointInTx(
-  tx: StorageWriteTx,
-  coreTx: StorageReadTx,
-  p: CollectCheckpointPayload
-): { readonly deleted: boolean } {
-  const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
-  if (!isEndedTurnState(turnRow.state) || !turnRow.turn.completedAt) {
-    conflict('turn-not-ended');
-  }
-  if (!isCheckpointCollectableTurnStatus(turnRow.turn.status)) {
-    conflict('turn-not-collectable');
-  }
-  const derived = deriveTerminalCheckpointOutcome(turnRow);
-  const existing = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
-  if (!existing) {
-    return { deleted: false };
-  }
-  assertCheckpointCloseoutStoredInTx(tx, coreTx, existing, turnRow, derived);
-  const result = tx.run(
-    'DELETE FROM worker_turn_checkpoints WHERE checkpoint_id = ?',
-    existing.checkpoint_id
-  );
-  return { deleted: result.changes > 0 };
 }
 
 /** Registered Execution storage operations for `worker_turn_checkpoints`. */
@@ -1113,59 +922,6 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
       bindCheckpointInTx(ctx.tx, ctx.coreTx, p);
     },
   },
-
-  'execution.worker-checkpoint.collect': {
-    op: 'execution.worker-checkpoint.collect',
-    kind: 'write',
-    families: ['workspace'],
-    readsCore: true,
-    validateInput: (payload: unknown): CollectCheckpointPayload => {
-      const obj = assertObject(payload, 'execution.worker-checkpoint.collect');
-      assertAllowedKeys(obj, COLLECT_ALLOWED_KEYS, 'collect');
-      return {
-        caller: parseStorageCaller(obj.caller),
-        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
-        threadId: assertNonEmptyString(obj.threadId, 'threadId'),
-        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
-      };
-    },
-    bindSubject: (p: CollectCheckpointPayload) => `workspace:${p.workspaceId}`,
-    authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown): CollectWorkerCheckpointResult =>
-      value as CollectWorkerCheckpointResult,
-    answer: {
-      requested: (_ctx, p: CollectCheckpointPayload) =>
-        createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
-      key: (result: CollectWorkerCheckpointResult) => result.checkpointId,
-      project: (tx, p: CollectCheckpointPayload, source): CollectWorkerCheckpointResult => {
-        const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
-        if (readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId) !== null) {
-          conflict('checkpoint-still-present');
-        }
-        const derived = deriveTerminalCheckpointOutcome(turnRow);
-        return {
-          status: source.written.deleted ? 'collected' : 'already_collected',
-          checkpointId: createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
-          workspaceId: p.workspaceId,
-          threadId: p.threadId,
-          turnId: p.turnId,
-          stage: derived.stage,
-          stopReason: derived.stopReason,
-        };
-      },
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx, p: CollectCheckpointPayload): { readonly deleted: boolean } => {
-      if (!ctx.coreTx) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Execution',
-          check: 'collect-core-view',
-          stage: 'execute',
-        });
-      }
-      return collectCheckpointInTx(ctx.tx, ctx.coreTx, p);
-    },
-  },
 });
 
 export const workerCheckpointStorageOps = {
@@ -1176,7 +932,6 @@ export const workerCheckpointStorageOps = {
     workerCheckpointStorageOperations.ops['execution.worker-checkpoint.list-workspace'],
   begin: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.begin'],
   bind: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.bind'],
-  collect: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.collect'],
 } as const;
 
 /** Reads one worker checkpoint off-Main through the shared storage worker. */
@@ -1263,22 +1018,6 @@ export async function bindWorkerCheckpointOffMain(
     target,
     workerCheckpointStorageOps.bind,
     { caller: CORE_CALLER, ...input }
-  );
-  return value;
-}
-
-/** Collects a worker checkpoint for an ended, collectable Turn after stored closeout checks pass. */
-export async function collectWorkerCheckpointOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  threadId: string,
-  turnId: string
-): Promise<CollectWorkerCheckpointResult> {
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    workerCheckpointStorageOps.collect,
-    { caller: CORE_CALLER, workspaceId, threadId, turnId }
   );
   return value;
 }
