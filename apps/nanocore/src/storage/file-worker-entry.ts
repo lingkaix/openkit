@@ -4263,11 +4263,11 @@ function syncWorkspaceConfigNameSync(input: {
   const configPath = join(configDir, 'workspace.jsonc');
   const currentText = readCanonicalTextFile(configPath);
   const currentConfig = WorkspaceConfigSchema.parse(parseJsoncObject(currentText, configPath));
-  if (currentConfig.workspace.name === input.name) {
-    return { synced: true, changed: false };
-  }
   if (sha256Hex(currentText) !== input.expectedBaseDigest) {
     return { synced: false, reason: 'base-changed' };
+  }
+  if (currentConfig.workspace.name === input.name) {
+    return { synced: true, changed: false };
   }
   const updated = WorkspaceConfigSchema.parse({
     ...currentConfig,

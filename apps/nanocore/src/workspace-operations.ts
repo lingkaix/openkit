@@ -63,7 +63,10 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
-import { fileWorkerSyncWorkspaceConfigName } from './storage/file-worker-client.js';
+import {
+  fileWorkerSyncWorkspaceConfigName,
+  withTrackedFileWork,
+} from './storage/file-worker-client.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
@@ -710,80 +713,136 @@ export function createWorkspaceOperations(
         const { workspaceId, requestId, name, kind } = input;
         await context.recheckAdmission?.();
         return await withWorkspaceUpdateGate(workspaceId, async () => {
-          const target = await workspaceTarget(dataRoot, workspaceId, {
-            access: 'write',
-            signal: context.signal,
-          });
-          const committed = await getCoreStorageClient(dataRoot).write(
-            target,
-            workspaceStorageOperations.ops.recordUpdate,
-            {
-              caller,
-              update: {
-                dataRoot,
-                workspaceId,
-                requestId,
-                updatedAt: new Date().toISOString(),
-                ...(name !== undefined ? { name } : {}),
-                ...(kind !== undefined ? { kind } : {}),
-              },
-            },
-            { signal: context.signal }
-          );
-          // Project committed rename into workspace.jsonc strictly AFTER SQLite commits its row,
-          // audit, and receipt (review2-primary-509540216 A1, S-5). Never overwrite newer state on replay.
-          if (committed.value.pendingConfigSync !== null) {
-            const syncTarget = committed.value.pendingConfigSync;
-            let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfigName>>;
-            try {
-              synced = await fileWorkerSyncWorkspaceConfigName(
-                {
+          const client = getCoreStorageClient(dataRoot);
+          // Enter shared Workspace exclusion BEFORE selecting the target and leave only after
+          // file work and confirmation settle (review2-n1-4f0842d45 B1, landing-ws-restore-1222 §1).
+          const leaveWorkspace = client.enterWorkspace(workspaceId);
+          try {
+            const target = await workspaceTarget(dataRoot, workspaceId, {
+              access: 'write',
+              signal: context.signal,
+            });
+            const committed = await client.write(
+              target,
+              workspaceStorageOperations.ops.recordUpdate,
+              {
+                caller,
+                update: {
                   dataRoot,
                   workspaceId,
-                  name: syncTarget.name,
-                  expectedBaseDigest: syncTarget.baseConfigDigest,
+                  requestId,
+                  updatedAt: new Date().toISOString(),
+                  ...(name !== undefined ? { name } : {}),
+                  ...(kind !== undefined ? { kind } : {}),
                 },
-                context.signal
-              );
-            } catch (syncError) {
-              throw new OperationError(
-                'recovery_required',
-                'Workspace update committed, but workspace configuration file synchronization failed.',
-                409,
-                { cause: syncError }
-              );
-            }
-            if (synced.synced) {
-              await publishConfig(workspaceId, syncTarget.name).catch(() => undefined);
-            }
-          }
-          const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
-          const projection = await getCoreStorageClient(dataRoot).read(
-            target,
-            workspaceStorageOperations.ops.productProjection,
-            {
-              dataRoot,
-              caller,
-              projection: {
-                workspaceId,
-                mode: 'read',
-                lifecycleState: 'active',
-                viewer: buildViewerProjection(workspaceId, actor, administratorEligible, 'read'),
               },
-            },
-            { signal: context.signal }
-          );
-          if (projection.kind !== 'ready') {
-            throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
+              { signal: context.signal }
+            );
+            // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
+            // - Completed replay: zero file writes, project current authored name.
+            // - Unconfirmed replay: refuse 409 recovery_required with zero file writes.
+            // - Fresh commit: CAS-write workspace.jsonc off-Main, refuse 409 recovery_required on error or base-changed,
+            //   then durably confirm completion in SQLite before returning 200.
+            if (name !== undefined) {
+              if (committed.replayed) {
+                if (!committed.value.configSyncCompleted) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Workspace update cannot prove whether configuration file synchronization completed.',
+                    409
+                  );
+                }
+              } else {
+                const expectedBaseDigest = committed.value.baseConfigDigest;
+                if (!expectedBaseDigest) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Workspace update committed, but workspace configuration base digest is unavailable.',
+                    409
+                  );
+                }
+                let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfigName>>;
+                try {
+                  synced = await withTrackedFileWork(() =>
+                    fileWorkerSyncWorkspaceConfigName(
+                      {
+                        dataRoot,
+                        workspaceId,
+                        name,
+                        expectedBaseDigest,
+                      },
+                      context.signal
+                    )
+                  );
+                } catch (syncError) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Workspace update committed, but workspace configuration file synchronization failed.',
+                    409,
+                    { cause: syncError }
+                  );
+                }
+                if (!synced.synced) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Workspace update committed, but workspace.jsonc changed before configuration synchronization could apply.',
+                    409
+                  );
+                }
+                try {
+                  await client.write(
+                    target,
+                    workspaceStorageOperations.ops.confirmUpdateConfigSync,
+                    {
+                      caller,
+                      confirm: {
+                        workspaceId,
+                        requestId,
+                      },
+                    },
+                    { signal: context.signal }
+                  );
+                } catch (confirmError) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Workspace configuration updated, but completion confirmation did not commit.',
+                    409,
+                    { cause: confirmError }
+                  );
+                }
+                await publishConfig(workspaceId, name).catch(() => undefined);
+              }
+            }
+            const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
+            const projection = await client.read(
+              target,
+              workspaceStorageOperations.ops.productProjection,
+              {
+                dataRoot,
+                caller,
+                projection: {
+                  workspaceId,
+                  mode: 'read',
+                  lifecycleState: 'active',
+                  viewer: buildViewerProjection(workspaceId, actor, administratorEligible, 'read'),
+                },
+              },
+              { signal: context.signal }
+            );
+            if (projection.kind !== 'ready') {
+              throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
+            }
+            return WorkspaceRecordSchema.parse({
+              ...projection.metadata,
+              counts: {
+                knowledgeEntryCount: 0,
+                threadCount: projection.visibleThreadCount ?? 0,
+                artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
+              },
+            });
+          } finally {
+            leaveWorkspace();
           }
-          return WorkspaceRecordSchema.parse({
-            ...projection.metadata,
-            counts: {
-              knowledgeEntryCount: 0,
-              threadCount: projection.visibleThreadCount ?? 0,
-              artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
-            },
-          });
         });
       } catch (error) {
         throwWorkspaceError(error);
