@@ -51,7 +51,7 @@ export function createOperationEngine<const T extends Partial<OperationImplement
   owner: OperationAdmissionOwner,
   options?: {
     /** Wraps every admitted mutating command execution so live in-flight work is observable. */
-    readonly trackMutating?: <R>(run: () => Promise<R>) => Promise<R>;
+    readonly trackMutating?: <R>(id: JsonOperationId, run: () => Promise<R>) => Promise<R>;
   }
 ): OperationInvoker<Extract<keyof T, JsonOperationId>> {
   return async <K extends Extract<keyof T, JsonOperationId>>(
@@ -90,7 +90,7 @@ export function createOperationEngine<const T extends Partial<OperationImplement
             return output;
           })) as OperationOutput<K>;
         return definition.mutating && options?.trackMutating
-          ? await options.trackMutating(execute)
+          ? await options.trackMutating(id, execute)
           : await execute();
       });
     });

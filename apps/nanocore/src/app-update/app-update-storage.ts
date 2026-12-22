@@ -106,7 +106,11 @@ interface ClosingAttemptRow {
   readonly deadline: string | null;
   readonly phase: string;
   readonly disposition: string;
-  readonly backendId: string;
+  readonly backendId: string | null;
+  readonly admissionQueueEntryId: string | null;
+  readonly admissionWorkspaceId: string | null;
+  readonly admissionThreadId: string | null;
+  readonly admissionTurnId: string | null;
 }
 
 type BackendSessionWithRecoveryRow = WorkerBackendSessionRow & {
@@ -364,16 +368,29 @@ export const appUpdateStorageOperations = defineOwnerStorageOperations('Entry', 
                 attempt.deadline AS deadline,
                 attempt.phase AS phase,
                 attempt.disposition AS disposition,
-                admission.backend_id AS backendId
+                admission.backend_id AS backendId,
+                admission.queue_entry_id AS admissionQueueEntryId,
+                admission.workspace_id AS admissionWorkspaceId,
+                admission.thread_id AS admissionThreadId,
+                admission.turn_id AS admissionTurnId
          FROM scheduler_execution_attempts AS attempt
-         JOIN scheduler_admission_entries AS admission
+         LEFT JOIN scheduler_admission_entries AS admission
            ON admission.queue_entry_id = attempt.queue_entry_id
-          AND admission.workspace_id = attempt.workspace_id
-          AND admission.thread_id = attempt.thread_id
-          AND admission.turn_id = attempt.turn_id
          WHERE attempt.phase IN ('open', 'closing')
          ORDER BY attempt.attempt_id`
       );
+
+      for (const attempt of attempts) {
+        if (
+          attempt.admissionQueueEntryId === null ||
+          attempt.admissionWorkspaceId !== attempt.workspaceId ||
+          attempt.admissionThreadId !== attempt.threadId ||
+          attempt.admissionTurnId !== attempt.turnId ||
+          attempt.backendId === null
+        ) {
+          refuseHoldEvidence('attempt-admission-lineage-mismatch');
+        }
+      }
 
       const heldAttemptIds = new Set<string>();
       for (const attempt of attempts) {

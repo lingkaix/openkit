@@ -32,7 +32,9 @@ export function registerOperationJsonRoutes(input: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly invoke: EntryPort;
   readonly fileBodies: Readonly<Partial<Record<JsonOperationId, FileBodyHandler>>>;
-  readonly trackMutating?: (<R>(run: () => Promise<R>) => Promise<R>) | undefined;
+  readonly trackMutating?:
+    | (<R>(id: JsonOperationId, run: () => Promise<R>) => Promise<R>)
+    | undefined;
 }): void {
   for (const [id, declared] of Object.entries(OPERATION_DEFINITIONS)) {
     if (!isJsonOperationId(id)) continue;
@@ -57,7 +59,7 @@ export function registerOperationJsonRoutes(input: {
               503
             );
           return definition.mutating && input.trackMutating
-            ? await input.trackMutating(() => handler(c))
+            ? await input.trackMutating(id, () => handler(c))
             : await handler(c);
         }
         const requestId = readRequestId(definition, c.req.header('x-openkit-request-id'));

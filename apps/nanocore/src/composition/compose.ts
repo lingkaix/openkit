@@ -11,13 +11,40 @@ import type { CommandIntentCheck } from '../pending-request-operations.js';
 import type { CoreModule, CoreServices, LiveFacts } from './core-module.js';
 import { createModules } from './modules.js';
 
+const UPDATE_COORDINATION_OPERATIONS: ReadonlySet<JsonOperationId> = new Set([
+  'app-update.prepare',
+  'app-update.start',
+]);
+
+/** Tracks live mutating commands at Entry while excluding app-update coordination commands that poll preflight. */
+export function createInFlightMutatingCommandCounter(): {
+  readonly readCount: () => number;
+  readonly trackMutating: <R>(id: JsonOperationId, run: () => Promise<R>) => Promise<R>;
+} {
+  let inFlightMutatingCommands = 0;
+  return {
+    readCount: () => inFlightMutatingCommands,
+    trackMutating: async <R>(id: JsonOperationId, run: () => Promise<R>): Promise<R> => {
+      if (UPDATE_COORDINATION_OPERATIONS.has(id)) {
+        return await run();
+      }
+      inFlightMutatingCommands += 1;
+      try {
+        return await run();
+      } finally {
+        inFlightMutatingCommands -= 1;
+      }
+    },
+  };
+}
+
 /** The owner modules of the running process and what they supply together. */
 export interface CoreComposition {
   readonly services: CoreServices;
   readonly modules: readonly CoreModule[];
   readonly fileBodies: Readonly<Partial<Record<JsonOperationId, FileBodyHandler>>>;
   /** Wraps mutating HTTP file-body routes in the shared in-flight command counter. */
-  readonly trackMutating: <R>(run: () => Promise<R>) => Promise<R>;
+  readonly trackMutating: <R>(id: JsonOperationId, run: () => Promise<R>) => Promise<R>;
   /** JSON operations without an owner. Each of them answers 503. */
   readonly unavailable: readonly JsonOperationId[];
 }
@@ -40,21 +67,14 @@ export function composeCore(
   const readers: AdmissionReaders = {};
   const admission = { dataRoot: base.dataRoot, runtimeConfig: base.runtimeConfig, readers };
   const commandIntentChecks: Record<string, CommandIntentCheck> = {};
-  let inFlightMutatingCommands = 0;
-  const trackMutating = async <R>(run: () => Promise<R>): Promise<R> => {
-    inFlightMutatingCommands += 1;
-    try {
-      return await run();
-    } finally {
-      inFlightMutatingCommands -= 1;
-    }
-  };
+  const mutatingCounter = createInFlightMutatingCommandCounter();
+  const trackMutating = mutatingCounter.trackMutating;
   let engine: EntryPort | undefined;
   const services: CoreServices = {
     ...base,
     admission,
     commandIntentChecks,
-    readInFlightCommandCount: () => inFlightMutatingCommands,
+    readInFlightCommandCount: mutatingCounter.readCount,
     invoke: (id, value, entry) => {
       if (!engine) throw new Error('An operation was invoked while the modules were created.');
       return engine(id, value, entry);

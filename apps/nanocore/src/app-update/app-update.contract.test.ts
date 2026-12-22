@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
 import { createAppUpdateModule } from '../composition/app-update.js';
+import { createInFlightMutatingCommandCounter } from '../composition/compose.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
@@ -390,23 +391,60 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
       status: 503,
     });
 
-    // Wire the real createOperationEngine + trackMutating + createAppUpdateModule together and hold
-    // an unrelated admitted mutating command (`workspace.export`) across `app-update.preflight`.
-    let inFlight = 0;
-    const trackMutating = async <R>(run: () => Promise<R>): Promise<R> => {
-      inFlight += 1;
-      try {
-        return await run();
-      } finally {
-        inFlight -= 1;
-      }
-    };
+    // Wire the real createInFlightMutatingCommandCounter + createOperationEngine + createAppUpdateModule
+    // together and exercise both helper preflight callbacks during app-update.prepare / app-update.start
+    // (idle without unrelated work, busy when an unrelated workspace.export is held open).
+    const counter = createInFlightMutatingCommandCounter();
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const appUpdate = createAppUpdateModule({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
-      readInFlightCommandCount: () => inFlight,
+      readInFlightCommandCount: counter.readCount,
     } as unknown as CoreServices);
+
+    const requestId = randomUUID();
+    const callbackPreflights: Array<{
+      readonly op: 'prepare' | 'start';
+      readonly state: 'idle' | 'busy';
+      readonly inFlightCommands: number;
+    }> = [];
+    let engine!: ReturnType<typeof createOperationEngine>;
+    const adminEntry = {
+      kind: 'public' as const,
+      actor: { kind: 'local' as const, userId: adminId },
+      delivery: 'human' as const,
+    };
+    const transportWithPreflightCallback: AppUpdateHostTransport = {
+      configured: true,
+      invoke: async (command) => {
+        if (command.op === 'prepare' || command.op === 'start') {
+          const observed = await engine('app-update.preflight', {}, adminEntry);
+          callbackPreflights.push({
+            op: command.op,
+            state: observed.state,
+            inFlightCommands: observed.counts.inFlightCommands,
+          });
+          if (observed.state !== 'idle') {
+            return {
+              ok: false,
+              code: 'app_update_work_active',
+              message: 'Active work is running.',
+            };
+          }
+          return {
+            ok: true,
+            status:
+              command.op === 'prepare' ? preparedReceipt(requestId) : runningReceipt(requestId),
+          };
+        }
+        return { ok: true, status: runningReceipt(command.requestId) };
+      },
+    };
+    const callbackAppUpdateOps = createAppUpdateOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      transport: transportWithPreflightCallback,
+      observePreflight: appUpdate.observePreflight,
+    });
 
     let enteredExport!: () => void;
     const exportEntered = new Promise<void>((resolve) => {
@@ -417,9 +455,10 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
       releaseExport = resolve;
     });
 
-    const engine = createOperationEngine(
+    engine = createOperationEngine(
       {
         ...appUpdate.operations,
+        ...callbackAppUpdateOps,
         'workspace.export': async () => {
           enteredExport();
           await exportGate;
@@ -437,14 +476,32 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
         runtimeConfig,
         readers: {},
       },
-      { trackMutating }
+      { trackMutating: counter.trackMutating }
     );
 
-    const adminEntry = {
-      kind: 'public' as const,
-      actor: { kind: 'local' as const, userId: adminId },
-      delivery: 'human' as const,
-    };
+    // 1. On an idle deployment, prepare and start must NOT count themselves when the helper polls preflight.
+    const preparedIdle = await engine(
+      'app-update.prepare',
+      {
+        expectedCurrentImageId: CURRENT_DIGEST,
+        source: { appDigest: TARGET_DIGEST, sourceCommit: COMMIT, tag: 'v0.2.1' },
+      },
+      adminEntry
+    );
+    expect(preparedIdle.stage).toBe('prepared');
+    const startedIdle = await engine(
+      'app-update.start',
+      { maintenanceConsent: true, requestId },
+      adminEntry
+    );
+    expect(startedIdle.stage).toBe('launching');
+    expect(callbackPreflights).toEqual([
+      { op: 'prepare', state: 'idle', inFlightCommands: 0 },
+      { op: 'start', state: 'idle', inFlightCommands: 0 },
+    ]);
+
+    // 2. While an unrelated admitted mutating command (`workspace.export`) is held open, preflight
+    //    both directly and inside prepare/start MUST observe busy (`inFlightCommands: 1`) and stop prepare/start.
     const heldExport = engine('workspace.export', { workspaceId: fixture.workspaceId }, adminEntry);
     await Promise.race([
       exportEntered,
@@ -468,6 +525,23 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
       closingAttempts: 0,
       inFlightCommands: 1,
     });
+    await expect(
+      engine(
+        'app-update.prepare',
+        {
+          expectedCurrentImageId: CURRENT_DIGEST,
+          source: { appDigest: TARGET_DIGEST, sourceCommit: COMMIT, tag: 'v0.2.1' },
+        },
+        adminEntry
+      )
+    ).rejects.toMatchObject({ code: 'app_update_work_active', status: 409 });
+    await expect(
+      engine('app-update.start', { maintenanceConsent: true, requestId }, adminEntry)
+    ).rejects.toMatchObject({ code: 'app_update_work_active', status: 409 });
+    expect(callbackPreflights.slice(2)).toEqual([
+      { op: 'prepare', state: 'busy', inFlightCommands: 1 },
+      { op: 'start', state: 'busy', inFlightCommands: 1 },
+    ]);
 
     releaseExport();
     await heldExport.catch(() => undefined);
@@ -749,10 +823,22 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
         observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
       ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
 
-      // Restore valid recovery JSON, then verify restoring Workspace still fails closed (503).
+      // Restore valid recovery JSON; B1 negative: a contradicting admission row for an open attempt
+      // must refuse 503 rather than dropping the attempt from the census.
       nhDb
         .prepare(`UPDATE worker_backend_sessions SET worker_recovery_json = ? WHERE attempt_id = ?`)
         .run(validRecoveryJson, heldAttemptId);
+      fixture.core
+        .prepare(`UPDATE scheduler_admission_entries SET thread_id = ? WHERE queue_entry_id = ?`)
+        .run(allocateEntityId('th'), openQueueId);
+      await expect(
+        observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
+      ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
+
+      // Restore valid admission thread_id, then verify restoring Workspace still fails closed (503).
+      fixture.core
+        .prepare(`UPDATE scheduler_admission_entries SET thread_id = ? WHERE queue_entry_id = ?`)
+        .run(runningThreadId, openQueueId);
       fixture.core
         .prepare(
           `UPDATE workspace_registry SET lifecycle_state = 'restoring', active_db_generation = NULL WHERE workspace_id = ?`
