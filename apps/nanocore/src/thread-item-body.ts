@@ -1,14 +1,15 @@
 import type { Item } from '@openkit/protocol';
 
-const REFERENCE_TYPES: ReadonlySet<Item['type']> = new Set<Item['type']>([
+/** The kinds of Item that name another record. */
+export const THREAD_ITEM_SOURCE_TYPES: readonly Item['type'][] = [
   'artifact-reference',
   'knowledge-injection',
   'generative-ui-reference',
-]);
+];
 
 /** Tells whether an Item names another record, whose own audience can be narrower than the Thread's. */
 export function isThreadItemSourceType(type: Item['type']): boolean {
-  return REFERENCE_TYPES.has(type);
+  return THREAD_ITEM_SOURCE_TYPES.includes(type);
 }
 
 /** Selects the body's recorded text field; structured bodies retain their complete JSON through the body owner. */

@@ -6,6 +6,7 @@ import { importArtifact, withUploadedFile } from './artifacts.js';
 import { pendingRequestAttention } from './history-attention.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { createGate } from './runtime/gate.js';
+import { readReadableCounts } from './runtime/readable-counts.js';
 import { openThread } from './runtime/thread-commands.js';
 import { mayReadItem, workspaceHistory } from './runtime/work-history.js';
 import { createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
@@ -372,6 +373,36 @@ it('hides a reference whose Artifact the reader may not see, and says that somet
     code: 'not_found',
   });
   threadId = shared;
+});
+
+it('counts for a caller only what they may read', async () => {
+  const { artifactId } = await imported('Report');
+  await finishedTurn((id) => [
+    answer(id, 'See the report'),
+    item(id, {
+      type: 'artifact-reference',
+      artifactId,
+      artifactVersion: 1,
+      lastMutationRequestId: 'r',
+      title: 'Report',
+      summary: null,
+    }),
+  ]);
+  threadId = await startThread('private');
+  await finishedTurn((id) => [answer(id, 'Only for the owner')]);
+
+  expect(await readReadableCounts(as(OWNER))).toEqual({
+    threads: 2,
+    turns: 2,
+    items: 3,
+    artifacts: 1,
+  });
+  expect(await readReadableCounts(as(MEMBER))).toEqual({
+    threads: 1,
+    turns: 1,
+    items: 2,
+    artifacts: 1,
+  });
 });
 
 async function imported(bytes: string) {

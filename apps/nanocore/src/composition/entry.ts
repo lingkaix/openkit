@@ -1,6 +1,7 @@
 import { type AttentionSource, createAttentionOperations } from '../attention.js';
 import { createAuditOperations } from '../audit-operations.js';
 import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
+import { readOwnedWorkspace } from '../caller-workspace.js';
 import { registerServiceRoutes } from '../service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -14,7 +15,9 @@ export function createEntryModule(
     operations: {
       ...createAttentionOperations(dataRoot, attention),
       ...createAuditOperations(dataRoot),
-      ...createCallerOperationImplementations(),
+      ...createCallerOperationImplementations((workspaceId, context) =>
+        readOwnedWorkspace(dataRoot, workspaceId, context)
+      ),
     },
     routes: (app) => registerServiceRoutes({ app, mode }),
   };
