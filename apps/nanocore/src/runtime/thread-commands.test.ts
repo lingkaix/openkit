@@ -7,7 +7,7 @@ import { createStorageFixture, type StorageFixture } from '../test-support/stora
 import { createGate } from './gate.js';
 import { changeThread, openThread } from './thread-commands.js';
 import { getThread, getTurn, listThreads, workspaceHistory } from './work-history.js';
-import { createTurn, updateThread } from './work-history-writes.js';
+import { createTurn, endTurn, updateThread } from './work-history-writes.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
@@ -188,6 +188,17 @@ it('refuses to archive while a working Turn has an open request', async () => {
   await expect(change(id, 'archived')).rejects.toMatchObject({ code: 'thread_busy' });
   expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
   expect((await getThread(core(), id)).status).toBe('active');
+});
+
+it('ends a request that its completed Turn left open when the Thread is archived', async () => {
+  // A-PRT-61
+  const { id } = await open(OWNER, 'workspace');
+  const turnId = await runTurn(id);
+  const requestId = await ask(id, turnId, false);
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
+  expect((await change(id, 'archived')).status).toBe('archived');
+  expect(requestRow(requestId)).toMatchObject({ event: 'thread-archived', actor: OWNER });
 });
 
 it('refuses to archive while an approved call has no result', async () => {

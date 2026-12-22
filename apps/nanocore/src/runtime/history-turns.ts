@@ -268,7 +268,10 @@ export function endTurnEffects(
           endsIn: ['Incomplete'],
         })
       ),
-    ...(reader.owner.kind === 'workspace' ? pendingGateEffects(reader.tx, turnId) : []),
+    // A request that does not block outlives the completed Turn that raised it (`A-PRT-65`).
+    ...(reader.owner.kind === 'workspace' && end !== 'Completed'
+      ? pendingGateEffects(reader.tx, turnId)
+      : []),
   ];
 }
 
@@ -334,7 +337,7 @@ export function endTurn(
   if (edgeId === 'T9' && open.length > 0) refuseHistoryConflict('open-items');
   if (edgeId === 'T11' && open.some(isOpenEffect)) refuseHistoryConflict('effect-running');
   for (const item of open) sealInterruptedItem(writer, item);
-  if (writer.owner.kind === 'workspace') {
+  if (writer.owner.kind === 'workspace' && edgeId !== 'T9') {
     endPendingGatesOfTurn(writer.tx, {
       turnId,
       reason: edgeId === 'T6' ? 'expired' : 'cancelled',

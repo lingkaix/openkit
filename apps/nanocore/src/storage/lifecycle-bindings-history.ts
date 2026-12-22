@@ -557,7 +557,11 @@ function isPast(deadline: unknown, at: string): boolean {
   );
 }
 
-/** An ending leaves nothing behind: no Item is still open and no request still waits for a person. */
+/** A completed Turn may leave a request that did not block it; a later Turn delivers its outcome. */
+const turnItemsAreClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
+  hasOpenItem(tx, current.id) ? 'no open Item in the Turn' : null;
+
+/** Any other ending leaves nothing behind: no open Item, and no request that waits for a person. */
 const turnWorkIsClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
   hasOpenItem(tx, current.id)
     ? 'no open Item in the Turn'
@@ -604,6 +608,19 @@ const turnMayContinue: EdgeGuard<'Turn'> = (input) => {
     : turnHasTime(input);
 };
 
+/**
+ * States of the raising Turn in which its request can be decided.
+ *
+ * A Turn that fails or is cancelled ends its requests. A completed Turn does not: a request that
+ * did not block it still waits for a person.
+ */
+export const DECIDABLE_TURN_STATES: ReadonlySet<string> = new Set([
+  'Queued',
+  'Running',
+  'Waiting',
+  'Completed',
+]);
+
 const gateMayBeApproved: EdgeGuard<'Gate'> = ({ tx, current, at }) => {
   const { expiresAt } = JSON.parse(current.authorization_context_json ?? '{}') as {
     expiresAt?: unknown;
@@ -614,7 +631,9 @@ const gateMayBeApproved: EdgeGuard<'Gate'> = ({ tx, current, at }) => {
     current.raising_turn_id,
     current.thread_id
   );
-  return parent && !TERMINAL_TURN_STATES.has(parent.status) ? null : 'a Turn that has not ended';
+  return parent && DECIDABLE_TURN_STATES.has(parent.status)
+    ? null
+    : 'a Turn that did not fail and was not stopped';
 };
 
 const itemMayComplete: EdgeGuard<'Item'> = ({ tx, current }) => {
@@ -969,7 +988,7 @@ export const TURN_BINDING: DeclarativeLifecycleBinding<'Turn'> = {
     T5: turnMayContinue,
     T6: turnWorkIsClosed,
     T7: turnWorkIsClosed,
-    T9: turnWorkIsClosed,
+    T9: turnItemsAreClosed,
     T10: turnWorkIsClosed,
     T11: turnWorkIsClosed,
     T12: ({ tx, current }) =>

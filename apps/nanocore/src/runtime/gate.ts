@@ -8,6 +8,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
+import type { Actor } from '../auth/identity.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -19,16 +20,21 @@ import {
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
-import type { StoredGateRow, StoredTurnRow } from '../storage/lifecycle-bindings-history.js';
+import {
+  DECIDABLE_TURN_STATES,
+  type StoredGateRow,
+  type StoredTurnRow,
+} from '../storage/lifecycle-bindings-history.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import type { TurnState } from '../storage/retained-work-metadata-v1.js';
 import { SELECT_GATE_COLUMNS, selectGateRow, writeGateAuditInTx } from './gate-records.js';
 import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
-import { endTurn, endTurnEffects } from './history-turns.js';
+import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 
 type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
@@ -51,6 +57,17 @@ export interface GateActorAuthority {
   readonly policyPermits: boolean;
   readonly policyVersionId: string;
 }
+
+/**
+ * The sign-in or token with which a person decided, without any secret.
+ *
+ * The owner of the approved effect checks it again before the effect, because it can be revoked
+ * after the decision.
+ */
+export type DecidingCredential = Pick<
+  Actor,
+  'kind' | 'sessionId' | 'tokenId' | 'tokenScope' | 'tokenWorkspaceIds' | 'adminTokenId'
+>;
 
 /** Authenticated caller authority required by every History Gate read operation (A2). */
 export interface GateReadCaller {
@@ -223,6 +240,7 @@ export interface RespondGateInput {
   readonly decision: 'granted' | 'denied';
   readonly actorId: string;
   readonly actorAuthority: GateActorAuthority;
+  readonly decidingCredential?: DecidingCredential | undefined;
   readonly requestId: string;
   readonly expectedUpdatedAt: string;
   readonly expectedGeneration: number;
@@ -237,6 +255,7 @@ export interface AnswerGateInput {
   readonly answers: Readonly<Record<string, readonly [string]>>;
   readonly actorId: string;
   readonly actorAuthority: GateActorAuthority;
+  readonly decidingCredential?: DecidingCredential | undefined;
   readonly requestId: string;
   readonly expectedUpdatedAt: string;
   readonly expectedGeneration: number;
@@ -378,6 +397,22 @@ function assertReadCaller(value: unknown): GateReadCaller {
     actorId: assertNonEmptyString(obj.actorId, 'caller.actorId'),
     actorAuthority: assertActorAuthority(obj.actorAuthority),
   };
+}
+
+/** Names each stored field, so that nothing else of the caller is kept. */
+function decidingActorContext(input: RespondGateInput | AnswerGateInput): string {
+  const { kind, sessionId, tokenId, tokenScope, tokenWorkspaceIds, adminTokenId } =
+    input.decidingCredential ?? {};
+  return JSON.stringify({
+    ...input.actorAuthority,
+    userId: input.actorId,
+    kind,
+    sessionId,
+    tokenId,
+    tokenScope,
+    tokenWorkspaceIds,
+    adminTokenId,
+  });
 }
 
 function validateCapturedCallTuple(
@@ -995,11 +1030,6 @@ function gateEndingEffects(
       expectedVersion: input.expectedUpdatedAt,
       endsIn: [ending.gate],
     },
-    {
-      object: 'Item',
-      subjectKey: { id: gateItemId(input.requestId, ending.step) },
-      endsIn: ['Complete'],
-    },
   ];
   const turn = tx.get<StoredTurnRow>(
     `SELECT id, thread_id, status, schema_version, revision, record_json,
@@ -1007,7 +1037,12 @@ function gateEndingEffects(
      FROM control_turns WHERE id = ?`,
     gate.raising_turn_id
   );
-  if (!turn) return effects;
+  if (!turn || isEndedTurn(turn.status as TurnState)) return effects;
+  effects.push({
+    object: 'Item',
+    subjectKey: { id: gateItemId(input.requestId, ending.step) },
+    endsIn: ['Complete'],
+  });
   const subjectKey = { id: turn.id };
   if (!isOwningWaitingGateOnTurn(turn, gate.request_id)) {
     // Only its source mark may change: a person's answer can come from outside.
@@ -1056,7 +1091,8 @@ type GateItemFields = { readonly type: Item['type'] } & Readonly<Record<string, 
 /**
  * Records one step of a Gate in its Turn's history, as a sealed Item that every reader knows.
  *
- * Execution facts (claim, disposition, policy version) stay on the Gate and in the audit.
+ * Execution facts (claim, disposition, policy version) stay on the Gate and in the audit. A Turn that
+ * already ended gets no Item: the later Turn that delivers the outcome records it (`A-PRT-68`).
  */
 function appendGateItem(
   tx: StorageWriteTx,
@@ -1065,6 +1101,11 @@ function appendGateItem(
   itemId: string,
   fields: GateItemFields
 ): void {
+  const turn = tx.get<{ status: string }>(
+    'SELECT status FROM control_turns WHERE id = ?',
+    gate.raising_turn_id
+  );
+  if (turn && isEndedTurn(turn.status as TurnState)) return;
   const writer = gateWriter(tx, gate.workspace_id, now);
   const { owner } = writer;
   putItem(writer, {
@@ -1898,7 +1939,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (turn.status !== 'Waiting' && turn.status !== 'Running') {
+            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',
@@ -1960,10 +2001,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
                 ...(input.decision === 'denied' ? { outcome: 'denied' as const } : {}),
                 decidingActorKind: 'user',
                 decidingActorId: input.actorId,
-                decidingActorContextJson: JSON.stringify({
-                  userId: input.actorId,
-                  ...input.actorAuthority,
-                }),
+                decidingActorContextJson: decidingActorContext(input),
                 decidedAt: now,
                 claim,
                 executionCallId,
@@ -2244,7 +2282,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (turn.status !== 'Waiting' && turn.status !== 'Running') {
+            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',
@@ -2269,10 +2307,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               patch: {
                 decidingActorKind: 'user',
                 decidingActorId: input.actorId,
-                decidingActorContextJson: JSON.stringify({
-                  userId: input.actorId,
-                  ...input.actorAuthority,
-                }),
+                decidingActorContextJson: decidingActorContext(input),
                 decidedAt: now,
                 answerMapJson: JSON.stringify(input.answers),
                 claim: 'finished',
@@ -2514,7 +2549,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (turn.status !== 'Waiting' && turn.status !== 'Running') {
+            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',

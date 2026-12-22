@@ -15,10 +15,11 @@ import {
   expireGate,
   type GateRecord,
   gateStorageOperations,
+  respondGate,
   withdrawGate,
 } from './gate.js';
 import { getTurn, getTurnEvents, workspaceHistory } from './work-history.js';
-import { createThread, createTurn } from './work-history-writes.js';
+import { createThread, createTurn, endTurn } from './work-history-writes.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const USER_ID = 'usr_00000000-0000-7000-8000-000000000001';
@@ -138,6 +139,62 @@ it('ends a request that expires later when an earlier expiry fails the waiting T
   });
   expect(turnRow().status).toBe('Failed');
   expect(storedGates()).toEqual({ [later.requestId]: 'ended', [owning.requestId]: 'ended' });
+});
+
+it('keeps a request that did not block its completed Turn, for a later decision', async () => {
+  // A-PRT-59, A-PRT-65, A-PRT-68
+  const granted = await approval({ blocking: false });
+  const withdrawn = await approval({ blocking: false });
+  await endTurn(history(), turnId, { outcome: 'completed' });
+  expect(storedGates()).toEqual({
+    [granted.requestId]: 'pending',
+    [withdrawn.requestId]: 'pending',
+  });
+  const items = (await getTurnEvents(history(), turnId)).length;
+
+  const { record: decided } = await respondGate(fixture.dataRoot, await target(), {
+    approvalRequestId: granted.requestId,
+    workspaceId: fixture.workspaceId,
+    threadId,
+    turnId,
+    decision: 'granted',
+    actorId: USER_ID,
+    actorAuthority: AUTHORITY,
+    decidingCredential: { kind: 'session', sessionId: 'ses_1', adminTokenId: 'tok_1' },
+    requestId: allocateEntityId('cap'),
+    expectedUpdatedAt: granted.updatedAt,
+    expectedGeneration: 1,
+    expectedTurnRevision: turnRow().revision,
+  });
+  // The owner of the effect checks this credential again before it runs the effect.
+  expect(decided.decidingActorContext).toMatchObject({
+    userId: USER_ID,
+    kind: 'session',
+    sessionId: 'ses_1',
+    adminTokenId: 'tok_1',
+  });
+  await withdrawGate(fixture.dataRoot, await target(), {
+    ...ending(withdrawn),
+    actorId: USER_ID,
+    actorAuthority: AUTHORITY,
+    requestId: allocateEntityId('cap'),
+  });
+  expect(storedGates()).toEqual({
+    [granted.requestId]: 'resolved',
+    [withdrawn.requestId]: 'ended',
+  });
+  // The ended Turn keeps the history that it ended with.
+  expect((await getTurn(history(), turnId)).status).toBe('completed');
+  expect(await getTurnEvents(history(), turnId)).toHaveLength(items);
+});
+
+it('ends a request that did not block when its Turn fails', async () => {
+  const { requestId } = await approval({ blocking: false });
+  await endTurn(history(), turnId, {
+    outcome: 'failed',
+    error: { code: 'internal', message: 'It broke.' },
+  });
+  expect(storedGates()).toEqual({ [requestId]: 'ended' });
 });
 
 interface RespondInput {
