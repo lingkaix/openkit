@@ -560,7 +560,6 @@ export async function recoverRestoringWorkspaces(
         ownerUserId: row.ownerUserId,
         generation: 1,
         name: DEFAULT_PERSONAL_WORKSPACE_NAME,
-        workspaceKind: 'general',
         verifyOnly: true,
       },
     });

@@ -1252,6 +1252,14 @@ export function withReadOnlySqliteInWorker<T>(
 }
 
 /**
+ * Runs one strictly read-only (`StorageReadTx`) query callback against a closed SQLite file inside
+ * the single-threaded storage worker and closes the handle immediately in `finally`.
+ */
+export function withReadOnlyTxInWorker<T>(sqlitePath: string, fn: (tx: StorageReadTx) => T): T {
+  return withReadOnlySqliteInWorker(sqlitePath, (sqlite) => fn(createStagingReadTx(sqlite)));
+}
+
+/**
  * Reads all active legal-hold record IDs (`evidence_bundles` + `workspace_quarantine_records`)
  * from a specific Workspace generation DB strictly read-only inside the storage worker (RG-A3).
  */

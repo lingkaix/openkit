@@ -389,18 +389,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         id: turnId,
         threadId,
         owner: wsOwner,
-        startedAt: nowIso,
-        triggerSource: 'human_message',
         triggerActor: { kind: 'user', id: adminId },
-        agentId: null,
-        agentProfileId: null,
+        error: null,
         configVersion: null,
-        externallyInfluenced: false,
-        internalExecution: false,
-      } as never,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
       preview: 'running work',
       start: true,
-      captureCoverage: null,
     });
 
     // Capture backup while catalog=1, invitation=pending, turn=Running.
@@ -494,11 +491,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(inviteeMembership).toBeNull();
 
-    // B1: captured Running Turn returns as cancelled/interrupted, NEVER running.
+    // B1: captured Running Turn returns as interrupted, NEVER running.
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
     const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
-    expect(restoredTurn.status).toBe('cancelled');
-    expect(restoredTurn.terminalReason).toBe('interrupted');
+    expect(restoredTurn.status).toBe('interrupted');
+    expect(restoredTurn.completedAt).not.toBeNull();
   });
 
   it('A4 + A5 + A6: blocks restore and direct W8 delete under legal holds, requires verified backup & closure on W8, and writes verified closure + catalog backup on normal delete', async () => {
@@ -567,7 +564,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           requestId: randomUUID(),
           recoveryBackupId: allocateEntityId('wsbak'),
           closureId: `wsc_${randomUUID()}`,
-          evidence: { kind: 'closed', generation: 1 },
+          evidence: {
+            kind: 'closed',
+            workspaceId: heldWorkspaceId,
+            registryRevision: heldRev,
+            generation: 1,
+          },
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -609,7 +611,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           requestId: randomUUID(),
           recoveryBackupId: allocateEntityId('wsbak'),
           closureId: `wsc_${randomUUID()}`,
-          evidence: { kind: 'closed', generation: 1 },
+          evidence: {
+            kind: 'closed',
+            workspaceId: cleanWorkspaceId,
+            registryRevision: cleanRev,
+            generation: 1,
+          },
         },
       })
     ).rejects.toMatchObject({ code: 'recovery_required' });

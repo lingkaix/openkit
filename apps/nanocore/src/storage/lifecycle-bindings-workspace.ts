@@ -1,12 +1,20 @@
-import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import { deriveEntityId, type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
   type EdgeGuard,
   requireNonEmptyId,
-  startStateOnly,
 } from './lifecycle-binding.js';
 
 export type WorkspaceLifecycleState = 'Restoring' | 'Active' | 'Archiving' | 'Archived' | 'Deleted';
+export type WorkspaceKind =
+  | 'code'
+  | 'content'
+  | 'personal-ops'
+  | 'research'
+  | 'operations'
+  | 'general'
+  | 'personal';
 export type StoredWorkspaceLifecycleColumn =
   | 'restoring'
   | 'active'
@@ -53,6 +61,9 @@ export type WorkspaceEdgeEvidence = {
       /** A complete file is ready to be selected. `replaces` is the generation that it was made to follow. */
       readonly kind: 'staged';
       readonly replaces: number | null;
+      readonly workspaceKind: WorkspaceKind;
+      readonly ownerActive?: boolean | undefined;
+      readonly legalHoldsCheckedZero?: boolean | undefined;
     }
   | {
       /** New work is refused, everything has ended, and the database is closed. */
@@ -64,9 +75,17 @@ export type WorkspaceEdgeEvidence = {
       readonly databaseClosed: boolean;
     }
   /** The selected file was opened read-only and is sound. */
-  | { readonly kind: 'readable' }
-  /** Every writable handle is closed and none can open. */
-  | { readonly kind: 'closed' }
+  | {
+      readonly kind: 'readable';
+      readonly legalHoldsCheckedZero?: boolean | undefined;
+    }
+  /** Every writable handle is closed and none can open, with final deletion proofs verified. */
+  | {
+      readonly kind: 'closed';
+      readonly legalHoldsCheckedZero: true;
+      readonly backupVerified: true;
+      readonly closureVerified: true;
+    }
 );
 
 export interface WorkspaceFactPatch {
@@ -183,6 +202,92 @@ function decodeWorkspaceStateStrict(
   return mapped;
 }
 
+/**
+ * Determines from stored Core rows whether a `workspace_registry` row belongs to a user's
+ * personal Workspace reservation rather than an ordinary general/shared Workspace (RG-A2, A-STO-57).
+ */
+export function isReservedPersonalWorkspaceInTx(
+  tx: StorageReadTx,
+  row: Pick<StoredWorkspaceRow, 'workspace_id' | 'owner_user_id'>
+): boolean {
+  const personalOriginal = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM lifecycle_original_commits
+     WHERE original_key = ?
+       AND object_name = 'Workspace'
+     LIMIT 1`,
+    `workspace-create:personal:${row.owner_user_id}:${row.workspace_id}`
+  );
+  if (personalOriginal) {
+    return true;
+  }
+  const generalReceipt = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM idempotency_requests
+     WHERE command_name = 'workspace.create'
+       AND response_id = ?
+     LIMIT 1`,
+    row.workspace_id
+  );
+  if (generalReceipt) {
+    return false;
+  }
+  if (deriveEntityId('ws', ['quick_chat', row.owner_user_id]) === row.workspace_id) {
+    return true;
+  }
+  for (let attempt = 1; attempt <= 64; attempt += 1) {
+    if (
+      deriveEntityId('ws', ['quick_chat', row.owner_user_id, `attempt:${attempt}`]) ===
+      row.workspace_id
+    ) {
+      return true;
+    }
+  }
+  const boundUser = tx.get<{ readonly id: string }>(
+    'SELECT id FROM users WHERE personal_workspace_id = ? LIMIT 1',
+    row.workspace_id
+  );
+  return boundUser !== undefined;
+}
+
+function isWorkspaceVaultSealedInTx(tx: StorageReadTx, workspaceId: string): boolean {
+  const fence = tx.get<{ readonly ok: number }>(
+    'SELECT 1 AS ok FROM server_settings WHERE key = ? LIMIT 1',
+    `vault.supply.fence:workspace:${workspaceId}`
+  );
+  if (!fence) return false;
+  const activePlan = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM vault_injection_plans
+     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND status = 'active'
+     LIMIT 1`,
+    workspaceId
+  );
+  if (activePlan) return false;
+  const activeReceipt = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM vault_injection_receipts
+     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND revocation_status = 'active'
+     LIMIT 1`,
+    workspaceId
+  );
+  if (activeReceipt) return false;
+  const activeToken = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM openkit_access_tokens t
+     JOIN vault_injection_plans p
+       ON p.plan_id = json_extract(t.run_subject_json, '$.planId')
+      AND p.grant_id = json_extract(t.run_subject_json, '$.grantId')
+     WHERE t.run_subject_json IS NOT NULL
+       AND t.revoked_at IS NULL
+       AND p.grant_scope = 'workspace'
+       AND p.grant_owner_id = ?
+     LIMIT 1`,
+    workspaceId
+  );
+  return activeToken === undefined;
+}
+
 /** Refuses what was established about another Workspace, or before the last change of this one. */
 const examined =
   (guard: EdgeGuard<'Workspace'>): EdgeGuard<'Workspace'> =>
@@ -192,16 +297,105 @@ const examined =
       ? 'an examination of this Workspace at its current registry revision'
       : guard(input);
 
-/** A new file takes over only from the generation that it was made to follow. */
-const stagedFileFollowsSelectedOne: EdgeGuard<'Workspace'> = ({ current, patch, evidence }) =>
-  evidence?.kind !== 'staged' || evidence.generation !== patch.activeDbGeneration
-    ? 'a complete staged database of the generation to select'
-    : evidence.replaces !== current.active_db_generation
-      ? 'a staged database made to follow the selected generation'
-      : null;
+/** A new file takes over only from the generation it was made to follow and must match reservation kind. */
+const stagedFileMatchesReservationAndGeneration: EdgeGuard<'Workspace'> = ({
+  tx,
+  current,
+  patch,
+  evidence,
+}) => {
+  if (
+    evidence?.kind !== 'staged' ||
+    !isPositiveSafeInt(patch.activeDbGeneration) ||
+    evidence.generation !== patch.activeDbGeneration
+  ) {
+    return 'a complete staged database of the generation to select';
+  }
+  if (evidence.replaces !== current.active_db_generation) {
+    return 'a staged database made to follow the selected generation';
+  }
+  if (current.active_db_generation === null) {
+    if (patch.activeDbGeneration !== 1) {
+      return 'initial generation 1 for a brand-new Workspace';
+    }
+    if (evidence.ownerActive !== true) {
+      return 'active owner membership in the staged database';
+    }
+  } else {
+    if (patch.activeDbGeneration <= current.active_db_generation) {
+      return 'a generation strictly newer than the predecessor generation';
+    }
+    if (evidence.legalHoldsCheckedZero !== true) {
+      return 'verified absence of active legal holds before overwrite-restore activation';
+    }
+  }
+  const reservedPersonal = isReservedPersonalWorkspaceInTx(tx, current);
+  if (reservedPersonal) {
+    if (evidence.workspaceKind !== 'personal') {
+      return 'a staged personal Workspace database for a personal Workspace reservation';
+    }
+    const ownerRow = tx.get<{ readonly personal_workspace_id: string | null }>(
+      'SELECT personal_workspace_id FROM users WHERE id = ?',
+      current.owner_user_id
+    );
+    if (ownerRow?.personal_workspace_id !== current.workspace_id) {
+      return 'the owner personal_workspace_id binding committed in the same transaction';
+    }
+  } else {
+    if (evidence.workspaceKind === 'personal') {
+      return 'a non-personal Workspace database for a non-personal Workspace reservation';
+    }
+    const wrongBinding = tx.get<{ readonly id: string }>(
+      'SELECT id FROM users WHERE personal_workspace_id = ? LIMIT 1',
+      current.workspace_id
+    );
+    if (wrongBinding) {
+      return 'no user personal_workspace_id bound to a non-personal Workspace';
+    }
+  }
+  return null;
+};
+
+const rollbackToPredecessor: EdgeGuard<'Workspace'> = ({ current, patch, evidence }) =>
+  !isPositiveSafeInt(current.active_db_generation)
+    ? 'an existing Archived predecessor generation'
+    : patch.activeDbGeneration !== undefined
+      ? 'preservation of the predecessor generation without selecting a new one'
+      : evidence?.kind === 'readable' && evidence.generation === current.active_db_generation
+        ? null
+        : 'the predecessor database to be readable';
+
+const abortWithoutPredecessor: EdgeGuard<'Workspace'> = ({ tx, current }) => {
+  if (current.active_db_generation !== null) {
+    return 'a Workspace that never had a database';
+  }
+  const boundUser = tx.get<{ readonly id: string }>(
+    'SELECT id FROM users WHERE personal_workspace_id = ? LIMIT 1',
+    current.workspace_id
+  );
+  if (boundUser) {
+    return 'an unbound Workspace before aborting creation';
+  }
+  return null;
+};
+
+const canBeginArchiving: EdgeGuard<'Workspace'> = ({ tx, current }) => {
+  if (!isPositiveSafeInt(current.active_db_generation)) {
+    return 'an active database generation before archiving';
+  }
+  if (current.delete_after !== 0) {
+    return 'delete_after=0 on an Active Workspace';
+  }
+  if (isReservedPersonalWorkspaceInTx(tx, current)) {
+    return 'a non-personal Workspace (personal Workspaces cannot be archived)';
+  }
+  return null;
+};
 
 const allWorkHasEnded: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
-  evidence?.kind !== 'drained' || evidence.generation !== current.active_db_generation
+  !isPositiveSafeInt(current.active_db_generation) ||
+  evidence?.kind !== 'drained' ||
+  evidence.generation !== current.active_db_generation
     ? 'an examination of the selected database after new work was refused'
     : evidence.unfinishedWork !== 0 || evidence.unfinishedHosting !== 0
       ? 'no unfinished work and no running Sandbox'
@@ -209,12 +403,55 @@ const allWorkHasEnded: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
         ? null
         : 'a closed database';
 
-const selectedDatabaseIs =
-  (kind: 'readable' | 'closed'): EdgeGuard<'Workspace'> =>
-  ({ current, evidence }) =>
-    evidence?.kind === kind && evidence.generation === current.active_db_generation
+const canUnarchiveArchived: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
+  !isPositiveSafeInt(current.active_db_generation)
+    ? 'a selected database generation'
+    : current.delete_after !== 0
+      ? 'delete_after=0 before unarchiving an Archived Workspace'
+      : evidence?.kind === 'readable' && evidence.generation === current.active_db_generation
+        ? null
+        : 'the selected database to be readable';
+
+const canStartOverwriteRestore: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
+  !isPositiveSafeInt(current.active_db_generation)
+    ? 'a selected database generation'
+    : current.delete_after !== 0
+      ? 'delete_after=0 before starting an overwrite-restore'
+      : evidence?.kind !== 'readable' || evidence.generation !== current.active_db_generation
+        ? 'the selected predecessor database to be readable'
+        : evidence.legalHoldsCheckedZero === true
+          ? null
+          : 'verified absence of active legal holds before overwrite-restore';
+
+const canCommitPermanentDelete: EdgeGuard<'Workspace'> = ({ tx, current, evidence }) => {
+  if (!isPositiveSafeInt(current.active_db_generation)) {
+    return 'a selected database generation before deletion';
+  }
+  if (isReservedPersonalWorkspaceInTx(tx, current)) {
+    return 'a non-personal Workspace (personal Workspaces cannot be deleted)';
+  }
+  if (evidence?.kind !== 'closed' || evidence.generation !== current.active_db_generation) {
+    return 'the selected database to be closed';
+  }
+  if (
+    evidence.legalHoldsCheckedZero !== true ||
+    evidence.backupVerified !== true ||
+    evidence.closureVerified !== true
+  ) {
+    return 'verified absence of legal holds, a sealed backup, and a verified retention closure';
+  }
+  if (!isWorkspaceVaultSealedInTx(tx, current.workspace_id)) {
+    return 'an atomic Vault seal (RG-B5) committed in the same transaction';
+  }
+  return null;
+};
+
+const canCancelBlockedDrain: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
+  !isPositiveSafeInt(current.active_db_generation)
+    ? 'a selected database generation'
+    : evidence?.kind === 'readable' && evidence.generation === current.active_db_generation
       ? null
-      : `the selected database to be ${kind}`;
+      : 'the selected database to be readable';
 
 export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
   object: 'Workspace',
@@ -245,16 +482,15 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
     return row.revision;
   },
   guards: {
-    W1: examined(stagedFileFollowsSelectedOne),
-    W2: examined(selectedDatabaseIs('readable')),
-    W3: ({ current }) =>
-      current.active_db_generation === null ? null : 'a Workspace that never had a database',
-    W4: startStateOnly,
+    W1: examined(stagedFileMatchesReservationAndGeneration),
+    W2: examined(rollbackToPredecessor),
+    W3: abortWithoutPredecessor,
+    W4: canBeginArchiving,
     W5: examined(allWorkHasEnded),
-    W6: examined(selectedDatabaseIs('readable')),
-    W7: examined(selectedDatabaseIs('readable')),
-    W8: examined(selectedDatabaseIs('closed')),
-    W9: examined(selectedDatabaseIs('readable')),
+    W6: examined(canUnarchiveArchived),
+    W7: examined(canStartOverwriteRestore),
+    W8: examined(canCommitPermanentDelete),
+    W9: examined(canCancelBlockedDrain),
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Restoring') {

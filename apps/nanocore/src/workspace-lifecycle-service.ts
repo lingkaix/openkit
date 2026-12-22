@@ -127,17 +127,17 @@ export async function archiveWorkspaceOffMain(
         input.workspaceId,
         input.caller,
         reg.record.ownerUserId,
-        reg.record.lifecycleState !== 'deleted'
+        reg.record.activeDbGeneration !== null && reg.record.lifecycleState !== 'deleted'
       );
-      if (reg.record.lifecycleState === 'deleted') {
-        throw new OperationError(
-          'workspace_lifecycle_conflict',
-          'Deleted Workspaces cannot be archived.',
-          409
-        );
-      }
       if (reg.record.lifecycleState === 'archived') {
         return { workspaceId: input.workspaceId, state: 'archived' };
+      }
+      if (reg.record.lifecycleState !== 'active' && reg.record.lifecycleState !== 'archiving') {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          `Workspace in ${reg.record.lifecycleState} state cannot be archived.`,
+          409
+        );
       }
 
       const client = getCoreStorageClient(dataRoot);
@@ -148,6 +148,7 @@ export async function archiveWorkspaceOffMain(
         const w4 = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
           caller: input.caller,
           commit: {
+            dataRoot,
             workspaceId: input.workspaceId,
             edgeId: 'W4',
             expectedRegistryRevision: currentRecord.registryRevision,
@@ -181,6 +182,7 @@ export async function archiveWorkspaceOffMain(
               {
                 caller: input.caller,
                 commit: {
+                  dataRoot,
                   workspaceId: input.workspaceId,
                   edgeId: 'W5',
                   expectedRegistryRevision: currentRecord.registryRevision,
@@ -196,8 +198,15 @@ export async function archiveWorkspaceOffMain(
         );
       }
 
+      if (currentRecord.lifecycleState !== 'archived') {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          'Workspace archive did not reach Archived state.',
+          409
+        );
+      }
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-      return { workspaceId: input.workspaceId, state: 'archived' };
+      return { workspaceId: input.workspaceId, state: currentRecord.lifecycleState };
     } catch (error) {
       throwWorkspaceError(error);
     }
@@ -234,20 +243,20 @@ export async function unarchiveWorkspaceOffMain(
         input.workspaceId,
         input.caller,
         reg.record.ownerUserId,
-        reg.record.lifecycleState !== 'deleted'
+        reg.record.activeDbGeneration !== null && reg.record.lifecycleState !== 'deleted'
       );
-      if (reg.record.lifecycleState === 'deleted') {
-        throw new OperationError(
-          'workspace_lifecycle_conflict',
-          'Deleted Workspaces cannot be unarchived.',
-          409
-        );
-      }
       if (reg.record.lifecycleState === 'active') {
         return { workspaceId: input.workspaceId, state: 'active' };
       }
+      if (reg.record.lifecycleState !== 'archiving' && reg.record.lifecycleState !== 'archived') {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          `Workspace in ${reg.record.lifecycleState} state cannot be unarchived.`,
+          409
+        );
+      }
       const edgeId = reg.record.lifecycleState === 'archiving' ? 'W9' : 'W6';
-      await getCoreStorageClient(dataRoot).write(
+      const unarchived = await getCoreStorageClient(dataRoot).write(
         coreTarget(dataRoot),
         workspaceStorageOperations.ops.lifecycleArchiveCommit,
         {
@@ -263,8 +272,15 @@ export async function unarchiveWorkspaceOffMain(
           },
         }
       );
+      if (unarchived.value.lifecycleState !== 'active') {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          'Workspace unarchive did not reach Active state.',
+          409
+        );
+      }
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-      return { workspaceId: input.workspaceId, state: 'active' };
+      return { workspaceId: input.workspaceId, state: unarchived.value.lifecycleState };
     } catch (error) {
       throwWorkspaceError(error);
     }

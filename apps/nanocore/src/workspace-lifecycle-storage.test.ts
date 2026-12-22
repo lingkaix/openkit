@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
+import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { workspaceHistory } from './runtime/work-history.js';
@@ -10,10 +10,14 @@ import { createThread, createTurn, endTurn } from './runtime/work-history-writes
 import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
-import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
+import {
+  ensureLayout,
+  ensureWorkspaceLayout,
+  workspaceGenerationPath,
+} from './storage/fs-layout.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { runObjectFactWrite } from './storage/lifecycle-commit-p03.js';
-import { applyScopedMigrations } from './storage/migrate.js';
+import { applyScopedMigrations, stageNewWorkspaceGeneration } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
 import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
 import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -23,6 +27,7 @@ import {
 } from './storage-operations/workspace.js';
 import {
   archiveWorkspaceOffMain,
+  deleteWorkspaceOffMain,
   unarchiveWorkspaceOffMain,
 } from './workspace-lifecycle-service.js';
 import {
@@ -264,9 +269,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // Terminal Deleted row refuses further transitions and fact updates.
     await expect(
-      client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
+      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
         caller: CORE_CALLER,
-        transition: {
+        commit: {
           workspaceId: unstagedReserved.value.workspaceId,
           edgeId: 'W6',
           expectedRegistryRevision:
@@ -394,17 +399,17 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       W4: () => undefined,
       W5: drained,
       W6: () => ({ ...examined(), kind: 'readable' as const }),
-      W8: () => ({ ...examined(), kind: 'closed' as const }),
       W9: () => ({ ...examined(), kind: 'readable' as const }),
     };
     const step = async (
-      edgeId: 'W4' | 'W5' | 'W6' | 'W8' | 'W9',
+      edgeId: 'W4' | 'W5' | 'W6' | 'W9',
       deleteAfter?: boolean,
       evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]()
     ) => {
-      const out = await client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
+      const out = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
         caller: CORE_CALLER,
-        transition: {
+        commit: {
+          dataRoot,
           workspaceId: created.id,
           edgeId,
           expectedRegistryRevision: rev,
@@ -437,7 +442,19 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect((await step('W9')).lifecycleState).toBe('active');
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
     expect((await step('W5')).lifecycleState).toBe('archived');
-    expect((await step('W8')).lifecycleState).toBe('deleted');
+    const deleted = await deleteWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId: created.id,
+      expectedRegistryRevision: rev,
+      confirmation: `permanently-delete-workspace:${created.id}:${rev}`,
+      requestId: randomUUID(),
+    });
+    expect(deleted.status).toBe('deleted');
+    const afterDelete = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: created.id,
+    });
+    expect(afterDelete.kind === 'registry' && afterDelete.record?.lifecycleState).toBe('deleted');
   });
 
   it('enforces W2 abort predecessor preservation (A1) and blocks create replay during W7 (A2)', async () => {
@@ -477,22 +494,21 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect(archived.kind === 'registry' && archived.record?.lifecycleState).toBe('archived');
     const archivedRev = archived.kind === 'registry' ? archived.record!.registryRevision : 0;
 
-    // Enter W7 (Archived -> Restoring with active_db_generation = 1).
+    // Enter W7 (Archived -> Restoring with active_db_generation = 1) through the sole W7 owner.
     const client = getCoreStorageClient(dataRoot);
     const core = coreTarget(dataRoot);
-    const w7 = await client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
-      caller: CORE_CALLER,
-      transition: {
+    const adminCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+    const w7 = await client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+      caller: adminCaller,
+      start: {
+        dataRoot,
         workspaceId: created.id,
-        edgeId: 'W7',
         expectedRegistryRevision: archivedRev,
-        originalKey: `w7-test:${created.id}`,
-        evidence: {
-          kind: 'readable',
-          workspaceId: created.id,
-          registryRevision: archivedRev,
-          generation: 1,
-        },
+        requestId: randomUUID(),
       },
     });
     expect(w7.value.lifecycleState).toBe('restoring');
@@ -881,5 +897,511 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     } finally {
       wsInspect.close();
     }
+  });
+
+  it('resolves review2-n1-3b9ed6e8e A1-A3 and enforces complete W1-W9 edge guards', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const userA = allocateEntityId('usr');
+    const userB = allocateEntityId('usr');
+    const userC = allocateEntityId('usr');
+    const adminId = allocateEntityId('usr');
+    seedUser(userA, 'user-a@example.invalid');
+    seedUser(userB, 'user-b@example.invalid');
+    seedUser(userC, 'user-c@example.invalid');
+    seedUser(adminId, 'admin@example.invalid');
+
+    const adminCaller = {
+      kind: 'user' as const,
+      userId: adminId,
+      isDeploymentAdministrator: true,
+    };
+    const userBCaller = {
+      kind: 'user' as const,
+      userId: userB,
+      isDeploymentAdministrator: false,
+    };
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    // A1: workspace.lifecycle.transition no longer exists; W8 has one owner that seals Vault + writes audit.
+    expect('lifecycleTransition' in workspaceStorageOperations.ops).toBe(false);
+    const sealTarget = await createWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      name: 'VaultSealTarget',
+      requestId: randomUUID(),
+    });
+    await archiveWorkspaceOffMain(dataRoot, { caller: adminCaller, workspaceId: sealTarget.id });
+    const sealReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: sealTarget.id,
+    });
+    const sealRev = sealReg.kind === 'registry' ? sealReg.record!.registryRevision : 0;
+
+    // Seed active Vault plan + active receipt for sealTarget and verify W8 seals both atomically.
+    const nowIso = new Date().toISOString();
+    const coreSeed = openCoreDb(dataRoot);
+    try {
+      coreSeed.sqlite
+        .prepare(
+          `INSERT INTO vault_injection_plans (
+             plan_id, grant_id, grant_scope, grant_owner_id, grant_generation,
+             material_version, capability_id, injection_visibility,
+             expiration_behavior, revocation_behavior, redaction_rule,
+             backend_capability_requirement, status, created_at
+           ) VALUES (?, ?, 'workspace', ?, 1, 1, 'mcp.call', 'gateway-only', 'reject', 'revoke', 'redact', 'mcp-gateway:http', 'active', ?)`
+        )
+        .run('vip_1', 'vg_1', sealTarget.id, nowIso);
+      coreSeed.sqlite
+        .prepare(
+          `INSERT INTO vault_injection_receipts (
+             receipt_id, plan_id, grant_id, grant_scope, grant_owner_id, grant_generation,
+             backend_summary, injected_at, revocation_status
+           ) VALUES (?, ?, ?, 'workspace', ?, 1, 'gateway', ?, 'active')`
+        )
+        .run('vir_1', 'vip_1', 'vg_1', sealTarget.id, nowIso);
+    } finally {
+      coreSeed.sqlite.close();
+    }
+
+    const delReqId = randomUUID();
+    const deleted = await deleteWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId: sealTarget.id,
+      expectedRegistryRevision: sealRev,
+      confirmation: `permanently-delete-workspace:${sealTarget.id}:${sealRev}`,
+      requestId: delReqId,
+    });
+    expect(deleted.status).toBe('deleted');
+
+    const coreAfterDelete = openCoreDb(dataRoot);
+    try {
+      const fence = coreAfterDelete.sqlite
+        .prepare('SELECT value FROM server_settings WHERE key = ?')
+        .get(`vault.supply.fence:workspace:${sealTarget.id}`);
+      const plan = coreAfterDelete.sqlite
+        .prepare('SELECT status FROM vault_injection_plans WHERE plan_id = ?')
+        .get('vip_1') as { status: string };
+      const receipt = coreAfterDelete.sqlite
+        .prepare('SELECT revocation_status FROM vault_injection_receipts WHERE receipt_id = ?')
+        .get('vir_1') as { revocation_status: string };
+      const deleteAudit = coreAfterDelete.sqlite
+        .prepare(
+          `SELECT COUNT(*) AS count FROM audit_events WHERE workspace_id = ? AND action = 'workspace.delete' AND request_id = ?`
+        )
+        .get(sealTarget.id, delReqId) as { count: number };
+      expect(fence).toBeDefined();
+      expect(plan.status).toBe('revoked');
+      expect(receipt.revocation_status).toBe('stale-session');
+      expect(deleteAudit.count).toBe(1);
+    } finally {
+      coreAfterDelete.sqlite.close();
+    }
+
+    // A2(1): Personal reservation refuses staging with general kind; crafted general DB fails activate & recovery takes W3 Deleted.
+    const personalRes = await client.write(
+      core,
+      workspaceStorageOperations.ops.personalWorkspaceReserve,
+      { caller: CORE_CALLER, reserve: { userId: userA } }
+    );
+    expect(personalRes.value.lifecycleState).toBe('restoring');
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.generationStage, {
+        caller: CORE_CALLER,
+        stage: {
+          dataRoot,
+          workspaceId: personalRes.value.workspaceId,
+          ownerUserId: userA,
+          generation: 1,
+          name: 'WrongKind',
+          workspaceKind: 'general',
+        },
+      })
+    ).rejects.toThrow();
+
+    // Manually plant a valid-looking general DB on disk under the personal reservation and prove activate + recovery both refuse it.
+    ensureWorkspaceLayout(dataRoot, personalRes.value.workspaceId);
+    writeFileSync(
+      join(dataRoot, 'workspaces', personalRes.value.workspaceId, 'config', 'workspace.jsonc'),
+      `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'SpoofedGeneral' } }, null, 2)}\n`
+    );
+    const spoofedPersonalGenPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', personalRes.value.workspaceId),
+      personalRes.value.workspaceId,
+      1
+    );
+    stageNewWorkspaceGeneration(
+      spoofedPersonalGenPath,
+      (wsTx) => {
+        wsTx.run(
+          'INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)',
+          personalRes.value.workspaceId,
+          JSON.stringify(
+            writeRetainedV1({
+              id: personalRes.value.workspaceId,
+              kind: 'general',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })
+          )
+        );
+        wsTx.run(
+          `INSERT INTO workspace_members (
+             workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+           ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`,
+          personalRes.value.workspaceId,
+          userA,
+          nowIso,
+          nowIso,
+          nowIso
+        );
+      },
+      () => undefined
+    );
+
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: personalRes.value.workspaceId,
+          generation: 1,
+          expectedRegistryRevision: personalRes.value.registryRevision,
+          bindPersonalForUserId: userA,
+        },
+      })
+    ).rejects.toThrow();
+
+    await recoverRestoringWorkspaces(dataRoot);
+    const afterBadPersonalRecover = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: personalRes.value.workspaceId,
+    });
+    expect(
+      afterBadPersonalRecover.kind === 'registry' && afterBadPersonalRecover.record?.lifecycleState
+    ).toBe('deleted');
+
+    // ensurePersonalWorkspace allocates a clean personal Workspace after the spoofed reservation was aborted via W3.
+    const realPersonalId = await ensurePersonalWorkspace(dataRoot, userA);
+    expect(realPersonalId).not.toBe(personalRes.value.workspaceId);
+
+    // A2(2): General reservation refuses staging with personal kind; crafted personal DB fails activate & recovery takes W3 Deleted.
+    const generalRes = await client.write(
+      core,
+      workspaceStorageOperations.ops.workspaceCreateReserve,
+      {
+        caller: userBCaller,
+        create: { requestId: randomUUID(), name: 'GeneralReserved' },
+      }
+    );
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.generationStage, {
+        caller: CORE_CALLER,
+        stage: {
+          dataRoot,
+          workspaceId: generalRes.value.workspaceId,
+          ownerUserId: userB,
+          generation: 1,
+          name: 'SpoofedPersonal',
+          workspaceKind: 'personal',
+        },
+      })
+    ).rejects.toThrow();
+
+    // A3: Archiving or unarchiving a Restoring Workspace refuses 409 and never reports success without transition.
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId: generalRes.value.workspaceId,
+      })
+    ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict', status: 409 });
+    await expect(
+      unarchiveWorkspaceOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId: generalRes.value.workspaceId,
+      })
+    ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict', status: 409 });
+    const stillRestoring = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: generalRes.value.workspaceId,
+    });
+    expect(stillRestoring.kind === 'registry' && stillRestoring.record?.lifecycleState).toBe(
+      'restoring'
+    );
+    expect(stillRestoring.kind === 'registry' && stillRestoring.record?.registryRevision).toBe(1);
+
+    // Plant a crafted personal DB on disk for generalRes -> lifecycleActivate refuses, recoverRestoringWorkspaces takes W3 Deleted.
+    ensureWorkspaceLayout(dataRoot, generalRes.value.workspaceId);
+    writeFileSync(
+      join(dataRoot, 'workspaces', generalRes.value.workspaceId, 'config', 'workspace.jsonc'),
+      `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'SpoofedPersonal' } }, null, 2)}\n`
+    );
+    const spoofedGeneralGenPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', generalRes.value.workspaceId),
+      generalRes.value.workspaceId,
+      1
+    );
+    stageNewWorkspaceGeneration(
+      spoofedGeneralGenPath,
+      (wsTx) => {
+        wsTx.run(
+          'INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)',
+          generalRes.value.workspaceId,
+          JSON.stringify(
+            writeRetainedV1({
+              id: generalRes.value.workspaceId,
+              kind: 'personal',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })
+          )
+        );
+        wsTx.run(
+          `INSERT INTO workspace_members (
+             workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+           ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`,
+          generalRes.value.workspaceId,
+          userB,
+          nowIso,
+          nowIso,
+          nowIso
+        );
+      },
+      () => undefined
+    );
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: generalRes.value.workspaceId,
+          generation: 1,
+          expectedRegistryRevision: generalRes.value.registryRevision,
+        },
+      })
+    ).rejects.toThrow();
+    await recoverRestoringWorkspaces(dataRoot);
+    const afterBadGeneralRecover = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: generalRes.value.workspaceId,
+    });
+    expect(
+      afterBadGeneralRecover.kind === 'registry' && afterBadGeneralRecover.record?.lifecycleState
+    ).toBe('deleted');
+
+    // A2(3): Valid personal reservation staged as personal MUST refuse lifecycleActivate when bindPersonalForUserId is omitted.
+    const personalResC = await client.write(
+      core,
+      workspaceStorageOperations.ops.personalWorkspaceReserve,
+      { caller: CORE_CALLER, reserve: { userId: userC } }
+    );
+    await client.write(core, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot,
+        workspaceId: personalResC.value.workspaceId,
+        ownerUserId: userC,
+        generation: 1,
+        name: 'Personal',
+        workspaceKind: 'personal',
+      },
+    });
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: personalResC.value.workspaceId,
+          generation: 1,
+          expectedRegistryRevision: personalResC.value.registryRevision,
+        },
+      })
+    ).rejects.toThrow();
+    const boundC = await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+      caller: CORE_CALLER,
+      activate: {
+        dataRoot,
+        workspaceId: personalResC.value.workspaceId,
+        generation: 1,
+        expectedRegistryRevision: personalResC.value.registryRevision,
+        bindPersonalForUserId: userC,
+      },
+    });
+    expect(boundC.value.lifecycleState).toBe('active');
+
+    // A2(4): Even if a corrupt active DB with kind='general' sat at an unbound personal slot,
+    // personalWorkspaceReserve MUST refuse to bind users.personal_workspace_id or return it.
+    const boundCGenPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', boundC.value.workspaceId),
+      boundC.value.workspaceId,
+      1
+    );
+    await client.withDatabaseHold(
+      `workspace:${boundC.value.workspaceId}`,
+      async () => {
+        const wsMut = new Database(boundCGenPath);
+        try {
+          wsMut.prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?').run(
+            JSON.stringify(
+              writeRetainedV1({
+                id: boundC.value.workspaceId,
+                kind: 'general',
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              })
+            ),
+            boundC.value.workspaceId
+          );
+        } finally {
+          wsMut.close();
+        }
+        const coreClear = openCoreDb(dataRoot);
+        try {
+          coreClear.sqlite
+            .prepare('UPDATE users SET personal_workspace_id = NULL WHERE id = ?')
+            .run(userC);
+        } finally {
+          coreClear.sqlite.close();
+        }
+      },
+      { closeAndCheckpoint: true, preserveSelection: true }
+    );
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.personalWorkspaceReserve, {
+        caller: CORE_CALLER,
+        reserve: { dataRoot, userId: userC },
+      })
+    ).rejects.toThrow();
+    const coreCheckUnbound = openCoreDb(dataRoot);
+    try {
+      const userCRow = coreCheckUnbound.sqlite
+        .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
+        .get(userC) as { personal_workspace_id: string | null };
+      expect(userCRow.personal_workspace_id).toBeNull();
+    } finally {
+      coreCheckUnbound.sqlite.close();
+    }
+
+    // W4 guard: personal Workspace cannot be archived even through direct lifecycleArchiveCommit.
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        caller: CORE_CALLER,
+        commit: {
+          dataRoot,
+          workspaceId: boundC.value.workspaceId,
+          edgeId: 'W4',
+          expectedRegistryRevision: boundC.value.registryRevision,
+          originalKey: 'illegal-personal-archive',
+        },
+      })
+    ).rejects.toThrow();
+
+    // W6 & W7 guards: Archived Workspace with delete_after=1 refuses unarchive (W6) and overwrite-restore (W7).
+    const delMarkedWs = await createWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      name: 'DeleteMarkedTarget',
+      requestId: randomUUID(),
+    });
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId: delMarkedWs.id,
+      deleteAfter: true,
+    });
+    const delMarkedReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: delMarkedWs.id,
+    });
+    expect(delMarkedReg.kind === 'registry' && delMarkedReg.record?.deleteAfter).toBe(true);
+    const delMarkedRev =
+      delMarkedReg.kind === 'registry' ? delMarkedReg.record!.registryRevision : 0;
+    await expect(
+      unarchiveWorkspaceOffMain(dataRoot, { caller: adminCaller, workspaceId: delMarkedWs.id })
+    ).rejects.toThrow();
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: adminCaller,
+        start: {
+          dataRoot,
+          workspaceId: delMarkedWs.id,
+          expectedRegistryRevision: delMarkedRev,
+          requestId: randomUUID(),
+        },
+      })
+    ).rejects.toThrow(LifecycleGateError);
+
+    // W5 guard: forged unfinishedWork: 0 cannot commit W5 while a real Turn is running.
+    const forgedWs = await createWorkspaceOffMain(dataRoot, {
+      caller: adminCaller,
+      name: 'ForgedDrainTarget',
+      requestId: randomUUID(),
+    });
+    const forgedHistory = workspaceHistory(dataRoot, forgedWs.id, CORE_CALLER);
+    const forgedThreadId = allocateEntityId('th');
+    await createThread(forgedHistory, {
+      id: forgedThreadId,
+      owner: { kind: 'workspace', workspaceId: forgedWs.id },
+      name: 'Running',
+      preview: 'Running',
+      visibility: 'workspace',
+      status: 'active',
+      entryPath: 'conversation',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    } as never);
+    const forgedTurnId = allocateEntityId('tu');
+    await createTurn(forgedHistory, {
+      turn: {
+        id: forgedTurnId,
+        threadId: forgedThreadId,
+        owner: { kind: 'workspace', workspaceId: forgedWs.id },
+        triggerActor: { kind: 'user', id: adminId },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Running',
+      start: true,
+    });
+    const forgedReg1 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: forgedWs.id,
+    });
+    const forgedRev1 = forgedReg1.kind === 'registry' ? forgedReg1.record!.registryRevision : 0;
+    const forgedW4 = await client.write(
+      core,
+      workspaceStorageOperations.ops.lifecycleArchiveCommit,
+      {
+        caller: adminCaller,
+        commit: {
+          dataRoot,
+          workspaceId: forgedWs.id,
+          edgeId: 'W4',
+          expectedRegistryRevision: forgedRev1,
+          originalKey: `forged-w4:${forgedWs.id}`,
+        },
+      }
+    );
+    await expect(
+      client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        caller: adminCaller,
+        commit: {
+          dataRoot,
+          workspaceId: forgedWs.id,
+          edgeId: 'W5',
+          expectedRegistryRevision: forgedW4.value.registryRevision,
+          originalKey: `forged-w5:${forgedWs.id}`,
+          evidence: {
+            kind: 'drained',
+            workspaceId: forgedWs.id,
+            registryRevision: forgedW4.value.registryRevision,
+            generation: 1,
+            unfinishedWork: 0,
+            unfinishedHosting: 0,
+            databaseClosed: true,
+          },
+        },
+      })
+    ).rejects.toThrow(LifecycleGateError);
   });
 });
