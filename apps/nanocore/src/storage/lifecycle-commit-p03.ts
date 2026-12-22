@@ -49,6 +49,11 @@ import {
   requirePlainJsonObject,
 } from './lifecycle-binding.js';
 import {
+  SANDBOX_BINDING,
+  SANDBOX_PARTICIPANT_BINDING,
+  VOLUME_BINDING,
+} from './lifecycle-bindings-execution.js';
+import {
   GATE_BINDING,
   ITEM_BINDING,
   resolveNextItemSequence,
@@ -56,6 +61,7 @@ import {
   type StoredControlEventRow,
   TURN_BINDING,
 } from './lifecycle-bindings-history.js';
+import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
 
 export { ControlStoreWorkerError, serverStoragePath, type WorkspaceDb };
 
@@ -423,6 +429,10 @@ const LIFECYCLE_OBJECT_BINDINGS: Readonly<{
   Gate: GATE_BINDING,
   Turn: TURN_BINDING,
   Item: ITEM_BINDING,
+  Host: HOST_BINDING,
+  Volume: VOLUME_BINDING,
+  Sandbox: SANDBOX_BINDING,
+  SandboxParticipant: SANDBOX_PARTICIPANT_BINDING,
 });
 
 /**

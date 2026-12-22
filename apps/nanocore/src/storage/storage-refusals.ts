@@ -124,9 +124,9 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'NanoHost readiness hostSequence is stale.',
   },
-  host_lifecycle_binding_pending: {
-    status: 503,
-    message: 'Host lifecycle runner binding is pending.',
+  runtime_target_refused: {
+    status: 409,
+    message: 'NanoHost RuntimeTarget transition refused.',
   },
 
   // Execution
@@ -162,6 +162,50 @@ export const APPROVED_STORAGE_REFUSALS = {
   scheduler_queue_full: {
     status: 409,
     message: 'Scheduler admission queue is full.',
+  },
+  backend_session_not_found: {
+    status: 404,
+    message: 'Worker backend session not found.',
+  },
+  backend_session_refused: {
+    status: 409,
+    message: 'Worker backend session transition refused.',
+  },
+  worker_storage_not_found: {
+    status: 404,
+    message: 'Worker storage association was not found.',
+  },
+  worker_storage_unauthorized: {
+    status: 403,
+    message: 'Worker storage operation is not authorized.',
+  },
+  worker_storage_cross_workspace: {
+    status: 403,
+    message: 'Worker storage cannot cross Workspaces.',
+  },
+  worker_storage_review_conflict: {
+    status: 409,
+    message: 'Independent review cannot reuse contributor storage.',
+  },
+  worker_storage_layout_conflict: {
+    status: 409,
+    message: 'Worker storage layout is incompatible.',
+  },
+  worker_storage_occupied: {
+    status: 409,
+    message: 'Worker storage occupancy conflicts with the requested operation.',
+  },
+  worker_storage_purge_blocked: {
+    status: 409,
+    message: 'Worker storage still has an attachment or surviving reference.',
+  },
+  worker_storage_conflict: {
+    status: 409,
+    message: 'Worker storage revision changed.',
+  },
+  worker_storage_fenced: {
+    status: 409,
+    message: 'Worker storage is fenced.',
   },
 } as const;
 

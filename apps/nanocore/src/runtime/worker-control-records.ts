@@ -24,7 +24,6 @@ import {
 import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
 
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
@@ -42,7 +41,6 @@ import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js
 
 import {
   type AcceptedWorkerFinalStatus,
-  getWorkerControlAcceptedFinalStatus,
   hasPendingWorkerCancellationFinal,
 } from './worker-control-final-receipt.js';
 import type {
@@ -350,29 +348,24 @@ export function writeWorkerControlAcceptedRecord(
 }
 
 async function readObservationEvidence(
-  coreDb: CoreDb,
+  _coreDb: CoreDb,
   event: WorkerCanonicalEventRecord,
   fingerprint: string,
   read?: NanoHostSnapshotRead
 ) {
-  const params = [event.lineage, event.sequence, fingerprint] as const;
-  const result = read
-    ? await read('nanohost.observation-evidence', params)
-    : await getControlStoreWorkerClient().readNanoHostSnapshot(
-        coreDb.dataRoot,
-        'nanohost.observation-evidence',
-        params
-      );
-  if (result.state === 'ready') return result.value;
-  if (read)
-    throw new WorkerControlGatewayError(
-      'worker_observation_storage_unavailable',
-      'NanoHost Worker control storage is unavailable.',
+  if (!read) {
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'NanoHost runtime storage is unavailable.',
       503
     );
-  throw new OperationError(
-    'operation_storage_unavailable',
-    'NanoHost runtime storage is unavailable.',
+  }
+  const params = [event.lineage, event.sequence, fingerprint] as const;
+  const result = await read('nanohost.observation-evidence', params);
+  if (result.state === 'ready') return result.value;
+  throw new WorkerControlGatewayError(
+    'worker_observation_storage_unavailable',
+    'NanoHost Worker control storage is unavailable.',
     503
   );
 }
@@ -727,22 +720,18 @@ export function listWorkerControlAcceptedEvents(
  * @throws Error when lineage is absent, the lease expires, or its state becomes non-waitable.
  */
 export async function waitForWorkerControlFinalStatus(
-  coreDb: CoreDb,
+  _coreDb: CoreDb,
   input: WaitForWorkerControlFinalStatusInput,
   readNanoHost?: NanoHostSnapshotRead
 ): Promise<AcceptedWorkerFinalStatus> {
   const { attemptId } = input;
   const lineage = { ...input.lineage };
-  const dataRoot = coreDb.dataRoot;
   for (;;) {
+    if (!readNanoHost) {
+      throw new Error('NanoHost completion storage is unavailable.');
+    }
     // Observe the original grant, Native attempt and final under one paired read.
-    const result = readNanoHost
-      ? await readNanoHost('nanohost.core-completion', [attemptId, lineage])
-      : await getControlStoreWorkerClient().readNanoHostSnapshot(
-          dataRoot,
-          'nanohost.core-completion',
-          [attemptId, lineage]
-        );
+    const result = await readNanoHost('nanohost.core-completion', [attemptId, lineage]);
     if (result.state !== 'ready') throw new Error('NanoHost completion storage is unavailable.');
     const attempt = result.value?.attempt;
     if (

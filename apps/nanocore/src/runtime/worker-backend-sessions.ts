@@ -1,8 +1,19 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreDb } from '../storage/db.js';
-import type { ControlBackendSessionInput } from '../storage/worker-backend-session-codecs.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import type * as records from './worker-backend-session-records.js';
+import {
+  type ControlBackendSessionInput,
+  getWorkerBackendSessionByPackageOffMain,
+  listWorkerBackendSessionsOffMain,
+  listWorkspaceTurnBackendSessionsOffMain,
+  mutateWorkerBackendSessionOffMain,
+  readWorkerBackendSessionOffMain,
+} from '../storage/worker-backend-session-storage-ops.js';
+import type {
+  MarkWorkerBackendSessionLaunchingInput,
+  MarkWorkerBackendWorkspaceHandoffCompleteInput,
+  RecordWorkerBackendSessionMaterializingInput,
+  TransitionWorkerBackendSessionStateInput,
+} from './worker-backend-session-records.js';
 
 export {
   getWorkerBackendSession,
@@ -21,33 +32,30 @@ export {
   workerBackendImageIdentity,
   workerBackendLineageFromRuntimeImage,
 } from './worker-backend-session-records.js';
+export {
+  getWorkerBackendSessionByPackageOffMain,
+  listWorkerBackendSessionsOffMain,
+  listWorkspaceTurnBackendSessionsOffMain,
+  mutateWorkerBackendSessionOffMain,
+  readWorkerBackendSessionOffMain,
+};
 
-/** Captures immutable domain input, then posts to the existing Core physical owner. */
+/** Captures immutable domain input and commits off-Main through the registered NanoHost owner. */
 async function publishBackendSession(db: CoreDb, input: ControlBackendSessionInput) {
-  const snapshot = structuredClone(input);
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  return client.backendSession(database, snapshot);
+  return mutateWorkerBackendSessionOffMain(db.dataRoot, structuredClone(input));
 }
 
 /** Commits the original materializing tuple before acknowledging its dependent effect. */
 export async function recordWorkerBackendSessionMaterializing(
   db: CoreDb,
-  input: Parameters<typeof records.recordWorkerBackendSessionMaterializing>[1]
+  input: RecordWorkerBackendSessionMaterializingInput & {
+    readonly attemptId?: string | undefined;
+  }
 ) {
-  const { now, ...facts } = input;
+  const { now, attemptId, ...facts } = input;
   return publishBackendSession(db, {
     kind: 'materializing',
+    ...(attemptId !== undefined ? { attemptId } : {}),
     ...facts,
     // Only the three retained binding coordinates cross this closed publication boundary.
     lineage: {
@@ -62,7 +70,7 @@ export async function recordWorkerBackendSessionMaterializing(
 /** Commits the original transition tuple before acknowledging its dependent effect. */
 export async function transitionWorkerBackendSessionState(
   db: CoreDb,
-  input: Parameters<typeof records.transitionWorkerBackendSessionState>[1]
+  input: TransitionWorkerBackendSessionStateInput
 ) {
   const { now, ...facts } = input;
   return publishBackendSession(db, {
@@ -75,7 +83,7 @@ export async function transitionWorkerBackendSessionState(
 /** Commits the original launching tuple before acknowledging its dependent effect. */
 export async function markWorkerBackendSessionLaunching(
   db: CoreDb,
-  input: Parameters<typeof records.markWorkerBackendSessionLaunching>[1]
+  input: MarkWorkerBackendSessionLaunchingInput
 ) {
   const { now, ...facts } = input;
   return publishBackendSession(db, {
@@ -88,7 +96,7 @@ export async function markWorkerBackendSessionLaunching(
 /** Commits the original handoff tuple before acknowledging its dependent effect. */
 export async function markWorkerBackendWorkspaceHandoffComplete(
   db: CoreDb,
-  input: Parameters<typeof records.markWorkerBackendWorkspaceHandoffComplete>[1]
+  input: MarkWorkerBackendWorkspaceHandoffCompleteInput
 ) {
   const { now, ...facts } = input;
   return publishBackendSession(db, {
@@ -98,15 +106,28 @@ export async function markWorkerBackendWorkspaceHandoffComplete(
   });
 }
 
-/** Commits the original retire-orphan tuple before acknowledging its dependent effect. */
+/** Commits the original retire-orphan tuple on NanoHost and records the Server Audit off-Main. */
 export async function retireOrphanWorkerBackendSession(
   db: CoreDb,
-  input: Parameters<typeof records.retireOrphanWorkerBackendSession>[1]
+  input: MarkWorkerBackendSessionLaunchingInput
 ) {
   const { now, ...facts } = input;
-  return publishBackendSession(db, {
+  const session = await publishBackendSession(db, {
     kind: 'retire-orphan',
     ...facts,
     ...(now ? { observedAt: now() } : {}),
   });
+  await recordServerAuditEvent(db.dataRoot, {
+    action: 'scheduler.orphan-backend-retired',
+    category: 'system',
+    outcome: 'succeeded',
+    resource: `server:worker-backend-session:${session.attemptId}`,
+    severity: 'warning',
+    summary: 'Unowned worker backend session physically cleaned and retired.',
+    workspaceId: session.workspaceId,
+    threadId: session.threadId,
+    turnId: session.turnId,
+    launchId: session.launchId,
+  });
+  return session;
 }

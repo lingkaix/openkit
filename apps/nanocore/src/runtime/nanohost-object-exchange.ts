@@ -1639,9 +1639,12 @@ export function createNanoHostObjectExchange(
     // cannot overtake its earlier round even if its target has been replaced.
     const priorTarget = inFlightExchangeByTarget.get(targetKey);
     const priorConnection = inFlightExchangeByConnection.get(physicalConnection);
-    const turn = Promise.withResolvers<void>();
-    inFlightExchangeByTarget.set(targetKey, turn.promise);
-    inFlightExchangeByConnection.set(physicalConnection, turn.promise);
+    let resolveTurn!: () => void;
+    const turnPromise = new Promise<void>((resolve) => {
+      resolveTurn = resolve;
+    });
+    inFlightExchangeByTarget.set(targetKey, turnPromise);
+    inFlightExchangeByConnection.set(physicalConnection, turnPromise);
     try {
       await Promise.all([priorConnection, priorTarget]);
       const current = deps.requireExchangeReadiness(physicalConnection);
@@ -1668,13 +1671,13 @@ export function createNanoHostObjectExchange(
         exchangeDeadline
       );
     } finally {
-      if (inFlightExchangeByConnection.get(physicalConnection) === turn.promise) {
+      if (inFlightExchangeByConnection.get(physicalConnection) === turnPromise) {
         inFlightExchangeByConnection.delete(physicalConnection);
       }
-      if (inFlightExchangeByTarget.get(targetKey) === turn.promise) {
+      if (inFlightExchangeByTarget.get(targetKey) === turnPromise) {
         inFlightExchangeByTarget.delete(targetKey);
       }
-      turn.resolve();
+      resolveTurn();
     }
   }
 

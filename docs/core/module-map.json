@@ -264,7 +264,9 @@
         "apps/nanocore/src/storage/index-rebuild.ts",
         "apps/nanocore/src/storage/layout-report.ts",
         "apps/nanocore/src/storage/lifecycle-binding.ts",
+        "apps/nanocore/src/storage/lifecycle-bindings-execution.ts",
         "apps/nanocore/src/storage/lifecycle-bindings-history.ts",
+        "apps/nanocore/src/storage/lifecycle-bindings-hosts.ts",
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/boot-preparation.ts",
         "apps/nanocore/src/storage/migrate.ts",
@@ -1678,7 +1680,6 @@
         "apps/nanocore/src/runtime/execution-step-journal.ts",
         "apps/nanocore/src/runtime/external-trigger-service.ts",
         "apps/nanocore/src/runtime/idempotent-command.ts",
-        "apps/nanocore/src/runtime/idle-cleanup-records.ts",
         "apps/nanocore/src/runtime/nanohost-attempt-clocks.ts",
         "apps/nanocore/src/runtime/nanohost-attempt-records.ts",
         "apps/nanocore/src/runtime/nanohost-attempt-recovery.ts",
@@ -1724,12 +1725,10 @@
         "apps/nanocore/src/runtime/worker-backend-sessions.ts",
         "apps/nanocore/src/runtime/worker-checkpoints.ts",
         "apps/nanocore/src/runtime/worker-control-final-receipt.ts",
-        "apps/nanocore/src/runtime/worker-control-final-status.ts",
         "apps/nanocore/src/runtime/worker-control-rebuild.ts",
         "apps/nanocore/src/runtime/worker-control-records.ts",
         "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts",
         "apps/nanocore/src/runtime/worker-control-rejected-evidence.ts",
-        "apps/nanocore/src/runtime/worker-control-sequences.ts",
         "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts",
         "apps/nanocore/src/runtime/worker-governance-backend.ts",
         "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
@@ -1753,6 +1752,8 @@
         "apps/nanocore/src/storage/automation-scanner-native.ts",
         "apps/nanocore/src/storage/automation-storage-ops.ts",
         "apps/nanocore/src/storage/scheduler-storage-ops.ts",
+        "apps/nanocore/src/storage/worker-backend-session-storage-ops.ts",
+        "apps/nanocore/src/storage/worker-storage-binding-storage-ops.ts",
         "apps/nanocore/src/storage/control-store-admission-codecs.ts",
         "apps/nanocore/src/storage/control-store-admission.ts",
         "apps/nanocore/src/storage/control-store-checkpoints.ts",
@@ -1811,6 +1812,21 @@
         "apps/nanocore/src/storage-operations/execution.ts"
       ],
       "ports": [
+        {
+          "id": "P212",
+          "path": "apps/nanocore/src/storage/worker-backend-session-storage-ops.ts",
+          "exports": [
+            "BackendSessionRefusal",
+            "ControlBackendSessionInputSchema",
+            "ControlBackendSessionResultSchema",
+            "getWorkerBackendSessionByPackageOffMain",
+            "listWorkerBackendSessionsOffMain",
+            "listWorkspaceTurnBackendSessionsOffMain",
+            "mutateWorkerBackendSessionOffMain",
+            "readWorkerBackendSessionOffMain",
+            "workerBackendSessionStorageOps"
+          ]
+        },
         {
           "id": "P55",
           "path": "apps/nanocore/src/storage/recurring-records.ts",

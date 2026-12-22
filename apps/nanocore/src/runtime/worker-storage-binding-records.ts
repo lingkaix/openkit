@@ -1,17 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import {
-  allocateEntityId,
-  compareCodeUnits,
-  readRetainedV1,
-  verifyLifecycleGate,
-  verifyObjectFactGate,
-  writeRetainedV1,
-} from '@openkit/protocol';
-
+import { compareCodeUnits, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import type { CoreDb } from '../storage/db.js';
-import { runSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 
@@ -85,19 +75,22 @@ export interface WorkerStorageBinding {
 /** Current owner check for one historical or proposed contributor. */
 export type AuthorizeWorkerStorageContributor = (contributor: WorkerStorageContributor) => boolean;
 
+/** Stable typed refusal code from the private storage owner. */
+export type WorkerStorageBindingErrorCode =
+  | 'authorization_denied'
+  | 'cross_workspace_forbidden'
+  | 'independent_review_conflict'
+  | 'layout_conflict'
+  | 'not_found'
+  | 'occupied'
+  | 'purge_blocked'
+  | 'revision_conflict'
+  | 'storage_fenced';
+
 /** Stable typed refusal from the private storage owner. */
 export class WorkerStorageBindingError extends Error {
   public constructor(
-    public readonly code:
-      | 'authorization_denied'
-      | 'cross_workspace_forbidden'
-      | 'independent_review_conflict'
-      | 'layout_conflict'
-      | 'not_found'
-      | 'occupied'
-      | 'purge_blocked'
-      | 'revision_conflict'
-      | 'storage_fenced',
+    public readonly code: WorkerStorageBindingErrorCode,
     message: string
   ) {
     super(message);
@@ -107,145 +100,65 @@ export class WorkerStorageBindingError extends Error {
 
 /** Input shared by explicit selection and attachment reservation. */
 export interface WorkerStorageSelectionInput {
-  readonly adjudicatedThreadIds?: readonly string[];
+  readonly adjudicatedThreadIds?: readonly string[] | undefined;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
   readonly expectedRevision: number;
-  readonly goalId?: string | null;
+  readonly goalId?: string | null | undefined;
   readonly layout: WorkerStorageLayout;
   readonly purpose: 'work' | 'independent-review';
   readonly responsibleUserId: string;
   readonly storageRef: string;
-  readonly taskId?: string | null;
+  readonly taskId?: string | null | undefined;
   readonly threadId: string;
   readonly workspaceId: string;
 }
 
-interface WorkerStorageBindingRow {
-  schemaVersion: unknown;
-  attachment_generation: number;
-  created_at: string;
-  current_sandbox_binding_ref: string | null;
-  current_work_slot_ref: string | null;
-  delete_deadline_at: string | null;
-  delete_loss_reason: string | null;
-  delete_request_id: string | null;
-  deployment_id: string;
-  host_store_id: string | null;
-  layout_digest: string;
-  layout_family: string | null;
-  layout_version: string | null;
-  owner_gid: number;
-  owner_uid: number;
-  platform_architecture: string;
-  platform_os: string;
-  purged_at: string | null;
-  revision: number;
-  runtime_target_id: string;
-  scope_digest: string;
-  state: WorkerStorageBinding['state'];
-  storage_ref: string;
-  targets_json: string;
-  updated_at: string;
-  working_directory: string;
-  workspace_id: string;
-  writer_hold?: 0 | 1;
+/** Raw SQLite row shape for `worker_storage_bindings`. */
+export interface WorkerStorageBindingRow {
+  readonly schemaVersion: unknown;
+  readonly attachment_generation: number;
+  readonly created_at: string;
+  readonly current_sandbox_binding_ref: string | null;
+  readonly current_work_slot_ref: string | null;
+  readonly delete_deadline_at: string | null;
+  readonly delete_loss_reason: string | null;
+  readonly delete_request_id: string | null;
+  readonly deployment_id: string;
+  readonly host_store_id: string | null;
+  readonly layout_digest: string;
+  readonly layout_family: string | null;
+  readonly layout_version: string | null;
+  readonly owner_gid: number;
+  readonly owner_uid: number;
+  readonly platform_architecture: string;
+  readonly platform_os: string;
+  readonly purged_at: string | null;
+  readonly revision: number;
+  readonly runtime_target_id: string;
+  readonly scope_digest: string;
+  readonly state: WorkerStorageBinding['state'];
+  readonly storage_ref: string;
+  readonly targets_json: string;
+  readonly updated_at: string;
+  readonly working_directory: string;
+  readonly workspace_id: string;
+  readonly writer_hold?: 0 | 1;
 }
 
-interface WorkerStorageContributorRow {
-  attachment_generation: number;
-  contributor_ref: string;
-  created_at: string;
-  goal_id: string | null;
-  purpose: WorkerStorageContributor['purpose'];
-  reservation_launch_id: string | null;
-  responsible_user_id: string;
-  storage_ref: string;
-  task_id: string | null;
-  thread_id: string;
-  workspace_id: string;
-  work_slot_ref: string;
-}
-
-/** Creates one empty private association before its first host materialization. */
-export function createWorkerStorageBinding(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly storageRef?: string;
-    readonly deploymentId: string;
-    readonly layout: WorkerStorageLayout;
-    readonly now?: string;
-    readonly runtimeTargetId: string;
-    readonly workspaceId: string;
-  }
-): WorkerStorageBinding {
-  const deploymentId = requireIdentity(input.deploymentId, 'deployment');
-  const runtimeTargetId = requireIdentity(input.runtimeTargetId, 'RuntimeTarget');
-  const workspaceId = requireIdentity(input.workspaceId, 'Workspace');
-  const layout = normalizeWorkerStorageLayout(input.layout);
-  const target = owner.sqlite
-    .prepare('SELECT deployment_id FROM nanohost_runtime_targets WHERE target_id = ?')
-    .get(runtimeTargetId) as { deployment_id: string } | undefined;
-  if (!target || target.deployment_id !== deploymentId) {
-    throw new WorkerStorageBindingError(
-      'authorization_denied',
-      'Worker storage RuntimeTarget is unavailable.'
-    );
-  }
-  const storageRef = input.storageRef ?? allocateEntityId('wst');
-  const now = input.now ?? new Date().toISOString();
-  const targets: WorkerStorageTarget[] = layout.targets.map(({ target: targetPath }) => ({
-    active: true,
-    initialized: false,
-    target: targetPath,
-    volumeRef: opaqueRef('wsv', `${storageRef}\0${targetPath}`),
-  }));
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => ({
-      kind: 'proceed',
-      evidence: { existingRowPresent: getWorkerStorageBinding(owner, { storageRef }) !== null },
-    }),
-    ({ existingRowPresent }) => {
-      verifyObjectFactGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        originalKey: storageRef,
-        versionEvidence: { kind: 'initial', existingRowPresent },
-        liveAuthority: true,
-      });
-    },
-    () => {
-      owner.sqlite
-        .prepare(
-          `INSERT INTO worker_storage_bindings (
-             storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
-             layout_digest, layout_family, layout_version, platform_os, platform_architecture,
-             owner_uid, owner_gid, working_directory, targets_json, revision,
-             attachment_generation, state, created_at, updated_at, schema_version
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'idle', ?, ?, ?)`
-        )
-        .run(
-          storageRef,
-          runtimeTargetId,
-          deploymentId,
-          workspaceId,
-          workerStorageScopeDigest(workspaceId),
-          workerStorageLayoutDigest(layout),
-          layout.family,
-          layout.version,
-          layout.platform.os,
-          layout.platform.architecture,
-          layout.uid,
-          layout.gid,
-          layout.workingDirectory,
-          JSON.stringify(targets),
-          now,
-          now,
-          writeRetainedV1({}).schemaVersion
-        );
-      return requireWorkerStorageBinding(owner, storageRef);
-    }
-  );
+/** Raw SQLite row shape for `worker_storage_contributors`. */
+export interface WorkerStorageContributorRow {
+  readonly attachment_generation: number;
+  readonly contributor_ref: string;
+  readonly created_at: string;
+  readonly goal_id: string | null;
+  readonly purpose: WorkerStorageContributor['purpose'];
+  readonly reservation_launch_id: string | null;
+  readonly responsible_user_id: string;
+  readonly storage_ref: string;
+  readonly task_id: string | null;
+  readonly thread_id: string;
+  readonly workspace_id: string;
+  readonly work_slot_ref: string;
 }
 
 /** Reads one exact private association without performing audience admission. */
@@ -253,13 +166,13 @@ export function getWorkerStorageBinding(
   owner: WorkerStorageBindingDb,
   input: { readonly storageRef: string }
 ): WorkerStorageBinding | null {
-  const storageRef = requireIdentity(input.storageRef, 'storage');
+  const storageRef = requireWorkerStorageIdentity(input.storageRef, 'storage');
   const row = owner.sqlite
     .prepare(
       'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE storage_ref = ?'
     )
     .get(storageRef) as WorkerStorageBindingRow | undefined;
-  return row ? bindingFromRow(owner, row) : null;
+  return row ? bindingFromDbRow(owner, row) : null;
 }
 
 /** Reads the sole association currently attached to one exact Sandbox binding. */
@@ -267,13 +180,16 @@ export function getWorkerStorageBindingForSandbox(
   owner: WorkerStorageBindingDb,
   input: { readonly sandboxBindingRef: string }
 ): WorkerStorageBinding | null {
-  const sandboxBindingRef = requireIdentity(input.sandboxBindingRef, 'Sandbox binding');
+  const sandboxBindingRef = requireWorkerStorageIdentity(
+    input.sandboxBindingRef,
+    'Sandbox binding'
+  );
   const row = owner.sqlite
     .prepare(
       'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE current_sandbox_binding_ref = ?'
     )
     .get(sandboxBindingRef) as WorkerStorageBindingRow | undefined;
-  return row ? bindingFromRow(owner, row) : null;
+  return row ? bindingFromDbRow(owner, row) : null;
 }
 
 /** Lists only Workspace associations whose complete contributor audience remains current. */
@@ -284,7 +200,7 @@ export function listWorkerStorageBindings(
     readonly workspaceId: string;
   }
 ): WorkerStorageBinding[] {
-  const workspaceId = requireIdentity(input.workspaceId, 'Workspace');
+  const workspaceId = requireWorkerStorageIdentity(input.workspaceId, 'Workspace');
   return (
     owner.sqlite
       .prepare(
@@ -294,7 +210,7 @@ export function listWorkerStorageBindings(
       )
       .all(workspaceId) as WorkerStorageBindingRow[]
   )
-    .map((row) => bindingFromRow(owner, row))
+    .map((row) => bindingFromDbRow(owner, row))
     .filter((binding) => binding.contributors.every(input.authorizeContributor));
 }
 
@@ -311,52 +227,50 @@ export function readWorkspaceStorageCleanupCensus(
   owner: WorkerStorageBindingDb,
   workspaceId: string
 ): string[] | undefined {
-  requireIdentity(workspaceId, 'Workspace');
-  return owner.sqlite.transaction(() => {
-    const rows = owner.sqlite
-      .prepare(
-        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
-         WHERE workspace_id = ?`
-      )
-      .all(workspaceId) as WorkerStorageBindingRow[];
-    const retained: string[] = [];
-    for (const row of rows) {
-      const binding = bindingFromRow(owner, row);
-      if (
-        binding.state === 'attached' ||
-        row.writer_hold !== 0 ||
-        binding.reservationLaunchId !== null ||
-        binding.currentThreadId !== null ||
-        binding.currentWorkSlotRef !== null ||
-        binding.currentSandboxBindingRef !== null
-      )
-        return undefined;
-      if (binding.state === 'purged') {
-        if (!binding.purgedAt || !Number.isFinite(Date.parse(binding.purgedAt))) return undefined;
-        continue;
-      }
-      if (
-        binding.state === 'purge-pending' &&
-        (!binding.deleteRequestId ||
-          !binding.deleteDeadlineAt ||
-          !Number.isFinite(Date.parse(binding.deleteDeadlineAt)))
-      )
-        return undefined;
-      if (binding.state === 'unknown' && !binding.deleteLossReason) return undefined;
-      retained.push(binding.storageRef);
+  requireWorkerStorageIdentity(workspaceId, 'Workspace');
+  const rows = owner.sqlite
+    .prepare(
+      `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
+       WHERE workspace_id = ?`
+    )
+    .all(workspaceId) as WorkerStorageBindingRow[];
+  const retained: string[] = [];
+  for (const row of rows) {
+    const binding = bindingFromDbRow(owner, row);
+    if (
+      binding.state === 'attached' ||
+      row.writer_hold !== 0 ||
+      binding.reservationLaunchId !== null ||
+      binding.currentThreadId !== null ||
+      binding.currentWorkSlotRef !== null ||
+      binding.currentSandboxBindingRef !== null
+    )
+      return undefined;
+    if (binding.state === 'purged') {
+      if (!binding.purgedAt || !Number.isFinite(Date.parse(binding.purgedAt))) return undefined;
+      continue;
     }
-    // Orphaned or cross-Workspace lineage cannot make an incomplete census look empty.
-    const orphan = owner.sqlite
-      .prepare(
-        `SELECT 1 FROM worker_storage_contributors AS contributor
-         LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = contributor.storage_ref
-         WHERE contributor.workspace_id = ?
-           AND (binding.storage_ref IS NULL OR binding.workspace_id <> ?)
-         LIMIT 1`
-      )
-      .get(workspaceId, workspaceId);
-    return orphan ? undefined : retained.sort();
-  })();
+    if (
+      binding.state === 'purge-pending' &&
+      (!binding.deleteRequestId ||
+        !binding.deleteDeadlineAt ||
+        !Number.isFinite(Date.parse(binding.deleteDeadlineAt)))
+    )
+      return undefined;
+    if (binding.state === 'unknown' && !binding.deleteLossReason) return undefined;
+    retained.push(binding.storageRef);
+  }
+  // Orphaned or cross-Workspace lineage cannot make an incomplete census look empty.
+  const orphan = owner.sqlite
+    .prepare(
+      `SELECT 1 FROM worker_storage_contributors AS contributor
+       LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = contributor.storage_ref
+       WHERE contributor.workspace_id = ?
+         AND (binding.storage_ref IS NULL OR binding.workspace_id <> ?)
+       LIMIT 1`
+    )
+    .get(workspaceId, workspaceId);
+  return orphan ? undefined : retained.sort();
 }
 
 /** Rechecks and returns one explicitly selected idle association. */
@@ -385,12 +299,13 @@ export function authorizeReplacementSnapshot(
   binding: WorkerStorageBinding,
   input: Parameters<typeof authorizeAttachedWorkerStorageReplacement>[1]
 ): WorkerStorageBinding {
-  if (binding.storageRef !== input.storageRef) throw revisionConflict();
-  assertAdmission(binding, { ...input, layout: binding.layout });
-  if (binding.revision !== input.expectedRevision) throw revisionConflict();
+  if (binding.storageRef !== input.storageRef) throw workerStorageRevisionConflict();
+  assertWorkerStorageAdmission(binding, { ...input, layout: binding.layout });
+  if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
   if (
     binding.state !== 'attached' ||
-    binding.currentSandboxBindingRef !== requireIdentity(input.sandboxBindingRef, 'Sandbox binding')
+    binding.currentSandboxBindingRef !==
+      requireWorkerStorageIdentity(input.sandboxBindingRef, 'Sandbox binding')
   ) {
     throw new WorkerStorageBindingError(
       'occupied',
@@ -401,287 +316,12 @@ export function authorizeReplacementSnapshot(
   return binding;
 }
 
-/** Attaches the Volume via V1 (Ready -> Attached) through one revision compare-and-set transaction. */
-export function reserveWorkerStorageAttachment(
-  owner: WorkerStorageBindingDb,
-  input: WorkerStorageSelectionInput & {
-    readonly launchId: string;
-    readonly now?: string;
-    readonly reuseWorkSlotRef?: string;
-    readonly runtimeTargetId: string;
-    readonly sandboxBindingRef: string;
-  }
-): WorkerStorageBinding {
-  const now = input.now ?? new Date().toISOString();
-  const sandboxBindingRef = requireIdentity(input.sandboxBindingRef, 'Sandbox binding');
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = selectWorkerStorageBinding(owner, input);
-      if (binding.runtimeTargetId !== requireIdentity(input.runtimeTargetId, 'RuntimeTarget')) {
-        throw new WorkerStorageBindingError(
-          'layout_conflict',
-          'Worker storage belongs to a different RuntimeTarget.'
-        );
-      }
-      if (binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER) {
-        throw new WorkerStorageBindingError(
-          'revision_conflict',
-          'Worker storage attachment generation is exhausted.'
-        );
-      }
-      const generation = binding.attachmentGeneration + 1;
-      const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
-      const nextLayout = normalizeWorkerStorageLayout(input.layout);
-      const nextTargets = mergeWorkerStorageTargets(
-        binding.storageRef,
-        binding.targets,
-        nextLayout
-      );
-      const contributor = prepareWorkerStorageContributor(binding, input, now, generation);
-      const authorized = input.authorizeContributor(contributor);
-      if (!authorized) {
-        throw new WorkerStorageBindingError(
-          'authorization_denied',
-          'Worker storage contributor is not currently authorized.'
-        );
-      }
-      return {
-        kind: 'proceed',
-        evidence: {
-          binding,
-          generation,
-          workSlotRef,
-          nextLayout,
-          nextTargets,
-          contributor,
-          authorized,
-        },
-      };
-    },
-    ({ binding, authorized }) => {
-      verifyLifecycleGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        edgeId: 'V1',
-        originalKey: binding.storageRef,
-        currentState: 'Ready',
-        nextState: 'Attached',
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: authorized,
-      });
-    },
-    (_, { binding, generation, workSlotRef, nextLayout, nextTargets, contributor }) => {
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1, attachment_generation = ?, state = 'attached',
-               layout_digest = ?, layout_family = ?, layout_version = ?, platform_os = ?,
-               platform_architecture = ?, owner_uid = ?, owner_gid = ?, working_directory = ?,
-               targets_json = ?,
-               current_work_slot_ref = ?,
-               current_sandbox_binding_ref = ?, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
-        )
-        .run(
-          generation,
-          workerStorageLayoutDigest(nextLayout),
-          nextLayout.family,
-          nextLayout.version,
-          nextLayout.platform.os,
-          nextLayout.platform.architecture,
-          nextLayout.uid,
-          nextLayout.gid,
-          nextLayout.workingDirectory,
-          JSON.stringify(nextTargets),
-          workSlotRef,
-          sandboxBindingRef,
-          now,
-          binding.storageRef,
-          binding.revision
-        );
-      if (changed.changes !== 1) {
-        throw new WorkerStorageBindingError(
-          'revision_conflict',
-          'Worker storage reservation changed concurrently.'
-        );
-      }
-      insertContributor(owner, contributor, requireIdentity(input.launchId, 'AgentSession'));
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Adds one authorized contributor to an already attached shared Sandbox generation. */
-export function admitWorkerStorageContributor(
-  owner: WorkerStorageBindingDb,
-  input: WorkerStorageSelectionInput & { readonly now?: string }
-): WorkerStorageBinding {
-  const now = input.now ?? new Date().toISOString();
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      assertAdmission(binding, input);
-      if (binding.layoutDigest !== workerStorageLayoutDigest(input.layout)) {
-        throw new WorkerStorageBindingError(
-          'layout_conflict',
-          'Attached Worker storage cannot change its active target set.'
-        );
-      }
-      if (binding.revision !== input.expectedRevision) throw revisionConflict();
-      if (binding.state !== 'attached') {
-        throw new WorkerStorageBindingError('occupied', 'Worker storage is not attached.');
-      }
-      const contributor = prepareWorkerStorageContributor(
-        binding,
-        input,
-        now,
-        binding.attachmentGeneration
-      );
-      if (!input.authorizeContributor(contributor)) {
-        throw new WorkerStorageBindingError(
-          'authorization_denied',
-          'Worker storage contributor is not currently authorized.'
-        );
-      }
-      const existing = owner.sqlite
-        .prepare(
-          'SELECT contributor_ref FROM worker_storage_contributors WHERE contributor_ref = ?'
-        )
-        .get(contributor.contributorRef);
-      if (existing) {
-        return { kind: 'idempotent', value: binding };
-      }
-      return { kind: 'proceed', evidence: { binding, contributor } };
-    },
-    ({ binding }) => {
-      verifyObjectFactGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        originalKey: binding.storageRef,
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: true,
-      });
-    },
-    (_, { binding, contributor }) => {
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings SET revision = revision + 1, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND state = 'attached'`
-        )
-        .run(now, binding.storageRef, binding.revision);
-      if (changed.changes !== 1) throw revisionConflict();
-      insertContributor(owner, contributor);
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Records exact host attachment and per-target initialization proof on an Attached Volume. */
-export function activateWorkerStorageAttachment(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly attachmentGeneration: number;
-    readonly expectedRevision: number;
-    readonly now?: string;
-    readonly sandboxBindingRef: string;
-    readonly storageRef: string;
-    readonly createOriginPhysicalEpoch?: string;
-    readonly targets: readonly WorkerStorageTarget[];
-  }
-): WorkerStorageBinding {
-  const expectedSandboxRef = requireIdentity(input.sandboxBindingRef, 'Sandbox binding');
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      assertExactAttachment(
-        binding,
-        input.expectedRevision,
-        input.attachmentGeneration,
-        'attached'
-      );
-      if (binding.currentSandboxBindingRef !== expectedSandboxRef) {
-        throw revisionConflict();
-      }
-      assertCurrentCreateStorageEpoch(owner, binding, input.createOriginPhysicalEpoch);
-      const retainedTargets = verifiedInitializedTargets(binding, input.targets);
-      if (JSON.stringify(binding.targets) === JSON.stringify(retainedTargets)) {
-        return { kind: 'idempotent', value: binding };
-      }
-      return { kind: 'proceed', evidence: { binding, retainedTargets } };
-    },
-    ({ binding }) => {
-      verifyObjectFactGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        originalKey: binding.storageRef,
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: true,
-      });
-    },
-    (_, { binding, retainedTargets }) => {
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1, targets_json = ?, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-             AND state = 'attached' AND current_sandbox_binding_ref = ?`
-        )
-        .run(
-          JSON.stringify(retainedTargets),
-          input.now ?? new Date().toISOString(),
-          binding.storageRef,
-          binding.revision,
-          binding.attachmentGeneration,
-          expectedSandboxRef
-        );
-      if (changed.changes !== 1) throw revisionConflict();
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Rechecks original same-Epoch Create authority in the Volume writer transaction. */
-function assertCurrentCreateStorageEpoch(
-  owner: WorkerStorageBindingDb,
-  binding: WorkerStorageBinding,
-  originPhysicalEpoch: string | undefined
-): void {
-  if (originPhysicalEpoch === undefined) return;
-  const ready = owner.sqlite
-    .prepare(`
-      SELECT 1 FROM nanohost_runtime_targets
-      WHERE target_id=? AND deployment_id=? AND ready=1
-        AND predecessor_fenced=1 AND physical_epoch=?
-    `)
-    .get(binding.runtimeTargetId, binding.deploymentId, originPhysicalEpoch);
-  if (!ready)
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Create Epoch changed before Volume write.'
-    );
-}
-
 /** Applies exact active initialization proof while preserving all inactive retained targets. */
-function verifiedInitializedTargets(
+export function verifiedInitializedWorkerStorageTargets(
   binding: WorkerStorageBinding,
   inputTargets: readonly WorkerStorageTarget[]
 ): WorkerStorageTarget[] {
-  const targets = normalizeStoredTargets(inputTargets);
+  const targets = normalizeStoredWorkerStorageTargets(inputTargets);
   const activeTargets = binding.targets.filter((target) => target.active);
   if (
     targets.some((target) => !target.initialized) ||
@@ -698,397 +338,6 @@ function verifiedInitializedTargets(
     const initialized = initializedByTarget.get(target.target);
     return initialized ? { ...target, initialized: initialized.initialized } : target;
   });
-}
-
-/** Releases one exact reservation or attachment only after ordinary cleanup proof. */
-export function releaseWorkerStorageAttachment(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly attachmentGeneration: number;
-    readonly cleanupProved: boolean;
-    readonly expectedRevision: number;
-    readonly now?: string;
-    readonly sandboxBindingRef?: string | null;
-    readonly storageRef: string;
-    readonly createOriginPhysicalEpoch?: string;
-    readonly initializedTargets?: readonly WorkerStorageTarget[];
-  }
-): WorkerStorageBinding {
-  if (!input.cleanupProved) {
-    throw new WorkerStorageBindingError('storage_fenced', 'Worker storage cleanup is not proved.');
-  }
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      // A9 / V2: Terminal Lost ('unknown') Volume can NEVER return to Ready ('idle').
-      if (binding.state !== 'attached') {
-        throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');
-      }
-      assertExactAttachment(
-        binding,
-        input.expectedRevision,
-        input.attachmentGeneration,
-        'attached'
-      );
-      assertCurrentCreateStorageEpoch(owner, binding, input.createOriginPhysicalEpoch);
-      if (binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)) {
-        throw new WorkerStorageBindingError(
-          'storage_fenced',
-          'Worker storage Sandbox cleanup proof does not match.'
-        );
-      }
-      const targets = input.initializedTargets
-        ? verifiedInitializedTargets(binding, input.initializedTargets)
-        : binding.targets;
-      return { kind: 'proceed', evidence: { binding, targets } };
-    },
-    ({ binding }) => {
-      verifyLifecycleGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        edgeId: 'V2',
-        originalKey: binding.storageRef,
-        currentState: 'Attached',
-        nextState: 'Ready',
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: input.cleanupProved,
-      });
-    },
-    (_, { binding, targets }) => {
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1, state = 'idle', writer_hold = 0,
-               current_work_slot_ref = NULL,
-               current_sandbox_binding_ref = NULL, targets_json = ?, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-             AND state = 'attached'`
-        )
-        .run(
-          JSON.stringify(targets),
-          input.now ?? new Date().toISOString(),
-          binding.storageRef,
-          binding.revision,
-          binding.attachmentGeneration
-        );
-      if (changed.changes !== 1) throw revisionConflict();
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Fences one association via V3 (Attached -> Lost) after an uncertain external attachment or detach result. */
-export function markWorkerStorageAttachmentUnknown(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly attachmentGeneration: number;
-    readonly clearOccupant?: boolean;
-    readonly expectedRevision: number;
-    readonly now?: string;
-    readonly sandboxBindingRef?: string | null;
-    readonly storageRef: string;
-  }
-): WorkerStorageBinding {
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      if (binding.state !== 'attached' && (!input.clearOccupant || binding.state !== 'unknown')) {
-        throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not attachable.');
-      }
-      assertExactAttachment(
-        binding,
-        input.expectedRevision,
-        input.attachmentGeneration,
-        binding.state
-      );
-      if (
-        input.sandboxBindingRef !== undefined &&
-        binding.currentSandboxBindingRef !== input.sandboxBindingRef
-      ) {
-        throw new WorkerStorageBindingError(
-          'storage_fenced',
-          'Worker storage Sandbox binding does not match.'
-        );
-      }
-      return { kind: 'proceed', evidence: { binding } };
-    },
-    ({ binding }) => {
-      if (binding.state === 'attached') {
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V3',
-          originalKey: binding.storageRef,
-          currentState: 'Attached',
-          nextState: 'Lost',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: true,
-        });
-      } else {
-        verifyObjectFactGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          originalKey: binding.storageRef,
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: true,
-        });
-      }
-    },
-    (_, { binding }) => {
-      const changed = input.clearOccupant
-        ? owner.sqlite
-            .prepare(
-              `UPDATE worker_storage_bindings
-               SET revision = revision + 1, state = 'unknown',
-                   current_work_slot_ref = NULL, current_sandbox_binding_ref = NULL, updated_at = ?
-               WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-                 AND state = ?`
-            )
-            .run(
-              input.now ?? new Date().toISOString(),
-              binding.storageRef,
-              binding.revision,
-              binding.attachmentGeneration,
-              binding.state
-            )
-        : owner.sqlite
-            .prepare(
-              `UPDATE worker_storage_bindings
-               SET revision = revision + 1, state = 'unknown', updated_at = ?
-               WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-                 AND state = ?`
-            )
-            .run(
-              input.now ?? new Date().toISOString(),
-              binding.storageRef,
-              binding.revision,
-              binding.attachmentGeneration,
-              binding.state
-            );
-      if (changed.changes !== 1) throw revisionConflict();
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Reserves an idle unreferenced Volume for Host erasure (V5) or direct hostless deletion (V6). */
-export function markWorkerStoragePurgePending(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly authorizePurge: () => boolean;
-    readonly deleteDeadlineAt?: string;
-    readonly deleteRequestId?: string;
-    readonly expectedRevision: number;
-    readonly hasSurvivingReferences: () => boolean;
-    readonly hostless?: boolean;
-    readonly now?: string;
-    readonly storageRef: string;
-  }
-): WorkerStorageBinding {
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      const authorized = input.authorizePurge();
-      if (!authorized) {
-        throw new WorkerStorageBindingError(
-          'authorization_denied',
-          'Worker storage purge is not authorized.'
-        );
-      }
-      if (binding.revision !== input.expectedRevision) throw revisionConflict();
-      if (binding.state !== 'idle' || input.hasSurvivingReferences()) {
-        throw new WorkerStorageBindingError(
-          'purge_blocked',
-          'Worker storage still has an attachment or surviving reference.'
-        );
-      }
-      const isHostless = Boolean(input.hostless && binding.targets.every((t) => !t.initialized));
-      return { kind: 'proceed', evidence: { binding, authorized, isHostless } };
-    },
-    ({ binding, authorized, isHostless }) => {
-      if (isHostless) {
-        // Frozen v3.1 (V6): unmaterialized/hostless Volume deletes directly Ready -> Deleted.
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V6',
-          originalKey: binding.storageRef,
-          currentState: 'Ready',
-          nextState: 'Deleted',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: authorized,
-        });
-      } else {
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V5',
-          originalKey: binding.storageRef,
-          currentState: 'Ready',
-          nextState: 'Deleting',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: authorized,
-        });
-      }
-    },
-    (_, { binding, isHostless }) => {
-      const now = input.now ?? new Date().toISOString();
-      const deleteRequestId =
-        input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
-      const deleteDeadlineAt =
-        input.deleteDeadlineAt ?? new Date(Date.parse(now) + 5 * 60_000).toISOString();
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1,
-               state = ?,
-               delete_request_id = ?,
-               delete_deadline_at = ?,
-               purged_at = ?,
-               updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
-        )
-        .run(
-          isHostless ? 'purged' : 'purge-pending',
-          isHostless ? null : deleteRequestId,
-          isHostless ? null : deleteDeadlineAt,
-          isHostless ? now : null,
-          now,
-          binding.storageRef,
-          binding.revision
-        );
-      if (changed.changes !== 1) throw revisionConflict();
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
-}
-
-/** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace after W8. */
-export function wipeDeletedWorkspaceVolumes(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly workspaceId: string;
-    readonly volumeRefs?: readonly string[];
-    readonly now?: string;
-  }
-): number {
-  const bindings = listWorkerStorageBindings(owner, {
-    workspaceId: input.workspaceId,
-    authorizeContributor: () => true,
-  });
-  let wiped = 0;
-  for (const binding of bindings) {
-    if (binding.state !== 'idle') continue;
-    if (input.volumeRefs && !input.volumeRefs.includes(binding.storageRef)) continue;
-    markWorkerStoragePurgePending(owner, {
-      storageRef: binding.storageRef,
-      expectedRevision: binding.revision,
-      authorizePurge: () => true,
-      hasSurvivingReferences: () => false,
-      hostless: !binding.hostStoreId && binding.targets.every((target) => !target.initialized),
-      ...(input.now ? { now: input.now } : {}),
-    });
-    wiped += 1;
-  }
-  return wiped;
-}
-
-/** Settles one exact purge result without widening an uncertain result to success. */
-export function settleWorkerStoragePurge(
-  owner: WorkerStorageBindingDb,
-  input: {
-    readonly expectedRevision: number;
-    readonly now?: string;
-    readonly outcome: 'purged' | 'retained' | 'unknown';
-    readonly storageRef: string;
-  }
-): WorkerStorageBinding {
-  return runSingleFileTransaction(
-    owner.sqlite,
-    () => {
-      const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      if (binding.revision !== input.expectedRevision || binding.state !== 'purge-pending') {
-        throw revisionConflict();
-      }
-      return { kind: 'proceed', evidence: { binding } };
-    },
-    ({ binding }) => {
-      if (input.outcome === 'purged') {
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V7',
-          originalKey: binding.storageRef,
-          currentState: 'Deleting',
-          nextState: 'Deleted',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: true,
-        });
-      } else {
-        // Frozen v3.1 (A10): Deleting never returns to Ready. Any non-erased outcome settles via V8 (Deleting -> Lost).
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V8',
-          originalKey: binding.storageRef,
-          currentState: 'Deleting',
-          nextState: 'Lost',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: true,
-        });
-      }
-    },
-    (_, { binding }) => {
-      const now = input.now ?? new Date().toISOString();
-      const state = input.outcome === 'purged' ? 'purged' : 'unknown';
-      const changed = owner.sqlite
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1, state = ?, purged_at = ?, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND state = 'purge-pending'`
-        )
-        .run(
-          state,
-          input.outcome === 'purged' ? now : null,
-          now,
-          binding.storageRef,
-          binding.revision
-        );
-      if (changed.changes !== 1) throw revisionConflict();
-      return requireWorkerStorageBinding(owner, input.storageRef);
-    }
-  );
 }
 
 /** Computes the exact host-verifiable canonical image storage-layout digest. */
@@ -1112,18 +361,19 @@ export function workerStorageLayoutDigest(layoutInput: WorkerStorageLayout): str
 
 /** Computes the opaque host scope identity without disclosing Workspace metadata. */
 export function workerStorageScopeDigest(workspaceId: string): string {
-  return sha256(JSON.stringify({ workspaceId: requireIdentity(workspaceId, 'Workspace') }));
+  return sha256(
+    JSON.stringify({ workspaceId: requireWorkerStorageIdentity(workspaceId, 'Workspace') })
+  );
 }
 
 /** Derives the default stable mutable-worktree slot for one Workspace Thread. */
 export function workerStorageDefaultWorkSlotRef(workspaceId: string, threadId: string): string {
-  return opaqueRef(
+  return workerStorageOpaqueRef(
     'wsl',
-    `${requireIdentity(workspaceId, 'Workspace')}\0${requireIdentity(threadId, 'Thread')}`
+    `${requireWorkerStorageIdentity(workspaceId, 'Workspace')}\0${requireWorkerStorageIdentity(threadId, 'Thread')}`
   );
 }
 
-/** Reads one required association. */
 function requireWorkerStorageBinding(
   owner: WorkerStorageBindingDb,
   storageRef: string
@@ -1140,9 +390,9 @@ export function assertSelectable(
   binding: WorkerStorageBinding,
   input: WorkerStorageSelectionInput
 ): void {
-  if (binding.storageRef !== input.storageRef) throw revisionConflict();
-  assertAdmission(binding, input);
-  if (binding.revision !== input.expectedRevision) throw revisionConflict();
+  if (binding.storageRef !== input.storageRef) throw workerStorageRevisionConflict();
+  assertWorkerStorageAdmission(binding, input);
+  if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
   if (
     binding.state === 'unknown' ||
     binding.state === 'purge-pending' ||
@@ -1156,10 +406,13 @@ export function assertSelectable(
 }
 
 /** Applies scope, layout, audience, and adjudication gates independent of occupancy. */
-function assertAdmission(binding: WorkerStorageBinding, input: WorkerStorageSelectionInput): void {
-  requireIdentity(input.responsibleUserId, 'responsible user');
-  requireIdentity(input.threadId, 'Thread');
-  if (binding.workspaceId !== requireIdentity(input.workspaceId, 'Workspace')) {
+export function assertWorkerStorageAdmission(
+  binding: WorkerStorageBinding,
+  input: WorkerStorageSelectionInput
+): void {
+  requireWorkerStorageIdentity(input.responsibleUserId, 'responsible user');
+  requireWorkerStorageIdentity(input.threadId, 'Thread');
+  if (binding.workspaceId !== requireWorkerStorageIdentity(input.workspaceId, 'Workspace')) {
     throw new WorkerStorageBindingError(
       'cross_workspace_forbidden',
       'Worker storage cannot cross Workspaces.'
@@ -1192,44 +445,15 @@ function assertAdmission(binding: WorkerStorageBinding, input: WorkerStorageSele
   }
 }
 
-/** Inserts one append-only contributor row. */
-function insertContributor(
-  owner: WorkerStorageBindingDb,
-  contributor: WorkerStorageContributor,
-  reservationLaunchId: string | null = null
-): void {
-  owner.sqlite
-    .prepare(
-      `INSERT INTO worker_storage_contributors (
-         contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
-         thread_id, goal_id, task_id, purpose, work_slot_ref, created_at, reservation_launch_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      contributor.contributorRef,
-      contributor.storageRef,
-      contributor.attachmentGeneration,
-      contributor.workspaceId,
-      contributor.responsibleUserId,
-      contributor.threadId,
-      contributor.goalId,
-      contributor.taskId,
-      contributor.purpose,
-      contributor.workSlotRef,
-      contributor.createdAt,
-      reservationLaunchId
-    );
-}
-
 /** Selects an existing authorized slot or derives one stable private slot for a new Thread. */
 export function resolveWorkerStorageWorkSlotRef(
   binding: Pick<WorkerStorageBinding, 'workspaceId' | 'contributors'>,
   input: Pick<WorkerStorageSelectionInput, 'threadId' | 'responsibleUserId'> & {
-    readonly reuseWorkSlotRef?: string;
+    readonly reuseWorkSlotRef?: string | undefined;
   }
 ): string {
   if (input.reuseWorkSlotRef) {
-    const selected = requireIdentity(input.reuseWorkSlotRef, 'work slot');
+    const selected = requireWorkerStorageIdentity(input.reuseWorkSlotRef, 'work slot');
     if (!binding.contributors.some((contributor) => contributor.workSlotRef === selected)) {
       throw new WorkerStorageBindingError(
         'authorization_denied',
@@ -1250,13 +474,13 @@ export function resolveWorkerStorageWorkSlotRef(
   );
 }
 
-/** Projects one strict SQLite row and its append-only contributor rows. */
-function bindingFromRow(
-  owner: WorkerStorageBindingDb,
-  row: WorkerStorageBindingRow
+/** Pure projection from one `worker_storage_bindings` row and its ordered contributor rows. */
+export function projectWorkerStorageBindingRow(
+  row: WorkerStorageBindingRow,
+  contributorRows: readonly WorkerStorageContributorRow[]
 ): WorkerStorageBinding {
   const targets = readRetainedV1(row, () =>
-    normalizeStoredTargets(JSON.parse(row.targets_json) as unknown)
+    normalizeStoredWorkerStorageTargets(JSON.parse(row.targets_json) as unknown)
   );
   const layout: WorkerStorageLayout = normalizeWorkerStorageLayout({
     family: row.layout_family,
@@ -1273,17 +497,11 @@ function bindingFromRow(
   ) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage metadata is invalid.');
   }
-  const rows = owner.sqlite
-    .prepare(
-      `SELECT * FROM worker_storage_contributors
-       WHERE storage_ref = ? ORDER BY attachment_generation`
-    )
-    .all(row.storage_ref) as WorkerStorageContributorRow[];
   // A later contributor can reuse the same slot. Only the reservation row names the creator.
   const reservation =
     row.current_work_slot_ref === null
       ? undefined
-      : rows.find(
+      : contributorRows.find(
           (item) =>
             item.attachment_generation === row.attachment_generation &&
             item.reservation_launch_id !== null
@@ -1291,9 +509,10 @@ function bindingFromRow(
   if (
     row.current_work_slot_ref !== null &&
     (!reservation?.reservation_launch_id || reservation.work_slot_ref !== row.current_work_slot_ref)
-  )
+  ) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage reservation is invalid.');
-  const contributors = rows.map(contributorFromRow);
+  }
+  const contributors = contributorRows.map(contributorFromRow);
   if (contributors.some((contributor) => contributor.workspaceId !== row.workspace_id)) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage lineage is invalid.');
   }
@@ -1329,7 +548,19 @@ function bindingFromRow(
   };
 }
 
-/** Projects one contributor row. */
+function bindingFromDbRow(
+  owner: WorkerStorageBindingDb,
+  row: WorkerStorageBindingRow
+): WorkerStorageBinding {
+  const rows = owner.sqlite
+    .prepare(
+      `SELECT * FROM worker_storage_contributors
+       WHERE storage_ref = ? ORDER BY attachment_generation`
+    )
+    .all(row.storage_ref) as WorkerStorageContributorRow[];
+  return projectWorkerStorageBindingRow(row, rows);
+}
+
 function contributorFromRow(row: WorkerStorageContributorRow): WorkerStorageContributor {
   return {
     attachmentGeneration: row.attachment_generation,
@@ -1347,7 +578,7 @@ function contributorFromRow(row: WorkerStorageContributorRow): WorkerStorageCont
 }
 
 /** Validates and canonicalizes an image-derived storage layout. */
-function normalizeWorkerStorageLayout(layout: WorkerStorageLayout): WorkerStorageLayout {
+export function normalizeWorkerStorageLayout(layout: WorkerStorageLayout): WorkerStorageLayout {
   const targets = layout.targets
     .map(({ target }) => ({ target: requireAbsolutePath(target, 'storage target') }))
     .sort((left, right) => compareCodeUnits(left.target, right.target));
@@ -1373,21 +604,28 @@ function normalizeWorkerStorageLayout(layout: WorkerStorageLayout): WorkerStorag
     throw new WorkerStorageBindingError('layout_conflict', 'Worker storage ownership is invalid.');
   }
   return {
-    family: layout.family === null ? null : requireIdentity(layout.family, 'storage family'),
-    version: layout.version === null ? null : requireIdentity(layout.version, 'storage version'),
+    family:
+      layout.family === null ? null : requireWorkerStorageIdentity(layout.family, 'storage family'),
+    version:
+      layout.version === null
+        ? null
+        : requireWorkerStorageIdentity(layout.version, 'storage version'),
     uid: layout.uid,
     gid: layout.gid,
     workingDirectory: requireAbsolutePath(layout.workingDirectory, 'working directory'),
     platform: {
-      architecture: requireIdentity(layout.platform.architecture, 'platform architecture'),
-      os: requireIdentity(layout.platform.os, 'platform operating system'),
+      architecture: requireWorkerStorageIdentity(
+        layout.platform.architecture,
+        'platform architecture'
+      ),
+      os: requireWorkerStorageIdentity(layout.platform.os, 'platform operating system'),
     },
     targets,
   };
 }
 
 /** Reads retained target facts without forwarding annotations or accepting unsupported required semantics. */
-function normalizeStoredTargets(value: unknown): WorkerStorageTarget[] {
+export function normalizeStoredWorkerStorageTargets(value: unknown): WorkerStorageTarget[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage targets are invalid.');
   }
@@ -1408,7 +646,7 @@ function normalizeStoredTargets(value: unknown): WorkerStorageTarget[] {
       active: record.active,
       initialized: record.initialized,
       target: requireAbsolutePath(record.target, 'storage target'),
-      volumeRef: requireIdentity(record.volumeRef, 'volume'),
+      volumeRef: requireWorkerStorageIdentity(record.volumeRef, 'volume'),
     };
   });
   targets.sort((left, right) => compareCodeUnits(left.target, right.target));
@@ -1416,7 +654,7 @@ function normalizeStoredTargets(value: unknown): WorkerStorageTarget[] {
 }
 
 /** Returns whether an image can reuse the same physical target identities. */
-function workerStorageLayoutsCompatible(
+export function workerStorageLayoutsCompatible(
   currentInput: WorkerStorageLayout,
   requestedInput: WorkerStorageLayout
 ): boolean {
@@ -1451,7 +689,7 @@ export function mergeWorkerStorageTargets(
         active: true,
         initialized: false,
         target,
-        volumeRef: opaqueRef('wsv', `${storageRef}\0${target}`),
+        volumeRef: workerStorageOpaqueRef('wsv', `${storageRef}\0${target}`),
       });
     }
   }
@@ -1459,7 +697,7 @@ export function mergeWorkerStorageTargets(
 }
 
 /** Checks the complete exact attachment identity and expected CAS revision. */
-function assertExactAttachment(
+export function assertExactWorkerStorageAttachment(
   binding: WorkerStorageBinding,
   expectedRevision: number,
   attachmentGeneration: number,
@@ -1470,16 +708,14 @@ function assertExactAttachment(
     binding.attachmentGeneration !== attachmentGeneration ||
     binding.state !== state
   ) {
-    throw revisionConflict();
+    throw workerStorageRevisionConflict();
   }
 }
 
-/** Drops only the initialization fact for exact target identity comparison. */
 function withoutInitialization(target: WorkerStorageTarget): { target: string; volumeRef: string } {
   return { target: target.target, volumeRef: target.volumeRef };
 }
 
-/** Requires one canonical absolute POSIX path. */
 function requireAbsolutePath(value: unknown, label: string): string {
   if (
     typeof value !== 'string' ||
@@ -1495,7 +731,7 @@ function requireAbsolutePath(value: unknown, label: string): string {
 }
 
 /** Requires one bounded non-empty identity. */
-function requireIdentity(value: unknown, label: string): string {
+export function requireWorkerStorageIdentity(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.length < 1 || value.length > 512) {
     throw new WorkerStorageBindingError('authorization_denied', `Worker ${label} is invalid.`);
   }
@@ -1503,17 +739,16 @@ function requireIdentity(value: unknown, label: string): string {
 }
 
 /** Creates one opaque stable private reference. */
-function opaqueRef(prefix: 'wsv' | 'wsl' | 'wsc', value: string): string {
+export function workerStorageOpaqueRef(prefix: 'wsv' | 'wsl' | 'wsc', value: string): string {
   return `${prefix}_${createHash('sha256').update(value).digest('hex').slice(0, 32)}`;
 }
 
-/** Computes one lowercase canonical SHA-256 digest. */
 function sha256(value: string): string {
   return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
 }
 
 /** Returns the stable stale-state refusal. */
-function revisionConflict(): WorkerStorageBindingError {
+export function workerStorageRevisionConflict(): WorkerStorageBindingError {
   return new WorkerStorageBindingError('revision_conflict', 'Worker storage revision changed.');
 }
 
@@ -1524,53 +759,25 @@ export function prepareWorkerStorageContributor(
     WorkerStorageSelectionInput,
     'storageRef' | 'expectedRevision' | 'authorizeContributor'
   > & {
-    readonly reuseWorkSlotRef?: string;
+    readonly reuseWorkSlotRef?: string | undefined;
   },
   now: string,
   generation: number
 ): WorkerStorageContributor {
   return {
     attachmentGeneration: generation,
-    contributorRef: opaqueRef(
+    contributorRef: workerStorageOpaqueRef(
       'wsc',
       `${binding.storageRef}\0${generation}\0${input.responsibleUserId}\0${input.threadId}\0${input.goalId ?? ''}\0${input.taskId ?? ''}\0${input.purpose}`
     ),
     createdAt: now,
     goalId: input.goalId ?? null,
     purpose: input.purpose,
-    responsibleUserId: requireIdentity(input.responsibleUserId, 'responsible user'),
+    responsibleUserId: requireWorkerStorageIdentity(input.responsibleUserId, 'responsible user'),
     storageRef: binding.storageRef,
     taskId: input.taskId ?? null,
-    threadId: requireIdentity(input.threadId, 'Thread'),
+    threadId: requireWorkerStorageIdentity(input.threadId, 'Thread'),
     workspaceId: binding.workspaceId,
     workSlotRef: resolveWorkerStorageWorkSlotRef(binding, input),
   };
-}
-
-/** Exact active Scheduler facts; changed Core references refuse the existing purge admission. */
-export function workerStorageSchedulerRows(db: CoreDb, storageRef: string, workspaceId: string) {
-  return (
-    db.sqlite
-      .prepare(`SELECT queue_entry_id AS queueEntryId, status, turn_id AS turnId,
-    worker_storage_choice_json AS choice FROM scheduler_admission_entries
-    WHERE workspace_id = ?
-      AND status IN ('queued','denied','admitted') ORDER BY queue_entry_id`)
-      .all(workspaceId) as {
-      queueEntryId: string;
-      status: string;
-      turnId: string;
-      choice: string | null;
-    }[]
-  ).filter((row) => {
-    if (row.choice === null) return false;
-    const choice: unknown = JSON.parse(row.choice);
-    return (
-      typeof choice === 'object' &&
-      choice !== null &&
-      'kind' in choice &&
-      choice.kind === 'selected' &&
-      'storageRef' in choice &&
-      choice.storageRef === storageRef
-    );
-  });
 }

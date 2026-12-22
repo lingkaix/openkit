@@ -1,0 +1,1205 @@
+import { OperationError } from '../operation-error.js';
+import {
+  assertExactWorkerStorageAttachment,
+  assertSelectable,
+  assertWorkerStorageAdmission,
+  mergeWorkerStorageTargets,
+  normalizeWorkerStorageLayout,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageBindingRow,
+  requireWorkerStorageIdentity,
+  resolveWorkerStorageWorkSlotRef,
+  verifiedInitializedWorkerStorageTargets,
+  type WorkerStorageBinding,
+  WorkerStorageBindingError,
+  type WorkerStorageBindingErrorCode,
+  type WorkerStorageBindingRow,
+  type WorkerStorageContributor,
+  type WorkerStorageContributorRow,
+  type WorkerStorageLayout,
+  type WorkerStorageTarget,
+  workerStorageLayoutDigest,
+  workerStorageOpaqueRef,
+  workerStorageRevisionConflict,
+  workerStorageScopeDigest,
+} from '../runtime/worker-storage-binding-records.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import {
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from './core-write-operation-table.js';
+import {
+  type LifecycleEffect,
+  runLifecycleTransition,
+  runObjectFactWrite,
+} from './lifecycle-commit-p03.js';
+import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
+import { nanohostTarget } from './workspace-target.js';
+
+/** Coupled Sandbox(Allocating) fields created atomically with Volume V1 when supplied. */
+export interface VolumeSandboxAllocationInput {
+  readonly sandboxRuntimeId: string;
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly sandboxCompatibilityKey: string;
+  readonly originPhysicalEpoch: string;
+  readonly imageDigest: string;
+  readonly createRequestId: string;
+  readonly allocDeadlineAt: string;
+  readonly maxActiveTurns: number;
+  readonly environmentClass?: string | undefined;
+  readonly maxOpenSessions?: number | undefined;
+  readonly maxHarnesses?: number | undefined;
+}
+
+/** Active Scheduler reference snapshot carried into purge admission. */
+export interface VolumeSchedulerRowRef {
+  readonly queueEntryId: string;
+  readonly status: string;
+  readonly turnId: string;
+  readonly choice: string | null;
+}
+
+/** Closed command union accepted by the Execution Volume storage owner. */
+export type WorkerStorageBindingCommand =
+  | {
+      readonly kind: 'create';
+      readonly storageRef: string;
+      readonly deploymentId: string;
+      readonly runtimeTargetId: string;
+      readonly workspaceId: string;
+      readonly layout: WorkerStorageLayout;
+      readonly hostStoreId?: string | null | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'create-and-reserve';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly deploymentId: string;
+      readonly runtimeTargetId: string;
+      readonly workspaceId: string;
+      readonly layout: WorkerStorageLayout;
+      readonly responsibleUserId: string;
+      readonly threadId: string;
+      readonly goalId?: string | null | undefined;
+      readonly taskId?: string | null | undefined;
+      readonly purpose: 'work' | 'independent-review';
+      readonly launchId: string;
+      readonly sandboxBindingRef: string;
+      readonly reuseWorkSlotRef?: string | undefined;
+      readonly adjudicatedThreadIds?: readonly string[] | undefined;
+      readonly authorizedContributorRefs: readonly string[];
+      readonly sandboxAllocation?: VolumeSandboxAllocationInput | undefined;
+      readonly hostStoreId?: string | null | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'reserve-existing';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly runtimeTargetId: string;
+      readonly workspaceId: string;
+      readonly layout: WorkerStorageLayout;
+      readonly responsibleUserId: string;
+      readonly threadId: string;
+      readonly goalId?: string | null | undefined;
+      readonly taskId?: string | null | undefined;
+      readonly purpose: 'work' | 'independent-review';
+      readonly launchId: string;
+      readonly sandboxBindingRef: string;
+      readonly reuseWorkSlotRef?: string | undefined;
+      readonly adjudicatedThreadIds?: readonly string[] | undefined;
+      readonly authorizedContributorRefs: readonly string[];
+      readonly sandboxAllocation?: VolumeSandboxAllocationInput | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'admit-contributor';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly workspaceId: string;
+      readonly layout: WorkerStorageLayout;
+      readonly responsibleUserId: string;
+      readonly threadId: string;
+      readonly goalId?: string | null | undefined;
+      readonly taskId?: string | null | undefined;
+      readonly purpose: 'work' | 'independent-review';
+      readonly reuseWorkSlotRef?: string | undefined;
+      readonly adjudicatedThreadIds?: readonly string[] | undefined;
+      readonly authorizedContributorRefs: readonly string[];
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'activate';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly attachmentGeneration: number;
+      readonly sandboxBindingRef: string;
+      readonly targets: readonly WorkerStorageTarget[];
+      readonly createOriginPhysicalEpoch?: string | undefined;
+      readonly divertToStopping?: boolean | undefined;
+      readonly idleExpiresAt?: string | undefined;
+      readonly receiptDigest?: string | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'release';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly attachmentGeneration: number;
+      readonly cleanupProved: boolean;
+      readonly sandboxBindingRef?: string | null | undefined;
+      readonly sandboxStopPending?: boolean | undefined;
+      readonly receiptDigest?: string | undefined;
+      readonly createOriginPhysicalEpoch?: string | undefined;
+      readonly initializedTargets?: readonly WorkerStorageTarget[] | undefined;
+      readonly workspaceCleanupReadbackVerified?: boolean | undefined;
+      readonly proofKind?: 'stopped_ack' | 'host_fence_or_watermark' | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'mark-unknown';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly attachmentGeneration: number;
+      readonly clearOccupant?: boolean | undefined;
+      readonly hostLost?: boolean | undefined;
+      readonly deleteLossReason?: string | undefined;
+      readonly receiptDigest?: string | undefined;
+      readonly sandboxBindingRef?: string | null | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'purge-pending';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly deleteRequestId?: string | undefined;
+      readonly deleteDeadlineAt?: string | undefined;
+      readonly hostless?: boolean | undefined;
+      readonly schedulerRows?: readonly VolumeSchedulerRowRef[] | undefined;
+      readonly now?: string | undefined;
+    }
+  | {
+      readonly kind: 'purge-settle';
+      readonly storageRef: string;
+      readonly expectedRevision: number;
+      readonly outcome: 'purged' | 'retained' | 'unknown';
+      readonly now?: string | undefined;
+    };
+
+const ERROR_CODE_TO_REFUSAL: Readonly<
+  Record<WorkerStorageBindingErrorCode, ApprovedStorageRefusalCode>
+> = {
+  not_found: 'worker_storage_not_found',
+  authorization_denied: 'worker_storage_unauthorized',
+  cross_workspace_forbidden: 'worker_storage_cross_workspace',
+  independent_review_conflict: 'worker_storage_review_conflict',
+  layout_conflict: 'worker_storage_layout_conflict',
+  occupied: 'worker_storage_occupied',
+  purge_blocked: 'worker_storage_purge_blocked',
+  revision_conflict: 'worker_storage_conflict',
+  storage_fenced: 'worker_storage_fenced',
+};
+
+const REFUSAL_TO_ERROR_CODE: Readonly<
+  Partial<Record<ApprovedStorageRefusalCode, WorkerStorageBindingErrorCode>>
+> = {
+  worker_storage_not_found: 'not_found',
+  worker_storage_unauthorized: 'authorization_denied',
+  worker_storage_cross_workspace: 'cross_workspace_forbidden',
+  worker_storage_review_conflict: 'independent_review_conflict',
+  worker_storage_layout_conflict: 'layout_conflict',
+  worker_storage_occupied: 'occupied',
+  worker_storage_purge_blocked: 'purge_blocked',
+  worker_storage_conflict: 'revision_conflict',
+  worker_storage_fenced: 'storage_fenced',
+};
+
+function mapBindingErrorToRefusal(error: WorkerStorageBindingError, check: string): never {
+  throw new StorageOperationRefusalError(ERROR_CODE_TO_REFUSAL[error.code], {
+    owner: 'Execution',
+    check,
+    stage: 'execute',
+  });
+}
+
+/** Converts a closed off-Main storage refusal back to the typed Volume domain error. */
+export function mapStorageRefusalToWorkerStorageError(error: unknown): never {
+  if (error instanceof StorageOperationRefusalError || error instanceof OperationError) {
+    const mapped = REFUSAL_TO_ERROR_CODE[error.code as ApprovedStorageRefusalCode];
+    if (mapped) {
+      throw new WorkerStorageBindingError(mapped, error.message);
+    }
+  }
+  throw error;
+}
+
+function assertObject(value: unknown, check: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Execution',
+      check,
+      stage: 'validate',
+    });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertNonEmptyString(value: unknown, check: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Execution',
+      check,
+      stage: 'validate',
+    });
+  }
+  return value;
+}
+
+function readVolumeBindingInTx(
+  readTx: StorageReadTx,
+  storageRef: string
+): WorkerStorageBinding | null {
+  const row = readTx.get<WorkerStorageBindingRow>(
+    'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE storage_ref = ?',
+    storageRef
+  );
+  if (!row) return null;
+  const contributorRows = readTx.all<WorkerStorageContributorRow>(
+    `SELECT * FROM worker_storage_contributors
+     WHERE storage_ref = ? ORDER BY attachment_generation`,
+    row.storage_ref
+  );
+  return projectWorkerStorageBindingRow(row, contributorRows);
+}
+
+function requireVolumeBindingInTx(readTx: StorageReadTx, storageRef: string): WorkerStorageBinding {
+  const binding = readVolumeBindingInTx(readTx, storageRef);
+  if (!binding) {
+    throw new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
+  }
+  return binding;
+}
+
+function assertCurrentCreateStorageEpochInTx(
+  readTx: StorageReadTx,
+  binding: WorkerStorageBinding,
+  originPhysicalEpoch: string | undefined
+): void {
+  if (originPhysicalEpoch === undefined) return;
+  const ready = readTx.get(
+    `SELECT 1 FROM nanohost_runtime_targets
+     WHERE target_id = ? AND deployment_id = ? AND ready = 1
+       AND predecessor_fenced = 1 AND physical_epoch = ?`,
+    binding.runtimeTargetId,
+    binding.deploymentId,
+    originPhysicalEpoch
+  );
+  if (!ready) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Create Epoch changed before Volume write.'
+    );
+  }
+}
+
+function insertContributorInTx(
+  tx: StorageWriteTx,
+  contributor: WorkerStorageContributor,
+  reservationLaunchId: string | null = null
+): void {
+  tx.run(
+    `INSERT INTO worker_storage_contributors (
+       contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
+       thread_id, goal_id, task_id, purpose, work_slot_ref, created_at, reservation_launch_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    contributor.contributorRef,
+    contributor.storageRef,
+    contributor.attachmentGeneration,
+    contributor.workspaceId,
+    contributor.responsibleUserId,
+    contributor.threadId,
+    contributor.goalId,
+    contributor.taskId,
+    contributor.purpose,
+    contributor.workSlotRef,
+    contributor.createdAt,
+    reservationLaunchId
+  );
+}
+
+function createCoupledAllocatingSandboxInTx(
+  tx: StorageWriteTx,
+  runtimeTargetId: string,
+  allocation: VolumeSandboxAllocationInput,
+  now: string
+): void {
+  runObjectFactWrite(tx, {
+    kind: 'create',
+    object: 'Sandbox',
+    ownerModule: 'Execution',
+    subjectKey: { sandboxRuntimeId: allocation.sandboxRuntimeId },
+    initialState: 'Allocating',
+    originalKey: `sbx-create:${allocation.createRequestId}`,
+    requestId: allocation.createRequestId,
+    committedAt: now,
+    decide: () => ({
+      authorized: true,
+      data: {
+        runtimeTargetId,
+        originPhysicalEpoch: allocation.originPhysicalEpoch,
+        sandboxBindingRef: allocation.sandboxBindingRef,
+        sandboxIntegrationBindingRef: allocation.sandboxIntegrationBindingRef,
+        sandboxCompatibilityKey: allocation.sandboxCompatibilityKey,
+        imageDigest: allocation.imageDigest,
+        environmentClass: allocation.environmentClass ?? 'default',
+        maxOpenSessions: allocation.maxOpenSessions ?? 2,
+        maxHarnesses: allocation.maxHarnesses ?? 2,
+        maxActiveTurns: allocation.maxActiveTurns,
+        createRequestId: allocation.createRequestId,
+        allocDeadlineAt: allocation.allocDeadlineAt,
+        createdAt: now,
+        updatedAt: now,
+      },
+    }),
+  });
+}
+
+function volumeMutationEffects(
+  _readCtx: { readonly tx: StorageReadTx },
+  input: WorkerStorageBindingCommand
+): readonly LifecycleEffect[] {
+  switch (input.kind) {
+    case 'create':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Ready'],
+        },
+      ];
+    case 'create-and-reserve':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Attached'],
+        },
+        ...(input.sandboxAllocation
+          ? [
+              {
+                object: 'Sandbox' as const,
+                subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
+                endsIn: ['Allocating'],
+              },
+            ]
+          : []),
+      ];
+    case 'reserve-existing':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Attached'],
+          expectedVersion: input.expectedRevision,
+        },
+        ...(input.sandboxAllocation
+          ? [
+              {
+                object: 'Sandbox' as const,
+                subjectKey: { sandboxRuntimeId: input.sandboxAllocation.sandboxRuntimeId },
+                endsIn: ['Allocating'],
+              },
+            ]
+          : []),
+      ];
+    case 'admit-contributor':
+    case 'activate':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Attached'],
+          expectedVersion: input.expectedRevision,
+          optional: true,
+        },
+      ];
+    case 'release':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Ready'],
+          expectedVersion: input.expectedRevision,
+        },
+      ];
+    case 'mark-unknown':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Lost'],
+          expectedVersion: input.expectedRevision,
+          optional: true,
+        },
+      ];
+    case 'purge-pending':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: ['Deleting', 'Deleted'],
+          expectedVersion: input.expectedRevision,
+        },
+      ];
+    case 'purge-settle':
+      return [
+        {
+          object: 'Volume',
+          subjectKey: { storageRef: input.storageRef },
+          endsIn: [input.outcome === 'purged' ? 'Deleted' : 'Lost'],
+          expectedVersion: input.expectedRevision,
+        },
+      ];
+  }
+}
+
+function mutateVolumeInTx(
+  tx: StorageWriteTx,
+  readTx: StorageReadTx,
+  input: WorkerStorageBindingCommand,
+  nowIso: string
+): void {
+  const now = input.now ?? nowIso;
+
+  if (input.kind === 'create' || input.kind === 'create-and-reserve') {
+    const deploymentId = requireWorkerStorageIdentity(input.deploymentId, 'deployment');
+    const runtimeTargetId = requireWorkerStorageIdentity(input.runtimeTargetId, 'RuntimeTarget');
+    const workspaceId = requireWorkerStorageIdentity(input.workspaceId, 'Workspace');
+    const storageRef = requireWorkerStorageIdentity(input.storageRef, 'storage');
+    const layout = normalizeWorkerStorageLayout(input.layout);
+    const target = readTx.get<{ readonly deployment_id: string }>(
+      'SELECT deployment_id FROM nanohost_runtime_targets WHERE target_id = ?',
+      runtimeTargetId
+    );
+    if (!target || target.deployment_id !== deploymentId) {
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Worker storage RuntimeTarget is unavailable.'
+      );
+    }
+    const targets: WorkerStorageTarget[] = layout.targets.map(({ target: targetPath }) => ({
+      active: true,
+      initialized: false,
+      target: targetPath,
+      volumeRef: workerStorageOpaqueRef('wsv', `${storageRef}\0${targetPath}`),
+    }));
+    runObjectFactWrite(tx, {
+      kind: 'create',
+      object: 'Volume',
+      ownerModule: 'Execution',
+      subjectKey: { storageRef },
+      initialState: 'Ready',
+      originalKey: `vol-create:${storageRef}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        data: {
+          runtimeTargetId,
+          deploymentId,
+          workspaceId,
+          scopeDigest: workerStorageScopeDigest(workspaceId),
+          layoutDigest: workerStorageLayoutDigest(layout),
+          layoutFamily: layout.family,
+          layoutVersion: layout.version,
+          platformOs: layout.platform.os,
+          platformArchitecture: layout.platform.architecture,
+          ownerUid: layout.uid,
+          ownerGid: layout.gid,
+          workingDirectory: layout.workingDirectory,
+          targetsJson: JSON.stringify(targets),
+          hostStoreId: input.hostStoreId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      }),
+    });
+    if (input.kind === 'create') return;
+
+    const binding = requireVolumeBindingInTx(readTx, storageRef);
+    const authorizedRefs = new Set(input.authorizedContributorRefs);
+    const authorizeContributor = (contributor: WorkerStorageContributor) =>
+      authorizedRefs.has(contributor.contributorRef);
+    const sandboxBindingRef = requireWorkerStorageIdentity(
+      input.sandboxBindingRef,
+      'Sandbox binding'
+    );
+    const launchId = requireWorkerStorageIdentity(input.launchId, 'AgentSession');
+    const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
+    const contributor = prepareWorkerStorageContributor(binding, input, now, 1);
+    if (!authorizeContributor(contributor)) {
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Worker storage contributor is not currently authorized.'
+      );
+    }
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V1',
+      subjectKey: { storageRef },
+      expectedVersion: 1,
+      originalKey: `vol-v1:${storageRef}:1:${launchId}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          attachmentGeneration: 1,
+          currentWorkSlotRef: workSlotRef,
+          currentSandboxBindingRef: sandboxBindingRef,
+          updatedAt: now,
+        },
+      }),
+    });
+    insertContributorInTx(tx, contributor, launchId);
+    if (input.sandboxAllocation) {
+      createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
+    }
+    return;
+  }
+
+  if (input.kind === 'reserve-existing') {
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    const authorizedRefs = new Set(input.authorizedContributorRefs);
+    const authorizeContributor = (contributor: WorkerStorageContributor) =>
+      authorizedRefs.has(contributor.contributorRef);
+    assertSelectable(binding, { ...input, authorizeContributor });
+    const runtimeTargetId = requireWorkerStorageIdentity(input.runtimeTargetId, 'RuntimeTarget');
+    if (binding.runtimeTargetId !== runtimeTargetId) {
+      throw new WorkerStorageBindingError(
+        'layout_conflict',
+        'Worker storage belongs to a different RuntimeTarget.'
+      );
+    }
+    if (binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER) {
+      throw new WorkerStorageBindingError(
+        'revision_conflict',
+        'Worker storage attachment generation is exhausted.'
+      );
+    }
+    const sandboxBindingRef = requireWorkerStorageIdentity(
+      input.sandboxBindingRef,
+      'Sandbox binding'
+    );
+    const launchId = requireWorkerStorageIdentity(input.launchId, 'AgentSession');
+    const generation = binding.attachmentGeneration + 1;
+    const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
+    const nextLayout = normalizeWorkerStorageLayout(input.layout);
+    const nextTargets = mergeWorkerStorageTargets(binding.storageRef, binding.targets, nextLayout);
+    const contributor = prepareWorkerStorageContributor(binding, input, now, generation);
+    if (!authorizeContributor(contributor)) {
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Worker storage contributor is not currently authorized.'
+      );
+    }
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V1',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v1:${binding.storageRef}:${input.expectedRevision}:${launchId}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          attachmentGeneration: generation,
+          layoutDigest: workerStorageLayoutDigest(nextLayout),
+          layoutFamily: nextLayout.family,
+          layoutVersion: nextLayout.version,
+          platformOs: nextLayout.platform.os,
+          platformArchitecture: nextLayout.platform.architecture,
+          ownerUid: nextLayout.uid,
+          ownerGid: nextLayout.gid,
+          workingDirectory: nextLayout.workingDirectory,
+          targetsJson: JSON.stringify(nextTargets),
+          currentWorkSlotRef: workSlotRef,
+          currentSandboxBindingRef: sandboxBindingRef,
+          updatedAt: now,
+        },
+      }),
+    });
+    insertContributorInTx(tx, contributor, launchId);
+    if (input.sandboxAllocation) {
+      createCoupledAllocatingSandboxInTx(tx, runtimeTargetId, input.sandboxAllocation, now);
+    }
+    return;
+  }
+
+  if (input.kind === 'admit-contributor') {
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    const authorizedRefs = new Set(input.authorizedContributorRefs);
+    const authorizeContributor = (contributor: WorkerStorageContributor) =>
+      authorizedRefs.has(contributor.contributorRef);
+    assertWorkerStorageAdmission(binding, { ...input, authorizeContributor });
+    if (binding.layoutDigest !== workerStorageLayoutDigest(input.layout)) {
+      throw new WorkerStorageBindingError(
+        'layout_conflict',
+        'Attached Worker storage cannot change its active target set.'
+      );
+    }
+    if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
+    if (binding.state !== 'attached') {
+      throw new WorkerStorageBindingError('occupied', 'Worker storage is not attached.');
+    }
+    const contributor = prepareWorkerStorageContributor(
+      binding,
+      input,
+      now,
+      binding.attachmentGeneration
+    );
+    if (!authorizeContributor(contributor)) {
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Worker storage contributor is not currently authorized.'
+      );
+    }
+    const existing = readTx.get(
+      'SELECT contributor_ref FROM worker_storage_contributors WHERE contributor_ref = ?',
+      contributor.contributorRef
+    );
+    if (existing) return;
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Volume',
+      ownerModule: 'Execution',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-admit:${binding.storageRef}:${input.expectedRevision}:${contributor.contributorRef}`,
+      committedAt: now,
+      decide: () => ({ authorized: true, patch: { updatedAt: now } }),
+    });
+    insertContributorInTx(tx, contributor, null);
+    return;
+  }
+
+  if (input.kind === 'activate') {
+    const expectedSandboxRef = requireWorkerStorageIdentity(
+      input.sandboxBindingRef,
+      'Sandbox binding'
+    );
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    assertExactWorkerStorageAttachment(
+      binding,
+      input.expectedRevision,
+      input.attachmentGeneration,
+      'attached'
+    );
+    if (binding.currentSandboxBindingRef !== expectedSandboxRef) {
+      throw workerStorageRevisionConflict();
+    }
+    assertCurrentCreateStorageEpochInTx(readTx, binding, input.createOriginPhysicalEpoch);
+    const retainedTargets = verifiedInitializedWorkerStorageTargets(binding, input.targets);
+    if (JSON.stringify(binding.targets) === JSON.stringify(retainedTargets)) return;
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Volume',
+      ownerModule: 'Execution',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-activate:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          targetsJson: JSON.stringify(retainedTargets),
+          updatedAt: now,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (input.kind === 'release') {
+    if (!input.cleanupProved) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage cleanup is not proved.'
+      );
+    }
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    if (binding.state !== 'attached') {
+      throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');
+    }
+    assertExactWorkerStorageAttachment(
+      binding,
+      input.expectedRevision,
+      input.attachmentGeneration,
+      'attached'
+    );
+    assertCurrentCreateStorageEpochInTx(readTx, binding, input.createOriginPhysicalEpoch);
+    if (binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage Sandbox cleanup proof does not match.'
+      );
+    }
+    const targets = input.initializedTargets
+      ? verifiedInitializedWorkerStorageTargets(binding, input.initializedTargets)
+      : binding.targets;
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V2',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v2:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          writerHold: 0,
+          currentWorkSlotRef: null,
+          currentSandboxBindingRef: null,
+          targetsJson: JSON.stringify(targets),
+          updatedAt: now,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (input.kind === 'mark-unknown') {
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    if (binding.state === 'unknown') {
+      assertExactWorkerStorageAttachment(
+        binding,
+        input.expectedRevision,
+        input.attachmentGeneration,
+        'unknown'
+      );
+      if (
+        input.sandboxBindingRef !== undefined &&
+        binding.currentSandboxBindingRef !== input.sandboxBindingRef
+      ) {
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Worker storage Sandbox binding does not match.'
+        );
+      }
+      // Terminal Lost is immutable; idempotently accept when caller does not require occupant clear.
+      if (
+        input.clearOccupant &&
+        (binding.currentWorkSlotRef !== null || binding.currentSandboxBindingRef !== null)
+      ) {
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Lost Worker storage is terminal and immutable.'
+        );
+      }
+      return;
+    }
+    if (binding.state === 'idle' && input.hostLost) {
+      if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
+      runLifecycleTransition(tx, {
+        object: 'Volume',
+        ownerModule: 'Execution',
+        edgeId: 'V4',
+        subjectKey: { storageRef: binding.storageRef },
+        expectedVersion: input.expectedRevision,
+        originalKey: `vol-v4:${binding.storageRef}:${input.expectedRevision}`,
+        committedAt: now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            deleteLossReason: input.deleteLossReason ?? 'host_lost',
+            updatedAt: now,
+          },
+        }),
+      });
+      return;
+    }
+    if (binding.state !== 'attached') {
+      throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not attachable.');
+    }
+    assertExactWorkerStorageAttachment(
+      binding,
+      input.expectedRevision,
+      input.attachmentGeneration,
+      'attached'
+    );
+    if (
+      input.sandboxBindingRef !== undefined &&
+      binding.currentSandboxBindingRef !== input.sandboxBindingRef
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage Sandbox binding does not match.'
+      );
+    }
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V3',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v3:${binding.storageRef}:${input.expectedRevision}:${binding.attachmentGeneration}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          ...(input.clearOccupant
+            ? { currentWorkSlotRef: null, currentSandboxBindingRef: null }
+            : {}),
+          deleteLossReason:
+            input.deleteLossReason ?? (input.hostLost ? 'host_lost' : 'attachment_lost'),
+          updatedAt: now,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (input.kind === 'purge-pending') {
+    const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+    if (binding.revision !== input.expectedRevision) throw workerStorageRevisionConflict();
+    if (binding.state !== 'idle' || (input.schedulerRows && input.schedulerRows.length > 0)) {
+      throw new WorkerStorageBindingError(
+        'purge_blocked',
+        'Worker storage still has an attachment or surviving reference.'
+      );
+    }
+    const isHostless = Boolean(input.hostless && binding.targets.every((t) => !t.initialized));
+    const deleteRequestId =
+      input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
+    const deleteDeadlineAt =
+      input.deleteDeadlineAt ?? new Date(Date.parse(now) + 5 * 60_000).toISOString();
+    if (isHostless) {
+      runLifecycleTransition(tx, {
+        object: 'Volume',
+        ownerModule: 'Execution',
+        edgeId: 'V6',
+        subjectKey: { storageRef: binding.storageRef },
+        expectedVersion: input.expectedRevision,
+        originalKey: `vol-v6:${binding.storageRef}:${input.expectedRevision}`,
+        committedAt: now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            deleteRequestId: null,
+            deleteDeadlineAt: null,
+            purgedAt: now,
+            updatedAt: now,
+          },
+        }),
+      });
+    } else {
+      runLifecycleTransition(tx, {
+        object: 'Volume',
+        ownerModule: 'Execution',
+        edgeId: 'V5',
+        subjectKey: { storageRef: binding.storageRef },
+        expectedVersion: input.expectedRevision,
+        originalKey: `vol-v5:${binding.storageRef}:${input.expectedRevision}:${deleteRequestId}`,
+        requestId: deleteRequestId,
+        committedAt: now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            deleteRequestId,
+            deleteDeadlineAt,
+            purgedAt: null,
+            updatedAt: now,
+          },
+        }),
+      });
+    }
+    return;
+  }
+
+  // input.kind === 'purge-settle'
+  const binding = requireVolumeBindingInTx(readTx, input.storageRef);
+  if (binding.revision !== input.expectedRevision || binding.state !== 'purge-pending') {
+    throw workerStorageRevisionConflict();
+  }
+  if (input.outcome === 'purged') {
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V7',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          purgedAt: now,
+          updatedAt: now,
+        },
+      }),
+    });
+  } else {
+    runLifecycleTransition(tx, {
+      object: 'Volume',
+      ownerModule: 'Execution',
+      edgeId: 'V8',
+      subjectKey: { storageRef: binding.storageRef },
+      expectedVersion: input.expectedRevision,
+      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}`,
+      committedAt: now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          purgedAt: null,
+          deleteLossReason: input.outcome === 'retained' ? 'erase_retained' : 'unresolved_cleanup',
+          updatedAt: now,
+        },
+      }),
+    });
+  }
+}
+
+const VALID_COMMAND_KINDS = new Set<WorkerStorageBindingCommand['kind']>([
+  'create',
+  'create-and-reserve',
+  'reserve-existing',
+  'admit-contributor',
+  'activate',
+  'release',
+  'mark-unknown',
+  'purge-pending',
+  'purge-settle',
+]);
+
+/** Sealed Execution operations for Volume (`worker_storage_bindings`) on `nanohost.sqlite`. */
+export const workerStorageBindingStorageOperations = defineOwnerStorageOperations('Execution', {
+  get: {
+    kind: 'read',
+    op: 'execution.volume.get',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly storageRef: string } => {
+      const obj = assertObject(payload, 'execution.volume.get');
+      return { storageRef: assertNonEmptyString(obj.storageRef, 'storageRef') };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerStorageBinding | null =>
+      value as WorkerStorageBinding | null,
+    handler: (ctx, p: { readonly storageRef: string }): WorkerStorageBinding | null =>
+      readVolumeBindingInTx(ctx.tx, p.storageRef),
+  },
+
+  getForSandbox: {
+    kind: 'read',
+    op: 'execution.volume.get-for-sandbox',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly sandboxBindingRef: string } => {
+      const obj = assertObject(payload, 'execution.volume.get-for-sandbox');
+      return {
+        sandboxBindingRef: assertNonEmptyString(obj.sandboxBindingRef, 'sandboxBindingRef'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerStorageBinding | null =>
+      value as WorkerStorageBinding | null,
+    handler: (ctx, p: { readonly sandboxBindingRef: string }): WorkerStorageBinding | null => {
+      const row = ctx.tx.get<WorkerStorageBindingRow>(
+        'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE current_sandbox_binding_ref = ?',
+        p.sandboxBindingRef
+      );
+      if (!row) return null;
+      const contributorRows = ctx.tx.all<WorkerStorageContributorRow>(
+        `SELECT * FROM worker_storage_contributors
+         WHERE storage_ref = ? ORDER BY attachment_generation`,
+        row.storage_ref
+      );
+      return projectWorkerStorageBindingRow(row, contributorRows);
+    },
+  },
+
+  list: {
+    kind: 'read',
+    op: 'execution.volume.list',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly workspaceId: string } => {
+      const obj = assertObject(payload, 'execution.volume.list');
+      return { workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId') };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerStorageBinding[] => value as WorkerStorageBinding[],
+    handler: (ctx, p: { readonly workspaceId: string }): WorkerStorageBinding[] => {
+      const rows = ctx.tx.all<WorkerStorageBindingRow>(
+        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
+         WHERE workspace_id = ? AND state <> 'purged'
+         ORDER BY created_at, storage_ref`,
+        p.workspaceId
+      );
+      return rows.map((row) => {
+        const contributorRows = ctx.tx.all<WorkerStorageContributorRow>(
+          `SELECT * FROM worker_storage_contributors
+           WHERE storage_ref = ? ORDER BY attachment_generation`,
+          row.storage_ref
+        );
+        return projectWorkerStorageBindingRow(row, contributorRows);
+      });
+    },
+  },
+
+  mutate: {
+    kind: 'write',
+    op: 'execution.volume.mutate',
+    families: ['nanohost'],
+    lifecycleObjects: ['Volume', 'Sandbox'],
+    effects: volumeMutationEffects,
+    validateInput: (payload: unknown): WorkerStorageBindingCommand => {
+      const obj = assertObject(payload, 'execution.volume.mutate');
+      const kind = assertNonEmptyString(obj.kind, 'kind') as WorkerStorageBindingCommand['kind'];
+      if (!VALID_COMMAND_KINDS.has(kind)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'kind',
+          stage: 'validate',
+        });
+      }
+      assertNonEmptyString(obj.storageRef, 'storageRef');
+      return obj as unknown as WorkerStorageBindingCommand;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerStorageBinding => value as WorkerStorageBinding,
+    answer: {
+      requested: (_ctx, input: WorkerStorageBindingCommand) => input.storageRef,
+      key: (binding: WorkerStorageBinding) => binding.storageRef,
+      project: (tx, input: WorkerStorageBindingCommand): WorkerStorageBinding => {
+        const stored = readVolumeBindingInTx(tx, input.storageRef);
+        if (!stored) {
+          throw new StorageOperationRefusalError('worker_storage_not_found', {
+            owner: 'Execution',
+            check: 'volume-project',
+            stage: 'execute',
+          });
+        }
+        return stored;
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: WorkerStorageBindingCommand): void => {
+      try {
+        mutateVolumeInTx(ctx.tx, ctx.readTx, input, ctx.now);
+      } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
+        if (error instanceof WorkerStorageBindingError) {
+          mapBindingErrorToRefusal(error, `volume-${input.kind}`);
+        }
+        throw error;
+      }
+    },
+  },
+});
+
+/** Sealed operation tokens for Volume storage. */
+export const workerStorageBindingStorageOps = workerStorageBindingStorageOperations.ops;
+
+// ---------------------------------------------------------------------------
+// Main-thread async helpers routing 100% off-Main through CoreStorageClient
+// ---------------------------------------------------------------------------
+
+/** Reads one exact Volume binding off-Main. */
+export async function readWorkerStorageBindingOffMain(
+  dataRoot: string,
+  storageRef: string
+): Promise<WorkerStorageBinding | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.get,
+    { storageRef }
+  );
+}
+
+/** Reads the sole Volume binding currently attached to one Sandbox binding off-Main. */
+export async function readWorkerStorageBindingForSandboxOffMain(
+  dataRoot: string,
+  sandboxBindingRef: string
+): Promise<WorkerStorageBinding | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.getForSandbox,
+    { sandboxBindingRef }
+  );
+}
+
+/** Lists non-purged Volume bindings for one Workspace off-Main. */
+export async function listWorkerStorageBindingsOffMain(
+  dataRoot: string,
+  workspaceId: string
+): Promise<WorkerStorageBinding[]> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.list,
+    { workspaceId }
+  );
+}
+
+/** Executes one Volume lifecycle or fact mutation off-Main through the exclusive runner. */
+export async function mutateWorkerStorageBindingOffMain(
+  dataRoot: string,
+  input: WorkerStorageBindingCommand
+): Promise<WorkerStorageBinding> {
+  try {
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      nanohostTarget(dataRoot),
+      workerStorageBindingStorageOps.mutate,
+      input
+    );
+    return value;
+  } catch (error) {
+    mapStorageRefusalToWorkerStorageError(error);
+  }
+}
+
+/** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace off-Main. */
+export async function wipeDeletedWorkspaceVolumesOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly volumeRefs?: readonly string[] | undefined;
+    readonly now?: string | undefined;
+  }
+): Promise<number> {
+  const bindings = await listWorkerStorageBindingsOffMain(dataRoot, input.workspaceId);
+  let wiped = 0;
+  for (const binding of bindings) {
+    if (binding.state !== 'idle') continue;
+    if (input.volumeRefs && !input.volumeRefs.includes(binding.storageRef)) continue;
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-pending',
+      storageRef: binding.storageRef,
+      expectedRevision: binding.revision,
+      hostless: !binding.hostStoreId && binding.targets.every((target) => !target.initialized),
+      ...(input.now ? { now: input.now } : {}),
+    });
+    wiped += 1;
+  }
+  return wiped;
+}

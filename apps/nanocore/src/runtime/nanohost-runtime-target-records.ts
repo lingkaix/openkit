@@ -1,17 +1,27 @@
-import { isEntityId, NanoHostPhysicalEpochSchema } from '@openkit/protocol';
+import { isEntityId, LifecycleGateError, NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
+  type StorageReadContext,
   type StorageReadTx,
+  type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import {
+  type LifecycleEffect,
+  runLifecycleTransition,
+  runObjectFactWrite,
+} from '../storage/lifecycle-commit-p03.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 
 export type HostLifecycleState = 'Online' | 'Unreachable' | 'Fenced';
+
+function hostVersionToken(state: HostLifecycleState, connectionGeneration: number): string {
+  return `${state}:${connectionGeneration}`;
+}
 
 const id = z.string();
 const observed = { observedAt: z.string() };
@@ -319,12 +329,565 @@ function selectTargetInTx(
   );
 }
 
+function refuseRuntimeTarget(
+  check: string,
+  code: 'runtime_target_refused' | 'nanohost_stale_host_sequence' = 'runtime_target_refused'
+): never {
+  throw new StorageOperationRefusalError(code, {
+    owner: 'Hosts',
+    check,
+    stage: 'execute',
+  });
+}
+
+interface StoredHostRow {
+  readonly target_id: string;
+  readonly identity_id: string;
+  readonly deployment_id: string;
+  readonly connection_generation: number;
+  readonly predecessor_fenced: 0 | 1;
+  readonly ready: 0 | 1;
+  readonly fresh_empty: 0 | 1;
+  readonly physical_epoch: string | null;
+  readonly receipt_store_id: string | null;
+  readonly observed_at: string;
+  readonly slot_count: number;
+  readonly last_fresh_ready_at: string | null;
+  readonly vault_epoch_fence_json: string | null;
+  readonly lifecycle_state: HostLifecycleState;
+  readonly reattach_pending: 0 | 1;
+}
+
+function selectTargetFullInTx(tx: StorageReadTx, targetId?: string): StoredHostRow | undefined {
+  const cols = `
+    target_id, identity_id, deployment_id, connection_generation,
+    predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+    observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
+    lifecycle_state, reattach_pending
+  `;
+  if (targetId !== undefined) {
+    return tx.get<StoredHostRow>(
+      `SELECT ${cols} FROM nanohost_runtime_targets WHERE target_id = ?`,
+      targetId
+    );
+  }
+  return tx.get<StoredHostRow>(`SELECT ${cols} FROM nanohost_runtime_targets LIMIT 1`);
+}
+
+function hostMutationEffects(
+  ctx: StorageReadContext,
+  input: ControlRuntimeTargetInput
+): LifecycleEffect[] {
+  if (input.kind === 'restart') {
+    const rows = ctx.tx.all<{
+      readonly target_id: string;
+      readonly lifecycle_state: HostLifecycleState;
+      readonly connection_generation: number;
+    }>(
+      `SELECT target_id, lifecycle_state, connection_generation
+       FROM nanohost_runtime_targets
+       LIMIT 2`
+    );
+    if (rows.length !== 1) return [];
+    const row = rows[0]!;
+    if (row.lifecycle_state === 'Fenced') {
+      return [
+        {
+          object: 'Host',
+          subjectKey: { targetId: row.target_id },
+          endsIn: ['Fenced'],
+          optional: true,
+        },
+      ];
+    }
+    return [
+      {
+        object: 'Host',
+        subjectKey: { targetId: row.target_id },
+        endsIn: [row.lifecycle_state],
+        expectedVersion: hostVersionToken(row.lifecycle_state, row.connection_generation),
+      },
+    ];
+  }
+
+  const existing = selectTargetFullInTx(ctx.tx, input.targetId);
+  const subjectKey = { targetId: input.targetId };
+
+  switch (input.kind) {
+    case 'allocate':
+      if (!existing) {
+        return [{ object: 'Host', subjectKey, endsIn: ['Unreachable'] }];
+      }
+      if (existing.lifecycle_state === 'Fenced') return [];
+      return [
+        {
+          object: 'Host',
+          subjectKey,
+          endsIn: [existing.lifecycle_state],
+          expectedVersion: hostVersionToken(
+            existing.lifecycle_state,
+            existing.connection_generation
+          ),
+        },
+      ];
+    case 'ready':
+      if (!existing || existing.lifecycle_state === 'Fenced') return [];
+      return [
+        {
+          object: 'Host',
+          subjectKey,
+          endsIn: ['Online'],
+          expectedVersion: hostVersionToken(
+            existing.lifecycle_state,
+            existing.connection_generation
+          ),
+        },
+      ];
+    case 'close': {
+      if (!existing || existing.lifecycle_state === 'Fenced') return [];
+      const closesCurrent = input.closedGeneration === existing.connection_generation;
+      const movesToUnreachable =
+        closesCurrent &&
+        input.authoritativeGeneration === null &&
+        existing.lifecycle_state === 'Online';
+      return [
+        {
+          object: 'Host',
+          subjectKey,
+          endsIn: [movesToUnreachable ? 'Unreachable' : existing.lifecycle_state],
+          expectedVersion: hostVersionToken(
+            existing.lifecycle_state,
+            existing.connection_generation
+          ),
+          optional: !movesToUnreachable,
+        },
+      ];
+    }
+    case 'lease-expired':
+      if (
+        !existing ||
+        existing.lifecycle_state !== 'Online' ||
+        (input.expectedPhysicalEpoch !== undefined &&
+          existing.physical_epoch !== input.expectedPhysicalEpoch)
+      ) {
+        return [];
+      }
+      return [
+        {
+          object: 'Host',
+          subjectKey,
+          endsIn: ['Unreachable'],
+          expectedVersion: hostVersionToken('Online', existing.connection_generation),
+        },
+      ];
+    case 'fence':
+      if (!existing) return [];
+      if (existing.lifecycle_state === 'Fenced') {
+        return [{ object: 'Host', subjectKey, endsIn: ['Fenced'], optional: true }];
+      }
+      return [
+        {
+          object: 'Host',
+          subjectKey,
+          endsIn: ['Fenced'],
+          expectedVersion: hostVersionToken(
+            existing.lifecycle_state,
+            existing.connection_generation
+          ),
+        },
+      ];
+  }
+}
+
+function mutateHostRuntimeTargetInTx(
+  ctx: StorageWriteContext,
+  input: ControlRuntimeTargetInput
+): void {
+  const { tx, readTx } = ctx;
+
+  if (input.kind === 'restart') {
+    const rows = readTx.all<StoredHostRow>(
+      `SELECT ${SELECT_TARGET_COLUMNS}, last_fresh_ready_at, vault_epoch_fence_json
+       FROM nanohost_runtime_targets
+       LIMIT 2`
+    );
+    if (rows.length === 0) return;
+    if (rows.length > 1) refuseRuntimeTarget('restart-multiple-targets');
+    const existing = rows[0]!;
+    if (existing.lifecycle_state === 'Fenced') return;
+    const wasOnline = existing.lifecycle_state === 'Online';
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Host',
+      ownerModule: 'Hosts',
+      subjectKey: { targetId: existing.target_id },
+      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+      originalKey: `host-restart:${existing.target_id}:${input.observedAt}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          predecessorFenced: true,
+          ready: false,
+          freshEmpty: false,
+          physicalEpoch: wasOnline ? existing.physical_epoch : null,
+          observedAt: input.observedAt,
+          reattachPending: wasOnline,
+        },
+      }),
+    });
+    return;
+  }
+
+  const subjectKey = { targetId: input.targetId };
+  const existing = selectTargetFullInTx(readTx, input.targetId);
+
+  if (input.kind === 'allocate') {
+    if (!existing) {
+      runObjectFactWrite(tx, {
+        kind: 'create',
+        object: 'Host',
+        ownerModule: 'Hosts',
+        subjectKey,
+        initialState: 'Unreachable',
+        originalKey: `host-create:${input.targetId}`,
+        recordOriginalCommit: false,
+        decide: () => ({
+          authorized: true,
+          data: {
+            identityId: input.identityId,
+            deploymentId: input.deploymentId,
+            observedAt: input.observedAt,
+            slotCount: 1,
+          },
+        }),
+      });
+      return;
+    }
+    if (existing.lifecycle_state === 'Fenced') {
+      refuseRuntimeTarget('allocate-fenced');
+    }
+    if (
+      existing.identity_id !== input.identityId ||
+      existing.deployment_id !== input.deploymentId
+    ) {
+      refuseRuntimeTarget('allocate-identity-conflict');
+    }
+    if (existing.connection_generation >= Number.MAX_SAFE_INTEGER) {
+      refuseRuntimeTarget('allocate-generation-overflow');
+    }
+    const preserveReattachEpoch =
+      existing.lifecycle_state === 'Online' && existing.physical_epoch !== null;
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Host',
+      ownerModule: 'Hosts',
+      subjectKey,
+      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+      originalKey: `host-allocate:${input.targetId}:${existing.connection_generation + 1}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          connectionGeneration: existing.connection_generation + 1,
+          predecessorFenced: false,
+          ready: false,
+          freshEmpty: false,
+          physicalEpoch: preserveReattachEpoch ? existing.physical_epoch : null,
+          reattachPending: preserveReattachEpoch,
+          observedAt: input.observedAt,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (!existing) {
+    refuseRuntimeTarget(`${input.kind}-target-missing`);
+  }
+
+  if (input.kind === 'fence') {
+    if (existing.lifecycle_state === 'Fenced') return;
+    const edgeId = existing.lifecycle_state === 'Online' ? ('H3' as const) : ('H4' as const);
+    runLifecycleTransition(tx, {
+      object: 'Host',
+      ownerModule: 'Hosts',
+      edgeId,
+      subjectKey,
+      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+      originalKey: `host-fence:${input.targetId}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          predecessorFenced: true,
+          ready: false,
+          freshEmpty: false,
+          physicalEpoch: null,
+          observedAt: input.observedAt,
+          reattachPending: false,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (existing.lifecycle_state === 'Fenced') {
+    refuseRuntimeTarget(`${input.kind}-fenced`);
+  }
+
+  if (input.kind === 'lease-expired') {
+    if (
+      existing.lifecycle_state !== 'Online' ||
+      (input.expectedPhysicalEpoch !== undefined &&
+        existing.physical_epoch !== input.expectedPhysicalEpoch)
+    ) {
+      return;
+    }
+    runLifecycleTransition(tx, {
+      object: 'Host',
+      ownerModule: 'Hosts',
+      edgeId: 'H1',
+      subjectKey,
+      expectedVersion: hostVersionToken('Online', existing.connection_generation),
+      originalKey: `host-lease-expired:${input.targetId}:${existing.connection_generation}:${input.observedAt}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          predecessorFenced: existing.predecessor_fenced === 1,
+          ready: false,
+          freshEmpty: false,
+          physicalEpoch: null,
+          observedAt: input.observedAt,
+          reattachPending: false,
+        },
+      }),
+    });
+    return;
+  }
+
+  if (input.kind === 'close') {
+    if (
+      input.closedGeneration > existing.connection_generation ||
+      (input.authoritativeGeneration !== null &&
+        input.authoritativeGeneration > existing.connection_generation)
+    ) {
+      refuseRuntimeTarget('close-generation-overflow');
+    }
+    if (existing.physical_epoch !== null && input.closedGeneration > 0) {
+      tx.run(
+        `INSERT INTO nanohost_physical_epochs (
+           deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
+         ) VALUES (?, ?, ?, ?)
+         ON CONFLICT(deployment_id, runtime_target_id, physical_epoch)
+         DO UPDATE SET closed_up_to_generation = MAX(closed_up_to_generation, excluded.closed_up_to_generation)`,
+        existing.deployment_id,
+        existing.target_id,
+        existing.physical_epoch,
+        input.closedGeneration
+      );
+    }
+    const closesCurrent = input.closedGeneration === existing.connection_generation;
+    const provesPredecessorFenced =
+      input.authoritativeGeneration === existing.connection_generation ||
+      (closesCurrent && input.authoritativeGeneration === null);
+    if (!closesCurrent && !provesPredecessorFenced) return;
+    if (
+      closesCurrent &&
+      input.authoritativeGeneration === null &&
+      existing.lifecycle_state === 'Online'
+    ) {
+      runLifecycleTransition(tx, {
+        object: 'Host',
+        ownerModule: 'Hosts',
+        edgeId: 'H1',
+        subjectKey,
+        expectedVersion: hostVersionToken('Online', existing.connection_generation),
+        originalKey: `host-close:${input.targetId}:${input.closedGeneration}:${input.observedAt}`,
+        recordOriginalCommit: false,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            predecessorFenced: existing.predecessor_fenced === 1 || provesPredecessorFenced,
+            ready: false,
+            freshEmpty: false,
+            physicalEpoch: null,
+            observedAt: input.observedAt,
+            reattachPending: false,
+          },
+        }),
+      });
+      return;
+    }
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Host',
+      ownerModule: 'Hosts',
+      subjectKey,
+      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+      originalKey: `host-close-fact:${input.targetId}:${input.closedGeneration}:${input.observedAt}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          predecessorFenced: existing.predecessor_fenced === 1 || provesPredecessorFenced,
+          ...(closesCurrent
+            ? {
+                ready: false,
+                freshEmpty: false,
+                physicalEpoch: null,
+                reattachPending: false,
+              }
+            : {}),
+          observedAt: input.observedAt,
+        },
+      }),
+    });
+    return;
+  }
+
+  // input.kind === 'ready'
+  if (
+    existing.identity_id !== input.identityId ||
+    existing.deployment_id !== input.deploymentId ||
+    existing.connection_generation !== input.connectionGeneration
+  ) {
+    refuseRuntimeTarget('ready-generation-mismatch');
+  }
+  if (existing.receipt_store_id !== null && existing.receipt_store_id !== input.receiptStoreId) {
+    refuseRuntimeTarget('ready-receipt-store-mismatch');
+  }
+  if (existing.ready === 1 && existing.physical_epoch !== input.physicalEpoch) {
+    refuseRuntimeTarget('ready-epoch-changed-while-ready');
+  }
+  const sameEpoch = existing.physical_epoch === input.physicalEpoch;
+  if (!isNanoHostReadyObservation(input, sameEpoch)) {
+    refuseRuntimeTarget('ready-observation-invalid');
+  }
+  const sequencePrefix = `host-readiness-seq:${input.targetId}:${input.physicalEpoch}:`;
+  if (input.hostSequence !== undefined) {
+    const last = readTx.get<{ readonly originalKey: string }>(
+      `SELECT original_key AS originalKey
+       FROM lifecycle_original_commits
+       WHERE original_key BETWEEN ? AND ?
+       ORDER BY length(original_key) DESC, original_key DESC
+       LIMIT 1`,
+      `${sequencePrefix}1`,
+      `${sequencePrefix}:`
+    );
+    const watermark = last ? Number(last.originalKey.slice(sequencePrefix.length)) : 0;
+    if (!Number.isSafeInteger(watermark) || input.hostSequence <= watermark) {
+      refuseRuntimeTarget('ready-stale-host-sequence', 'nanohost_stale_host_sequence');
+    }
+  }
+
+  tx.run(
+    `INSERT OR IGNORE INTO nanohost_physical_epochs (
+       deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation
+     ) VALUES (?, ?, ?, 0)`,
+    existing.deployment_id,
+    existing.target_id,
+    input.physicalEpoch
+  );
+
+  const bootIdChangedOnReattach =
+    existing.lifecycle_state === 'Online' &&
+    existing.physical_epoch !== null &&
+    existing.physical_epoch !== input.physicalEpoch;
+
+  const readyPatch = {
+    predecessorFenced: input.predecessorFenced,
+    ready: input.ready,
+    freshEmpty: input.freshEmpty,
+    physicalEpoch: input.physicalEpoch,
+    receiptStoreId: input.receiptStoreId,
+    observedAt: input.observedAt,
+    slotCount: input.slotCount ?? 1,
+    lastFreshReadyAt: input.observedAt,
+    reattachPending: false,
+  };
+  const sequenceCommit =
+    input.hostSequence !== undefined
+      ? {
+          originalKey: `${sequencePrefix}${input.hostSequence}`,
+          requestId: `${input.targetId}:${input.physicalEpoch}:${input.hostSequence}`,
+          recordOriginalCommit: true,
+          committedAt: input.observedAt,
+          intent: () => ({
+            targetId: input.targetId,
+            physicalEpoch: input.physicalEpoch,
+            hostSequence: input.hostSequence,
+            slotCount: input.slotCount ?? 1,
+            liveSandboxes: input.liveSandboxes ?? [],
+            liveMounts: input.liveMounts ?? [],
+          }),
+        }
+      : {
+          originalKey: `host-ready:${input.targetId}:${input.connectionGeneration}:${input.physicalEpoch}:${input.observedAt}`,
+          recordOriginalCommit: false,
+        };
+
+  if (bootIdChangedOnReattach) {
+    runLifecycleTransition(tx, {
+      object: 'Host',
+      ownerModule: 'Hosts',
+      edgeId: 'H1',
+      subjectKey,
+      expectedVersion: hostVersionToken('Online', existing.connection_generation),
+      originalKey: `host-reattach-loss:${input.targetId}:${input.connectionGeneration}:${existing.physical_epoch}:${input.observedAt}`,
+      recordOriginalCommit: false,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          predecessorFenced: existing.predecessor_fenced === 1,
+          ready: false,
+          freshEmpty: false,
+          physicalEpoch: null,
+          observedAt: input.observedAt,
+          reattachPending: false,
+        },
+      }),
+    });
+    runLifecycleTransition(tx, {
+      object: 'Host',
+      ownerModule: 'Hosts',
+      edgeId: 'H2',
+      subjectKey,
+      expectedVersion: hostVersionToken('Unreachable', existing.connection_generation),
+      ...sequenceCommit,
+      decide: () => ({ authorized: true, patch: readyPatch }),
+    });
+    return;
+  }
+
+  if (existing.lifecycle_state === 'Unreachable') {
+    runLifecycleTransition(tx, {
+      object: 'Host',
+      ownerModule: 'Hosts',
+      edgeId: 'H2',
+      subjectKey,
+      expectedVersion: hostVersionToken('Unreachable', existing.connection_generation),
+      ...sequenceCommit,
+      decide: () => ({ authorized: true, patch: readyPatch }),
+    });
+    return;
+  }
+
+  runObjectFactWrite(tx, {
+    kind: 'fact',
+    object: 'Host',
+    ownerModule: 'Hosts',
+    subjectKey,
+    expectedVersion: hostVersionToken('Online', existing.connection_generation),
+    ...sequenceCommit,
+    decide: () => ({ authorized: true, patch: readyPatch }),
+  });
+}
+
 /**
- * Sealed Hosts RuntimeTarget read operations registered in `storage-operations/hosts.ts`.
- *
- * Host lifecycle writes (`hosts.runtime-target.mutate`) attach here in Wave 2 once the shared
- * lifecycle runner exposes the `nanohost`-scoped `Host` subject binding; until then, mutations
- * fail closed without bypassing the runner.
+ * Sealed Hosts RuntimeTarget read and lifecycle-runner write operations registered in
+ * `storage-operations/hosts.ts`.
  */
 export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations('Hosts', {
   get: {
@@ -406,6 +969,65 @@ export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations(
       return row ?? null;
     },
   },
+
+  mutate: {
+    kind: 'write',
+    op: 'hosts.runtime-target.mutate',
+    families: ['nanohost'],
+    lifecycleObjects: ['Host'],
+    effects: hostMutationEffects,
+    validateInput: (payload: unknown): ControlRuntimeTargetInput => {
+      const parsed = ControlRuntimeTargetInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.runtime-target.mutate',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): ControlRuntimeTargetResult =>
+      ControlRuntimeTargetResultSchema.parse(value),
+    answer: {
+      requested: (ctx, input: ControlRuntimeTargetInput) =>
+        input.kind === 'restart'
+          ? (selectTargetInTx(ctx.tx)?.target_id ?? 'restart:none')
+          : input.targetId,
+      key: (result: ControlRuntimeTargetResult, input: ControlRuntimeTargetInput) =>
+        result ? result.targetId : input.kind === 'restart' ? 'restart:none' : null,
+      project: (tx, input: ControlRuntimeTargetInput): ControlRuntimeTargetResult => {
+        const row = selectTargetInTx(tx, input.kind === 'restart' ? undefined : input.targetId);
+        return row ? mapNanoHostRuntimeTargetRow(row) : null;
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: ControlRuntimeTargetInput): void => {
+      try {
+        mutateHostRuntimeTargetInTx(ctx, input);
+      } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
+        if (error instanceof RuntimeTargetRefusal) {
+          throw new StorageOperationRefusalError(
+            error.message === RuntimeTargetRefusal.staleHostSequence
+              ? 'nanohost_stale_host_sequence'
+              : 'runtime_target_refused',
+            { owner: 'Hosts', check: 'runtime-target-refusal', stage: 'execute' }
+          );
+        }
+        if (error instanceof LifecycleGateError) {
+          throw new StorageOperationRefusalError('runtime_target_refused', {
+            owner: 'Hosts',
+            check: 'host-lifecycle-gate',
+            stage: 'execute',
+          });
+        }
+        throw error;
+      }
+    },
+  },
 });
 
 /** Sealed operation tokens for Hosts RuntimeTarget storage. */
@@ -444,20 +1066,22 @@ export async function readNanoHostFencingTargetOffMain(
 }
 
 /**
- * Fails closed until Wave 2 attaches the `Host` subject binding on the exclusive lifecycle runner.
- * Never writes `nanohost_runtime_targets` directly around the lifecycle runner.
+ * Executes one `Host` RuntimeTarget transition or fact update off-Main through the exclusive
+ * lifecycle runner (`hosts.runtime-target.mutate`).
  */
 export async function mutateNanoHostRuntimeTargetOffMain(
-  _dataRoot: string,
+  dataRoot: string,
   input: ControlRuntimeTargetInput,
-  _options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
 ): Promise<ControlRuntimeTargetResult> {
-  ControlRuntimeTargetInputSchema.parse(input);
-  throw new OperationError(
-    'host_lifecycle_binding_pending',
-    'Host lifecycle runner binding is pending.',
-    503
+  const parsed = ControlRuntimeTargetInputSchema.parse(input);
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    nanohostTarget(dataRoot),
+    hostsRuntimeTargetStorageOps.mutate,
+    parsed,
+    options
   );
+  return value;
 }
 
 /**

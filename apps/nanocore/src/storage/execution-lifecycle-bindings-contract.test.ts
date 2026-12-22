@@ -1,0 +1,745 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  prepareWorkerStorageContributor,
+  type WorkerStorageLayout,
+} from '../runtime/worker-storage-binding-records.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  defineOwnerStorageOperations,
+  executeRegisteredStorageWrite,
+  type StorageAuthorityDecision,
+} from './core-write-operation-table.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
+import {
+  getWorkerBackendSessionByPackageOffMain,
+  listWorkerBackendSessionsOffMain,
+  listWorkspaceTurnBackendSessionsOffMain,
+  mutateWorkerBackendSessionOffMain,
+  readWorkerBackendSessionOffMain,
+} from './worker-backend-session-storage-ops.js';
+import {
+  listWorkerStorageBindingsOffMain,
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingForSandboxOffMain,
+  readWorkerStorageBindingOffMain,
+  wipeDeletedWorkspaceVolumesOffMain,
+} from './worker-storage-binding-storage-ops.js';
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  await shutdownAllCoreStorageClients();
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createNanoHostFixture(): { readonly dataRoot: string; readonly nhPath: string } {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-exec-bindings-'));
+  roots.push(dataRoot);
+
+  const corePath = coreDbPath(dataRoot);
+  mkdirSync(dirname(corePath), { recursive: true });
+  const core = new Database(corePath);
+  core.pragma('journal_mode = WAL');
+  core.exec(
+    readFileSync(
+      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
+      'utf8'
+    )
+  );
+  core.close();
+
+  const nhPath = serverStoragePath(dataRoot, 'nanohost');
+  mkdirSync(dirname(nhPath), { recursive: true });
+  const nh = new Database(nhPath);
+  nh.pragma('journal_mode = WAL');
+  nh.exec(
+    readFileSync(
+      fileURLToPath(
+        new URL('../../drizzle/extensions/nanohost/0000_baseline.sql', import.meta.url)
+      ),
+      'utf8'
+    )
+  );
+  nh.close();
+
+  return { dataRoot, nhPath };
+}
+
+describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & backend sessions', () => {
+  it('enforces Volume lifecycle transitions (V1-V8), coupled Sandbox(Allocating), and terminal immutability off-Main', async () => {
+    const { dataRoot, nhPath } = createNanoHostFixture();
+    const epoch = allocateEntityId('hepoch');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_vol',
+      identityId: 'nh_vol',
+      deploymentId: 'dep_vol',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_vol',
+      identityId: 'nh_vol',
+      deploymentId: 'dep_vol',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: 'a'.repeat(64),
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+
+    const workspaceId = allocateEntityId('ws');
+    const threadId = allocateEntityId('th');
+    const userId = allocateEntityId('usr');
+    const sandboxId = allocateEntityId('sbxi');
+    const layout: WorkerStorageLayout = {
+      family: 'openkit-base',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'x86_64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    };
+
+    const ref1 = 'vol_test_1';
+    const c1 = prepareWorkerStorageContributor(
+      { storageRef: ref1, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      '2026-12-22T01:01:00.000Z',
+      1
+    );
+    const attached = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      storageRef: ref1,
+      expectedRevision: 1,
+      deploymentId: 'dep_vol',
+      runtimeTargetId: 'nh_vol',
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId,
+      purpose: 'work',
+      launchId: 'launch_vol_1',
+      sandboxBindingRef: 'sbx_bind_1',
+      authorizedContributorRefs: [c1.contributorRef],
+      sandboxAllocation: {
+        sandboxRuntimeId: sandboxId,
+        sandboxBindingRef: 'sbx_bind_1',
+        sandboxIntegrationBindingRef: 'sbx_int_1',
+        sandboxCompatibilityKey: 'compat_vol_1',
+        originPhysicalEpoch: epoch,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        createRequestId: 'req_create_vol_1',
+        allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+        maxActiveTurns: 1,
+      },
+      now: '2026-12-22T01:01:00.000Z',
+    });
+    expect(attached.state).toBe('attached');
+    expect(attached.revision).toBe(2);
+    expect(attached.attachmentGeneration).toBe(1);
+    expect(
+      (await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_1'))?.storageRef
+    ).toBe(ref1);
+    expect(
+      (await listWorkerStorageBindingsOffMain(dataRoot, workspaceId)).map((b) => b.storageRef)
+    ).toEqual([ref1]);
+
+    // Verify coupled Sandbox(Allocating) was created atomically in the same transaction.
+    const nh = new Database(nhPath, { readonly: true });
+    try {
+      const sbx = nh
+        .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+        .get(sandboxId) as { lifecycle_state: string } | undefined;
+      expect(sbx?.lifecycle_state).toBe('allocating');
+    } finally {
+      nh.close();
+    }
+
+    // Activate (fact write on Attached) initializes targets under exact create Epoch.
+    const activated = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'activate',
+      storageRef: ref1,
+      expectedRevision: 2,
+      attachmentGeneration: 1,
+      sandboxBindingRef: 'sbx_bind_1',
+      createOriginPhysicalEpoch: epoch,
+      targets: attached.targets.map((t) => ({ ...t, initialized: true })),
+      now: '2026-12-22T01:02:00.000Z',
+    });
+    expect(activated.revision).toBe(3);
+    expect(activated.targets.every((t) => t.initialized)).toBe(true);
+
+    // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready).
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'release',
+        storageRef: ref1,
+        expectedRevision: 3,
+        attachmentGeneration: 1,
+        cleanupProved: false,
+        sandboxBindingRef: 'sbx_bind_1',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+
+    const released = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'release',
+      storageRef: ref1,
+      expectedRevision: 3,
+      attachmentGeneration: 1,
+      cleanupProved: true,
+      sandboxBindingRef: 'sbx_bind_1',
+      createOriginPhysicalEpoch: epoch,
+      now: '2026-12-22T01:03:00.000Z',
+    });
+    expect(released.state).toBe('idle');
+    expect(released.revision).toBe(4);
+    expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_1')).toBeNull();
+
+    // V5 (Ready -> Deleting) and V7 (Deleting -> Deleted), then terminal immutability.
+    const deleting = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-pending',
+      storageRef: ref1,
+      expectedRevision: 4,
+      now: '2026-12-22T01:04:00.000Z',
+    });
+    expect(deleting.state).toBe('purge-pending');
+    expect(deleting.revision).toBe(5);
+
+    const deleted = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-settle',
+      storageRef: ref1,
+      expectedRevision: 5,
+      outcome: 'purged',
+      now: '2026-12-22T01:05:00.000Z',
+    });
+    expect(deleted.state).toBe('purged');
+    expect(deleted.revision).toBe(6);
+
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-pending',
+        storageRef: ref1,
+        expectedRevision: 6,
+      })
+    ).rejects.toMatchObject({ code: 'purge_blocked' });
+
+    // V5 -> V8 (Deleting -> Lost) is terminal and immutable.
+    const ref2 = 'vol_test_2';
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create',
+      storageRef: ref2,
+      deploymentId: 'dep_vol',
+      runtimeTargetId: 'nh_vol',
+      workspaceId,
+      layout,
+      now: '2026-12-22T01:06:00.000Z',
+    });
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-pending',
+      storageRef: ref2,
+      expectedRevision: 1,
+      now: '2026-12-22T01:06:05.000Z',
+    });
+    const lost = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-settle',
+      storageRef: ref2,
+      expectedRevision: 2,
+      outcome: 'unknown',
+      now: '2026-12-22T01:06:10.000Z',
+    });
+    expect(lost.state).toBe('unknown');
+    expect(lost.deleteLossReason).toBe('unresolved_cleanup');
+    await expect(
+      mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'purge-settle',
+        storageRef: ref2,
+        expectedRevision: 3,
+        outcome: 'purged',
+      })
+    ).rejects.toMatchObject({ code: 'revision_conflict' });
+
+    // V6 hostless direct delete via wipeDeletedWorkspaceVolumesOffMain.
+    const ref3 = 'vol_test_3';
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create',
+      storageRef: ref3,
+      deploymentId: 'dep_vol',
+      runtimeTargetId: 'nh_vol',
+      workspaceId,
+      layout,
+      now: '2026-12-22T01:07:00.000Z',
+    });
+    const wiped = await wipeDeletedWorkspaceVolumesOffMain(dataRoot, {
+      workspaceId,
+      now: '2026-12-22T01:07:05.000Z',
+    });
+    expect(wiped).toBe(1);
+    expect((await readWorkerStorageBindingOffMain(dataRoot, ref3))?.state).toBe('purged');
+  });
+
+  it('enforces Sandbox derived Ready/InUse transitions (S1, S4, S5, S6, S12) jointly with SandboxParticipant (J1, J2)', async () => {
+    const { dataRoot, nhPath } = createNanoHostFixture();
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_sbx',
+      identityId: 'nh_sbx',
+      deploymentId: 'dep_sbx',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+
+    const workspaceId = allocateEntityId('ws');
+    const sandboxId = allocateEntityId('sbxi');
+    const participantId = 'part_1';
+    const participantKey = {
+      workspaceId,
+      dbGeneration: 1,
+      sandboxId,
+      sandboxIncarnation: sandboxId,
+      participantId,
+    };
+
+    const sbxOps = defineOwnerStorageOperations('Execution', {
+      createAndOpen: {
+        kind: 'write',
+        op: 'test.sandbox.create-open',
+        families: ['nanohost'],
+        lifecycleObjects: ['Sandbox'],
+        effects: () => [
+          { object: 'Sandbox', subjectKey: { sandboxRuntimeId: sandboxId }, endsIn: ['Ready'] },
+        ],
+        validateInput: (p: unknown) => p as Record<string, never>,
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as { readonly id: string; readonly rev: number },
+        answer: {
+          requested: () => sandboxId,
+          key: (r: { readonly id: string }) => r.id,
+          project: (tx) =>
+            tx.get<{ readonly id: string; readonly rev: number }>(
+              `SELECT sandbox_runtime_id AS id, membership_revision AS rev FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`,
+              sandboxId
+            )!,
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx): void => {
+          runObjectFactWrite(ctx.tx, {
+            kind: 'create',
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            initialState: 'Allocating',
+            originalKey: `sbx-create:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              data: {
+                runtimeTargetId: 'nh_sbx',
+                originPhysicalEpoch: allocateEntityId('hepoch'),
+                sandboxBindingRef: 'bind_1',
+                sandboxIntegrationBindingRef: 'int_bind_1',
+                sandboxCompatibilityKey: 'compat_1',
+                imageDigest: `sha256:${'c'.repeat(64)}`,
+                environmentClass: 'default',
+                maxOpenSessions: 2,
+                maxHarnesses: 2,
+                maxActiveTurns: 1,
+                createdAt: '2026-12-22T01:01:00.000Z',
+                updatedAt: '2026-12-22T01:01:00.000Z',
+              },
+            }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S1',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 0,
+            originalKey: `sbx-s1:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:01:05.000Z' } }),
+          });
+        },
+      },
+      occupy: {
+        kind: 'write',
+        op: 'test.sandbox.occupy',
+        families: ['nanohost'],
+        lifecycleObjects: ['Sandbox', 'SandboxParticipant'],
+        effects: (_ctx, p: { readonly omitParticipant?: boolean }) => [
+          {
+            object: 'Sandbox',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            endsIn: ['InUse'],
+            expectedVersion: 1,
+          },
+          ...(p.omitParticipant
+            ? []
+            : [
+                {
+                  object: 'SandboxParticipant' as const,
+                  subjectKey: participantKey,
+                  endsIn: ['Claimed' as const],
+                },
+              ]),
+        ],
+        validateInput: (p: unknown) => p as { readonly omitParticipant?: boolean },
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as { readonly id: string; readonly rev: number },
+        answer: {
+          requested: () => sandboxId,
+          key: (r: { readonly id: string }) => r.id,
+          project: (tx) =>
+            tx.get<{ readonly id: string; readonly rev: number }>(
+              `SELECT sandbox_runtime_id AS id, membership_revision AS rev FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`,
+              sandboxId
+            )!,
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx, p): void => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S4',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 1,
+            originalKey: `sbx-s4:${sandboxId}:1`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:02:00.000Z' } }),
+          });
+          if (!p.omitParticipant) {
+            runObjectFactWrite(ctx.tx, {
+              kind: 'create',
+              object: 'SandboxParticipant',
+              ownerModule: 'Execution',
+              subjectKey: participantKey,
+              initialState: 'Claimed',
+              originalKey: `part-create:${participantId}`,
+              recordOriginalCommit: false,
+              decide: () => ({
+                authorized: true,
+                data: {
+                  agentId: 'agent_1',
+                  threadId: allocateEntityId('th'),
+                  turnId: allocateEntityId('tu'),
+                  runOccurrenceId: 'att_1',
+                  turnOccupied: true,
+                  principalId: allocateEntityId('usr'),
+                  role: 'worker',
+                  sharingGroup: 'default',
+                  exposureDigest: 'd'.repeat(64),
+                  exposureVersion: '1',
+                  physicalGroupId: 'grp_1',
+                  originalLaunchRef: 'launch_1',
+                  launchSpecDigest: 'e'.repeat(64),
+                  originalPlacementRef: 'worker_backend_sessions:att_1',
+                  attemptId: 'att_1',
+                  harnessHandleId: 'hnd_1',
+                  harnessInstanceId: 'hinst_1',
+                  harnessSequence: 1,
+                },
+              }),
+            });
+          }
+        },
+      },
+      releaseAndStop: {
+        kind: 'write',
+        op: 'test.sandbox.release-stop',
+        families: ['nanohost'],
+        lifecycleObjects: ['Sandbox', 'SandboxParticipant'],
+        effects: () => [
+          {
+            object: 'Sandbox',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            endsIn: ['Stopped'],
+            expectedVersion: 2,
+          },
+          {
+            object: 'SandboxParticipant',
+            subjectKey: participantKey,
+            endsIn: ['Disposed'],
+            expectedVersion: 1,
+          },
+        ],
+        validateInput: (p: unknown) => p as Record<string, never>,
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as { readonly id: string; readonly state: string },
+        answer: {
+          requested: () => sandboxId,
+          key: (r: { readonly id: string }) => r.id,
+          project: (tx) =>
+            tx.get<{ readonly id: string; readonly state: string }>(
+              `SELECT sandbox_runtime_id AS id, lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`,
+              sandboxId
+            )!,
+        },
+        receipt: { mode: 'none' },
+        handler: (ctx): void => {
+          // J1: Claimed -> Closing, S5: InUse -> Ready, J2: Closing -> Disposed, S6: Ready -> Stopping, S12: Stopping -> Stopped.
+          runLifecycleTransition(ctx.tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J1',
+            subjectKey: participantKey,
+            expectedVersion: 1,
+            originalKey: `part-j1:${participantId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { harnessSequence: 2 } }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S5',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 2,
+            originalKey: `sbx-s5:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:03:00.000Z' } }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J2',
+            subjectKey: participantKey,
+            expectedVersion: 2,
+            originalKey: `part-j2:${participantId}`,
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              patch: { turnOccupied: false, harnessSequence: 3 },
+            }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S6',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 3,
+            originalKey: `sbx-s6:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:03:01.000Z' } }),
+          });
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S12',
+            subjectKey: { sandboxRuntimeId: sandboxId },
+            expectedVersion: 4,
+            originalKey: `sbx-s12:${sandboxId}`,
+            recordOriginalCommit: false,
+            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:03:02.000Z' } }),
+          });
+        },
+      },
+    });
+
+    const registry = createStorageOperationRegistry([sbxOps]);
+    const db = new Database(nhPath);
+    try {
+      const opened = executeRegisteredStorageWrite<{ id: string; rev: number }>(
+        registry,
+        db,
+        'nanohost',
+        'nanohost',
+        undefined,
+        'test.sandbox.create-open',
+        {}
+      ).value;
+      expect(opened).toEqual({ id: sandboxId, rev: 1 });
+
+      // End-of-transaction effect check rolls back S4 if no occupied participant is actually written!
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.sandbox.occupy',
+          { omitParticipant: true }
+        )
+      ).toThrow();
+      expect(
+        (
+          db
+            .prepare(
+              'SELECT membership_revision AS rev FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+            )
+            .get(sandboxId) as { rev: number }
+        ).rev
+      ).toBe(1);
+
+      // Co-resident S4 + occupied SandboxParticipant commits and satisfies derived InUse!
+      const occupied = executeRegisteredStorageWrite<{ id: string; rev: number }>(
+        registry,
+        db,
+        'nanohost',
+        'nanohost',
+        undefined,
+        'test.sandbox.occupy',
+        {}
+      ).value;
+      expect(occupied).toEqual({ id: sandboxId, rev: 2 });
+
+      // Co-resident J1 + S5 + J2 + S6 + S12 releases participant and stops Sandbox cleanly.
+      const stopped = executeRegisteredStorageWrite<{ id: string; state: string }>(
+        registry,
+        db,
+        'nanohost',
+        'nanohost',
+        undefined,
+        'test.sandbox.release-stop',
+        {}
+      ).value;
+      expect(stopped).toEqual({ id: sandboxId, state: 'stopped' });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reads and mutates worker_backend_sessions off-Main for Execution and N1 context handoffs', async () => {
+    const { dataRoot } = createNanoHostFixture();
+    const epoch = allocateEntityId('hepoch');
+    const receiptStore = 'f'.repeat(64);
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_bs',
+      identityId: 'nh_bs',
+      deploymentId: 'dep_bs',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_bs',
+      identityId: 'nh_bs',
+      deploymentId: 'dep_bs',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch,
+      receiptStoreId: receiptStore,
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+
+    const workspaceId = allocateEntityId('ws');
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+    const sandboxId = allocateEntityId('sbxi');
+    const attemptId = 'att_bs_1';
+    const pkgId = 'aep_bs_1';
+
+    expect(await readWorkerBackendSessionOffMain(dataRoot, attemptId)).toBeNull();
+    expect(await listWorkspaceTurnBackendSessionsOffMain(dataRoot, workspaceId, [turnId])).toEqual(
+      []
+    );
+
+    const mat = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'materializing',
+      attemptId,
+      identity: {
+        launchId: 'launch_bs_1',
+        backendKind: 'openshell',
+        backendSessionId: sandboxId,
+        deploymentId: 'dep_bs',
+        packageSnapshotId: pkgId,
+        runtimeTargetId: 'nh_bs',
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${pkgId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: 'ghcr.io/openkit/worker:v2' },
+      lineage: { workspaceId, threadId, turnId },
+      sandboxBindingRef: 'bind_bs_1',
+      originalReservation: {
+        dbGeneration: 1,
+        sandboxId,
+        incarnationId: sandboxId,
+        attachment: { kind: 'compute-only' },
+      },
+      observedAt: '2026-12-22T01:01:00.000Z',
+    });
+    expect(mat.state).toBe('materializing');
+    expect(mat.workspaceHandoffState).toBe('pending');
+    expect(mat.originalPlacement?.hostStoreId).toBe(receiptStore);
+
+    // Off-Main reads return the exact row by attempt, by package, and by (workspaceId, turnIds).
+    expect((await readWorkerBackendSessionOffMain(dataRoot, attemptId))?.attemptId).toBe(attemptId);
+    expect((await getWorkerBackendSessionByPackageOffMain(dataRoot, pkgId))?.attemptId).toBe(
+      attemptId
+    );
+    expect(
+      (await listWorkspaceTurnBackendSessionsOffMain(dataRoot, workspaceId, [turnId])).map(
+        (s) => s.attemptId
+      )
+    ).toEqual([attemptId]);
+    expect((await listWorkerBackendSessionsOffMain(dataRoot)).map((s) => s.attemptId)).toEqual([
+      attemptId,
+    ]);
+
+    // Launching before handoff completion is refused fail-closed.
+    await expect(
+      mutateWorkerBackendSessionOffMain(dataRoot, { kind: 'launching', attemptId })
+    ).rejects.toMatchObject({ code: 'backend_session_refused', status: 409 });
+
+    // Transition -> handoff -> launching -> cleanup-pending -> physical-cleaned -> retire-orphan.
+    const materialized = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'transition',
+      attemptId,
+      fromState: 'materializing',
+      toState: 'materialized',
+    });
+    expect(materialized.state).toBe('materialized');
+
+    const handedOff = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'handoff',
+      attemptId,
+    });
+    expect(handedOff.workspaceHandoffState).toBe('complete');
+
+    const launching = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'launching',
+      attemptId,
+    });
+    expect(launching.state).toBe('launching');
+
+    await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'transition',
+      attemptId,
+      fromState: 'launching',
+      toState: 'cleanup-pending',
+    });
+    const physCleaned = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'transition',
+      attemptId,
+      fromState: 'cleanup-pending',
+      toState: 'physical-cleaned',
+      observedAt: '2026-12-22T01:05:00.000Z',
+    });
+    expect(physCleaned.physicalCleanedAt).toBe('2026-12-22T01:05:00.000Z');
+
+    const cleaned = await mutateWorkerBackendSessionOffMain(dataRoot, {
+      kind: 'retire-orphan',
+      attemptId,
+      observedAt: '2026-12-22T01:06:00.000Z',
+    });
+    expect(cleaned.state).toBe('cleaned');
+  });
+});

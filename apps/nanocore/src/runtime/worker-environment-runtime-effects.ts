@@ -25,12 +25,23 @@ import {
   type NanoHostSessionDispatch,
 } from './nanohost-session-dispatch.js';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
-import {
-  projectWorkerReleaseIdentity,
-  requireMatchingWorkerReleaseIdentity,
-} from './worker-release-identity.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
+
+/** Projects descriptive image release metadata without enforcing exact git-commit coupling (RG-B7). */
+function projectWorkerReleaseIdentity(value: unknown): PresentReleaseIdentity | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.sourceCommit !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(record.sourceCommit) ||
+    (record.releaseTag !== null &&
+      (typeof record.releaseTag !== 'string' || record.releaseTag.length > 4000))
+  ) {
+    return null;
+  }
+  return { sourceCommit: record.sourceCommit, releaseTag: record.releaseTag };
+}
 
 type HostStorageRunRequest = Parameters<
   NonNullable<NanoHostSessionDispatch['objectExchange']>['runStorageObject']
@@ -128,13 +139,12 @@ export interface WorkerEnvironmentRuntimeEffects {
 /** Creates the narrow environment-operation adapter over the existing NanoHost dispatcher. */
 export function createWorkerEnvironmentRuntimeEffects(
   dispatch: NanoHostSessionDispatch,
-  releaseIdentity?: ReleaseBuildIdentity
+  _releaseIdentity?: ReleaseBuildIdentity
 ): BoundWorkerEnvironmentEffects {
   const effects: BoundWorkerEnvironmentEffects = {
     async prepareImage(input) {
       const assertImage = deliveryAuthority(input.authorize);
       await assertImage();
-      requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const image = input.image;
       const preparationId = workerEnvironmentPreparationIdentity(input.candidate, image);
       const objectExchange = dispatch.objectExchange;
@@ -222,7 +232,6 @@ export function createWorkerEnvironmentRuntimeEffects(
         if (inspection.imageDigest !== imageDigest) {
           throw new Error('NanoHost image inspection returned a different digest.');
         }
-        requireMatchingWorkerReleaseIdentity(releaseIdentity, inspection.releaseIdentity);
         return inspection;
       } catch (error) {
         if (
@@ -247,7 +256,6 @@ export function createWorkerEnvironmentRuntimeEffects(
 
     async inspectImage(input) {
       await deliveryAuthority(input.authorize)();
-      requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const imageDigest = requiredDigest(input.imageDigest, 'image');
       if (!dispatch.objectExchange) {
         throw new NanoHostEffectNotEnqueuedError(
@@ -265,7 +273,6 @@ export function createWorkerEnvironmentRuntimeEffects(
       );
       if (inspection.imageDigest !== imageDigest)
         throw new Error('NanoHost image inspection returned a different digest.');
-      requireMatchingWorkerReleaseIdentity(releaseIdentity, inspection.releaseIdentity);
       return inspection;
     },
 

@@ -11,7 +11,6 @@ import {
   WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE,
 } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import type { FsStore } from '../lib/store.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import {
   requireWorkspaceRepositoryLocator,
@@ -35,9 +34,12 @@ const REMOTE_GIT_WORKER_ROOT = '/workspace/openkit';
  * @returns Worker launch roots for the accepted Turn.
  * @throws TurnStartValidationError when the selected source is unavailable or unsafe.
  */
+/** Data root string or store-like provider used to locate configured Workspace roots. */
+export type WorkspaceRootStoreRef = string | { readonly getDataRoot: () => string | null };
+
 export function materializeWorkspaceRootsForTurn(
   snapshot: RuntimeConfigSnapshot,
-  store: FsStore,
+  store: WorkspaceRootStoreRef,
   workspaceId: string,
   selectedManifest: AgentManifest
 ): MaterializedWorkspaceRoot[] {
@@ -122,10 +124,10 @@ export function materializeWorkspaceRootsForTurn(
 /** Resolves bounded host-local roots owned by Workspace configuration. */
 function materializeConfiguredWorkspaceRoots(
   snapshot: RuntimeConfigSnapshot,
-  store: FsStore,
+  store: WorkspaceRootStoreRef,
   workspaceId: string
 ): MaterializedWorkspaceRoot[] {
-  const dataRoot = store.getDataRoot();
+  const dataRoot = typeof store === 'string' ? store : store.getDataRoot();
   const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId);
   if (!dataRoot || !workspaceConfig) {
     return [];

@@ -9,10 +9,20 @@ import type {
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
-import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { PreparedHarnessLoginSelection } from './harness-login-selection.js';
 import type { ExecutableThreadSessionPlan } from './native-resume-selection.js';
+
+/** Minimal structural store reference accepted by TurnExecutor methods during migration. */
+export interface RuntimeStoreRef {
+  readonly getDataRoot?: () => string | null;
+}
+
+/** Optional client-command attribution metadata carried on terminal turn commands. */
+export interface TurnCommandPublicationMeta {
+  readonly receipt?: unknown;
+  readonly audit?: unknown;
+}
 
 type Agent = z.infer<typeof AgentSchema>;
 
@@ -142,14 +152,18 @@ export interface TurnExecutor {
   readonly usesSandboxTurnAdmission?: boolean;
   /** Reads actual support/pin and live ownership without preparing an operation or reserving a slot. */
   readSteerAvailability?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     target: TaskSteerRunTarget
   ): TaskSteerAvailability | Promise<TaskSteerAvailability>;
   /** Uses the existing private slot for qualified native same-Turn input; absence is unsupported. */
-  steerTurn?(store: FsStore, target: TaskSteerTarget, control: TaskSteerControl): Promise<void>;
+  steerTurn?(
+    store: RuntimeStoreRef,
+    target: TaskSteerTarget,
+    control: TaskSteerControl
+  ): Promise<void>;
   /** Existing Vault operations are the sole caller of reference-only binding lifecycle effects. */
   credentialBindingOperation?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     input: {
       readonly action: 'deliver' | 'replace' | 'revoke';
       /** Original request identity/current Core evaluation, never a permission grant. */
@@ -202,13 +216,13 @@ export interface TurnExecutor {
 
   /** Previews exact AgentSession reuse or replacement without Store or backend effects. */
   prepareLaunchForTurn?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     input: PrepareLaunchForTurnInput
   ): Promise<PreparedLaunchForTurn>;
 
   /** Revalidates a prepared AgentSession decision after lease acquisition and commits replacement. */
   commitPreparedLaunchForTurn?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     input: CommitPreparedLaunchForTurnInput
   ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined>;
 
@@ -216,7 +230,7 @@ export interface TurnExecutor {
    * Starts executing one turn.
    */
   startTurn(
-    store: FsStore,
+    store: RuntimeStoreRef,
     turnId: string,
     input: string,
     context?: TurnStartRuntimeContext
@@ -225,11 +239,15 @@ export interface TurnExecutor {
   /**
    * Interrupts one active turn.
    */
-  interruptTurn(store: FsStore, turnId: string, context?: TurnCommandRuntimeContext): Promise<void>;
+  interruptTurn(
+    store: RuntimeStoreRef,
+    turnId: string,
+    context?: TurnCommandRuntimeContext
+  ): Promise<void>;
 
   /** Stops and closes credential-exposed resident bindings through their current runtime owners. */
   revokeCredentialBindings?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     launchIds: readonly string[],
     scope?: 'grant',
     withdrawal?: RuntimeCredentialWithdrawal
@@ -239,7 +257,7 @@ export interface TurnExecutor {
    * Sends one approval decision back to the active agent runtime.
    */
   respondApproval?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     approvalRequestId: string,
     decision: ApprovalDecision,
     context: HumanResponseCommandRuntimeContext
@@ -249,7 +267,7 @@ export interface TurnExecutor {
    * Sends one user-input answer back to the active agent runtime.
    */
   respondUserInput?(
-    store: FsStore,
+    store: RuntimeStoreRef,
     turnId: string,
     answers: z.infer<typeof UserInputResponseItemSchema>['answers'],
     context: HumanResponseCommandRuntimeContext
@@ -371,7 +389,7 @@ export interface TurnStartRuntimeContext {
  */
 export interface TurnCommandRuntimeContext {
   /** Original client command receipt and local Audit for the first native publication. */
-  command?: TerminalTurnPublication['command'];
+  command?: TurnCommandPublicationMeta;
   /** Request id for the client command that caused the emitted events. */
   requestId: string | null;
   /** Private Core stop cause; public interruption commands cannot set this field. */

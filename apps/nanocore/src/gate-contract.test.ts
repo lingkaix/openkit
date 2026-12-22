@@ -3141,10 +3141,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       { owner: 'History', object: 'Task' },
       { owner: 'History', object: 'Agent' },
       { owner: 'Workspace', object: 'Workspace' },
-      { owner: 'Hosts', object: 'Host' },
-      { owner: 'Execution', object: 'Sandbox' },
-      { owner: 'Execution', object: 'SandboxParticipant' },
-      { owner: 'Execution', object: 'Volume' },
     ] as const;
     for (const { owner, object } of unboundByOwner) {
       expect(() =>
@@ -3164,6 +3160,32 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
           },
         })
       ).toThrow(/enforceable subject binding/i);
+    }
+    // Bound nanohost objects must still refuse registration when effects are omitted.
+    const boundNanoHostByOwner = [
+      { owner: 'Hosts', object: 'Host' },
+      { owner: 'Execution', object: 'Sandbox' },
+      { owner: 'Execution', object: 'SandboxParticipant' },
+      { owner: 'Execution', object: 'Volume' },
+    ] as const;
+    for (const { owner, object } of boundNanoHostByOwner) {
+      expect(() =>
+        defineOwnerStorageOperations(owner, {
+          missingEffects: {
+            kind: 'write',
+            op: `probe.missing-effects.${object.toLowerCase()}`,
+            families: ['nanohost'],
+            lifecycleObjects: [object],
+            validateInput: (payload) => payload as { readonly key: string },
+            bindSubject: (payload) => payload.key,
+            authorize: () => ({ allowed: true, grant: 'ok' }),
+            validateOutput: (value) => value as string,
+            answer: ANSWERS_NO_RECORD,
+            receipt: { mode: 'none' },
+            handler: () => 'ok',
+          },
+        })
+      ).toThrow(/effects must be a synchronous function/i);
     }
 
     // Registration also refuses declaring a lifecycle object owned by a different module.

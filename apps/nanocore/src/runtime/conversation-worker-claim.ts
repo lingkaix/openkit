@@ -1,11 +1,20 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Turn } from '@openkit/protocol';
-import type { FsStore } from '../lib/store.js';
-import { listSchedulerAdmissionEntriesForTurn } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
+import {
+  cancelSchedulerAdmissionOffMain,
+  listSchedulerAdmissionsForTurnOffMain,
+} from '../storage/scheduler-storage-ops.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempts.js';
 import { TurnStartValidationError } from './orchestrator.js';
-import { admitCoreScheduler } from './scheduler-admission-operations.js';
+import { getTurnMetadata, workspaceHistory } from './work-history.js';
+
+/** Minimal structural Turn reader accepted by unmigrated route callers during migration. */
+export interface ConversationClaimStoreLike {
+  getTurnById(turnId: string): Omit<Turn, 'items'>;
+  getTurnLineage?(turn: Omit<Turn, 'items'>): { readonly launchId?: string | null } | null;
+}
 
 /**
  * Projects the selected-Worker conversation status Item from the durable Turn outcome.
@@ -54,19 +63,25 @@ export function conversationWorkerTurnPresentation(
 /** Cancels only the original queued admission if it races an explicit interruption of its unbound claim. */
 export async function reconcileInterruptedConversationWorkerClaim(
   coreDb: CoreDb,
-  store: FsStore,
+  store: ConversationClaimStoreLike | null,
   turnId: string,
-  requestId: string
+  requestId: string,
+  workspaceId?: string
 ): Promise<void> {
-  const turn = store.getTurnById(turnId);
+  const turn = workspaceId
+    ? await getTurnMetadata(workspaceHistory(coreDb.dataRoot, workspaceId, CORE_CALLER), turnId)
+    : store
+      ? store.getTurnById(turnId)
+      : null;
   if (
+    !turn ||
     turn.owner.kind !== 'workspace' ||
     turn.status !== 'interrupted' ||
     turn.error?.code !== 'turn_cancelled' ||
-    (store.getTurnLineage(turn)?.launchId ?? null)
+    (store?.getTurnLineage?.(turn)?.launchId ?? null)
   )
     return;
-  const entries = listSchedulerAdmissionEntriesForTurn(coreDb, {
+  const entries = await listSchedulerAdmissionsForTurnOffMain(coreDb.dataRoot, {
     workspaceId: turn.owner.workspaceId,
     threadId: turn.threadId,
     turnId: turn.id,
@@ -95,8 +110,7 @@ export async function reconcileInterruptedConversationWorkerClaim(
         'Worker admission raced interruption. Retry this interruption request to reconcile it.',
         409
       );
-    await admitCoreScheduler(coreDb, {
-      mode: 'cancel',
+    await cancelSchedulerAdmissionOffMain(coreDb.dataRoot, {
       queueEntryId: entry.queueEntryId,
       workspaceId: turn.owner.workspaceId,
     });

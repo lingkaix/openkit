@@ -7,6 +7,21 @@ import {
 import type { RunnerWritePermit, SqlPrimitive, StorageReadTx } from './control-store.js';
 import type { StorageScope } from './core-write-operation-table.js';
 import type {
+  SandboxCreateData,
+  SandboxFactPatch,
+  SandboxParticipantCreateData,
+  SandboxParticipantFactPatch,
+  SandboxParticipantSubjectKey,
+  SandboxParticipantTransitionPatch,
+  SandboxTransitionPatch,
+  StoredSandboxParticipantRow,
+  StoredSandboxRow,
+  StoredVolumeRow,
+  VolumeCreateData,
+  VolumeFactPatch,
+  VolumeTransitionPatch,
+} from './lifecycle-bindings-execution.js';
+import type {
   GateCreateData,
   GateFactPatch,
   GateTransitionPatch,
@@ -20,6 +35,12 @@ import type {
   TurnFactPatch,
   TurnTransitionPatch,
 } from './lifecycle-bindings-history.js';
+import type {
+  HostCreateData,
+  HostFactPatch,
+  HostTransitionPatch,
+  StoredHostRow,
+} from './lifecycle-bindings-hosts.js';
 
 /** Stateful lifecycle objects with a storage binding. A new binding adds its object to each map below. */
 export type BoundLifecycleObject = keyof LifecycleStoredRowMap;
@@ -29,36 +50,60 @@ export interface LifecycleStoredRowMap {
   readonly Gate: StoredGateRow;
   readonly Turn: StoredTurnRow;
   readonly Item: StoredItemRow;
+  readonly Host: StoredHostRow;
+  readonly Volume: StoredVolumeRow;
+  readonly Sandbox: StoredSandboxRow;
+  readonly SandboxParticipant: StoredSandboxParticipantRow;
 }
 
 export interface LifecycleSubjectKeyMap {
   readonly Gate: { readonly requestId: string };
   readonly Turn: { readonly id: string };
   readonly Item: { readonly id: string };
+  readonly Host: { readonly targetId: string };
+  readonly Volume: { readonly storageRef: string };
+  readonly Sandbox: { readonly sandboxRuntimeId: string };
+  readonly SandboxParticipant: SandboxParticipantSubjectKey;
 }
 
 export interface LifecycleExpectedVersionMap {
   readonly Gate: string;
   readonly Turn: number;
   readonly Item: number;
+  readonly Host: string;
+  readonly Volume: number;
+  readonly Sandbox: number;
+  readonly SandboxParticipant: number;
 }
 
 export interface LifecycleCreateDataMap {
   readonly Gate: GateCreateData;
   readonly Turn: TurnCreateData;
   readonly Item: ItemCreateData;
+  readonly Host: HostCreateData;
+  readonly Volume: VolumeCreateData;
+  readonly Sandbox: SandboxCreateData;
+  readonly SandboxParticipant: SandboxParticipantCreateData;
 }
 
 export interface LifecycleTransitionPatchMap {
   readonly Gate: GateTransitionPatch;
   readonly Turn: TurnTransitionPatch;
   readonly Item: ItemTransitionPatch;
+  readonly Host: HostTransitionPatch;
+  readonly Volume: VolumeTransitionPatch;
+  readonly Sandbox: SandboxTransitionPatch;
+  readonly SandboxParticipant: SandboxParticipantTransitionPatch;
 }
 
 export interface LifecycleFactPatchMap {
   readonly Gate: GateFactPatch;
   readonly Turn: TurnFactPatch;
   readonly Item: ItemFactPatch;
+  readonly Host: HostFactPatch;
+  readonly Volume: VolumeFactPatch;
+  readonly Sandbox: SandboxFactPatch;
+  readonly SandboxParticipant: SandboxParticipantFactPatch;
 }
 
 export function requireNonEmptyId(

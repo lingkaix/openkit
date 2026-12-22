@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
-import { WORKER_CONTRACT_V2 } from '@openkit/worker-protocol';
+import { canonicalWorkerLiveReport, WORKER_CONTRACT_V2 } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
@@ -286,57 +286,222 @@ describe('Hosts shared off-Main storage contract', () => {
     ).toBeNull();
   });
 
-  it('reads runtime targets and fencing coordinates off-Main and flags fenced targets', async () => {
+  it('drives Host lifecycle transitions (H1-H4) exclusively through the runner and blocks fenced or stale targets', async () => {
     const { dataRoot } = createHostsFixture();
     expect(await readNanoHostRuntimeTargetOffMain(dataRoot, 'nh_1')).toBeNull();
     expect(await readNanoHostFencingTargetOffMain(dataRoot, 'nh_1')).toBeNull();
 
-    const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
-    nh.prepare(
-      `INSERT INTO nanohost_runtime_targets (
-         target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
-         slot_count, lifecycle_state, reattach_pending
-       ) VALUES ('nh_1', 'nh_1', 'dep_1', 3, 1, 0, 0, NULL, '2026-12-22T01:00:00.000Z', 2, 'Fenced', 0)`
-    ).run();
-    nh.close();
+    const epoch1 = allocateEntityId('hepoch');
+    const epoch2 = allocateEntityId('hepoch');
+    const receiptStore = 'a'.repeat(64);
 
-    const target = await readNanoHostRuntimeTargetOffMain(dataRoot, 'nh_1');
-    expect(target).toMatchObject({
+    // 1. Allocate creates Host in Unreachable state (gen = 1).
+    const allocated = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
       targetId: 'nh_1',
-      connectionGeneration: 3,
+      identityId: 'nh_1',
+      deploymentId: 'dep_1',
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    expect(allocated).toMatchObject({
+      targetId: 'nh_1',
+      connectionGeneration: 1,
       ready: false,
-      fenced: true,
+      physicalEpoch: null,
+    });
+    expect(await readNanoHostFencingTargetOffMain(dataRoot, 'nh_1')).toEqual({
+      targetId: 'nh_1',
+      connectionGeneration: 1,
+    });
+
+    // 2. Ready transitions Unreachable -> Online (H2) and commits monotonic hostSequence=1.
+    const ready1 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_1',
+      identityId: 'nh_1',
+      deploymentId: 'dep_1',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch1,
+      receiptStoreId: receiptStore,
+      hostSequence: 1,
+      slotCount: 2,
+      observedAt: '2026-12-22T01:01:00.000Z',
+    });
+    expect(ready1).toMatchObject({
+      targetId: 'nh_1',
+      connectionGeneration: 1,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch1,
       slotCount: 2,
     });
-    const fencing = await readNanoHostFencingTargetOffMain(dataRoot, 'nh_1');
-    expect(fencing).toEqual({ targetId: 'nh_1', connectionGeneration: 3 });
 
-    // Host lifecycle mutations refuse fail-closed until Wave 2 attaches the Host runner binding.
+    // 3. Stale hostSequence is refused fail-closed with nanohost_stale_host_sequence (409).
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_1',
+        identityId: 'nh_1',
+        deploymentId: 'dep_1',
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId: receiptStore,
+        hostSequence: 1,
+        observedAt: '2026-12-22T01:01:30.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'nanohost_stale_host_sequence', status: 409 });
+
+    // 4. Allocate gen=2 on Online target preserves epoch for reattach; new epoch triggers H1 -> H2.
+    const alloc2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_1',
+      identityId: 'nh_1',
+      deploymentId: 'dep_1',
+      observedAt: '2026-12-22T01:02:00.000Z',
+    });
+    expect(alloc2).toMatchObject({
+      connectionGeneration: 2,
+      ready: false,
+      physicalEpoch: epoch1,
+    });
+    // Superseded generation 1 cannot settle ready on generation 2.
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_1',
+        identityId: 'nh_1',
+        deploymentId: 'dep_1',
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch2,
+        receiptStoreId: receiptStore,
+        observedAt: '2026-12-22T01:02:15.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    const ready2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_1',
+      identityId: 'nh_1',
+      deploymentId: 'dep_1',
+      connectionGeneration: 2,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch2,
+      receiptStoreId: receiptStore,
+      hostSequence: 1,
+      observedAt: '2026-12-22T01:03:00.000Z',
+    });
+    expect(ready2).toMatchObject({
+      connectionGeneration: 2,
+      ready: true,
+      physicalEpoch: epoch2,
+    });
+
+    // 5. Close on current generation with no remaining authority transitions Online -> Unreachable (H1).
+    const closed = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_1',
+      closedGeneration: 2,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T01:04:00.000Z',
+    });
+    expect(closed).toMatchObject({
+      connectionGeneration: 2,
+      ready: false,
+      physicalEpoch: null,
+      predecessorFenced: true,
+    });
+
+    // 6. Operator fence transitions Unreachable -> Fenced (H4), which is terminal and immutable.
+    const fenced = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'fence',
+      targetId: 'nh_1',
+      physicalIsolationAttested: true,
+      credentialRotationAttested: true,
+      observedAt: '2026-12-22T01:05:00.000Z',
+    });
+    expect(fenced).toMatchObject({
+      targetId: 'nh_1',
+      connectionGeneration: 2,
+      ready: false,
+      fenced: true,
+      physicalEpoch: null,
+    });
+
+    // 7. Fenced target refuses later allocate and ready fail-closed (never reopens or settles work).
     await expect(
       mutateNanoHostRuntimeTargetOffMain(dataRoot, {
         kind: 'allocate',
         targetId: 'nh_1',
         identityId: 'nh_1',
         deploymentId: 'dep_1',
-        observedAt: '2026-12-22T01:05:00.000Z',
+        observedAt: '2026-12-22T01:06:00.000Z',
       })
-    ).rejects.toMatchObject({ code: 'host_lifecycle_binding_pending', status: 503 });
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_1',
+        identityId: 'nh_1',
+        deploymentId: 'dep_1',
+        connectionGeneration: 2,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch2,
+        receiptStoreId: receiptStore,
+        observedAt: '2026-12-22T01:06:30.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
   });
 
-  it('enforces openkit-worker-v2 live contract reports fail-closed (RG-B7)', () => {
-    const valid = requireCompatibleWorkerContract({
-      contract: WORKER_CONTRACT_V2,
-      adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
-    });
+  it('enforces openkit-worker-v2 contract, supported adapter pairs, features, and continuity (RG-B7)', () => {
+    const valid = requireCompatibleWorkerContract(
+      {
+        contract: WORKER_CONTRACT_V2,
+        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+      },
+      { requiredAdapterKind: 'codex' }
+    );
     expect(valid.contract).toBe(WORKER_CONTRACT_V2);
+    const canonical = canonicalWorkerLiveReport(valid);
 
+    // Continuity check passes when report is unchanged and fails closed on drift.
+    expect(
+      requireCompatibleWorkerContract(
+        {
+          contract: WORKER_CONTRACT_V2,
+          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+        },
+        { requiredAdapterKind: 'codex', previousCanonicalReport: canonical }
+      ).contract
+    ).toBe(WORKER_CONTRACT_V2);
+
+    // Unsupported adapter version (codex 0.168.0) and missing required features fail closed.
     for (const bad of [
       undefined,
       null,
       {},
-      { contract: 'openkit-worker-v1', adapters: ['codex'] },
+      {
+        contract: 'openkit-worker-v1',
+        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+      },
       { contract: WORKER_CONTRACT_V2, adapters: 'codex' },
+      { contract: WORKER_CONTRACT_V2, adapters: [] },
+      {
+        contract: WORKER_CONTRACT_V2,
+        adapters: [{ kind: 'codex', nativeVersion: '0.168.0', features: [] }],
+      },
     ]) {
       expect(() => requireCompatibleWorkerContract(bad)).toThrowError(
         WorkerReleaseIncompatibleError
@@ -347,5 +512,25 @@ describe('Hosts shared off-Main storage contract', () => {
         expect(err).toMatchObject({ code: 'worker_release_incompatible', status: 409 });
       }
     }
+
+    expect(() =>
+      requireCompatibleWorkerContract(
+        {
+          contract: WORKER_CONTRACT_V2,
+          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+        },
+        { requiredAdapterKind: 'codex', requiredFeatures: ['stream-checkpoint'] }
+      )
+    ).toThrowError(WorkerReleaseIncompatibleError);
+
+    expect(() =>
+      requireCompatibleWorkerContract(
+        {
+          contract: WORKER_CONTRACT_V2,
+          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['extra'] }],
+        },
+        { previousCanonicalReport: canonical }
+      )
+    ).toThrowError(WorkerReleaseIncompatibleError);
   });
 });

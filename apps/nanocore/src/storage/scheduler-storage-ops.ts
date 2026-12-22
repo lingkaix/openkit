@@ -161,6 +161,38 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
     },
   },
 
+  listForTurn: {
+    kind: 'read',
+    op: 'execution.scheduler-admission.list-for-turn',
+    families: ['core'],
+    validateInput: (payload: unknown): FindForTurnPayload => {
+      const obj = assertObject(payload, 'execution.scheduler-admission.list-for-turn');
+      return {
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        threadId: assertNonEmptyString(obj.threadId, 'threadId'),
+        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): CoreSchedulerQueueEntry[] =>
+      value as CoreSchedulerQueueEntry[],
+    handler: (ctx, p: FindForTurnPayload): CoreSchedulerQueueEntry[] =>
+      ctx.tx
+        .all<SchedulerAdmissionEntryRow>(
+          `${schedulerAdmissionSelectSql()}
+           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+           ORDER BY enqueued_at ASC, queue_entry_id ASC`,
+          p.workspaceId,
+          p.threadId,
+          p.turnId
+        )
+        .map(mapSchedulerAdmissionEntryRow),
+  },
+
   listQueued: {
     kind: 'read',
     op: 'execution.scheduler-admission.list-queued',
@@ -548,6 +580,18 @@ export async function findSchedulerAdmissionForTurnOffMain(
   return getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     schedulerStorageOps.findForTurn,
+    lineage
+  );
+}
+
+/** Lists all scheduler admission entries across statuses for one exact Turn off-Main. */
+export async function listSchedulerAdmissionsForTurnOffMain(
+  dataRoot: string,
+  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+): Promise<CoreSchedulerQueueEntry[]> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    schedulerStorageOps.listForTurn,
     lineage
   );
 }
