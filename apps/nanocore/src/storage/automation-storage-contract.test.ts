@@ -1387,6 +1387,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(slotNoQueue).toBeDefined();
     await expect(
       createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
         queueEntryId: slotNoQueue!.queueEntryId,
         generation: slotNoQueue!.generation,
         turnId: slotNoQueue!.turnId,
@@ -1430,6 +1431,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     );
     await expect(
       createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
         queueEntryId: slotNoQueue!.queueEntryId,
         generation: slotNoQueue!.generation,
         turnId: slotNoQueue!.turnId,
@@ -1442,6 +1444,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     ).rejects.toMatchObject({ code: 'conflict', status: 409 });
     // Exact null profile succeeds and passes publication issue check.
     const createdTurn = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
       queueEntryId: slotNoQueue!.queueEntryId,
       generation: slotNoQueue!.generation,
       turnId: slotNoQueue!.turnId,
@@ -1501,6 +1504,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     // Turn creation for the already-queued second slot MUST refuse via ctx.coreTx now that User A is disabled!
     await expect(
       createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
         queueEntryId: secondSlotBeforeDisable!.queueEntryId,
         generation: secondSlotBeforeDisable!.generation,
         turnId: secondSlotBeforeDisable!.turnId,
