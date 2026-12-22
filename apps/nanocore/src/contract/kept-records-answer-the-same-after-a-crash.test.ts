@@ -19,15 +19,18 @@ import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-st
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  answerQuestion,
+  askQuestion,
   completeTurn,
   endOfTask,
   eventually,
+  firstRun,
   type OutsideHost,
   openWorkers,
   preparationOfTheImage,
+  scheduleWork,
   seedWorkers,
   startTask,
-  WORKER_AGENT,
   type WorkerTask,
 } from '../test-support/outside-host.js';
 import {
@@ -249,21 +252,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
         actions: [],
       };
       ({ id: presentationId } = await call('generative-ui.publish', publication, owner.session));
-      const question = {
-        id: 'side',
-        header: 'Side',
-        question: 'Left or right?',
-        options: null,
-        isOther: false,
-        isSecret: false,
-      };
-      accepted(
-        await turn.tool('openkit-work', 'work_input_request', {
-          requestId,
-          prompt: 'Which one?',
-          questions: [question],
-        })
-      );
+      await askQuestion(turn, requestId);
       turn.say('Work gadwall');
       accepted(await turn.finish());
     };
@@ -306,24 +295,12 @@ const GROUPS: Readonly<Record<string, Write>> = {
   },
 
   'a schedule and its past runs': async () => {
-    const place = { workspaceId, name: 'Scheduled', visibility: 'workspace' };
-    const { id: threadId } = await call('thread.create', place, owner.session);
-    const terms = { name: 'Daily knot', prompt: 'Look.', intervalSeconds: 86_400 };
-    const definition = { workspaceId, threadId, ...terms, agentId: WORKER_AGENT };
-    const { id: automationId, revision } = await call(
-      'automation.create',
-      definition,
-      owner.session
-    );
     const scheduledAt = new Date(Date.now() + 2000).toISOString();
-    const start = { automationId, expectedRevision: revision, status: 'active', scheduledAt };
-    await call('automation.update', start, owner.session);
-    const history = () => call('automation.history', { automationId }, owner.session);
-    const { turnId } = await eventually('the scheduled run', async () => {
-      const [last] = (await history()).items;
-      return last?.record.state === 'admission-accepted' ? last.record : undefined;
-    });
-    await endOfTask(core, host, { workspaceId, threadId, turnId }, owner);
+    const scheduled = await scheduleWork(core, workspaceId, owner, scheduledAt);
+    const { automationId } = scheduled;
+    const run = await firstRun(core, workspaceId, owner, scheduled);
+    const { turnId } = run;
+    await endOfTask(core, host, run, owner);
     const { session: reader } = owner;
     return [
       { operation: 'automation.list', input: {}, reader, marker: 'Daily knot' },
@@ -483,17 +460,13 @@ describe('a deployment that starts again after a crash', () => {
 
   it('lets the known Host finish the open work without a new enrollment', async () => {
     // A-FLT-57, A-PRT-67
-    const { threadId } = open.task;
     let input = '';
     host.worker = async (turn) => {
       input = turn.input;
       await completeTurn(turn);
     };
     await host.connect();
-    const { requestId } = open;
-    const answer = { workspaceId, threadId, requestId, userInputRequestId: requestId };
-    const answers = { side: ['Left, exactly'] };
-    ok(await core.call('question.answer', { ...answer, answers }, owner.session, requestId));
+    ok(await answerQuestion(core, owner, open.task, open.requestId, 'Left, exactly'));
     await eventually('the answered Worker', async () => input || undefined, host);
     expect(input).toContain('Left, exactly');
   });

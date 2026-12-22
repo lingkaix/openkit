@@ -1,17 +1,11 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  type Person,
-  removeMember,
-} from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   openWorkers,
+  scheduleWork,
   seedWorkers,
-  WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 
@@ -27,32 +21,6 @@ afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
-
-/** A person schedules work in a shared Thread, once at the given moment and then every day. */
-async function schedule(core: Core, author: Person, scheduledAt: string) {
-  const { workspaceId } = seed.team;
-  const { id: threadId } = ok(
-    await core.call(
-      'thread.create',
-      { workspaceId, name: 'Scheduled work', visibility: 'workspace' },
-      author.session
-    )
-  );
-  const definition = {
-    workspaceId,
-    threadId,
-    name: 'Check',
-    prompt: 'Check the work.',
-    intervalSeconds: 86_400,
-    agentId: WORKER_AGENT,
-  };
-  const { id: automationId, revision } = ok(
-    await core.call('automation.create', definition, author.session)
-  );
-  const start = { automationId, expectedRevision: revision, status: 'active', scheduledAt };
-  ok(await core.call('automation.update', start, author.session));
-  return { automationId, threadId };
-}
 
 describe('scheduled work', () => {
   it.each([
@@ -72,11 +40,11 @@ describe('scheduled work', () => {
     ],
   ])('runs once for an author who still belongs, and not for one who %s', async (_how, lose) => {
     // A-POL-26, A-POL-80, A-POL-104
-    const { owner, member } = seed.team;
+    const { workspaceId, owner, member } = seed.team;
     const { core, host } = await openWorkers(seed);
     const due = new Date(Date.now() + 8000).toISOString();
-    const kept = await schedule(core, owner, due);
-    const lost = await schedule(core, member, due);
+    const kept = await scheduleWork(core, workspaceId, owner, due);
+    const lost = await scheduleWork(core, workspaceId, member, due);
     await lose(core);
 
     const newest = async ({ automationId }: { automationId: string }) =>

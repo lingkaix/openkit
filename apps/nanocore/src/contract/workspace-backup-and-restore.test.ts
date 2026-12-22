@@ -8,6 +8,7 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  partOfSetup,
   type Reply,
   seedTeam,
   startCore,
@@ -15,6 +16,7 @@ import {
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   type ContentRead,
+  page,
   writeKnowledge,
   writeLightApp,
   writeWorkspaceContent,
@@ -27,9 +29,13 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let captured: { readonly dataRoot: string; readonly backupId: string; readonly later: string };
 let content: readonly ContentRead[];
 let original: ReadonlyMap<string, string>;
+let knowledge: () => {
+  readonly reads: readonly ContentRead[];
+  readonly texts: ReadonlyMap<string, string>;
+};
 let automationId: string;
-/** Threads that the member cannot read: one that a governed change restricts, and one that is private. */
-let closed: readonly string[];
+/** Threads that the member cannot read: one that is private, and one that a governed change restricts. */
+let closed: Readonly<Record<'private' | 'restricted', () => string>>;
 
 /** Calls one operation, and waits while a backup of its own or of Core holds the Workspace. */
 async function call(
@@ -46,9 +52,9 @@ async function call(
   }
 }
 
-async function readContent(core: Core): Promise<Map<string, string>> {
+async function readContent(core: Core, reads = content): Promise<Map<string, string>> {
   const texts = new Map<string, string>();
-  for (const { name, operation, input } of content)
+  for (const { name, operation, input } of reads)
     texts.set(name, JSON.stringify(ok(await call(core, operation, input, team.owner.session))));
   return texts;
 }
@@ -60,13 +66,14 @@ function start(dataRoot: string): Promise<Core> {
 /** A later start of the captured deployment, with the Workspace archived when the case restores it. */
 async function resume(archived = true): Promise<Core> {
   const core = await start(await copyRoot(captured.dataRoot));
-  if (archived)
-    expect(
-      ok(
-        await call(core, 'workspace.archive', { workspaceId: team.workspaceId }, team.owner.session)
-      ).state
-    ).toBe('archived');
+  if (archived) await archive(core);
   return core;
+}
+
+async function archive(core: Core): Promise<void> {
+  const { workspaceId, owner } = team;
+  const reply = await call(core, 'workspace.archive', { workspaceId }, owner.session);
+  expect(ok(reply).state).toBe('archived');
 }
 
 function restore(core: Core, caller: Caller = team.administrator.session): Promise<Reply> {
@@ -91,10 +98,11 @@ beforeAll(async () => {
   // The content is written by a build that takes no backup of its own.
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner, administrator } = team;
-  content = [
-    ...(await writeWorkspaceContent(core, workspaceId, owner, false)),
-    ...(await writeKnowledge(core, workspaceId, owner)),
-  ];
+  content = await writeWorkspaceContent(core, workspaceId, owner, false);
+  knowledge = await partOfSetup(async () => {
+    const reads = await writeKnowledge(core, workspaceId, owner);
+    return { reads, texts: await readContent(core, reads) };
+  });
   const { threadId } = content[0]!.input as { threadId: string };
   const automation = ok(
     await core.call(
@@ -118,7 +126,10 @@ beforeAll(async () => {
   );
   expect(enabled.status).toBe('active');
   const own = ok(await core.call('thread.create', { workspaceId, name: 'Own' }, owner.session));
-  closed = [await restrictThread(core, workspaceId, owner), own.id];
+  closed = {
+    private: () => own.id,
+    restricted: await partOfSetup(() => restrictThread(core, workspaceId, owner)),
+  };
   original = await readContent(core);
   await core.stop();
 
@@ -161,6 +172,27 @@ describe('a Workspace backup', () => {
     expect(await threadNames(core)).not.toContain(captured.later);
   });
 
+  it('gives back the captured Knowledge, without a later edit', async () => {
+    // A-STO-57, A-FLT-57
+    const { reads, texts } = knowledge();
+    const { workspaceId, owner } = team;
+    let core = await resume(false);
+    const listed = await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session);
+    const edit = {
+      workspaceId,
+      baseRevision: ok(listed).notebookRevision,
+      path: 'later.md',
+      summary: 'Add a later page',
+      content: page('Later', 'Page swift', { kind: 'workspace', workspaceId }),
+    };
+    ok(await call(core, 'knowledge.notebook.create', edit, owner.session));
+    await archive(core);
+    ok(await restore(core));
+    await core.kill();
+    core = await start(core.dataRoot);
+    expect(await readContent(core, reads)).toEqual(texts);
+  });
+
   it('gives back the records of a Light App', async () => {
     // A-STO-57
     const { administrator, owner } = team;
@@ -168,7 +200,7 @@ describe('a Workspace backup', () => {
     const { id: workspaceId } = ok(
       await core.call('workspace.create', { name: 'With a Light App' }, owner.session)
     );
-    const settled = { ...core, call: (...input: Parameters<Core['call']>) => call(core, ...input) };
+    const settled: Core = { ...core, call: (name, body = {}, as) => call(core, name, body, as) };
     const { operation, input } = await writeLightApp(settled, workspaceId, owner);
     const before = ok(await call(core, operation, input, owner.session));
     const backup = { workspaceId, backupId: captured.backupId.replace(/1$/, '2') };
@@ -213,20 +245,22 @@ describe('a Workspace backup', () => {
     expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(403);
   });
 
-  it('keeps a restricted Thread and a private Thread closed for the other members', async () => {
-    // A-POL-35, A-POL-52
-    const { workspaceId, member } = team;
-    const core = await resume();
-    ok(await restore(core));
-    const [thread] = content;
-    expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(200);
-    for (const threadId of closed) {
+  it.each(['private', 'restricted'] as const)(
+    'keeps a %s Thread closed for the other members',
+    async (kind) => {
+      // A-POL-35, A-POL-52
+      const threadId = closed[kind]();
+      const { workspaceId, member } = team;
+      const core = await resume();
+      ok(await restore(core));
+      const [thread] = content;
+      expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(200);
       const reply = await call(core, 'thread.read', { workspaceId, threadId }, member.session);
       expect([403, 404], reply.raw).toContain(reply.status);
+      const listed = await call(core, 'thread.list', { workspaceId }, member.session);
+      expect(ok(listed) && listed.raw).not.toContain(threadId);
     }
-    const listed = await call(core, 'thread.list', { workspaceId }, member.session);
-    for (const threadId of closed) expect(ok(listed) && listed.raw).not.toContain(threadId);
-  });
+  );
 
   it('starts no scheduled work after a restore before a person enables it again', async () => {
     // A-STO-22, A-POL-35

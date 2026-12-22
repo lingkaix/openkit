@@ -46,7 +46,7 @@ export const CANCELLED = { status: 'cancelled', stopReason: 'aborted' };
 
 /** One Turn inside a Sandbox, as the Worker sees it. */
 export class WorkerTurn {
-  readonly lineage: Json;
+  readonly lineage: Json & { readonly threadId: string; readonly turnId: string };
   /** The complete input that the agent reads. */
   readonly input: string;
   readonly #post: (path: string, body: unknown, headers: Json) => Promise<HostReply>;
@@ -101,7 +101,7 @@ export class WorkerTurn {
    *
    * @param lineage The Turn that the report names; a case can name the Turn of another Worker.
    */
-  finish(end: Json = COMPLETED, lineage = this.lineage): Promise<HostReply> {
+  finish(end: Json = COMPLETED, lineage: Json = this.lineage): Promise<HostReply> {
     const data = { evidenceManifestDigests: {}, ...end };
     const type = end.status === 'completed' ? 'turn.completed' : 'turn.failed';
     if (lineage === this.lineage) this.#event(this.#sequence, { type, data });
@@ -150,7 +150,12 @@ export class WorkerTurn {
     return record;
   }
 
-  #send(path: string, operation: string, body: Json, lineage = this.lineage): Promise<HostReply> {
+  #send(
+    path: string,
+    operation: string,
+    body: Json,
+    lineage: Json = this.lineage
+  ): Promise<HostReply> {
     const sequence = lineage === this.lineage ? this.#sequence++ : this.#sequence;
     return this.#control(path, { body, lineage, operation, schemaVersion: 2, sequence });
   }
@@ -805,4 +810,92 @@ export function workerTurn(host: OutsideHost, { turnId }: WorkerTask): Promise<W
     async () => host.turns.find(({ lineage }) => lineage.turnId === turnId),
     host
   );
+}
+
+/** A Worker asks the person who is responsible for its Turn one question. */
+export async function askQuestion(turn: WorkerTurn, requestId: string): Promise<void> {
+  const reply = await turn.tool('openkit-work', 'work_input_request', {
+    requestId,
+    prompt: 'Which one?',
+    questions: [
+      {
+        id: 'side',
+        header: 'Side',
+        question: 'Left or right?',
+        options: null,
+        isOther: false,
+        isSecret: false,
+      },
+    ],
+  });
+  accepted(reply);
+}
+
+/** A person answers one question of a Worker. */
+export function answerQuestion(
+  core: Core,
+  person: Person,
+  { workspaceId, threadId }: WorkerTask,
+  requestId: string,
+  text: string
+) {
+  const answers = { side: [text] };
+  const input = { workspaceId, threadId, requestId, userInputRequestId: requestId, answers };
+  return core.call('question.answer', input, person.session, requestId);
+}
+
+/** Starts one Task whose Worker asks a question and ends its Turn. */
+export async function askingTask(
+  core: Core,
+  host: OutsideHost,
+  workspaceId: string,
+  person: Person
+) {
+  const requestId = randomUUID();
+  const ordinary = host.worker;
+  host.worker = async (turn) => {
+    await turn.start();
+    await askQuestion(turn, requestId);
+    accepted(await turn.finish());
+  };
+  const task = await startTask(core, workspaceId, person);
+  const { status } = await endOfTask(core, host, task, person);
+  if (status !== 'completed') throw new Error(`The asking Worker ended as ${status}.`);
+  host.worker = ordinary;
+  return { task, requestId };
+}
+
+/** A person schedules work in a shared Thread, once at the given moment and then every day. */
+export async function scheduleWork(
+  core: Core,
+  workspaceId: string,
+  { session }: Person,
+  scheduledAt: string
+) {
+  const place = { workspaceId, name: 'Scheduled work', visibility: 'workspace' };
+  const { id: threadId } = ok(await core.call('thread.create', place, session));
+  const terms = { name: 'Daily knot', prompt: 'Check the work.', intervalSeconds: 86_400 };
+  const definition = { workspaceId, threadId, ...terms, agentId: WORKER_AGENT };
+  const { id: automationId, revision } = ok(
+    await core.call('automation.create', definition, session)
+  );
+  const start = { automationId, expectedRevision: revision, status: 'active', scheduledAt };
+  ok(await core.call('automation.update', start, session));
+  return { automationId, threadId };
+}
+
+/** Waits until Core started the first run of scheduled work, and gives its Turn. */
+export async function firstRun(
+  core: Core,
+  workspaceId: string,
+  { session }: Person,
+  { automationId, threadId }: { readonly automationId: string; readonly threadId: string }
+): Promise<WorkerTask> {
+  return eventually('the scheduled run', async () => {
+    const { items } = ok(await core.call('automation.history', { automationId }, session));
+    const record = items[0]?.record;
+    return record?.state === 'admission-accepted'
+      ? { workspaceId, threadId, turnId: record.turnId }
+      : undefined;
+  });
 }

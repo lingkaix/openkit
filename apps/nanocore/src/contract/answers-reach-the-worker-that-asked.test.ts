@@ -1,5 +1,3 @@
-// openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -12,6 +10,8 @@ import {
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  answerQuestion,
+  askingTask,
   endOfTask,
   eventually,
   type OutsideHost,
@@ -21,7 +21,6 @@ import {
   startTask,
   type WorkerSeed,
   type WorkerTask,
-  type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
 
@@ -40,48 +39,6 @@ afterAll(async () => {
 
 const moment = () => new Promise((resolve) => setTimeout(resolve, 3000));
 
-/** The Worker asks the person who is responsible for its Turn one question. */
-async function ask(turn: WorkerTurn, requestId: string): Promise<void> {
-  const reply = await turn.tool('openkit-work', 'work_input_request', {
-    requestId,
-    prompt: 'Which one?',
-    questions: [
-      {
-        id: 'side',
-        header: 'Side',
-        question: 'Left or right?',
-        options: null,
-        isOther: false,
-        isSecret: false,
-      },
-    ],
-  });
-  accepted(reply);
-  expect(reply.text).toContain('pending-input');
-}
-
-function answer(core: Core, person: Person, task: WorkerTask, requestId: string, text: string) {
-  const { workspaceId, threadId } = task;
-  const answers = { side: [text] };
-  const input = { workspaceId, threadId, requestId, userInputRequestId: requestId, answers };
-  return core.call('question.answer', input, person.session, requestId);
-}
-
-/** Starts one Task whose Worker asks a question and ends its Turn. */
-async function askingTask(core: Core, host: OutsideHost, person: Person) {
-  const requestId = randomUUID();
-  const ordinary = host.worker;
-  host.worker = async (turn) => {
-    await turn.start();
-    await ask(turn, requestId);
-    accepted(await turn.finish());
-  };
-  const task = await startTask(core, seed.team.workspaceId, person);
-  expect((await endOfTask(core, host, task, person)).status).toBe('completed');
-  host.worker = ordinary;
-  return { task, requestId };
-}
-
 /** The Turns that Core started for one Thread, in their order. */
 const turnsIn = (host: OutsideHost, { threadId }: WorkerTask) =>
   host.turns.filter(({ lineage }) => lineage.threadId === threadId);
@@ -96,20 +53,20 @@ async function newestTurn(core: Core, { workspaceId, threadId }: WorkerTask, rea
 describe('the answer to a question of a Worker', () => {
   it('comes from the responsible person and reaches the next Turn of the same Thread, once', async () => {
     // A-PRT-67, A-FLT-60
-    const { owner, member } = seed.team;
+    const { workspaceId, owner, member } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const asking = await askingTask(core, host, owner);
-    const other = await askingTask(core, host, owner);
+    const asking = await askingTask(core, host, workspaceId, owner);
+    const other = await askingTask(core, host, workspaceId, owner);
 
     // Another member sees the Thread, but the question is not theirs.
-    const foreign = await answer(core, member, asking.task, asking.requestId, 'Up');
+    const foreign = await answerQuestion(core, member, asking.task, asking.requestId, 'Up');
     expect(foreign.status).toBe(403);
     await moment();
     expect(host.turns).toHaveLength(2);
 
     for (let repeat = 0; repeat < 2; repeat++)
       expect(
-        (await answer(core, owner, asking.task, asking.requestId, 'Left, exactly')).status
+        (await answerQuestion(core, owner, asking.task, asking.requestId, 'Left, exactly')).status
       ).toBe(200);
     const next = await eventually('the answer', async () => turnsIn(host, asking.task)[1], host);
     expect(next.input).toContain('Left, exactly');
@@ -122,11 +79,11 @@ describe('the answer to a question of a Worker', () => {
 
   it('is delivered when it arrives just after another Worker ended', async () => {
     // A-PRT-67
-    const { owner } = seed.team;
+    const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const first = await askingTask(core, host, owner);
-    const second = await askingTask(core, host, owner);
-    ok(await answer(core, owner, second.task, second.requestId, 'Right'));
+    const first = await askingTask(core, host, workspaceId, owner);
+    const second = await askingTask(core, host, workspaceId, owner);
+    ok(await answerQuestion(core, owner, second.task, second.requestId, 'Right'));
     await eventually(
       'the end of the first delivery',
       async () => {
@@ -135,7 +92,7 @@ describe('the answer to a question of a Worker', () => {
       },
       host
     );
-    ok(await answer(core, owner, first.task, first.requestId, 'Left'));
+    ok(await answerQuestion(core, owner, first.task, first.requestId, 'Left'));
     const next = await eventually('the second answer', async () => turnsIn(host, first.task)[1]);
     expect(next.input).toContain('Left');
   });
@@ -144,8 +101,8 @@ describe('the answer to a question of a Worker', () => {
     // A-SBX-30, A-PRT-67
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const { task, requestId } = await askingTask(core, host, owner);
-    ok(await answer(core, owner, task, requestId, 'Left'));
+    const { task, requestId } = await askingTask(core, host, workspaceId, owner);
+    ok(await answerQuestion(core, owner, task, requestId, 'Left'));
     const { lineage } = await eventually('the answer', async () => turnsIn(host, task)[1], host);
     const answered = { ...task, turnId: lineage.turnId };
     expect((await endOfTask(core, host, answered, owner)).status).toBe('completed');
@@ -156,11 +113,11 @@ describe('the answer to a question of a Worker', () => {
 
   it('is not sent again after a crash during its delivery, and is not reported as handled', async () => {
     // A-FLT-2, A-FLT-59, A-FLT-60, A-PRT-67
-    const { owner } = seed.team;
+    const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const { task, requestId } = await askingTask(core, host, owner);
+    const { task, requestId } = await askingTask(core, host, workspaceId, owner);
     host.worker = (turn) => turn.start();
-    ok(await answer(core, owner, task, requestId, 'Left'));
+    ok(await answerQuestion(core, owner, task, requestId, 'Left'));
     await eventually('the answer', async () => turnsIn(host, task)[1], host);
     await core.kill();
     await host.disconnect();
@@ -184,7 +141,7 @@ describe('an answer for a person who was removed before its delivery', () => {
   beforeAll(async () => {
     const { workspaceId, owner, member } = seed.team;
     ({ core, host } = await openWorkers(seed));
-    const asking = await askingTask(core, host, member);
+    const asking = await askingTask(core, host, workspaceId, member);
     task = asking.task;
 
     // Other work holds the only place on the Host, so the answer waits.
@@ -200,7 +157,7 @@ describe('an answer for a person who was removed before its delivery', () => {
     const running = await startTask(core, workspaceId, owner);
     await workerTurn(host, running);
     const waiting = await startTask(core, workspaceId, owner);
-    ok(await answer(core, member, task, asking.requestId, 'Left'));
+    ok(await answerQuestion(core, member, task, asking.requestId, 'Left'));
     await removeMember(core, workspaceId, owner, member);
     release();
     await endOfTask(core, host, waiting, owner);

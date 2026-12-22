@@ -296,6 +296,18 @@ export function ok(reply: Reply) {
   return reply.body;
 }
 
+/** Does one part of a shared setup. A failure is thrown where a case needs the part, so that it stops no other case. */
+export async function partOfSetup<T>(work: () => Promise<T>): Promise<() => T> {
+  try {
+    const result = await work();
+    return () => result;
+  } catch (error) {
+    return () => {
+      throw error;
+    };
+  }
+}
+
 /** Signs in through the Web entry; a new person first signs up with the same credentials. */
 export async function openSession(
   core: Core,

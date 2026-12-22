@@ -9,6 +9,7 @@ import {
   disposeCores,
   ok,
   openSession,
+  partOfSetup,
   type Reply,
   runRestoreCommand,
   seedTeam,
@@ -23,6 +24,10 @@ import {
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let content: readonly ContentRead[];
 let original: readonly unknown[];
+let knowledge: () => {
+  readonly reads: readonly ContentRead[];
+  readonly bodies: readonly unknown[];
+};
 /** A complete backup next to its stopped deployment, which changed after the backup. */
 let made: { readonly dataRoot: string; readonly backupRoot: string };
 
@@ -44,9 +49,9 @@ async function call(
   }
 }
 
-async function readContent(core: Core): Promise<unknown[]> {
+async function readContent(core: Core, reads = content): Promise<unknown[]> {
   const bodies: unknown[] = [];
-  for (const { operation, input, marker } of content) {
+  for (const { operation, input, marker } of reads) {
     const reply = await call(core, operation, input);
     expect(ok(reply) && reply.raw).toContain(marker);
     bodies.push(reply.body);
@@ -88,10 +93,12 @@ async function contentFiles(root: string): Promise<string[]> {
 beforeAll(async () => {
   team = await seedTeam();
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  content = [
-    ...(await writeWorkspaceContent(core, team.workspaceId, team.owner)),
-    ...(await writeKnowledge(core, team.workspaceId, team.owner)),
-  ];
+  const { workspaceId, owner } = team;
+  content = await writeWorkspaceContent(core, workspaceId, owner);
+  knowledge = await partOfSetup(async () => {
+    const reads = await writeKnowledge(core, workspaceId, owner);
+    return { reads, bodies: await readContent(core, reads) };
+  });
   await core.stop();
   core = await start(team.dataRoot);
   original = await readContent(core);
@@ -130,6 +137,15 @@ describe('a backup of the whole deployment', () => {
       const listed = await call(core, 'workspace.list', {});
       expect(ok(listed) && listed.raw).not.toContain('Created after the backup');
     }
+  });
+
+  it('gives back the Knowledge', async () => {
+    // A-FLT-57, A-STO-31
+    const { reads, bodies } = knowledge();
+    const target = await workCopy();
+    const { code, output } = await restore(target);
+    expect(code, output).toBe(0);
+    expect(await readContent(await start(target.dataRoot), reads)).toEqual(bodies);
   });
 
   it.each(['changed', 'missing'])('is refused when one of its files is %s', async (how) => {
