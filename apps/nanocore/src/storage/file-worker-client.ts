@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import type { KnowledgeMount } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
   ConfigDeleteResult,
@@ -19,6 +20,7 @@ import type {
 } from '../config/runtime-config-file-ops.js';
 import type {
   FileWorkerErrorCode,
+  FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
@@ -52,10 +54,18 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'user-kb-config' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'user-kb-config' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-knowledge-mounts' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'dir-is-empty' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'assert-canonical-dirs' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
+  if (request.kind === 'exec-notebook-git') return request.mutating;
   return (
     request.kind === 'write-atomic' ||
     request.kind === 'write-content-verified' ||
@@ -63,7 +73,9 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'ensure-workspace-kb-config' ||
     request.kind === 'config-save' ||
     request.kind === 'config-delete' ||
-    request.kind === 'append-text-durable'
+    request.kind === 'append-text-durable' ||
+    request.kind === 'install-package-files' ||
+    request.kind === 'remove-package-files'
   );
 }
 
@@ -472,4 +484,91 @@ export function fileWorkerUserKnowledgeConfig(
   return sharedFileWorker
     .call<{ readonly knowledgeBaseId: string | null }>({ kind: 'user-kb-config', ...input }, signal)
     .then((res) => res.knowledgeBaseId);
+}
+
+export function fileWorkerReadWorkspaceKnowledgeMounts(
+  input: { readonly dataRoot: string; readonly workspaceId: string },
+  signal?: AbortSignal
+): Promise<readonly KnowledgeMount[]> {
+  return sharedFileWorker
+    .call<{ readonly mounts: readonly KnowledgeMount[] }>(
+      { kind: 'read-workspace-knowledge-mounts', ...input },
+      signal
+    )
+    .then((res) => res.mounts);
+}
+
+export function fileWorkerDirIsEmpty(path: string, signal?: AbortSignal): Promise<boolean> {
+  return sharedFileWorker
+    .call<{ readonly empty: boolean }>({ kind: 'dir-is-empty', path }, signal)
+    .then((res) => res.empty);
+}
+
+export function fileWorkerAssertCanonicalDirs(
+  paths: readonly string[],
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'assert-canonical-dirs', paths }, signal)
+    .then(() => undefined);
+}
+
+export function fileWorkerMeasureFiles(
+  paths: readonly string[],
+  signal?: AbortSignal
+): Promise<readonly { readonly byteLength: number; readonly contentDigest: string }[]> {
+  return sharedFileWorker
+    .call<{
+      readonly measurements: readonly {
+        readonly byteLength: number;
+        readonly contentDigest: string;
+      }[];
+    }>({ kind: 'measure-files', paths }, signal)
+    .then((res) => res.measurements);
+}
+
+export function fileWorkerInstallPackageFiles(
+  input: {
+    readonly workspaceRoot: string;
+    readonly files: readonly {
+      readonly relativePath: string;
+      readonly sourcePath: string;
+      readonly expectedByteLength: number;
+      readonly expectedDigest: string;
+    }[];
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerInstallPackageFilesResult> {
+  return sharedFileWorker.call<FileWorkerInstallPackageFilesResult>(
+    { kind: 'install-package-files', ...input },
+    signal
+  );
+}
+
+export function fileWorkerRemovePackageFiles(
+  input: {
+    readonly copied: readonly string[];
+    readonly createdDirectories: readonly string[];
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'remove-package-files', ...input }, signal)
+    .then(() => undefined);
+}
+
+export function fileWorkerExecNotebookGit(
+  input: {
+    readonly repositoryPath: string;
+    readonly args: readonly string[];
+    readonly input?: string | undefined;
+    readonly author: string;
+    readonly maxBuffer: number;
+    readonly mutating: boolean;
+  },
+  signal?: AbortSignal
+): Promise<Buffer> {
+  return sharedFileWorker
+    .call<{ readonly bytes: Uint8Array }>({ kind: 'exec-notebook-git', ...input }, signal)
+    .then((res) => Buffer.from(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength));
 }

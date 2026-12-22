@@ -1,9 +1,10 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
+import { isMainThread } from 'node:worker_threads';
 import {
   KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION,
   KnowledgeNotebookCommitMetadataSchema,
@@ -15,6 +16,7 @@ import {
   readCanonicalFile,
 } from '@openkit/storage';
 import type { z } from 'zod';
+import { fileWorkerExecNotebookGit } from '../storage/file-worker-client.js';
 import { NotebookError } from './notebook-error.js';
 import { readNotebookInventory } from './notebook-inventory.js';
 import { assertSourcePointerEdit } from './source-pointer-codecs.js';
@@ -234,6 +236,27 @@ export class KnowledgeNotebook {
     author = 'OpenKit',
     maxBuffer = GIT_OUTPUT_BYTES
   ): Promise<Buffer> {
+    if (isMainThread) {
+      try {
+        const subcommand = args[0];
+        const mutating =
+          subcommand === 'init' ||
+          subcommand === 'mktree' ||
+          subcommand === 'commit-tree' ||
+          subcommand === 'update-ref' ||
+          (subcommand === 'hash-object' && args.includes('-w'));
+        return await fileWorkerExecNotebookGit({
+          repositoryPath: this.repositoryPath,
+          args,
+          input,
+          author,
+          maxBuffer,
+          mutating,
+        });
+      } catch {
+        throw new NotebookError('recovery_required');
+      }
+    }
     try {
       const command = this.gitInvocation(args, input, author);
       return await new Promise<Buffer>((resolve, reject) => {
@@ -369,11 +392,21 @@ export class KnowledgeNotebook {
     const files = { 'index.md': DEFAULT_NOTEBOOK_INDEX, ...input.files };
     if (!metadata.success) throw new NotebookError('invalid_request');
     validateNotebookFiles(files);
+    if (mode === 'async') {
+      return (async () => {
+        const existing = await lstat(this.repositoryPath).catch(() => null);
+        if (existing) throw new NotebookError('recovery_required');
+        await mkdir(dirname(this.repositoryPath), { recursive: true });
+        return this.finishPlumbingAsync(
+          this.initialRevisionSteps(files, input.sourcePointers, metadata.data)
+        );
+      })();
+    }
     if (lstatSync(this.repositoryPath, { throwIfNoEntry: false }))
       throw new NotebookError('recovery_required');
     mkdirSync(dirname(this.repositoryPath), { recursive: true });
     const steps = this.initialRevisionSteps(files, input.sourcePointers, metadata.data);
-    return mode === 'async' ? this.finishPlumbingAsync(steps) : this.finishPlumbing(steps);
+    return this.finishPlumbing(steps);
   }
 
   private *initialRevisionSteps(

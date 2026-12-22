@@ -468,6 +468,25 @@ export async function readHeadOffMain(
   );
 }
 
+/**
+ * Resolves carried external influence (`docs/core/knowledge.md:181`) from the exact parent
+ * revision(s) and writing actor. Absent or unknown ancestry counts as influenced.
+ */
+export async function resolveInheritedNotebookInfluenceAsync(
+  notebook: KnowledgeNotebook,
+  baseRevision: string,
+  producer: ActorRef,
+  extraParentRevisions: readonly string[] = []
+): Promise<boolean> {
+  for (const revision of [baseRevision, ...extraParentRevisions]) {
+    const inspected = await notebook.inspectRevisionAsync(revision);
+    if (inspected.metadata.externallyInfluenced !== false) {
+      return true;
+    }
+  }
+  return producer.kind !== 'user';
+}
+
 /** Verifies that a published Git revision exists on published ancestry and matches expected metadata. */
 export async function verifyPublishedGitRevisionAsync(
   notebook: KnowledgeNotebook,
@@ -933,6 +952,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
     readonly workspaceId: string;
     readonly requestId: string;
     readonly baseRevision: string;
+    readonly extraInfluenceRevisions?: readonly string[] | undefined;
     readonly summary: string;
     readonly operation:
       | 'knowledge.notebook.create'
@@ -1118,13 +1138,19 @@ export function createKnowledgeOperationImplementations(dependencies: {
         kind: 'direct',
         instructionReference: `${operation}:${requestId}`,
       };
+      const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+        loaded.notebook,
+        baseRevision,
+        actor,
+        input.extraInfluenceRevisions
+      );
       const metadata: NotebookCommitMetadata = {
         summary,
         changeRequest: { requestId, inputDigest },
         producer: actor,
         authority,
         sourceReferences: [...validation.sourceReferences],
-        externallyInfluenced: false,
+        externallyInfluenced,
       };
 
       const candidateRevision = await loaded.notebook.prepareAsync({
@@ -1430,6 +1456,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
             kind: 'direct',
             instructionReference: `knowledge.source.register:${requestId}`,
           };
+          const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+            loaded.notebook,
+            loaded.head.notebookCommit,
+            actor
+          );
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({
             baseRevision: loaded.head.notebookCommit,
             changes: { [sourceId]: pointerContent },
@@ -1439,7 +1470,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               producer: actor,
               authority,
               sourceReferences: [],
-              externallyInfluenced: false,
+              externallyInfluenced,
             },
           });
           await loaded.notebook.verifyCandidateForPublishAsync({
@@ -1985,6 +2016,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
           baseRevision: input.baseRevision,
+          extraInfluenceRevisions: [input.fromRevision],
           summary: input.summary,
           operation: 'knowledge.notebook.restore',
           semanticInput: {
@@ -2253,6 +2285,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
             kind: 'proposal',
             proposalId,
           };
+          const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+            loaded.notebook,
+            input.baseRevision,
+            actor
+          );
           const candidateRevision = await loaded.notebook.prepareAsync({
             baseRevision: input.baseRevision,
             changes: { [pagePath]: input.canonicalPageBytes },
@@ -2262,7 +2299,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               producer: actor,
               authority,
               sourceReferences: [...input.sourceReferences],
-              externallyInfluenced: false,
+              externallyInfluenced,
             },
           });
           try {
@@ -2899,6 +2936,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
             kind: 'direct',
             instructionReference: `knowledge.proposal.reverse:${requestId}`,
           };
+          const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+            loaded.notebook,
+            input.baseRevision,
+            actor,
+            [proposal.candidateRevision, proposal.baseRevision]
+          );
           const candidateRevision = await loaded.notebook.prepareAsync({
             baseRevision: input.baseRevision,
             changes: { [pagePath]: normalizedAfter },
@@ -2908,7 +2951,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               producer: actor,
               authority,
               sourceReferences: [...validation.sourceReferences],
-              externallyInfluenced: false,
+              externallyInfluenced,
             },
           });
           await loaded.notebook.verifyCandidateForPublishAsync({

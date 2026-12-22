@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import {
   closeSync,
   constants,
+  copyFileSync,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -23,7 +25,9 @@ import {
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   assertCanonicalDirectory,
+  measureCanonicalFile,
   readCanonicalTextFile,
+  removeKnowledgePackageFilesSync,
   STORAGE_LIMITS,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
@@ -31,7 +35,7 @@ import {
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
 import {
   deleteConfigFileSync,
   listConfigFilesSync,
@@ -43,6 +47,7 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument } from '../knowledge/okf.js';
 import type {
   FileWorkerErrorCode,
+  FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
@@ -438,6 +443,197 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       atomicWrite(configPath, updated);
       syncCanonicalDirectory(configDir);
       return { knowledgeBaseId };
+    }
+
+    case 'read-workspace-knowledge-mounts': {
+      try {
+        const mounts = readKnowledgeMounts({
+          dataRoot: request.dataRoot,
+          scope: { kind: 'workspace', workspaceId: request.workspaceId },
+        });
+        return { mounts };
+      } catch {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Workspace Knowledge mounts are unreadable.'
+        );
+      }
+    }
+
+    case 'dir-is-empty': {
+      const stat = lstatSync(request.path, { throwIfNoEntry: false });
+      if (!stat) return { empty: true };
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new WorkerTaskError('recovery_required', 'Target path is not a canonical directory.');
+      }
+      return { empty: readdirSync(request.path).length === 0 };
+    }
+
+    case 'assert-canonical-dirs': {
+      for (const dirPath of request.paths) {
+        try {
+          assertCanonicalDirectory(dirPath);
+        } catch {
+          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.');
+        }
+      }
+      return { ok: true };
+    }
+
+    case 'measure-files': {
+      const measurements: Array<{ readonly byteLength: number; readonly contentDigest: string }> =
+        [];
+      for (const filePath of request.paths) {
+        try {
+          const measured = measureCanonicalFile(filePath);
+          measurements.push({
+            byteLength: measured.byteLength,
+            contentDigest: measured.contentDigest,
+          });
+        } catch {
+          throw new WorkerTaskError('recovery_required', 'File could not be measured safely.');
+        }
+      }
+      return { measurements };
+    }
+
+    case 'install-package-files': {
+      const copied: string[] = [];
+      const createdDirectories = new Set<string>();
+      const syncedDirs = new Set<string>();
+      let totalBytesWritten = 0;
+      const rootResolved = resolve(request.workspaceRoot);
+      try {
+        for (const item of request.files) {
+          const target = resolve(rootResolved, item.relativePath);
+          const rel = relative(rootResolved, target);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+            return {
+              ok: false,
+              copied,
+              createdDirectories: [...createdDirectories],
+              totalBytesWritten,
+              code: 'invalid_request',
+              message: 'Package file target escapes Workspace root.',
+            } satisfies FileWorkerInstallPackageFilesResult;
+          }
+          let parent = dirname(target);
+          while (!existsSync(parent)) {
+            createdDirectories.add(parent);
+            parent = dirname(parent);
+          }
+          mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+          copyFileSync(item.sourcePath, target, constants.COPYFILE_EXCL);
+          copied.push(target);
+          const measured = measureCanonicalFile(target);
+          totalBytesWritten += measured.byteLength;
+          if (
+            measured.byteLength !== item.expectedByteLength ||
+            measured.contentDigest !== item.expectedDigest
+          ) {
+            return {
+              ok: false,
+              copied,
+              createdDirectories: [...createdDirectories],
+              totalBytesWritten,
+              code: 'invalid_request',
+              message: 'Installed Knowledge package original failed integrity check.',
+            } satisfies FileWorkerInstallPackageFilesResult;
+          }
+          syncedDirs.add(dirname(target));
+        }
+        for (const dir of syncedDirs) {
+          syncCanonicalDirectory(dir);
+        }
+        return {
+          ok: true,
+          copied,
+          createdDirectories: [...createdDirectories],
+          totalBytesWritten,
+        } satisfies FileWorkerInstallPackageFilesResult;
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          copied,
+          createdDirectories: [...createdDirectories],
+          totalBytesWritten,
+          code: 'io_error',
+          message: error instanceof Error ? error.message : 'Package original install failed.',
+        } satisfies FileWorkerInstallPackageFilesResult;
+      }
+    }
+
+    case 'remove-package-files': {
+      const existingDirs = new Set(request.createdDirectories.filter((dir) => existsSync(dir)));
+      removeKnowledgePackageFilesSync(request.copied, existingDirs);
+      return { ok: true };
+    }
+
+    case 'exec-notebook-git': {
+      const root = lstatSync(request.repositoryPath, { throwIfNoEntry: false });
+      if (root && (!root.isDirectory() || root.isSymbolicLink())) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Notebook repository root is not canonical.'
+        );
+      }
+      const gitArgs = [
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.fsync=all',
+        '-c',
+        'core.fsyncMethod=fsync',
+        '-c',
+        'core.logAllRefUpdates=false',
+        '-c',
+        'gc.auto=0',
+        '-c',
+        'maintenance.auto=false',
+        '-c',
+        'protocol.allow=never',
+        '-c',
+        'commit.gpgSign=false',
+        '-c',
+        'core.attributesFile=/dev/null',
+        `--git-dir=${request.repositoryPath}`,
+        ...request.args,
+      ];
+      try {
+        const stdout = await new Promise<Buffer>((resolveStdout, rejectStdout) => {
+          const child = execFile(
+            'git',
+            gitArgs,
+            {
+              encoding: 'buffer',
+              maxBuffer: request.maxBuffer,
+              env: {
+                PATH: process.env.PATH,
+                LANG: 'C',
+                GIT_CONFIG_NOSYSTEM: '1',
+                GIT_CONFIG_GLOBAL: '/dev/null',
+                GIT_TERMINAL_PROMPT: '0',
+                GIT_NO_REPLACE_OBJECTS: '1',
+                GIT_AUTHOR_NAME: request.author,
+                GIT_AUTHOR_EMAIL: 'openkit',
+                GIT_COMMITTER_NAME: 'OpenKit',
+                GIT_COMMITTER_EMAIL: 'openkit',
+              },
+            },
+            (error, out) => {
+              if (error) rejectStdout(error);
+              else resolveStdout(out);
+            }
+          );
+          child.stdin?.on('error', rejectStdout);
+          child.stdin?.end(request.input === undefined ? undefined : Buffer.from(request.input));
+        });
+        return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
+      } catch {
+        throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.');
+      }
     }
   }
 }

@@ -1,4 +1,3 @@
-import { existsSync, readdirSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,7 +5,7 @@ import {
   KnowledgePackageImportResponseSchema,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import { KnowledgeMountsSchema } from '@openkit/config-schema';
+import { type KnowledgeMount, KnowledgeMountsSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   formatReferenceUri,
@@ -16,21 +15,13 @@ import {
   parseReferenceUri,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import {
-  assertCanonicalDirectory,
-  createPrivateMetadataDirectory,
-  installKnowledgePackageFilesSync,
-  measureCanonicalFile,
-  readCanonicalTextFile,
-  removeKnowledgePackageFilesSync,
-  writePrivateMetadataText,
-} from '@openkit/storage';
+import { createPrivateMetadataDirectory, writePrivateMetadataText } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
+import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { registerAppApiRoute } from '../openapi.js';
 import { prepareOperation } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -40,17 +31,24 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import {
-  withCanonicalFileWriteAdmission,
-  writeFileAtomic,
-} from '../storage/canonical-write-capacity.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerSyncTree, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
+import {
+  fileWorkerAssertCanonicalDirs,
+  fileWorkerDirIsEmpty,
+  fileWorkerInstallPackageFiles,
+  fileWorkerMeasureFiles,
+  fileWorkerReadText,
+  fileWorkerReadWorkspaceKnowledgeMounts,
+  fileWorkerRemovePackageFiles,
+  fileWorkerSyncTree,
+  fileWorkerWriteAtomic,
+} from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_LIMITS,
   KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+  KnowledgePackageClientError,
   knowledgePackageArchive,
   stageKnowledgePackage,
 } from '../storage/knowledge-package/archive.js';
@@ -113,14 +111,42 @@ function assertManagedRawPath(path: string): void {
   }
 }
 
-function assertOriginalFileIntegrity(path: string, pointer: SourcePointer): void {
-  const measured = measureCanonicalFile(path);
-  if (
-    measured.byteLength !== pointer.fields.byteLength ||
-    measured.contentDigest !== pointer.fields.contentRef.contentDigest
-  ) {
-    throw new NotebookError('invalid_request');
+const STORAGE_ERRNO_CODES = new Set([
+  'EACCES',
+  'EAGAIN',
+  'EBUSY',
+  'EDQUOT',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'ENOSPC',
+  'EPERM',
+  'EROFS',
+]);
+
+function isLocalStorageFailure(error: unknown): boolean {
+  if (error instanceof AggregateError) return true;
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (typeof code === 'string' && STORAGE_ERRNO_CODES.has(code)) return true;
+  if ((error as Error).name === 'StorageCapacityError') return true;
+  return false;
+}
+
+function mapKnowledgePackageError(error: unknown): never {
+  if (error instanceof KnowledgePackageClientError) {
+    throw new OperationError('invalid_request', error.message, 400, { cause: error });
   }
+  mapKnowledgeError(error);
+}
+
+async function readRequiredTextOffMain(path: string, signal?: AbortSignal): Promise<string> {
+  const result = await fileWorkerReadText(path, { optional: false, signal });
+  if (!result.exists || result.text === null) {
+    throw new NotebookError('recovery_required');
+  }
+  return result.text;
 }
 
 function jsoncObjectPropertyValues(node: JsoncNode, key: string): JsoncNode[] {
@@ -329,7 +355,7 @@ function remintPackagePages(input: {
   return Object.fromEntries(reminted);
 }
 
-function remintPackageSources(input: {
+async function remintPackageSourcesAsync(input: {
   readonly sourceFiles: ReadonlyMap<string, string>;
   readonly rawPayloadFiles: ReadonlyMap<string, string>;
   readonly scopeSchemaText: string;
@@ -344,6 +370,7 @@ function remintPackageSources(input: {
   readonly targetWorkspaceId: string;
   readonly sourceKnowledgeBaseId: string;
   readonly targetKnowledgeBaseId: string;
+  readonly signal?: AbortSignal | undefined;
 }) {
   const sourceScope = { kind: 'workspace' as const, workspaceId: input.sourceWorkspaceId };
   const targetScope = { kind: 'workspace' as const, workspaceId: input.targetWorkspaceId };
@@ -356,8 +383,12 @@ function remintPackageSources(input: {
   const references = new Map<string, string>();
   const pointers: Record<string, string> = Object.create(null);
   const registeredSources = new Map<string, string>();
-  const payloadFiles = new Map<string, string>();
-  const originals = new Map<string, SourcePointer>();
+  const installItems: Array<{
+    readonly relativePath: string;
+    readonly sourcePath: string;
+    readonly expectedByteLength: number;
+    readonly expectedDigest: string;
+  }> = [];
   const consumed = new Set<string>();
 
   for (const [id, content] of input.sourceFiles) {
@@ -406,10 +437,13 @@ function remintPackageSources(input: {
       if (!originalFile || consumed.has(originalPath)) {
         throw new NotebookError('invalid_request');
       }
-      assertOriginalFileIntegrity(originalFile, pointer);
       consumed.add(originalPath);
-      payloadFiles.set(`knowledge/raw/${targetPath}`, originalFile);
-      originals.set(`knowledge/raw/${targetPath}`, pointer);
+      installItems.push({
+        relativePath: `knowledge/raw/${targetPath}`,
+        sourcePath: originalFile,
+        expectedByteLength: pointer.fields.byteLength,
+        expectedDigest: pointer.fields.contentRef.contentDigest,
+      });
     }
 
     const targetRef = {
@@ -458,18 +492,31 @@ function remintPackageSources(input: {
   if (consumed.size !== input.rawPayloadFiles.size) {
     throw new NotebookError('invalid_request');
   }
+  // Verify all staged original files off the Main thread before touching any Workspace files.
+  if (installItems.length > 0) {
+    const measured = await fileWorkerMeasureFiles(
+      installItems.map((item) => item.sourcePath),
+      input.signal
+    );
+    for (let i = 0; i < installItems.length; i += 1) {
+      const item = installItems[i]!;
+      const actual = measured[i];
+      if (
+        !actual ||
+        actual.byteLength !== item.expectedByteLength ||
+        actual.contentDigest !== item.expectedDigest
+      ) {
+        throw new NotebookError('invalid_request');
+      }
+    }
+  }
   return {
     pointers,
     registeredSources,
-    payloadFiles,
+    installItems,
     sourcePins,
     rawPaths,
     references,
-    verifyCopies(workspaceRoot: string) {
-      for (const [relativePath, pointer] of originals) {
-        assertOriginalFileIntegrity(join(workspaceRoot, relativePath), pointer);
-      }
-    },
   };
 }
 
@@ -478,17 +525,13 @@ async function verifyExportDisclosureOffMain(input: {
   readonly workspaceId: string;
   readonly caller: StorageCaller;
   readonly expectedHead: ControlKnowledgeHead;
-  readonly expectedMounts: ReturnType<typeof readKnowledgeMounts>;
+  readonly expectedMounts: readonly KnowledgeMount[];
   readonly pages: Readonly<Record<string, string>>;
   readonly pointers: ReadonlyMap<string, SourcePointer>;
   readonly recheckAdmission?: (() => Promise<void> | void) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<void> {
   await input.recheckAdmission?.();
-  const scope = {
-    dataRoot: input.dataRoot,
-    scope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
-  };
   const turnIds = new Set<string>();
   const itemIds = new Set<string>();
   for (const [path, content] of Object.entries(input.pages)) {
@@ -497,15 +540,21 @@ async function verifyExportDisclosureOffMain(input: {
       else if (ref.startsWith('item:')) itemIds.add(ref.slice('item:'.length));
     }
   }
-  const current = await readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, {
-    checkTurnIds: [...turnIds],
-    checkItemIds: [...itemIds],
-    signal: input.signal,
-  });
+  const [current, currentMounts] = await Promise.all([
+    readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, {
+      checkTurnIds: [...turnIds],
+      checkItemIds: [...itemIds],
+      signal: input.signal,
+    }),
+    fileWorkerReadWorkspaceKnowledgeMounts(
+      { dataRoot: input.dataRoot, workspaceId: input.workspaceId },
+      input.signal
+    ),
+  ]);
   if (
     !current.head ||
     !isDeepStrictEqual(current.head, input.expectedHead) ||
-    !isDeepStrictEqual(readKnowledgeMounts(scope), input.expectedMounts)
+    !isDeepStrictEqual(currentMounts, input.expectedMounts)
   ) {
     throw new NotebookError('conflict');
   }
@@ -596,16 +645,13 @@ export async function exportKnowledgePackageOffMain(input: {
   }
   const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   const knowledgeRoot = join(workspaceRoot, 'knowledge');
-  assertCanonicalDirectory(knowledgeRoot);
-  const loaded = await loadNotebookForHead(workspaceRoot, head);
+  await fileWorkerAssertCanonicalDirs([knowledgeRoot], signal);
+  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
   const ownerScope = { kind: 'workspace' as const, workspaceId };
-  const scope = { dataRoot, scope: ownerScope };
-  const mounts = readKnowledgeMounts(scope);
+  const mounts = await fileWorkerReadWorkspaceKnowledgeMounts({ dataRoot, workspaceId }, signal);
   const revision = loaded.head.notebookCommit;
-  const [snapshot, rawPointers] = await Promise.all([
-    loaded.notebook.readRevisionAsync(revision),
-    loaded.notebook.readSourcePointersAsync(revision),
-  ]);
+  const snapshot = await loaded.notebook.readRevisionAsync(revision);
+  const rawPointers = await loaded.notebook.readSourcePointersAsync(revision);
   const pages = snapshot.files;
   const schema = loaded.scopeSchemaText;
   const pointers = decodeWorkspaceSourcePointers(workspaceId, loaded.head, schema, rawPointers);
@@ -662,6 +708,7 @@ export async function exportKnowledgePackageOffMain(input: {
       await capture(`pages/${path}`, content);
     }
     await capture('schema/scope-schema.yaml', schema);
+    const canonicalRawDirs = new Set<string>();
     for (const [id, pointer] of pointers) {
       await capture(`sources/${id}.md`, pointer.content);
       const ref = pointer.fields.contentRef;
@@ -676,10 +723,10 @@ export async function exportKnowledgePackageOffMain(input: {
         throw new NotebookError('recovery_required');
       }
       let parent = join(knowledgeRoot, 'raw');
-      assertCanonicalDirectory(parent);
+      canonicalRawDirs.add(parent);
       for (const segment of ref.locator.path.split('/').slice(0, -1)) {
         parent = join(parent, segment);
-        assertCanonicalDirectory(parent);
+        canonicalRawDirs.add(parent);
       }
       files.push({
         path: `raw/${ref.locator.path}`,
@@ -687,6 +734,9 @@ export async function exportKnowledgePackageOffMain(input: {
         contentDigest: ref.contentDigest,
         byteLength: pointer.fields.byteLength,
       });
+    }
+    if (canonicalRawDirs.size > 0) {
+      await fileWorkerAssertCanonicalDirs([...canonicalRawDirs], signal);
     }
     const manifest = await writeKnowledgePackageFormat({
       directory,
@@ -721,20 +771,21 @@ async function requireBootstrapSeedOffMain(input: {
   readonly knowledgeRoot: string;
   readonly signal?: AbortSignal | undefined;
 }) {
-  const [history, seed, rawPointers, proposalRows] = await Promise.all([
-    input.notebook.historyAsync({ revision: input.head.notebookCommit, limit: 2 }),
-    input.notebook.readRevisionAsync(input.head.notebookCommit),
-    input.notebook.readSourcePointersAsync(input.head.notebookCommit),
-    getCoreStorageClient(input.dataRoot).read(
-      await workspaceTarget(input.dataRoot, input.workspaceId, {
-        access: 'read',
-        signal: input.signal,
-      }),
-      knowledgeStorageOperations.ops.proposalListRows,
-      { workspaceId: input.workspaceId, caller: input.caller },
-      { signal: input.signal }
-    ),
-  ]);
+  const history = await input.notebook.historyAsync({
+    revision: input.head.notebookCommit,
+    limit: 2,
+  });
+  const seed = await input.notebook.readRevisionAsync(input.head.notebookCommit);
+  const rawPointers = await input.notebook.readSourcePointersAsync(input.head.notebookCommit);
+  const proposalRows = await getCoreStorageClient(input.dataRoot).read(
+    await workspaceTarget(input.dataRoot, input.workspaceId, {
+      access: 'read',
+      signal: input.signal,
+    }),
+    knowledgeStorageOperations.ops.proposalListRows,
+    { workspaceId: input.workspaceId, caller: input.caller },
+    { signal: input.signal }
+  );
   const parsedSchema = parseScopeKnowledgeSchema(input.scopeSchemaText);
   const defaultSchema =
     input.scopeSchemaText === DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT ||
@@ -768,7 +819,7 @@ async function requireBootstrapSeedOffMain(input: {
     failures.push('the Workspace must retain its default Knowledge schema');
   }
   const rawDir = join(input.knowledgeRoot, 'raw');
-  if (existsSync(rawDir) && readdirSync(rawDir).length > 0) {
+  if (!(await fileWorkerDirIsEmpty(rawDir, input.signal))) {
     failures.push('the Knowledge Base must not contain raw originals');
   }
   if (failures.length > 0) {
@@ -808,10 +859,19 @@ export async function importKnowledgePackageOffMain(input: {
     signal,
   } = input;
 
-  const manifest = await verifyKnowledgePackageFormat({
-    directory,
-    limits: KNOWLEDGE_PACKAGE_LIMITS,
-  });
+  let manifest: KnowledgePackageManifest;
+  try {
+    manifest = await verifyKnowledgePackageFormat({
+      directory,
+      limits: KNOWLEDGE_PACKAGE_LIMITS,
+    });
+  } catch (error) {
+    if (isLocalStorageFailure(error)) throw error;
+    throw new KnowledgePackageClientError(
+      error instanceof Error ? error.message : 'Invalid Knowledge package format.',
+      { cause: error }
+    );
+  }
   if (manifest.ownerScope.kind !== 'workspace') {
     throw new NotebookError('invalid_request');
   }
@@ -894,7 +954,7 @@ export async function importKnowledgePackageOffMain(input: {
     });
 
     const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-    const currentConfig = readCanonicalTextFile(configPath);
+    const currentConfig = await readRequiredTextOffMain(configPath, signal);
     const checkedMountNode = requireCreationManagedMount(currentConfig, knowledgeBaseId);
 
     const textEntries = manifest.contentInventory.filter((entry) => !entry.path.startsWith('raw/'));
@@ -905,7 +965,10 @@ export async function importKnowledgePackageOffMain(input: {
       throw new NotebookError('invalid_request');
     }
 
-    const schema = readCanonicalTextFile(join(directory, 'schema', 'scope-schema.yaml'));
+    const schema = await readRequiredTextOffMain(
+      join(directory, 'schema', 'scope-schema.yaml'),
+      signal
+    );
     if (!parseScopeKnowledgeSchema(schema).ok) throw new NotebookError('invalid_request');
 
     const pageFiles: Record<string, string> = Object.create(null);
@@ -917,18 +980,21 @@ export async function importKnowledgePackageOffMain(input: {
         rawPayloadFiles.set(entry.path.slice('raw/'.length), fullPath);
       } else if (entry.path.startsWith('pages/')) {
         if (entry.byteLength > 2 * 1024 * 1024) throw new NotebookError('invalid_request');
-        pageFiles[entry.path.slice('pages/'.length)] = readCanonicalTextFile(fullPath);
+        pageFiles[entry.path.slice('pages/'.length)] = await readRequiredTextOffMain(
+          fullPath,
+          signal
+        );
       } else if (entry.path.startsWith('sources/')) {
         if (entry.byteLength > 2 * 1024 * 1024) throw new NotebookError('invalid_request');
         const id = entry.path.slice('sources/'.length, -3);
         if (entry.path !== `sources/${id}.md`) throw new NotebookError('invalid_request');
-        sourceFiles.set(id, readCanonicalTextFile(fullPath));
+        sourceFiles.set(id, await readRequiredTextOffMain(fullPath, signal));
       } else if (entry.path !== 'schema/scope-schema.yaml') {
         throw new NotebookError('invalid_request');
       }
     }
 
-    const transfer = remintPackageSources({
+    const transfer = await remintPackageSourcesAsync({
       sourceFiles,
       rawPayloadFiles,
       scopeSchemaText: schema,
@@ -941,6 +1007,7 @@ export async function importKnowledgePackageOffMain(input: {
       targetWorkspaceId: workspaceId,
       sourceKnowledgeBaseId: manifest.knowledgeBaseId,
       targetKnowledgeBaseId: knowledgeBaseId,
+      signal,
     });
 
     const replacements = new Map([...transfer.sourcePins, ...transfer.references]);
@@ -1036,23 +1103,39 @@ export async function importKnowledgePackageOffMain(input: {
       publicationBytes: BigInt(publicationBytes) + 1_048_576n,
     });
     const copied: string[] = [];
-    const createdDirectories = new Set<string>();
+    const createdDirectories: string[] = [];
     const schemaProjectionPath = join(knowledgeRoot, 'schema', 'scope-schema.yaml');
-    const oldSchemaProjection = existsSync(schemaProjectionPath)
-      ? readCanonicalTextFile(schemaProjectionPath)
+    const existingSchemaProjection = await fileWorkerReadText(schemaProjectionPath, {
+      optional: true,
+      signal,
+    });
+    const oldSchemaProjection = existingSchemaProjection.exists
+      ? (existingSchemaProjection.text ?? loaded.scopeSchemaText)
       : loaded.scopeSchemaText;
-    let stagedDiskWrites = false;
+    let schemaProjectionWritten = false;
+    let configWritten = false;
+    let commitSubmitted = false;
 
     try {
       await recheckAdmission?.();
-      installKnowledgePackageFilesSync(
-        workspaceRoot,
-        transfer.payloadFiles,
-        copied,
-        createdDirectories,
-        reservation
-      );
-      transfer.verifyCopies(workspaceRoot);
+      signal?.throwIfAborted();
+      if (transfer.installItems.length > 0) {
+        const installed = await fileWorkerInstallPackageFiles({
+          workspaceRoot,
+          files: transfer.installItems,
+        });
+        copied.push(...installed.copied);
+        createdDirectories.push(...installed.createdDirectories);
+        if (installed.totalBytesWritten > 0) {
+          reservation.recordWritten(installed.totalBytesWritten);
+        }
+        if (!installed.ok) {
+          throw new NotebookError(
+            installed.code === 'invalid_request' ? 'invalid_request' : 'recovery_required'
+          );
+        }
+        signal?.throwIfAborted();
+      }
       const nextSchemaContent = await writeImmutableContentFileAsync(
         workspaceRoot,
         knowledgeBaseId,
@@ -1061,22 +1144,24 @@ export async function importKnowledgePackageOffMain(input: {
         'text/yaml',
         signal
       );
+      schemaProjectionWritten = true;
       await fileWorkerWriteAtomic(schemaProjectionPath, schema, { signal });
+      configWritten = true;
       await fileWorkerWriteAtomic(configPath, nextConfig, { signal });
-      stagedDiskWrites = true;
 
       const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
       const authority: NotebookCommitMetadata['authority'] = {
         kind: 'direct',
         instructionReference: `knowledge.package.import:${requestId}`,
       };
+      // Imported packages carry no trusted source context proving clear ancestry (docs/core/knowledge.md:181).
       const metadata: NotebookCommitMetadata = {
         summary: 'Import Knowledge package',
         changeRequest: { requestId, inputDigest },
         producer: actor,
         authority,
         sourceReferences: [...validation.sourceReferences],
-        externallyInfluenced: false,
+        externallyInfluenced: true,
       };
       const changes: Record<string, string | null> = Object.create(null);
       for (const path of Object.keys(seed.files)) {
@@ -1130,6 +1215,8 @@ export async function importKnowledgePackageOffMain(input: {
 
       await recheckAdmission?.();
       await reservation.assertAvailableAsync();
+      signal?.throwIfAborted();
+      commitSubmitted = true;
       const committed = await getCoreStorageClient(dataRoot).write(
         writeTarget,
         knowledgeStorageOperations.ops.packageImportCommit,
@@ -1156,24 +1243,43 @@ export async function importKnowledgePackageOffMain(input: {
         notebookRevision: committed.value.notebookRevision,
       });
     } catch (error) {
-      // Preserve any published or unknown outcome. Compensate local staging only when SQLite head is proved unchanged.
-      let headUnchanged = false;
+      // Distinguish known pre-submission failures from post-submission commits; never pass the
+      // caller's cancelled signal to inspection or compensation cleanup.
+      if (commitSubmitted) {
+        let headUnchanged = false;
+        try {
+          const after = await readHeadOffMain(dataRoot, workspaceId, caller, {
+            target: writeTarget,
+            signal: AbortSignal.timeout(5_000),
+          });
+          headUnchanged = after.head !== null && isDeepStrictEqual(after.head, loaded.head);
+        } catch {
+          headUnchanged = false;
+        }
+        if (!headUnchanged) {
+          throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+            cause: error,
+          });
+        }
+      }
+      const cleanupSignal = AbortSignal.timeout(5_000);
       try {
-        const after = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
-        headUnchanged = after.head !== null && isDeepStrictEqual(after.head, loaded.head);
-      } catch {
-        headUnchanged = false;
-      }
-      if (!headUnchanged) {
-        throw new NotebookError('recovery_required');
-      }
-      if (stagedDiskWrites) {
-        withCanonicalFileWriteAdmission(fileAdmission, () => {
-          writeFileAtomic(schemaProjectionPath, oldSchemaProjection);
-          writeFileAtomic(configPath, currentConfig);
+        if (configWritten) {
+          await fileWorkerWriteAtomic(configPath, currentConfig, { signal: cleanupSignal });
+        }
+        if (schemaProjectionWritten) {
+          await fileWorkerWriteAtomic(schemaProjectionPath, oldSchemaProjection, {
+            signal: cleanupSignal,
+          });
+        }
+        if (copied.length > 0 || createdDirectories.length > 0) {
+          await fileWorkerRemovePackageFiles({ copied, createdDirectories }, cleanupSignal);
+        }
+      } catch (cleanupError) {
+        throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+          cause: cleanupError,
         });
       }
-      removeKnowledgePackageFilesSync(copied, createdDirectories);
       throw error;
     } finally {
       reservation.release();
@@ -1286,7 +1392,7 @@ export function registerKnowledgePackageRoutesOffMain(
         });
       } catch (error) {
         try {
-          mapKnowledgeError(error);
+          mapKnowledgePackageError(error);
         } catch (mapped) {
           return asOperationError(mapped, projectOperationError(mapped), c.get('actor'));
         }

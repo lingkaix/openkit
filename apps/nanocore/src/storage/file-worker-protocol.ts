@@ -114,7 +114,65 @@ export type FileWorkerRequest =
       readonly configPath: string;
       readonly memoryRoot: string;
       readonly ensure: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-workspace-knowledge-mounts';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'dir-is-empty';
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'assert-canonical-dirs';
+      readonly paths: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'measure-files';
+      readonly paths: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'install-package-files';
+      readonly workspaceRoot: string;
+      readonly files: readonly {
+        readonly relativePath: string;
+        readonly sourcePath: string;
+        readonly expectedByteLength: number;
+        readonly expectedDigest: string;
+      }[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'remove-package-files';
+      readonly copied: readonly string[];
+      readonly createdDirectories: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'exec-notebook-git';
+      readonly repositoryPath: string;
+      readonly args: readonly string[];
+      readonly input?: string | undefined;
+      readonly author: string;
+      readonly maxBuffer: number;
+      readonly mutating: boolean;
     };
+
+/** Result of off-Main Knowledge package original installation (always includes partial tracking). */
+export interface FileWorkerInstallPackageFilesResult {
+  readonly ok: boolean;
+  readonly copied: readonly string[];
+  readonly createdDirectories: readonly string[];
+  readonly totalBytesWritten: number;
+  readonly code?: FileWorkerErrorCode | undefined;
+  readonly message?: string | undefined;
+}
 
 /** One Knowledge search match projected strictly inside the file worker (no page body on Main). */
 export interface FileWorkerKnowledgeSearchMatch {

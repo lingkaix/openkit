@@ -34,6 +34,40 @@ export async function createKnowledgePackageStaging(dataRoot: string) {
   return { root, remove: () => removePrivateTree(root) };
 }
 
+/** Typed client format/media-type/archive error for invalid Knowledge package uploads (400). */
+export class KnowledgePackageClientError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'KnowledgePackageClientError';
+  }
+}
+
+const STORAGE_ERRNO_CODES = new Set([
+  'EACCES',
+  'EAGAIN',
+  'EBUSY',
+  'EDQUOT',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'ENOENT',
+  'ENOMEM',
+  'ENOSPC',
+  'EPERM',
+  'EROFS',
+]);
+
+function isLocalStorageFailure(error: unknown): boolean {
+  if (error instanceof AggregateError) return true;
+  if (!error || typeof error !== 'object') return false;
+  const errno = (error as NodeJS.ErrnoException).errno;
+  if (typeof errno === 'number') return true;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (typeof code === 'string' && STORAGE_ERRNO_CODES.has(code)) return true;
+  if ((error as Error).name === 'StorageCapacityError') return true;
+  return false;
+}
+
 /** Extracts regular files into request-private staging before any native destination is touched. */
 export async function stageKnowledgePackage(
   request: Request,
@@ -44,7 +78,7 @@ export async function stageKnowledgePackage(
     request.headers.get('content-type')?.split(';')[0] !== KNOWLEDGE_PACKAGE_MEDIA_TYPE ||
     !request.body
   )
-    throw new Error('A streamed Knowledge package is required.');
+    throw new KnowledgePackageClientError('A streamed Knowledge package is required.');
   const archive = extract();
   const paths = new Set<string>();
   let bytes = 0;
@@ -54,7 +88,7 @@ export async function stageKnowledgePackage(
       framing += chunk.byteLength;
       callback(
         framing > KNOWLEDGE_PACKAGE_LIMITS.maxBytes + 16_777_216
-          ? new Error('Knowledge package stream exceeds its limit.')
+          ? new KnowledgePackageClientError('Knowledge package stream exceeds its limit.')
           : null,
         chunk
       );
@@ -93,7 +127,7 @@ export async function stageKnowledgePackage(
         (directoryEntry && size !== 0) ||
         bytes > KNOWLEDGE_PACKAGE_LIMITS.maxBytes
       )
-        throw new Error('Invalid Knowledge package archive member.');
+        throw new KnowledgePackageClientError('Invalid Knowledge package archive member.');
       paths.add(key);
       const reservation = await admission.reserveAsync({
         stagingBytes: BigInt(size),
@@ -110,7 +144,8 @@ export async function stageKnowledgePackage(
         target = join(directory, path);
         await makePrivateTreeDirectory(directoryEntry ? target : dirname(target));
         if (directoryEntry) {
-          for await (const _chunk of stream) throw new Error('Package directory has bytes.');
+          for await (const _chunk of stream)
+            throw new KnowledgePackageClientError('Package directory has bytes.');
           settled = true;
         } else {
           file = await open(
@@ -121,14 +156,17 @@ export async function stageKnowledgePackage(
           opened = true;
           let written = 0;
           for await (const chunk of stream) {
-            if (!(chunk instanceof Uint8Array)) throw new Error('Invalid package byte chunk.');
+            if (!(chunk instanceof Uint8Array))
+              throw new KnowledgePackageClientError('Invalid package byte chunk.');
             written += chunk.byteLength;
-            if (written > size) throw new Error('Package member exceeds its declared size.');
+            if (written > size)
+              throw new KnowledgePackageClientError('Package member exceeds its declared size.');
             await reservation.assertAvailableAsync();
             await file.writeFile(chunk);
             reservation.recordWritten(chunk.byteLength);
           }
-          if (written !== size) throw new Error('Package member is truncated.');
+          if (written !== size)
+            throw new KnowledgePackageClientError('Package member is truncated.');
           const closing = file;
           file = undefined;
           await closing.close();
@@ -172,7 +210,13 @@ export async function stageKnowledgePackage(
   } catch (error) {
     archive.destroy(error as Error);
     await feeding.catch(() => {});
-    throw error;
+    if (error instanceof KnowledgePackageClientError || isLocalStorageFailure(error)) {
+      throw error;
+    }
+    throw new KnowledgePackageClientError(
+      error instanceof Error ? error.message : 'Invalid Knowledge package archive.',
+      { cause: error }
+    );
   }
 }
 
