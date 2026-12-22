@@ -1,93 +1,21 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { ok } from '../test-support/core-process.js';
 import {
-  lastToolResult,
-  type ModelReply,
-  type ModelRequest,
-  startModelProvider,
-  useModelProvider,
-} from '../test-support/model-provider-stub.js';
+  arrangeGoalResult,
+  arrangeGoals,
+  disposeGoals,
+  patient,
+  planFor,
+  recordOf,
+  toolNames,
+} from '../test-support/goals.js';
+import { lastToolResult } from '../test-support/model-provider-stub.js';
 
-const providers: Awaited<ReturnType<typeof startModelProvider>>[] = [];
-afterAll(async () => {
-  await disposeCores();
-  for (const provider of providers) await provider.close();
-});
-
-const toolNames = ({ body }: ModelRequest): string[] =>
-  (body?.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
-/** The Goal record that a new Turn of the Coordinator starts from. */
-const recordOf = ({ body }: ModelRequest) => {
-  const last = body.messages.findLast(({ role }: { role: string }) => role === 'user');
-  return JSON.parse(last.content.map(({ text }: { text: string }) => text).join(''));
-};
-
-/** A Core whose Goals have a model, and one Workspace of a person. */
-async function arrange(answer: (request: ModelRequest) => ModelReply) {
-  const team = await seedTeam();
-  const provider = await startModelProvider(answer);
-  providers.push(provider);
-  await useModelProvider(team.dataRoot, provider);
-  const { workspaceId, dataRoot, owner } = team;
-  const start = () => startCore({ dataRoot, mode: 'server', identified: true });
-  let core = await start();
-  const call = (name: string, input: object, requestId = randomUUID()) =>
-    core.call(name, { workspaceId, ...input }, owner.session, requestId);
-  const goalOf = async (intent = 'Publish one field guide') => {
-    const { goal } = ok(await call('goal.create', { intent }));
-    const address = { threadId: goal.threadId, goalId: goal.goalId };
-    return {
-      address,
-      read: async () => ok(await call('goal.read', address)),
-      items: async () => ok(await call('thread.items', { threadId: goal.threadId })).items,
-    };
-  };
-  return {
-    ...team,
-    provider,
-    call,
-    goalOf,
-    restart: async () => {
-      await core.kill();
-      core = await start();
-    },
-  };
-}
-
-/** Proposes one Plan for exactly the Goal that the record shows. */
-function planFor(record: ReturnType<typeof recordOf>, boundaries = 'Local walks only') {
-  const { goalId, workspaceId, intent, intentRevision, changeRevision } = record.goal;
-  const container = { kind: 'goal', id: goalId, owner: { kind: 'workspace', workspaceId } };
-  return {
-    name: 'goal_plan_propose',
-    arguments: {
-      expectedRevision: changeRevision,
-      commitment: {
-        intentBasis: { revision: intentRevision, intent },
-        cards: [],
-        permittedAdjustments: 'The order of the walks',
-        completionEvidence: ['The published guide'],
-        boundaries,
-      },
-      goalDomain: {
-        id: 'field-guide',
-        scope: {
-          subjects: [{ kind: 'agent', id: 'local-worker' }],
-          actions: ['knowledge.read'],
-          resources: [{ kind: 'container', container }],
-        },
-        lifetime: { anchor: container },
-      },
-    },
-  };
-}
-
-const patient = { timeout: 20_000 };
+afterAll(disposeGoals);
 
 it('A-FLT-57: a new Goal wakes its Coordinator, which proposes a Plan that only a person can approve', async () => {
-  const { provider, goalOf, call } = await arrange((request) =>
+  const { provider, goalOf, call } = await arrangeGoals((request) =>
     lastToolResult(request) === undefined && recordOf(request).goal.activePlanVersionId === null
       ? { toolCalls: [planFor(recordOf(request))] }
       : { text: 'The Plan waits for a person.' }
@@ -132,7 +60,7 @@ it('A-FLT-57: a new Goal wakes its Coordinator, which proposes a Plan that only 
 });
 
 it('A-FLT-57: a change during a Turn of the Coordinator is considered by the next Turn', async () => {
-  const { provider, goalOf, call } = await arrange(() => ({ text: 'Considered.' }));
+  const { provider, goalOf, call } = await arrangeGoals(() => ({ text: 'Considered.' }));
   provider.answer = () => ({ text: 'Considering', hold: true });
   const { address, read } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
@@ -151,7 +79,10 @@ it('A-FLT-57: a change during a Turn of the Coordinator is considered by the nex
 });
 
 it('A-FLT-57: a Turn that a crash cut off is ended and the Goal is considered again after the start', async () => {
-  const { provider, goalOf, restart } = await arrange(() => ({ text: 'Considering', hold: true }));
+  const { provider, goalOf, restart } = await arrangeGoals(() => ({
+    text: 'Considering',
+    hold: true,
+  }));
   const { items, read } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
   provider.answer = () => ({ text: 'Nothing is due.' });
@@ -173,7 +104,10 @@ it('A-FLT-57: a Turn that a crash cut off is ended and the Goal is considered ag
 });
 
 it('A-FLT-57: goal.cancel stops the Coordinator, and its late answer is never published', async () => {
-  const { provider, goalOf, call } = await arrange(() => ({ text: 'Late answer', hold: true }));
+  const { provider, goalOf, call } = await arrangeGoals(() => ({
+    text: 'Late answer',
+    hold: true,
+  }));
   const { address, read, items } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
   const { goal } = await read();
@@ -193,7 +127,7 @@ it('A-FLT-57: goal.cancel stops the Coordinator, and its late answer is never pu
 
 it('A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds', async () => {
   let evidence = 'it_missing';
-  const { provider, goalOf, call, owner } = await arrange((request) => {
+  const { provider, goalOf, call, owner } = await arrangeGoals((request) => {
     const { goal } = recordOf(request);
     const last = lastToolResult(request);
     if (goal.activePlanVersionId === null)
@@ -283,53 +217,8 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
   expect(provider.requests).toHaveLength(asked);
 });
 
-/** A Goal with an approved Plan, whose Coordinator has handed in one result without evidence. */
-async function arrangeResult() {
-  const refusals: unknown[] = [];
-  const arranged = await arrange((request) => {
-    const { goal } = recordOf(request);
-    const last = lastToolResult(request);
-    if (goal.activePlanVersionId === null)
-      return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
-    if (last?.code) refusals.push(last.code);
-    if (last && !last.code) return { text: 'Handed in.' };
-    const candidate = {
-      intent: goal.intent,
-      intentRevision: goal.intentRevision,
-      planVersionId: goal.activePlanVersionId,
-      evidence: [],
-      unresolvedWork: last ? ['The published guide'] : [],
-      summary: 'The guide is written.',
-    };
-    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
-  });
-  const { call, goalOf, provider } = arranged;
-  const { address, read, items } = await goalOf();
-  const openRequest = async (operation: string) =>
-    (await read()).requests.find(
-      (request: { state: string; operation: string }) =>
-        request.state === 'pending' && request.operation === operation
-    );
-  const decide = (operation: string, pendingRequestId: string, decision = 'granted') =>
-    call(operation, { ...address, pendingRequestId, decision });
-  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Proposed.');
-  const plan = await openRequest('goal.plan.approve');
-  ok(await decide('goal.plan.approve', plan.requestId));
-  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in.');
-  provider.answer = () => ({ text: 'Late answer', hold: true });
-  /** A person proposes a newer Plan. */
-  const proposePlan = async () => {
-    const { goal } = await read();
-    const { arguments: proposal } = planFor({ goal }, 'Day walks only');
-    ok(await call('goal.plan.propose', { ...address, ...proposal }));
-    return openRequest('goal.plan.approve');
-  };
-  const result = await openRequest('goal.completion.accept');
-  return { ...arranged, address, read, items, openRequest, decide, proposePlan, result, refusals };
-}
-
 it('A-FLT-58: a result without evidence names what the Plan asks for as open work', async () => {
-  const { result, refusals } = await arrangeResult();
+  const { result, refusals } = await arrangeGoalResult();
   expect(refusals).toEqual(['goal_evidence_missing']);
   expect(result.exactIntent.candidate).toMatchObject({
     evidence: [],
@@ -338,7 +227,7 @@ it('A-FLT-58: a result without evidence names what the Plan asks for as open wor
 });
 
 it('A-PRT-61: a newer Plan leaves the decision about a result open, and an accepted result ends it', async () => {
-  const { read, decide, proposePlan, result, openRequest } = await arrangeResult();
+  const { read, decide, proposePlan, result, openRequest } = await arrangeGoalResult();
   const plan = await proposePlan();
   expect((await openRequest('goal.completion.accept')).requestId).toBe(result.requestId);
   const { goal, requests } = ok(await decide('goal.completion.accept', result.requestId));
@@ -351,7 +240,7 @@ it('A-PRT-61: a newer Plan leaves the decision about a result open, and an accep
 });
 
 it('A-PRT-61: a result for an older Plan cannot be accepted once a newer Plan is active', async () => {
-  const { read, decide, proposePlan, result } = await arrangeResult();
+  const { read, decide, proposePlan, result } = await arrangeGoalResult();
   const plan = await proposePlan();
   const { goal } = ok(await decide('goal.plan.approve', plan.requestId));
   expect(goal.activePlanVersionId).toBe(plan.exactIntent.planVersionId);
@@ -364,7 +253,7 @@ it('A-PRT-61: a result for an older Plan cannot be accepted once a newer Plan is
 });
 
 it('A-FLT-58: the plain response to a request also stops the running Coordinator', async () => {
-  const { provider, call, address, read, items, result } = await arrangeResult();
+  const { provider, call, address, read, items, result } = await arrangeGoalResult();
   ok(await call('goal.card.create', { ...address, description: 'Draw maps', priority: 1 }));
   await expect.poll(provider.waiting, patient).toBe(1);
   const raised = (await items()).findLast(
