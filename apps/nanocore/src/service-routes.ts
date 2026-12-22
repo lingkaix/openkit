@@ -17,10 +17,11 @@ export function registerServiceRoutes({
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly mode: CoreMode;
-  readonly turnExecutor: TurnExecutor;
+  /** The active turn runtime. Without one the service offers no turn capability. */
+  readonly turnExecutor?: TurnExecutor | undefined;
 }): void {
   app.get('/api/meta', (c) => {
-    if (mode === 'server') {
+    if (mode === 'server' || !turnExecutor) {
       return c.json(
         MetaResponseSchema.parse({
           protocolVersion: PROTOCOL_VERSION,

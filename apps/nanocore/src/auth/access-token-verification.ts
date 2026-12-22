@@ -10,13 +10,13 @@ import { verifyOpenKitAccessTokenOffMain } from './identity-storage.js';
  * Computes the SHA-256 hash on Main and sends only the hash to the Core storage worker;
  * never performs synchronous SQLite reads or writes on the Main loop.
  *
- * @param coreDb Open Core database handles (used only for canonical `dataRoot`).
+ * @param coreDb Data root whose Core database holds the tokens.
  * @param secret Presented bearer token secret.
  * @param options Optional verification clock and redacted source summary.
  * @returns Verified non-secret token identity or null.
  */
 export async function verifyOpenKitAccessTokenRecord(
-  coreDb: CoreDb,
+  coreDb: Pick<CoreDb, 'dataRoot'>,
   secret: string,
   options: {
     channel?: string;

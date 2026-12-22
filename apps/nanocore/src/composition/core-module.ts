@@ -1,11 +1,13 @@
-import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
-import type { Hono } from 'hono';
+import type { BootReadinessSnapshot, JsonOperationId } from '@openkit/app-api-schemas';
+import type { Hono, MiddlewareHandler } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreMode } from '../config/mode.js';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import type { AdmissionReaders, OperationAdmissionOwner } from '../operation-admission.js';
 import type { OperationImplementations } from '../operation-contract.js';
 import type { EntryPort } from '../operation-invocation.js';
+import type { FileBodyHandler } from '../operation-json-routes.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -26,11 +28,30 @@ export interface CoreServices {
   readonly readiness: () => BootReadinessSnapshot;
   /** Aborts when the process starts to shut down. */
   readonly shutdown: AbortSignal;
+  /** Checks a caller for a route or a job that is not a JSON operation. */
+  readonly admission: OperationAdmissionOwner;
   /**
    * Runs any composed operation with full admission. It is available after composition; call it from
    * a handler, a route or a background job, never while a module is created.
    */
   readonly invoke: EntryPort;
+}
+
+/**
+ * Live facts that configuration checks and readiness ask for.
+ *
+ * The module that holds a fact supplies it. While a fact is missing, the check that needs it reports
+ * the supply as unavailable.
+ */
+export interface LiveFacts
+  extends Partial<
+    Pick<
+      Parameters<typeof createRuntimeConfigManager>[0],
+      'providerCredentialConfigured' | 'readNanoHostResidentTurnLimit' | 'subscriptionAccounts'
+    >
+  > {
+  /** Tells whether every configured model can answer now. */
+  readonly modelsAvailable?: (() => boolean) | undefined;
 }
 
 /** The HTTP application that receives the routes. Authentication already runs before them. */
@@ -47,7 +68,18 @@ export interface CoreModule {
   readonly owner: string;
   /** The JSON operations that this owner implements. One operation has exactly one owner. */
   readonly operations?: Partial<OperationImplementations>;
-  /** Registers the routes that are not JSON operations. */
+  /** Reads of this owner that admission needs. One reader has exactly one owner. */
+  readonly readers?: AdmissionReaders;
+  /** Facts of this owner that configuration checks and readiness need. */
+  readonly facts?: LiveFacts;
+  /** Handles the operations whose request body is a stream of files. */
+  readonly fileBodies?: Partial<Record<JsonOperationId, FileBodyHandler>>;
+  /**
+   * Registers routes that check their own credential, such as those of a Worker or a Host. No person
+   * is authenticated before them; a route that a browser may call uses `browserOrigin` itself.
+   */
+  readonly selfAuthenticatedRoutes?: (app: CoreApp, browserOrigin: MiddlewareHandler) => void;
+  /** Registers the routes that are not JSON operations. The caller is authenticated already. */
   readonly routes?: (app: CoreApp) => void;
   /** Settles work that an earlier process left unfinished. It runs before the listeners open. */
   readonly recover?: () => Promise<void>;

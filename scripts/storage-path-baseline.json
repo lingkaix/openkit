@@ -30,10 +30,6 @@
   "app-update/preflight.ts": {
     "retired-path": 1
   },
-  "app.ts": {
-    "native-database": 9,
-    "retired-path": 2
-  },
   "artifact-catalog.ts": {
     "native-database": 1
   },
@@ -194,10 +190,6 @@
   },
   "governance-operation-implementations.ts": {
     "native-database": 3
-  },
-  "index.ts": {
-    "native-database": 4,
-    "retired-path": 1
   },
   "internal-agents/assistant-handoff-source.ts": {
     "native-database": 5
@@ -541,8 +533,8 @@
     "native-database": 1
   },
   "scheduler-records.ts": {
-    "native-database": 15,
-    "second-writer": 2
+    "native-database": 13,
+    "second-writer": 1
   },
   "storage/access-token-revocation-records.ts": {
     "native-database": 1,

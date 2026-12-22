@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from './core-write-entry.js';
 import {
@@ -17,6 +18,11 @@ import {
 interface WorkspaceDatabaseSelection {
   readonly lifecycleState: string;
   readonly generation: number | null;
+}
+
+interface ActiveWorkspaceDatabase {
+  readonly workspaceId: string;
+  readonly generation: number;
 }
 
 /**
@@ -48,6 +54,22 @@ export const workspaceTargetOperations = defineOwnerStorageOperations('Workspace
          FROM workspace_registry WHERE workspace_id = ?`,
         input.workspaceId
       ) ?? null,
+  },
+  activeSelections: {
+    kind: 'read',
+    op: 'workspace.active-database-selections',
+    families: ['core'],
+    validateInput: (): Record<string, never> => ({}),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as ActiveWorkspaceDatabase[],
+    handler: (ctx): ActiveWorkspaceDatabase[] =>
+      ctx.tx.all<{ workspaceId: string; generation: number }>(
+        `SELECT workspace_id AS workspaceId, active_db_generation AS generation
+         FROM workspace_registry
+         WHERE lifecycle_state = 'active' AND active_db_generation IS NOT NULL
+         ORDER BY workspace_id`
+      ),
   },
 });
 
@@ -119,14 +141,40 @@ export async function workspaceTarget(
   if (!admitted || selection.generation === null) {
     throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
   }
+  return selectedTarget(dataRoot, workspaceId, selection.generation);
+}
+
+/**
+ * Lists the current database target of every active Workspace for a background job.
+ *
+ * A Workspace that the start held is left out: its database must not be opened.
+ */
+export async function activeWorkspaceTargets(
+  dataRoot: string
+): Promise<StorageDbTarget<'workspace'>[]> {
+  const active = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceTargetOperations.ops.activeSelections,
+    {}
+  );
+  return active
+    .filter(({ workspaceId }) => isScopeAdmitted(dataRoot, 'workspace', workspaceId))
+    .map(({ workspaceId, generation }) => selectedTarget(dataRoot, workspaceId, generation));
+}
+
+function selectedTarget(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+): StorageDbTarget<'workspace'> {
   return {
     dbKey: `workspace:${workspaceId}`,
     dbPath: workspaceGenerationPath(
       join(dataRoot, 'workspaces', workspaceId),
       workspaceId,
-      selection.generation
+      generation
     ),
     scope: 'workspace',
-    generation: selection.generation,
+    generation,
   };
 }

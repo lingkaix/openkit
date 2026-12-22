@@ -26,7 +26,9 @@ const RULES = {
   'native-database': {
     find: /\bfrom 'better-sqlite3'|\bfrom 'drizzle-orm\/better-sqlite3'|\.sqlite\b|\bnew Database\(/g,
     say: 'use a registered read or write through getCoreStorageClient; no database handle on Main',
+    // Boot preparation runs before the storage worker starts and before a listener opens.
     owners: [
+      'storage/boot-preparation.ts',
       'storage/control-store.ts',
       'storage/core-write-operation-table.ts',
       'storage/db.ts',

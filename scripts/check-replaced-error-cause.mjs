@@ -149,7 +149,6 @@ administration/mcp-discovery-preview.ts 5ec5e8559136642f | Preview cleanup prese
 administrator-cleanup-operations.ts 4d7b920497239431 | Administrator cleanup maps unreadable operation storage to its unavailable result.
 administrator-cleanup-operations.ts 341bc02f1e135807 cf66df45f24bf069 | Administrator cleanup maps the failure to its unavailable response.
 app-dashboard.ts 980b3373823a2440 | Conversation navigation passes only the published read failure message.
-app.ts edd0e5c615fadfb0 dc2ec49daccad0a9 | The HTTP boundary translates worker control refusals and defers unresolved image settlement.
 artifact-judgements.ts 62f1ca67092d2303 | The owner translates missing or contradictory evidence into a recovery refusal.
 artifact-operations.ts a3a59590b1c55668 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 artifact-operations.ts 570c6fa30b2b0276 81bd81a5deee4020 8f25d21f72bccdbd fdf432ee499f7f74 12b1f92d92b68572 31ea795fa5f7abfd | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
@@ -284,7 +283,6 @@ runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a
 server-thread-operations.ts 2143ee27fc97fd88 6a59d1b8ea4c5028 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 skill-candidate-artifact.ts 5a70b7b9b3cec906 24707c526e899ed4 24707c526e899ed4 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/core-journal-native.ts 47f5147acfc8f114 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
 storage/host-desired-obligations.ts 72b9cf5cca3f3e95 760c0cc2ce08194f 057aded190ada5c4 | Host obligation checks translate invalid journal facts to an integrity refusal.
 storage/index-rebuild.ts a9b39e852f949dbb a9b39e852f949dbb c582c784389d2b16 | Retrieval returns an unavailable trace without exposing source evidence.
 storage/knowledge-package/operations.ts 4b824f2377fc989d 53193f1e45135db7 | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.

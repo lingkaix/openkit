@@ -16,7 +16,10 @@ import { type BetterAuthReadQuery, BetterAuthReadQuerySchema } from './better-au
 import { readBetterAuthOffMain, writeBetterAuthOffMain } from './identity-storage.js';
 
 /** One awaited SDK SQL stage routed 100% off-Main through Identity's storage operation. */
-export async function commitBetterAuthStage(coreDb: CoreDb, input: ControlBetterAuthInput) {
+export async function commitBetterAuthStage(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  input: ControlBetterAuthInput
+) {
   const context = await getCurrentAuthContext().catch(() => null);
   const authenticated =
     context?.method === 'POST' &&
@@ -109,7 +112,10 @@ function normalizeWhereInput(
 }
 
 /** Routes EVERY Better Auth read and write off-Main through Identity's registered storage operations. */
-export function nativeBetterAuthAdapter(coreDb: CoreDb, requireBootstrap: boolean) {
+export function nativeBetterAuthAdapter(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  requireBootstrap: boolean
+) {
   const unsupported = (): never => {
     throw new Error('Authentication operation has no configured owner.');
   };

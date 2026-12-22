@@ -321,7 +321,7 @@ export interface RecordWorkerTurnLaunchDecisionInput {
 /** Input for recording boot policy self-check decisions. */
 export interface RecordBootPolicySelfCheckDecisionsInput {
   /** Server-scope database handle. */
-  coreDb: CoreDb;
+  coreDb: Pick<CoreDb, 'dataRoot'>;
   /** Boot id that owns these decisions. */
   bootId: string;
   /** Loaded policy kernel. */

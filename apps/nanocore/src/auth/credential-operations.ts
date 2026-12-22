@@ -15,8 +15,8 @@ import {
 import { OperationError } from '../operation-error.js';
 import type { TurnExecutor } from '../runtime/types.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
-import { findSchedulerAdmissionForTurn } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
+import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import {
   AccessTokenScopeError,
@@ -85,7 +85,7 @@ function publicTokenRecord(record: OpenKitAccessTokenRecord): PublicOpenKitAcces
   };
 }
 
-async function publicOwnedAdminTokens(coreDb: CoreDb, userId: string) {
+async function publicOwnedAdminTokens(coreDb: Pick<CoreDb, 'dataRoot'>, userId: string) {
   const listed = await listOwnedServerAdminTokensOffMain(coreDb.dataRoot, userId);
   return { defaultTokenId: listed.defaultTokenId, items: listed.items.map(publicTokenRecord) };
 }
@@ -110,7 +110,7 @@ export interface WorkerRunTurnPort {
 
 /** Existing owners supplied by App assembly. */
 export interface InboundCredentialOwners {
-  readonly coreDb: CoreDb | undefined;
+  readonly coreDb: Pick<CoreDb, 'dataRoot'> | undefined;
   readonly mode: CoreMode;
   readonly store?: WorkerRunTurnPort | undefined;
   readonly workerControlGateway?: WorkerControlGateway | undefined;
@@ -181,11 +181,15 @@ export function createCommunicationCredentialOperationImplementations(
   const missing = () => new OperationError('credential_not_found', 'Credential not found.', 404);
   const communicationUnavailable = () =>
     new OperationError('channel_storage_unavailable', 'Communication storage is unavailable.', 503);
-  const runs = (userId: string) =>
-    owners.workerControlGateway?.listCredentialRuns().filter((run) => {
-      const admission = findSchedulerAdmissionForTurn(storage(), run);
-      return admission && responsibleUserIdForActor(admission.triggerActor) === userId;
-    }) ?? [];
+  const runs = async (userId: string) => {
+    const owned = [];
+    for (const run of owners.workerControlGateway?.listCredentialRuns() ?? []) {
+      const admission = await findSchedulerAdmissionForTurnOffMain(storage().dataRoot, run);
+      if (admission && responsibleUserIdForActor(admission.triggerActor) === userId)
+        owned.push(run);
+    }
+    return owned;
+  };
 
   return {
     'credential.list': async (_input, context) => {
@@ -244,7 +248,7 @@ export function createCommunicationCredentialOperationImplementations(
           issuedAt: new Date(binding.value.pairedAt).toISOString(),
         });
       }
-      for (const run of runs(actor.userId)) {
+      for (const run of await runs(actor.userId)) {
         const turn = owners.store?.getTurnById?.(run.turnId);
         items.push({
           kind: 'worker-run',
@@ -334,7 +338,7 @@ export function createCommunicationCredentialOperationImplementations(
           return { status: 'revoked' as const };
         }
         case 'worker-run': {
-          const run = runs(actor.userId).find((candidate) => candidate.turnId === input.id);
+          const run = (await runs(actor.userId)).find((candidate) => candidate.turnId === input.id);
           if (!run) throw missing();
           if (!owners.interruptWorkerTurn) {
             throw new OperationError(

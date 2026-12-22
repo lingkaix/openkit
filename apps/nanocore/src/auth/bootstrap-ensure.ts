@@ -5,7 +5,7 @@ import { ensureServerBootstrapTokenOffMain } from './identity-storage.js';
 
 /** Keeps the startup secret on Main until its Core storage write commits off-Main. */
 export async function ensureServerBootstrapTokenForStartup(
-  coreDb: CoreDb
+  coreDb: Pick<CoreDb, 'dataRoot'>
 ): Promise<ServerBootstrapTokenIssue | null> {
   const token = createOpenKitAccessTokenSecret();
   const issued = await ensureServerBootstrapTokenOffMain(coreDb.dataRoot, {

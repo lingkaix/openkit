@@ -13,7 +13,7 @@ import { APIError, createAuthEndpoint, createAuthMiddleware } from 'better-auth/
 import { resolveBindHost, resolveBindPort } from '../config/bind-host.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
-import { type CoreDb, getCoreDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 import {
   commitBetterAuthStage,
   nativeBetterAuthAdapter,
@@ -88,13 +88,13 @@ type AuthFacade = Pick<ReturnType<typeof createSdk>, 'api' | 'options' | '$conte
 /**
  * Creates Better Auth with Core Drizzle reads and acknowledged native mutation stages.
  *
- * @param coreDb Core database handles to bind.
+ * @param coreDb Data root whose Core database holds the accounts.
  * @param options Resolved startup mode, config, and environment.
  * @returns Better Auth server instance.
  * @throws Error when server mode has no strong deployment secret or active-user scope setup fails.
  */
 export function createBetterAuth(
-  coreDb: CoreDb = getCoreDb(),
+  coreDb: Pick<CoreDb, 'dataRoot'>,
   options: CreateBetterAuthOptions = {}
 ): AuthFacade {
   const env = options.env ?? process.env;
@@ -178,7 +178,7 @@ export function createBetterAuth(
 }
 
 function createSdk(
-  coreDb: CoreDb,
+  coreDb: Pick<CoreDb, 'dataRoot'>,
   mode: CoreMode,
   secret: string,
   options: CreateBetterAuthOptions,

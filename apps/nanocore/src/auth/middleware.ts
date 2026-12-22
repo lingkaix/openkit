@@ -15,7 +15,6 @@ import {
   actorFromSession,
 } from './identity.js';
 import { isLoopbackHost } from './loopback-host.js';
-import { isNanoHostTransportAdmissionPath } from './nanohost-transport-admission.js';
 import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from './nanohost-transport-token.js';
 import type { WorkspaceAccess } from './operation-authorizer.js';
 import { permitsRemoteMcp } from './operation-authorizer.js';
@@ -149,12 +148,7 @@ export function createAuthMiddleware(
   return async (c, next) => {
     const bootstrap = isBootstrapOperationPath(c.req.method, c.req.path);
     if (bootstrap || isPublicRoute(c.req.method, c.req.path)) {
-      if (
-        mode === 'server' &&
-        c.req.method === 'POST' &&
-        (bootstrap || isNanoHostTransportAdmissionPath(c.req.path)) &&
-        !acceptsSecretTransport(c)
-      ) {
+      if (mode === 'server' && c.req.method === 'POST' && bootstrap && !acceptsSecretTransport(c)) {
         return insecureTransport(c);
       }
 
@@ -271,19 +265,6 @@ export function createAuthMiddleware(
  */
 function isPublicRoute(method: string, path: string): boolean {
   if (path.startsWith('/api/auth/')) {
-    return true;
-  }
-
-  // Native NanoHost transport paths authenticate through the bound physical
-  // connection and must not enter the product / server-admin App API actor path.
-  if (method === 'POST' && isNanoHostTransportAdmissionPath(path)) {
-    return true;
-  }
-  if (
-    method === 'POST' &&
-    (path === '/api/nanohost/transport/objects/exchange' ||
-      path.startsWith('/api/nanohost/transport/objects/bytes/'))
-  ) {
     return true;
   }
 

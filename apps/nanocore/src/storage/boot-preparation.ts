@@ -1,0 +1,96 @@
+import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
+import {
+  assertSqliteIntegrity,
+  type CoreDb,
+  listChildDirectories,
+  openBootVerifiedWorkspaceDb,
+  openCoreDbWithIntegrityCheck,
+  openUserDb,
+  verifyExistingCoreBaseline,
+} from './db.js';
+import { userDbPath, workspaceDbPath } from './fs-layout.js';
+import { applyMigrations, applyScopedMigrations, listAppliedMigrationIds } from './migrate.js';
+
+/**
+ * Checks and migrates every database of the data root.
+ *
+ * This is the only database work that the main thread does itself. It runs under the data-root lock,
+ * before the storage worker and the listeners exist, and closes every handle that it opened. A
+ * damaged Core stops the start; a damaged User or Workspace is held and the others start.
+ */
+export async function prepareDatabases(
+  dataRoot: string,
+  options: { readonly freshInitialization: boolean }
+): Promise<{ readonly migrationIds: string[] }> {
+  if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
+  const core = openCoreDbWithIntegrityCheck(dataRoot, options);
+  try {
+    applyMigrations(core);
+    holdUnusableWorkspaces(core);
+    for (const userId of listChildDirectories(join(dataRoot, 'users')))
+      prepareScope(dataRoot, 'user', userId, () => openUserDb(dataRoot, userId));
+    for (const { workspaceId } of registeredWorkspaces(core))
+      prepareScope(dataRoot, 'workspace', workspaceId, () =>
+        openBootVerifiedWorkspaceDb(dataRoot, workspaceId)
+      );
+    return { migrationIds: listAppliedMigrationIds(core) };
+  } finally {
+    core.sqlite.close();
+  }
+}
+
+/** Active Workspaces with a selected database. An archived one is read as it was stored. */
+function registeredWorkspaces(core: CoreDb): Array<{ readonly workspaceId: string }> {
+  return core.sqlite
+    .prepare(
+      `SELECT workspace_id AS workspaceId FROM workspace_registry
+       WHERE lifecycle_state = 'active' AND active_db_generation IS NOT NULL
+       ORDER BY workspace_id`
+    )
+    .all() as Array<{ workspaceId: string }>;
+}
+
+/** Holds a deleted Workspace that still has files, and a registered one whose database is gone. */
+function holdUnusableWorkspaces(core: CoreDb): void {
+  const { dataRoot } = core;
+  const deleted = new Set(
+    core.sqlite
+      .prepare("SELECT workspace_id FROM workspace_registry WHERE lifecycle_state = 'deleted'")
+      .pluck()
+      .all() as string[]
+  );
+  for (const workspaceId of deleted)
+    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });
+  for (const { workspaceId } of registeredWorkspaces(core))
+    if (!hasContent(workspaceDbPath(dataRoot, workspaceId)))
+      refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'database' });
+}
+
+function hasContent(path: string): boolean {
+  return existsSync(path) && statSync(path).size > 0;
+}
+
+/** Checks and migrates one User or Workspace database, and holds that scope when it fails. */
+function prepareScope(
+  dataRoot: string,
+  scope: 'user' | 'workspace',
+  id: string,
+  open: () => Parameters<typeof applyScopedMigrations>[0]
+): void {
+  if (!isScopeAdmitted(dataRoot, scope, id)) return;
+  try {
+    assertSqliteIntegrity(
+      scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id)
+    );
+    const database = open();
+    try {
+      applyScopedMigrations(database);
+    } finally {
+      database.sqlite.close();
+    }
+  } catch {
+    refuseScope(dataRoot, { scope, id, check: 'database' });
+  }
+}

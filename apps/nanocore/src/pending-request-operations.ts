@@ -31,7 +31,9 @@ import type { StorageDbTarget } from './storage/core-write-entry.js';
 export type { GateActorAuthority, GateRecord, PendingRequestRecord };
 
 /** Resolves the active selected Workspace SQLite target (path + generation) for off-Main Gate ops. */
-export type ResolveWorkspaceStorageTarget = (workspaceId: string) => StorageDbTarget<'workspace'>;
+export type ResolveWorkspaceStorageTarget = (
+  workspaceId: string
+) => StorageDbTarget<'workspace'> | Promise<StorageDbTarget<'workspace'>>;
 
 /** Evaluates live deciding authority on Main from authenticated Actor + Core/Policy state. */
 export type EvaluateGateActorAuthority = (input: {
@@ -67,7 +69,7 @@ export function createPendingRequestOperationImplementations({
     'approval.respond': async (input, context) => {
       const actor = context.actor as Actor;
       try {
-        const target = resolveWorkspaceTarget(input.workspaceId);
+        const target = await resolveWorkspaceTarget(input.workspaceId);
         const actorAuthority = await evaluateActorAuthority({
           actor,
           workspaceId: input.workspaceId,
@@ -125,7 +127,7 @@ export function createPendingRequestOperationImplementations({
     'question.answer': async (input, context) => {
       const actor = context.actor as Actor;
       try {
-        const target = resolveWorkspaceTarget(input.workspaceId);
+        const target = await resolveWorkspaceTarget(input.workspaceId);
         const actorAuthority = await evaluateActorAuthority({
           actor,
           workspaceId: input.workspaceId,
@@ -168,7 +170,7 @@ export function createPendingRequestOperationImplementations({
     'pending-request.withdraw': async (input, context) => {
       const actor = context.actor as Actor;
       try {
-        const target = resolveWorkspaceTarget(input.workspaceId);
+        const target = await resolveWorkspaceTarget(input.workspaceId);
         const actorAuthority = await evaluateActorAuthority({
           actor,
           workspaceId: input.workspaceId,

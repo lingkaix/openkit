@@ -161,7 +161,7 @@ function writeServerBootstrapTokenFile(
  * clears the operator emission file before committing, and executes the atomic Core write off-Main.
  */
 export async function consumeServerBootstrapToken(
-  coreDb: CoreDb,
+  coreDb: Pick<CoreDb, 'dataRoot'>,
   input: ConsumeServerBootstrapTokenInput
 ): Promise<ConsumeServerBootstrapTokenResult> {
   const now = input.now ?? new Date();

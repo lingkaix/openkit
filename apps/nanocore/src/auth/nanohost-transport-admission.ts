@@ -511,16 +511,6 @@ export function registerNanoHostTransportAdmissionRoutes({
   });
 }
 
-/**
- * Returns whether a path is a NanoHost transport admission route.
- *
- * @param path Request pathname.
- * @returns True only for the native admission path.
- */
-export function isNanoHostTransportAdmissionPath(path: string): boolean {
-  return path === '/api/nanohost/transport/session/admit';
-}
-
 function unavailableAdmission(): Response {
   return asApiError(
     'NanoHost transport token storage is unavailable.',

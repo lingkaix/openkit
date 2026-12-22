@@ -4,20 +4,13 @@
  * Owns process-local connection-generation admission for one configured
  * NanoHost identity: at most one authoritative generation, successor work
  * blocked until the predecessor is fenced, and late predecessor rejection
- * after fencing. Also exposes the non-loopback bind TLS requirement policy
- * consumed by the real listener owner in `index.ts` (Unit 2).
+ * after fencing.
  */
 
 import { randomUUID } from 'node:crypto';
 import { Http2ServerRequest } from 'node:http2';
 
-import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-import type {
-  ExactCloseIdentity,
-  HostTenureBinding,
-  TargetPublicationBarrier,
-} from '../storage/core-write-ports.js';
-import { isLoopbackHost } from './loopback-host.js';
+import type { HostTenureBinding, TargetPublicationBarrier } from '../storage/core-write-ports.js';
 import { createNanoHostSessionAuthorityExtensions } from './nanohost-transport-helpers.js';
 
 /** Role of one connection generation for a NanoHost identity. */
@@ -45,16 +38,6 @@ export interface NanoHostTransportPhysicalConnectionCloseResult {
   readonly connectionId?: string | null;
   /** Original close occurrence key handed to the publication barrier before waiting (W7). */
   readonly originalOccurrenceKey?: string | null;
-}
-
-/** Resolved dedicated NanoHost native HTTP/2 listener. */
-export interface NanoHostTransportListener {
-  /** Local hostname passed to the native listener. */
-  readonly hostname: string;
-  /** Local TCP port passed to the native listener. */
-  readonly port: number;
-  /** Whether the listener requires server-authenticated TLS. */
-  readonly secure: boolean;
 }
 
 /** Input for binding one authority-allocated generation to a physical connection. */
@@ -518,53 +501,6 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       return authoritativeByIdentity.get(identityId) ?? null;
     },
   };
-}
-
-/**
- * Returns whether a NanoCore bind host requires server-authenticated TLS for
- * the NanoHost transport boundary.
- *
- * Non-loopback binds require server-authenticated TLS. Exact same-host
- * loopback is the only plaintext exception. Listener application of this
- * policy belongs to `index.ts` (Unit 2).
- *
- * @param bindHost Resolved NanoCore bind host.
- * @returns True when server-authenticated TLS is required.
- */
-export function bindRequiresServerAuthenticatedTls(bindHost: string): boolean {
-  return !isLoopbackHost(bindHost);
-}
-
-/**
- * Resolves the dedicated native HTTP/2 listener from authored NanoHost config.
- *
- * Plaintext is admitted only when both the local bind and advertised
- * rendezvous are loopback. The App listener has no fallback authority.
- *
- * @param config Optional configured NanoHost deployment.
- * @param appPort Resolved App listener port.
- * @returns Dedicated listener or null when NanoHost is not configured.
- * @throws Error when plaintext would cross a non-loopback boundary.
- */
-export function resolveNanoHostTransportListener(
-  config: OpenKitNanoHostConfig | undefined,
-  appPort: number
-): NanoHostTransportListener | null {
-  if (!config) {
-    return null;
-  }
-  if (config.bind.port === appPort) {
-    throw new Error('App and NanoHost listeners must use distinct TCP ports.');
-  }
-
-  const rendezvous = new URL(config.rendezvousUrl);
-  const hostname = config.bind.host.replace(/^\[(.*)\]$/u, '$1');
-  const secure = rendezvous.protocol === 'https:';
-  if (!secure && (!isLoopbackHost(hostname) || !isLoopbackHost(rendezvous.hostname))) {
-    throw new Error('Plaintext NanoHost HTTP/2 requires loopback listener and rendezvous hosts.');
-  }
-
-  return { hostname, port: config.bind.port, secure };
 }
 
 /**

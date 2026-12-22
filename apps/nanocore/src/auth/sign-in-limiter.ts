@@ -42,7 +42,7 @@ export function signInSource(
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
 
 /** Complements the SDK's source limiter with per-account admission and native threshold Audit, without durable counters. */
-export function createSignInLimiter(coreDb: CoreDb) {
+export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
   const accounts = new Map<string, Bucket>();
   const sources = new Map<string, Bucket>();
   const bucket = (entries: Map<string, Bucket>, key: string): Bucket | null => {
