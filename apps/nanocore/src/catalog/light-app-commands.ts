@@ -1,5 +1,4 @@
 import type { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { Write } from '../generative-kernel/app-operations.js';
 import { appSender } from '../generative-kernel/commands.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
@@ -7,6 +6,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageWriteOperationToken } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import type { SupplyWrite } from './light-app-operations.js';
 import { definitionOperations } from './light-app-operations.js';
 
 const ops = definitionOperations.ops;
@@ -39,12 +39,24 @@ export function createDefinitionOperations(dataRoot: string) {
       { signal: context.signal }
     );
   async function write<I extends Scope & { expectedRevision: number }, O>(
-    op: StorageWriteOperationToken<string, 'Light Apps', 'workspace', Write<I>, O>,
+    op: StorageWriteOperationToken<string, 'Light Apps', 'workspace', SupplyWrite<I>, O>,
     input: I,
     context: AdmittedOperationContext
   ) {
     const db = await target(input, context, 'write');
-    const payload = { caller: context.caller, sender: appSender(context), input };
+    // Admission has checked both entry ceilings. Carry the exact delegated credential, never its value.
+    const delegatedCredentialId =
+      context.kind === 'public' &&
+      context.actor.kind === 'token' &&
+      context.actor.tokenScope === 'server-admin'
+        ? (context.actor.tokenId ?? null)
+        : null;
+    const payload = {
+      caller: context.caller,
+      sender: appSender(context),
+      input,
+      delegatedCredentialId,
+    };
     try {
       return (await client().write(db, op, payload, { signal: context.signal })).value;
     } catch (error) {

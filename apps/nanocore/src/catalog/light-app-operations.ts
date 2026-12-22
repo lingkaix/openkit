@@ -7,7 +7,7 @@ import {
   ResourceCatalogIdSchema,
   ResourceDigestSchema,
 } from '@openkit/config-schema';
-import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { AccessTokenIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -29,6 +29,7 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { authorizeServerCaller } from '../storage/storage-caller.js';
 import {
   DefinitionExportSchema,
   exportWorkspaceLightAppDefinition,
@@ -77,6 +78,24 @@ function read<I extends Scope, O>(
   } as const;
 }
 
+export interface SupplyWrite<I> extends Write<I> {
+  delegatedCredentialId: string | null;
+}
+function authorizeSupply(ctx: StorageReadContext, request: SupplyWrite<Scope>) {
+  const membership = authorize(ctx, request);
+  if (!membership.allowed) return membership;
+  const admin = authorizeServerCaller(request.caller);
+  const { delegatedCredentialId, sender } = request;
+  if (
+    !admin.allowed ||
+    !delegatedCredentialId ||
+    sender.authentication?.credentialKind !== 'token' ||
+    sender.authentication.credentialId !== delegatedCredentialId
+  )
+    throw new StorageOperationRefusalError('forbidden');
+  return admin;
+}
+
 /** The Workspace receipt locates the entry. Its Audit fact identifies the immutable version, even after a new default. */
 function mutation<I extends Command>(
   op: string,
@@ -101,8 +120,16 @@ function mutation<I extends Command>(
     op,
     families: ['workspace'],
     bindSubject: workspaceSubject,
-    authorize,
-    validateInput: (value: unknown) => parseWrite(schema, value),
+    authorize: authorizeSupply,
+    validateInput: (value: unknown): SupplyWrite<I> => {
+      const parsed = z
+        .object({ delegatedCredentialId: AccessTokenIdSchema.nullable() })
+        .passthrough()
+        .safeParse(value);
+      if (!parsed.success) throw new StorageOperationRefusalError('forbidden');
+      const { delegatedCredentialId, ...request } = parsed.data;
+      return { ...parseWrite(schema, request), delegatedCredentialId };
+    },
     validateOutput: (value: unknown) => published.parse(value),
     receipt: {
       mode: 'required',
@@ -114,7 +141,7 @@ function mutation<I extends Command>(
         responseKind: 'light_app_definition',
         responseId: id(input),
       }),
-      authorizeReplay: authorize,
+      authorizeReplay: authorizeSupply,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
         if (event(tx, input)) throw new StorageOperationRefusalError('recovery_required');
       },

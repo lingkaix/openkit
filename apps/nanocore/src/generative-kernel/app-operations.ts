@@ -246,7 +246,7 @@ function creation<I extends { workspaceId: string; requestId: string }>(
 ) {
   type Creation = Write<I>;
   function createdId({ input }: Creation) {
-    return allocateAppId(input.workspaceId, input.requestId);
+    return allocateAppId(input.workspaceId, input.requestId, commandName);
   }
   return {
     kind: 'write',

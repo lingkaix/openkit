@@ -151,13 +151,14 @@ export function createKernelOperations(dataRoot: string) {
   });
   const publicationTarget = async (
     input: { workspaceId: string; requestId: string },
-    context: AdmittedOperationContext
+    context: AdmittedOperationContext,
+    operation: 'kernel.apps.create' | 'kernel.apps.instantiate'
   ) => {
     await target(scope(input.workspaceId, context), 'write');
     return lightAppTarget(
       dataRoot,
       input.workspaceId,
-      allocateAppId(input.workspaceId, input.requestId)
+      allocateAppId(input.workspaceId, input.requestId, operation)
     );
   };
   const evolve = async (
@@ -199,7 +200,7 @@ export function createKernelOperations(dataRoot: string) {
     'kernel.apps.instantiate': async (input, context) =>
       (
         await client().write(
-          await publicationTarget(input, context),
+          await publicationTarget(input, context, 'kernel.apps.instantiate'),
           apps.instantiate,
           command(input, context),
           { signal: context.signal }
@@ -208,7 +209,7 @@ export function createKernelOperations(dataRoot: string) {
     'kernel.apps.create': async (input, context) =>
       (
         await client().write(
-          await publicationTarget(input, context),
+          await publicationTarget(input, context, 'kernel.apps.create'),
           apps.create,
           command(input, context),
           { signal: context.signal }

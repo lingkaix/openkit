@@ -35,8 +35,12 @@ export function uuidBytes(value: string): Buffer {
  * @param requestId Caller request id.
  * @returns Deterministic app UUID.
  */
-export function allocateAppId(workspaceId: string, requestId: string): string {
-  return uuidv5(`openkit:kernel.apps.create:${workspaceId}:${requestId}`);
+export function allocateAppId(
+  workspaceId: string,
+  requestId: string,
+  command: 'kernel.apps.create' | 'kernel.apps.instantiate' = 'kernel.apps.create'
+): string {
+  return uuidv5(`openkit:${command}:${workspaceId}:${requestId}`);
 }
 
 /**
