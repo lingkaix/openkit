@@ -160,7 +160,11 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
   | {
       readonly mode: 'required';
       readonly commandName: string;
-      readonly ttlMs?: number | undefined;
+      /**
+       * How long a repeat finds this receipt; 7 days when omitted. `null` keeps it forever, for a
+       * sender that may repeat at any time. The receipt table allows that only for named commands.
+       */
+      readonly ttlMs?: number | null | undefined;
       readonly keyFromInput: RejectAsync<(payload: TPayload) => SyncValue<ReceiptDescriptor>>;
       /**
        * Mandatory current replay read-authority decision (distinct from mutation permission, A2).
@@ -322,7 +326,7 @@ export type AnyStorageOperationSpec =
         | {
             readonly mode: 'required';
             readonly commandName: string;
-            readonly ttlMs?: number | undefined;
+            readonly ttlMs?: number | null | undefined;
             readonly keyFromInput: (payload: never) => ReceiptDescriptor;
             readonly authorizeReplay: (
               ctx: StorageReadContext,
@@ -760,7 +764,7 @@ interface DerivedReceiptMetadata {
   readonly inputHash: string;
   readonly responseKind: string;
   readonly responseId: string;
-  readonly ttlMs: number;
+  readonly ttlMs: number | null;
 }
 
 /** Pre-validated write invocation produced BEFORE opening any SQLite file (CR-STORAGE-INV-1222 #2). */
@@ -810,7 +814,7 @@ function validateAndDeriveReceipt(
   const requestKey = storageIdempotencyKey(commandName, descriptor.requestId, descriptor.scope);
   const inputHash = sha256CanonicalJson(descriptor.semanticInput);
   const scopeJson = JSON.stringify(descriptor.scope);
-  const ttlMs = entry.receipt.ttlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS;
+  const { ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS } = entry.receipt;
 
   if (callerIdempotency !== undefined) {
     const callerKey = storageIdempotencyKey(
@@ -953,8 +957,8 @@ function enforceAuthorityDecision<TGrant>(
  * Validates retained receipt identity, locator, and expiry metadata against the derived receipt
  * contract before treating a row as live or expired (CR-STORAGE-INV-1222 #5, A6).
  *
- * Refuses NULL/invalid expiry (enforcing the 7-day bound unless an accepted exception exists) and
- * refuses any stored `command_name`, `request_id`, `scope_json`, `response_kind`, or `response_id`
+ * Refuses an expiry that the operation does not declare: a missing or too distant one for a receipt
+ * that ends, and any at all for a receipt that is kept forever. Refuses any stored `command_name`, `request_id`, `scope_json`, `response_kind`, or `response_id`
  * mismatch against the derived receipt.
  */
 function classifyStoredReceipt(
@@ -997,6 +1001,14 @@ function classifyStoredReceipt(
     });
   }
 
+  if (derived.ttlMs === null) {
+    if (existing.expiresAt === null) return 'live';
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner,
+      check: 'receipt-expiry-invalid',
+      stage: 'replay',
+    });
+  }
   if (existing.expiresAt === null) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner,
@@ -1222,7 +1234,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         const requested = readRequestedKey(entry, readCtx, ready.payload, derived.responseId);
         runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
 
-        const expiresAt = new Date(nowMs + derived.ttlMs).toISOString();
+        const expiresAt =
+          derived.ttlMs === null ? null : new Date(nowMs + derived.ttlMs).toISOString();
         let writtenChanges: number;
         if (existing) {
           // Expired receipt with verified absence of prior effect: replace closed metadata row via runner permit.
