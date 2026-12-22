@@ -45,16 +45,17 @@ export async function useTool(
   return structuredContent;
 }
 
-/** A seed whose Policy restricts one Tool for the owner of the Workspace. */
+/** A seed whose Policy restricts one Tool, of OpenKit itself by default, for the owner of the Workspace. */
 export async function restrictTool(
   seed: WorkerSeed,
   toolName: string,
-  effect: 'prohibit' | 'require_approval'
+  effect: 'prohibit' | 'require_approval',
+  serverId = 'openkit-work'
 ): Promise<WorkerSeed> {
   const { administrator, owner, workspaceId } = seed.team;
   const dataRoot = await copyRoot(seed.team.dataRoot);
   await arrangeToolRestriction(dataRoot, administrator.userId, {
-    serverId: 'openkit-work',
+    serverId,
     toolName,
     effect,
     workspaceId,

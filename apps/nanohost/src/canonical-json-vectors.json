@@ -1,0 +1,32 @@
+[
+  {
+    "value": {
+      "present": "kept"
+    },
+    "bytes": "{\"present\":\"kept\"}"
+  },
+  {
+    "value": {
+      "present": "kept",
+      "optional": null
+    },
+    "bytes": "{\"optional\":null,\"present\":\"kept\"}"
+  },
+  {
+    "value": {
+      "": true,
+      "😀": false,
+      "a": {
+        "z": 1,
+        "a": "a\t\r\n\"\\\u0000\b\f/雪"
+      }
+    },
+    "bytes": "{\"a\":{\"a\":\"a\\t\\r\\n\\\"\\\\\\u0000\\b\\f/雪\",\"z\":1},\"😀\":false,\"\":true}"
+  },
+  {
+    "value": {
+      "range": [-9007199254740991, 0, 9007199254740991]
+    },
+    "bytes": "{\"range\":[-9007199254740991,0,9007199254740991]}"
+  }
+]

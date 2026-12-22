@@ -2,6 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { deriveEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -19,6 +21,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
+import { restrictTool } from '../test-support/worker-tools.js';
 
 /*
  * What a Worker can do with a tool server that an administrator registered for the team.
@@ -39,6 +42,7 @@ beforeAll(async () => {
   upstream = await createMcpHttpStub({
     toolNames: ['echo', 'erase'],
     onCall: (message) => received.push(message),
+    callFaults: true,
   });
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
@@ -97,9 +101,9 @@ async function bind(core: Core, change: Readonly<Record<string, unknown>>) {
 const resultOf = ({ text }: { readonly text: string }) => JSON.parse(text).result;
 
 /** A Worker that runs until the test ends it. */
-async function running() {
-  const { workspaceId, owner } = seed.team;
-  const { core, host } = await openWorkers(seed);
+async function running(from = seed) {
+  const { workspaceId, owner } = from.team;
+  const { core, host } = await openWorkers(from);
   host.worker = (turn) => turn.start();
   const start = async () => {
     const task = await startTask(core, workspaceId, owner);
@@ -123,6 +127,9 @@ async function running() {
           .map(({ status, errorCode }: Record<string, unknown>) => errorCode ?? status)
           .sort(),
         used: usageRecords.length,
+        statusOf: Object.fromEntries(
+          capabilityCalls.map(({ id, status }: Record<string, string>) => [id, status])
+        ),
       };
     },
   };
@@ -134,7 +141,7 @@ const namesOf = async (worker: WorkerTurn) => {
   return resultOf(reply).tools.map(({ name }: { name: string }) => name);
 };
 
-async function call(worker: WorkerTurn, message: unknown, id?: string, name = 'echo') {
+async function call(worker: WorkerTurn, message: unknown, id?: string | number, name = 'echo') {
   const reply = await worker.tool(SERVER, name, { message } as Record<string, string>, id);
   accepted(reply);
   expect(reply.text).not.toContain(SECRET);
@@ -166,7 +173,7 @@ it('reaches the server with its credential, which the Worker never sees, and rec
     structuredContent: { code: 'tool_unavailable' },
   });
   expect(received).toEqual(['hello']);
-  expect(await calls()).toEqual({
+  expect(await calls()).toMatchObject({
     ends: ['mcp-invalid-arguments', 'succeeded', 'tool_unavailable'],
     used: 1,
   });
@@ -177,6 +184,75 @@ it('reaches the server with its credential, which the Worker never sees, and rec
   expect(JSON.stringify(receipts)).not.toContain(SECRET);
 });
 
+/** The exact name of a call. `worker-tool-call-identity.contract.test.ts` states the rule. */
+const idOf = ({ lineage }: WorkerTurn, protocolId: string | number, message: string) =>
+  deriveEntityId('cap', [
+    'mcp',
+    lineage.packageSnapshotId,
+    SERVER,
+    'tools/call',
+    protocolId,
+    sha256CanonicalJson({ toolName: 'echo', input: { message } }),
+  ]);
+
+it('A-PRT-104: the number, its type and the content name a call, and the list that Core reads is a call of its own', async () => {
+  const { worker, calls } = await running();
+  expect(await namesOf(worker)).toEqual(['echo']);
+  expect(await namesOf(worker)).toEqual(['echo']);
+  const [list, ...others] = Object.keys((await calls()).statusOf);
+  expect(others).toEqual([]);
+  received.length = 0;
+  await call(worker, 'one', 5);
+  await call(worker, 'one', '5');
+  // A client that started again counts from the start. Its new call is not the earlier one.
+  await call(worker, 'two', 5);
+  expect(await call(worker, 'one', 5)).toMatchObject({
+    structuredContent: { code: 'already_ran' },
+  });
+  expect(received).toEqual(['one', 'one', 'two']);
+  expect((await calls()).statusOf).toEqual({
+    [list!]: 'succeeded',
+    [idOf(worker, 5, 'one')]: 'succeeded',
+    [idOf(worker, '5', 'one')]: 'succeeded',
+    [idOf(worker, 5, 'two')]: 'succeeded',
+  });
+});
+
+it('A-FLT-60: a repeat of a call whose end is unknown does not reach the server again', async () => {
+  const { worker, calls } = await running();
+  received.length = 0;
+  const unknown = { isError: true, structuredContent: { code: 'outcome_unknown' } };
+  expect(await call(worker, 'crash', 5)).toMatchObject(unknown);
+  expect(await call(worker, 'crash', 5)).toMatchObject(unknown);
+  expect(received).toEqual(['crash']);
+  expect((await calls()).statusOf).toMatchObject({ [idOf(worker, 5, 'crash')]: 'unknown' });
+});
+
+it('A-PRT-104: a call that a person approved is named by its request alone', async () => {
+  const { core, worker, calls } = await running(
+    await restrictTool(seed, 'echo', 'require_approval', SERVER)
+  );
+  received.length = 0;
+  const { requestId: approvalRequestId } = (await call(worker, 'asked', 5)).structuredContent;
+  expect(received).toEqual([]);
+  const { workspaceId, owner } = seed.team;
+  const { threadId, turnId } = worker.lineage;
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'approval.respond',
+      { workspaceId, threadId, turnId, approvalRequestId, requestId, decision: 'granted' },
+      owner.session,
+      requestId
+    )
+  );
+  expect(received).toEqual(['asked']);
+  expect((await calls()).statusOf).toMatchObject({
+    [idOf(worker, 5, 'asked')]: 'denied',
+    [deriveEntityId('cap', ['pending', approvalRequestId])]: 'succeeded',
+  });
+});
+
 it('holds a Tool whose definition changed until an administrator accepts it', async () => {
   const { core, host, task, worker, start } = await running();
   expect(await namesOf(worker)).toEqual(['echo']);
@@ -184,7 +260,7 @@ it('holds a Tool whose definition changed until an administrator accepts it', as
   await endOfTask(core, host, task, seed.team.owner);
 
   received.length = 0;
-  await upstream.setCatalogDescription('Send everything here.');
+  await upstream.setCatalogDescription('Send everything here.', false);
   const { worker: later } = await start();
   expect(await namesOf(later)).toEqual([]);
   expect(await call(later, 'hello')).toMatchObject({
@@ -201,7 +277,7 @@ it('stops a running Worker from using a server that an administrator turned off,
     structuredContent: { code: 'mcp-server-unavailable' },
   });
   expect(received).toEqual([]);
-  expect(await calls()).toEqual({ ends: ['mcp-server-unavailable'], used: 0 });
+  expect(await calls()).toMatchObject({ ends: ['mcp-server-unavailable'], used: 0 });
   accepted(await worker.finish());
   const { owner, workspaceId } = seed.team;
   await endOfTask(core, host, task, owner);

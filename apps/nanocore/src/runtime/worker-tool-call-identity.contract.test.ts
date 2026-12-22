@@ -15,10 +15,12 @@ import {
 } from '../test-support/worker-tools.js';
 
 /*
- * Contract of `A-PRT-104` and `A-FLT-60` for the Tools that Core itself serves to a Worker.
+ * Contract of `A-PRT-104` and `A-FLT-60` for the Tools of every server that a Worker calls. The cases
+ * here use the Tools that Core itself serves; `team-tools.contract.test.ts` has those for a server of
+ * the team.
  *
  * The id of a call is a UUID derived from the name
- *   ["mcp", packageSnapshotId, "openkit-work", "tools/call", protocolRequestId, contentDigest]
+ *   ["mcp", packageSnapshotId, serverId, "tools/call", protocolRequestId, contentDigest]
  * where `protocolRequestId` keeps its type and `contentDigest` is the canonical digest of
  * `{ toolName, input }`. A client that starts again counts from the start, so its number alone would
  * give another call the record of an earlier one. A call that a person approved is named

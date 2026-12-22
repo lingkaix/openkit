@@ -431,3 +431,17 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
         }
     }
 }
+
+/// Core and NanoHost compare JSON by its bytes. Core checks the same vectors in
+/// `nanohost-effect-identity.test.ts`.
+#[test]
+fn canonical_json_matches_the_bytes_of_core() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("canonical-json-vectors.json")).unwrap();
+    for vector in vectors.as_array().unwrap() {
+        assert_eq!(
+            crate::contract::canonical_json_string(&vector["value"]),
+            vector["bytes"].as_str().unwrap()
+        );
+    }
+}
