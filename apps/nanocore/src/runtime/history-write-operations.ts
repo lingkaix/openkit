@@ -4,13 +4,14 @@ import {
   ActorRefSchema,
   type Item,
   ItemSchema,
+  LaunchIdSchema,
   ReasoningEffortSchema,
   readRetainedV1,
   type Thread,
   ThreadSchema,
   TurnSchema,
 } from '@openkit/protocol';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { recordOccurrenceAcceptanceInTx } from '../storage/automation-storage-ops.js';
@@ -221,7 +222,14 @@ const ENDING_FIELDS = [
   'limit',
   'completedAt',
   'items',
+  'transcript',
 ] as const satisfies readonly (keyof TurnEnding)[];
+const TranscriptSchema = z.strictObject({
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  contentDigests: z.array(z.string().regex(/^sha256:[a-f0-9]{64}$/)).min(1),
+  verified: z.boolean(),
+});
 
 function text(payload: unknown, field: string): string {
   const value = (payload as Record<string, unknown>)[field];
@@ -657,6 +665,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         ending: {
           ...ending,
           items: parsed('items', () => (ending.items ?? []).map(parseItem)),
+          ...(ending.transcript
+            ? { transcript: parsed('transcript', () => TranscriptSchema.parse(ending.transcript)) }
+            : {}),
         },
       };
     },

@@ -96,6 +96,7 @@ import {
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
 import type { WorkerToolPorts } from './worker-tools.js';
+import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -1470,6 +1471,7 @@ export function createWorkerTurnRunner(deps: {
     let finalOutcome: 'completed' | 'failed' | 'interrupted' = 'failed';
     let finalError: { readonly code: string; readonly message: string } | null = null;
     let finalItems: readonly Item[] = [];
+    let transcriptCheck: WorkerTranscriptCheck | undefined;
     let activeRunRecord: ActiveWorkerRun | null = null;
     const runDone = createDeferred<void>();
 
@@ -1933,6 +1935,14 @@ export function createWorkerTurnRunner(deps: {
         liveEventFingerprints: liveEvents,
       });
       finalItems = transcript.items;
+      const files = [eventsText, itemsText].filter((file) => file !== null);
+      if (files.length > 0)
+        transcriptCheck = {
+          launchId,
+          packageSnapshotId,
+          contentDigests: files.map((file) => `sha256:${sha256Hex(file)}`),
+          verified: transcript.valid,
+        };
 
       // Collect Workspace changes AND durably publish candidate archives to the Files owner (A2).
       let collectionFailure: { readonly code: string; readonly message: string } | null = null;
@@ -2291,6 +2301,7 @@ export function createWorkerTurnRunner(deps: {
         completedAt,
         ...(finalError ? { error: finalError } : {}),
         ...(finalItems.length > 0 ? { items: finalItems } : {}),
+        ...(transcriptCheck ? { transcript: transcriptCheck } : {}),
         requestId: start.requestId,
       });
     }

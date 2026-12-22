@@ -5,6 +5,7 @@ import {
   type ServerEvidenceBundleRecord,
   ServerEvidenceBundleRecordSchema,
 } from '@openkit/protocol/retained';
+import type { StorageWriteTx } from './core-write-operation-table.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
@@ -83,6 +84,21 @@ export function readEvidenceBundleRow(
       WHERE evidence_bundle_id = ?`
     )
     .get(id) as EvidenceBundleRow | undefined;
+}
+
+/** Stores one Workspace evidence bundle in the transaction of the record that it proves. */
+export function recordEvidenceBundleInTx(
+  tx: StorageWriteTx,
+  record: EvidenceBundleRecord
+): EvidenceBundleRecord {
+  const prepare = (sql: string) => ({
+    get: (...params: unknown[]) => tx.get(sql, ...params),
+    run: (...params: unknown[]) => tx.run(sql, ...params),
+  });
+  return insertEvidenceBundle(
+    { scope: 'workspace', sqlite: { prepare } } as unknown as EvidenceBundleDb,
+    EvidenceBundleRecordSchema.parse(record)
+  );
 }
 
 type EvidenceBundleDb =

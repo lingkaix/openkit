@@ -38,6 +38,7 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
+import { recordTranscriptCheck, type WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */
 export type TurnFacts = Partial<
@@ -70,6 +71,8 @@ export interface TurnEnding {
   readonly completedAt?: string | undefined;
   /** Final Items, each one sealed, recorded before the Turn ends. */
   readonly items?: readonly Item[] | undefined;
+  /** What Core found when it checked the transcript of the Worker. */
+  readonly transcript?: WorkerTranscriptCheck | undefined;
 }
 
 export function isEndedTurn(state: TurnState): boolean {
@@ -384,6 +387,7 @@ export function endTurn(
     },
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
+  if (ending.transcript) recordTranscriptCheck(writer, turnId, ending);
   releaseAgent(writer, before);
   publishTurnEnd(writer, turnId);
 }

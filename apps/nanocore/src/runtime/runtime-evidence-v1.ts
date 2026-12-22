@@ -4,8 +4,10 @@ import {
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
+  writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 
 /** Product-safe file manifest summary attached to runtime evidence. */
 const StoredRuntimeEvidenceManifestV1Schema = z
@@ -155,4 +157,101 @@ export function runtimeEvidenceFromRow(row: RuntimeEvidenceRow): RuntimeEvidence
     completedAt: row.completed_at,
     collectedAt: row.collected_at,
   });
+}
+
+/** Stores one record in the transaction of what it describes. An exact repeat writes nothing. */
+export function recordRuntimeEvidenceInTx(
+  tx: StorageWriteTx,
+  runtimeEvidence: RuntimeEvidence
+): RuntimeEvidence {
+  const existingRow = tx.get<RuntimeEvidenceRow>(
+    'SELECT schema_version AS schemaVersion, * FROM runtime_evidence WHERE runtime_evidence_id = ?',
+    runtimeEvidence.id
+  );
+  if (existingRow) {
+    const existing = runtimeEvidenceFromRow(existingRow);
+    if (JSON.stringify(existing) !== JSON.stringify(runtimeEvidence)) {
+      throw new Error(`Runtime evidence replay conflict: ${runtimeEvidence.id}`);
+    }
+    return existing;
+  }
+  tx.run(
+    `INSERT INTO runtime_evidence (
+      schema_version,
+      runtime_evidence_id,
+      workspace_id,
+      thread_id,
+      turn_id,
+      goal_id,
+      task_id,
+      launch_id,
+      backend_type,
+      backend_version,
+      placement,
+      phase,
+      summary,
+      policy_digest,
+      worker_image,
+      sandbox_summary,
+      capability_summary,
+      upload_manifest_json,
+      download_manifest_json,
+      transcript_summary,
+      workspace_change_summary,
+      control_summary,
+      outcome,
+      exit_code,
+      signal,
+      stop_reason,
+      error_code,
+      error_message,
+      redacted_stdout_summary,
+      redacted_stderr_summary,
+      evidence_bundle_ids_json,
+      content_digests_json,
+      required_features_json,
+      created_at,
+      started_at,
+      completed_at,
+      collected_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    runtimeEvidence.id,
+    runtimeEvidence.workspaceId,
+    runtimeEvidence.threadId,
+    runtimeEvidence.turnId,
+    runtimeEvidence.goalId,
+    runtimeEvidence.taskId,
+    runtimeEvidence.launchId,
+    runtimeEvidence.backendType,
+    runtimeEvidence.backendVersion,
+    runtimeEvidence.placement,
+    runtimeEvidence.phase,
+    runtimeEvidence.summary,
+    runtimeEvidence.policyDigest,
+    runtimeEvidence.workerImage,
+    runtimeEvidence.sandboxSummary,
+    runtimeEvidence.capabilitySummary,
+    JSON.stringify(runtimeEvidence.uploadManifest),
+    JSON.stringify(runtimeEvidence.downloadManifest),
+    runtimeEvidence.transcriptSummary,
+    runtimeEvidence.workspaceChangeSummary,
+    runtimeEvidence.controlSummary,
+    runtimeEvidence.outcome,
+    runtimeEvidence.exitCode,
+    runtimeEvidence.signal,
+    runtimeEvidence.stopReason,
+    runtimeEvidence.errorCode,
+    runtimeEvidence.errorMessage,
+    runtimeEvidence.redactedStdoutSummary,
+    runtimeEvidence.redactedStderrSummary,
+    JSON.stringify(runtimeEvidence.evidenceBundleIds),
+    JSON.stringify(runtimeEvidence.contentDigests),
+    JSON.stringify(runtimeEvidence.requiredFeatures),
+    runtimeEvidence.createdAt,
+    runtimeEvidence.startedAt,
+    runtimeEvidence.completedAt,
+    runtimeEvidence.collectedAt
+  );
+  return runtimeEvidence;
 }

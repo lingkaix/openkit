@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
@@ -176,6 +176,18 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const corrupt = await startWorkerTask(core, workspaceId, owner);
     const corruptEnded = await endOfTask(core, host, corrupt, owner);
     expect(corruptEnded.status).toBe('failed');
+    const evidenceOf = async (turnId: string) =>
+      ok(
+        await core.call('evidence.bundle-list', { workspaceId }, owner.session)
+      ).evidenceBundles.filter((bundle: { turnId: string }) => bundle.turnId === turnId);
+    const digest = createHash('sha256').update('{broken json\n').digest('hex');
+    expect(await evidenceOf(corrupt.turnId)).toMatchObject([
+      {
+        sourceKind: 'worker-transcript',
+        importStatus: 'quarantined',
+        contentDigests: [`sha256:${digest}`, `sha256:${digest}`],
+      },
+    ]);
 
     // 2. Failed workspace.collect fails Turn while keeping the arrived assistant answer.
     host.exported = (path, turn) => turn.transcript(path);
@@ -189,6 +201,24 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const partial = await startWorkerTask(core, workspaceId, owner);
     const partialEnded = await endOfTask(core, host, partial, owner);
     expect(partialEnded.status).toBe('failed');
+    // The transcript itself was right, whatever happened to the files of the Workspace.
+    expect(await evidenceOf(partial.turnId)).toMatchObject([
+      { threadId: partial.threadId, importStatus: 'verified', rawEvidenceRefs: [] },
+    ]);
+    const { runtimeEvidence } = ok(
+      await core.call('evidence.runtime-list', { workspaceId }, owner.session)
+    );
+    expect(
+      runtimeEvidence.map((record: Record<string, unknown>) => [
+        record.turnId,
+        record.phase,
+        record.outcome,
+        record.errorCode,
+      ])
+    ).toEqual([
+      [corrupt.turnId, 'transcript-collection', 'failed', 'worker_transcript_invalid'],
+      [partial.turnId, 'transcript-collection', 'succeeded', null],
+    ]);
     expect(
       partialEnded.items.some(
         (item: { type?: string; text?: string }) =>
