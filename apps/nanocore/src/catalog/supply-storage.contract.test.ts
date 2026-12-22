@@ -14,11 +14,20 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { controlStoreFor } from '../storage/control-store.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createCatalogOperationImplementations } from './catalog-operations.js';
 import * as resourceCatalog from './resource-catalog.js';
-import { buildSkillImportSemanticInput } from './supply-storage.js';
+import {
+  buildSkillImportSemanticInput,
+  createServerMcpOffMain,
+  readServerCatalogOffMain,
+  readWorkspaceCatalogOffMain,
+  stageConnectorOffMain,
+  supplyStorageOperations,
+} from './supply-storage.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -1708,5 +1717,141 @@ describe('Supply storage and composition contract', () => {
         ops['catalog.skill-import']({ ...importInput, activate: false }, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('refuses interrupted Server MCP and Workspace connector publications separately from completed receipts and enforces closed worker validation (664daefc8 A2, B1)', async () => {
+    const { fixture, members } = setup(1);
+    const [ownerId] = members as [string];
+    const adminCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+    const sender = {
+      actor: { kind: 'user' as const, id: ownerId },
+    };
+    const client = getCoreStorageClient(fixture.dataRoot);
+
+    // 1. A2 interrupted Server MCP publication: Commit 1 admission without Commit 2 refuses recovery_required
+    //    and leaves the Server catalog untouched at revision 0.
+    const interruptedServerReqId = randomUUID();
+    const serverCreateInput = {
+      requestId: interruptedServerReqId,
+      expectedRevision: 0,
+      displayName: 'Interrupted Tool',
+      allowedTools: [] as string[],
+      declaration: { kind: 'http' as const, endpoint: 'https://interrupted.example.test/mcp' },
+    };
+    await client.write(
+      coreTarget(fixture.dataRoot),
+      supplyStorageOperations.ops.serverCommandAdmit,
+      {
+        caller: adminCaller,
+        sender,
+        dataRoot: fixture.dataRoot,
+        admissionAuditEventId: allocateEntityId('aud'),
+        commandName: 'administration.server-mcp-create',
+        input: serverCreateInput,
+      }
+    );
+    await expect(
+      createServerMcpOffMain(fixture.dataRoot, {
+        caller: adminCaller,
+        sender,
+        command: serverCreateInput,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect((await readServerCatalogOffMain(fixture.dataRoot, adminCaller)).revision).toBe(0);
+
+    // 2. A2 interrupted Workspace connector publication: Commit 1 without Commit 2 refuses recovery_required
+    //    and leaves the Workspace catalog untouched at revision 0.
+    const interruptedConnectorReqId = randomUUID();
+    const connectorStageInput = {
+      requestId: interruptedConnectorReqId,
+      catalogScope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+      entryId: 'interrupted-conn',
+      expectedRevision: 0,
+      declaration: {
+        kind: 'http' as const,
+        authentication: 'restosuite-signature' as const,
+        actions: [
+          {
+            id: 'shops',
+            purpose: 'Read shops',
+            effect: 'read' as const,
+            objectType: 'Shop',
+            input: { type: 'object' as const, properties: {}, required: [] },
+            output: {
+              type: 'object' as const,
+              properties: {
+                ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
+              },
+              required: ['ok'],
+            },
+            targets: ['corporationId'],
+            http: {
+              method: 'POST' as const,
+              path: '/api/v1/bo/shop/queryShopList' as const,
+              response: 'biz-data' as const,
+              body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+            },
+          },
+        ],
+      },
+    };
+    const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+      access: 'write',
+    });
+    await client.write(wsTarget, supplyStorageOperations.ops.commandAdmit, {
+      caller: adminCaller,
+      sender,
+      dataRoot: fixture.dataRoot,
+      admissionAuditEventId: allocateEntityId('aud'),
+      commandName: 'administration.connector-stage',
+      input: connectorStageInput,
+    });
+    await expect(
+      stageConnectorOffMain(fixture.dataRoot, {
+        caller: adminCaller,
+        sender,
+        command: connectorStageInput,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(
+      (await readWorkspaceCatalogOffMain(fixture.dataRoot, fixture.workspaceId, adminCaller))
+        .revision
+    ).toBe(0);
+
+    // 3. B1 closed worker boundary: create one Server MCP entry, then verify malformed/unexpected
+    //    worker inputs fail closed with invalid_request (400) and never remove or mutate the entry.
+    const created = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: adminCaller,
+      sender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        displayName: 'Protected Tool',
+        allowedTools: [],
+        declaration: { kind: 'http', endpoint: 'https://protected.example.test/mcp' },
+      },
+    });
+    expect(created.value.entry.id).toBe('protected-tool');
+    expect(created.value.revision).toBe(1);
+
+    await expect(
+      client.write(coreTarget(fixture.dataRoot), supplyStorageOperations.ops.serverMcpRemove, {
+        caller: adminCaller,
+        sender,
+        dataRoot: fixture.dataRoot,
+        admissionAuditEventId: null,
+        input: { unexpectedField: true, mcpId: 'protected-tool' },
+      } as never)
+    ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+
+    const serverAfter = await readServerCatalogOffMain(fixture.dataRoot, adminCaller);
+    expect(serverAfter.revision).toBe(1);
+    expect(serverAfter.mcp.entries.find((item) => item.id === 'protected-tool')?.availability).toBe(
+      'available'
+    );
   });
 });

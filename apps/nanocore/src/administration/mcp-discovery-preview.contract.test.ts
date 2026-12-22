@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, describe, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
@@ -203,5 +204,239 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     );
     expect(archivedStage.status, archivedStage.raw).toBeGreaterThanOrEqual(400);
     expect(archivedStage.status, archivedStage.raw).not.toBe(503);
+  });
+
+  it('derives omitted Server MCP IDs consistently, preserves completed receipts across replay and restart, rejects conflicts, and rechecks authority on replay (A1, A2)', async () => {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const localUpstream = await createMcpHttpStub();
+    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const { workspaceId, owner, administrator } = team;
+      const { token: operatorSecret, record: operatorRecord } = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            workspaceIds: [],
+            ownerUserId: administrator.userId,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          administrator.session
+        )
+      );
+      ok(
+        await core.call(
+          'token.set-delegation',
+          { tokenId: operatorRecord.tokenId, enabled: true },
+          administrator.session
+        )
+      );
+      const operator = { authorization: `Bearer ${operatorSecret}` };
+      const workspaceScope = { kind: 'workspace', workspaceId } as const;
+      const serverScope = { kind: 'server' } as const;
+
+      // A1: Omit `id` on `administration.server-mcp-create` — must derive `team-tool` before
+      // dispatch/publication, succeed with 200, read back, replay 200, and reject changed input 409.
+      const createReqId = randomUUID();
+      const createInput = {
+        requestId: createReqId,
+        displayName: 'Team tool',
+        allowedTools: [],
+        declaration: { kind: 'http' as const, endpoint: localUpstream.url },
+        expectedRevision: 0,
+      };
+      const created = ok(
+        await core.call('administration.server-mcp-create', createInput, operator, createReqId)
+      );
+      expect(created.entry.id).toBe('team-tool');
+      expect(created.revision).toBe(1);
+      expect(created.versionDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      const readBack = ok(
+        await core.call('administration.server-mcp-read', { mcpId: 'team-tool' }, operator)
+      );
+      expect(readBack.entry.id).toBe('team-tool');
+      expect(readBack.revision).toBe(1);
+      expect(readBack.versions[0]?.digest).toBe(created.versionDigest);
+
+      // Exact repeat (lost success reply) returns 200 with the same result and revision 1.
+      const replayedCreate = ok(
+        await core.call('administration.server-mcp-create', createInput, operator, createReqId)
+      );
+      expect(replayedCreate).toEqual(created);
+      expect(ok(await core.call('administration.server-mcp-list', {}, operator)).revision).toBe(1);
+
+      // Changed displayName under the same requestId returns 409 idempotency_key_conflict (not recovery_required).
+      const conflictingCreate = await core.call(
+        'administration.server-mcp-create',
+        { ...createInput, displayName: 'Different tool' },
+        operator,
+        createReqId
+      );
+      expect(conflictingCreate.status, conflictingCreate.raw).toBe(409);
+      expect(conflictingCreate.body?.code).toBe('idempotency_key_conflict');
+      expect(ok(await core.call('administration.server-mcp-list', {}, operator)).revision).toBe(1);
+
+      // Fresh requestId with stale revision still returns 409 conflict.
+      const staleCreateReqId = randomUUID();
+      const staleCreate = await core.call(
+        'administration.server-mcp-create',
+        { ...createInput, requestId: staleCreateReqId, displayName: 'Fresh tool' },
+        operator,
+        staleCreateReqId
+      );
+      expect(staleCreate.status, staleCreate.raw).toBe(409);
+      expect(staleCreate.body?.code).toBe('conflict');
+
+      // A2: Workspace connector stage completed receipt, replay, conflict, and stale revision.
+      const wsStageReqId = randomUUID();
+      const wsStageInput = {
+        requestId: wsStageReqId,
+        catalogScope: workspaceScope,
+        entryId: 'shops-ws-receipt',
+        expectedRevision: 0,
+        declaration: SHOPS_CONNECTOR_DECLARATION,
+      };
+      const wsStaged = ok(
+        await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId)
+      );
+      expect(wsStaged.revision).toBe(1);
+      const wsReplayed = ok(
+        await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId)
+      );
+      expect(wsReplayed).toEqual(wsStaged);
+
+      const changedDeclaration: ConnectorDeclaration = {
+        ...SHOPS_CONNECTOR_DECLARATION,
+        actions: [
+          {
+            ...SHOPS_CONNECTOR_DECLARATION.actions[0]!,
+            purpose: 'Read updated shop data',
+          },
+        ],
+      };
+      const wsConflicting = await core.call(
+        'administration.connector-stage',
+        { ...wsStageInput, declaration: changedDeclaration },
+        operator,
+        wsStageReqId
+      );
+      expect(wsConflicting.status, wsConflicting.raw).toBe(409);
+      expect(wsConflicting.body?.code).toBe('idempotency_key_conflict');
+
+      const wsStaleReqId = randomUUID();
+      const wsStale = await core.call(
+        'administration.connector-stage',
+        { ...wsStageInput, requestId: wsStaleReqId },
+        operator,
+        wsStaleReqId
+      );
+      expect(wsStale.status, wsStale.raw).toBe(409);
+      expect(wsStale.body?.code).toBe('conflict');
+
+      // A2: Server connector stage completed receipt, replay, and conflict.
+      const srvStageReqId = randomUUID();
+      const srvStageInput = {
+        requestId: srvStageReqId,
+        catalogScope: serverScope,
+        entryId: 'shops-srv-receipt',
+        expectedRevision: 1,
+        declaration: SHOPS_CONNECTOR_DECLARATION,
+      };
+      const srvStaged = ok(
+        await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
+      );
+      expect(srvStaged.revision).toBe(2);
+      expect(
+        ok(
+          await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
+        )
+      ).toEqual(srvStaged);
+      const srvConflicting = await core.call(
+        'administration.connector-stage',
+        { ...srvStageInput, declaration: changedDeclaration },
+        operator,
+        srvStageReqId
+      );
+      expect(srvConflicting.status, srvConflicting.raw).toBe(409);
+      expect(srvConflicting.body?.code).toBe('idempotency_key_conflict');
+
+      // A2: Workspace `catalog.shared-mcp-set-disabled` completed receipt, replay, and conflict.
+      const disableReqId = randomUUID();
+      const disableInput = {
+        requestId: disableReqId,
+        workspaceId,
+        mcpId: 'team-tool',
+        expectedRevision: 1,
+        disabled: true,
+      };
+      const disabled = ok(
+        await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId)
+      );
+      expect(disabled.revision).toBe(2);
+      expect(
+        ok(await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId))
+      ).toEqual(disabled);
+      const disableConflict = await core.call(
+        'catalog.shared-mcp-set-disabled',
+        { ...disableInput, disabled: false },
+        operator,
+        disableReqId
+      );
+      expect(disableConflict.status, disableConflict.raw).toBe(409);
+      expect(disableConflict.body?.code).toBe('idempotency_key_conflict');
+
+      // A2: Full Core restart preserves receipts and replays exact results without advancing revisions.
+      await core.stop();
+      core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+
+      expect(
+        ok(await core.call('administration.server-mcp-create', createInput, operator, createReqId))
+      ).toEqual(created);
+      expect(
+        ok(await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId))
+      ).toEqual(wsStaged);
+      expect(
+        ok(
+          await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
+        )
+      ).toEqual(srvStaged);
+      expect(
+        ok(await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId))
+      ).toEqual(disabled);
+
+      // A2: Authority recheck on replay — archived Workspace refuses Workspace replay; revoked operator
+      // credential refuses Server replay.
+      const archive = () => core.call('workspace.archive', { workspaceId }, owner.session);
+      await eventually('workspace archive for replay authority check', async () =>
+        (await archive()).body?.state === 'archived' ? true : undefined
+      );
+      const archivedWsReplay = await core.call(
+        'administration.connector-stage',
+        wsStageInput,
+        operator,
+        wsStageReqId
+      );
+      expect(archivedWsReplay.status, archivedWsReplay.raw).toBeGreaterThanOrEqual(400);
+      expect(archivedWsReplay.status, archivedWsReplay.raw).not.toBe(503);
+
+      ok(
+        await core.call(
+          'credential.revoke',
+          { kind: 'access-token', id: operatorRecord.tokenId },
+          administrator.session
+        )
+      );
+      const revokedServerReplay = await core.call(
+        'administration.server-mcp-create',
+        createInput,
+        operator,
+        createReqId
+      );
+      expect([401, 403]).toContain(revokedServerReplay.status);
+    } finally {
+      await localUpstream.close();
+    }
   });
 });

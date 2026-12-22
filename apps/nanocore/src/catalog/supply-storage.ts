@@ -7,7 +7,6 @@ import {
   AgentEnvironmentPackageSchema,
   CatalogProducerSchema,
   digestOpenKitTree,
-  type McpBindingRecord,
   type ResourceCatalogDocument,
   ResourceCatalogIdSchema,
   ResourceDigestSchema,
@@ -15,8 +14,9 @@ import {
   type SkillVersionRecord,
 } from '@openkit/config-schema';
 import {
-  type ConnectorConnection,
   ConnectorConnectionSchema,
+  ConnectorDeclarationSchema,
+  ConnectorIdSchema,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
@@ -92,6 +92,7 @@ import {
   inspectMcpRemove,
   inspectMcpVersionSelect,
   inspectPluginPackageTree,
+  inspectSharedMcpSetDisabled,
   inspectWorkspacePluginImport,
   inspectWorkspaceSkillCandidateDecision,
   inspectWorkspaceSkillCandidateSubmit,
@@ -355,6 +356,119 @@ const SupplyPluginImportInputSchema = z.strictObject({
   tree: treeSchema,
 });
 
+const LookupMcpIdSchema = z.string().min(1).max(128);
+
+const SupplySharedMcpSetDisabledInputSchema = z.strictObject({
+  ...SupplyBaseCommandFields,
+  mcpId: LookupMcpIdSchema,
+  disabled: z.boolean(),
+});
+
+const WorkspaceCatalogScopeSchema = z.strictObject({
+  kind: z.literal('workspace'),
+  workspaceId: WorkspaceIdSchema,
+});
+const ServerCatalogScopeSchema = z.strictObject({
+  kind: z.literal('server'),
+});
+
+const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
+  catalogScope: WorkspaceCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+  declaration: ConnectorDeclarationSchema,
+});
+
+const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
+  catalogScope: WorkspaceCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+  versionDigest: digestSchema,
+  connection: ConnectorConnectionSchema,
+});
+
+const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
+  catalogScope: WorkspaceCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+});
+
+const SupplyServerConnectorStageInputSchema = z.strictObject({
+  catalogScope: ServerCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+  declaration: ConnectorDeclarationSchema,
+});
+
+const SupplyServerConnectorSelectInputSchema = z.strictObject({
+  catalogScope: ServerCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+  versionDigest: digestSchema,
+  connection: ConnectorConnectionSchema,
+});
+
+const SupplyServerConnectorSimpleInputSchema = z.strictObject({
+  catalogScope: ServerCatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+});
+
+const SupplyServerBaseFields = {
+  expectedRevision: revisionSchema,
+  requestId: RequestIdSchema,
+};
+
+const SupplyServerMcpCreateInputSchema = z.strictObject({
+  ...SupplyServerBaseFields,
+  id: ResourceCatalogIdSchema.optional(),
+  displayName: z.string().min(1),
+  allowedTools: z.array(WorkspaceMcpToolNameSchema),
+  declaration: McpDeclarationInputSchema,
+});
+
+const SupplyServerMcpStageVersionInputSchema = z.strictObject({
+  ...SupplyServerBaseFields,
+  mcpId: LookupMcpIdSchema,
+  id: ResourceCatalogIdSchema.optional(),
+  displayName: z.string().min(1),
+  allowedTools: z.array(WorkspaceMcpToolNameSchema),
+  declaration: McpDeclarationInputSchema,
+});
+
+const SupplyServerMcpSelectVersionInputSchema = z.strictObject({
+  ...SupplyServerBaseFields,
+  mcpId: LookupMcpIdSchema,
+  digest: digestSchema,
+});
+
+const ServerMcpCredentialBindingInputSchema = WorkspaceMcpCredentialBindingSchema.safeExtend({
+  sink: WorkspaceMcpHttpCredentialSinkSchema,
+});
+
+const SupplyServerMcpUpdateBindingInputSchema = z.strictObject({
+  ...SupplyServerBaseFields,
+  mcpId: LookupMcpIdSchema,
+  allowedTools: z.array(WorkspaceMcpToolNameSchema).min(1),
+  bindingRevision: revisionSchema,
+  credentialBindings: z.array(ServerMcpCredentialBindingInputSchema).optional(),
+  enabled: z.boolean(),
+  pinnedSchemaSnapshotId: z.string().min(1).nullable().optional(),
+  schemaPolicy: z.enum(['pinned', 'tracking']),
+  timeoutMs: z.number().int().positive().max(2_147_483_647),
+});
+
+const SupplyServerMcpRemoveInputSchema = z.strictObject({
+  ...SupplyServerBaseFields,
+  mcpId: LookupMcpIdSchema,
+});
+
 const SupplyCommandAdmitBase = {
   caller: z.unknown(),
   sender: SupplySenderSchema,
@@ -444,7 +558,99 @@ const SupplyCommandAdmitPayloadSchema = z.discriminatedUnion('commandName', [
     commandName: z.literal('catalog.plugin-import'),
     input: SupplyPluginImportInputSchema,
   }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('catalog.shared-mcp-set-disabled'),
+    input: SupplySharedMcpSetDisabledInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-stage'),
+    input: SupplyWorkspaceConnectorStageInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-select'),
+    input: SupplyWorkspaceConnectorSelectInputSchema,
+    authorized: z.boolean(),
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-disable'),
+    input: SupplyWorkspaceConnectorSimpleInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-remove'),
+    input: SupplyWorkspaceConnectorSimpleInputSchema,
+  }),
 ]);
+
+const SupplyServerCommandAdmitPayloadSchema = z.discriminatedUnion('commandName', [
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-stage'),
+    input: SupplyServerConnectorStageInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-select'),
+    input: SupplyServerConnectorSelectInputSchema,
+    authorized: z.boolean(),
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-disable'),
+    input: SupplyServerConnectorSimpleInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.connector-remove'),
+    input: SupplyServerConnectorSimpleInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.server-mcp-create'),
+    input: SupplyServerMcpCreateInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.server-mcp-stage-version'),
+    input: SupplyServerMcpStageVersionInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.server-mcp-select-version'),
+    input: SupplyServerMcpSelectVersionInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.server-mcp-update-binding'),
+    input: SupplyServerMcpUpdateBindingInputSchema,
+  }),
+  z.strictObject({
+    ...SupplyCommandAdmitBase,
+    commandName: z.literal('administration.server-mcp-remove'),
+    input: SupplyServerMcpRemoveInputSchema,
+  }),
+]);
+
+const ServerMcpEntryResultSchema = z.strictObject({
+  entry: z.custom<ReturnType<typeof mcpEntries>[number]>(
+    (value) => value !== null && typeof value === 'object'
+  ),
+  revision: revisionSchema,
+  versionDigest: digestSchema,
+});
+
+const ConnectorStageResultSchema = z.strictObject({
+  revision: revisionSchema,
+  versionDigest: digestSchema,
+});
+
+const RevisionResultSchema = z.strictObject({
+  revision: revisionSchema,
+});
 
 type PublicSkillVersion = ReturnType<typeof publicSkillVersion>;
 type PublicSkillCandidate = ReturnType<typeof publicSkillCandidate>;
@@ -553,6 +759,9 @@ type ReplaceCaller<T> = T extends unknown
   : never;
 
 type CommandAdmitPayload = ReplaceCaller<z.output<typeof SupplyCommandAdmitPayloadSchema>>;
+type ServerCommandAdmitPayload = ReplaceCaller<
+  z.output<typeof SupplyServerCommandAdmitPayloadSchema>
+>;
 
 type SkillImportPayload = Omit<z.output<typeof SupplySkillImportPayloadSchema>, 'caller'> & {
   readonly caller: StorageCaller;
@@ -774,10 +983,21 @@ interface SupplyAuditRow {
 
 function findSupplyAuditEvent(
   tx: StorageReadTx,
-  workspaceId: string,
+  workspaceId: string | null,
   requestId: string,
   action: string
 ): SupplyAuditRow | undefined {
+  if (workspaceId === null) {
+    return tx.get<SupplyAuditRow>(
+      `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, summary, created_at AS createdAt
+       FROM audit_events
+       WHERE workspace_id IS NULL AND request_id = ? AND action = ?
+       ORDER BY created_at DESC, audit_event_id DESC
+       LIMIT 1`,
+      requestId,
+      action
+    );
+  }
   return tx.get<SupplyAuditRow>(
     `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, summary, created_at AS createdAt
      FROM audit_events
@@ -822,7 +1042,7 @@ function parseSkillCandidateSubmitResource(
 function checkSupplyPriorEffectOnMiss(
   tx: StorageReadTx,
   input: {
-    readonly workspaceId: string;
+    readonly workspaceId: string | null;
     readonly requestId: string;
     readonly commandName: string;
     readonly responseId: string;
@@ -897,7 +1117,7 @@ function checkSupplyPriorEffectOnMiss(
 function requireCommittedSupplyAdmission(
   tx: StorageReadTx,
   input: {
-    readonly workspaceId: string;
+    readonly workspaceId: string | null;
     readonly requestId: string;
     readonly commandName: string;
     readonly admissionAuditEventId: string | null;
@@ -1087,6 +1307,36 @@ function authorizeWorkspaceWithDataRoot(
   return authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller);
 }
 
+function authorizeServerWithDataRoot(
+  ctx: StorageReadContext,
+  payload: {
+    readonly caller: StorageCaller;
+    readonly dataRoot: string;
+  }
+) {
+  if (ctx.dataRoot && payload.dataRoot !== ctx.dataRoot) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Supply',
+      check: 'data-root-match',
+      stage: 'authorize',
+    });
+  }
+  return authorizeServerCaller(payload.caller);
+}
+
+function authorizeWorkspaceServerWithDataRoot(
+  ctx: StorageReadContext,
+  payload: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly dataRoot: string;
+  }
+) {
+  const serverDecision = authorizeServerWithDataRoot(ctx, payload);
+  if (!serverDecision.allowed) return serverDecision;
+  return authorizeWorkspaceWithDataRoot(ctx, payload);
+}
+
 function requireHumanSender(sender: SupplyCommandSender, check: string): { readonly id: string } {
   if (sender.actor.kind !== 'user') {
     throw new StorageOperationRefusalError('catalog_forbidden', {
@@ -1118,9 +1368,27 @@ function supplyAuditFields(sender: SupplyCommandSender) {
 }
 
 function admitWorkspaceId(payload: CommandAdmitPayload): string {
-  return payload.commandName === 'catalog.skill-import'
-    ? payload.publicInput.workspaceId
-    : payload.input.workspaceId;
+  if (payload.commandName === 'catalog.skill-import') {
+    return payload.publicInput.workspaceId;
+  }
+  if (
+    payload.commandName === 'administration.connector-stage' ||
+    payload.commandName === 'administration.connector-select' ||
+    payload.commandName === 'administration.connector-disable' ||
+    payload.commandName === 'administration.connector-remove'
+  ) {
+    return payload.input.catalogScope.workspaceId;
+  }
+  return payload.input.workspaceId;
+}
+
+function isWorkspaceConnectorAdmit(payload: CommandAdmitPayload): boolean {
+  return (
+    payload.commandName === 'administration.connector-stage' ||
+    payload.commandName === 'administration.connector-select' ||
+    payload.commandName === 'administration.connector-disable' ||
+    payload.commandName === 'administration.connector-remove'
+  );
 }
 
 function admitRequestId(payload: CommandAdmitPayload): string {
@@ -1382,18 +1650,220 @@ function inspectSupplyAdmission(
       );
       return { resource: `plugin:${checked.pluginId}@${checked.digest}` };
     }
+    case 'catalog.shared-mcp-set-disabled': {
+      runSupplyCatalog('shared-mcp-set-disabled-admit', () =>
+        inspectSharedMcpSetDisabled({
+          dataRoot,
+          workspaceId: payload.input.workspaceId,
+          expectedRevision: payload.input.expectedRevision,
+        })
+      );
+      return { resource: `catalog_mcp:${payload.input.mcpId}` };
+    }
+    case 'administration.connector-stage': {
+      const checked = runSupplyCatalog('workspace-connector-stage-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner: payload.input.catalogScope,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'stage',
+          declaration: payload.input.declaration,
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
+    }
+    case 'administration.connector-select': {
+      runSupplyCatalog('workspace-connector-select-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner: payload.input.catalogScope,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'select',
+          versionDigest: payload.input.versionDigest,
+          connection: payload.input.connection,
+          authorize: () => payload.authorized,
+        })
+      );
+      return {
+        resource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
+      };
+    }
+    case 'administration.connector-disable': {
+      runSupplyCatalog('workspace-connector-disable-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner: payload.input.catalogScope,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'disable',
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}` };
+    }
+    case 'administration.connector-remove': {
+      runSupplyCatalog('workspace-connector-remove-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner: payload.input.catalogScope,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'remove',
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}` };
+    }
   }
 }
 
-type ConnectorPublishAction =
-  | { readonly kind: 'stage'; readonly declaration: unknown }
-  | {
-      readonly kind: 'select';
-      readonly versionDigest: string;
-      readonly connection: ConnectorConnection;
-      readonly authorized: boolean;
+function inspectServerSupplyAdmission(
+  dataRoot: string,
+  payload: ServerCommandAdmitPayload
+): { readonly resource: string } {
+  const owner = { kind: 'server' as const };
+  switch (payload.commandName) {
+    case 'administration.connector-stage': {
+      const checked = runSupplyCatalog('server-connector-stage-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'stage',
+          declaration: payload.input.declaration,
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
     }
-  | { readonly kind: 'disable' | 'remove' };
+    case 'administration.connector-select': {
+      runSupplyCatalog('server-connector-select-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'select',
+          versionDigest: payload.input.versionDigest,
+          connection: payload.input.connection,
+          authorize: () => payload.authorized,
+        })
+      );
+      return {
+        resource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
+      };
+    }
+    case 'administration.connector-disable': {
+      runSupplyCatalog('server-connector-disable-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'disable',
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}` };
+    }
+    case 'administration.connector-remove': {
+      runSupplyCatalog('server-connector-remove-admit', () =>
+        connectorCatalog.inspectConnectorPublish({
+          dataRoot,
+          owner,
+          entryId: payload.input.entryId,
+          expectedRevision: payload.input.expectedRevision,
+          kind: 'remove',
+        })
+      );
+      return { resource: `catalog_connector:${payload.input.entryId}` };
+    }
+    case 'administration.server-mcp-create': {
+      const entryId = runSupplyCatalog('server-mcp-create-id', () =>
+        ResourceCatalogIdSchema.parse(
+          payload.input.id ?? skillIdFromDisplayName(payload.input.displayName)
+        )
+      );
+      const checked = runSupplyCatalog('server-mcp-create-admit', () =>
+        inspectMcpConfigCreate({
+          dataRoot,
+          declaration: payload.input.declaration,
+          displayName: payload.input.displayName,
+          expectedRevision: payload.input.expectedRevision,
+          id: entryId,
+          owner,
+          selectCurrent: true,
+        })
+      );
+      return { resource: `catalog_mcp:${checked.id}@${checked.digest}` };
+    }
+    case 'administration.server-mcp-stage-version': {
+      const checked = runSupplyCatalog('server-mcp-stage-admit', () =>
+        inspectMcpConfigCreate({
+          dataRoot,
+          declaration: payload.input.declaration,
+          displayName: payload.input.displayName,
+          expectedRevision: payload.input.expectedRevision,
+          id: payload.input.mcpId,
+          owner,
+          requireExistingEntry: true,
+          selectCurrent: false,
+        })
+      );
+      return { resource: `catalog_mcp:${checked.id}@${checked.digest}` };
+    }
+    case 'administration.server-mcp-select-version': {
+      runSupplyCatalog('server-mcp-select-admit', () =>
+        inspectMcpVersionSelect({
+          dataRoot,
+          digest: payload.input.digest,
+          entryId: payload.input.mcpId,
+          expectedRevision: payload.input.expectedRevision,
+          owner,
+        })
+      );
+      return { resource: `catalog_mcp:${payload.input.mcpId}@${payload.input.digest}` };
+    }
+    case 'administration.server-mcp-update-binding': {
+      runSupplyCatalog('server-mcp-update-binding-admit', () => {
+        const current = loadResourceCatalog(dataRoot, owner);
+        const existingBinding = current.mcp.bindings.find(
+          (item) => item.entryId === payload.input.mcpId
+        );
+        return inspectMcpBindingUpdate({
+          binding: {
+            allowedTools: payload.input.allowedTools,
+            credentialBindings:
+              payload.input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
+            enabled: payload.input.enabled,
+            pinnedSchemaSnapshotId:
+              payload.input.pinnedSchemaSnapshotId !== undefined
+                ? payload.input.pinnedSchemaSnapshotId
+                : (existingBinding?.pinnedSchemaSnapshotId ?? null),
+            revision: payload.input.bindingRevision,
+            schemaPolicy: payload.input.schemaPolicy,
+            timeoutMs: payload.input.timeoutMs,
+          },
+          dataRoot,
+          entryId: payload.input.mcpId,
+          expectedRevision: payload.input.expectedRevision,
+          owner,
+        });
+      });
+      return { resource: `catalog_mcp:${payload.input.mcpId}` };
+    }
+    case 'administration.server-mcp-remove': {
+      runSupplyCatalog('server-mcp-remove-admit', () =>
+        inspectMcpRemove({
+          dataRoot,
+          owner,
+          mcpId: payload.input.mcpId,
+          expectedRevision: payload.input.expectedRevision,
+        })
+      );
+      return { resource: `catalog_mcp:${payload.input.mcpId}` };
+    }
+  }
+}
 
 interface ServerCatalogReadPayload {
   readonly caller: StorageCaller;
@@ -1406,95 +1876,141 @@ interface VerifyPluginPackageDigestPayload {
   readonly packageRootDigest: string;
 }
 
-interface WorkspaceConnectorPublishPayload {
-  readonly caller: StorageCaller;
-  readonly workspaceId: string;
-  readonly entryId: string;
-  readonly expectedRevision: number;
-  readonly action: ConnectorPublishAction;
+type SharedMcpSetDisabledPayload = SupplyWritePayload<
+  z.output<typeof SupplySharedMcpSetDisabledInputSchema>
+>;
+type WorkspaceConnectorStagePayload = SupplyWritePayload<
+  z.output<typeof SupplyWorkspaceConnectorStageInputSchema>
+>;
+type WorkspaceConnectorSelectPayload = SupplyWritePayload<
+  z.output<typeof SupplyWorkspaceConnectorSelectInputSchema>
+> & { readonly authorized: boolean };
+type WorkspaceConnectorSimplePayload = SupplyWritePayload<
+  z.output<typeof SupplyWorkspaceConnectorSimpleInputSchema>
+>;
+type ServerConnectorStagePayload = SupplyWritePayload<
+  z.output<typeof SupplyServerConnectorStageInputSchema>
+>;
+type ServerConnectorSelectPayload = SupplyWritePayload<
+  z.output<typeof SupplyServerConnectorSelectInputSchema>
+> & { readonly authorized: boolean };
+type ServerConnectorSimplePayload = SupplyWritePayload<
+  z.output<typeof SupplyServerConnectorSimpleInputSchema>
+>;
+type ServerMcpCreatePayload = SupplyWritePayload<
+  z.output<typeof SupplyServerMcpCreateInputSchema>
+> & { readonly entryId: string };
+type ServerMcpStageVersionPayload = SupplyWritePayload<
+  z.output<typeof SupplyServerMcpStageVersionInputSchema>
+>;
+type ServerMcpSelectVersionPayload = SupplyWritePayload<
+  z.output<typeof SupplyServerMcpSelectVersionInputSchema>
+>;
+type ServerMcpUpdateBindingPayload = SupplyWritePayload<
+  z.output<typeof SupplyServerMcpUpdateBindingInputSchema>
+>;
+type ServerMcpRemovePayload = SupplyWritePayload<z.output<typeof SupplyServerMcpRemoveInputSchema>>;
+
+function parseConnectorSelectWrite<I>(
+  schema: z.ZodType<I>,
+  value: unknown,
+  check: string
+): SupplyWritePayload<I> & { readonly authorized: boolean } {
+  const envelope = z
+    .strictObject({
+      caller: z.unknown(),
+      sender: SupplySenderSchema,
+      dataRoot: dataRootSchema,
+      admissionAuditEventId: AuditEventIdSchema.nullable(),
+      input: schema,
+      authorized: z.boolean(),
+    })
+    .safeParse(value);
+  if (!envelope.success) {
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Supply', check, stage: 'validate' },
+      { cause: envelope.error }
+    );
+  }
+  const caller = parseStorageCaller(envelope.data.caller);
+  assertActorIsCaller(envelope.data.sender.actor, caller);
+  return {
+    caller,
+    sender: envelope.data.sender,
+    dataRoot: envelope.data.dataRoot,
+    admissionAuditEventId: envelope.data.admissionAuditEventId,
+    input: envelope.data.input as I,
+    authorized: envelope.data.authorized,
+  };
 }
 
-interface ServerConnectorPublishPayload {
-  readonly caller: StorageCaller;
-  readonly entryId: string;
-  readonly expectedRevision: number;
-  readonly action: ConnectorPublishAction;
+function projectSupplyRevisionAudit(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string | null;
+    readonly requestId: string;
+    readonly commandName: string;
+    readonly expectedRevision: number;
+    readonly expectedResource: string;
+    readonly check: string;
+  }
+): { readonly revision: number } {
+  const audit = findSupplyAuditEvent(tx, input.workspaceId, input.requestId, input.commandName);
+  if (
+    !audit ||
+    audit.revision !== input.expectedRevision + 1 ||
+    audit.resource !== input.expectedResource
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Supply',
+      check: input.check,
+      stage: 'project',
+    });
+  }
+  return { revision: audit.revision };
 }
 
-type ServerMcpMutation =
-  | {
-      readonly kind: 'create';
-      readonly id?: string | undefined;
-      readonly displayName: string;
-      readonly declaration: unknown;
-      readonly allowedTools?: readonly string[] | undefined;
-      readonly expectedRevision: number;
-    }
-  | {
-      readonly kind: 'stage';
-      readonly mcpId: string;
-      readonly displayName: string;
-      readonly declaration: unknown;
-      readonly allowedTools?: readonly string[] | undefined;
-      readonly expectedRevision: number;
-    }
-  | {
-      readonly kind: 'select-version';
-      readonly mcpId: string;
-      readonly digest: string;
-      readonly expectedRevision: number;
-      readonly expectedCurrentDigest?: string | null | undefined;
-    }
-  | {
-      readonly kind: 'update-binding';
-      readonly mcpId: string;
-      readonly expectedRevision: number;
-      readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
-        readonly packageDataKey?: string;
-      };
-    }
-  | {
-      readonly kind: 'remove';
-      readonly mcpId: string;
-      readonly expectedRevision: number;
-    };
-
-interface ServerMcpPublishPayload {
-  readonly caller: StorageCaller;
-  readonly mutation: ServerMcpMutation;
+function projectServerMcpEntryAudit(
+  tx: StorageReadTx,
+  input: {
+    readonly dataRoot: string;
+    readonly requestId: string;
+    readonly commandName: string;
+    readonly expectedRevision: number;
+    readonly entryId: string;
+    readonly check: string;
+  }
+): z.output<typeof ServerMcpEntryResultSchema> {
+  const audit = findSupplyAuditEvent(tx, null, input.requestId, input.commandName);
+  const parsed = parseScopedDigestResource(audit?.resource ?? null, 'catalog_mcp', input.entryId);
+  if (!audit || audit.revision !== input.expectedRevision + 1 || !parsed) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Supply',
+      check: input.check,
+      stage: 'project',
+    });
+  }
+  const catalog = runSupplyCatalog(input.check, () =>
+    loadResourceCatalog(input.dataRoot, { kind: 'server' })
+  );
+  const entry = mcpEntries(catalog).find((item) => item.id === parsed.entryId);
+  const hasVersion = catalog.mcp.versions.some(
+    (item) => item.entryId === parsed.entryId && item.digest === parsed.digest
+  );
+  if (!entry || !hasVersion) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Supply',
+      check: `${input.check}-entry-missing`,
+      stage: 'project',
+    });
+  }
+  return {
+    entry,
+    revision: audit.revision,
+    versionDigest: parsed.digest,
+  };
 }
-
-type ServerMcpPublishResult =
-  | {
-      readonly kind: 'entry';
-      readonly entry: ReturnType<typeof mcpEntries>[number];
-      readonly revision: number;
-      readonly versionDigest: string;
-    }
-  | {
-      readonly kind: 'revision';
-      readonly revision: number;
-    };
-
-interface SharedMcpSetDisabledPayload {
-  readonly caller: StorageCaller;
-  readonly workspaceId: string;
-  readonly mcpId: string;
-  readonly expectedRevision: number;
-  readonly disabled: boolean;
-}
-
-const ConnectorPublishActionSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('stage'), declaration: z.unknown() }),
-  z.strictObject({
-    kind: z.literal('select'),
-    versionDigest: ResourceDigestSchema,
-    connection: ConnectorConnectionSchema,
-    authorized: z.boolean(),
-  }),
-  z.strictObject({ kind: z.literal('disable') }),
-  z.strictObject({ kind: z.literal('remove') }),
-]);
 
 /** Registered off-Main Workspace and Server catalog storage operations owned by Supply. */
 export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
@@ -1611,6 +2127,13 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         payload.commandName === 'catalog.skill-candidate-withdraw'
       ) {
         requireHumanSender(payload.sender, `${payload.commandName}-human`);
+      }
+      if (isWorkspaceConnectorAdmit(payload)) {
+        return authorizeWorkspaceServerWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: admitWorkspaceId(payload),
+          dataRoot: payload.dataRoot,
+        });
       }
       return authorizeWorkspaceWithDataRoot(ctx, {
         caller: payload.caller,
@@ -3648,303 +4171,1580 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
   },
 
-  workspaceConnectorPublish: {
+  serverCommandAdmit: {
     kind: 'write',
-    op: 'supply.workspace-connector.publish',
-    families: ['workspace'],
-    validateInput: (value: unknown): WorkspaceConnectorPublishPayload => {
-      const parsed = z
-        .strictObject({
-          caller: z.unknown(),
-          workspaceId: WorkspaceIdSchema,
-          entryId: ResourceCatalogIdSchema,
-          expectedRevision: z.number().int().nonnegative(),
-          action: ConnectorPublishActionSchema,
-        })
-        .safeParse(value);
+    op: 'supply.server-command-admit',
+    families: ['core'],
+    validateInput: (value: unknown): ServerCommandAdmitPayload => {
+      const parsed = SupplyServerCommandAdmitPayloadSchema.safeParse(value);
       if (!parsed.success) {
         throw new StorageOperationRefusalError(
           'invalid_request',
-          { owner: 'Supply', check: 'workspace-connector-publish-input', stage: 'validate' },
+          { owner: 'Supply', check: 'server-command-admit-input', stage: 'validate' },
           { cause: parsed.error }
         );
       }
-      return {
-        caller: parseStorageCaller(parsed.data.caller),
-        workspaceId: parsed.data.workspaceId,
-        entryId: parsed.data.entryId,
-        expectedRevision: parsed.data.expectedRevision,
-        action: parsed.data.action,
-      };
-    },
-    bindSubject: (payload: WorkspaceConnectorPublishPayload) => `workspace:${payload.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorPublishPayload) => {
-      const serverDecision = authorizeServerCaller(payload.caller);
-      if (!serverDecision.allowed) return serverDecision;
-      return authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller);
-    },
-    validateOutput: (value: unknown): { readonly revision: number } =>
-      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
-    answer: {
-      requested: (_ctx, payload: WorkspaceConnectorPublishPayload) => payload.entryId,
-      key: (_result, payload: WorkspaceConnectorPublishPayload) => payload.entryId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: WorkspaceConnectorPublishPayload
-    ): { readonly revision: number } =>
-      runSupplyCatalog('workspace-connector-publish', () => {
-        const base = {
-          dataRoot: requireDataRoot(ctx),
-          owner: { kind: 'workspace' as const, workspaceId: payload.workspaceId },
-          entryId: payload.entryId,
-          expectedRevision: payload.expectedRevision,
-        };
-        const result = connectorCatalog.publishConnector(
-          payload.action.kind === 'select'
-            ? {
-                ...base,
-                kind: 'select',
-                versionDigest: payload.action.versionDigest,
-                connection: payload.action.connection,
-                authorize: () => payload.action.kind === 'select' && payload.action.authorized,
-              }
-            : { ...base, ...payload.action }
-        );
-        return { revision: result.revision };
-      }),
-  },
-
-  serverConnectorPublish: {
-    kind: 'write',
-    op: 'supply.server-connector.publish',
-    families: ['core'],
-    validateInput: (value: unknown): ServerConnectorPublishPayload => {
-      const parsed = z
-        .strictObject({
-          caller: z.unknown(),
-          entryId: ResourceCatalogIdSchema,
-          expectedRevision: z.number().int().nonnegative(),
-          action: ConnectorPublishActionSchema,
-        })
-        .safeParse(value);
-      if (!parsed.success) {
-        throw new StorageOperationRefusalError(
-          'invalid_request',
-          { owner: 'Supply', check: 'server-connector-publish-input', stage: 'validate' },
-          { cause: parsed.error }
-        );
-      }
-      return {
-        caller: parseStorageCaller(parsed.data.caller),
-        entryId: parsed.data.entryId,
-        expectedRevision: parsed.data.expectedRevision,
-        action: parsed.data.action,
-      };
+      const caller = parseStorageCaller(parsed.data.caller);
+      assertActorIsCaller(parsed.data.sender.actor, caller);
+      return { ...parsed.data, caller };
     },
     bindSubject: () => 'core',
-    authorize: (_ctx: StorageReadContext, payload: ServerConnectorPublishPayload) =>
-      authorizeServerCaller(payload.caller),
-    validateOutput: (value: unknown): { readonly revision: number } =>
-      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
-    answer: {
-      requested: (_ctx, payload: ServerConnectorPublishPayload) => payload.entryId,
-      key: (_result, payload: ServerConnectorPublishPayload) => payload.entryId,
-    },
+    authorize: (ctx: StorageReadContext, payload: ServerCommandAdmitPayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => CommandAdmitResultSchema.parse(value),
     receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: ServerConnectorPublishPayload
-    ): { readonly revision: number } =>
-      runSupplyCatalog('server-connector-publish', () => {
-        const base = {
-          dataRoot: requireDataRoot(ctx),
-          owner: { kind: 'server' as const },
-          entryId: payload.entryId,
-          expectedRevision: payload.expectedRevision,
-        };
-        const result = connectorCatalog.publishConnector(
-          payload.action.kind === 'select'
-            ? {
-                ...base,
-                kind: 'select',
-                versionDigest: payload.action.versionDigest,
-                connection: payload.action.connection,
-                authorize: () => payload.action.kind === 'select' && payload.action.authorized,
-              }
-            : { ...base, ...payload.action }
-        );
-        return { revision: result.revision };
-      }),
-  },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerCommandAdmitPayload) =>
+        payload.admissionAuditEventId,
+      key: (result: z.output<typeof CommandAdmitResultSchema>) => result.admissionAuditEventId,
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerCommandAdmitPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const requestId = payload.input.requestId;
+      const expectedInputHash = sha256CanonicalJson(
+        standardSemanticInput(payload.input, payload.sender)
+      );
 
-  serverMcpPublish: {
-    kind: 'write',
-    op: 'supply.server-mcp.publish',
-    families: ['core'],
-    validateInput: (value: unknown): ServerMcpPublishPayload => {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new StorageOperationRefusalError('invalid_request', {
-          owner: 'Supply',
-          check: 'server-mcp-publish-input',
-          stage: 'validate',
-        });
-      }
-      const raw = value as { caller?: unknown; mutation?: ServerMcpMutation };
-      if (!raw.mutation || typeof raw.mutation !== 'object') {
-        throw new StorageOperationRefusalError('invalid_request', {
-          owner: 'Supply',
-          check: 'server-mcp-publish-mutation',
-          stage: 'validate',
-        });
-      }
-      return {
-        caller: parseStorageCaller(raw.caller),
-        mutation: raw.mutation,
-      };
-    },
-    bindSubject: () => 'core',
-    authorize: (_ctx: StorageReadContext, payload: ServerMcpPublishPayload) =>
-      authorizeServerCaller(payload.caller),
-    validateOutput: (value: unknown): ServerMcpPublishResult => value as ServerMcpPublishResult,
-    answer: {
-      requested: (_ctx, payload: ServerMcpPublishPayload) =>
-        payload.mutation.kind === 'create'
-          ? (payload.mutation.id ?? null)
-          : (payload.mutation.mcpId ?? null),
-      key: (result: ServerMcpPublishResult, payload: ServerMcpPublishPayload) =>
-        result.kind === 'entry'
-          ? result.entry.id
-          : payload.mutation.kind === 'create'
-            ? (payload.mutation.id ?? null)
-            : (payload.mutation.mcpId ?? null),
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: ServerMcpPublishPayload): ServerMcpPublishResult =>
-      runSupplyCatalog(`server-mcp-${payload.mutation.kind}`, () => {
-        const dataRoot = requireDataRoot(ctx);
-        const owner = { kind: 'server' as const };
-        const { mutation } = payload;
-        if (mutation.kind === 'create' || mutation.kind === 'stage') {
-          const isStage = mutation.kind === 'stage';
-          if (
-            isStage &&
-            !loadResourceCatalog(dataRoot, owner).mcp.entries.some(
-              (item) => item.id === mutation.mcpId
-            )
-          ) {
-            throw new CatalogNotFoundError('Server MCP entry not found.');
-          }
-          const result = createMcpConfig({
-            ...(mutation.allowedTools !== undefined ? { allowedTools: mutation.allowedTools } : {}),
-            declaration: mutation.declaration,
-            displayName: mutation.displayName,
-            expectedRevision: mutation.expectedRevision,
-            ...(mutation.kind === 'create' && mutation.id !== undefined ? { id: mutation.id } : {}),
-            dataRoot,
-            owner,
-            createdAt: ctx.now,
-            selectCurrent: !isStage,
-            ...(mutation.kind === 'stage' ? { id: mutation.mcpId } : {}),
-          });
-          const entry = mcpEntries(result.catalog).find(
-            (item) => item.id === result.version.entryId
-          );
-          if (!entry) throw new CatalogNotFoundError('Server MCP entry not found.');
+      const existingCompletion = findSupplyAuditEvent(
+        ctx.readTx,
+        null,
+        requestId,
+        payload.commandName
+      );
+      if (existingCompletion) {
+        const recordedHash = parseSupplyAuditInputHash(existingCompletion.summary);
+        if (recordedHash && recordedHash === expectedInputHash) {
           return {
-            kind: 'entry',
-            entry,
-            revision: result.catalog.revision,
-            versionDigest: result.version.digest,
+            admissionAuditEventId: payload.admissionAuditEventId,
+            alreadyCompleted: true,
           };
         }
-        if (mutation.kind === 'select-version') {
-          const result = selectMcpVersion({
-            dataRoot,
-            owner,
-            entryId: mutation.mcpId,
-            digest: mutation.digest,
-            expectedRevision: mutation.expectedRevision,
-            ...(mutation.expectedCurrentDigest !== undefined
-              ? { expectedCurrentDigest: mutation.expectedCurrentDigest }
-              : {}),
+        throw new StorageOperationRefusalError('idempotency_key_conflict', {
+          owner: 'Supply',
+          check: 'server-admit-prior-completion',
+          stage: 'load',
+        });
+      }
+      const existingReceipt = ctx.readTx.get<{ readonly inputHash: string }>(
+        `SELECT input_hash AS inputHash FROM idempotency_requests WHERE request_key = ?`,
+        storageIdempotencyKey(payload.commandName, requestId, { coreId: 'server' })
+      );
+      if (existingReceipt) {
+        throw new StorageOperationRefusalError(
+          existingReceipt.inputHash === expectedInputHash
+            ? 'recovery_required'
+            : 'idempotency_key_conflict',
+          {
+            owner: 'Supply',
+            check: 'server-admit-prior-receipt',
+            stage: 'load',
+          }
+        );
+      }
+      const existingAdmission = findSupplyAuditEvent(
+        ctx.readTx,
+        null,
+        requestId,
+        `${payload.commandName}.admit`
+      );
+      if (existingAdmission) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Supply',
+          check: 'server-admit-prior-admission',
+          stage: 'load',
+        });
+      }
+
+      const preflight = inspectServerSupplyAdmission(dataRoot, payload);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(payload.sender),
+          auditEventId: payload.admissionAuditEventId,
+          workspaceId: null,
+          requestId,
+          category: 'command',
+          action: `${payload.commandName}.admit`,
+          resource: preflight.resource,
+          resourceRevision: payload.input.expectedRevision + 1,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker(`Admitted ${payload.commandName}.`, expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+      return {
+        admissionAuditEventId: payload.admissionAuditEventId,
+        alreadyCompleted: false,
+      };
+    },
+  },
+
+  workspaceConnectorStage: {
+    kind: 'write',
+    op: 'supply.workspace-connector.stage',
+    families: ['workspace'],
+    validateInput: (value: unknown): WorkspaceConnectorStagePayload =>
+      parseSupplyWrite(
+        SupplyWorkspaceConnectorStageInputSchema,
+        value,
+        'workspace-connector-stage-input'
+      ),
+    bindSubject: (payload: WorkspaceConnectorStagePayload) =>
+      `workspace:${payload.input.catalogScope.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorStagePayload) =>
+      authorizeWorkspaceServerWithDataRoot(ctx, {
+        caller: payload.caller,
+        workspaceId: payload.input.catalogScope.workspaceId,
+        dataRoot: payload.dataRoot,
+      }),
+    validateOutput: (value: unknown) => ConnectorStageResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-stage',
+      keyFromInput: (payload: WorkspaceConnectorStagePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { workspaceId: payload.input.catalogScope.workspaceId },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorStagePayload) =>
+        authorizeWorkspaceServerWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: payload.input.catalogScope.workspaceId,
+          dataRoot: payload.dataRoot,
+        }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: WorkspaceConnectorStagePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-stage',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: WorkspaceConnectorStagePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof ConnectorStageResultSchema>,
+        payload: WorkspaceConnectorStagePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: WorkspaceConnectorStagePayload) => {
+        const audit = findSupplyAuditEvent(
+          tx,
+          payload.input.catalogScope.workspaceId,
+          payload.input.requestId,
+          'administration.connector-stage'
+        );
+        const parsed = parseScopedDigestResource(
+          audit?.resource ?? null,
+          'catalog_connector',
+          payload.input.entryId
+        );
+        if (!audit || audit.revision !== payload.input.expectedRevision + 1 || !parsed) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Supply',
+            check: 'workspace-connector-stage-project',
+            stage: 'project',
           });
-          return { kind: 'revision', revision: result.revision };
         }
-        if (mutation.kind === 'update-binding') {
-          const result = updateMcpBinding({
-            dataRoot,
-            owner,
-            entryId: mutation.mcpId,
-            expectedRevision: mutation.expectedRevision,
-            binding: mutation.binding,
+        return { revision: audit.revision, versionDigest: parsed.digest };
+      },
+    },
+    handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorStagePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: input.catalogScope.workspaceId,
+        requestId: input.requestId,
+        commandName: 'administration.connector-stage',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('workspace-connector-stage', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: input.catalogScope,
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'stage',
+          declaration: input.declaration,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: input.catalogScope.workspaceId,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-stage',
+          resource: `catalog_connector:${input.entryId}@${result.versionDigest}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  workspaceConnectorSelect: {
+    kind: 'write',
+    op: 'supply.workspace-connector.select',
+    families: ['workspace'],
+    validateInput: (value: unknown): WorkspaceConnectorSelectPayload =>
+      parseConnectorSelectWrite(
+        SupplyWorkspaceConnectorSelectInputSchema,
+        value,
+        'workspace-connector-select-input'
+      ),
+    bindSubject: (payload: WorkspaceConnectorSelectPayload) =>
+      `workspace:${payload.input.catalogScope.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSelectPayload) =>
+      authorizeWorkspaceServerWithDataRoot(ctx, {
+        caller: payload.caller,
+        workspaceId: payload.input.catalogScope.workspaceId,
+        dataRoot: payload.dataRoot,
+      }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-select',
+      keyFromInput: (payload: WorkspaceConnectorSelectPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { workspaceId: payload.input.catalogScope.workspaceId },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSelectPayload) =>
+        authorizeWorkspaceServerWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: payload.input.catalogScope.workspaceId,
+          dataRoot: payload.dataRoot,
+        }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: WorkspaceConnectorSelectPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-select',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: WorkspaceConnectorSelectPayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: WorkspaceConnectorSelectPayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: WorkspaceConnectorSelectPayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-select',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
+          check: 'workspace-connector-select-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorSelectPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: input.catalogScope.workspaceId,
+        requestId: input.requestId,
+        commandName: 'administration.connector-select',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('workspace-connector-select', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: input.catalogScope,
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'select',
+          versionDigest: input.versionDigest,
+          connection: input.connection,
+          authorize: () => payload.authorized,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: input.catalogScope.workspaceId,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-select',
+          resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  workspaceConnectorDisable: {
+    kind: 'write',
+    op: 'supply.workspace-connector.disable',
+    families: ['workspace'],
+    validateInput: (value: unknown): WorkspaceConnectorSimplePayload =>
+      parseSupplyWrite(
+        SupplyWorkspaceConnectorSimpleInputSchema,
+        value,
+        'workspace-connector-disable-input'
+      ),
+    bindSubject: (payload: WorkspaceConnectorSimplePayload) =>
+      `workspace:${payload.input.catalogScope.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+      authorizeWorkspaceServerWithDataRoot(ctx, {
+        caller: payload.caller,
+        workspaceId: payload.input.catalogScope.workspaceId,
+        dataRoot: payload.dataRoot,
+      }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-disable',
+      keyFromInput: (payload: WorkspaceConnectorSimplePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { workspaceId: payload.input.catalogScope.workspaceId },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+        authorizeWorkspaceServerWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: payload.input.catalogScope.workspaceId,
+          dataRoot: payload.dataRoot,
+        }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: WorkspaceConnectorSimplePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-disable',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: WorkspaceConnectorSimplePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: WorkspaceConnectorSimplePayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-disable',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}`,
+          check: 'workspace-connector-disable-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorSimplePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: input.catalogScope.workspaceId,
+        requestId: input.requestId,
+        commandName: 'administration.connector-disable',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('workspace-connector-disable', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: input.catalogScope,
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'disable',
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: input.catalogScope.workspaceId,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-disable',
+          resource: `catalog_connector:${input.entryId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  workspaceConnectorRemove: {
+    kind: 'write',
+    op: 'supply.workspace-connector.remove',
+    families: ['workspace'],
+    validateInput: (value: unknown): WorkspaceConnectorSimplePayload =>
+      parseSupplyWrite(
+        SupplyWorkspaceConnectorSimpleInputSchema,
+        value,
+        'workspace-connector-remove-input'
+      ),
+    bindSubject: (payload: WorkspaceConnectorSimplePayload) =>
+      `workspace:${payload.input.catalogScope.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+      authorizeWorkspaceServerWithDataRoot(ctx, {
+        caller: payload.caller,
+        workspaceId: payload.input.catalogScope.workspaceId,
+        dataRoot: payload.dataRoot,
+      }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-remove',
+      keyFromInput: (payload: WorkspaceConnectorSimplePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { workspaceId: payload.input.catalogScope.workspaceId },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+        authorizeWorkspaceServerWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: payload.input.catalogScope.workspaceId,
+          dataRoot: payload.dataRoot,
+        }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: WorkspaceConnectorSimplePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-remove',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: WorkspaceConnectorSimplePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: WorkspaceConnectorSimplePayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: payload.input.catalogScope.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-remove',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}`,
+          check: 'workspace-connector-remove-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorSimplePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: input.catalogScope.workspaceId,
+        requestId: input.requestId,
+        commandName: 'administration.connector-remove',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('workspace-connector-remove', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: input.catalogScope,
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'remove',
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: input.catalogScope.workspaceId,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-remove',
+          resource: `catalog_connector:${input.entryId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverConnectorStage: {
+    kind: 'write',
+    op: 'supply.server-connector.stage',
+    families: ['core'],
+    validateInput: (value: unknown): ServerConnectorStagePayload =>
+      parseSupplyWrite(
+        SupplyServerConnectorStageInputSchema,
+        value,
+        'server-connector-stage-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerConnectorStagePayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => ConnectorStageResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-stage',
+      keyFromInput: (payload: ServerConnectorStagePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorStagePayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerConnectorStagePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-stage',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerConnectorStagePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof ConnectorStageResultSchema>,
+        payload: ServerConnectorStagePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: ServerConnectorStagePayload) => {
+        const audit = findSupplyAuditEvent(
+          tx,
+          null,
+          payload.input.requestId,
+          'administration.connector-stage'
+        );
+        const parsed = parseScopedDigestResource(
+          audit?.resource ?? null,
+          'catalog_connector',
+          payload.input.entryId
+        );
+        if (!audit || audit.revision !== payload.input.expectedRevision + 1 || !parsed) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Supply',
+            check: 'server-connector-stage-project',
+            stage: 'project',
           });
-          return { kind: 'revision', revision: result.revision };
         }
-        const result = removeMcpEntry({
+        return { revision: audit.revision, versionDigest: parsed.digest };
+      },
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerConnectorStagePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.connector-stage',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-connector-stage', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: { kind: 'server' },
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'stage',
+          declaration: input.declaration,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-stage',
+          resource: `catalog_connector:${input.entryId}@${result.versionDigest}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverConnectorSelect: {
+    kind: 'write',
+    op: 'supply.server-connector.select',
+    families: ['core'],
+    validateInput: (value: unknown): ServerConnectorSelectPayload =>
+      parseConnectorSelectWrite(
+        SupplyServerConnectorSelectInputSchema,
+        value,
+        'server-connector-select-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerConnectorSelectPayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-select',
+      keyFromInput: (payload: ServerConnectorSelectPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSelectPayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerConnectorSelectPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-select',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerConnectorSelectPayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: ServerConnectorSelectPayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: ServerConnectorSelectPayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-select',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
+          check: 'server-connector-select-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerConnectorSelectPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.connector-select',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-connector-select', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: { kind: 'server' },
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'select',
+          versionDigest: input.versionDigest,
+          connection: input.connection,
+          authorize: () => payload.authorized,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-select',
+          resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverConnectorDisable: {
+    kind: 'write',
+    op: 'supply.server-connector.disable',
+    families: ['core'],
+    validateInput: (value: unknown): ServerConnectorSimplePayload =>
+      parseSupplyWrite(
+        SupplyServerConnectorSimpleInputSchema,
+        value,
+        'server-connector-disable-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-disable',
+      keyFromInput: (payload: ServerConnectorSimplePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerConnectorSimplePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-disable',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: ServerConnectorSimplePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: ServerConnectorSimplePayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-disable',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}`,
+          check: 'server-connector-disable-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerConnectorSimplePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.connector-disable',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-connector-disable', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: { kind: 'server' },
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'disable',
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-disable',
+          resource: `catalog_connector:${input.entryId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverConnectorRemove: {
+    kind: 'write',
+    op: 'supply.server-connector.remove',
+    families: ['core'],
+    validateInput: (value: unknown): ServerConnectorSimplePayload =>
+      parseSupplyWrite(
+        SupplyServerConnectorSimpleInputSchema,
+        value,
+        'server-connector-remove-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.connector-remove',
+      keyFromInput: (payload: ServerConnectorSimplePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_connector',
+        responseId: payload.input.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerConnectorSimplePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-remove',
+          responseId: payload.input.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
+        payload.input.entryId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: ServerConnectorSimplePayload
+      ) => payload.input.entryId,
+      project: (tx: StorageReadTx, payload: ServerConnectorSimplePayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.connector-remove',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_connector:${payload.input.entryId}`,
+          check: 'server-connector-remove-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerConnectorSimplePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.connector-remove',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-connector-remove', () =>
+        connectorCatalog.publishConnector({
+          dataRoot,
+          owner: { kind: 'server' },
+          entryId: input.entryId,
+          expectedRevision: input.expectedRevision,
+          kind: 'remove',
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.connector-remove',
+          resource: `catalog_connector:${input.entryId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverMcpCreate: {
+    kind: 'write',
+    op: 'supply.server-mcp.create',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpCreatePayload => {
+      const base = parseSupplyWrite(
+        SupplyServerMcpCreateInputSchema,
+        value,
+        'server-mcp-create-input'
+      );
+      const entryId = runSupplyCatalog('server-mcp-create-id', () =>
+        ResourceCatalogIdSchema.parse(
+          base.input.id ?? skillIdFromDisplayName(base.input.displayName)
+        )
+      );
+      return { ...base, entryId };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerMcpCreatePayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => ServerMcpEntryResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.server-mcp-create',
+      keyFromInput: (payload: ServerMcpCreatePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.entryId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpCreatePayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerMcpCreatePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-create',
+          responseId: payload.entryId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerMcpCreatePayload) => payload.entryId,
+      key: (result: z.output<typeof ServerMcpEntryResultSchema>) => result.entry.id,
+      project: (tx: StorageReadTx, payload: ServerMcpCreatePayload) =>
+        projectServerMcpEntryAudit(tx, {
+          dataRoot: payload.dataRoot,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-create',
+          expectedRevision: payload.input.expectedRevision,
+          entryId: payload.entryId,
+          check: 'server-mcp-create-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpCreatePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.server-mcp-create',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-mcp-create', () =>
+        createMcpConfig({
+          allowedTools: input.allowedTools,
+          createdAt: ctx.now,
+          dataRoot,
+          declaration: input.declaration,
+          displayName: input.displayName,
+          expectedRevision: input.expectedRevision,
+          id: payload.entryId,
+          owner: { kind: 'server' },
+          selectCurrent: true,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.server-mcp-create',
+          resource: `catalog_mcp:${result.version.entryId}@${result.version.digest}`,
+          resourceRevision: result.catalog.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverMcpStageVersion: {
+    kind: 'write',
+    op: 'supply.server-mcp.stage-version',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpStageVersionPayload =>
+      parseSupplyWrite(
+        SupplyServerMcpStageVersionInputSchema,
+        value,
+        'server-mcp-stage-version-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerMcpStageVersionPayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => ServerMcpEntryResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.server-mcp-stage-version',
+      keyFromInput: (payload: ServerMcpStageVersionPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.input.mcpId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpStageVersionPayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerMcpStageVersionPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-stage-version',
+          responseId: payload.input.mcpId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerMcpStageVersionPayload) =>
+        payload.input.mcpId,
+      key: (result: z.output<typeof ServerMcpEntryResultSchema>) => result.entry.id,
+      project: (tx: StorageReadTx, payload: ServerMcpStageVersionPayload) =>
+        projectServerMcpEntryAudit(tx, {
+          dataRoot: payload.dataRoot,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-stage-version',
+          expectedRevision: payload.input.expectedRevision,
+          entryId: payload.input.mcpId,
+          check: 'server-mcp-stage-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpStageVersionPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.server-mcp-stage-version',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-mcp-stage', () => {
+        if (
+          !loadResourceCatalog(dataRoot, { kind: 'server' }).mcp.entries.some(
+            (item) => item.id === input.mcpId
+          )
+        ) {
+          throw new CatalogNotFoundError('Server MCP entry not found.');
+        }
+        return createMcpConfig({
+          allowedTools: input.allowedTools,
+          createdAt: ctx.now,
+          dataRoot,
+          declaration: input.declaration,
+          displayName: input.displayName,
+          expectedRevision: input.expectedRevision,
+          id: input.mcpId,
+          owner: { kind: 'server' },
+          selectCurrent: false,
+        });
+      });
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.server-mcp-stage-version',
+          resource: `catalog_mcp:${result.version.entryId}@${result.version.digest}`,
+          resourceRevision: result.catalog.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverMcpSelectVersion: {
+    kind: 'write',
+    op: 'supply.server-mcp.select-version',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpSelectVersionPayload =>
+      parseSupplyWrite(
+        SupplyServerMcpSelectVersionInputSchema,
+        value,
+        'server-mcp-select-version-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerMcpSelectVersionPayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.server-mcp-select-version',
+      keyFromInput: (payload: ServerMcpSelectVersionPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.input.mcpId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpSelectVersionPayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerMcpSelectVersionPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-select-version',
+          responseId: payload.input.mcpId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerMcpSelectVersionPayload) =>
+        payload.input.mcpId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: ServerMcpSelectVersionPayload
+      ) => payload.input.mcpId,
+      project: (tx: StorageReadTx, payload: ServerMcpSelectVersionPayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-select-version',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_mcp:${payload.input.mcpId}@${payload.input.digest}`,
+          check: 'server-mcp-select-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpSelectVersionPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.server-mcp-select-version',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-mcp-select-version', () =>
+        selectMcpVersion({
+          dataRoot,
+          owner: { kind: 'server' },
+          entryId: input.mcpId,
+          digest: input.digest,
+          expectedRevision: input.expectedRevision,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.server-mcp-select-version',
+          resource: `catalog_mcp:${input.mcpId}@${input.digest}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverMcpUpdateBinding: {
+    kind: 'write',
+    op: 'supply.server-mcp.update-binding',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpUpdateBindingPayload =>
+      parseSupplyWrite(
+        SupplyServerMcpUpdateBindingInputSchema,
+        value,
+        'server-mcp-update-binding-input'
+      ),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.server-mcp-update-binding',
+      keyFromInput: (payload: ServerMcpUpdateBindingPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.input.mcpId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerMcpUpdateBindingPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-update-binding',
+          responseId: payload.input.mcpId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
+        payload.input.mcpId,
+      key: (
+        _result: z.output<typeof RevisionResultSchema>,
+        payload: ServerMcpUpdateBindingPayload
+      ) => payload.input.mcpId,
+      project: (tx: StorageReadTx, payload: ServerMcpUpdateBindingPayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-update-binding',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_mcp:${payload.input.mcpId}`,
+          check: 'server-mcp-update-binding-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpUpdateBindingPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.server-mcp-update-binding',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-mcp-update-binding', () => {
+        const owner = { kind: 'server' as const };
+        const current = loadResourceCatalog(dataRoot, owner);
+        const existingBinding = current.mcp.bindings.find((item) => item.entryId === input.mcpId);
+        return updateMcpBinding({
           dataRoot,
           owner,
-          mcpId: mutation.mcpId,
-          expectedRevision: mutation.expectedRevision,
+          entryId: input.mcpId,
+          expectedRevision: input.expectedRevision,
+          binding: {
+            allowedTools: input.allowedTools,
+            credentialBindings:
+              input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
+            enabled: input.enabled,
+            pinnedSchemaSnapshotId:
+              input.pinnedSchemaSnapshotId !== undefined
+                ? input.pinnedSchemaSnapshotId
+                : (existingBinding?.pinnedSchemaSnapshotId ?? null),
+            revision: input.bindingRevision,
+            schemaPolicy: input.schemaPolicy,
+            timeoutMs: input.timeoutMs,
+          },
         });
-        return { kind: 'revision', revision: result.revision };
+      });
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.server-mcp-update-binding',
+          resource: `catalog_mcp:${input.mcpId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
+  },
+
+  serverMcpRemove: {
+    kind: 'write',
+    op: 'supply.server-mcp.remove',
+    families: ['core'],
+    validateInput: (value: unknown): ServerMcpRemovePayload =>
+      parseSupplyWrite(SupplyServerMcpRemoveInputSchema, value, 'server-mcp-remove-input'),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, payload: ServerMcpRemovePayload) =>
+      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.server-mcp-remove',
+      keyFromInput: (payload: ServerMcpRemovePayload) => ({
+        requestId: payload.input.requestId,
+        scope: { coreId: 'server' },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.input.mcpId,
       }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpRemovePayload) =>
+        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ServerMcpRemovePayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-remove',
+          responseId: payload.input.mcpId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ServerMcpRemovePayload) => payload.input.mcpId,
+      key: (_result: z.output<typeof RevisionResultSchema>, payload: ServerMcpRemovePayload) =>
+        payload.input.mcpId,
+      project: (tx: StorageReadTx, payload: ServerMcpRemovePayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: null,
+          requestId: payload.input.requestId,
+          commandName: 'administration.server-mcp-remove',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_mcp:${payload.input.mcpId}`,
+          check: 'server-mcp-remove-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: ServerMcpRemovePayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: null,
+        requestId: input.requestId,
+        commandName: 'administration.server-mcp-remove',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('server-mcp-remove', () =>
+        removeMcpEntry({
+          dataRoot,
+          owner: { kind: 'server' },
+          mcpId: input.mcpId,
+          expectedRevision: input.expectedRevision,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: null,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'administration.server-mcp-remove',
+          resource: `catalog_mcp:${input.mcpId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
   },
 
   sharedMcpSetDisabled: {
     kind: 'write',
     op: 'supply.shared-mcp.set-disabled',
     families: ['workspace'],
-    validateInput: (value: unknown): SharedMcpSetDisabledPayload => {
-      const parsed = z
-        .strictObject({
-          caller: z.unknown(),
-          workspaceId: WorkspaceIdSchema,
-          mcpId: ResourceCatalogIdSchema,
-          expectedRevision: z.number().int().nonnegative(),
-          disabled: z.boolean(),
-        })
-        .safeParse(value);
-      if (!parsed.success) {
-        throw new StorageOperationRefusalError(
-          'invalid_request',
-          { owner: 'Supply', check: 'shared-mcp-set-disabled-input', stage: 'validate' },
-          { cause: parsed.error }
-        );
-      }
-      return {
-        caller: parseStorageCaller(parsed.data.caller),
-        workspaceId: parsed.data.workspaceId,
-        mcpId: parsed.data.mcpId,
-        expectedRevision: parsed.data.expectedRevision,
-        disabled: parsed.data.disabled,
-      };
-    },
-    bindSubject: (payload: SharedMcpSetDisabledPayload) => `workspace:${payload.workspaceId}`,
+    validateInput: (value: unknown): SharedMcpSetDisabledPayload =>
+      parseSupplyWrite(
+        SupplySharedMcpSetDisabledInputSchema,
+        value,
+        'shared-mcp-set-disabled-input'
+      ),
+    bindSubject: (payload: SharedMcpSetDisabledPayload) => `workspace:${payload.input.workspaceId}`,
     authorize: (ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
-      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
-    validateOutput: (value: unknown): { readonly revision: number } =>
-      z.strictObject({ revision: z.number().int().nonnegative() }).parse(value),
-    answer: {
-      requested: (_ctx, payload: SharedMcpSetDisabledPayload) => payload.mcpId,
-      key: (_result, payload: SharedMcpSetDisabledPayload) => payload.mcpId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: SharedMcpSetDisabledPayload
-    ): { readonly revision: number } =>
-      runSupplyCatalog('shared-mcp-set-disabled', () => {
-        const result = setSharedMcpDisabled({
-          dataRoot: requireDataRoot(ctx),
-          workspaceId: payload.workspaceId,
-          mcpId: payload.mcpId,
-          expectedRevision: payload.expectedRevision,
-          disabled: payload.disabled,
-        });
-        return { revision: result.revision };
+      authorizeWorkspaceWithDataRoot(ctx, {
+        caller: payload.caller,
+        workspaceId: payload.input.workspaceId,
+        dataRoot: payload.dataRoot,
       }),
+    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'catalog.shared-mcp-set-disabled',
+      keyFromInput: (payload: SharedMcpSetDisabledPayload) => ({
+        requestId: payload.input.requestId,
+        scope: { workspaceId: payload.input.workspaceId },
+        semanticInput: standardSemanticInput(payload.input, payload.sender),
+        responseKind: 'catalog_mcp',
+        responseId: payload.input.mcpId,
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
+        authorizeWorkspaceWithDataRoot(ctx, {
+          caller: payload.caller,
+          workspaceId: payload.input.workspaceId,
+          dataRoot: payload.dataRoot,
+        }),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: SharedMcpSetDisabledPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ) =>
+        checkSupplyPriorEffectOnMiss(tx, {
+          workspaceId: payload.input.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'catalog.shared-mcp-set-disabled',
+          responseId: payload.input.mcpId,
+          expectedInputHash: sha256CanonicalJson(
+            standardSemanticInput(payload.input, payload.sender)
+          ),
+          admissionAuditEventId: payload.admissionAuditEventId,
+          expiredReceipt,
+        }),
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
+        payload.input.mcpId,
+      key: (_result: z.output<typeof RevisionResultSchema>, payload: SharedMcpSetDisabledPayload) =>
+        payload.input.mcpId,
+      project: (tx: StorageReadTx, payload: SharedMcpSetDisabledPayload) =>
+        projectSupplyRevisionAudit(tx, {
+          workspaceId: payload.input.workspaceId,
+          requestId: payload.input.requestId,
+          commandName: 'catalog.shared-mcp-set-disabled',
+          expectedRevision: payload.input.expectedRevision,
+          expectedResource: `catalog_mcp:${payload.input.mcpId}`,
+          check: 'shared-mcp-set-disabled-project',
+        }),
+    },
+    handler: (ctx: StorageWriteContext, payload: SharedMcpSetDisabledPayload) => {
+      const dataRoot = requireDataRoot(ctx);
+      const { input, sender } = payload;
+      const expectedInputHash = sha256CanonicalJson(standardSemanticInput(input, sender));
+      requireCommittedSupplyAdmission(ctx.readTx, {
+        workspaceId: input.workspaceId,
+        requestId: input.requestId,
+        commandName: 'catalog.shared-mcp-set-disabled',
+        admissionAuditEventId: payload.admissionAuditEventId,
+        expectedInputHash,
+      });
+      const result = runSupplyCatalog('shared-mcp-set-disabled', () =>
+        setSharedMcpDisabled({
+          dataRoot,
+          workspaceId: input.workspaceId,
+          mcpId: input.mcpId,
+          expectedRevision: input.expectedRevision,
+          disabled: input.disabled,
+        })
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...supplyAuditFields(sender),
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          category: 'command',
+          action: 'catalog.shared-mcp-set-disabled',
+          resource: `catalog_mcp:${input.mcpId}`,
+          resourceRevision: result.revision,
+          outcome: 'succeeded',
+          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          now: new Date(ctx.now),
+        })
+      );
+    },
   },
 });
 
@@ -4004,101 +5804,611 @@ export async function verifyWorkspacePluginPackageDigestOffMain(
   );
 }
 
-/** Publishes one Connector catalog mutation off Main through the shared storage worker. */
-export async function publishConnectorOffMain(
+/**
+ * Runs one Server-scoped Supply command through shared replay classification, Commit 1 durable
+ * Core admission Audit, optional post-admission authority recheck, and Commit 2 file publication
+ * + completion Audit + SQLite receipt.
+ */
+async function executeAdmittedServerSupplyWrite<TInput, TResult>(
+  dataRoot: string,
+  options: {
+    readonly op: StorageWriteOperationToken<string, 'Supply', 'core', TInput, TResult>;
+    readonly replayPayload: unknown;
+    readonly buildAdmitPayload: (admissionAuditEventId: string) => unknown;
+    readonly buildWritePayload: (admissionAuditEventId: string) => unknown;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly replayed: boolean; readonly value: TResult }> {
+  const target = coreTarget(dataRoot);
+  const client = getCoreStorageClient(dataRoot);
+
+  const replayed = await client.findReplay(target, options.op, options.replayPayload as TInput, {
+    signal: options.signal,
+  });
+  if (replayed !== null) {
+    return { replayed: true, value: replayed.value };
+  }
+
+  const admissionAuditEventId = allocateEntityId('aud');
+  let admitResult: { readonly admissionAuditEventId: string; readonly alreadyCompleted: boolean };
+  try {
+    const written = await client.write(
+      target,
+      ops.serverCommandAdmit,
+      options.buildAdmitPayload(admissionAuditEventId) as never,
+      { signal: options.signal }
+    );
+    admitResult = written.value;
+  } catch (error) {
+    if (error instanceof IdempotencyKeyConflictError || error instanceof OperationError) {
+      throw error;
+    }
+    throw new ControlStoreWorkerError(
+      'commit-unknown',
+      'unknown',
+      undefined,
+      undefined,
+      undefined,
+      { cause: error }
+    );
+  }
+
+  if (!admitResult.alreadyCompleted) {
+    await options.onAfterAdmit?.();
+  }
+
+  try {
+    return await client.write(
+      target,
+      options.op,
+      options.buildWritePayload(admissionAuditEventId) as TInput,
+      { signal: options.signal }
+    );
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'commit-unknown') {
+      throw error;
+    }
+    if (error instanceof IdempotencyKeyConflictError || error instanceof OperationError) {
+      throw error;
+    }
+    throw new ControlStoreWorkerError(
+      'commit-unknown',
+      'unknown',
+      undefined,
+      undefined,
+      undefined,
+      { cause: error }
+    );
+  }
+}
+
+/** Checks for a live or retained-Audit replay of `administration.connector-select` before live grant checks. */
+export async function findConnectorSelectReplayOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly owner: ResourceCatalogOwner;
-    readonly entryId: string;
-    readonly expectedRevision: number;
-    readonly action: ConnectorPublishAction;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.connector-select'>;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly revision: number }> {
-  if (input.owner.kind === 'server') {
-    const { value } = await getCoreStorageClient(dataRoot).write(
+): Promise<{ readonly value: { readonly revision: number } } | null> {
+  const payload = {
+    caller: input.caller,
+    sender: input.sender,
+    dataRoot,
+    admissionAuditEventId: null,
+    input: input.command,
+    authorized: false,
+  };
+  if (input.command.catalogScope.kind === 'server') {
+    return getCoreStorageClient(dataRoot).findReplay(
       coreTarget(dataRoot),
-      ops.serverConnectorPublish,
-      {
-        caller: input.caller,
-        entryId: input.entryId,
-        expectedRevision: input.expectedRevision,
-        action: input.action,
-      },
+      ops.serverConnectorSelect,
+      payload as never,
       { signal: input.signal }
     );
-    return value;
   }
-  const target = await workspaceTarget(dataRoot, input.owner.workspaceId, {
+  const target = await workspaceTarget(dataRoot, input.command.catalogScope.workspaceId, {
     access: 'write',
     signal: input.signal,
   });
-  const { value } = await getCoreStorageClient(dataRoot).write(
+  return getCoreStorageClient(dataRoot).findReplay(
     target,
-    ops.workspaceConnectorPublish,
-    {
-      caller: input.caller,
-      workspaceId: input.owner.workspaceId,
-      entryId: input.entryId,
-      expectedRevision: input.expectedRevision,
-      action: input.action,
-    },
+    ops.workspaceConnectorSelect,
+    payload as never,
     { signal: input.signal }
   );
-  return value;
 }
 
-/** Publishes one Server MCP catalog mutation off Main through the shared storage worker. */
-export async function publishServerMcpOffMain(
+/** Stages one Connector version off Main with durable admission Audit and receipt replay. */
+export async function stageConnectorOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly mutation: ServerMcpMutation;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.connector-stage'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<ServerMcpPublishResult> {
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    ops.serverMcpPublish,
-    {
+): Promise<{
+  readonly replayed: boolean;
+  readonly value: { readonly revision: number; readonly versionDigest: string };
+}> {
+  if (input.command.catalogScope.kind === 'server') {
+    return executeAdmittedServerSupplyWrite(dataRoot, {
+      op: ops.serverConnectorStage,
+      replayPayload: {
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId: null,
+        input: input.command,
+      },
+      buildAdmitPayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        commandName: 'administration.connector-stage',
+        input: input.command,
+      }),
+      buildWritePayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        input: input.command,
+      }),
+      onAfterAdmit: input.onAfterAdmit,
+      signal: input.signal,
+    });
+  }
+  return executeAdmittedSupplyWrite(dataRoot, {
+    workspaceId: input.command.catalogScope.workspaceId,
+    op: ops.workspaceConnectorStage,
+    replayPayload: {
       caller: input.caller,
-      mutation: input.mutation,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
     },
-    { signal: input.signal }
-  );
-  return value;
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.connector-stage',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
 }
 
-/** Updates one Workspace's disabled Server-shared MCP override off Main through the shared storage worker. */
+/** Selects one Connector version and Connection off Main with durable admission Audit and receipt replay. */
+export async function selectConnectorOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.connector-select'>;
+    readonly authorized: boolean;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly replayed: boolean; readonly value: { readonly revision: number } }> {
+  if (input.command.catalogScope.kind === 'server') {
+    return executeAdmittedServerSupplyWrite(dataRoot, {
+      op: ops.serverConnectorSelect,
+      replayPayload: {
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId: null,
+        input: input.command,
+        authorized: input.authorized,
+      },
+      buildAdmitPayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        commandName: 'administration.connector-select',
+        input: input.command,
+        authorized: input.authorized,
+      }),
+      buildWritePayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        input: input.command,
+        authorized: input.authorized,
+      }),
+      onAfterAdmit: input.onAfterAdmit,
+      signal: input.signal,
+    });
+  }
+  return executeAdmittedSupplyWrite(dataRoot, {
+    workspaceId: input.command.catalogScope.workspaceId,
+    op: ops.workspaceConnectorSelect,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+      authorized: input.authorized,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.connector-select',
+      input: input.command,
+      authorized: input.authorized,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+      authorized: input.authorized,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Disables or removes one Connector off Main with durable admission Audit and receipt replay. */
+export async function disableOrRemoveConnectorOffMain(
+  dataRoot: string,
+  input: {
+    readonly kind: 'disable' | 'remove';
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.connector-disable'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly replayed: boolean; readonly value: { readonly revision: number } }> {
+  const commandName =
+    input.kind === 'disable'
+      ? 'administration.connector-disable'
+      : 'administration.connector-remove';
+  if (input.command.catalogScope.kind === 'server') {
+    return executeAdmittedServerSupplyWrite(dataRoot, {
+      op: input.kind === 'disable' ? ops.serverConnectorDisable : ops.serverConnectorRemove,
+      replayPayload: {
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId: null,
+        input: input.command,
+      },
+      buildAdmitPayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        commandName,
+        input: input.command,
+      }),
+      buildWritePayload: (admissionAuditEventId) => ({
+        caller: input.caller,
+        sender: input.sender,
+        dataRoot,
+        admissionAuditEventId,
+        input: input.command,
+      }),
+      onAfterAdmit: input.onAfterAdmit,
+      signal: input.signal,
+    });
+  }
+  return executeAdmittedSupplyWrite(dataRoot, {
+    workspaceId: input.command.catalogScope.workspaceId,
+    op: input.kind === 'disable' ? ops.workspaceConnectorDisable : ops.workspaceConnectorRemove,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName,
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Creates one Server MCP entry off Main with derived ID binding, admission Audit, and receipt replay. */
+export async function createServerMcpOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-create'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  return executeAdmittedServerSupplyWrite(dataRoot, {
+    op: ops.serverMcpCreate,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.server-mcp-create',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Stages one Server MCP version off Main with admission Audit and receipt replay. */
+export async function stageServerMcpVersionOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-stage-version'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  return executeAdmittedServerSupplyWrite(dataRoot, {
+    op: ops.serverMcpStageVersion,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.server-mcp-stage-version',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Selects one Server MCP version off Main with admission Audit and receipt replay. */
+export async function selectServerMcpVersionOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-select-version'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  return executeAdmittedServerSupplyWrite(dataRoot, {
+    op: ops.serverMcpSelectVersion,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.server-mcp-select-version',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Checks for a live or retained-Audit replay of `administration.server-mcp-update-binding` before Vault checks. */
+export async function findServerMcpUpdateBindingReplayOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-update-binding'>;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly value: { readonly revision: number } } | null> {
+  return getCoreStorageClient(dataRoot).findReplay(
+    coreTarget(dataRoot),
+    ops.serverMcpUpdateBinding,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    } as never,
+    { signal: input.signal }
+  );
+}
+
+/** Updates one Server MCP binding off Main with admission Audit and receipt replay. */
+export async function updateServerMcpBindingOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-update-binding'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  return executeAdmittedServerSupplyWrite(dataRoot, {
+    op: ops.serverMcpUpdateBinding,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.server-mcp-update-binding',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Removes one Server MCP entry off Main with admission Audit and receipt replay. */
+export async function removeServerMcpOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'administration.server-mcp-remove'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  return executeAdmittedServerSupplyWrite(dataRoot, {
+    op: ops.serverMcpRemove,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'administration.server-mcp-remove',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
+    signal: input.signal,
+  });
+}
+
+/** Updates one Workspace's disabled Server-shared MCP override off Main with admission Audit and receipt replay. */
 export async function setSharedMcpDisabledOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
-    readonly workspaceId: string;
-    readonly mcpId: string;
-    readonly expectedRevision: number;
-    readonly disabled: boolean;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'catalog.shared-mcp-set-disabled'>;
+    readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly revision: number }> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, {
-    access: 'write',
+): Promise<{ readonly replayed: boolean; readonly value: { readonly revision: number } }> {
+  return executeAdmittedSupplyWrite(dataRoot, {
+    workspaceId: input.command.workspaceId,
+    op: ops.sharedMcpSetDisabled,
+    replayPayload: {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    },
+    buildAdmitPayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      commandName: 'catalog.shared-mcp-set-disabled',
+      input: input.command,
+    }),
+    buildWritePayload: (admissionAuditEventId) => ({
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId,
+      input: input.command,
+    }),
+    onAfterAdmit: input.onAfterAdmit,
     signal: input.signal,
   });
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    ops.sharedMcpSetDisabled,
-    {
-      caller: input.caller,
-      workspaceId: input.workspaceId,
-      mcpId: input.mcpId,
-      expectedRevision: input.expectedRevision,
-      disabled: input.disabled,
-    },
-    { signal: input.signal }
-  );
-  return value;
 }
 
 /** Reads the Workspace resource catalog off Main through the shared storage worker. */

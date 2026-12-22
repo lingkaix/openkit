@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   ACTION_OPERATION_DEFINITIONS,
   type CONNECTOR_OPERATION_DEFINITIONS,
@@ -17,7 +16,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
-import { listServerAuditEvents, recordServerAuditEvent } from '../audit-events.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   type AuthorityDataRoot,
   authorizeWorkspace,
@@ -39,12 +38,21 @@ import {
   mcpEntries,
 } from '../catalog/resource-catalog.js';
 import {
-  publishConnectorOffMain,
-  publishServerMcpOffMain,
+  createServerMcpOffMain,
+  disableOrRemoveConnectorOffMain,
+  findConnectorSelectReplayOffMain,
+  findServerMcpUpdateBindingReplayOffMain,
   readResourceCatalogOffMain,
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
+  removeServerMcpOffMain,
+  type SupplyCommandSender,
+  selectConnectorOffMain,
+  selectServerMcpVersionOffMain,
   setSharedMcpDisabledOffMain,
+  stageConnectorOffMain,
+  stageServerMcpVersionOffMain,
+  updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
 import {
   type AdmittedOperationContext,
@@ -53,8 +61,8 @@ import {
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   isCurrentServerMcpMaterial,
@@ -69,13 +77,6 @@ import { previewMcpDiscovery } from './mcp-discovery-preview.js';
 type ServerConnectorTarget = NonNullable<
   OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
 >;
-
-const CONNECTOR_COMMAND_NAMES = [
-  'administration.connector-stage',
-  'administration.connector-disable',
-  'administration.connector-remove',
-  'administration.connector-select',
-] as const;
 
 type ServerMcpAdminOperationDefinitions = Omit<
   typeof SERVER_MCP_OPERATION_DEFINITIONS,
@@ -224,23 +225,23 @@ export function createServerMcpOperationImplementations(
     return { value, vault };
   };
 
-  const runAuditedCommand = async <T>(
-    input: { requestId?: string | undefined },
+  const commandSender = (context: AdmittedOperationContext): SupplyCommandSender => {
+    const actor = publicOperationActor(context);
+    const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
+    return {
+      actor: context.actorRef,
+      ...(authentication ? { authentication } : {}),
+    };
+  };
+
+  const makeAuthorityCheck = (
     context: AdmittedOperationContext,
-    name: string,
-    kind: 'catalog_mcp' | 'catalog_connector',
-    execute: () => T | Promise<T>,
-    responseId: (result: T) => string,
-    workspaceId?: string
-  ): Promise<T> => {
-    const dataRoot = root();
+    options: { readonly connector: boolean; readonly workspaceId?: string | undefined }
+  ) => {
     const authorityOwner = owner();
     const actor = publicOperationActor(context);
-    const connector = CONNECTOR_COMMAND_NAMES.some((candidate) => candidate === name);
-    const subject = connector ? 'Connector' : 'Server MCP';
-    const requestId = input.requestId ?? randomUUID();
-
-    const checkAuthority = () =>
+    const { connector, workspaceId } = options;
+    return () =>
       withWorkerWorkspaceMembership(
         authorityOwner,
         workspaceId
@@ -274,53 +275,32 @@ export function createServerMcpOperationImplementations(
           }
         }
       );
+  };
 
-    const scope = {
-      actorId: actor.userId,
-      ...(workspaceId ? { workspaceId } : { coreId: 'server' }),
-    };
-    const marker = `mcp-command:${commandInputHash({ name, scope, requestId })}`;
-
-    try {
-      await checkAuthority();
-      if (input.requestId) {
-        const audits = await listServerAuditEvents(dataRoot, CORE_CALLER);
-        if (audits.some((event) => event.resource === marker)) {
-          throw new OperationError(
-            'recovery_required',
-            `A prior ${subject} effect requires inspection. Do not repeat it.`,
-            409
-          );
-        }
-      }
-
-      await recordServerAuditEvent(dataRoot, {
-        actor: context.actorRef,
-        authentication: context.authentication,
-        workspaceId: workspaceId ?? null,
-        requestId,
-        action: name,
-        resource: marker,
-        outcome: 'unknown',
-        summary: `${subject} command started; inspect the current resource if no receipt is available.`,
-      });
+  const runSupplyCommand = async <T>(
+    context: AdmittedOperationContext,
+    options: {
+      readonly connector: boolean;
+      readonly workspaceId?: string | undefined;
+      readonly afterMutation?: ((result: T) => Promise<void>) | undefined;
+    },
+    execute: (
+      onAfterAdmit: () => Promise<void>
+    ) => Promise<{ readonly replayed: boolean; readonly value: T }>
+  ): Promise<T> => {
+    const checkAuthority = makeAuthorityCheck(context, options);
+    const onAfterAdmit = async () => {
       await context.recheckAdmission?.();
       await checkAuthority();
-
-      const result = await execute();
-
-      await recordServerAuditEvent(dataRoot, {
-        actor: context.actorRef,
-        authentication: context.authentication,
-        workspaceId: workspaceId ?? null,
-        requestId,
-        action: name,
-        resource: `${kind}:${responseId(result)}`,
-        outcome: 'succeeded',
-        summary: `${subject} command completed.`,
-      });
+    };
+    try {
       await checkAuthority();
-      return result;
+      const { replayed, value } = await execute(onAfterAdmit);
+      await checkAuthority();
+      if (!replayed) {
+        await options.afterMutation?.(value);
+      }
+      return value;
     } catch (error) {
       if (error instanceof DeploymentAdminRequiredError) {
         throw new OperationError('deployment_admin_required', error.message, 403, { cause: error });
@@ -328,55 +308,6 @@ export function createServerMcpOperationImplementations(
       fail(error);
     }
   };
-
-  const create = (
-    input: Parameters<
-      FamilyImplementations<
-        typeof SERVER_MCP_OPERATION_DEFINITIONS
-      >['administration.server-mcp-create']
-    >[0] & { mcpId?: string },
-    context: AdmittedOperationContext,
-    stage: boolean
-  ) =>
-    runAuditedCommand(
-      input,
-      context,
-      stage ? 'administration.server-mcp-stage-version' : 'administration.server-mcp-create',
-      'catalog_mcp',
-      async () => {
-        const published = await publishServerMcpOffMain(root(), {
-          caller: context.caller,
-          signal: context.signal,
-          mutation: stage
-            ? {
-                kind: 'stage',
-                mcpId: input.mcpId!,
-                ...(input.allowedTools !== undefined ? { allowedTools: input.allowedTools } : {}),
-                declaration: input.declaration,
-                displayName: input.displayName,
-                expectedRevision: input.expectedRevision,
-              }
-            : {
-                kind: 'create',
-                ...(input.allowedTools !== undefined ? { allowedTools: input.allowedTools } : {}),
-                declaration: input.declaration,
-                displayName: input.displayName,
-                expectedRevision: input.expectedRevision,
-                ...(input.id !== undefined ? { id: input.id } : {}),
-              },
-        });
-        if (published.kind !== 'entry') {
-          throw new OperationError('not_found', 'Server MCP entry not found.', 404);
-        }
-        await dependencies.closeServerMcpSessions?.(undefined, published.entry.id);
-        return {
-          entry: published.entry,
-          revision: published.revision,
-          versionDigest: published.versionDigest,
-        };
-      },
-      (result) => result.entry.id
-    );
 
   type Target = OperationInput<'administration.connector-inspect'>;
   async function checkConnector(
@@ -447,100 +378,122 @@ export function createServerMcpOperationImplementations(
     };
   }
 
-  async function mutateConnector(
-    name: (typeof CONNECTOR_COMMAND_NAMES)[number],
-    input: OperationInput<(typeof CONNECTOR_COMMAND_NAMES)[number]>,
+  async function evaluateConnectorSelectionAuthorization(
+    dataRoot: string,
+    input: OperationInput<'administration.connector-select'>,
     context: AdmittedOperationContext
-  ) {
-    const { catalogScope: catalogOwner, entryId, expectedRevision } = input;
-    const dataRoot = await checkConnector(input, context, true);
-    const workspaceId = catalogOwner.kind === 'workspace' ? catalogOwner.workspaceId : undefined;
-
-    const evaluateSelectionAuthorization = async (): Promise<boolean> => {
-      if (!('connection' in input)) return false;
-      const catalog = await readResourceCatalogOffMain(
-        dataRoot,
-        catalogOwner,
-        context.caller,
-        context.signal
-      );
-      const version = catalog.connectors?.versions.find(
-        (v) => v.entryId === entryId && v.digest === input.versionDigest
-      );
-      if (!version) return false;
-      const candidateSelection: ConnectorSelection = {
-        owner: catalogOwner,
-        entryId,
-        version,
-        connection: input.connection,
-      };
-      const custom = dependencies.authorizeConnectorSelection;
-      if (catalogOwner.kind === 'workspace') {
-        return custom?.(candidateSelection, context) === true;
-      }
-      return (
-        (!custom || custom(candidateSelection, context) === true) &&
-        (await canSelectServerConnector(candidateSelection))
-      );
+  ): Promise<boolean> {
+    const { catalogScope: catalogOwner, entryId } = input;
+    const catalog = await readResourceCatalogOffMain(
+      dataRoot,
+      catalogOwner,
+      context.caller,
+      context.signal
+    );
+    const version = catalog.connectors?.versions.find(
+      (v) => v.entryId === entryId && v.digest === input.versionDigest
+    );
+    if (!version) return false;
+    const candidateSelection: ConnectorSelection = {
+      owner: catalogOwner,
+      entryId,
+      version,
+      connection: input.connection,
     };
-
-    return runAuditedCommand(
-      input,
-      context,
-      name,
-      'catalog_connector',
-      async () => {
-        await checkConnector(input, context, true);
-        const authorized = 'connection' in input ? await evaluateSelectionAuthorization() : false;
-        const result = await publishConnectorOffMain(dataRoot, {
-          caller: context.caller,
-          owner: catalogOwner,
-          entryId,
-          expectedRevision,
-          signal: context.signal,
-          action:
-            'declaration' in input
-              ? { kind: 'stage', declaration: input.declaration }
-              : 'connection' in input
-                ? {
-                    kind: 'select',
-                    connection: input.connection,
-                    versionDigest: input.versionDigest,
-                    authorized,
-                  }
-                : {
-                    kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
-                  },
-        });
-        return { revision: result.revision };
-      },
-      () => entryId,
-      workspaceId
+    const custom = dependencies.authorizeConnectorSelection;
+    if (catalogOwner.kind === 'workspace') {
+      return custom?.(candidateSelection, context) === true;
+    }
+    return (
+      (!custom || custom(candidateSelection, context) === true) &&
+      (await canSelectServerConnector(candidateSelection))
     );
   }
 
   return {
     'administration.connector-inspect': inspect,
     'administration.connector-stage': async (input, context) => {
-      let versionDigest: string;
-      try {
-        versionDigest = connectorCatalog.compileConnector(input.declaration).digest;
-      } catch (error) {
-        throw new OperationError('invalid_request', 'Invalid connector declaration.', 400, {
-          cause: error,
-        });
-      }
-      return {
-        ...(await mutateConnector('administration.connector-stage', input, context)),
-        versionDigest,
-      };
+      const dataRoot = await checkConnector(input, context, true);
+      const workspaceId =
+        input.catalogScope.kind === 'workspace' ? input.catalogScope.workspaceId : undefined;
+      return runSupplyCommand(context, { connector: true, workspaceId }, (onAfterAdmit) =>
+        stageConnectorOffMain(dataRoot, {
+          caller: context.caller,
+          sender: commandSender(context),
+          command: input,
+          onAfterAdmit: async () => {
+            await onAfterAdmit();
+            await checkConnector(input, context, true);
+          },
+          signal: context.signal,
+        })
+      );
     },
-    'administration.connector-disable': (input, context) =>
-      mutateConnector('administration.connector-disable', input, context),
-    'administration.connector-remove': (input, context) =>
-      mutateConnector('administration.connector-remove', input, context),
-    'administration.connector-select': (input, context) =>
-      mutateConnector('administration.connector-select', input, context),
+    'administration.connector-disable': async (input, context) => {
+      const dataRoot = await checkConnector(input, context, true);
+      const workspaceId =
+        input.catalogScope.kind === 'workspace' ? input.catalogScope.workspaceId : undefined;
+      return runSupplyCommand(context, { connector: true, workspaceId }, (onAfterAdmit) =>
+        disableOrRemoveConnectorOffMain(dataRoot, {
+          kind: 'disable',
+          caller: context.caller,
+          sender: commandSender(context),
+          command: input,
+          onAfterAdmit: async () => {
+            await onAfterAdmit();
+            await checkConnector(input, context, true);
+          },
+          signal: context.signal,
+        })
+      );
+    },
+    'administration.connector-remove': async (input, context) => {
+      const dataRoot = await checkConnector(input, context, true);
+      const workspaceId =
+        input.catalogScope.kind === 'workspace' ? input.catalogScope.workspaceId : undefined;
+      return runSupplyCommand(context, { connector: true, workspaceId }, (onAfterAdmit) =>
+        disableOrRemoveConnectorOffMain(dataRoot, {
+          kind: 'remove',
+          caller: context.caller,
+          sender: commandSender(context),
+          command: input,
+          onAfterAdmit: async () => {
+            await onAfterAdmit();
+            await checkConnector(input, context, true);
+          },
+          signal: context.signal,
+        })
+      );
+    },
+    'administration.connector-select': async (input, context) => {
+      const dataRoot = await checkConnector(input, context, true);
+      const workspaceId =
+        input.catalogScope.kind === 'workspace' ? input.catalogScope.workspaceId : undefined;
+      const sender = commandSender(context);
+      return runSupplyCommand(context, { connector: true, workspaceId }, async (onAfterAdmit) => {
+        const replay = await findConnectorSelectReplayOffMain(dataRoot, {
+          caller: context.caller,
+          sender,
+          command: input,
+          signal: context.signal,
+        });
+        if (replay !== null) {
+          return { replayed: true, value: replay.value };
+        }
+        const authorized = await evaluateConnectorSelectionAuthorization(dataRoot, input, context);
+        return selectConnectorOffMain(dataRoot, {
+          caller: context.caller,
+          sender,
+          command: input,
+          authorized,
+          onAfterAdmit: async () => {
+            await onAfterAdmit();
+            await checkConnector(input, context, true);
+          },
+          signal: context.signal,
+        });
+      });
+    },
 
     'administration.mcp-discovery-preview': (input, context) =>
       previewMcpDiscovery(dependencies, input, context),
@@ -571,37 +524,81 @@ export function createServerMcpOperationImplementations(
           })),
       };
     },
-    'administration.server-mcp-create': (input, context) => create(input, context, false),
-    'administration.server-mcp-stage-version': (input, context) => create(input, context, true),
-    'administration.server-mcp-select-version': (input, context) =>
-      runAuditedCommand(
-        input,
+    'administration.server-mcp-create': (input, context) =>
+      runSupplyCommand(
         context,
-        'administration.server-mcp-select-version',
-        'catalog_mcp',
-        async () => {
-          const result = await publishServerMcpOffMain(root(), {
-            caller: context.caller,
-            signal: context.signal,
-            mutation: {
-              kind: 'select-version',
-              mcpId: input.mcpId,
-              digest: input.digest,
-              expectedRevision: input.expectedRevision,
-            },
-          });
-          await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
-          return { revision: result.revision };
+        {
+          connector: false,
+          afterMutation: async (result) => {
+            await dependencies.closeServerMcpSessions?.(undefined, result.entry.id);
+          },
         },
-        () => input.mcpId
+        (onAfterAdmit) =>
+          createServerMcpOffMain(root(), {
+            caller: context.caller,
+            sender: commandSender(context),
+            command: input,
+            onAfterAdmit,
+            signal: context.signal,
+          })
+      ),
+    'administration.server-mcp-stage-version': (input, context) =>
+      runSupplyCommand(
+        context,
+        {
+          connector: false,
+          afterMutation: async (result) => {
+            await dependencies.closeServerMcpSessions?.(undefined, result.entry.id);
+          },
+        },
+        (onAfterAdmit) =>
+          stageServerMcpVersionOffMain(root(), {
+            caller: context.caller,
+            sender: commandSender(context),
+            command: input,
+            onAfterAdmit,
+            signal: context.signal,
+          })
+      ),
+    'administration.server-mcp-select-version': (input, context) =>
+      runSupplyCommand(
+        context,
+        {
+          connector: false,
+          afterMutation: async () => {
+            await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
+          },
+        },
+        (onAfterAdmit) =>
+          selectServerMcpVersionOffMain(root(), {
+            caller: context.caller,
+            sender: commandSender(context),
+            command: input,
+            onAfterAdmit,
+            signal: context.signal,
+          })
       ),
     'administration.server-mcp-update-binding': (input, context) =>
-      runAuditedCommand(
-        input,
+      runSupplyCommand(
         context,
-        'administration.server-mcp-update-binding',
-        'catalog_mcp',
-        async () => {
+        {
+          connector: false,
+          afterMutation: async () => {
+            await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
+          },
+        },
+        async (onAfterAdmit) => {
+          const dataRoot = root();
+          const sender = commandSender(context);
+          const replay = await findServerMcpUpdateBindingReplayOffMain(dataRoot, {
+            caller: context.caller,
+            sender,
+            command: input,
+            signal: context.signal,
+          });
+          if (replay !== null) {
+            return { replayed: true, value: replay.value };
+          }
           const catalog = await readServerCatalog(context);
           const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
           if (selected?.availability !== 'available') {
@@ -624,52 +621,32 @@ export function createServerMcpOperationImplementations(
               );
             }
           }
-          const result = await publishServerMcpOffMain(root(), {
+          return updateServerMcpBindingOffMain(dataRoot, {
             caller: context.caller,
+            sender,
+            command: input,
+            onAfterAdmit,
             signal: context.signal,
-            mutation: {
-              kind: 'update-binding',
-              mcpId: input.mcpId,
-              expectedRevision: input.expectedRevision,
-              binding: {
-                allowedTools: input.allowedTools,
-                credentialBindings: credentials,
-                enabled: input.enabled,
-                revision: input.bindingRevision,
-                pinnedSchemaSnapshotId:
-                  input.pinnedSchemaSnapshotId !== undefined
-                    ? input.pinnedSchemaSnapshotId
-                    : (previous?.pinnedSchemaSnapshotId ?? null),
-                schemaPolicy: input.schemaPolicy,
-                timeoutMs: input.timeoutMs,
-              },
-            },
           });
-          await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
-          return { revision: result.revision };
-        },
-        () => input.mcpId
+        }
       ),
     'administration.server-mcp-remove': (input, context) =>
-      runAuditedCommand(
-        input,
+      runSupplyCommand(
         context,
-        'administration.server-mcp-remove',
-        'catalog_mcp',
-        async () => {
-          const result = await publishServerMcpOffMain(root(), {
-            caller: context.caller,
-            signal: context.signal,
-            mutation: {
-              kind: 'remove',
-              mcpId: input.mcpId,
-              expectedRevision: input.expectedRevision,
-            },
-          });
-          await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
-          return { revision: result.revision };
+        {
+          connector: false,
+          afterMutation: async () => {
+            await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
+          },
         },
-        () => input.mcpId
+        (onAfterAdmit) =>
+          removeServerMcpOffMain(root(), {
+            caller: context.caller,
+            sender: commandSender(context),
+            command: input,
+            onAfterAdmit,
+            signal: context.signal,
+          })
       ),
     'catalog.shared-mcp-list': async (input, context) => {
       const [local, serverCatalog] = await Promise.all([
@@ -686,25 +663,23 @@ export function createServerMcpOperationImplementations(
       };
     },
     'catalog.shared-mcp-set-disabled': (input, context) =>
-      runAuditedCommand(
-        input,
+      runSupplyCommand(
         context,
-        'catalog.shared-mcp-set-disabled',
-        'catalog_mcp',
-        async () => {
-          const result = await setSharedMcpDisabledOffMain(root(), {
-            caller: context.caller,
-            workspaceId: input.workspaceId,
-            mcpId: input.mcpId,
-            expectedRevision: input.expectedRevision,
-            disabled: input.disabled,
-            signal: context.signal,
-          });
-          await dependencies.closeServerMcpSessions?.(input.workspaceId, input.mcpId);
-          return { revision: result.revision };
+        {
+          connector: false,
+          workspaceId: input.workspaceId,
+          afterMutation: async () => {
+            await dependencies.closeServerMcpSessions?.(input.workspaceId, input.mcpId);
+          },
         },
-        () => input.mcpId,
-        input.workspaceId
+        (onAfterAdmit) =>
+          setSharedMcpDisabledOffMain(root(), {
+            caller: context.caller,
+            sender: commandSender(context),
+            command: input,
+            onAfterAdmit,
+            signal: context.signal,
+          })
       ),
   };
 }
@@ -787,6 +762,14 @@ function fail(error: unknown): never {
       throw new OperationError('forbidden', 'Server MCP operation denied.', 403, { cause: error });
     }
     throw error;
+  }
+  if (error instanceof ControlStoreWorkerError && error.code === 'commit-unknown') {
+    throw new OperationError(
+      'recovery_required',
+      'Server MCP operation completion evidence is unavailable. Inspect current resources before another request.',
+      409,
+      { cause: error }
+    );
   }
   if (error instanceof CatalogConflictError) {
     throw new OperationError('conflict', 'Catalog revision conflict.', 409, { cause: error });

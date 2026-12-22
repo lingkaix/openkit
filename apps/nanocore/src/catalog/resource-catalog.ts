@@ -231,32 +231,39 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
   }
 }
 
-/** Keep the reviewed source and Connection in the same publication. No network or Vault material is involved. */
-function publishConnector(
-  input: {
-    readonly dataRoot: string;
-    readonly owner: ResourceCatalogOwner;
-    readonly expectedRevision: number;
-    readonly entryId: string;
-  } & (
-    | { kind: 'stage'; declaration: unknown }
-    | {
-        kind: 'select';
-        versionDigest: string;
-        connection: ConnectorConnection;
-        authorize: (selection: ConnectorSelection) => boolean;
-      }
-    | { kind: 'disable' | 'remove' }
-  )
-) {
+type ConnectorPublishInput = {
+  readonly dataRoot: string;
+  readonly owner: ResourceCatalogOwner;
+  readonly expectedRevision: number;
+  readonly entryId: string;
+} & (
+  | { kind: 'stage'; declaration: unknown }
+  | {
+      kind: 'select';
+      versionDigest: string;
+      connection: ConnectorConnection;
+      authorize: (selection: ConnectorSelection) => boolean;
+    }
+  | { kind: 'disable' | 'remove' }
+);
+
+/** Validates connector catalog mutation preconditions and computes the next catalog without writing files. */
+function prepareConnectorPublication(input: ConnectorPublishInput): {
+  readonly catalog: ResourceCatalogDocument;
+  readonly versionDigest?: string;
+} {
   const { dataRoot, owner, expectedRevision, entryId } = input;
   const catalog = readResourceCatalog(dataRoot, owner);
   if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
-  const connectors: ConnectorCatalog = catalog.connectors ?? { entries: [], versions: [] };
+  const connectors: ConnectorCatalog = structuredClone(
+    catalog.connectors ?? { entries: [], versions: [] }
+  );
   let entry = connectors.entries.find((item) => item.id === entryId);
   if (entry?.removed) throw new CatalogForbiddenError('Removed connector.');
+  let versionDigest: string | undefined;
   if (input.kind === 'stage') {
     const version = actionRegistry.compileConnector(input.declaration);
+    versionDigest = version.digest;
     if (!entry) {
       entry = { id: entryId, removed: false, currentDigest: null, binding: null };
       connectors.entries.push(entry);
@@ -271,6 +278,7 @@ function publishConnector(
       );
       if (!source) throw new CatalogNotFoundError('Missing connector version.');
       const version = actionRegistry.compileConnector(source.declaration);
+      versionDigest = version.digest;
       const connection = ConnectorConnectionSchema.parse(input.connection);
       if (
         (owner.kind === 'workspace' &&
@@ -299,15 +307,36 @@ function publishConnector(
       if (input.kind === 'remove') entry.removed = true;
     }
   }
-  return publishResourceCatalog({
-    dataRoot,
-    owner,
-    expectedRevision,
+  return {
     catalog: { ...catalog, connectors },
-  });
+    ...(versionDigest !== undefined ? { versionDigest } : {}),
+  };
 }
 
-export const connectorCatalog = { ...actionRegistry, publishConnector };
+/** Validates connector publication preconditions without publishing the catalog. */
+function inspectConnectorPublish(input: ConnectorPublishInput): {
+  readonly versionDigest?: string;
+} {
+  const { versionDigest } = prepareConnectorPublication(input);
+  return versionDigest !== undefined ? { versionDigest } : {};
+}
+
+/** Keep the reviewed source and Connection in the same publication. No network or Vault material is involved. */
+function publishConnector(input: ConnectorPublishInput) {
+  const prepared = prepareConnectorPublication(input);
+  const published = publishResourceCatalog({
+    dataRoot: input.dataRoot,
+    owner: input.owner,
+    expectedRevision: input.expectedRevision,
+    catalog: prepared.catalog,
+  });
+  return {
+    ...published,
+    ...(prepared.versionDigest !== undefined ? { versionDigest: prepared.versionDigest } : {}),
+  };
+}
+
+export const connectorCatalog = { ...actionRegistry, inspectConnectorPublish, publishConnector };
 
 /** Reads retained history at its trusted owner; scope never comes from a projected binding. */
 function readResourceCatalog(
@@ -1787,6 +1816,18 @@ export function composeWorkspaceMcpCatalog(input: {
   };
 }
 
+/** Validates shared-MCP disable preconditions without publishing the catalog. */
+export function inspectSharedMcpSetDisabled(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly expectedRevision: number;
+}): ResourceCatalogDocument {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const current = readResourceCatalog(input.dataRoot, owner);
+  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  return current;
+}
+
 /** Disables or restores a shared entry through the consuming Workspace's existing CAS owner. */
 export function setSharedMcpDisabled(input: {
   readonly dataRoot: string;
@@ -1796,7 +1837,7 @@ export function setSharedMcpDisabled(input: {
   readonly expectedRevision: number;
 }): ResourceCatalogDocument {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-  const current = readResourceCatalog(input.dataRoot, owner);
+  const current = inspectSharedMcpSetDisabled(input);
   const disabledServerIds = current.mcp.disabledServerIds.filter((id) => id !== input.mcpId);
   if (input.disabled) disabledServerIds.push(input.mcpId);
   return publishResourceCatalog({
