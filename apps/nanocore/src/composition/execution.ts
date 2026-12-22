@@ -21,10 +21,7 @@ import {
   createWorkerEnvironmentAffectedStorageDeriver,
 } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
-import {
-  createWorkerEnvironmentOperations,
-  WorkerEnvironmentOperationError,
-} from '../worker-environments/worker-environment-operations.js';
+import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { createWorkerEnvironmentPreparation } from '../worker-environments/worker-environment-preparation.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { HostsCoreModule } from './hosts.js';
@@ -187,22 +184,7 @@ export function createExecutionModule(
           },
           input
         )
-        .catch((error: unknown) => {
-          if (error instanceof WorkerEnvironmentOperationError) {
-            const status =
-              error.code === 'workspace_access_denied'
-                ? 403
-                : error.code === 'invalid_request'
-                  ? 400
-                  : error.code === 'unavailable'
-                    ? 503
-                    : error.code === 'not_found'
-                      ? 404
-                      : 409;
-            throw new OperationError(error.code, error.message, status, { cause: error });
-          }
-          throw error;
-        }),
+        .catch(() => undefined),
     ]);
     return {
       contextPackageDigest: checkpoint?.contextDigest ?? null,

@@ -43,7 +43,7 @@ export function authorityOf({
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
 export function createHistoryModule(
   services: CoreServices,
-  readTurnExecutionFacts?: ReadTurnExecutionFacts
+  readTurnExecutionFacts: ReadTurnExecutionFacts
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
