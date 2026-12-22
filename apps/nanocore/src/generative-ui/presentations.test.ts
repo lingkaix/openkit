@@ -15,6 +15,7 @@ import { createStorageFixture, type StorageFixture } from '../test-support/stora
 import { createPresentationOperations } from './commands.js';
 
 const userId = allocateEntityId('usr');
+const otherMember = allocateEntityId('usr');
 const agentId = 'writer';
 const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
 let fixture: StorageFixture;
@@ -24,7 +25,7 @@ let input: OperationInput<'generative-ui.publish'>;
 const history = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
 
 beforeEach(async () => {
-  fixture = createStorageFixture([userId]);
+  fixture = createStorageFixture([userId, otherMember]);
   const { dataRoot, workspaceId } = fixture;
   operations = createPresentationOperations(dataRoot, createKernelOperations(dataRoot));
   const owner = { kind: 'workspace' as const, workspaceId };
@@ -116,6 +117,45 @@ it('A-GEN-12/13: one request names the committed presentation and its reference 
     { type: 'assistant-message', text: 'Ready.' },
     { type: 'generative-ui-reference', id: result.itemId, presentationId: result.id },
   ]);
+});
+
+it('A-GEN-25/A-IDN-27: another active member cannot publish for the same Agent on this Turn', async () => {
+  const actorRef = { kind: 'agent' as const, id: agentId, responsibleUserId: otherMember };
+  const other = {
+    ...context,
+    actorRef,
+    actor: actorRef,
+    caller: { ...caller, userId: otherMember },
+  };
+  await expect(operations['generative-ui.publish'](input, other)).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  expect(await listThreadItems(history(), input.threadId)).toEqual([]);
+  expect(
+    fixture.workspace.prepare('SELECT count(*) FROM generative_presentations').pluck().get()
+  ).toBe(0);
+  expect(
+    fixture.workspace
+      .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
+      .pluck()
+      .get(input.requestId)
+  ).toBe(0);
+  await expect(operations['generative-ui.publish'](input, context)).resolves.toMatchObject({
+    publication: 'published',
+  });
+});
+
+it('A-GEN-25: a different Turn or package cannot replay an Agent publication', async () => {
+  await operations['generative-ui.publish'](input, context);
+  for (const change of [{ turnId: allocateEntityId('tu') }, { packageSnapshotId: randomUUID() }]) {
+    await expect(
+      operations['generative-ui.publish'](input, {
+        ...context,
+        lineage: { ...context.lineage, ...change },
+      })
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  }
+  expect(await listThreadItems(history(), input.threadId)).toHaveLength(2);
 });
 
 it('A-GEN-25: another Agent cannot publish to this Turn', async () => {

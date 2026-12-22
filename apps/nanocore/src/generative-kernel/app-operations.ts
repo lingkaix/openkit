@@ -131,8 +131,15 @@ export const sender = z.strictObject({
   turnId: AuditEventSchema.shape.turnId,
   agentId: AuditEventSchema.shape.agentId,
   launchId: AuditEventSchema.shape.launchId,
+  packageSnapshotId: z.string().min(1).nullable(),
+  goalId: z.string().min(1).nullable(),
 });
 export type Sender = z.output<typeof sender>;
+
+/** Credentials can rotate. The actor and execution that requested the effect cannot change. */
+export function executionIdentity({ authentication: _authentication, ...execution }: Sender) {
+  return execution;
+}
 interface WorkspaceInput {
   workspaceId: string;
 }
@@ -250,7 +257,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
         return {
           requestId,
           scope: { workspaceId },
-          semanticInput: { schema, actor: request.sender.actor },
+          semanticInput: { schema, execution: executionIdentity(request.sender) },
           responseKind: 'light_app',
           responseId: createdId(request),
         };
@@ -400,7 +407,10 @@ export function appWrite<I extends CommandInput, O>(
       keyFromInput: ({ input, sender }: Write<I>) => ({
         requestId: input.requestId,
         scope: { workspaceId: input.workspaceId, appId: input.appId },
-        semanticInput: { input: spec.semanticInput?.(input) ?? input, actor: sender.actor },
+        semanticInput: {
+          input: spec.semanticInput?.(input) ?? input,
+          execution: executionIdentity(sender),
+        },
         responseKind: spec.responseKind,
         responseId: spec.id(input),
       }),

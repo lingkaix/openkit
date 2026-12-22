@@ -32,6 +32,8 @@ export function appSender(context: AdmittedOperationContext): Sender {
     threadId: source?.threadId ?? null,
     turnId: source?.turnId ?? null,
     agentId: context.actorRef.kind === 'agent' ? context.actorRef.id : null,
+    packageSnapshotId: context.kind === 'worker' ? context.lineage.packageSnapshotId : null,
+    goalId: context.kind === 'coordinator' ? context.goalId : null,
     launchId: context.kind === 'worker' ? context.lineage.launchId : null,
   };
 }

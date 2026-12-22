@@ -5,6 +5,7 @@ import {
   PresentationIdSchema,
   RequestIdSchema,
   readRetainedV1,
+  responsibleUserIdForActor,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -22,7 +23,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { sender } from '../generative-kernel/app-operations.js';
+import { executionIdentity, sender } from '../generative-kernel/app-operations.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
   decodeStoredItem,
@@ -249,25 +250,41 @@ function ids({ input }: Publication) {
 }
 function admit(ctx: StorageReadContext, request: Publication) {
   const { input, caller } = request;
-  return authorizeWorkspaceCaller(ctx, input.workspaceId, caller);
+  const decision = authorizeWorkspaceCaller(ctx, input.workspaceId, caller);
+  if (!decision.allowed) return decision;
+  const turn = readTurnRow(
+    ctx.tx,
+    { kind: 'workspace', workspaceId: input.workspaceId },
+    input.turnId
+  );
+  if (
+    !turn ||
+    caller.kind !== 'user' ||
+    responsibleUserIdForActor(turn.turn.triggerActor) !== caller.userId ||
+    turn.turn.threadId !== input.threadId ||
+    request.sender.actor.kind !== 'agent' ||
+    request.sender.actor.id !== turn.turn.agentId ||
+    request.sender.agentId !== turn.turn.agentId
+  )
+    throw new StorageOperationRefusalError('forbidden');
+  return { allowed: true as const, grant: turn };
 }
-function publish(ctx: StorageWriteContext, request: Publication) {
+function publish(
+  ctx: StorageWriteContext,
+  request: Publication,
+  turn: NonNullable<ReturnType<typeof readTurnRow>>
+) {
   const { caller, input, records, sender } = request;
   const { workspaceId, threadId, turnId, requestId, title, fallbackText, actions } = input;
   const { itemId, answerId } = ids(request);
   const id = allocateEntityId('pres');
   const reader = readerFor(ctx.tx, workspaceId, ctx.dataRoot);
   const thread = visibleThread(reader, caller, threadId);
-  const turn = readTurnRow(ctx.tx, reader.owner, turnId);
   if (
     thread.status !== 'active' ||
-    turn?.state !== 'Running' ||
-    turn.turn.threadId !== threadId ||
+    turn.state !== 'Running' ||
     sender.threadId !== threadId ||
-    sender.turnId !== turnId ||
-    sender.actor.kind !== 'agent' ||
-    sender.actor.id !== turn.turn.agentId ||
-    sender.agentId !== turn.turn.agentId
+    sender.turnId !== turnId
   )
     throw new StorageOperationRefusalError('forbidden');
   const now = ctx.now;
@@ -416,7 +433,7 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
       keyFromInput: (request: Publication) => ({
         requestId: request.input.requestId,
         scope: { workspaceId: request.input.workspaceId },
-        semanticInput: { input: request.input, actor: request.sender.actor },
+        semanticInput: { input: request.input, execution: executionIdentity(request.sender) },
         responseKind: 'presentation-reference',
         responseId: ids(request).itemId,
       }),
@@ -444,9 +461,13 @@ export const presentationWrites = defineOwnerStorageOperations('History', {
           throw new StorageOperationRefusalError('recovery_required');
       },
     },
-    handler: (ctx: StorageWriteContext, request: Publication) => {
+    handler: (
+      ctx: StorageWriteContext,
+      request: Publication,
+      turn: NonNullable<ReturnType<typeof readTurnRow>>
+    ) => {
       try {
-        publish(ctx, request);
+        publish(ctx, request, turn);
       } catch (error) {
         if (error instanceof KernelCommandError)
           throw new StorageOperationRefusalError(

@@ -55,6 +55,51 @@ async function log() {
   return { workspaceId: fixture.workspaceId, appId, collection: 'entries', schemaRevision: 1 };
 }
 
+it('A-PRT-106: app and record receipts require the same authenticated Worker lineage', async () => {
+  const workspaceId = fixture.workspaceId;
+  const actor = { kind: 'agent' as const, id: 'writer', responsibleUserId: userId };
+  const lineage = {
+    workspaceId,
+    threadId: allocateEntityId('th'),
+    turnId: allocateEntityId('tu'),
+    launchId: allocateEntityId('launch'),
+    packageSnapshotId: randomUUID(),
+  };
+  const context = {
+    ...caller,
+    kind: 'worker' as const,
+    actor,
+    actorRef: actor,
+    lineage,
+    requestId: proposal.requestId,
+    bindings: { workspaceId, threadId: lineage.threadId, turnId: lineage.turnId },
+  };
+  const { appId } = await operations['kernel.apps.create'](proposal, context);
+  const record = {
+    workspaceId,
+    appId,
+    collection: 'entries',
+    schemaRevision: 1,
+    requestId: randomUUID(),
+    data: { note: 'once' },
+  };
+  await operations['kernel.records.create'](record, { ...context, requestId: record.requestId });
+  for (const change of [
+    { threadId: allocateEntityId('th') },
+    { turnId: allocateEntityId('tu') },
+    { launchId: allocateEntityId('launch') },
+    { packageSnapshotId: randomUUID() },
+  ]) {
+    const different = { ...context, lineage: { ...lineage, ...change } };
+    await expect(operations['kernel.apps.create'](proposal, different)).rejects.toMatchObject({
+      code: 'idempotency_key_conflict',
+    });
+    await expect(
+      operations['kernel.records.create'](record, { ...different, requestId: record.requestId })
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  }
+});
+
 it('A-GEN-27/29: creates, writes and projects the same current record on replay', async () => {
   const target = await log();
   const request = { ...target, requestId: randomUUID(), data: { note: 'first' } };
