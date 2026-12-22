@@ -223,8 +223,6 @@ llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a17
 local-ai/operations.ts 2087769cbe433255 2087769cbe433255 | The operation owner classifies the caught error through its failure mapper.
 local-ai/store.ts d2ab5c4a5dad9f4a | The local state reader reports corrupt state without exposing the stored payload.
 local-ai/supervisor.ts 9e0b7ab087997c77 | The supervisor builds the established local service diagnostic from selected failure details.
-material-operation-implementations.ts 3835788ee34a0be1 357c2dedbc9950b0 2e472e6eaf616460 8f94aa42ed158c18 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
-material-operation-implementations.ts f6beb716cf3922ea | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.
 memory-operations.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 mode-entry-routes.ts 759e73a0f09c2cd4 1de0d5cdadeab961 bce41a34e661bed6 bce41a34e661bed6 7792e44fe9e030ba | Mode entry classifies the failed Task checkpoint through its recovery mapper.
 mode-entry-routes.ts 315e72b779b75856 cac39c9989ed5d9d f5016878c6e212f7 288cb383143ee06a 315e72b779b75856 4ead29ee82ef9bf4 315e72b779b75856 51651a27c0720e98 d3554b58ea32e447 0445cffd6a1d95c3 e1440c811e764de8 | Task recovery uses the Mode owner to classify missing checkpoint evidence.
@@ -327,7 +325,6 @@ worker-mcp-routes.ts f75f9a855f420dfd f75f9a855f420dfd ec9800630d06ad6e | MCP cl
 worker-mcp-routes.ts 2ff7bfbcd23fd059 bb7786fff0a41260 f23b321e947037e0 849815429fe01184 | MCP routing installs a non-enumerable diagnostic cause after constructing the protocol refusal.
 worker-mcp-routes.ts 1fbdc97f3ffbfad0 | A started MCP call preserves its failure while pre-start errors use the admission mapper.
 worker-mcp-routes.ts 5c8839e4f78d8488 | MCP admission classifies failures before execution starts.
-workspace-materials.ts 2507229a4d7d0147 d34411694353f452 7f97069d9dce2f9b a2dc1c456ad6b43f | The Material owner attaches recovery status through its refusal factory.
 workspace/repository-supply.ts 839ecdd1341aa6a7 | Repository acquisition delegates policy classification to the supply owner.
 `
     .trim()

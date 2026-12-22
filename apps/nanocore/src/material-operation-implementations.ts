@@ -1,60 +1,72 @@
 import { createHash } from 'node:crypto';
 import type { MATERIAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { projectThreadMaterialContext } from './context/worker-context-projection.js';
-import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from './lib/store.js';
+import { responsibleUserIdForActor } from '@openkit/protocol';
+import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
-import {
-  IdempotencyKeyConflictError,
-  type InflightIdempotentCommand,
-  runIdempotentCommand,
-} from './runtime/idempotent-command.js';
-import type { CoreDb, WorkspaceDb } from './storage/db.js';
+import { IdempotencyKeyConflictError, OperationError } from './operation-error.js';
+import type { CoreDb } from './storage/db.js';
+import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import {
   ControlMaterialCommandInputSchema,
   executeControlMaterialCommand,
-  getThreadMaterial,
-  getWorkspaceMaterial,
-  getWorkspaceMaterialRevision,
-  listWorkspaceMaterialRevisions,
-  listWorkspaceMaterials,
-  readWorkspaceMaterialSensitivity,
+  getThreadMaterialAsync,
+  getWorkspaceMaterialAsync,
+  getWorkspaceMaterialRevisionAsync,
+  listWorkspaceMaterialRevisionsAsync,
+  listWorkspaceMaterialsAsync,
+  readWorkspaceMaterialSensitivityAsync,
 } from './workspace-materials.js';
 
 /** Stable success identities returned by Thread Material binding commands. */
 type BindingOutcome = 'bound' | 'unbound' | 'excluded' | 'included';
 
-/** Joins Material definitions to canonical records and the existing exact-replay command owner. */
+function callerFromContext(
+  coreDb: CoreDb | undefined,
+  context: AdmittedOperationContext
+): StorageCaller {
+  if (context.kind === 'public' || context.kind === 'coordinator') {
+    return {
+      kind: 'user',
+      userId: context.actor.userId,
+      isDeploymentAdministrator: Boolean(
+        coreDb && isCurrentDeploymentAdministrator(coreDb, context.actor)
+      ),
+    };
+  }
+  const responsibleUserId = responsibleUserIdForActor(context.actorRef);
+  return responsibleUserId
+    ? { kind: 'user', userId: responsibleUserId, isDeploymentAdministrator: false }
+    : CORE_CALLER;
+}
+
+/** Joins Material definitions to off-Main canonical storage operations on the shared path. */
 export function createMaterialOperationImplementations({
-  store,
   coreDb,
-  inflightCommands,
-  repositoryWorkspaceDb: openWorkspaceDb,
+  dataRoot: suppliedDataRoot,
 }: {
-  readonly store: FsStore;
-  readonly coreDb: CoreDb | undefined;
-  readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
-  readonly repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
+  readonly coreDb?: CoreDb | undefined;
+  readonly dataRoot?: string | undefined;
 }) {
-  /** Keeps database lifetime and known Material failures private to this family. */
-  async function withWorkspace<T>(
-    workspaceId: string,
-    owner: (db: WorkspaceDb) => T | Promise<T>
-  ): Promise<T> {
+  const resolveDataRoot = (): string => {
+    const root = suppliedDataRoot ?? coreDb?.dataRoot;
+    if (!root) {
+      throw new OperationError('operation_storage_unavailable', 'Storage is unavailable.', 503);
+    }
+    return root;
+  };
+
+  async function withMaterialBoundary<T>(run: () => Promise<T>): Promise<T> {
     try {
-      store.getWorkspace(workspaceId);
-      const db = openWorkspaceDb(workspaceId);
-      try {
-        return await owner(db);
-      } finally {
-        db.sqlite.close();
-      }
-    } catch (error) {
+      return await run();
+    } catch (error: unknown) {
       if (error instanceof OperationError) throw error;
-      if (error instanceof IdempotencyKeyConflictError)
+      if (error instanceof IdempotencyKeyConflictError) {
         throw new OperationError(error.code, error.message, error.status, { cause: error });
-      if (error instanceof StoreRecordNotFoundError)
+      }
+      if (error instanceof StoreRecordNotFoundError) {
         throw new OperationError('not_found', error.message, 404, { cause: error });
+      }
       const candidate = error as { code?: string; message?: string } | null;
       if (
         candidate &&
@@ -62,234 +74,246 @@ export function createMaterialOperationImplementations({
         ['source_digest_mismatch', 'conflict', 'recovery_required', 'stale'].includes(
           candidate.code ?? ''
         )
-      )
+      ) {
         throw new OperationError(
           candidate.code!,
           candidate.message,
           candidate.code === 'source_digest_mismatch' ? 400 : 409,
           { cause: error }
         );
+      }
       throw error;
     }
   }
-  /** Refuses model delivery before exact content access, digest processing or command replay. */
+
+  /** Refuses model delivery before exact content access, digest processing, or command replay. */
   function preflight(context: AdmittedOperationContext, sensitivity: string): void {
-    if (context.delivery === 'model' && sensitivity === 'restricted')
+    if (context.delivery === 'model' && sensitivity === 'restricted') {
       throw new OperationError(
         'sensitive_content',
         'Restricted Material content is unavailable through model delivery.',
         409
       );
+    }
   }
-  /** Executes and replays binding transitions through their one existing command owner. */
+
+  function makeReceiptMeta(
+    command:
+      | 'material.create'
+      | 'material.save'
+      | 'material.bind'
+      | 'material.unbind'
+      | 'material.exclude'
+      | 'material.restore',
+    requestId: string,
+    scope: Record<string, string>,
+    responseKind: 'material' | 'material_revision' | 'thread_material_binding'
+  ) {
+    const createdAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    return { command, requestId, scope, responseKind, createdAt, expiresAt };
+  }
+
   function binding<const Outcome extends BindingOutcome>(
     input: { workspaceId: string; threadId: string; materialId: string; requestId: string },
+    context: AdmittedOperationContext,
     command: 'material.bind' | 'material.unbind' | 'material.exclude' | 'material.restore',
     expected: object,
     outcome: Outcome
   ) {
     const { workspaceId, threadId, materialId } = input;
     const mode = command.slice('material.'.length);
-    return withWorkspace(workspaceId, (workspaceDb) =>
-      runIdempotentCommand({
-        store,
-        inflightCommands,
+    return withMaterialBoundary(async () => {
+      const dataRoot = resolveDataRoot();
+      const caller = callerFromContext(coreDb, context);
+      const receipt = makeReceiptMeta(
         command,
-        requestId: input.requestId,
-        scope: { workspaceId, threadId, materialId },
-        input: expected,
-        responseKind: 'thread_material_binding',
-        workspaceDb,
-        execute: async (receipt) => {
-          requireThreadTarget(store, workspaceId, threadId);
-          const result = await executeControlMaterialCommand(
-            workspaceDb,
-            ControlMaterialCommandInputSchema.parse({
-              mode,
-              input: {
-                ...expected,
-                requestId: input.requestId,
-                threadId,
-                materialId,
-                acceptedAt: receipt.createdAt,
-              },
-              receipt,
-            })
-          );
-          if (
-            !('outcome' in result.value) ||
-            !('materialId' in result.value) ||
-            !('threadId' in result.value) ||
-            result.value.outcome !== outcome ||
-            result.value.materialId !== materialId ||
-            result.value.threadId !== threadId
-          )
-            throw recoveryRequired('The Material binding acknowledgement has invalid lineage.');
-          return { materialId, threadId, outcome };
-        },
-        replay: (record) =>
-          replayMaterialBinding(
-            store,
-            workspaceDb,
-            workspaceId,
+        input.requestId,
+        { workspaceId, threadId, materialId },
+        'thread_material_binding'
+      );
+      const result = await executeControlMaterialCommand(
+        { dataRoot, workspaceId },
+        ControlMaterialCommandInputSchema.parse({
+          mode,
+          input: {
+            ...expected,
+            requestId: input.requestId,
             threadId,
             materialId,
-            outcome,
-            record
-          ),
-        responseId: (result) => result.materialId,
-      })
-    );
+            acceptedAt: receipt.createdAt,
+          },
+          receipt,
+        }),
+        caller
+      );
+      if (
+        !('outcome' in result.value) ||
+        !('materialId' in result.value) ||
+        !('threadId' in result.value) ||
+        result.value.outcome !== outcome ||
+        result.value.materialId !== materialId ||
+        result.value.threadId !== threadId
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          'The Material binding acknowledgement has invalid lineage.',
+          409
+        );
+      }
+      return { materialId, threadId, outcome };
+    });
   }
+
   return {
-    'material.list': (input) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        return {
-          materials: listWorkspaceMaterials(workspaceDb),
-        };
-      }),
+    'material.list': (input, context) =>
+      withMaterialBoundary(async () => ({
+        materials: await listWorkspaceMaterialsAsync(
+          resolveDataRoot(),
+          input.workspaceId,
+          callerFromContext(coreDb, context)
+        ),
+      })),
     'material.create': (input, context) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { workspaceId } = input;
+      withMaterialBoundary(async () => {
         preflight(context, input.sensitivity);
-        const response = await runIdempotentCommand({
-          store,
-          inflightCommands,
-          command: 'material.create',
-          requestId: input.requestId,
-          scope: { workspaceId },
-          input: {
-            title: input.title,
-            kind: input.kind,
-            sensitivity: input.sensitivity,
+        const receipt = makeReceiptMeta(
+          'material.create',
+          input.requestId,
+          { workspaceId: input.workspaceId },
+          'material'
+        );
+        const result = await executeControlMaterialCommand(
+          { dataRoot: resolveDataRoot(), workspaceId: input.workspaceId },
+          {
+            mode: 'create',
+            input: {
+              requestId: input.requestId,
+              title: input.title,
+              kind: input.kind,
+              sensitivity: input.sensitivity,
+              acceptedAt: receipt.createdAt,
+              actor: context.actorRef,
+            },
+            receipt: { ...receipt, command: 'material.create', responseKind: 'material' },
           },
-          responseKind: 'material',
-          workspaceDb,
-          execute: async (receipt) =>
-            (
-              await executeControlMaterialCommand(workspaceDb, {
-                mode: 'create',
-                input: {
-                  requestId: input.requestId,
-                  title: input.title,
-                  kind: input.kind,
-                  sensitivity: input.sensitivity,
-                  acceptedAt: receipt.createdAt,
-                  actor: context.actorRef,
-                },
-                receipt: { ...receipt, command: 'material.create', responseKind: 'material' },
-              })
-            ).value,
-          replay: (record) => replayMaterialCreate(workspaceDb, record),
-          responseId: (result) => result.materialId,
-        });
-
-        return response;
+          callerFromContext(coreDb, context)
+        );
+        return result.value;
       }),
-    'material.read': (input) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { materialId } = input;
-        return {
-          material: getWorkspaceMaterial(workspaceDb, materialId),
-        };
-      }),
-    'material.revision-list': (input) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { materialId } = input;
-        return {
-          revisions: listWorkspaceMaterialRevisions(workspaceDb, materialId),
-        };
-      }),
+    'material.read': (input, context) =>
+      withMaterialBoundary(async () => ({
+        material: await getWorkspaceMaterialAsync(
+          resolveDataRoot(),
+          input.workspaceId,
+          input.materialId,
+          callerFromContext(coreDb, context)
+        ),
+      })),
+    'material.revision-list': (input, context) =>
+      withMaterialBoundary(async () => ({
+        revisions: await listWorkspaceMaterialRevisionsAsync(
+          resolveDataRoot(),
+          input.workspaceId,
+          input.materialId,
+          callerFromContext(coreDb, context)
+        ),
+      })),
     'material.revision-save': (input, context) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { workspaceId, materialId } = input;
-        if (context.delivery === 'model')
-          preflight(context, readWorkspaceMaterialSensitivity(workspaceDb, materialId));
+      withMaterialBoundary(async () => {
+        const dataRoot = resolveDataRoot();
+        const caller = callerFromContext(coreDb, context);
+        if (context.delivery === 'model') {
+          const sensitivity = await readWorkspaceMaterialSensitivityAsync(
+            dataRoot,
+            input.workspaceId,
+            input.materialId,
+            caller
+          );
+          preflight(context, sensitivity);
+        }
         assertVerifiedContentDigest(input.content, input.contentDigest);
-        const response = await runIdempotentCommand({
-          store,
-          inflightCommands,
-          command: 'material.save',
-          requestId: input.requestId,
-          scope: { workspaceId, materialId },
-          input: {
-            expectedRevisionId: input.expectedRevisionId,
-            contentDigest: input.contentDigest,
+        const receipt = makeReceiptMeta(
+          'material.save',
+          input.requestId,
+          { workspaceId: input.workspaceId, materialId: input.materialId },
+          'material_revision'
+        );
+        const result = await executeControlMaterialCommand(
+          { dataRoot, workspaceId: input.workspaceId },
+          {
+            mode: 'save',
+            input: {
+              requestId: input.requestId,
+              expectedRevisionId: input.expectedRevisionId,
+              contentDigest: input.contentDigest,
+              content: input.content,
+              materialId: input.materialId,
+              acceptedAt: receipt.createdAt,
+              actor: context.actorRef,
+            },
+            receipt: {
+              ...receipt,
+              command: 'material.save',
+              responseKind: 'material_revision',
+            },
           },
-          responseKind: 'material_revision',
-          workspaceDb,
-          execute: async (receipt) =>
-            (
-              await executeControlMaterialCommand(workspaceDb, {
-                mode: 'save',
-                input: {
-                  requestId: input.requestId,
-                  expectedRevisionId: input.expectedRevisionId,
-                  contentDigest: input.contentDigest,
-                  content: input.content,
-                  materialId,
-                  acceptedAt: receipt.createdAt,
-                  actor: context.actorRef,
-                },
-                receipt: {
-                  ...receipt,
-                  command: 'material.save',
-                  responseKind: 'material_revision',
-                },
-              })
-            ).value,
-          replay: (record) => replayMaterialSave(workspaceDb, materialId, record),
-          responseId: (result) => result.revisionId,
-        });
-
-        return response;
+          caller
+        );
+        return result.value;
       }),
     'material.revision-read': (input, context) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { materialId, revisionId } = input;
-        if (context.delivery === 'model')
-          preflight(context, readWorkspaceMaterialSensitivity(workspaceDb, materialId));
+      withMaterialBoundary(async () => {
+        const dataRoot = resolveDataRoot();
+        const caller = callerFromContext(coreDb, context);
+        if (context.delivery === 'model') {
+          const sensitivity = await readWorkspaceMaterialSensitivityAsync(
+            dataRoot,
+            input.workspaceId,
+            input.materialId,
+            caller
+          );
+          preflight(context, sensitivity);
+        }
         return {
-          revision: getWorkspaceMaterialRevision(workspaceDb, materialId, revisionId),
+          revision: await getWorkspaceMaterialRevisionAsync(
+            dataRoot,
+            input.workspaceId,
+            input.materialId,
+            input.revisionId,
+            caller
+          ),
         };
       }),
-    'material.thread-read': (input) =>
-      withWorkspace(input.workspaceId, async (workspaceDb) => {
-        const { threadId } = input;
-        const material = getThreadMaterial(workspaceDb, threadId);
-        return {
-          material:
-            material && coreDb
-              ? {
-                  ...material,
-                  ...(await projectThreadMaterialContext({
-                    coreDb,
-                    store,
-                    workspaceDb,
-                    threadId,
-                    materialId: material.resource.materialId,
-                  })),
-                }
-              : material,
-        };
-      }),
-    'material.bind': (input) =>
+    'material.thread-read': (input, context) =>
+      withMaterialBoundary(async () => ({
+        material: await getThreadMaterialAsync(
+          resolveDataRoot(),
+          input.workspaceId,
+          input.threadId,
+          callerFromContext(coreDb, context)
+        ),
+      })),
+    'material.bind': (input, context) =>
       binding(
         input,
+        context,
         'material.bind',
         { expectedBindingState: input.expectedBindingState },
         'bound'
       ),
-    'material.unbind': (input) =>
+    'material.unbind': (input, context) =>
       binding(
         input,
+        context,
         'material.unbind',
         { expectedBindingState: input.expectedBindingState },
         'unbound'
       ),
-    'material.exclude': (input) =>
+    'material.exclude': (input, context) =>
       binding(
         input,
+        context,
         'material.exclude',
         {
           expectedBindingState: input.expectedBindingState,
@@ -298,9 +322,10 @@ export function createMaterialOperationImplementations({
         },
         'excluded'
       ),
-    'material.restore': (input) =>
+    'material.restore': (input, context) =>
       binding(
         input,
+        context,
         'material.restore',
         {
           expectedBindingState: input.expectedBindingState,
@@ -311,159 +336,14 @@ export function createMaterialOperationImplementations({
   } satisfies FamilyImplementations<typeof MATERIAL_OPERATION_DEFINITIONS>;
 }
 
-/**
- * Replays one create receipt after proving its Material owner still exists.
- *
- * @param workspaceDb Open Workspace database.
- * @param record Existing command receipt.
- * @returns Stable Material identity.
- * @throws A recovery error when receipt and owner disagree.
- */
-function replayMaterialCreate(workspaceDb: WorkspaceDb, record: CommandRequestRecord) {
-  if (record.response.kind !== 'material') {
-    throw recoveryRequired('The Material create receipt has invalid response lineage.');
-  }
-  try {
-    getWorkspaceMaterial(workspaceDb, record.response.id);
-  } catch (cause) {
-    throw recoveryRequired('The Material create receipt has no matching owner.', { cause });
-  }
-  return { materialId: record.response.id };
-}
-
-/**
- * Replays one save receipt after proving its exact immutable revision exists.
- *
- * @param workspaceDb Open Workspace database.
- * @param materialId Material path owner.
- * @param record Existing command receipt.
- * @returns Stable revision identity.
- * @throws A recovery error when receipt and owner disagree.
- */
-function replayMaterialSave(
-  workspaceDb: WorkspaceDb,
-  materialId: string,
-  record: CommandRequestRecord
-) {
-  if (record.response.kind !== 'material_revision') {
-    throw recoveryRequired('The Material save receipt has invalid response lineage.');
-  }
-  const owner = workspaceDb.sqlite
-    .prepare(`SELECT created_by_request_id AS createdByRequestId
-      FROM workspace_material_revisions
-      WHERE workspace_id = ? AND material_id = ? AND revision_id = ?`)
-    .get(workspaceDb.workspaceId, materialId, record.response.id) as
-    | { readonly createdByRequestId: string }
-    | undefined;
-  if (owner?.createdByRequestId !== record.requestId) {
-    throw recoveryRequired('The Material save receipt has no matching revision owner.');
-  }
-  try {
-    getWorkspaceMaterialRevision(workspaceDb, materialId, record.response.id);
-  } catch (cause) {
-    throw recoveryRequired('The Material save receipt has no matching revision owner.', { cause });
-  }
-  return {
-    materialId,
-    revisionId: record.response.id,
-  };
-}
-
-/**
- * Replays one binding receipt from its immutable path identity and retained binding owner.
- *
- * @param store Actor-scoped product store.
- * @param workspaceDb Open Workspace database.
- * @param workspaceId Authorized path Workspace.
- * @param threadId Thread path owner.
- * @param materialId Material path owner.
- * @param outcome Stable command outcome.
- * @param record Existing command receipt.
- * @returns Stable binding success identity.
- * @throws A recovery error when receipt and owner disagree.
- */
-function replayMaterialBinding<const Outcome extends BindingOutcome>(
-  store: FsStore,
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  threadId: string,
-  materialId: string,
-  outcome: Outcome,
-  record: CommandRequestRecord
-): { readonly materialId: string; readonly threadId: string; readonly outcome: Outcome } {
-  if (record.response.kind !== 'thread_material_binding' || record.response.id !== materialId) {
-    throw recoveryRequired('The Material binding receipt has invalid response lineage.');
-  }
-  try {
-    requireThreadTarget(store, workspaceId, threadId);
-  } catch (cause) {
-    throw recoveryRequired('The Material binding receipt has no matching Thread owner.', { cause });
-  }
-  try {
-    getWorkspaceMaterial(workspaceDb, materialId);
-  } catch (cause) {
-    throw recoveryRequired('The Material binding receipt has no matching Material owner.', {
-      cause,
-    });
-  }
-  const owner = workspaceDb.sqlite
-    .prepare(`SELECT 1 FROM thread_material_bindings
-      WHERE workspace_id = ? AND thread_id = ? AND material_id = ?`)
-    .get(workspaceDb.workspaceId, threadId, materialId);
-  if (!owner) {
-    throw recoveryRequired('The Material binding receipt has no matching owner.');
-  }
-  return { materialId, threadId, outcome };
-}
-
-/**
- * Resolves one Thread only after its path Workspace has been authorized.
- *
- * @param store Actor-scoped product store.
- * @param workspaceId Authorized path Workspace.
- * @param threadId Requested Thread identifier.
- * @throws A stale error when the Thread is absent from the authorized Workspace.
- */
-function requireThreadTarget(store: FsStore, workspaceId: string, threadId: string): void {
-  try {
-    store.getThread(workspaceId, threadId);
-  } catch (cause) {
-    throw Object.assign(new Error('The requested Thread does not exist.', { cause }), {
-      code: 'stale' as const,
-      status: 409 as const,
-    });
-  }
-}
-
-/**
- * Verifies exact Material bytes before a receipt can short-circuit command execution.
- *
- * @param content Submitted canonical content.
- * @param expectedDigest Submitted lowercase SHA-256 digest.
- * @throws A source-digest error when the bytes do not match.
- */
+/** Verifies exact Material bytes before posting off-Main. */
 function assertVerifiedContentDigest(content: string, expectedDigest: string): void {
   const digest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
   if (digest !== expectedDigest) {
-    throw Object.assign(new Error('Material content does not match its digest.'), {
-      code: 'source_digest_mismatch' as const,
-      status: 400 as const,
-    });
+    throw new OperationError(
+      'source_digest_mismatch',
+      'Material content does not match its digest.',
+      400
+    );
   }
-}
-
-/**
- * Creates the bounded S16 recovery error used by receipt-owner guards.
- *
- * @param message Product-safe recovery summary.
- * @returns Structural recovery error.
- */
-function recoveryRequired(
-  message: string,
-  options?: ErrorOptions
-): Error & { readonly code: 'recovery_required'; readonly status: 409 } {
-  return Object.assign(new Error(message, options), {
-    code: 'recovery_required' as const,
-    status: 409 as const,
-  });
 }

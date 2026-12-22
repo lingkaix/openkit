@@ -1,7 +1,7 @@
 import { type ActorRef, type AuditEvent, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { type WorkspaceApplyResult, WorkspaceApplyResultSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { StoredWorkspaceApplyResultV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
@@ -103,21 +103,23 @@ export function recordWorkspaceApplyResult(
     );
 
   if (inserted.changes > 0) {
-    recordWorkspaceAuditEvent({
-      action: 'workspace.apply.finish',
-      actor: input.actor ?? null,
-      ...(input.authentication ? { authentication: input.authentication } : {}),
-      category: 'artifact',
-      errorCode: result.status === 'blocked' ? 'workspace_apply_blocked' : null,
-      now: new Date(result.appliedAt),
-      outcome: workspaceApplyAuditOutcome(result.status),
-      requestId: input.requestId,
-      resource: `workspace-review:${result.reviewId}`,
-      severity: workspaceApplyAuditSeverity(result.status),
-      summary: workspaceApplyAuditSummary(result),
-      workspaceDb,
-      workspaceId: result.workspaceId,
-    });
+    appendAuditEvent(
+      { run: (sql, ...params) => workspaceDb.sqlite.prepare(sql).run(...params) },
+      prepareAuditEvent({
+        action: 'workspace.apply.finish',
+        actor: input.actor ?? null,
+        ...(input.authentication ? { authentication: input.authentication } : {}),
+        category: 'artifact',
+        errorCode: result.status === 'blocked' ? 'workspace_apply_blocked' : null,
+        now: new Date(result.appliedAt),
+        outcome: workspaceApplyAuditOutcome(result.status),
+        requestId: input.requestId,
+        resource: `workspace-review:${result.reviewId}`,
+        severity: workspaceApplyAuditSeverity(result.status),
+        summary: workspaceApplyAuditSummary(result),
+        workspaceId: result.workspaceId,
+      })
+    );
     recordWorkspaceEvidenceBundle(workspaceDb, {
       id: `evb_workspace_apply_${result.id}`,
       workspaceId: result.workspaceId,

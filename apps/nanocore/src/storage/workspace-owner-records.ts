@@ -7,7 +7,6 @@ import {
 } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import { type CoreDb, openCoreReadDb, readWorkspaceLifecycle } from './db.js';
-import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 
 /**
  * Resolves the current owner-only personal Workspace, retaining the original derivation for an absent binding.
@@ -135,33 +134,33 @@ export function resolvePersonalWorkspaceIdInDb(
  */
 export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
   const now = (input.now ?? new Date()).toISOString();
-
-  runSingleFileTransaction(
-    input.coreDb.sqlite,
-    () => ({ kind: 'proceed' as const, evidence: null }),
-    () => {},
-    () => {
-      if (!isCanonicalUserActive(input.coreDb, input.ownerUserId)) {
-        throw new Error('Workspace owner requires an active canonical user.');
-      }
-
-      const existing = input.coreDb.sqlite
-        .prepare('SELECT owner_user_id, status FROM workspace_registry WHERE workspace_id = ?')
-        .get(input.workspaceId) as { owner_user_id: string; status: string } | undefined;
-
-      if (existing && existing.owner_user_id !== input.ownerUserId) {
-        throw new Error('Workspace is already owned by another user.');
-      }
-      if (existing && existing.status !== 'active')
-        throw new Error('Workspace owner requires an active registry.');
-
-      insertInitialWorkspaceRegistry(
-        input.coreDb,
-        input.workspaceId,
-        input.ownerUserId,
-        now,
-        input.publish ?? true
-      );
+  const apply = () => {
+    if (!isCanonicalUserActive(input.coreDb, input.ownerUserId)) {
+      throw new Error('Workspace owner requires an active canonical user.');
     }
-  );
+
+    const existing = input.coreDb.sqlite
+      .prepare('SELECT owner_user_id, status FROM workspace_registry WHERE workspace_id = ?')
+      .get(input.workspaceId) as { owner_user_id: string; status: string } | undefined;
+
+    if (existing && existing.owner_user_id !== input.ownerUserId) {
+      throw new Error('Workspace is already owned by another user.');
+    }
+    if (existing && existing.status !== 'active')
+      throw new Error('Workspace owner requires an active registry.');
+
+    insertInitialWorkspaceRegistry(
+      input.coreDb,
+      input.workspaceId,
+      input.ownerUserId,
+      now,
+      input.publish ?? true
+    );
+  };
+
+  if (input.coreDb.sqlite.inTransaction) {
+    apply();
+  } else {
+    input.coreDb.sqlite.transaction(apply).immediate();
+  }
 }

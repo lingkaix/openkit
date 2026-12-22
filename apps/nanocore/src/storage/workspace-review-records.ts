@@ -12,7 +12,7 @@ import {
   workspaceSyncReviewPatchBytes,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error-core.js';
 import type { WorkspaceDb } from './db.js';
@@ -262,20 +262,22 @@ export function updateWorkspaceSyncReviewDecision(
       input.reviewId
     );
 
-  recordWorkspaceAuditEvent({
-    action: 'workspace.review.decide',
-    actor: input.actor ?? null,
-    ...(input.authentication ? { authentication: input.authentication } : {}),
-    category: 'artifact',
-    now: new Date(input.updatedAt),
-    outcome: 'succeeded',
-    requestId: input.requestId,
-    resource: `workspace-review:${review.id}`,
-    severity: 'info',
-    summary: `Workspace review ${review.id} resolved as ${review.status}.`,
-    workspaceDb,
-    workspaceId: review.workspaceId,
-  });
+  appendAuditEvent(
+    { run: (sql, ...params) => workspaceDb.sqlite.prepare(sql).run(...params) },
+    prepareAuditEvent({
+      action: 'workspace.review.decide',
+      actor: input.actor ?? null,
+      ...(input.authentication ? { authentication: input.authentication } : {}),
+      category: 'artifact',
+      now: new Date(input.updatedAt),
+      outcome: 'succeeded',
+      requestId: input.requestId,
+      resource: `workspace-review:${review.id}`,
+      severity: 'info',
+      summary: `Workspace review ${review.id} resolved as ${review.status}.`,
+      workspaceId: review.workspaceId,
+    })
+  );
 
   return requireWorkspaceSyncReview(workspaceDb, input.workspaceId, input.reviewId);
 }

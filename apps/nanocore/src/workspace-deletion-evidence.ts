@@ -19,12 +19,7 @@ import {
   writeRetainedPrivateFile as writePrivateText,
 } from '@openkit/storage';
 import { z } from 'zod';
-import {
-  listSqliteAuditEvents,
-  listWorkspaceAuditEvents,
-  prepareAuditEventStatement,
-  prepareServerAuditEvent,
-} from './audit-events.js';
+import { auditEventFromRow, type PreparedAuditEvent, prepareAuditEvent } from './audit-events.js';
 import {
   listWorkspaceDeletionInvitationClosureRows,
   listWorkspaceDeletionMembershipClosureRows,
@@ -32,7 +27,6 @@ import {
 import { listWorkspaceUsageRecords } from './capability/usage-ledger.js';
 import { listStoredWorkspaceEvidenceBundles } from './evidence-bundles.js';
 import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
-import { listWorkspaceQuarantineRecords } from './runtime/workspace-quarantine-records.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import {
@@ -130,7 +124,34 @@ export type VerifiedWorkspaceDeletionClosure = WorkspaceDeletionClosure & {
   readonly manifestDigest: string;
 };
 
-/** Returns product-safe legal-hold record ids from every current durable owner. */
+/** Reads legal-hold quarantine record IDs directly from `workspace_quarantine_records` (RG-A3). */
+function listLegalHoldQuarantineRecordIds(workspaceDb: WorkspaceDb, workspaceId: string): string[] {
+  const hasTable =
+    workspaceDb.sqlite
+      .prepare(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
+      )
+      .get() !== undefined;
+  if (!hasTable) return [];
+  const rows = workspaceDb.sqlite
+    .prepare(
+      `SELECT quarantine_record_id AS id, payload_json AS payloadJson
+       FROM workspace_quarantine_records
+       WHERE workspace_id = ?
+       ORDER BY quarantine_record_id`
+    )
+    .all(workspaceId) as Array<{ readonly id: string; readonly payloadJson: string }>;
+  const holdIds: string[] = [];
+  for (const row of rows) {
+    const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+    if (parsed.retentionClass === 'legal-hold') {
+      holdIds.push(row.id);
+    }
+  }
+  return holdIds;
+}
+
+/** Returns product-safe legal-hold record ids from every current durable owner (RG-A3). */
 export function listWorkspaceDeletionHoldRecordIds(
   workspaceDb: WorkspaceDb,
   workspaceId: string
@@ -145,9 +166,7 @@ export function listWorkspaceDeletionHoldRecordIds(
       )
       .all(workspaceId) as Array<{ evidence_bundle_id: string }>
   ).map(({ evidence_bundle_id }) => evidence_bundle_id);
-  const quarantineIds = listWorkspaceQuarantineRecords(workspaceDb, workspaceId)
-    .filter((record) => record.retentionClass === 'legal-hold')
-    .map((record) => record.id);
+  const quarantineIds = listLegalHoldQuarantineRecordIds(workspaceDb, workspaceId);
   const recordIds: Record<(typeof WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)[number], string[]> = {
     'evidence-bundle': evidenceIds,
     'workspace-quarantine-record': quarantineIds,
@@ -165,24 +184,23 @@ export function prepareWorkspaceDeletionTerminalAudit(input: {
   actorId: string;
   revision: number;
   rootLockId?: string;
-}) {
-  const { actorId, revision, rootLockId, ...scope } = input;
-  return prepareAuditEventStatement(
-    prepareServerAuditEvent({
-      ...scope,
-      actor: rootLockId
-        ? { id: 'openkit-operator', kind: 'system', responsibleUserId: null }
-        : { id: actorId, kind: 'user' },
-      category: 'command',
-      action: 'workspace.delete',
-      resource: `workspace:${scope.workspaceId}`,
-      resourceRevision: revision,
-      outcome: 'succeeded',
-      summary: rootLockId
-        ? `Offline MOVE retired under root lock ${rootLockId} with a verified operational backup and retention closure.`
-        : 'Workspace deleted with a verified operational backup and retention closure.',
-    })
-  );
+}): PreparedAuditEvent {
+  const { actorId, revision, rootLockId, workspaceId, requestId } = input;
+  return prepareAuditEvent({
+    workspaceId,
+    requestId,
+    actor: rootLockId
+      ? { id: 'openkit-operator', kind: 'system', responsibleUserId: null }
+      : { id: actorId, kind: 'user' },
+    category: 'command',
+    action: 'workspace.delete',
+    resource: `workspace:${workspaceId}`,
+    resourceRevision: revision,
+    outcome: 'succeeded',
+    summary: rootLockId
+      ? `Offline MOVE retired under root lock ${rootLockId} with a verified operational backup and retention closure.`
+      : 'Workspace deleted with a verified operational backup and retention closure.',
+  });
 }
 
 /** Creates, seals, and verifies one immutable Workspace deletion closure. */
@@ -237,11 +255,21 @@ export function createWorkspaceDeletionClosure(input: {
       ],
       [
         'records/core-audit-events.jsonl',
-        listSqliteAuditEvents(input.coreDb.sqlite, input.workspaceId),
+        input.coreDb.sqlite
+          .prepare(
+            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
+          )
+          .all(input.workspaceId)
+          .map(auditEventFromRow),
       ],
       [
         'records/workspace-audit-events.jsonl',
-        listWorkspaceAuditEvents(workspaceDb, input.workspaceId),
+        workspaceDb.sqlite
+          .prepare(
+            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
+          )
+          .all(input.workspaceId)
+          .map(auditEventFromRow),
       ],
       [
         'records/permission-decisions.jsonl',

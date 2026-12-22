@@ -13,7 +13,7 @@ import {
   WorkspaceMaterializationRecordReaderSchema,
   type WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
-import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { WorkspaceDb } from './db.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
 import {
@@ -127,18 +127,20 @@ export function recordWorkspaceSyncReview(
       review.updatedAt
     );
 
-  recordWorkspaceAuditEvent({
-    action: 'workspace.review.stage',
-    ...input.producer,
-    category: 'artifact',
-    now: new Date(review.createdAt),
-    outcome: 'succeeded',
-    resource: `workspace-review:${review.id}`,
-    severity: 'info',
-    summary: workspaceReviewAuditSummary(changeSet),
-    workspaceDb,
-    workspaceId: review.workspaceId,
-  });
+  appendAuditEvent(
+    { run: (sql, ...params) => workspaceDb.sqlite.prepare(sql).run(...params) },
+    prepareAuditEvent({
+      action: 'workspace.review.stage',
+      ...input.producer,
+      category: 'artifact',
+      now: new Date(review.createdAt),
+      outcome: 'succeeded',
+      resource: `workspace-review:${review.id}`,
+      severity: 'info',
+      summary: workspaceReviewAuditSummary(changeSet),
+      workspaceId: review.workspaceId,
+    })
+  );
   recordWorkspaceEvidenceBundle(workspaceDb, {
     id: `evb_workspace_review_${review.id}`,
     workspaceId: review.workspaceId,

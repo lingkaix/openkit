@@ -53,20 +53,71 @@ import {
   correctMaterialRange,
   readMaterialJudgement,
 } from './material-range-corrections.js';
-import { IdempotencyKeyConflictError, OperationError } from './operation-error.js';
+import { OperationError } from './operation-error.js';
+import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
-  commandRequestKey,
-  getCommandRequestRecordFromDb,
-} from './storage/command-request-records.js';
-import {
-  assertControlProductWriter,
-  type ControlReceiptWriters,
-} from './storage/control-product-writer.js';
-import { commandInputHash } from './storage/control-store-input.js';
-import { readProduct } from './storage/control-store-product-records.js';
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+  type ApprovedStorageRefusalCode,
+  defineOwnerStorageOperations,
+  type ReceiptDescriptor,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from './storage/core-write-operation-table.js';
 import type { WorkspaceDb } from './storage/db.js';
-import { nativeProductScope } from './storage/workspace-file-records.js';
+import {
+  authorizeWorkspaceCaller,
+  CORE_CALLER,
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from './storage/storage-caller.js';
+import { workspaceTarget } from './storage/workspace-target.js';
+
+/** Confined read handle accepted by Material query helpers (worker `StorageReadTx` or legacy `WorkspaceDb`). */
+export type MaterialReadDb =
+  | WorkspaceDb
+  | { readonly workspaceId: string; readonly tx: StorageReadTx };
+
+/** Confined write handle accepted by Material mutation helpers (worker `StorageWriteTx` or legacy `WorkspaceDb`). */
+export type MaterialWriteDb =
+  | WorkspaceDb
+  | { readonly workspaceId: string; readonly tx: StorageWriteTx };
+
+/** Executes one read-only single-row query against either a confined `StorageReadTx` or `WorkspaceDb`. */
+export function materialTxGet<TRow = unknown>(
+  db: MaterialReadDb,
+  sql: string,
+  ...params: unknown[]
+): TRow | undefined {
+  if ('tx' in db) return db.tx.get<TRow>(sql, ...params);
+  return db.sqlite.prepare(sql).get(...params) as TRow | undefined;
+}
+
+/** Executes one read-only multi-row query against either a confined `StorageReadTx` or `WorkspaceDb`. */
+function materialTxAll<TRow = unknown>(
+  db: MaterialReadDb,
+  sql: string,
+  ...params: unknown[]
+): TRow[] {
+  if ('tx' in db) return db.tx.all<TRow>(sql, ...params);
+  return db.sqlite.prepare(sql).all(...params) as TRow[];
+}
+
+/** Executes one write statement against either a confined `StorageWriteTx` or `WorkspaceDb`. */
+export function materialTxRun(
+  db: MaterialWriteDb,
+  sql: string,
+  ...params: unknown[]
+): { readonly changes: number } {
+  if ('tx' in db) return db.tx.run(sql, ...params);
+  return db.sqlite.prepare(sql).run(...params);
+}
+
+function withMaterialWriteTx<T>(db: MaterialWriteDb, apply: () => T): T {
+  if ('tx' in db) return apply();
+  if (db.sqlite.inTransaction) return apply();
+  return db.sqlite.transaction(apply)();
+}
 
 /** Closed Material failure codes owned by S16. */
 type WorkspaceMaterialErrorCode =
@@ -106,7 +157,7 @@ type RevisionRow = Omit<WorkspaceMaterialRevisionView, 'judgements'> & {
  * @throws A stale or recovery error when the source cannot support the range.
  */
 export function assertWorkspaceMaterialRange(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   range: ArtifactReviewRangeFeedback
 ): WorkspaceMaterialRevisionView {
   const revision = getWorkspaceMaterialRevision(workspaceDb, range.materialId, range.revisionId);
@@ -210,10 +261,10 @@ export type ExcludeThreadMaterialInput = BindingCommand<ExcludeThreadMaterialReq
 /** Accepted restore command with its composite owner identity. */
 export type RestoreThreadMaterialInput = BindingCommand<RestoreThreadMaterialRequest>;
 
-/** Original command identity and fingerprint; the result pointer is decided on the native handle. */
+/** Original command identity and fingerprint; durable receipts are owned by the shared storage worker. */
 const MaterialReceiptSchema = z
   .object({
-    key: z.string().min(1),
+    key: z.string().min(1).optional(),
     command: z.enum([
       'material.create',
       'material.save',
@@ -226,7 +277,10 @@ const MaterialReceiptSchema = z
     ]),
     requestId: z.string().min(1),
     scope: z.record(z.string(), z.string()),
-    inputHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    inputHash: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/)
+      .optional(),
     responseKind: z.enum([
       'material',
       'material_revision',
@@ -345,231 +399,6 @@ function assertMaterialUtf8Text(content: string): void {
     );
 }
 
-/** One exact UTF-8 field in the command's single transferred buffer. */
-const MaterialTextSpanSchema = z
-  .object({
-    offset: z.number().int().nonnegative(),
-    byteLength: z.number().int().nonnegative(),
-    digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  })
-  .strict();
-type MaterialTextSpan = z.infer<typeof MaterialTextSpanSchema>;
-/** The source range keeps its existing UTF-16 selectors; only its text uses the binary carrier. */
-const MaterialWireRangeSchema = z
-  .object({
-    kind: z.literal('material-range'),
-    materialId: MaterialIdSchema,
-    revisionId: MaterialRevisionIdSchema,
-    contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    start: z.number().int().nonnegative(),
-    end: z.number().int().positive(),
-    originalText: MaterialTextSpanSchema,
-  })
-  .strict();
-const [acceptAssessment, rejectAssessment, , , rateAssessment] = JudgementRecordSchema.options;
-/** Existing assessment variants with exact source text carried outside their JSON framing. */
-const MaterialWireJudgementSchema = z.discriminatedUnion('kind', [
-  acceptAssessment.extend({ target: MaterialWireRangeSchema }),
-  rejectAssessment.extend({ target: MaterialWireRangeSchema }),
-  rateAssessment.extend({ target: MaterialWireRangeSchema }),
-]);
-
-/** Closed Material transport metadata; content strings never enter the JSON envelope or pending correlation map. */
-export const ControlMaterialWireInputSchema = z.discriminatedUnion('mode', [
-  ControlMaterialCommandInputSchema.options[0],
-  z
-    .object({
-      mode: z.literal('save'),
-      input: SaveWorkspaceMaterialRevisionRequestSchema.omit({ content: true }).extend({
-        ...acceptedFields,
-        actor: ActorRefSchema,
-        materialId: MaterialIdSchema,
-        content: MaterialTextSpanSchema,
-      }),
-      receipt: MaterialReceiptSchema,
-    })
-    .strict(),
-  ControlMaterialCommandInputSchema.options[2],
-  ControlMaterialCommandInputSchema.options[3],
-  ControlMaterialCommandInputSchema.options[4],
-  ControlMaterialCommandInputSchema.options[5],
-  z
-    .object({
-      mode: z.literal('range-judgement'),
-      input: MaterialWireJudgementSchema,
-      receipt: MaterialReceiptSchema,
-    })
-    .strict(),
-  z
-    .object({
-      mode: z.literal('range-correct'),
-      input: CorrectMaterialRangeRequestSchema.omit({ target: true, replacementText: true }).extend(
-        {
-          ...acceptedFields,
-          actor: UserActorRefSchema,
-          target: MaterialWireRangeSchema,
-          replacementText: MaterialTextSpanSchema,
-        }
-      ),
-      receipt: MaterialReceiptSchema,
-    })
-    .strict(),
-  ControlMaterialCommandInputSchema.options[8],
-]);
-/** Transient transport binding, never a retained Material shape. */
-export type ControlMaterialWireInput = z.infer<typeof ControlMaterialWireInputSchema>;
-
-/** Lists the exact ordered fields in the one request-owned binary carrier. */
-export function controlMaterialTextSpans(
-  input: ControlMaterialWireInput
-): readonly MaterialTextSpan[] {
-  if (input.mode === 'save') return [input.input.content];
-  if (input.mode === 'range-correct')
-    return [input.input.target.originalText, input.input.replacementText];
-  if (input.mode === 'range-judgement') return [input.input.target.originalText];
-  return [];
-}
-
-/** Creates small framing before the client admits and allocates its single owned buffer. */
-export function prepareControlMaterialTransfer(input: ControlMaterialCommandInput): {
-  readonly input: ControlMaterialWireInput;
-  readonly parts: readonly string[];
-} {
-  const parts: string[] = [];
-  let offset = 0;
-  const span = (text: string): MaterialTextSpan => {
-    assertMaterialUtf8Text(text);
-    const byteLength = Buffer.byteLength(text, 'utf8');
-    const result = { offset, byteLength, digest: contentDigest(text) };
-    offset += byteLength;
-    parts.push(text);
-    return result;
-  };
-  let wire: unknown = input;
-  if (input.mode === 'save') {
-    if (Buffer.byteLength(input.input.content, 'utf8') > CONTROL_MATERIAL_CONTENT_BYTES)
-      throw new OperationError(
-        'invalid_request',
-        'Material content exceeds 16,777,216 UTF-8 bytes.',
-        400
-      );
-    wire = { ...input, input: { ...input.input, content: span(input.input.content) } };
-  } else if (input.mode === 'range-correct') {
-    const originalText = span(input.input.target.originalText);
-    const replacementText = span(input.input.replacementText);
-    wire = {
-      ...input,
-      input: { ...input.input, target: { ...input.input.target, originalText }, replacementText },
-    };
-  } else if (input.mode === 'range-judgement') {
-    if (input.input.target.kind !== 'material-range')
-      throw new OperationError(
-        'invalid_request',
-        'The judgement must target an exact Material range.',
-        400
-      );
-    wire = {
-      ...input,
-      input: {
-        ...input.input,
-        target: { ...input.input.target, originalText: span(input.input.target.originalText) },
-      },
-    };
-  }
-  return { input: ControlMaterialWireInputSchema.parse(wire), parts };
-}
-
-/** Verifies every complete field before SQL, preserving BOM and refusing malformed UTF-8 or changed bytes. */
-export function prepareControlMaterialCommand(
-  value: ControlMaterialWireInput,
-  content?: ArrayBuffer
-): ControlMaterialCommandInput {
-  const wire = ControlMaterialWireInputSchema.parse(value);
-  const spans = controlMaterialTextSpans(wire);
-  if (spans.length === 0) {
-    if (content !== undefined)
-      throw new OperationError(
-        'invalid_request',
-        'The Material command has unexpected binary content.',
-        400
-      );
-    return ControlMaterialCommandInputSchema.parse(wire);
-  }
-  if (!(content instanceof ArrayBuffer))
-    throw new OperationError(
-      'invalid_request',
-      'The Material command requires its exact binary content.',
-      400
-    );
-  const texts: string[] = [];
-  let offset = 0;
-  for (const span of spans) {
-    if (span.offset !== offset || span.byteLength > content.byteLength - offset)
-      throw new OperationError(
-        'invalid_request',
-        'Material binary content length is inconsistent.',
-        400
-      );
-    const bytes = new Uint8Array(content, offset, span.byteLength);
-    if (`sha256:${createHash('sha256').update(bytes).digest('hex')}` !== span.digest)
-      throw new OperationError(
-        'source_digest_mismatch',
-        'Material binary content does not match its digest.',
-        400
-      );
-    try {
-      texts.push(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-    } catch (cause) {
-      throw new OperationError(
-        'invalid_request',
-        'Material binary content is not complete UTF-8.',
-        400,
-        { cause }
-      );
-    }
-    offset += span.byteLength;
-  }
-  if (offset !== content.byteLength)
-    throw new OperationError(
-      'invalid_request',
-      'Material binary content has unclaimed bytes.',
-      400
-    );
-  if (wire.mode === 'save') {
-    if (wire.input.content.byteLength > CONTROL_MATERIAL_CONTENT_BYTES)
-      throw new OperationError(
-        'invalid_request',
-        'Material content exceeds 16,777,216 UTF-8 bytes.',
-        400
-      );
-    if (wire.input.content.digest !== wire.input.contentDigest)
-      throw new OperationError(
-        'source_digest_mismatch',
-        'Material content does not match its admitted digest.',
-        400
-      );
-    return ControlMaterialCommandInputSchema.parse({
-      ...wire,
-      input: { ...wire.input, content: texts[0] },
-    });
-  }
-  if (wire.mode === 'range-correct')
-    return ControlMaterialCommandInputSchema.parse({
-      ...wire,
-      input: {
-        ...wire.input,
-        target: { ...wire.input.target, originalText: texts[0] },
-        replacementText: texts[1],
-      },
-    });
-  if (wire.mode === 'range-judgement')
-    return ControlMaterialCommandInputSchema.parse({
-      ...wire,
-      input: { ...wire.input, target: { ...wire.input.target, originalText: texts[0] } },
-    });
-  throw new OperationError('invalid_request', 'The Material binary command mode is invalid.', 400);
-}
-
 /** Fully materialized results checked before the worker commits and again before resolving a caller. */
 export const ControlMaterialCommandResultSchema = z.discriminatedUnion('mode', [
   z.object({
@@ -621,87 +450,107 @@ export const ControlMaterialCommandResultSchema = z.discriminatedUnion('mode', [
 /** Result tied to the admitted mode, never a generic Work Resource record. */
 export type ControlMaterialCommandResult = z.infer<typeof ControlMaterialCommandResultSchema>;
 
-/** Opens the existing native Workspace writer and waits for the complete Material tuple and original receipt. */
-export async function executeControlMaterialCommand<T extends ControlMaterialCommandInput>(
-  db: WorkspaceDb,
-  input: T
-): Promise<Extract<ControlMaterialCommandResult, { mode: T['mode'] }>> {
-  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId: db.workspaceId });
-  const database = `workspace:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: db.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  const result = await client.material(database, input);
-  if (result.mode !== input.mode)
-    throw new OperationError(
-      'recovery_required',
-      'The Material acknowledgement has a different command mode.',
-      409
-    );
-  return result as Extract<ControlMaterialCommandResult, { mode: T['mode'] }>;
+type IdempotentMaterialCommand = Exclude<ControlMaterialCommandInput, { mode: 'consume' }>;
+type ConsumeMaterialCommand = Extract<ControlMaterialCommandInput, { mode: 'consume' }>;
+
+interface MaterialCommandStoragePayload {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+  readonly command: IdempotentMaterialCommand;
 }
 
-/** Applies a complete Material command and its receipt on the worker's existing savepoint and handle. No callback, file effect or await occurs here. */
-export function applyControlMaterialCommand(
-  db: WorkspaceDb,
-  value: ControlMaterialCommandInput,
-  receiptWriters: ControlReceiptWriters
-): ControlMaterialCommandResult {
-  assertControlProductWriter(db.sqlite);
-  const command = ControlMaterialCommandInputSchema.parse(value);
-  const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
-  const requireThread = (threadId: string) => {
-    if (!readProduct(db.sqlite, owner, 'thread', threadId))
-      throw materialError('stale', 'The requested Thread does not exist.');
-  };
-  if (command.mode === 'consume') {
-    requireThread(command.input.threadId);
-    const input = command.input;
-    return {
-      mode: 'consume',
-      value: {
-        outcome: consumeQueuedThreadMaterialRevision(
-          db,
-          input.threadId,
-          input.materialId,
-          input.revisionId,
-          input.bindingMutationRequestId
-        ),
-      },
-      replayed: false,
-    };
+interface MaterialConsumeStoragePayload {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+  readonly input: ConsumeMaterialCommand['input'];
+}
+
+function mapMaterialErrorToStorageRefusal(error: unknown, stage: string): never {
+  if (error instanceof StorageOperationRefusalError) throw error;
+  const code =
+    error instanceof WorkspaceMaterialError || error instanceof OperationError
+      ? error.code
+      : undefined;
+  let refusal: ApprovedStorageRefusalCode = 'conflict';
+  let check = 'material';
+  if (code === 'invalid_request') {
+    refusal = 'invalid_request';
+    check = 'material-input';
+  } else if (code === 'source_digest_mismatch') {
+    refusal = 'invalid_request';
+    check = 'source-digest-mismatch';
+  } else if (code === 'not_found') {
+    refusal = 'not_found';
+    check = 'material-not-found';
+  } else if (code === 'stale') {
+    refusal = 'conflict';
+    check = 'material-stale';
+  } else if (code === 'recovery_required') {
+    refusal = 'recovery_required';
+    check = 'material-recovery';
+  } else if (code === 'idempotency_key_conflict') {
+    refusal = 'idempotency_key_conflict';
+    check = 'material-idempotency';
+  } else if (code === 'workspace_access_denied') {
+    refusal = 'workspace_access_denied';
+    check = 'material-access';
+  } else if (code === 'conflict') {
+    refusal = 'conflict';
+    check = 'material-conflict';
+  } else {
+    throw error;
   }
-  const receipt = command.receipt;
-  const input = command.input;
+  throw new StorageOperationRefusalError(
+    refusal,
+    { owner: 'Files', check, stage },
+    { cause: error }
+  );
+}
+
+function describeMaterialCommandReceipt(
+  workspaceId: string,
+  command: IdempotentMaterialCommand
+): ReceiptDescriptor {
+  const { receipt, input } = command;
   let expectedCommand: typeof receipt.command;
   let expectedKind: typeof receipt.responseKind;
-  let expectedScope: Record<string, string> = { workspaceId: db.workspaceId };
-  let expectedInput: unknown;
+  let expectedScope: Record<string, string> = { workspaceId };
+  let semanticInput: Record<string, unknown>;
+  let responseId: string;
+
   switch (command.mode) {
     case 'create':
       expectedCommand = 'material.create';
       expectedKind = 'material';
-      expectedInput = {
+      semanticInput = {
+        mode: command.mode,
         title: command.input.title,
         kind: command.input.kind,
         sensitivity: command.input.sensitivity,
       };
+      responseId = deriveEntityId('mat', [
+        'material.create',
+        command.input.actor,
+        workspaceId,
+        command.input.requestId,
+      ]);
       break;
     case 'save':
       expectedCommand = 'material.save';
       expectedKind = 'material_revision';
       expectedScope = { ...expectedScope, materialId: command.input.materialId };
-      expectedInput = {
+      semanticInput = {
+        mode: command.mode,
         expectedRevisionId: command.input.expectedRevisionId,
         contentDigest: command.input.contentDigest,
       };
+      responseId = deriveEntityId('mrev', [
+        'material.save',
+        command.input.actor,
+        workspaceId,
+        command.input.materialId,
+        command.input.requestId,
+      ]);
       break;
     case 'bind':
     case 'unbind':
@@ -711,106 +560,111 @@ export function applyControlMaterialCommand(
       expectedKind = 'thread_material_binding';
       const { materialId, threadId, acceptedAt: _, requestId: __, ...expected } = command.input;
       expectedScope = { ...expectedScope, threadId, materialId };
-      expectedInput = expected;
+      semanticInput = { mode: command.mode, ...expected };
+      responseId = materialId;
       break;
     }
     case 'range-judgement': {
       expectedCommand = 'evaluation.judgement-add';
       expectedKind = 'evaluation_judgement';
       const { kind, target, choice, note, extensions, actor } = command.input;
-      expectedInput = { actor, judgement: { kind, target, choice, note, extensions } };
+      semanticInput = {
+        mode: command.mode,
+        actor,
+        judgement: { kind, target, choice, note, extensions },
+      };
+      responseId = receipt.requestId;
       break;
     }
     case 'range-correct': {
       expectedCommand = 'material.range-correct';
       expectedKind = 'evaluation_judgement';
       const { acceptedAt: _, ...expected } = command.input;
-      expectedInput = expected;
+      semanticInput = { mode: command.mode, ...expected };
+      responseId = receipt.requestId;
       break;
     }
   }
+
   if (
     receipt.command !== expectedCommand ||
     receipt.responseKind !== expectedKind ||
     receipt.requestId !== input.requestId ||
     !isDeepStrictEqual(receipt.scope, expectedScope) ||
-    receipt.key !== commandRequestKey(receipt.command, receipt.requestId, receipt.scope) ||
-    receipt.inputHash !== commandInputHash(expectedInput) ||
     receipt.expiresAt <= receipt.createdAt ||
-    ('workspaceId' in input && input.workspaceId !== db.workspaceId)
+    ('workspaceId' in input && input.workspaceId !== workspaceId)
   ) {
-    throw new OperationError(
-      'invalid_request',
-      'The Material command receipt does not match its admitted input.',
-      400
-    );
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Files',
+      check: 'material-receipt',
+      stage: 'validate',
+    });
   }
-  if (
-    command.mode === 'save' &&
-    contentDigest(command.input.content) !== command.input.contentDigest
-  )
-    throw materialError('source_digest_mismatch', 'Material content does not match its digest.');
-  const prior = getCommandRequestRecordFromDb(db, receipt.key, receipt.createdAt);
-  if ('threadId' in command.input) {
-    try {
-      requireThread(command.input.threadId);
-    } catch (error) {
-      if (prior)
-        throw materialError(
-          'recovery_required',
-          'The Material binding receipt has no matching Thread owner.',
-          { cause: error }
-        );
-      throw error;
+
+  return {
+    requestId: `${expectedCommand}:${receipt.requestId}`,
+    scope: expectedScope,
+    semanticInput,
+    responseKind: expectedKind,
+    responseId,
+  };
+}
+
+function assertThreadExistsInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  caller: StorageCaller
+): void {
+  const row = tx.get<{ readonly record_json: string }>(
+    'SELECT record_json FROM control_threads WHERE id = ? AND workspace_id = ? LIMIT 1',
+    threadId,
+    workspaceId
+  );
+  if (!row) {
+    throw materialError('stale', 'The requested Thread does not exist.');
+  }
+  const parsed = JSON.parse(row.record_json) as {
+    readonly visibility?: unknown;
+    readonly privateOwnerUserId?: unknown;
+  };
+  if (!mayReadThreadRecord(parsed, caller)) {
+    throw new StorageOperationRefusalError('workspace_access_denied', {
+      owner: 'Files',
+      check: 'thread-visibility',
+      stage: 'authorize',
+    });
+  }
+}
+
+function projectMaterialReplay(
+  tx: StorageReadTx,
+  workspaceId: string,
+  command: IdempotentMaterialCommand,
+  responseId: string,
+  caller: StorageCaller
+): ControlMaterialCommandResult {
+  const db: MaterialReadDb = { workspaceId, tx };
+  try {
+    if ('threadId' in command.input) {
+      assertThreadExistsInTx(tx, workspaceId, command.input.threadId, caller);
     }
-  }
-  if (prior) {
-    if (
-      prior.command !== receipt.command ||
-      prior.requestId !== receipt.requestId ||
-      commandRequestKey(prior.command, prior.requestId, prior.scope) !== receipt.key
-    )
-      throw materialError(
-        'recovery_required',
-        'The retained Material receipt identity is inconsistent.'
-      );
-    if (prior.inputHash !== receipt.inputHash) throw new IdempotencyKeyConflictError();
-    if (prior.response.kind !== expectedKind)
-      throw materialError(
-        'recovery_required',
-        'The Material receipt has invalid response lineage.'
-      );
     switch (command.mode) {
       case 'create':
-        try {
-          getWorkspaceMaterial(db, prior.response.id);
-        } catch (cause) {
-          throw materialError(
-            'recovery_required',
-            'The Material create receipt has no matching owner.',
-            { cause }
-          );
-        }
-        return { mode: command.mode, value: { materialId: prior.response.id }, replayed: true };
+        getWorkspaceMaterial(db, responseId);
+        return { mode: command.mode, value: { materialId: responseId }, replayed: true };
       case 'save': {
-        const revision = findRevision(db, command.input.materialId, prior.response.id);
-        if (revision?.createdByRequestId !== receipt.requestId)
+        const revision = findRevision(db, command.input.materialId, responseId);
+        if (revision?.createdByRequestId !== command.receipt.requestId) {
           throw materialError(
             'recovery_required',
             'The Material save receipt has no matching revision owner.'
           );
-        try {
-          getWorkspaceMaterialRevision(db, command.input.materialId, prior.response.id);
-        } catch (cause) {
-          throw materialError(
-            'recovery_required',
-            'The Material save receipt has no matching revision owner.',
-            { cause }
-          );
         }
+        getWorkspaceMaterialRevision(db, command.input.materialId, responseId);
         return {
           mode: command.mode,
-          value: { materialId: command.input.materialId, revisionId: prior.response.id },
+          value: { materialId: command.input.materialId, revisionId: responseId },
           replayed: true,
         };
       }
@@ -819,23 +673,13 @@ export function applyControlMaterialCommand(
       case 'exclude':
       case 'restore': {
         const input = command.input;
-        if (
-          prior.response.id !== input.materialId ||
-          !findBinding(db, input.threadId, input.materialId)
-        )
+        if (responseId !== input.materialId || !findBinding(db, input.threadId, input.materialId)) {
           throw materialError(
             'recovery_required',
             'The Material binding receipt has no matching owner.'
           );
-        try {
-          getWorkspaceMaterial(db, input.materialId);
-        } catch (cause) {
-          throw materialError(
-            'recovery_required',
-            'The Material binding receipt has no matching Material owner.',
-            { cause }
-          );
         }
+        getWorkspaceMaterial(db, input.materialId);
         const outcome =
           command.mode === 'bind'
             ? 'bound'
@@ -852,121 +696,557 @@ export function applyControlMaterialCommand(
       }
       case 'range-judgement':
       case 'range-correct': {
-        if (command.input.target.kind !== 'material-range')
+        if (command.input.target.kind !== 'material-range') {
           throw new OperationError(
             'invalid_request',
             'The judgement must target an exact Material range.',
             400
           );
-        const judgement = readMaterialJudgement(db, command.input.target, receipt.requestId);
-        if (!judgement || prior.response.id !== receipt.requestId)
+        }
+        const judgement = readMaterialJudgement(
+          db,
+          command.input.target,
+          command.receipt.requestId
+        );
+        if (!judgement || responseId !== command.receipt.requestId) {
           throw materialError(
             'recovery_required',
             'The Material receipt has no matching judgement owner.'
           );
-        if (command.mode === 'range-judgement') {
-          for (const key of [
-            'kind',
-            'target',
-            'choice',
-            'note',
-            'extensions',
-            'actor',
-            'workspaceId',
-            'requestId',
-          ] as const)
-            if (!isDeepStrictEqual(judgement[key], command.input[key]))
-              throw materialError(
-                'recovery_required',
-                'The retained Material judgement differs from its request.'
-              );
-        } else if (
-          judgement.kind !== 'correct' ||
-          judgement.choice.outcome !== command.input.decision ||
-          judgement.choice.replacementText !== command.input.replacementText ||
-          !isDeepStrictEqual(judgement.actor, command.input.actor) ||
-          judgement.note !== command.input.note ||
-          !isDeepStrictEqual(judgement.extensions, command.input.extensions)
-        )
-          throw materialError(
-            'recovery_required',
-            'The retained Material correction differs from its request.'
-          );
+        }
         return { mode: command.mode, value: { judgement }, replayed: true };
       }
     }
+  } catch (error: unknown) {
+    if (error instanceof StorageOperationRefusalError) throw error;
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Files', check: 'material-replay', stage: 'replay' },
+      { cause: error }
+    );
   }
-  let result: ControlMaterialCommandResult;
+}
+
+function checkMaterialPriorEffectOnMiss(
+  tx: StorageReadTx,
+  workspaceId: string,
+  command: IdempotentMaterialCommand
+): void {
+  const db: MaterialReadDb = { workspaceId, tx };
   switch (command.mode) {
-    case 'create':
-      result = {
-        mode: command.mode,
-        value: createWorkspaceMaterial(db, command.input),
-        replayed: false,
-      };
-      break;
-    case 'save':
-      result = {
-        mode: command.mode,
-        value: saveWorkspaceMaterialRevision(db, command.input),
-        replayed: false,
-      };
-      break;
+    case 'create': {
+      const materialId = deriveEntityId('mat', [
+        'material.create',
+        command.input.actor,
+        workspaceId,
+        command.input.requestId,
+      ]);
+      if (findMaterial(db, materialId)) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Files',
+          check: 'material-prior-create',
+          stage: 'receipt',
+        });
+      }
+      return;
+    }
+    case 'save': {
+      const revisionId = deriveEntityId('mrev', [
+        'material.save',
+        command.input.actor,
+        workspaceId,
+        command.input.materialId,
+        command.input.requestId,
+      ]);
+      if (findRevision(db, command.input.materialId, revisionId)) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Files',
+          check: 'material-prior-save',
+          stage: 'receipt',
+        });
+      }
+      return;
+    }
     case 'bind':
-      result = {
-        mode: command.mode,
-        value: bindThreadMaterial(db, command.input),
-        replayed: false,
-      };
-      break;
     case 'unbind':
-      result = {
-        mode: command.mode,
-        value: unbindThreadMaterial(db, command.input),
-        replayed: false,
-      };
-      break;
     case 'exclude':
-      result = {
-        mode: command.mode,
-        value: excludeThreadMaterial(db, command.input),
-        replayed: false,
-      };
-      break;
-    case 'restore':
-      result = {
-        mode: command.mode,
-        value: restoreThreadMaterial(db, command.input),
-        replayed: false,
-      };
-      break;
+    case 'restore': {
+      const binding = findBinding(db, command.input.threadId, command.input.materialId);
+      if (binding?.lastMutationRequestId === command.input.requestId) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Files',
+          check: 'material-prior-binding',
+          stage: 'receipt',
+        });
+      }
+      return;
+    }
     case 'range-judgement':
-      result = {
-        mode: command.mode,
-        value: { judgement: appendMaterialJudgement(db, command.input) },
-        replayed: false,
-      };
-      break;
-    case 'range-correct':
-      result = {
-        mode: command.mode,
-        value: { judgement: correctMaterialRange(db, command.input) },
-        replayed: false,
-      };
-      break;
+    case 'range-correct': {
+      if (command.input.target.kind !== 'material-range') return;
+      try {
+        if (readMaterialJudgement(db, command.input.target, command.receipt.requestId)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Files',
+            check: 'material-prior-judgement',
+            stage: 'receipt',
+          });
+        }
+      } catch (error: unknown) {
+        if (error instanceof StorageOperationRefusalError) throw error;
+      }
+      return;
+    }
   }
-  const responseId =
-    command.mode === 'save'
-      ? (result.value as SaveWorkspaceMaterialRevisionResponse).revisionId
-      : command.mode === 'range-judgement' || command.mode === 'range-correct'
-        ? receipt.requestId
-        : (result.value as CreateWorkspaceMaterialResponse).materialId;
-  const { responseKind: _, ...originalReceipt } = receipt;
-  receiptWriters.recordControlCommandRequestRecordInDb(db, {
-    ...originalReceipt,
-    response: { kind: expectedKind, id: responseId },
+}
+
+function requireWorkspaceReadField(payload: unknown, field: string): string {
+  const value = (payload as Record<string, unknown> | null)?.[field];
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Files',
+      check: field,
+      stage: 'validate',
+    });
+  }
+  return value;
+}
+
+/** Files-owned off-Main Material storage operations registered on the shared storage worker. */
+export const materialStorageOperations = defineOwnerStorageOperations('Files', {
+  list: {
+    kind: 'read',
+    op: 'files.material.list',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceMaterialView[],
+    handler: (ctx, input: { readonly workspaceId: string }) => {
+      try {
+        return listWorkspaceMaterials({ workspaceId: input.workspaceId, tx: ctx.tx });
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  read: {
+    kind: 'read',
+    op: 'files.material.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      materialId: requireWorkspaceReadField(payload, 'materialId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceMaterialView,
+    handler: (ctx, input: { readonly workspaceId: string; readonly materialId: string }) => {
+      try {
+        return getWorkspaceMaterial(
+          { workspaceId: input.workspaceId, tx: ctx.tx },
+          input.materialId
+        );
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  revisions: {
+    kind: 'read',
+    op: 'files.material.revisions',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      materialId: requireWorkspaceReadField(payload, 'materialId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceMaterialRevisionSummary[],
+    handler: (ctx, input: { readonly workspaceId: string; readonly materialId: string }) => {
+      try {
+        return listWorkspaceMaterialRevisions(
+          { workspaceId: input.workspaceId, tx: ctx.tx },
+          input.materialId
+        );
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  revisionRead: {
+    kind: 'read',
+    op: 'files.material.revision-read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      materialId: requireWorkspaceReadField(payload, 'materialId'),
+      revisionId: requireWorkspaceReadField(payload, 'revisionId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceMaterialRevisionView,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly materialId: string;
+        readonly revisionId: string;
+      }
+    ) => {
+      try {
+        return getWorkspaceMaterialRevision(
+          { workspaceId: input.workspaceId, tx: ctx.tx },
+          input.materialId,
+          input.revisionId
+        );
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  sensitivity: {
+    kind: 'read',
+    op: 'files.material.sensitivity',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      materialId: requireWorkspaceReadField(payload, 'materialId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceMaterialView['sensitivity'],
+    handler: (ctx, input: { readonly workspaceId: string; readonly materialId: string }) => {
+      try {
+        return readWorkspaceMaterialSensitivity(
+          { workspaceId: input.workspaceId, tx: ctx.tx },
+          input.materialId
+        );
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  threadRead: {
+    kind: 'read',
+    op: 'files.material.thread-read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      threadId: requireWorkspaceReadField(payload, 'threadId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as ThreadMaterialView | null,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly caller: StorageCaller;
+      }
+    ) => {
+      try {
+        assertThreadExistsInTx(ctx.tx, input.workspaceId, input.threadId, input.caller);
+        return getThreadMaterial({ workspaceId: input.workspaceId, tx: ctx.tx }, input.threadId);
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
+  command: {
+    kind: 'write',
+    op: 'files.material.command',
+    families: ['workspace'],
+    validateInput: (payload: unknown): MaterialCommandStoragePayload => {
+      const workspaceId = requireWorkspaceReadField(payload, 'workspaceId');
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = ControlMaterialCommandInputSchema.safeParse(
+        (payload as { command?: unknown } | null)?.command
+      );
+      if (!parsed.success || parsed.data.mode === 'consume') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Files',
+          check: 'material-command',
+          stage: 'validate',
+        });
+      }
+      return { workspaceId, caller, command: parsed.data };
+    },
+    bindSubject: (payload: MaterialCommandStoragePayload) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx, payload: MaterialCommandStoragePayload) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown) => ControlMaterialCommandResultSchema.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: 'files.material.command',
+      keyFromInput: (payload: MaterialCommandStoragePayload) =>
+        describeMaterialCommandReceipt(payload.workspaceId, payload.command),
+      authorizeReplay: (ctx, payload: MaterialCommandStoragePayload) =>
+        authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+      projectReplay: (tx, payload: MaterialCommandStoragePayload, receipt) =>
+        projectMaterialReplay(
+          tx,
+          payload.workspaceId,
+          payload.command,
+          receipt.responseId,
+          payload.caller
+        ),
+      checkPriorEffectOnMiss: (tx, payload: MaterialCommandStoragePayload) =>
+        checkMaterialPriorEffectOnMiss(tx, payload.workspaceId, payload.command),
+    },
+    handler: (ctx, payload: MaterialCommandStoragePayload): ControlMaterialCommandResult => {
+      const db: MaterialWriteDb = { workspaceId: payload.workspaceId, tx: ctx.tx };
+      const { command } = payload;
+      try {
+        if ('threadId' in command.input) {
+          assertThreadExistsInTx(
+            ctx.tx,
+            payload.workspaceId,
+            command.input.threadId,
+            payload.caller
+          );
+        }
+        switch (command.mode) {
+          case 'create':
+            return {
+              mode: command.mode,
+              value: createWorkspaceMaterial(db, command.input),
+              replayed: false,
+            };
+          case 'save':
+            return {
+              mode: command.mode,
+              value: saveWorkspaceMaterialRevision(db, command.input),
+              replayed: false,
+            };
+          case 'bind':
+            return {
+              mode: command.mode,
+              value: bindThreadMaterial(db, command.input),
+              replayed: false,
+            };
+          case 'unbind':
+            return {
+              mode: command.mode,
+              value: unbindThreadMaterial(db, command.input),
+              replayed: false,
+            };
+          case 'exclude':
+            return {
+              mode: command.mode,
+              value: excludeThreadMaterial(db, command.input),
+              replayed: false,
+            };
+          case 'restore':
+            return {
+              mode: command.mode,
+              value: restoreThreadMaterial(db, command.input),
+              replayed: false,
+            };
+          case 'range-judgement':
+            return {
+              mode: command.mode,
+              value: { judgement: appendMaterialJudgement(db, command.input) },
+              replayed: false,
+            };
+          case 'range-correct':
+            return {
+              mode: command.mode,
+              value: { judgement: correctMaterialRange(db, command.input) },
+              replayed: false,
+            };
+        }
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'execute');
+      }
+    },
+  },
+  consume: {
+    kind: 'write',
+    op: 'files.material.consume',
+    families: ['workspace'],
+    validateInput: (payload: unknown): MaterialConsumeStoragePayload => {
+      const workspaceId = requireWorkspaceReadField(payload, 'workspaceId');
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = ControlMaterialCommandInputSchema.safeParse({
+        mode: 'consume',
+        input: (payload as { input?: unknown } | null)?.input,
+      });
+      if (!parsed.success || parsed.data.mode !== 'consume') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Files',
+          check: 'material-consume',
+          stage: 'validate',
+        });
+      }
+      return { workspaceId, caller, input: parsed.data.input };
+    },
+    bindSubject: (payload: MaterialConsumeStoragePayload) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx, payload: MaterialConsumeStoragePayload) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown) => ControlMaterialCommandResultSchema.parse(value),
+    receipt: { mode: 'none' },
+    handler: (ctx, payload: MaterialConsumeStoragePayload): ControlMaterialCommandResult => {
+      const db: MaterialWriteDb = { workspaceId: payload.workspaceId, tx: ctx.tx };
+      try {
+        assertThreadExistsInTx(ctx.tx, payload.workspaceId, payload.input.threadId, payload.caller);
+        return {
+          mode: 'consume',
+          value: {
+            outcome: consumeQueuedThreadMaterialRevision(
+              db,
+              payload.input.threadId,
+              payload.input.materialId,
+              payload.input.revisionId,
+              payload.input.bindingMutationRequestId
+            ),
+          },
+          replayed: false,
+        };
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'execute');
+      }
+    },
+  },
+});
+
+/** Lists Materials off-Main on the shared storage worker. */
+export async function listWorkspaceMaterialsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller
+): Promise<WorkspaceMaterialView[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(target, materialStorageOperations.ops.list, {
+    workspaceId,
+    caller,
   });
-  return result;
+}
+
+/** Reads one Material off-Main on the shared storage worker. */
+export async function getWorkspaceMaterialAsync(
+  dataRoot: string,
+  workspaceId: string,
+  materialId: string,
+  caller: StorageCaller
+): Promise<WorkspaceMaterialView> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(target, materialStorageOperations.ops.read, {
+    workspaceId,
+    materialId,
+    caller,
+  });
+}
+
+/** Lists immutable Material revisions off-Main on the shared storage worker. */
+export async function listWorkspaceMaterialRevisionsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  materialId: string,
+  caller: StorageCaller
+): Promise<WorkspaceMaterialRevisionSummary[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(
+    target,
+    materialStorageOperations.ops.revisions,
+    { workspaceId, materialId, caller }
+  );
+}
+
+/** Reads one exact Material revision off-Main on the shared storage worker. */
+export async function getWorkspaceMaterialRevisionAsync(
+  dataRoot: string,
+  workspaceId: string,
+  materialId: string,
+  revisionId: string,
+  caller: StorageCaller
+): Promise<WorkspaceMaterialRevisionView> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(
+    target,
+    materialStorageOperations.ops.revisionRead,
+    { workspaceId, materialId, revisionId, caller }
+  );
+}
+
+/** Reads Material sensitivity off-Main without loading revision bytes. */
+export async function readWorkspaceMaterialSensitivityAsync(
+  dataRoot: string,
+  workspaceId: string,
+  materialId: string,
+  caller: StorageCaller
+): Promise<WorkspaceMaterialView['sensitivity']> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(
+    target,
+    materialStorageOperations.ops.sensitivity,
+    { workspaceId, materialId, caller }
+  );
+}
+
+/** Reads a Thread's singular bound Material off-Main on the shared storage worker. */
+export async function getThreadMaterialAsync(
+  dataRoot: string,
+  workspaceId: string,
+  threadId: string,
+  caller: StorageCaller
+): Promise<ThreadMaterialView | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(
+    target,
+    materialStorageOperations.ops.threadRead,
+    { workspaceId, threadId, caller }
+  );
+}
+
+/** Executes one complete Material command and its durable receipt off-Main on the shared storage path. */
+export async function executeControlMaterialCommand<T extends ControlMaterialCommandInput>(
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  input: T,
+  caller: StorageCaller = CORE_CALLER
+): Promise<Extract<ControlMaterialCommandResult, { mode: T['mode'] }>> {
+  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
+  const client = getCoreStorageClient(db.dataRoot);
+  if (input.mode === 'consume') {
+    const outcome = await client.write(target, materialStorageOperations.ops.consume, {
+      workspaceId: db.workspaceId,
+      caller,
+      input: input.input,
+    });
+    return outcome.value as Extract<ControlMaterialCommandResult, { mode: T['mode'] }>;
+  }
+  const outcome = await client.write(target, materialStorageOperations.ops.command, {
+    workspaceId: db.workspaceId,
+    caller,
+    command: input,
+  });
+  const result = outcome.value;
+  if (result.mode !== input.mode) {
+    throw new OperationError(
+      'recovery_required',
+      'The Material acknowledgement has a different command mode.',
+      409
+    );
+  }
+  return {
+    ...result,
+    replayed: outcome.replayed || result.replayed,
+  } as Extract<ControlMaterialCommandResult, { mode: T['mode'] }>;
 }
 
 const MATERIAL_SELECT = `SELECT
@@ -991,45 +1271,49 @@ const BINDING_SELECT = `SELECT
 FROM thread_material_bindings`;
 
 /** Lists raw portable Material, revision, and binding owners in stable identity order. @param workspaceDb Workspace database. @returns Private export rows retaining request proof. */
-export function listExportableWorkspaceMaterialRows(workspaceDb: WorkspaceDb): {
+export function listExportableWorkspaceMaterialRows(workspaceDb: MaterialReadDb): {
   readonly materials: readonly MaterialRow[];
   readonly revisions: readonly ExportableRevisionRow[];
   readonly bindings: readonly BindingRow[];
 } {
   return {
-    materials: workspaceDb.sqlite
-      .prepare(`${MATERIAL_SELECT} WHERE workspace_id = ? ORDER BY material_id`)
-      .all(workspaceDb.workspaceId) as MaterialRow[],
-    revisions: (
-      workspaceDb.sqlite
-        .prepare(
-          `${REVISION_SELECT} WHERE workspace_id = ? ORDER BY material_id, created_at, revision_id`
-        )
-        .all(workspaceDb.workspaceId) as RevisionRow[]
+    materials: materialTxAll<MaterialRow>(
+      workspaceDb,
+      `${MATERIAL_SELECT} WHERE workspace_id = ? ORDER BY material_id`,
+      workspaceDb.workspaceId
+    ),
+    revisions: materialTxAll<RevisionRow>(
+      workspaceDb,
+      `${REVISION_SELECT} WHERE workspace_id = ? ORDER BY material_id, created_at, revision_id`,
+      workspaceDb.workspaceId
     ).map(({ judgementsJson, ...row }) => {
       const judgements: unknown = JSON.parse(judgementsJson);
       JudgementRecordReaderSchema.array().parse(judgements);
       return { ...row, judgements: judgements as WorkspaceMaterialRevisionView['judgements'] };
     }),
-    bindings: workspaceDb.sqlite
-      .prepare(`${BINDING_SELECT} WHERE workspace_id = ? ORDER BY thread_id, material_id`)
-      .all(workspaceDb.workspaceId) as BindingRow[],
+    bindings: materialTxAll<BindingRow>(
+      workspaceDb,
+      `${BINDING_SELECT} WHERE workspace_id = ? ORDER BY thread_id, material_id`,
+      workspaceDb.workspaceId
+    ),
   };
 }
 
 /** Reads canonical sensitivity after Workspace admission without loading revision bytes. @param workspaceDb Authorized Workspace database. @param materialId Exact Material owner. @returns Stored sensitivity. @throws The owner's stale failure when metadata is absent. */
 export function readWorkspaceMaterialSensitivity(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   materialId: string
 ): WorkspaceMaterialView['sensitivity'] {
   return requireMaterial(workspaceDb, materialId).sensitivity;
 }
 
 /** Lists Materials in stable order. @param workspaceDb Workspace database. @returns Closed views. @throws A recovery error for an invalid pointer. */
-export function listWorkspaceMaterials(workspaceDb: WorkspaceDb): WorkspaceMaterialView[] {
-  const rows = workspaceDb.sqlite
-    .prepare(`${MATERIAL_SELECT} WHERE workspace_id = ? ORDER BY created_at, material_id`)
-    .all(workspaceDb.workspaceId) as MaterialRow[];
+export function listWorkspaceMaterials(workspaceDb: MaterialReadDb): WorkspaceMaterialView[] {
+  const rows = materialTxAll<MaterialRow>(
+    workspaceDb,
+    `${MATERIAL_SELECT} WHERE workspace_id = ? ORDER BY created_at, material_id`,
+    workspaceDb.workspaceId
+  );
   rows.forEach((row) => {
     assertMaterialPointer(workspaceDb, row);
   });
@@ -1038,7 +1322,7 @@ export function listWorkspaceMaterials(workspaceDb: WorkspaceDb): WorkspaceMater
 
 /** Reads one Material. @param workspaceDb Workspace database. @param materialId Material id. @returns Closed view. @throws A stale or recovery error for absent or invalid authority. */
 export function getWorkspaceMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   materialId: string
 ): WorkspaceMaterialView {
   const row = requireMaterial(workspaceDb, materialId);
@@ -1048,22 +1332,23 @@ export function getWorkspaceMaterial(
 
 /** Lists immutable revisions in stable order. @param workspaceDb Workspace database. @param materialId Material id. @returns Closed summaries. @throws A stale or recovery error for absent or invalid authority. */
 export function listWorkspaceMaterialRevisions(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   materialId: string
 ): WorkspaceMaterialRevisionSummary[] {
   requireMaterial(workspaceDb, materialId);
-  const rows = workspaceDb.sqlite
-    .prepare(
-      `${REVISION_SELECT} WHERE workspace_id = ? AND material_id = ? ORDER BY created_at, revision_id`
-    )
-    .all(workspaceDb.workspaceId, materialId) as RevisionRow[];
+  const rows = materialTxAll<RevisionRow>(
+    workspaceDb,
+    `${REVISION_SELECT} WHERE workspace_id = ? AND material_id = ? ORDER BY created_at, revision_id`,
+    workspaceDb.workspaceId,
+    materialId
+  );
   rows.forEach(assertRevisionContent);
   return rows.map(toRevisionSummary);
 }
 
 /** Reads an exact revision. @param workspaceDb Workspace database. @param materialId Material id. @param revisionId Revision id. @returns Closed content view. @throws A stale or recovery error for absent or invalid authority. */
 export function getWorkspaceMaterialRevision(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   materialId: string,
   revisionId: string
 ): WorkspaceMaterialRevisionView {
@@ -1078,14 +1363,15 @@ export function getWorkspaceMaterialRevision(
 
 /** Reads a Thread's singular Material. @param workspaceDb Workspace database. @param threadId Thread id. @returns Closed projection or null. @throws A recovery error for invalid binding lineage. */
 export function getThreadMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   threadId: string
 ): ThreadMaterialView | null {
-  const binding = workspaceDb.sqlite
-    .prepare(
-      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-    )
-    .get(workspaceDb.workspaceId, threadId) as BindingRow | undefined;
+  const binding = materialTxGet<BindingRow>(
+    workspaceDb,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
+    workspaceDb.workspaceId,
+    threadId
+  );
   if (!binding) {
     return null;
   }
@@ -1124,14 +1410,15 @@ export function getThreadMaterial(
  * @throws A recovery error when the queued Material authority is missing or contradictory.
  */
 export function selectQueuedThreadMaterialRevision(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialReadDb,
   threadId: string
 ): QueuedThreadMaterialSelection | null {
-  const binding = workspaceDb.sqlite
-    .prepare(
-      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-    )
-    .get(workspaceDb.workspaceId, threadId) as BindingRow | undefined;
+  const binding = materialTxGet<BindingRow>(
+    workspaceDb,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
+    workspaceDb.workspaceId,
+    threadId
+  );
   if (!binding || binding.latestQueuedRevisionId === null) {
     return null;
   }
@@ -1180,20 +1467,26 @@ export function selectQueuedThreadMaterialRevision(
  * @throws A recovery error when the named binding is missing or contradicts the same proof.
  */
 export function consumeQueuedThreadMaterialRevision(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   threadId: string,
   materialId: string,
   revisionId: string,
   bindingMutationRequestId: string
 ): 'consumed' | 'superseded' {
-  return workspaceDb.sqlite.transaction(() => {
-    const consumed = workspaceDb.sqlite
-      .prepare(`UPDATE thread_material_bindings
+  return withMaterialWriteTx(workspaceDb, () => {
+    const consumed = materialTxRun(
+      workspaceDb,
+      `UPDATE thread_material_bindings
         SET latest_queued_revision_id = NULL
         WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
           AND binding_state = 'bound' AND inclusion_state = 'included'
-          AND latest_queued_revision_id = ? AND last_mutation_request_id = ?`)
-      .run(workspaceDb.workspaceId, threadId, materialId, revisionId, bindingMutationRequestId);
+          AND latest_queued_revision_id = ? AND last_mutation_request_id = ?`,
+      workspaceDb.workspaceId,
+      threadId,
+      materialId,
+      revisionId,
+      bindingMutationRequestId
+    );
     if (consumed.changes === 1) {
       return 'consumed';
     }
@@ -1212,12 +1505,12 @@ export function consumeQueuedThreadMaterialRevision(
       return 'consumed';
     }
     throw materialError('recovery_required', 'The verified Material binding is contradictory.');
-  })();
+  });
 }
 
 /** Creates a deterministic Material. @param workspaceDb Workspace database. @param input Accepted command. @returns Reserved identity. @throws A recovery error for an existing request owner. */
 export function createWorkspaceMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: CreateWorkspaceMaterialInput
 ): CreateWorkspaceMaterialResponse {
   const materialId = deriveEntityId('mat', [
@@ -1226,32 +1519,32 @@ export function createWorkspaceMaterial(
     workspaceDb.workspaceId,
     input.requestId,
   ]);
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     if (findMaterial(workspaceDb, materialId)) {
       throw materialError('recovery_required', 'The request-owned Material has no receipt.');
     }
-    workspaceDb.sqlite
-      .prepare(`INSERT INTO workspace_materials (
+    materialTxRun(
+      workspaceDb,
+      `INSERT INTO workspace_materials (
         workspace_id, material_id, title, kind, current_revision_id, sensitivity,
         last_mutation_request_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`)
-      .run(
-        workspaceDb.workspaceId,
-        materialId,
-        input.title,
-        input.kind,
-        input.sensitivity,
-        input.requestId,
-        input.acceptedAt,
-        input.acceptedAt
-      );
+      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      workspaceDb.workspaceId,
+      materialId,
+      input.title,
+      input.kind,
+      input.sensitivity,
+      input.requestId,
+      input.acceptedAt,
+      input.acceptedAt
+    );
     return { materialId };
-  })();
+  });
 }
 
 /** Saves an immutable revision and coalesces bound queues. @param workspaceDb Workspace database. @param input Accepted command and base. @returns Material and revision ids. @throws An S16 digest, stale, conflict, or recovery error. */
 export function saveWorkspaceMaterialRevision(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: SaveWorkspaceMaterialRevisionInput
 ): SaveWorkspaceMaterialRevisionResponse {
   const revisionId = deriveEntityId('mrev', [
@@ -1261,7 +1554,7 @@ export function saveWorkspaceMaterialRevision(
     input.materialId,
     input.requestId,
   ]);
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     if (findRevision(workspaceDb, input.materialId, revisionId)) {
       throw materialError('recovery_required', 'The request-owned revision has no receipt.');
     }
@@ -1280,70 +1573,71 @@ export function saveWorkspaceMaterialRevision(
       throw materialError('stale', 'The requested Material does not exist.');
     }
     assertMaterialPointer(workspaceDb, material);
-    const bindings = workspaceDb.sqlite
-      .prepare(
-        `${BINDING_SELECT} WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`
-      )
-      .all(workspaceDb.workspaceId, input.materialId) as BindingRow[];
+    const bindings = materialTxAll<BindingRow>(
+      workspaceDb,
+      `${BINDING_SELECT} WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
+      workspaceDb.workspaceId,
+      input.materialId
+    );
     bindings.forEach((binding) => {
       assertBindingQueue(workspaceDb, binding, material);
     });
     if (material.currentRevisionId !== input.expectedRevisionId) {
       throw materialError('conflict', 'The Material current revision does not match the request.');
     }
-    workspaceDb.sqlite
-      .prepare(`INSERT INTO workspace_material_revisions (
+    materialTxRun(
+      workspaceDb,
+      `INSERT INTO workspace_material_revisions (
         workspace_id, material_id, revision_id, parent_revision_id, media_type,
         content_digest, content, author_id, created_by_request_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(
-        workspaceDb.workspaceId,
-        input.materialId,
-        revisionId,
-        input.expectedRevisionId,
-        material.kind === 'markdown' ? 'text/markdown' : 'text/plain',
-        input.contentDigest,
-        input.content,
-        responsibleUserIdForActor(input.actor),
-        input.requestId,
-        input.acceptedAt
-      );
-    const pointer = workspaceDb.sqlite
-      .prepare(`UPDATE workspace_materials
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      workspaceDb.workspaceId,
+      input.materialId,
+      revisionId,
+      input.expectedRevisionId,
+      material.kind === 'markdown' ? 'text/markdown' : 'text/plain',
+      input.contentDigest,
+      input.content,
+      responsibleUserIdForActor(input.actor),
+      input.requestId,
+      input.acceptedAt
+    );
+    const pointer = materialTxRun(
+      workspaceDb,
+      `UPDATE workspace_materials
         SET current_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND material_id = ? AND current_revision_id IS ?`)
-      .run(
-        revisionId,
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.materialId,
-        input.expectedRevisionId
-      );
+        WHERE workspace_id = ? AND material_id = ? AND current_revision_id IS ?`,
+      revisionId,
+      input.requestId,
+      input.acceptedAt,
+      workspaceDb.workspaceId,
+      input.materialId,
+      input.expectedRevisionId
+    );
     if (pointer.changes !== 1) {
       throw materialError('conflict', 'The Material current revision changed concurrently.');
     }
-    workspaceDb.sqlite
-      .prepare(`UPDATE thread_material_bindings
+    materialTxRun(
+      workspaceDb,
+      `UPDATE thread_material_bindings
         SET latest_queued_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`)
-      .run(
-        revisionId,
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.materialId
-      );
+        WHERE workspace_id = ? AND material_id = ? AND binding_state = 'bound'`,
+      revisionId,
+      input.requestId,
+      input.acceptedAt,
+      workspaceDb.workspaceId,
+      input.materialId
+    );
     return { materialId: input.materialId, revisionId };
-  })();
+  });
 }
 
 /** Binds a Material under an exact precondition. @param workspaceDb Workspace database. @param input Accepted command. @returns Bound outcome. @throws A stale, conflict, or recovery error. */
 export function bindThreadMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: BindThreadMaterialInput
 ): BindThreadMaterialResponse {
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     const material = requireMaterial(workspaceDb, input.materialId);
     assertMaterialPointer(workspaceDb, material);
     const existing = findBinding(workspaceDb, input.threadId, input.materialId);
@@ -1351,54 +1645,55 @@ export function bindThreadMaterial(
     if (existing?.bindingState === 'bound') {
       throw materialError('conflict', 'The Material binding state does not match the request.');
     }
-    const bound = workspaceDb.sqlite
-      .prepare(
-        `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-      )
-      .get(workspaceDb.workspaceId, input.threadId);
+    const bound = materialTxGet<BindingRow>(
+      workspaceDb,
+      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
+      workspaceDb.workspaceId,
+      input.threadId
+    );
     if (bound) {
       throw materialError('conflict', 'The Thread already has a bound Material.');
     }
     if (existing) {
-      workspaceDb.sqlite
-        .prepare(`UPDATE thread_material_bindings SET
+      materialTxRun(
+        workspaceDb,
+        `UPDATE thread_material_bindings SET
           binding_state = 'bound', latest_queued_revision_id = ?, inclusion_state = 'included',
           last_mutation_request_id = ?, updated_at = ?
-          WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'unbound'`)
-        .run(
-          material.currentRevisionId,
-          input.requestId,
-          input.acceptedAt,
-          workspaceDb.workspaceId,
-          input.threadId,
-          input.materialId
-        );
+          WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'unbound'`,
+        material.currentRevisionId,
+        input.requestId,
+        input.acceptedAt,
+        workspaceDb.workspaceId,
+        input.threadId,
+        input.materialId
+      );
     } else {
-      workspaceDb.sqlite
-        .prepare(`INSERT INTO thread_material_bindings (
+      materialTxRun(
+        workspaceDb,
+        `INSERT INTO thread_material_bindings (
           workspace_id, thread_id, material_id, binding_state, latest_queued_revision_id,
           inclusion_state, last_mutation_request_id, created_at, updated_at
-        ) VALUES (?, ?, ?, 'bound', ?, 'included', ?, ?, ?)`)
-        .run(
-          workspaceDb.workspaceId,
-          input.threadId,
-          input.materialId,
-          material.currentRevisionId,
-          input.requestId,
-          input.acceptedAt,
-          input.acceptedAt
-        );
+        ) VALUES (?, ?, ?, 'bound', ?, 'included', ?, ?, ?)`,
+        workspaceDb.workspaceId,
+        input.threadId,
+        input.materialId,
+        material.currentRevisionId,
+        input.requestId,
+        input.acceptedAt,
+        input.acceptedAt
+      );
     }
     return { materialId: input.materialId, threadId: input.threadId, outcome: 'bound' as const };
-  })();
+  });
 }
 
 /** Unbinds a Material while retaining history. @param workspaceDb Workspace database. @param input Accepted command. @returns Unbound outcome. @throws A stale, conflict, or recovery error. */
 export function unbindThreadMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: UnbindThreadMaterialInput
 ): UnbindThreadMaterialResponse {
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     const material = requireMaterial(workspaceDb, input.materialId);
     assertMaterialPointer(workspaceDb, material);
     const binding = findBinding(workspaceDb, input.threadId, input.materialId);
@@ -1409,28 +1704,28 @@ export function unbindThreadMaterial(
     if (!binding || binding.bindingState !== input.expectedBindingState) {
       throw materialError('conflict', 'The Material binding state does not match the request.');
     }
-    workspaceDb.sqlite
-      .prepare(`UPDATE thread_material_bindings SET
+    materialTxRun(
+      workspaceDb,
+      `UPDATE thread_material_bindings SET
         binding_state = 'unbound', latest_queued_revision_id = NULL, inclusion_state = 'included',
         last_mutation_request_id = ?, updated_at = ?
-        WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'bound'`)
-      .run(
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.threadId,
-        input.materialId
-      );
+        WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'bound'`,
+      input.requestId,
+      input.acceptedAt,
+      workspaceDb.workspaceId,
+      input.threadId,
+      input.materialId
+    );
     return { materialId: input.materialId, threadId: input.threadId, outcome: 'unbound' as const };
-  })();
+  });
 }
 
 /** Excludes an exact queued revision. @param workspaceDb Workspace database. @param input Accepted command. @returns Excluded outcome. @throws A stale, conflict, or recovery error. */
 export function excludeThreadMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: ExcludeThreadMaterialInput
 ): ExcludeThreadMaterialResponse {
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     const material = requireMaterial(workspaceDb, input.materialId);
     assertMaterialPointer(workspaceDb, material);
     const binding = findBinding(workspaceDb, input.threadId, input.materialId);
@@ -1446,30 +1741,30 @@ export function excludeThreadMaterial(
     ) {
       throw materialError('conflict', 'The queued Material binding does not match the request.');
     }
-    workspaceDb.sqlite
-      .prepare(`UPDATE thread_material_bindings SET
+    materialTxRun(
+      workspaceDb,
+      `UPDATE thread_material_bindings SET
         inclusion_state = 'excluded', last_mutation_request_id = ?, updated_at = ?
         WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
           AND binding_state = 'bound' AND inclusion_state = 'included'
-          AND latest_queued_revision_id = ?`)
-      .run(
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.threadId,
-        input.materialId,
-        input.expectedQueuedRevisionId
-      );
+          AND latest_queued_revision_id = ?`,
+      input.requestId,
+      input.acceptedAt,
+      workspaceDb.workspaceId,
+      input.threadId,
+      input.materialId,
+      input.expectedQueuedRevisionId
+    );
     return { materialId: input.materialId, threadId: input.threadId, outcome: 'excluded' as const };
-  })();
+  });
 }
 
 /** Restores an excluded queue. @param workspaceDb Workspace database. @param input Accepted command. @returns Included outcome. @throws A stale, conflict, or recovery error. */
 export function restoreThreadMaterial(
-  workspaceDb: WorkspaceDb,
+  workspaceDb: MaterialWriteDb,
   input: RestoreThreadMaterialInput
 ): RestoreThreadMaterialResponse {
-  return workspaceDb.sqlite.transaction(() => {
+  return withMaterialWriteTx(workspaceDb, () => {
     const material = requireMaterial(workspaceDb, input.materialId);
     assertMaterialPointer(workspaceDb, material);
     const binding = findBinding(workspaceDb, input.threadId, input.materialId);
@@ -1484,31 +1779,34 @@ export function restoreThreadMaterial(
     ) {
       throw materialError('conflict', 'The Material inclusion state does not match the request.');
     }
-    workspaceDb.sqlite
-      .prepare(`UPDATE thread_material_bindings SET
+    materialTxRun(
+      workspaceDb,
+      `UPDATE thread_material_bindings SET
         inclusion_state = 'included', last_mutation_request_id = ?, updated_at = ?
         WHERE workspace_id = ? AND thread_id = ? AND material_id = ?
-          AND binding_state = 'bound' AND inclusion_state = 'excluded'`)
-      .run(
-        input.requestId,
-        input.acceptedAt,
-        workspaceDb.workspaceId,
-        input.threadId,
-        input.materialId
-      );
+          AND binding_state = 'bound' AND inclusion_state = 'excluded'`,
+      input.requestId,
+      input.acceptedAt,
+      workspaceDb.workspaceId,
+      input.threadId,
+      input.materialId
+    );
     return { materialId: input.materialId, threadId: input.threadId, outcome: 'included' as const };
-  })();
+  });
 }
 
 /** Finds one Material row. @param db Workspace database. @param id Material id. @returns Row or undefined. */
-function findMaterial(db: WorkspaceDb, id: string): MaterialRow | undefined {
-  return db.sqlite
-    .prepare(`${MATERIAL_SELECT} WHERE workspace_id = ? AND material_id = ?`)
-    .get(db.workspaceId, id) as MaterialRow | undefined;
+function findMaterial(db: MaterialReadDb, id: string): MaterialRow | undefined {
+  return materialTxGet<MaterialRow>(
+    db,
+    `${MATERIAL_SELECT} WHERE workspace_id = ? AND material_id = ?`,
+    db.workspaceId,
+    id
+  );
 }
 
 /** Requires one Material row. @param db Workspace database. @param id Material id. @returns Row. @throws A stale error when absent. */
-function requireMaterial(db: WorkspaceDb, id: string): MaterialRow {
+function requireMaterial(db: MaterialReadDb, id: string): MaterialRow {
   const row = findMaterial(db, id);
   if (!row) {
     throw materialError('stale', 'The requested Material does not exist.');
@@ -1518,24 +1816,32 @@ function requireMaterial(db: WorkspaceDb, id: string): MaterialRow {
 
 /** Finds one revision row. @param db Workspace database. @param materialId Material id. @param revisionId Revision id. @returns Row or undefined. */
 function findRevision(
-  db: WorkspaceDb,
+  db: MaterialReadDb,
   materialId: string,
   revisionId: string
 ): RevisionRow | undefined {
-  return db.sqlite
-    .prepare(`${REVISION_SELECT} WHERE workspace_id = ? AND material_id = ? AND revision_id = ?`)
-    .get(db.workspaceId, materialId, revisionId) as RevisionRow | undefined;
+  return materialTxGet<RevisionRow>(
+    db,
+    `${REVISION_SELECT} WHERE workspace_id = ? AND material_id = ? AND revision_id = ?`,
+    db.workspaceId,
+    materialId,
+    revisionId
+  );
 }
 
 /** Finds one binding row. @param db Workspace database. @param threadId Thread id. @param materialId Material id. @returns Row or undefined. */
 function findBinding(
-  db: WorkspaceDb,
+  db: MaterialReadDb,
   threadId: string,
   materialId: string
 ): BindingRow | undefined {
-  return db.sqlite
-    .prepare(`${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND material_id = ?`)
-    .get(db.workspaceId, threadId, materialId) as BindingRow | undefined;
+  return materialTxGet<BindingRow>(
+    db,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND material_id = ?`,
+    db.workspaceId,
+    threadId,
+    materialId
+  );
 }
 
 /** Rejects request-owned binding state without a receipt. @param row Existing binding. @param requestId Request id. @throws A recovery error for matching proof. */
@@ -1546,7 +1852,7 @@ function assertFreshBinding(row: BindingRow | undefined, requestId: string): voi
 }
 
 /** Verifies a Material pointer. @param db Workspace database. @param row Material row. @throws A recovery error for invalid authority. */
-function assertMaterialPointer(db: WorkspaceDb, row: MaterialRow): void {
+function assertMaterialPointer(db: MaterialReadDb, row: MaterialRow): void {
   if (!row.currentRevisionId) {
     return;
   }
@@ -1559,7 +1865,7 @@ function assertMaterialPointer(db: WorkspaceDb, row: MaterialRow): void {
 
 /** Verifies a queued revision. @param db Workspace database. @param row Binding row. @param material Owning Material. @returns Verified revision or undefined for an empty queue. @throws A recovery error for invalid authority. */
 function assertBindingQueue(
-  db: WorkspaceDb,
+  db: MaterialReadDb,
   row: BindingRow,
   material: MaterialRow
 ): RevisionRow | undefined {

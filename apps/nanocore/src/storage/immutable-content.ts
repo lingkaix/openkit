@@ -11,15 +11,15 @@ import {
   type StorageContent,
 } from '@openkit/storage';
 
-import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
-import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
-  type ControlProductContentMount,
-  type ControlProductEntry,
-  ControlProductEntrySchema,
-  type ControlProductOwner,
-  inlineControlContentBytes,
-} from './control-store-product-records.js';
+  CONTENT_BODY_LIMITS,
+  type ContentBody,
+  ContentBodySchema,
+  type ContentMount,
+  type ContentOwner,
+  readInlineContentBody,
+} from './content-body.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   copyImmutableStage,
   type ImmutableContentHandoff,
@@ -38,7 +38,8 @@ export const PENDING_PLAN_TEMPORARY_NAME =
 
 /** Identifies the private directory the request can release even before decoding its plan. */
 export function pendingPlanStagePath(root: string, temporary: string): string {
-  if (!PENDING_PLAN_TEMPORARY_NAME.test(temporary)) throw new ControlProductPreconditionError();
+  if (!PENDING_PLAN_TEMPORARY_NAME.test(temporary))
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
   return join(root, `${temporary}.pending`);
 }
 
@@ -51,8 +52,8 @@ export function isPendingPlanStageName(name: string): boolean {
 
 /** Publishes one bounded retained product body through the existing Storage stage owner. */
 async function withStagedProductJson<T>(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   stagingRoot: string,
   bytes: Buffer,
   consume: (input: ImmutableContentHandoff) => Promise<T>
@@ -62,7 +63,7 @@ async function withStagedProductJson<T>(
       'Canonical product publication requires the admitted native work-byte binding.'
     );
   const digest = createHash('sha256').update(bytes).digest('hex');
-  if (bytes.length > CONTROL_PRODUCT_LIMITS.immutableBodyBytes)
+  if (bytes.length > CONTENT_BODY_LIMITS.fileBytes)
     throw new Error('Control product body exceeds its byte limit.');
   const storage = new LocalStorage({
     mounts: [
@@ -117,8 +118,8 @@ async function withStagedProductJson<T>(
 
 /** Publishes bytes for private bootstrap SQL under its existing phase exclusion. */
 export async function publishImmutableProductJson(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   stagingRoot: string,
   value: unknown
 ): Promise<StorageContent> {
@@ -154,26 +155,32 @@ export async function publishImmutableProductJson(
 
 /** Hands verified private bytes to the native publisher; neither a final name nor durability is published on Main. */
 export async function prepareImmutableProductJson(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   stagingRoot: string,
   value: unknown
 ): Promise<{ content: StorageContent; publication: { temporary: string } }> {
   return prepareProductFile(mount, owner, stagingRoot, Buffer.from(JSON.stringify(value)));
 }
 
+/** Prepared retained work-body descriptor (inline or staged immutable file). */
+export interface PreparedRetainedProductBody {
+  readonly content: ContentBody;
+  readonly publication?: { readonly temporary: string } | undefined;
+}
+
 /** Selects the accepted retained work-body representation once, before native verification and FULL ACK. */
 export async function prepareRetainedProductJson(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   stagingRoot: string,
   value: unknown,
   privateRoot?: string,
   ownBody?: (path: string) => void
-): Promise<Pick<ControlProductEntry, 'content' | 'publication'>> {
+): Promise<PreparedRetainedProductBody> {
   const body = JSON.stringify(value);
   const bytes = Buffer.from(body, 'utf8');
-  if (bytes.length > CONTROL_PRODUCT_LIMITS.inlineBytes)
+  if (bytes.length > CONTENT_BODY_LIMITS.inlineBytes)
     return prepareProductFile(mount, owner, stagingRoot, bytes, privateRoot, ownBody);
   if (mount.knowledgeBaseId !== null || mount.mount !== 'backend-evidence')
     throw new Error(
@@ -184,10 +191,10 @@ export async function prepareRetainedProductJson(
 
 /** The inline descriptor of one retained JSON body within the inline bound. */
 function inlineProductJsonContent(
-  owner: ControlProductOwner,
+  owner: ContentOwner,
   body: string,
   bytes: Buffer
-): Pick<ControlProductEntry, 'content'> {
+): PreparedRetainedProductBody {
   return {
     content: {
       reference: {
@@ -210,19 +217,19 @@ function inlineProductJsonContent(
  * temporary publication name of the same length as the one the preparation draws.
  */
 export function plannedRetainedProductJson(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   value: unknown
-): Pick<ControlProductEntry, 'content' | 'publication'> {
+): PreparedRetainedProductBody {
   const body = JSON.stringify(value);
   const bytes = Buffer.from(body, 'utf8');
   if (mount.knowledgeBaseId !== null || mount.mount !== 'backend-evidence')
     throw new Error(
       'Canonical product publication requires the admitted native work-byte binding.'
     );
-  if (bytes.length <= CONTROL_PRODUCT_LIMITS.inlineBytes)
+  if (bytes.length <= CONTENT_BODY_LIMITS.inlineBytes)
     return inlineProductJsonContent(owner, body, bytes);
-  if (bytes.length > CONTROL_PRODUCT_LIMITS.immutableBodyBytes)
+  if (bytes.length > CONTENT_BODY_LIMITS.fileBytes)
     throw new Error('Control product body exceeds its byte limit.');
   const hex = createHash('sha256').update(bytes).digest('hex');
   return {
@@ -243,8 +250,8 @@ export function plannedRetainedProductJson(
 
 /** Keeps the existing file publication for large bodies and explicit immutable-file owners. */
 export async function prepareProductFile(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   stagingRoot: string,
   bytes: Buffer,
   privateRoot = mount.root,
@@ -291,18 +298,13 @@ export async function prepareProductFile(
 
 /** Reads verified exact inline or immutable-file bytes under the owning scope, never a file-record fallback. */
 export function readImmutableProductJson(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
-  content: ControlProductEntry['content']
+  mount: ContentMount,
+  owner: ContentOwner,
+  content: ContentBody
 ): unknown {
-  content = ControlProductEntrySchema.shape.content.parse(content);
-  const inline = inlineControlContentBytes(owner, content);
-  if (inline) return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(inline));
-  const bytes = readImmutableContentBytes(
-    mount,
-    owner,
-    content,
-    CONTROL_PRODUCT_LIMITS.immutableBodyBytes
-  );
+  const parsed = ContentBodySchema.parse(content);
+  const inline = readInlineContentBody(owner, parsed);
+  if (inline !== undefined) return JSON.parse(inline);
+  const bytes = readImmutableContentBytes(mount, owner, parsed, CONTENT_BODY_LIMITS.fileBytes);
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }

@@ -8,10 +8,13 @@ import {
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { OperationError } from './operation-error.js';
-import type { WorkspaceDb } from './storage/db.js';
 import {
   assertWorkspaceMaterialRange,
   getWorkspaceMaterialRevision,
+  type MaterialReadDb,
+  type MaterialWriteDb,
+  materialTxGet,
+  materialTxRun,
   saveWorkspaceMaterialRevision,
 } from './workspace-materials.js';
 
@@ -23,14 +26,14 @@ export type MaterialRangeCorrectionInput = CorrectMaterialRangeRequest & {
 };
 
 /** Reads the target owner's raw annotation history while preserving unknown descriptive content for append. */
-function retainedHistory(db: WorkspaceDb, target: RangeTarget): unknown[] {
-  const row = db.sqlite
-    .prepare(
-      'SELECT judgements FROM workspace_material_revisions WHERE workspace_id = ? AND material_id = ? AND revision_id = ?'
-    )
-    .get(db.workspaceId, target.materialId, target.revisionId) as
-    | { judgements: string }
-    | undefined;
+function retainedHistory(db: MaterialReadDb, target: RangeTarget): unknown[] {
+  const row = materialTxGet<{ judgements: string }>(
+    db,
+    'SELECT judgements FROM workspace_material_revisions WHERE workspace_id = ? AND material_id = ? AND revision_id = ?',
+    db.workspaceId,
+    target.materialId,
+    target.revisionId
+  );
   if (!row) throw new OperationError('stale', 'The exact Material revision is unavailable.', 409);
   const raw: unknown = JSON.parse(row.judgements);
   const parsed = JudgementRecordReaderSchema.array().safeParse(raw);
@@ -55,7 +58,7 @@ function retainedHistory(db: WorkspaceDb, target: RangeTarget): unknown[] {
 
 /** Finds an accepted exact-range judgement for ordinary command replay after current Workspace admission. */
 export function readMaterialJudgement(
-  db: WorkspaceDb,
+  db: MaterialReadDb,
   target: RangeTarget,
   requestId: string
 ): JudgementRecord | null {
@@ -85,8 +88,11 @@ export function readMaterialJudgement(
 }
 
 /** Appends immutable range feedback on the supplied native command handle; tests may exercise this synchronous deciding body in their own transaction. */
-export function appendMaterialJudgement(db: WorkspaceDb, record: JudgementRecord): JudgementRecord {
-  if (!db.sqlite.inTransaction)
+export function appendMaterialJudgement(
+  db: MaterialWriteDb,
+  record: JudgementRecord
+): JudgementRecord {
+  if (!('tx' in db) && !db.sqlite.inTransaction)
     throw new Error('Material judgement requires the existing Workspace transaction.');
   const judgement = JudgementRecordSchema.parse(record);
   if (
@@ -111,25 +117,23 @@ export function appendMaterialJudgement(db: WorkspaceDb, record: JudgementRecord
       'The request-owned judgement exists without its command receipt.',
       409
     );
-  db.sqlite
-    .prepare(
-      'UPDATE workspace_material_revisions SET judgements = ? WHERE workspace_id = ? AND material_id = ? AND revision_id = ?'
-    )
-    .run(
-      JSON.stringify([...raw, judgement]),
-      db.workspaceId,
-      judgement.target.materialId,
-      judgement.target.revisionId
-    );
+  materialTxRun(
+    db,
+    'UPDATE workspace_material_revisions SET judgements = ? WHERE workspace_id = ? AND material_id = ? AND revision_id = ?',
+    JSON.stringify([...raw, judgement]),
+    db.workspaceId,
+    judgement.target.materialId,
+    judgement.target.revisionId
+  );
   return judgement;
 }
 
 /** Applies or rejects one exact range through the existing Material save owner on the same native transaction, without rebasing. */
 export function correctMaterialRange(
-  db: WorkspaceDb,
+  db: MaterialWriteDb,
   input: MaterialRangeCorrectionInput
 ): JudgementRecord {
-  if (!db.sqlite.inTransaction)
+  if (!('tx' in db) && !db.sqlite.inTransaction)
     throw new Error('Material correction requires the existing Workspace transaction.');
   if (input.workspaceId !== db.workspaceId)
     throw new OperationError('not_found', 'Material Workspace not found.', 404);
