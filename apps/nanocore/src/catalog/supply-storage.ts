@@ -807,14 +807,39 @@ type PluginImportPayload = SupplyWritePayload<z.output<typeof SupplyPluginImport
 };
 
 const SUPPLY_AUDIT_INPUT_MARKER = / \[input=([0-9a-f]{64})\]$/;
+const SUPPLY_AUDIT_BINDING_REVISION_MARKER = / \[binding-rev=(\d+)\]/;
 
 function withSupplyInputMarker(summary: string, inputHash: string): string {
   return `${summary} [input=${inputHash}]`;
 }
 
+function withSupplyBindingRevisionMarker(summary: string, bindingRevision: number): string {
+  return `${summary} [binding-rev=${bindingRevision}]`;
+}
+
 function parseSupplyAuditInputHash(summary: string): string | null {
   const match = SUPPLY_AUDIT_INPUT_MARKER.exec(summary);
   return match?.[1] ?? null;
+}
+
+function parseSupplyAuditBindingRevision(summary: string): number | null {
+  const match = SUPPLY_AUDIT_BINDING_REVISION_MARKER.exec(summary);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function connectorAuditSummary(
+  published: ResourceCatalogDocument,
+  entryId: string,
+  expectedInputHash: string
+): string {
+  const bindingRevision =
+    published.connectors?.entries.find((item) => item.id === entryId)?.binding?.revision ?? 0;
+  return withSupplyInputMarker(
+    withSupplyBindingRevisionMarker('Connector command completed.', bindingRevision),
+    expectedInputHash
+  );
 }
 
 function requireDataRoot(ctx: StorageReadContext | StorageWriteContext): string {
@@ -2055,6 +2080,222 @@ function verifyMcpBindingReplay(
   return true;
 }
 
+interface LaterConnectorAuditRow {
+  readonly action:
+    | 'administration.connector-select'
+    | 'administration.connector-disable'
+    | 'administration.connector-remove';
+  readonly resource: string;
+  readonly revision: number;
+  readonly bindingRevision: number | null;
+}
+
+function listLaterConnectorMutationAudits(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  entryId: string,
+  afterRevision: number
+): LaterConnectorAuditRow[] {
+  const rows =
+    workspaceId === null
+      ? tx.all<{
+          readonly action: string;
+          readonly resource: string | null;
+          readonly revision: number | null;
+          readonly summary: string;
+        }>(
+          `SELECT action, resource, resource_revision AS revision, summary
+           FROM audit_events
+           WHERE workspace_id IS NULL
+             AND outcome = 'succeeded'
+             AND resource_revision > ?
+             AND action IN (
+               'administration.connector-select',
+               'administration.connector-disable',
+               'administration.connector-remove'
+             )
+           ORDER BY resource_revision ASC, audit_event_id ASC`,
+          afterRevision
+        )
+      : tx.all<{
+          readonly action: string;
+          readonly resource: string | null;
+          readonly revision: number | null;
+          readonly summary: string;
+        }>(
+          `SELECT action, resource, resource_revision AS revision, summary
+           FROM audit_events
+           WHERE workspace_id = ?
+             AND outcome = 'succeeded'
+             AND resource_revision > ?
+             AND action IN (
+               'administration.connector-select',
+               'administration.connector-disable',
+               'administration.connector-remove'
+             )
+           ORDER BY resource_revision ASC, audit_event_id ASC`,
+          workspaceId,
+          afterRevision
+        );
+  const exactResource = `catalog_connector:${entryId}`;
+  const versionPrefix = `${exactResource}@`;
+  const matched: LaterConnectorAuditRow[] = [];
+  for (const row of rows) {
+    if (
+      typeof row.revision !== 'number' ||
+      !row.resource ||
+      (row.resource !== exactResource && !row.resource.startsWith(versionPrefix))
+    ) {
+      continue;
+    }
+    matched.push({
+      action: row.action as LaterConnectorAuditRow['action'],
+      resource: row.resource,
+      revision: row.revision,
+      bindingRevision: parseSupplyAuditBindingRevision(row.summary),
+    });
+  }
+  return matched;
+}
+
+function verifyLaterConnectorAuditsConsistent(
+  catalog: ResourceCatalogDocument,
+  entry: NonNullable<ResourceCatalogDocument['connectors']>['entries'][number],
+  laterAudits: readonly LaterConnectorAuditRow[],
+  initialState: { readonly active: boolean; readonly minimumBindingRevision: number }
+): boolean {
+  const latest = laterAudits.at(-1);
+  if (!latest || catalog.revision < latest.revision) {
+    return false;
+  }
+  let active = initialState.active;
+  let requiredBindingRevision = initialState.minimumBindingRevision;
+  for (const audit of laterAudits) {
+    if (
+      audit.action === 'administration.connector-disable' ||
+      audit.action === 'administration.connector-remove'
+    ) {
+      if (active) {
+        requiredBindingRevision += 1;
+      }
+      active = false;
+    } else if (audit.action === 'administration.connector-select') {
+      if (!active) {
+        requiredBindingRevision += 1;
+      }
+      active = true;
+    }
+    if (audit.bindingRevision !== null) {
+      if (audit.bindingRevision < requiredBindingRevision) {
+        return false;
+      }
+      requiredBindingRevision = audit.bindingRevision;
+    }
+  }
+  if ((entry.binding?.revision ?? 0) < requiredBindingRevision) {
+    return false;
+  }
+  if (latest.action === 'administration.connector-remove') {
+    return entry.removed === true;
+  }
+  if (latest.action === 'administration.connector-disable') {
+    return !entry.removed && entry.binding?.enabled !== true;
+  }
+  return (
+    !entry.removed &&
+    entry.binding?.enabled === true &&
+    latest.resource === `catalog_connector:${entry.id}@${entry.currentDigest}`
+  );
+}
+
+function verifyConnectorSelectReplay(
+  tx: StorageReadTx,
+  catalog: ResourceCatalogDocument,
+  input: {
+    readonly workspaceId: string | null;
+    readonly entryId: string;
+    readonly versionDigest: string;
+    readonly connection: z.output<typeof ConnectorConnectionSchema>;
+    readonly recordedRevision: number;
+    readonly recordedBindingRevision: number | null;
+  }
+): boolean {
+  const entry = catalog.connectors?.entries.find((item) => item.id === input.entryId);
+  const hasVersion =
+    catalog.connectors?.versions.some(
+      (item) => item.entryId === input.entryId && item.digest === input.versionDigest
+    ) ?? false;
+  const minBindingRevision = Math.max(1, input.recordedBindingRevision ?? 1);
+  if (!entry || !hasVersion || !entry.binding || entry.binding.revision < minBindingRevision) {
+    return false;
+  }
+  const expectedConnection = ConnectorConnectionSchema.parse(input.connection);
+  const matchesSelectedState =
+    !entry.removed &&
+    entry.currentDigest === input.versionDigest &&
+    entry.binding.enabled === true &&
+    (input.recordedBindingRevision === null ||
+      entry.binding.revision === input.recordedBindingRevision) &&
+    sha256CanonicalJson(entry.binding.connection) === sha256CanonicalJson(expectedConnection);
+
+  const laterAudits = listLaterConnectorMutationAudits(
+    tx,
+    input.workspaceId,
+    input.entryId,
+    input.recordedRevision
+  );
+  if (catalog.revision === input.recordedRevision) {
+    return laterAudits.length === 0 && matchesSelectedState;
+  }
+  if (laterAudits.length === 0) {
+    return matchesSelectedState;
+  }
+  return verifyLaterConnectorAuditsConsistent(catalog, entry, laterAudits, {
+    active: true,
+    minimumBindingRevision: minBindingRevision,
+  });
+}
+
+function verifyConnectorDisableReplay(
+  tx: StorageReadTx,
+  catalog: ResourceCatalogDocument,
+  input: {
+    readonly workspaceId: string | null;
+    readonly entryId: string;
+    readonly recordedRevision: number;
+    readonly recordedBindingRevision: number | null;
+  }
+): boolean {
+  const entry = catalog.connectors?.entries.find((item) => item.id === input.entryId);
+  if (!entry) return false;
+  const minBindingRevision = input.recordedBindingRevision ?? 0;
+  if ((entry.binding?.revision ?? 0) < minBindingRevision) {
+    return false;
+  }
+  const matchesDisabledState =
+    !entry.removed &&
+    entry.binding?.enabled !== true &&
+    (input.recordedBindingRevision === null ||
+      (entry.binding?.revision ?? 0) === input.recordedBindingRevision);
+
+  const laterAudits = listLaterConnectorMutationAudits(
+    tx,
+    input.workspaceId,
+    input.entryId,
+    input.recordedRevision
+  );
+  if (catalog.revision === input.recordedRevision) {
+    return laterAudits.length === 0 && matchesDisabledState;
+  }
+  if (laterAudits.length === 0) {
+    return matchesDisabledState;
+  }
+  return verifyLaterConnectorAuditsConsistent(catalog, entry, laterAudits, {
+    active: false,
+    minimumBindingRevision: minBindingRevision,
+  });
+}
+
 function projectSupplyRevisionAudit(
   tx: StorageReadTx,
   input: {
@@ -2066,7 +2307,11 @@ function projectSupplyRevisionAudit(
     readonly expectedRevision: number;
     readonly expectedResource: string;
     readonly check: string;
-    readonly verifyCatalog: (catalog: ResourceCatalogDocument, recordedRevision: number) => boolean;
+    readonly verifyCatalog: (
+      catalog: ResourceCatalogDocument,
+      recordedRevision: number,
+      audit: SupplyAuditRow
+    ) => boolean;
   }
 ): { readonly revision: number } {
   const workspaceId = input.owner.kind === 'workspace' ? input.owner.workspaceId : null;
@@ -2094,7 +2339,7 @@ function projectSupplyRevisionAudit(
     recordedRevision: audit.revision,
     check: input.check,
   });
-  if (!input.verifyCatalog(catalog, audit.revision)) {
+  if (!input.verifyCatalog(catalog, audit.revision, audit)) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Supply',
       check: `${input.check}-owner-missing`,
@@ -4725,26 +4970,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: payload.input.expectedRevision,
           expectedResource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
           check: 'workspace-connector-select-project',
-          verifyCatalog: (catalog, recordedRevision) => {
-            const entry = catalog.connectors?.entries.find(
-              (item) => item.id === payload.input.entryId
-            );
-            const hasVersion =
-              catalog.connectors?.versions.some(
-                (item) =>
-                  item.entryId === payload.input.entryId &&
-                  item.digest === payload.input.versionDigest
-              ) ?? false;
-            return Boolean(
-              entry &&
-                hasVersion &&
-                entry.binding !== null &&
-                entry.binding.revision >= 1 &&
-                (catalog.revision > recordedRevision ||
-                  (entry.currentDigest === payload.input.versionDigest &&
-                    entry.binding.enabled === true))
-            );
-          },
+          verifyCatalog: (catalog, recordedRevision, audit) =>
+            verifyConnectorSelectReplay(tx, catalog, {
+              workspaceId: payload.input.catalogScope.workspaceId,
+              entryId: payload.input.entryId,
+              versionDigest: payload.input.versionDigest,
+              connection: payload.input.connection,
+              recordedRevision,
+              recordedBindingRevision: parseSupplyAuditBindingRevision(audit.summary),
+            }),
         }),
     },
     handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorSelectPayload) => {
@@ -4781,7 +5015,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );
@@ -4856,14 +5090,13 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: payload.input.expectedRevision,
           expectedResource: `catalog_connector:${payload.input.entryId}`,
           check: 'workspace-connector-disable-project',
-          verifyCatalog: (catalog, recordedRevision) => {
-            const entry = catalog.connectors?.entries.find(
-              (item) => item.id === payload.input.entryId
-            );
-            return Boolean(
-              entry && (catalog.revision > recordedRevision || !entry.binding?.enabled)
-            );
-          },
+          verifyCatalog: (catalog, recordedRevision, audit) =>
+            verifyConnectorDisableReplay(tx, catalog, {
+              workspaceId: payload.input.catalogScope.workspaceId,
+              entryId: payload.input.entryId,
+              recordedRevision,
+              recordedBindingRevision: parseSupplyAuditBindingRevision(audit.summary),
+            }),
         }),
     },
     handler: (ctx: StorageWriteContext, payload: WorkspaceConnectorSimplePayload) => {
@@ -4897,7 +5130,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );
@@ -5011,7 +5244,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );
@@ -5181,26 +5414,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: payload.input.expectedRevision,
           expectedResource: `catalog_connector:${payload.input.entryId}@${payload.input.versionDigest}`,
           check: 'server-connector-select-project',
-          verifyCatalog: (catalog, recordedRevision) => {
-            const entry = catalog.connectors?.entries.find(
-              (item) => item.id === payload.input.entryId
-            );
-            const hasVersion =
-              catalog.connectors?.versions.some(
-                (item) =>
-                  item.entryId === payload.input.entryId &&
-                  item.digest === payload.input.versionDigest
-              ) ?? false;
-            return Boolean(
-              entry &&
-                hasVersion &&
-                entry.binding !== null &&
-                entry.binding.revision >= 1 &&
-                (catalog.revision > recordedRevision ||
-                  (entry.currentDigest === payload.input.versionDigest &&
-                    entry.binding.enabled === true))
-            );
-          },
+          verifyCatalog: (catalog, recordedRevision, audit) =>
+            verifyConnectorSelectReplay(tx, catalog, {
+              workspaceId: null,
+              entryId: payload.input.entryId,
+              versionDigest: payload.input.versionDigest,
+              connection: payload.input.connection,
+              recordedRevision,
+              recordedBindingRevision: parseSupplyAuditBindingRevision(audit.summary),
+            }),
         }),
     },
     handler: (ctx: StorageWriteContext, payload: ServerConnectorSelectPayload) => {
@@ -5238,7 +5460,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );
@@ -5306,14 +5528,13 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: payload.input.expectedRevision,
           expectedResource: `catalog_connector:${payload.input.entryId}`,
           check: 'server-connector-disable-project',
-          verifyCatalog: (catalog, recordedRevision) => {
-            const entry = catalog.connectors?.entries.find(
-              (item) => item.id === payload.input.entryId
-            );
-            return Boolean(
-              entry && (catalog.revision > recordedRevision || !entry.binding?.enabled)
-            );
-          },
+          verifyCatalog: (catalog, recordedRevision, audit) =>
+            verifyConnectorDisableReplay(tx, catalog, {
+              workspaceId: null,
+              entryId: payload.input.entryId,
+              recordedRevision,
+              recordedBindingRevision: parseSupplyAuditBindingRevision(audit.summary),
+            }),
         }),
     },
     handler: (ctx: StorageWriteContext, payload: ServerConnectorSimplePayload) => {
@@ -5348,7 +5569,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );
@@ -5456,7 +5677,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resource: `catalog_connector:${input.entryId}`,
           resourceRevision: result.revision,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: connectorAuditSummary(result, input.entryId, expectedInputHash),
           now: new Date(ctx.now),
         })
       );

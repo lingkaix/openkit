@@ -23,9 +23,12 @@ import * as resourceCatalog from './resource-catalog.js';
 import {
   buildSkillImportSemanticInput,
   createServerMcpOffMain,
+  disableOrRemoveConnectorOffMain,
+  findConnectorSelectReplayOffMain,
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
   removeServerMcpOffMain,
+  selectConnectorOffMain,
   stageConnectorOffMain,
   supplyStorageOperations,
   updateServerMcpBindingOffMain,
@@ -2231,5 +2234,387 @@ describe('Supply storage and composition contract', () => {
       (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
         .revision
     ).toBe(2);
+  });
+
+  it('refuses stale connector-select and connector-disable replays across unrelated catalog edits while preserving genuine later changes in both scopes (review2-n3-e4c65931a A1)', async () => {
+    const { fixture, members } = setup(2);
+    const [adminA, adminB] = members as [string, string];
+    const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
+    const callerB = { kind: 'user' as const, userId: adminB, isDeploymentAdministrator: true };
+    const senderA = { actor: { kind: 'user' as const, id: adminA } };
+    const senderB = { actor: { kind: 'user' as const, id: adminB } };
+    const makeDeclaration = (purpose: string) => ({
+      kind: 'http' as const,
+      authentication: 'restosuite-signature' as const,
+      actions: [
+        {
+          id: 'shops',
+          purpose,
+          effect: 'read' as const,
+          objectType: 'Shop',
+          input: { type: 'object' as const, properties: {}, required: [] },
+          output: {
+            type: 'object' as const,
+            properties: {
+              ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
+            },
+            required: ['ok'],
+          },
+          targets: ['corporationId'],
+          http: {
+            method: 'POST' as const,
+            path: '/api/v1/bo/shop/queryShopList' as const,
+            response: 'biz-data' as const,
+            body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+          },
+        },
+      ],
+    });
+    const appKey = allocateEntityId('grant');
+    const secretKey = allocateEntityId('grant');
+    const makeConnection = (region: 'US' | 'EU' | 'SEA') => ({
+      connectionId: 'conn-primary',
+      region,
+      corporationId: 'corp-1',
+      workspaceIds: [fixture.workspaceId],
+      grants: { appKey, secretKey },
+    });
+
+    const scopes: ReadonlyArray<{
+      readonly label: string;
+      readonly catalogScope:
+        | { readonly kind: 'workspace'; readonly workspaceId: string }
+        | { readonly kind: 'server' };
+    }> = [
+      {
+        label: 'workspace',
+        catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      },
+      {
+        label: 'server',
+        catalogScope: { kind: 'server' },
+      },
+    ];
+
+    for (const { label, catalogScope } of scopes) {
+      const catalogPath = resourceCatalog.resourceCatalogDocumentPath(
+        fixture.dataRoot,
+        catalogScope
+      );
+      const entryId = `${label}-conn-main`;
+
+      // Rev 1: stage connector v1.
+      const stagedV1 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId,
+          expectedRevision: 0,
+          declaration: makeDeclaration(`${label} v1`),
+        },
+      });
+      expect(stagedV1.value.revision).toBe(1);
+
+      // Rev 2: select connector with region US (binding revision 1).
+      const selectUsCmd = {
+        requestId: randomUUID(),
+        catalogScope,
+        entryId,
+        expectedRevision: 1,
+        versionDigest: stagedV1.value.versionDigest,
+        connection: makeConnection('US'),
+      };
+      const selectedUs = await selectConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: selectUsCmd,
+        authorized: true,
+      });
+      expect(selectedUs.value.revision).toBe(2);
+      const catalogRev2 = readFileSync(catalogPath, 'utf8');
+
+      // Rev 3: keep the same version digest and change region to EU (binding revision 2).
+      const selectEuCmd = {
+        requestId: randomUUID(),
+        catalogScope,
+        entryId,
+        expectedRevision: 2,
+        versionDigest: stagedV1.value.versionDigest,
+        connection: makeConnection('EU'),
+      };
+      const selectedEu = await selectConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: selectEuCmd,
+        authorized: true,
+      });
+      expect(selectedEu.value.revision).toBe(3);
+      const catalogRev3 = readFileSync(catalogPath, 'utf8');
+
+      // Replay against live rev 3 succeeds cleanly.
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+
+      // Restore only the exact rev 2 catalog file -> replay refuses recovery_required.
+      writeFileSync(catalogPath, catalogRev2);
+      await expect(
+        findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Another administrator stages an unrelated connector from base 2 (catalog back at rev 3)
+      // and another from base 3 (catalog at rev 4 > 3). Both MUST refuse replay without republishing.
+      const unrelated1 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerB,
+        sender: senderB,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId: `${label}-conn-other-1`,
+          expectedRevision: 2,
+          declaration: makeDeclaration(`${label} other 1`),
+        },
+      });
+      expect(unrelated1.value.revision).toBe(3);
+      const bytesAtStaleRev3 = readFileSync(catalogPath, 'utf8');
+      await expect(
+        findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      await expect(
+        selectConnectorOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+          authorized: true,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      expect(readFileSync(catalogPath, 'utf8')).toBe(bytesAtStaleRev3);
+
+      const unrelated2 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerB,
+        sender: senderB,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId: `${label}-conn-other-2`,
+          expectedRevision: 3,
+          declaration: makeDeclaration(`${label} other 2`),
+        },
+      });
+      expect(unrelated2.value.revision).toBe(4);
+      const bytesAtStaleRev4 = readFileSync(catalogPath, 'utf8');
+      await expect(
+        findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      expect(readFileSync(catalogPath, 'utf8')).toBe(bytesAtStaleRev4);
+
+      // Restore genuine rev 3 -> replay succeeds again.
+      writeFileSync(catalogPath, catalogRev3);
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+
+      // Rev 4: stage v2 of the same connector, then Rev 5: source-only switch (same region EU, binding rev stays 2).
+      const stagedV2 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId,
+          expectedRevision: 3,
+          declaration: makeDeclaration(`${label} v2`),
+        },
+      });
+      expect(stagedV2.value.revision).toBe(4);
+      const catalogRev4 = readFileSync(catalogPath, 'utf8');
+
+      const selectV2Cmd = {
+        requestId: randomUUID(),
+        catalogScope,
+        entryId,
+        expectedRevision: 4,
+        versionDigest: stagedV2.value.versionDigest,
+        connection: makeConnection('EU'),
+      };
+      const selectedV2 = await selectConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: selectV2Cmd,
+        authorized: true,
+      });
+      expect(selectedV2.value.revision).toBe(5);
+      const catalogRev5 = readFileSync(catalogPath, 'utf8');
+
+      // Stale rev 4 + unrelated edit back to rev 5 must refuse replay of source-only v2 switch.
+      writeFileSync(catalogPath, catalogRev4);
+      const unrelated3 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerB,
+        sender: senderB,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId: `${label}-conn-other-3`,
+          expectedRevision: 4,
+          declaration: makeDeclaration(`${label} other 3`),
+        },
+      });
+      expect(unrelated3.value.revision).toBe(5);
+      await expect(
+        findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectV2Cmd,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Restore genuine rev 5 -> genuine later connection change (rev 6), disable (rev 7), and remove (rev 8)
+      // all preserve replay of earlier selectEuCmd and selectV2Cmd.
+      writeFileSync(catalogPath, catalogRev5);
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+
+      const selectSea = await selectConnectorOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId,
+          expectedRevision: 5,
+          versionDigest: stagedV2.value.versionDigest,
+          connection: makeConnection('SEA'),
+        },
+        authorized: true,
+      });
+      expect(selectSea.value.revision).toBe(6);
+      const catalogRev6 = readFileSync(catalogPath, 'utf8');
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectV2Cmd,
+        })
+      ).toEqual({ value: { revision: 5 } });
+
+      const disableCmd = {
+        requestId: randomUUID(),
+        catalogScope,
+        entryId,
+        expectedRevision: 6,
+      };
+      const disabled = await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
+        kind: 'disable',
+        caller: callerA,
+        sender: senderA,
+        command: disableCmd,
+      });
+      expect(disabled.value.revision).toBe(7);
+      const catalogRev7 = readFileSync(catalogPath, 'utf8');
+
+      // Stale rev 6 (still enabled) + unrelated edit to rev 7 must refuse replay of disableCmd.
+      writeFileSync(catalogPath, catalogRev6);
+      const unrelated4 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerB,
+        sender: senderB,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId: `${label}-conn-other-4`,
+          expectedRevision: 6,
+          declaration: makeDeclaration(`${label} other 4`),
+        },
+      });
+      expect(unrelated4.value.revision).toBe(7);
+      await expect(
+        disableOrRemoveConnectorOffMain(fixture.dataRoot, {
+          kind: 'disable',
+          caller: callerA,
+          sender: senderA,
+          command: disableCmd,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Restore genuine rev 7 -> both earlier select and disable replay cleanly.
+      writeFileSync(catalogPath, catalogRev7);
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+      expect(
+        await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
+          kind: 'disable',
+          caller: callerA,
+          sender: senderA,
+          command: disableCmd,
+        })
+      ).toMatchObject({ replayed: true, value: { revision: 7 } });
+
+      // Genuine later removal (rev 8) also preserves replay of selectEuCmd and disableCmd.
+      const removed = await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
+        kind: 'remove',
+        caller: callerA,
+        sender: senderA,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId,
+          expectedRevision: 7,
+        },
+      });
+      expect(removed.value.revision).toBe(8);
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+      expect(
+        await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
+          kind: 'disable',
+          caller: callerA,
+          sender: senderA,
+          command: disableCmd,
+        })
+      ).toMatchObject({ replayed: true, value: { revision: 7 } });
+    }
   });
 });
