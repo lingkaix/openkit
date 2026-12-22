@@ -13,6 +13,7 @@ import {
 } from '@openkit/config-schema';
 import {
   AccessTokenIdSchema,
+  AuthenticationSessionIdSchema,
   LaunchIdSchema,
   responsibleUserIdForActor,
   ThreadIdSchema,
@@ -57,6 +58,7 @@ const ResourcePolicyRequestOriginSchema = z.discriminatedUnion('kind', [
         .object({
           userId: UserIdSchema,
           kind: z.enum(['local', 'session', 'token']),
+          sessionId: AuthenticationSessionIdSchema.optional(),
           tokenId: AccessTokenIdSchema.optional(),
           tokenScope: OpenKitAccessTokenScopeSchema.optional(),
           tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
@@ -161,6 +163,7 @@ export function isResourcePolicyRequesterCurrent(
       const actor: Actor = {
         kind: origin.actor.kind,
         userId: origin.actor.userId,
+        ...(origin.actor.sessionId ? { sessionId: origin.actor.sessionId } : {}),
         ...(origin.actor.tokenId ? { tokenId: origin.actor.tokenId } : {}),
         ...(origin.actor.tokenScope ? { tokenScope: origin.actor.tokenScope } : {}),
         ...(origin.actor.tokenWorkspaceIds

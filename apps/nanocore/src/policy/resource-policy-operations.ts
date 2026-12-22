@@ -128,7 +128,18 @@ export function createResourcePolicyOperationImplementations(
         const services = resourcePolicyDependencies(dependencies, db, actor);
         const origin = worker
           ? { kind: 'worker' as const, lineage: context.lineage }
-          : { kind: 'public' as const, actor };
+          : {
+              kind: 'public' as const,
+              actor: {
+                userId: actor.userId,
+                kind: actor.kind,
+                ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+                ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+                ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+                ...(actor.tokenWorkspaceIds ? { tokenWorkspaceIds: actor.tokenWorkspaceIds } : {}),
+                ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+              },
+            };
         const prior = readPendingRequest(db.sqlite, input.requestId);
         if (prior) {
           if (
