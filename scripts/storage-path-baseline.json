@@ -291,9 +291,6 @@
   "llm/title-generation.ts": {
     "native-database": 1
   },
-  "material-range-corrections.ts": {
-    "native-database": 2
-  },
   "memory-operations.ts": {
     "native-database": 2,
     "retired-path": 1
@@ -309,11 +306,8 @@
   "operation-composition.ts": {
     "retired-path": 1
   },
-  "policy/goal-domains.ts": {
-    "native-database": 1
-  },
   "policy/permission-decisions.ts": {
-    "native-database": 11
+    "native-database": 3
   },
   "policy/test-support/e10-agent-fixture.ts": {
     "native-database": 1,
@@ -380,9 +374,6 @@
   },
   "runtime/harness-login-selection.ts": {
     "native-database": 8
-  },
-  "runtime/idle-cleanup-records.ts": {
-    "native-database": 3
   },
   "runtime/mcp-tool-schema-snapshots.ts": {
     "native-database": 21,
@@ -462,10 +453,7 @@
     "retired-path": 2
   },
   "runtime/worker-backend-session-records.ts": {
-    "native-database": 26
-  },
-  "runtime/worker-backend-sessions.ts": {
-    "retired-path": 1
+    "native-database": 8
   },
   "runtime/worker-checkpoints.ts": {
     "native-database": 11,
@@ -474,15 +462,8 @@
   "runtime/worker-control-final-receipt.ts": {
     "native-database": 2
   },
-  "runtime/worker-control-final-status.ts": {
-    "native-database": 2
-  },
   "runtime/worker-control-records.ts": {
-    "native-database": 8,
-    "retired-path": 1
-  },
-  "runtime/worker-control-sequences.ts": {
-    "native-database": 9
+    "native-database": 8
   },
   "runtime/worker-governance-turn-executor.ts": {
     "native-database": 26,
@@ -504,11 +485,7 @@
     "retired-path": 1
   },
   "runtime/worker-storage-binding-records.ts": {
-    "native-database": 30,
-    "transaction": 1
-  },
-  "runtime/worker-storage-bindings.ts": {
-    "retired-path": 1
+    "native-database": 7
   },
   "runtime/worker-transcript.ts": {
     "native-database": 1
@@ -528,9 +505,6 @@
   },
   "runtime/workspace-source-admission.ts": {
     "native-database": 2
-  },
-  "runtime/workspace-sync-operations.ts": {
-    "native-database": 1
   },
   "scheduler-records.ts": {
     "native-database": 13,
@@ -817,8 +791,7 @@
     "native-database": 8
   },
   "workspace-materials.ts": {
-    "native-database": 5,
-    "transaction": 1
+    "native-database": 2
   },
   "workspace-membership.ts": {
     "native-database": 2
