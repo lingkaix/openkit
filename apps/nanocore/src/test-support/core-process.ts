@@ -49,6 +49,8 @@ export const PASSWORD = 'correct-horse-battery-staple-7';
 
 const running = new Set<Core>();
 const roots = new Set<string>();
+/** What each reply answered, for the message about an unexpected refusal. */
+const requested = new WeakMap<Reply, string>();
 
 /** Creates one private directory that `disposeCores` removes. */
 export async function fixtureRoot(): Promise<string> {
@@ -208,6 +210,11 @@ export async function startCore(options: {
       headers,
     });
   };
+  const request = async (path: string, init?: RequestInit, caller?: Caller): Promise<Reply> => {
+    const reply = await readReply(await send(path, init, caller));
+    requested.set(reply, path.replace('/api/app/operations/', '').replace(/\?.*/s, ''));
+    return reply;
+  };
   const core = {
     baseUrl,
     dataRoot: options.dataRoot,
@@ -217,8 +224,7 @@ export async function startCore(options: {
     /** Sends one raw request; the caller reads the response. */
     send,
     /** Sends one raw request and reads the complete reply. */
-    request: async (path: string, init?: RequestInit, caller?: Caller): Promise<Reply> =>
-      readReply(await send(path, init, caller)),
+    request,
     /** Ends the process without any shutdown work, as a power loss or a crash does. */
     kill: () => end('SIGKILL'),
     /** Ends the process through its ordinary shutdown. */
@@ -230,15 +236,13 @@ export async function startCore(options: {
       caller?: Caller,
       requestId: string = randomUUID()
     ): Promise<Reply> =>
-      readReply(
-        await send(
-          `/api/app/operations/${operation}`,
-          {
-            headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
-            body: JSON.stringify(input),
-          },
-          caller
-        )
+      request(
+        `/api/app/operations/${operation}`,
+        {
+          headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+          body: JSON.stringify(input),
+        },
+        caller
       ),
   };
   running.add(core);
@@ -286,7 +290,9 @@ export async function runRestoreCommand(...args: readonly string[]) {
 /** Requires one successful reply and returns its body. */
 export function ok(reply: Reply) {
   if (reply.status < 200 || reply.status > 299)
-    throw new Error(`Unexpected refusal ${reply.status}: ${JSON.stringify(reply.body)}`);
+    throw new Error(
+      `Unexpected refusal ${reply.status} of ${requested.get(reply) ?? 'a request'}: ${JSON.stringify(reply.body)}`
+    );
   return reply.body;
 }
 
