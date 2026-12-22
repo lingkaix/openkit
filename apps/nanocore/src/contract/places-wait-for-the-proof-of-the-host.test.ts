@@ -47,6 +47,21 @@ describe('the place of a Worker on the Host', () => {
     expect((await readTask(core, first, owner)).status).toBe('completed');
   });
 
+  it('is free for later work after Core stopped and started just when a Worker had ended', async () => {
+    // A-SBX-30
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const first = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+    await core.stop();
+    await host.disconnect();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const later = await startTask(next, workspaceId, owner);
+    expect((await endOfTask(next, host, later, owner)).status).toBe('completed');
+  });
+
   it('is given up after a crash of Core only by an administrator who knows its current state', async () => {
     // A-POL-60, A-POL-65
     const { workspaceId, owner, member, outsider, administrator } = seed.team;

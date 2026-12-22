@@ -140,6 +140,20 @@ describe('the answer to a question of a Worker', () => {
     expect(next.input).toContain('Left');
   });
 
+  it('leaves the Workspace free for later work', async () => {
+    // A-SBX-30, A-PRT-67
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, requestId } = await askingTask(core, host, owner);
+    ok(await answer(core, owner, task, requestId, 'Left'));
+    const { lineage } = await eventually('the answer', async () => turnsIn(host, task)[1], host);
+    const answered = { ...task, turnId: lineage.turnId };
+    expect((await endOfTask(core, host, answered, owner)).status).toBe('completed');
+
+    const later = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, later, owner)).status).toBe('completed');
+  });
+
   it('is not sent again after a crash during its delivery, and is not reported as handled', async () => {
     // A-FLT-2, A-FLT-59, A-FLT-60, A-PRT-67
     const { owner } = seed.team;
