@@ -13,6 +13,7 @@ import {
 import type { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { recordOccurrenceAcceptanceInTx } from '../storage/automation-storage-ops.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -22,10 +23,13 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import { matchesOccurrence, readRecurringOccurrence } from '../storage/recurring-records.js';
+import {
+  decideOccurrenceAdmission,
+  readRecurringOccurrence,
+} from '../storage/recurring-records.js';
 import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
-import { readSchedulerAdmissionByIdInTx } from '../storage/scheduler-storage-ops.js';
+import { readSchedulerAdmissionForOccurrenceInTx } from '../storage/scheduler-storage-ops.js';
 import {
   mayReadThreadRecord,
   readActiveMemberRevision,
@@ -430,18 +434,22 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const { workspaceId } = input.owner;
       const occurrence = readCommittedAutomationOccurrence(ctx.tx, workspaceId, input.queueEntryId);
       if (!occurrence) refuse('not_found', 'automation-occurrence');
-      if (occurrence.outcome?.kind === 'refused') {
-        refuseHistoryConflict('automation-occurrence-refused');
-      }
-      const reservation = readSchedulerAdmissionByIdInTx(
-        ctx.coreTx!,
-        input.queueEntryId,
-        workspaceId
-      );
+      const lookup = readSchedulerAdmissionForOccurrenceInTx(ctx.coreTx!, {
+        queueEntryId: occurrence.queueEntryId,
+        turnId: occurrence.turnId,
+      });
+      const reservation = lookup.kind === 'one' ? lookup.entry : null;
+      const reservationAmbiguous = lookup.kind === 'ambiguous';
+      const existing = readTurnRow(ctx.tx, input.owner, occurrence.turnId);
+      const decision = decideOccurrenceAdmission({
+        occurrence,
+        reservation,
+        reservationAmbiguous,
+        turn: existing?.turn ?? null,
+      });
       if (
         !reservation ||
-        (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
-        !matchesOccurrence(occurrence, reservation) ||
+        reservationAmbiguous ||
         occurrence.generation !== input.generation ||
         occurrence.turnId !== input.turnId ||
         occurrence.snapshot.threadId !== input.threadId ||
@@ -458,17 +466,20 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       }
       const resolvedAgentId = occurrence.snapshot.agentId ?? input.agentId;
       const resolvedProfileId = occurrence.snapshot.profileId ?? null;
-      const existing = readTurnRow(ctx.tx, input.owner, occurrence.turnId);
       if (existing) {
-        if (
-          existing.turn.threadId !== occurrence.snapshot.threadId ||
-          !isDeepStrictEqual(existing.turn.triggerActor, occurrence.snapshot.actor) ||
-          existing.turn.agentId !== resolvedAgentId ||
-          (existing.turn.agentProfileId ?? null) !== resolvedProfileId
-        ) {
-          refuseHistoryConflict('turn-identity');
+        if (decision.kind !== 'accepted') {
+          refuseHistoryConflict('automation-occurrence-contradiction');
         }
+        // Existing matched rows with a missing decision use Execution's identical guard.
+        recordOccurrenceAcceptanceInTx(ctx.tx, ctx.coreTx!, {
+          workspaceId,
+          queueEntryId: input.queueEntryId,
+          now: ctx.now,
+        });
         return;
+      }
+      if (decision.kind !== 'undecided' || decision.state !== 'publish_turn') {
+        refuseHistoryConflict('automation-occurrence-not-publishable');
       }
       const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
       if (
@@ -521,6 +532,12 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         preview: occurrence.snapshot.prompt.slice(0, 120),
         start: false,
         captureCoverage: input.captureCoverage,
+      });
+      // Re-read the created Queued Turn and commit Execution's guarded acceptance in the same tx.
+      recordOccurrenceAcceptanceInTx(ctx.tx, ctx.coreTx!, {
+        workspaceId,
+        queueEntryId: input.queueEntryId,
+        now: ctx.now,
       });
     },
   },

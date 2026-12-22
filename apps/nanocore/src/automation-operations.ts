@@ -8,7 +8,6 @@ import {
   AutomationRecordNotFoundError,
   AutomationScheduleUnavailableError,
   type AutomationStore,
-  scheduledHistoryPublicationIssue,
   type UserStorageCaller,
 } from './lib/automation-store.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
@@ -16,8 +15,7 @@ import type { OperationImplementations } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getThread, workspaceHistory } from './runtime/work-history.js';
 import type { CoreDb } from './storage/db.js';
-import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
-import { findSchedulerAdmissionForStartOffMain } from './storage/scheduler-storage-ops.js';
+import { RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
@@ -97,27 +95,45 @@ export function createAutomationOperationImplementations(
           inputDigest: _digest,
           ...record
         } = entry.record;
-        const accepted = outcome?.kind === 'accepted';
-        const original =
-          outcome?.kind !== 'refused'
-            ? await findSchedulerAdmissionForStartOffMain(dataRoot, record)
-            : null;
-        const queued = original && matchesOccurrence(entry.record, original) ? original : null;
-
+        const { decision, reservation } = entry;
         const code =
           outcome?.kind === 'refused'
             ? outcome.reason === 'thread_busy'
               ? 'admission_failed'
               : outcome.reason
             : 'accepted';
+        const state: AutomationHistoryResponse['items'][number] extends infer Item
+          ? Item extends { kind: 'occurrence'; record: { state: infer S } }
+            ? S
+            : never
+          : never =
+          decision.kind === 'accepted'
+            ? decision.disposition === 'cancelled'
+              ? 'cancelled'
+              : decision.disposition === 'expired'
+                ? 'expired'
+                : 'admission-accepted'
+            : decision.kind === 'refused'
+              ? decision.disposition === 'cancelled'
+                ? 'cancelled'
+                : decision.disposition === 'expired'
+                  ? 'expired'
+                  : 'admission-failed'
+              : decision.state === 'recovery_required' || decision.state === 'cancellation_pending'
+                ? 'recovery_required'
+                : 'pending';
         const publicationIssue =
-          outcome?.kind !== 'refused' && !entry.turnPublished
-            ? 'turn_missing'
-            : original && !queued
-              ? 'turn_contradictory'
-              : queued
-                ? await scheduledHistoryPublicationIssue(dataRoot, queued, caller)
-                : null;
+          decision.kind === 'accepted'
+            ? decision.publicationIssue
+            : decision.kind === 'undecided'
+              ? decision.publicationIssue
+              : null;
+        const linkAccepted = decision.kind === 'accepted';
+        const showQueueKey =
+          linkAccepted ||
+          (decision.kind === 'refused' &&
+            (decision.disposition === 'cancelled' || decision.disposition === 'expired') &&
+            reservation !== null);
         items.push({
           kind: 'occurrence',
           record: {
@@ -125,7 +141,7 @@ export function createAutomationOperationImplementations(
             deadline: new Date(
               Date.parse(record.scheduledAt) + RECURRING_DEADLINE_MS
             ).toISOString(),
-            state: accepted ? 'admission-accepted' : outcome ? 'admission-failed' : 'pending',
+            state,
             attempts: outcome
               ? [
                   {
@@ -137,18 +153,20 @@ export function createAutomationOperationImplementations(
                 ]
               : [],
             terminalAt: outcome?.at ?? null,
-            turnId: accepted ? record.turnId : null,
-            queueEntryId: accepted ? record.queueEntryId : null,
-            resolvedSelection: queued?.modelId
+            turnId: linkAccepted ? record.turnId : null,
+            queueEntryId: showQueueKey ? record.queueEntryId : null,
+            resolvedSelection: reservation?.modelId
               ? {
-                  agentId: queued.requestedAgentId,
-                  profileId: queued.profileRef,
-                  modelId: queued.modelId,
+                  agentId: reservation.requestedAgentId,
+                  profileId: reservation.profileRef,
+                  modelId: reservation.modelId,
                 }
               : null,
-            schedulerStatus: queued?.status ?? null,
+            schedulerStatus: reservation?.status ?? null,
             publicationIssue,
-            ...(!outcome ? { publicationUncertainSince: record.createdAt } : {}),
+            ...(!outcome || decision.kind === 'undecided'
+              ? { publicationUncertainSince: record.createdAt }
+              : {}),
           },
         });
       }

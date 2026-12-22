@@ -20,6 +20,8 @@ import {
   recurringPrefixThrough,
 } from '../lib/recurring-cadence.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { readActiveTurnRow, readThreadRow, readTurnRow } from '../runtime/history-records.js';
+import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -28,8 +30,12 @@ import {
   type StorageWriteTx,
 } from './core-write-operation-table.js';
 import {
+  decideOccurrenceAdmission,
   type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
+  matchesOccurrence,
+  type OccurrenceAdmissionDecision,
+  type OccurrenceRefusalReason,
   occurrenceIdentity,
   RECURRING_DEADLINE_MS,
   type RecurringOccurrence,
@@ -37,6 +43,7 @@ import {
   readRecurringSchedule,
   type Schedule,
 } from './recurring-records.js';
+import { readSchedulerAdmissionForOccurrenceInTx } from './scheduler-storage-ops.js';
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
@@ -70,12 +77,16 @@ export type AutomationDefinitionMutation =
   | { readonly action: 'update'; readonly id: string; readonly input: UpdateAutomationRequest }
   | { readonly action: 'delete'; readonly id: string };
 
-/** One history entry projected for `automation.history`. */
+/** One history entry projected for `automation.history` from one atomic Workspace+Core view. */
 export type AutomationHistoryEntry =
   | {
       readonly kind: 'occurrence';
       readonly record: RecurringOccurrence;
       readonly turnPublished: boolean;
+      /** Matched scheduler admission entry (null when absent, foreign, or ambiguous). */
+      readonly reservation: CoreSchedulerQueueEntry | null;
+      /** Authoritative admission decision computed by `decideOccurrenceAdmission`. */
+      readonly decision: OccurrenceAdmissionDecision;
     }
   | {
       readonly kind: 'expired-range';
@@ -134,6 +145,13 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
   readonly threadId: string;
   readonly prompt: string;
   readonly timestamp: string;
+}
+
+type RefusalCheckMode = 'pre_enqueue' | 'selection_unavailable' | 'reservation_closed';
+
+interface RecordRefusalPayload extends WorkspaceScopedPayload {
+  readonly queueEntryId: string;
+  readonly check?: RefusalCheckMode | undefined;
 }
 
 interface IsActiveMemberPayload extends WorkspaceScopedPayload {
@@ -199,6 +217,12 @@ const EVENT_ENVELOPE_KEYS = new Set([
   'threadId',
   'prompt',
   'timestamp',
+]);
+const REFUSAL_ENVELOPE_KEYS = new Set(['workspaceId', 'caller', 'queueEntryId', 'check']);
+const VALID_REFUSAL_CHECKS = new Set<RefusalCheckMode>([
+  'pre_enqueue',
+  'selection_unavailable',
+  'reservation_closed',
 ]);
 const FORBIDDEN_AUTH_METADATA_KEYS = new Set([
   'userId',
@@ -302,11 +326,16 @@ function writeScheduleRow(tx: StorageWriteTx, schedule: Schedule, isInsert: bool
   );
 }
 
-function readOccurrenceByKey(
+interface LoadedOccurrenceRow {
+  readonly occurrence: RecurringOccurrence;
+  readonly rawRecord: Record<string, unknown>;
+}
+
+function readOccurrenceRowByKey(
   tx: StorageReadTx,
   workspaceId: string,
   key: FindOccurrencePayload['key']
-): RecurringOccurrence | null {
+): LoadedOccurrenceRow | null {
   const row =
     'queueEntryId' in key
       ? tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
@@ -323,6 +352,7 @@ function readOccurrenceByKey(
           JSON.stringify(['event', key.eventKey])
         );
   if (!row) return null;
+  const rawRecord = JSON.parse(row.record_json) as Record<string, unknown>;
   const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
   if (
     record.workspaceId !== workspaceId ||
@@ -337,7 +367,278 @@ function readOccurrenceByKey(
       stage: 'execute',
     });
   }
-  return record;
+  return { occurrence: record, rawRecord };
+}
+
+function readOccurrenceByKey(
+  tx: StorageReadTx,
+  workspaceId: string,
+  key: FindOccurrencePayload['key']
+): RecurringOccurrence | null {
+  return readOccurrenceRowByKey(tx, workspaceId, key)?.occurrence ?? null;
+}
+
+function evaluateStoredOccurrenceInTx(
+  tx: StorageReadTx,
+  coreTx: StorageReadTx,
+  workspaceId: string,
+  occurrence: RecurringOccurrence
+): {
+  readonly reservation: CoreSchedulerQueueEntry | null;
+  readonly reservationAmbiguous: boolean;
+  readonly turn: ReturnType<typeof readTurnRow>;
+  readonly decision: OccurrenceAdmissionDecision;
+} {
+  const lookup = readSchedulerAdmissionForOccurrenceInTx(coreTx, {
+    queueEntryId: occurrence.queueEntryId,
+    turnId: occurrence.turnId,
+  });
+  const reservation = lookup.kind === 'one' ? lookup.entry : null;
+  const reservationAmbiguous = lookup.kind === 'ambiguous';
+  const turn = readTurnRow(tx, { kind: 'workspace', workspaceId }, occurrence.turnId);
+  const decision = decideOccurrenceAdmission({
+    occurrence,
+    reservation,
+    reservationAmbiguous,
+    turn: turn?.turn ?? null,
+  });
+  return { reservation, reservationAmbiguous, turn, decision };
+}
+
+function commitWriteOnceOutcomeInTx(
+  tx: StorageWriteTx,
+  loaded: LoadedOccurrenceRow,
+  outcome: NonNullable<RecurringOccurrence['outcome']>
+): RecurringOccurrence {
+  const updatedRaw: Record<string, unknown> = {
+    ...loaded.rawRecord,
+    outcome,
+  };
+  const updatedJson = JSON.stringify(updatedRaw);
+  readRecurringOccurrence(updatedJson);
+  const env = writeRetainedV1(updatedRaw);
+  const changed = tx.run(
+    `UPDATE recurring_occurrences
+     SET record_json = ?, schema_version = ?
+     WHERE id = ? AND queue_entry_id = ? AND outcome IS NULL`,
+    updatedJson,
+    env.schemaVersion,
+    loaded.occurrence.id,
+    loaded.occurrence.queueEntryId
+  );
+  if (changed.changes !== 1) {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: 'occurrence-guard-cas',
+      stage: 'execute',
+    });
+  }
+  const readBack = readOccurrenceRowByKey(tx, loaded.occurrence.workspaceId, {
+    queueEntryId: loaded.occurrence.queueEntryId,
+  });
+  if (!readBack || !isDeepStrictEqual(readBack.occurrence.outcome, outcome)) {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: 'occurrence-guard-readback',
+      stage: 'execute',
+    });
+  }
+  return readBack.occurrence;
+}
+
+/**
+ * Execution's single write-once guarded acceptance update, called inside History's
+ * `history.turn.create-for-automation` Workspace transaction right after creating/re-reading the
+ * canonical Queued Turn. Any guard failure throws and rolls back the entire transaction.
+ */
+export function recordOccurrenceAcceptanceInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly queueEntryId: string;
+    readonly now: string;
+  }
+): RecurringOccurrence {
+  const loaded = readOccurrenceRowByKey(tx, input.workspaceId, {
+    queueEntryId: input.queueEntryId,
+  });
+  if (!loaded) {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'acceptance-occurrence',
+      stage: 'execute',
+    });
+  }
+  const { decision } = evaluateStoredOccurrenceInTx(
+    tx,
+    coreTx,
+    input.workspaceId,
+    loaded.occurrence
+  );
+  if (decision.kind !== 'accepted') {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check:
+        decision.kind === 'undecided'
+          ? `acceptance-${decision.reason}`
+          : `acceptance-proved-${decision.kind}`,
+      stage: 'execute',
+    });
+  }
+  if (loaded.occurrence.outcome !== null) {
+    return loaded.occurrence;
+  }
+  const outcome: NonNullable<RecurringOccurrence['outcome']> = {
+    kind: 'accepted',
+    at: input.now,
+  };
+  const settled = commitWriteOnceOutcomeInTx(tx, loaded, outcome);
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId: input.workspaceId,
+      threadId: settled.snapshot.threadId,
+      turnId: settled.turnId,
+      requestId: settled.requestId,
+      actor: settled.snapshot.actor,
+      category: 'system',
+      action: 'automation.admission.accepted',
+      resource: `automation-occurrence:${settled.id}`,
+      resourceRevision: settled.definitionRevision,
+      outcome: 'succeeded',
+      severity: 'info',
+      summary: `Automation ${settled.scheduleId} occurrence ${settled.id} accepted.`,
+      now: new Date(input.now),
+    })
+  );
+  return settled;
+}
+
+function derivePreEnqueueRefusalReasonInTx(
+  tx: StorageReadTx,
+  coreTx: StorageReadTx,
+  workspaceId: string,
+  occurrence: RecurringOccurrence,
+  check: RefusalCheckMode | undefined
+): OccurrenceRefusalReason | null {
+  const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
+  if (
+    occurrence.initiatedBy !== responsibleUserId ||
+    !isCanonicalUserActiveInTx(coreTx, responsibleUserId) ||
+    readActiveMemberRevision(tx, workspaceId, responsibleUserId) === null
+  ) {
+    return 'authority_denied';
+  }
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const thread = readThreadRow(tx, owner, occurrence.snapshot.threadId);
+  if (!thread || thread.thread.status !== 'active') {
+    return 'admission_failed';
+  }
+  if (
+    thread.thread.visibility === 'private' &&
+    thread.thread.privateOwnerUserId !== responsibleUserId
+  ) {
+    return 'authority_denied';
+  }
+  if (readActiveTurnRow(tx, owner, occurrence.snapshot.threadId) !== null) {
+    return 'thread_busy';
+  }
+  if (check === 'selection_unavailable') {
+    return 'selection_unavailable';
+  }
+  return null;
+}
+
+function recordOccurrenceRefusalInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  payload: RecordRefusalPayload,
+  now: string
+): RecurringOccurrence {
+  const loaded = readOccurrenceRowByKey(tx, payload.workspaceId, {
+    queueEntryId: payload.queueEntryId,
+  });
+  if (!loaded) {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'refusal-occurrence',
+      stage: 'execute',
+    });
+  }
+  const { decision } = evaluateStoredOccurrenceInTx(
+    tx,
+    coreTx,
+    payload.workspaceId,
+    loaded.occurrence
+  );
+  if (loaded.occurrence.outcome !== null) {
+    if (decision.kind === 'refused') {
+      return loaded.occurrence;
+    }
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check:
+        decision.kind === 'undecided'
+          ? `refusal-${decision.reason}`
+          : `refusal-contradicts-${decision.kind}`,
+      stage: 'execute',
+    });
+  }
+
+  let reason: OccurrenceRefusalReason | null = null;
+  if (decision.kind === 'refused') {
+    reason = decision.reason;
+  } else if (
+    decision.kind === 'undecided' &&
+    decision.state === 'eligible' &&
+    payload.check !== 'reservation_closed'
+  ) {
+    reason = derivePreEnqueueRefusalReasonInTx(
+      tx,
+      coreTx,
+      payload.workspaceId,
+      loaded.occurrence,
+      payload.check
+    );
+  }
+  if (!reason) {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check:
+        decision.kind === 'undecided' && decision.state !== 'eligible'
+          ? `refusal-${decision.reason}`
+          : 'refusal-unproved',
+      stage: 'execute',
+    });
+  }
+
+  const outcome: NonNullable<RecurringOccurrence['outcome']> = {
+    kind: 'refused',
+    at: now,
+    reason,
+  };
+  const settled = commitWriteOnceOutcomeInTx(tx, loaded, outcome);
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId: payload.workspaceId,
+      threadId: settled.snapshot.threadId,
+      turnId: settled.turnId,
+      requestId: settled.requestId,
+      actor: settled.snapshot.actor,
+      category: 'system',
+      action: 'automation.admission.refused',
+      resource: `automation-occurrence:${settled.id}`,
+      resourceRevision: settled.definitionRevision,
+      outcome: 'denied',
+      severity: 'warning',
+      errorCode: reason,
+      summary: `Automation ${settled.scheduleId} occurrence ${settled.id} refused: ${reason}.`,
+      now: new Date(now),
+    })
+  );
+  return settled;
 }
 
 function buildSnapshotFromSchedule(
@@ -710,7 +1011,34 @@ function scanWorkspaceSchedulesInTx(
         JSON.stringify(occurrence),
         env.schemaVersion
       );
-      if (inserted.changes === 1) {
+      if (inserted.changes === 0) {
+        const existingSlotRow = tx.get<{
+          readonly schemaVersion: number;
+          readonly record_json: string;
+        }>(
+          `SELECT schema_version AS schemaVersion, record_json
+           FROM recurring_occurrences
+           WHERE schedule_id = ? AND occurrence_key = ?`,
+          schedule.id,
+          occKey
+        );
+        const existingSlot = existingSlotRow
+          ? readRetainedV1(existingSlotRow, () =>
+              readRecurringOccurrence(existingSlotRow.record_json)
+            )
+          : null;
+        if (
+          !existingSlot ||
+          existingSlot.id !== occurrence.id ||
+          existingSlot.queueEntryId !== occurrence.queueEntryId
+        ) {
+          throw new StorageOperationRefusalError('automation_conflict', {
+            owner: 'Execution',
+            check: 'scan-slot-coverage-collision',
+            stage: 'execute',
+          });
+        }
+      } else {
         appendAuditEvent(
           tx,
           prepareAuditEvent({
@@ -815,6 +1143,14 @@ function recordEventOccurrenceInTx(
     throw new StorageOperationRefusalError('automation_conflict', {
       owner: 'Execution',
       check: 'event-poll-match',
+      stage: 'execute',
+    });
+  }
+  const pollEval = evaluateStoredOccurrenceInTx(tx, coreTx, payload.workspaceId, poll);
+  if (pollEval.decision.kind !== 'accepted') {
+    throw new StorageOperationRefusalError('automation_conflict', {
+      owner: 'Execution',
+      check: 'event-poll-admission-check',
       stage: 'execute',
     });
   }
@@ -1082,6 +1418,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     kind: 'read',
     op: 'execution.automation.history',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown): HistoryPayload => {
       const { workspaceId, caller, raw } = parseWorkspaceScope(
         payload,
@@ -1180,13 +1517,20 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           return { kind: 'expired-range', record };
         }
         const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
-        const turnPublished =
-          ctx.tx.get(
-            `SELECT 1 FROM control_turns WHERE id = ? AND thread_id = ?`,
-            record.turnId,
-            record.snapshot.threadId
-          ) !== undefined;
-        return { kind: 'occurrence', record, turnPublished };
+        const evaluated = evaluateStoredOccurrenceInTx(ctx.tx, ctx.coreTx!, p.workspaceId, record);
+        const matchedReservation =
+          evaluated.reservation &&
+          !evaluated.reservationAmbiguous &&
+          matchesOccurrence(record, evaluated.reservation)
+            ? evaluated.reservation
+            : null;
+        return {
+          kind: 'occurrence',
+          record,
+          turnPublished: evaluated.turn !== null,
+          reservation: matchedReservation,
+          decision: evaluated.decision,
+        };
       });
       const tail = page[page.length - 1];
       return {
@@ -1416,6 +1760,48 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     receipt: { mode: 'none' },
     handler: (ctx, p: RecordEventPayload): RecurringOccurrence =>
       recordEventOccurrenceInTx(ctx.tx, ctx.coreTx!, p),
+  },
+
+  recordRefusal: {
+    kind: 'write',
+    op: 'execution.automation.record-refusal',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (payload: unknown): RecordRefusalPayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.record-refusal'
+      );
+      assertAllowedKeys(raw, REFUSAL_ENVELOPE_KEYS, 'refusal-envelope-keys');
+      let check: RefusalCheckMode | undefined;
+      if (raw.check !== undefined) {
+        const checkStr = assertNonEmptyString(raw.check, 'check') as RefusalCheckMode;
+        if (!VALID_REFUSAL_CHECKS.has(checkStr)) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'refusal-check',
+            stage: 'validate',
+          });
+        }
+        check = checkStr;
+      }
+      return {
+        workspaceId,
+        caller,
+        queueEntryId: assertNonEmptyString(raw.queueEntryId, 'queueEntryId'),
+        ...(check !== undefined ? { check } : {}),
+      };
+    },
+    bindSubject: (p: RecordRefusalPayload) => `workspace:${p.workspaceId}`,
+    authorize: (_ctx, p: RecordRefusalPayload) => authorizeCoreOnly(p.caller),
+    validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
+    answer: {
+      requested: (_ctx, p: RecordRefusalPayload) => p.queueEntryId,
+      key: (occurrence: RecurringOccurrence) => occurrence.queueEntryId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, p: RecordRefusalPayload): RecurringOccurrence =>
+      recordOccurrenceRefusalInTx(ctx.tx, ctx.coreTx!, p, ctx.now),
   },
 });
 

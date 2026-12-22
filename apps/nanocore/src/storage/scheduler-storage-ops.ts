@@ -102,6 +102,32 @@ export function readSchedulerAdmissionByIdInTx(
 
 const readEntryByIdInTx = readSchedulerAdmissionByIdInTx;
 
+/** Outcome of looking up scheduler admission claimants for one occurrence's queue key and Turn ID. */
+export type OccurrenceReservationLookup =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'one'; readonly entry: CoreSchedulerQueueEntry }
+  | { readonly kind: 'ambiguous' };
+
+/**
+ * Reads scheduler admission rows claiming either `queueEntryId` or `turnId` across all Workspaces.
+ * Returns `ambiguous` when more than one distinct row claims those coordinates.
+ */
+export function readSchedulerAdmissionForOccurrenceInTx(
+  tx: StorageReadTx,
+  input: { readonly queueEntryId: string; readonly turnId: string }
+): OccurrenceReservationLookup {
+  const rows = tx.all<SchedulerAdmissionEntryRow>(
+    `${schedulerAdmissionSelectSql()}
+     WHERE queue_entry_id = ? OR turn_id = ?
+     ORDER BY rowid LIMIT 2`,
+    input.queueEntryId,
+    input.turnId
+  );
+  if (rows.length === 0) return { kind: 'none' };
+  if (rows.length > 1) return { kind: 'ambiguous' };
+  return { kind: 'one', entry: mapSchedulerAdmissionEntryRow(rows[0]!) };
+}
+
 function readEntryForStartInTx(
   tx: StorageReadTx,
   input: FindForStartPayload
@@ -140,6 +166,32 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       value as CoreSchedulerQueueEntry | null,
     handler: (ctx, p: FindForStartPayload): CoreSchedulerQueueEntry | null =>
       readEntryForStartInTx(ctx.tx, p),
+  },
+
+  findForOccurrence: {
+    kind: 'read',
+    op: 'execution.scheduler-admission.find-for-occurrence',
+    families: ['core'],
+    validateInput: (
+      payload: unknown
+    ): { readonly queueEntryId: string; readonly turnId: string } => {
+      const obj = assertObject(payload, 'execution.scheduler-admission.find-for-occurrence');
+      return {
+        queueEntryId: assertNonEmptyString(obj.queueEntryId, 'queueEntryId'),
+        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): OccurrenceReservationLookup =>
+      value as OccurrenceReservationLookup,
+    handler: (
+      ctx,
+      p: { readonly queueEntryId: string; readonly turnId: string }
+    ): OccurrenceReservationLookup => readSchedulerAdmissionForOccurrenceInTx(ctx.tx, p),
   },
 
   findForTurn: {
@@ -616,6 +668,18 @@ export async function findSchedulerAdmissionForStartOffMain(
   return getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     schedulerStorageOps.findForStart,
+    input
+  );
+}
+
+/** Reads scheduler admission claimants for one occurrence off-Main, distinguishing ambiguous claimants. */
+export async function findSchedulerAdmissionForOccurrenceOffMain(
+  dataRoot: string,
+  input: { readonly queueEntryId: string; readonly turnId: string }
+): Promise<OccurrenceReservationLookup> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    schedulerStorageOps.findForOccurrence,
     input
   );
 }

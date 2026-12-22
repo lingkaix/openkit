@@ -24,11 +24,11 @@ import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
 import {
   canonicalScheduledTurnPublicationIssue,
-  matchesOccurrence,
+  decideOccurrenceAdmission,
   type RecurringOccurrence,
   type Schedule,
 } from '../storage/recurring-records.js';
-import { findSchedulerAdmissionForStartOffMain } from '../storage/scheduler-storage-ops.js';
+import { findSchedulerAdmissionForOccurrenceOffMain } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
@@ -403,6 +403,29 @@ export class AutomationStore {
       return value;
     });
   }
+
+  /**
+   * Asks the storage worker to record a proved refusal (cancelled/expired exact reservation or
+   * worker-verified pre-enqueue refusal) using the worker's own clock. Refuses without proof.
+   */
+  async recordRefusal(
+    r: RecurringOccurrence,
+    options?: { readonly check?: 'pre_enqueue' | 'selection_unavailable' | 'reservation_closed' }
+  ): Promise<RecurringOccurrence> {
+    return this.withWorkspaceGate(r.workspaceId, 'write', async (target) => {
+      const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
+        target,
+        automationStorageOps.recordRefusal,
+        {
+          workspaceId: r.workspaceId,
+          caller: CORE_CALLER,
+          queueEntryId: r.queueEntryId,
+          ...(options?.check !== undefined ? { check: options.check } : {}),
+        }
+      );
+      return value;
+    });
+  }
 }
 
 /** Verifies off-Main that an automation queue entry matches its Core reservation, live canonical User + membership, accepted Workspace occurrence, and canonical Turn before dispatch. */
@@ -412,12 +435,13 @@ export async function verifyAutomationQueueEntryForDispatch(
 ): Promise<{ readonly occurrence: RecurringOccurrence } | null> {
   if (entry.triggerActor.kind !== 'automation') return null;
   const dataRoot = schedules.coreDb.dataRoot;
-  const liveEntry = await findSchedulerAdmissionForStartOffMain(dataRoot, {
+  const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
     queueEntryId: entry.queueEntryId,
     turnId: entry.turnId,
   });
+  if (lookup.kind !== 'one') return null;
+  const liveEntry = lookup.entry;
   if (
-    !liveEntry ||
     liveEntry.queueEntryId !== entry.queueEntryId ||
     liveEntry.workspaceId !== entry.workspaceId ||
     liveEntry.threadId !== entry.threadId ||
@@ -435,13 +459,15 @@ export async function verifyAutomationQueueEntryForDispatch(
     () => null
   );
   if (!wsTarget) return null;
+  const responsibleUserId = entry.triggerActor.responsibleUserId;
+  if (!responsibleUserId) return null;
   const activeMember = await getCoreStorageClient(dataRoot).read(
     wsTarget,
     automationStorageOps.isActiveMember,
     {
       workspaceId: entry.workspaceId,
       caller: CORE_CALLER,
-      userId: entry.triggerActor.responsibleUserId,
+      userId: responsibleUserId,
     }
   );
   if (!activeMember) return null;
@@ -461,11 +487,12 @@ export async function verifyAutomationQueueEntryForDispatch(
     if (!(error instanceof StoreRecordNotFoundError)) throw error;
     turn = null;
   }
-  if (
-    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
-    !matchesOccurrence(occurrence, liveEntry) ||
-    canonicalScheduledTurnPublicationIssue(liveEntry, turn) !== null
-  ) {
+  const decision = decideOccurrenceAdmission({
+    occurrence,
+    reservation: liveEntry,
+    turn,
+  });
+  if (decision.kind !== 'accepted' || !decision.dispatchable) {
     return null;
   }
   return { occurrence };

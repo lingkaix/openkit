@@ -19,25 +19,40 @@ import {
   type UserStorageCaller,
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
+import {
+  publishAutomationOccurrence,
+  runAutomationScanOnce,
+  submitExternalPollEvent,
+} from '../runtime/automation-admission.js';
 import {
   storageIdempotencyKey as exportedIdempotencyKey,
   type IdempotentCommandStoreLike,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
-import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
-import { createAutomationTurn, createThread, createTurn } from '../runtime/work-history-writes.js';
+import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import {
+  cancelTurn,
+  createAutomationTurn,
+  createThread,
+  createTurn,
+  recordTurn,
+} from '../runtime/work-history-writes.js';
 import * as schedulerRecords from '../scheduler-records.js';
 import { automationStorageOps } from './automation-storage-ops.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { decideOccurrenceAdmission } from './recurring-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   denySchedulerAdmissionOffMain,
   enqueueSchedulerAdmissionOffMain,
+  findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
   findSchedulerAdmissionForTurnOffMain,
   listQueuedSchedulerAdmissionsOffMain,
@@ -339,8 +354,16 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     });
     expect(createdTurn.id).toBe(first.turnId);
     expect(createdTurn.triggerActor).toEqual(first.snapshot.actor);
+    // Acceptance commits atomically inside history.turn.create-for-automation via Execution's guard.
+    const acceptedFirst = await store.occurrence(workspaceId, { queueEntryId: first.queueEntryId });
+    expect(acceptedFirst?.outcome?.kind).toBe('accepted');
+    // Refusing an already accepted occurrence is rejected fail-closed and preserves the acceptance.
+    await expect(store.recordRefusal(first)).rejects.toBeInstanceOf(AutomationMutationError);
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: first.queueEntryId }))?.outcome
+    ).toEqual(acceptedFirst?.outcome);
 
-    // 8. External event occurrence rejects mismatched poll Turn/queue key when not yet accepted.
+    // 8. External event occurrence matches the accepted poll slot, rejects mismatched poll Turn/queue key, and deduplicates idempotently.
     const eventThreadId = allocateEntityId('th');
     await expect(
       store.event(workspaceId, {
@@ -369,9 +392,29 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       await store.occurrence(workspaceId, { scheduleId: created.id, eventKey: 'pr-bad-queue' })
     ).toBeNull();
 
+    const ev1 = await store.event(workspaceId, {
+      scheduleId: created.id,
+      eventKey: 'pr-42',
+      sourceTurnId: first.turnId,
+      queueEntryId: pollQueueEntry.queueEntryId,
+      threadId: eventThreadId,
+      prompt: 'Handle PR #42',
+    });
+    const ev2 = await store.event(workspaceId, {
+      scheduleId: created.id,
+      eventKey: 'pr-42',
+      sourceTurnId: first.turnId,
+      queueEntryId: pollQueueEntry.queueEntryId,
+      threadId: allocateEntityId('th'),
+      prompt: 'Duplicate PR #42',
+    });
+    expect(ev2.id).toBe(ev1.id);
+    expect(ev2.snapshot.threadId).toBe(eventThreadId);
+
     // 9. History returns expired range + occurrences with turnPublished flag.
     const history = await store.listHistory(created.id, 50, undefined, workspaceId, memberCaller);
     expect(history.items.some((e) => e.kind === 'expired-range')).toBe(true);
+    expect(history.items.some((e) => e.kind === 'occurrence' && e.record.id === ev1.id)).toBe(true);
     const slotHistory = history.items.find(
       (e) => e.kind === 'occurrence' && e.record.id === first.id
     );
@@ -388,13 +431,19 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       'automation.update',
       'automation.fire',
       'automation.fire',
+      'automation.fire',
       'automation.delete',
+      'automation.admission.accepted',
     ]);
-    const defAudits = audits.filter((a) => a.action !== 'automation.fire');
-    const fireAudits = audits.filter((a) => a.action === 'automation.fire');
+    const defAudits = audits.filter(
+      (a) => a.action !== 'automation.fire' && a.action !== 'automation.admission.accepted'
+    );
+    const autoAudits = audits.filter(
+      (a) => a.action === 'automation.fire' || a.action === 'automation.admission.accepted'
+    );
     expect(defAudits.every((a) => a.actor.kind === 'user' && a.actor.id === userId)).toBe(true);
     expect(
-      fireAudits.every(
+      autoAudits.every(
         (a) =>
           a.actor.kind === 'automation' &&
           a.actor.id === created.id &&
@@ -801,7 +850,21 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       outcome: 'succeeded',
     });
 
-    // Real Core enqueue + Turn creation.
+    // User caller refused on recordRefusal before and after acceptance.
+    await expect(
+      client.write(target, automationStorageOps.recordRefusal, {
+        workspaceId,
+        caller: callerA,
+        queueEntryId: slot!.queueEntryId,
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: slot!.queueEntryId }))?.outcome
+    ).toBeNull();
+
+    // Real Core enqueue + Turn creation (atomically commits acceptance via Execution's guard).
     await enqueueSchedulerAdmissionOffMain(
       dataRoot,
       {
@@ -836,8 +899,11 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       agentProfileId: null,
       requestId: slot!.requestId,
     });
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: slot!.queueEntryId }))?.outcome?.kind
+    ).toBe('accepted');
 
-    // User caller refused on event.
+    // User caller refused on event (fresh AND duplicate replay).
     const evThread = allocateEntityId('th');
     await expect(
       client.write(target, automationStorageOps.event, {
@@ -858,6 +924,32 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(
       await store.occurrence(workspaceId, { scheduleId: schedA.id, eventKey: 'ev-user-attempt' })
     ).toBeNull();
+
+    const validEvent = await store.event(workspaceId, {
+      scheduleId: schedA.id,
+      eventKey: 'ev-core-1',
+      sourceTurnId: slot!.turnId,
+      queueEntryId: slot!.queueEntryId,
+      threadId: evThread,
+      prompt: 'Core event.',
+    });
+    expect(validEvent.source.kind).toBe('event');
+    await expect(
+      client.write(target, automationStorageOps.event, {
+        workspaceId,
+        caller: callerA,
+        generation: 1,
+        scheduleId: schedA.id,
+        eventKey: 'ev-core-1',
+        sourceTurnId: slot!.turnId,
+        queueEntryId: slot!.queueEntryId,
+        threadId: evThread,
+        prompt: 'Core event.',
+        timestamp: '2026-12-22T01:06:04.000Z',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
 
     // Probe 3b: Legacy split binding (stored authorization.userId = B != responsibleUserId = A) is NOT relabelled and starts NO runnable work!
     const splitId = allocateEntityId('auto');
@@ -1061,6 +1153,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       requestId: slot1!.requestId,
     });
     expect(repeatTurn.id).toBe(slot1!.turnId);
+    // Acceptance committed atomically with Turn creation, so dispatch is admissible immediately.
+    expect(await checkDispatchAdmissibleOffMain(store, queued1)).toBe(true);
     // A queue entry whose modelId/profileRef does not match the occurrence is refused at dispatch.
     expect(
       await checkDispatchAdmissibleOffMain(store, { ...queued1, modelId: 'other-model' })
@@ -1109,12 +1203,17 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
     await expect(getTurnMetadata(historyScope, slot2!.turnId)).rejects.toThrow();
 
-    // Queue reservation is cancelled (freeing queue slot).
+    // Queue reservation is cancelled (freeing queue slot), and worker closes refusal from exact cancelled reservation.
     const cancelled2 = await cancelSchedulerAdmissionOffMain(dataRoot, {
       workspaceId,
       queueEntryId: queued2.queueEntryId,
     });
     expect(cancelled2.status).toBe('cancelled');
+    const refused2 = await store.recordRefusal(slot2!, { check: 'reservation_closed' });
+    expect(refused2.outcome?.kind).toBe('refused');
+    expect(refused2.outcome?.kind === 'refused' ? refused2.outcome.reason : null).toBe(
+      'admission_failed'
+    );
 
     // Separate case: Remove A BEFORE scan -> due slot at 01:10 is NOT promoted to runnable work, and event refuses!
     const afterRemoveCandidates = await store.collectScanCandidates('2026-12-22T01:10:30.000Z');
@@ -1160,29 +1259,32 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
     // Composition A1: cold composed Automation requests make ZERO Main-thread better-sqlite3 prepares!
-    const executionModule = createExecutionModule({
-      dataRoot,
-      mode: 'server',
-      bootId: 'boot_comp_test',
-      releaseIdentity: { version: '0.2.0', commit: '0'.repeat(40), dirty: false },
-      runtimeConfig: {
-        current: () => ({
-          openKitConfig: {},
-          workspaceConfigs: [
-            {
-              workspaceId,
-              path: join(dataRoot, 'workspaces', workspaceId, 'workspace.json'),
-              config: { workspace: {} },
-            },
-          ],
-        }),
-      } as unknown as CoreServices['runtimeConfig'],
-      vault: {} as unknown as CoreServices['vault'],
-      fileAdmission: {} as unknown as CoreServices['fileAdmission'],
-      readiness: () => ({}) as unknown as ReturnType<CoreServices['readiness']>,
-      shutdown: {} as unknown as CoreServices['shutdown'],
-      invoke: async () => undefined,
-    });
+    const executionModule = createExecutionModule(
+      {
+        dataRoot,
+        mode: 'server',
+        bootId: 'boot_comp_test',
+        releaseIdentity: { version: '0.2.0', commit: '0'.repeat(40), dirty: false },
+        runtimeConfig: {
+          current: () => ({
+            openKitConfig: {},
+            workspaceConfigs: [
+              {
+                workspaceId,
+                path: join(dataRoot, 'workspaces', workspaceId, 'workspace.json'),
+                config: { workspace: {} },
+              },
+            ],
+          }),
+        } as unknown as CoreServices['runtimeConfig'],
+        vault: {} as unknown as CoreServices['vault'],
+        fileAdmission: {} as unknown as CoreServices['fileAdmission'],
+        readiness: () => ({}) as unknown as ReturnType<CoreServices['readiness']>,
+        shutdown: {} as unknown as CoreServices['shutdown'],
+        invoke: async () => undefined,
+      } as unknown as CoreServices,
+      { objectExchange: {} as never } as never
+    );
     const ops = executionModule.operations!;
     let mainPrepares = 0;
     const origPrepare = Database.prototype.prepare;
@@ -1554,5 +1656,571 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       requestId: cancelReqId,
       outcome: 'cancelled',
     });
+  });
+
+  it('design-auto-settle-1222 falsifying probe: foreign cancelled reservation on Monday queue key holds Monday as recovery_required across restart and repeated scans', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, userId, threadId, coreDb, memberCaller, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    let clock = '2026-12-22T03:00:00.000Z';
+    const store = new AutomationStore(coreDb, () => clock);
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+
+    const schedule = await store.createAutomation(memberAuth, {
+      workspaceId,
+      name: 'Monday morning report',
+      threadId,
+      intervalSeconds: 300,
+      prompt: 'Run Monday summary.',
+    });
+    await store.updateAutomation(memberAuth, workspaceId, schedule.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: '2026-12-22T03:00:00.000Z',
+    });
+
+    // Issue Monday's slot.
+    clock = '2026-12-22T03:00:30.000Z';
+    const [monday] = await store.collectScanCandidates(clock);
+    expect(monday).toBeDefined();
+    expect(monday!.outcome).toBeNull();
+
+    // Occupy Monday's queue key with a foreign request (different requestId, valid own inputHash), then cancel it.
+    const foreignRequestId = '00000000-0000-7000-8000-000000007777';
+    const foreignQueued = await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      {
+        queueEntryId: monday!.queueEntryId,
+        backendId: 'nanohost',
+        requestId: foreignRequestId,
+        workspaceId,
+        threadId,
+        turnId: monday!.turnId,
+        inputRef: {
+          owner: { kind: 'workspace', workspaceId },
+          inputId: deriveEntityId('it', ['task-user', monday!.turnId]),
+          digest: monday!.inputDigest,
+        },
+        workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+        requestedAgentId: 'agent-default',
+        profileRef: null,
+        modelId: null,
+        triggerActor: monday!.snapshot.actor,
+        now: () => '2026-12-22T03:00:31.000Z',
+      },
+      CORE_CALLER
+    );
+    expect(foreignQueued.requestId).toBe(foreignRequestId);
+    await cancelSchedulerAdmissionOffMain(dataRoot, {
+      workspaceId,
+      queueEntryId: monday!.queueEntryId,
+    });
+
+    // Reopen normally and run the scanner TWICE.
+    await shutdownAllCoreStorageClients();
+    const reopenedStore = new AutomationStore(coreDb, () => clock);
+    const scanDeps = {
+      schedules: reopenedStore,
+      now: () => '2026-12-22T03:01:00.000Z',
+      resolveSelection: () => ({
+        kind: 'ready' as const,
+        agentId: 'agent-default',
+        profileRef: null,
+        modelId: null,
+        captureCoverage: { scope: 'server' as const, value: 'on' as const },
+      }),
+    };
+    const scan1 = await runAutomationScanOnce(scanDeps);
+    const scan2 = await runAutomationScanOnce(scanDeps);
+    expect(scan1).toHaveLength(1);
+    expect(scan1[0]!.status).toBe('held');
+    expect(scan2).toHaveLength(1);
+    expect(scan2[0]!.status).toBe('held');
+
+    // Foreign row is unchanged.
+    const foreignAfter = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+      queueEntryId: monday!.queueEntryId,
+      turnId: monday!.turnId,
+    });
+    expect(foreignAfter.kind).toBe('one');
+    if (foreignAfter.kind === 'one') {
+      expect(foreignAfter.entry.requestId).toBe(foreignRequestId);
+      expect(foreignAfter.entry.status).toBe('cancelled');
+    }
+
+    // Monday remains outstanding (outcome === null), still visible in due scan, and NO Turn was created.
+    const mondayAfter = await reopenedStore.occurrence(workspaceId, {
+      queueEntryId: monday!.queueEntryId,
+    });
+    expect(mondayAfter?.outcome).toBeNull();
+    const dueAgain = await reopenedStore.collectScanCandidates('2026-12-22T03:01:30.000Z');
+    expect(dueAgain.some((occ) => occ.id === monday!.id)).toBe(true);
+    await expect(getTurnMetadata(historyScope, monday!.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // Direct refusal and direct Turn creation both refuse.
+    await expect(reopenedStore.recordRefusal(monday!)).rejects.toBeInstanceOf(
+      AutomationMutationError
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: monday!.queueEntryId,
+        generation: monday!.generation,
+        turnId: monday!.turnId,
+        threadId: monday!.snapshot.threadId,
+        triggerActor: monday!.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: monday!.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+
+    // Visible in automation.history as recovery_required and barred from dispatch.
+    const autoOps = createAutomationOperationImplementations({
+      automationStore: reopenedStore,
+      dataRoot,
+    });
+    const historyResp = await autoOps['automation.history'](
+      { automationId: schedule.id, limit: 20 },
+      {
+        kind: 'public',
+        caller: memberCaller,
+        resolvedLineage: { workspaceId, ownerUserId: userId },
+      } as unknown as Parameters<(typeof autoOps)['automation.history']>[1]
+    );
+    const mondayHistory = historyResp.items.find(
+      (item) => item.kind === 'occurrence' && item.record.id === monday!.id
+    );
+    expect(mondayHistory?.kind).toBe('occurrence');
+    if (mondayHistory?.kind === 'occurrence') {
+      expect(mondayHistory.record.state).toBe('recovery_required');
+      expect(mondayHistory.record.publicationIssue).toBe('turn_contradictory');
+      expect(mondayHistory.record.turnId).toBeNull();
+    }
+    expect(await verifyAutomationQueueEntryForDispatch(reopenedStore, foreignQueued)).toBeNull();
+  });
+
+  it('deciding checks: lost reply at creation, refusal without proof vs worker-proved refusal, cancelled before and after creation, and unknown-field guard preservation', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, userId, threadId, coreDb, memberCaller, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T04:00:00.000Z');
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    const autoOps = createAutomationOperationImplementations({
+      automationStore: store,
+      dataRoot,
+    });
+    const historyCtx = {
+      kind: 'public',
+      caller: memberCaller,
+      resolvedLineage: { workspaceId, ownerUserId: userId },
+    } as unknown as Parameters<(typeof autoOps)['automation.history']>[1];
+
+    const readySelection = () => ({
+      kind: 'ready' as const,
+      agentId: 'agent-default',
+      profileRef: null,
+      modelId: null,
+      captureCoverage: { scope: 'server' as const, value: 'on' as const },
+    });
+
+    const makeSlot = async (label: string, minuteOffset: number, targetThreadId = threadId) => {
+      const sched = await store.createAutomation(memberAuth, {
+        workspaceId,
+        name: label,
+        threadId: targetThreadId,
+        intervalSeconds: 300,
+        prompt: `Prompt for ${label}.`,
+      });
+      await store.updateAutomation(memberAuth, workspaceId, sched.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: `2026-12-22T04:${String(minuteOffset).padStart(2, '0')}:00.000Z`,
+      });
+      const candidates = await store.collectScanCandidates(
+        `2026-12-22T04:${String(minuteOffset + 1).padStart(2, '0')}:00.000Z`
+      );
+      const occ = candidates.find((c) => c.scheduleId === sched.id);
+      expect(occ).toBeDefined();
+      return { sched, occ: occ! };
+    };
+
+    // 1. Lost reply at creation: commit succeeds durably in worker, caller loses reply -> answered by reading!
+    const lostThreadId = allocateEntityId('th');
+    await seedWorkspaceThread(fixture, lostThreadId);
+    const { occ: occLost } = await makeSlot('Lost reply slot', 0, lostThreadId);
+    let createCalls = 0;
+    const lostResult = await publishAutomationOccurrence(
+      {
+        schedules: store,
+        resolveSelection: readySelection,
+        now: () => '2026-12-22T04:01:05.000Z',
+        createTurn: async (scope, input) => {
+          createCalls += 1;
+          await createAutomationTurn(scope, input);
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        },
+      },
+      occLost
+    );
+    expect(createCalls).toBe(1);
+    expect(lostResult.status).toBe('accepted');
+    if (lostResult.status === 'accepted') {
+      expect(lostResult.turn.id).toBe(occLost.turnId);
+      expect(lostResult.occurrence.outcome?.kind).toBe('accepted');
+    }
+    // Reopen after restart: scanner sees occurrence is already settled and creates no duplicate Turn.
+    await shutdownAllCoreStorageClients();
+    const afterLostRestart = await store.occurrence(workspaceId, {
+      queueEntryId: occLost.queueEntryId,
+    });
+    expect(afterLostRestart?.outcome?.kind).toBe('accepted');
+    const lostReservation = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+      queueEntryId: occLost.queueEntryId,
+      turnId: occLost.turnId,
+    });
+    expect(lostReservation.kind).toBe('one');
+    if (lostReservation.kind === 'one') {
+      expect(
+        (await verifyAutomationQueueEntryForDispatch(store, lostReservation.entry))?.occurrence.id
+      ).toBe(occLost.id);
+    }
+
+    // 2. Refusal without proof refuses fail-closed; worker-proved busy Thread refusal commits with worker clock + Audit!
+    const idleThreadId = allocateEntityId('th');
+    await seedWorkspaceThread(fixture, idleThreadId);
+    const { occ: occUnproved } = await makeSlot('Unproved refusal slot', 5, idleThreadId);
+    await expect(store.recordRefusal(occUnproved)).rejects.toBeInstanceOf(AutomationMutationError);
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: occUnproved.queueEntryId }))?.outcome
+    ).toBeNull();
+
+    // Seed an active Turn on idleThreadId -> worker itself now proves thread_busy!
+    await createTurn(historyScope, {
+      turn: {
+        id: allocateEntityId('tu'),
+        owner: { kind: 'workspace', workspaceId },
+        threadId: idleThreadId,
+        triggerActor: { kind: 'user', id: userId },
+        error: null,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Blocking Turn',
+      start: true,
+    });
+    const busyRefused = await store.recordRefusal(occUnproved, { check: 'pre_enqueue' });
+    expect(busyRefused.outcome?.kind).toBe('refused');
+    expect(busyRefused.outcome?.kind === 'refused' ? busyRefused.outcome.reason : null).toBe(
+      'thread_busy'
+    );
+    // Exact replay of already refused occurrence preserves original timestamp without a second write.
+    const busyReplay = await store.recordRefusal(occUnproved, { check: 'pre_enqueue' });
+    expect(busyReplay.outcome).toEqual(busyRefused.outcome);
+
+    // 3. Cancelled BEFORE creation: createAutomationTurn refuses and scanner closes refused with cancelled state.
+    const cancelBeforeThreadId = allocateEntityId('th');
+    await seedWorkspaceThread(fixture, cancelBeforeThreadId);
+    const { sched: schedCancelBefore, occ: occCancelBefore } = await makeSlot(
+      'Cancelled before creation',
+      10,
+      cancelBeforeThreadId
+    );
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      {
+        queueEntryId: occCancelBefore.queueEntryId,
+        backendId: 'nanohost',
+        requestId: occCancelBefore.requestId,
+        workspaceId,
+        threadId: cancelBeforeThreadId,
+        turnId: occCancelBefore.turnId,
+        inputRef: {
+          owner: { kind: 'workspace', workspaceId },
+          inputId: deriveEntityId('it', ['task-user', occCancelBefore.turnId]),
+          digest: occCancelBefore.inputDigest,
+        },
+        workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+        requestedAgentId: 'agent-default',
+        profileRef: null,
+        modelId: null,
+        triggerActor: occCancelBefore.snapshot.actor,
+        now: () => '2026-12-22T04:11:01.000Z',
+      },
+      CORE_CALLER
+    );
+    await cancelSchedulerAdmissionOffMain(dataRoot, {
+      workspaceId,
+      queueEntryId: occCancelBefore.queueEntryId,
+    });
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occCancelBefore.queueEntryId,
+        generation: occCancelBefore.generation,
+        turnId: occCancelBefore.turnId,
+        threadId: cancelBeforeThreadId,
+        triggerActor: occCancelBefore.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occCancelBefore.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occCancelBefore.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+    const cancelBeforePub = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection },
+      occCancelBefore
+    );
+    expect(cancelBeforePub.status).toBe('refused');
+    const cancelBeforeHist = await autoOps['automation.history'](
+      { automationId: schedCancelBefore.id, limit: 10 },
+      historyCtx
+    );
+    const cancelBeforeItem = cancelBeforeHist.items.find(
+      (item) => item.kind === 'occurrence' && item.record.id === occCancelBefore.id
+    );
+    expect(cancelBeforeItem?.kind).toBe('occurrence');
+    if (cancelBeforeItem?.kind === 'occurrence') {
+      expect(cancelBeforeItem.record.state).toBe('cancelled');
+      expect(cancelBeforeItem.record.schedulerStatus).toBe('cancelled');
+      expect(cancelBeforeItem.record.turnId).toBeNull();
+    }
+
+    // 4. Cancelled AFTER creation: Turn cancelled while queue still says queued -> shows cancelled + discrepancy, bars dispatch!
+    const cancelAfterThreadId = allocateEntityId('th');
+    await seedWorkspaceThread(fixture, cancelAfterThreadId);
+    const { sched: schedCancelAfter, occ: occCancelAfter } = await makeSlot(
+      'Cancelled after creation',
+      15,
+      cancelAfterThreadId
+    );
+    const cancelAfterPub = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection },
+      occCancelAfter
+    );
+    expect(cancelAfterPub.status).toBe('accepted');
+    const queuedAfterEntry = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+      queueEntryId: occCancelAfter.queueEntryId,
+      turnId: occCancelAfter.turnId,
+    });
+    expect(queuedAfterEntry.kind).toBe('one');
+    await cancelTurn(historyScope, occCancelAfter.turnId, { outcome: 'cancelled' });
+    if (queuedAfterEntry.kind === 'one') {
+      expect(await verifyAutomationQueueEntryForDispatch(store, queuedAfterEntry.entry)).toBeNull();
+    }
+    const cancelAfterHist = await autoOps['automation.history'](
+      { automationId: schedCancelAfter.id, limit: 10 },
+      historyCtx
+    );
+    const cancelAfterItem = cancelAfterHist.items.find(
+      (item) => item.kind === 'occurrence' && item.record.id === occCancelAfter.id
+    );
+    expect(cancelAfterItem?.kind).toBe('occurrence');
+    if (cancelAfterItem?.kind === 'occurrence') {
+      expect(cancelAfterItem.record.state).toBe('cancelled');
+      expect(cancelAfterItem.record.publicationIssue).toBe('turn_contradictory');
+      expect(cancelAfterItem.record.turnId).toBe(occCancelAfter.turnId);
+    }
+
+    // Cancelling the queue entry too resolves the T3 pre-start closure cleanly while preserving prior acceptance.
+    await cancelSchedulerAdmissionOffMain(dataRoot, {
+      workspaceId,
+      queueEntryId: occCancelAfter.queueEntryId,
+    });
+    const cancelBothHist = await autoOps['automation.history'](
+      { automationId: schedCancelAfter.id, limit: 10 },
+      historyCtx
+    );
+    const cancelBothItem = cancelBothHist.items.find(
+      (item) => item.kind === 'occurrence' && item.record.id === occCancelAfter.id
+    );
+    if (cancelBothItem?.kind === 'occurrence') {
+      expect(cancelBothItem.record.state).toBe('cancelled');
+      expect(cancelBothItem.record.publicationIssue).toBeNull();
+      expect(cancelBothItem.record.turnId).toBe(occCancelAfter.turnId);
+    }
+
+    // 5. Unknown additive JSON fields on recurring_occurrences are preserved by the guarded write-once update.
+    const additiveThreadId = allocateEntityId('th');
+    await seedWorkspaceThread(fixture, additiveThreadId);
+    const { occ: occAdditive } = await makeSlot(
+      'Additive field preservation',
+      20,
+      additiveThreadId
+    );
+    await shutdownAllCoreStorageClients();
+    const wsAdditive = new Database(fixture.wsPath);
+    try {
+      const row = wsAdditive
+        .prepare('SELECT record_json FROM recurring_occurrences WHERE id = ?')
+        .get(occAdditive.id) as { record_json: string };
+      const parsed = JSON.parse(row.record_json) as Record<string, unknown>;
+      parsed.futureAdditiveTag = 'keep-me-v2';
+      wsAdditive
+        .prepare('UPDATE recurring_occurrences SET record_json = ? WHERE id = ?')
+        .run(JSON.stringify(parsed), occAdditive.id);
+    } finally {
+      wsAdditive.close();
+    }
+    const additivePub = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection },
+      occAdditive
+    );
+    expect(additivePub.status).toBe('accepted');
+    await shutdownAllCoreStorageClients();
+    const wsVerifyAdditive = new Database(fixture.wsPath);
+    try {
+      const row = wsVerifyAdditive
+        .prepare('SELECT record_json FROM recurring_occurrences WHERE id = ?')
+        .get(occAdditive.id) as { record_json: string };
+      const parsed = JSON.parse(row.record_json) as Record<string, unknown>;
+      expect(parsed.futureAdditiveTag).toBe('keep-me-v2');
+      expect((parsed.outcome as { kind: string }).kind).toBe('accepted');
+    } finally {
+      wsVerifyAdditive.close();
+    }
+
+    // 6. Existing matched row with missing decision (queued reservation + cancelled Turn, outcome: null) stays held!
+    const decisionHeld = decideOccurrenceAdmission({
+      occurrence: { ...occCancelAfter, outcome: null },
+      reservation: queuedAfterEntry.kind === 'one' ? queuedAfterEntry.entry : null,
+      turn: await getTurnMetadata(historyScope, occCancelAfter.turnId),
+    });
+    expect(decisionHeld).toMatchObject({
+      kind: 'undecided',
+      state: 'recovery_required',
+      publicationIssue: 'turn_contradictory',
+    });
+  });
+
+  it('deciding check: duplicate external poll after a restart returns the original verified child work without launching a replacement', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T05:00:00.000Z');
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+
+    const schedule = await store.createAutomation(memberAuth, {
+      workspaceId,
+      name: 'PR watcher poll',
+      threadId,
+      intervalSeconds: 300,
+      prompt: 'Poll upstream PRs.',
+    });
+    await store.updateAutomation(memberAuth, workspaceId, schedule.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: '2026-12-22T05:00:00.000Z',
+    });
+    const [pollSlot] = await store.collectScanCandidates('2026-12-22T05:00:10.000Z');
+    expect(pollSlot).toBeDefined();
+
+    const deps = {
+      schedules: store,
+      now: () => '2026-12-22T05:00:15.000Z',
+      resolveSelection: () => ({
+        kind: 'ready' as const,
+        agentId: 'agent-default',
+        profileRef: null,
+        modelId: null,
+        captureCoverage: { scope: 'server' as const, value: 'on' as const },
+      }),
+    };
+
+    const pollPub = await publishAutomationOccurrence(deps, pollSlot!);
+    expect(pollPub.status).toBe('accepted');
+
+    const pollSource = {
+      workspaceId,
+      threadId,
+      turnId: pollSlot!.turnId,
+      launchId: allocateEntityId('launch'),
+      packageSnapshotId: 'pkg_poll_snap_1',
+      triggerActor: pollSlot!.snapshot.actor,
+    };
+
+    // Before the poll Turn is running, external poll submission is denied.
+    await expect(
+      submitExternalPollEvent(deps, {
+        source: pollSource,
+        eventKey: 'github:pr-101',
+        prompt: 'Review PR #101',
+      })
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+
+    // Move poll Turn to running (T1) while reservation is still queued -> denied (requires admitted entry).
+    await recordTurn(historyScope, pollSlot!.turnId, { start: true });
+    await expect(
+      submitExternalPollEvent(deps, {
+        source: pollSource,
+        eventKey: 'github:pr-101',
+        prompt: 'Review PR #101',
+      })
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+
+    // Admit the poll's scheduler reservation (matching scheduler claim before dispatch).
+    await shutdownAllCoreStorageClients();
+    const coreAdmitPoll = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmitPoll
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(pollSlot!.queueEntryId);
+    } finally {
+      coreAdmitPoll.close();
+    }
+
+    // First external poll creates isolated child worker Thread, reserves in scheduler, creates child Turn, and commits acceptance atomically.
+    const firstPoll = await submitExternalPollEvent(deps, {
+      source: pollSource,
+      eventKey: 'github:pr-101',
+      prompt: 'Review PR #101',
+    });
+    expect(firstPoll.duplicate).toBe(false);
+    expect(firstPoll.status).toBe('accepted');
+    if (firstPoll.status !== 'accepted') throw new Error('Expected accepted child event.');
+    expect(firstPoll.occurrence.source.kind).toBe('event');
+    expect(firstPoll.occurrence.outcome?.kind).toBe('accepted');
+    const childThread = await getThread(historyScope, firstPoll.occurrence.snapshot.threadId);
+    expect(childThread.parentThreadId).toBe(threadId);
+    expect(childThread.threadSource).toBe('worker');
+    expect(childThread.visibility).toBe('workspace');
+
+    // Full storage worker restart!
+    await shutdownAllCoreStorageClients();
+    const reopenedStore = new AutomationStore(coreDb, () => '2026-12-22T05:01:00.000Z');
+    const reopenedDeps = { ...deps, schedules: reopenedStore };
+
+    // Duplicate poll after restart returns the exact original verified child Turn and launches no replacement.
+    const dupPoll = await submitExternalPollEvent(reopenedDeps, {
+      source: pollSource,
+      eventKey: 'github:pr-101',
+      prompt: 'Review PR #101',
+    });
+    expect(dupPoll.duplicate).toBe(true);
+    expect(dupPoll.status).toBe('accepted');
+    if (dupPoll.status === 'accepted') {
+      expect(dupPoll.occurrence.id).toBe(firstPoll.occurrence.id);
+      expect(dupPoll.occurrence.snapshot.threadId).toBe(firstPoll.occurrence.snapshot.threadId);
+      expect(dupPoll.turn.id).toBe(firstPoll.turn.id);
+    }
+
+    // Changed prompt on the same eventKey refuses 409 automation_conflict.
+    await expect(
+      submitExternalPollEvent(reopenedDeps, {
+        source: pollSource,
+        eventKey: 'github:pr-101',
+        prompt: 'Changed prompt for PR #101',
+      })
+    ).rejects.toMatchObject({ code: 'automation_conflict', status: 409 });
   });
 });
