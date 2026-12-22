@@ -71,6 +71,7 @@ const UsageReadContinuation = z
 /** Live Gateway objects shared with later modules (Vault, Supply, Execution). */
 export interface GatewayModule extends CoreModule {
   readonly dispatcher: LLMGatewayProviderDispatcher;
+  readonly gatewayUsageTracker: GatewayUsageTracker;
   readonly providerSubscriptionAccountManager: ProviderSubscriptionAccountManager;
   readonly workerMcpGateway: WorkerMcpGateway;
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
@@ -220,6 +221,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   return {
     owner: 'Gateway',
     dispatcher,
+    gatewayUsageTracker,
     providerSubscriptionAccountManager,
     workerMcpGateway,
     providerCredentialConfigured,

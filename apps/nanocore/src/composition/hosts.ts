@@ -61,6 +61,10 @@ export interface HostsCoreModule extends CoreModule {
   readonly objectExchange: NanoHostObjectExchange;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
   readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
+  readonly readNanoHostTargetAsync: (
+    targetId: string,
+    signal?: AbortSignal
+  ) => Promise<NanoHostRuntimeTargetReadResult>;
 }
 
 /** Hosts: NanoHost enrollment, transport credentials, session admission, and RuntimeTarget status. */
@@ -311,6 +315,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     renewHostLease: (targetId, physicalEpoch) => {
       readinessController?.renewHostLease(targetId, physicalEpoch);
     },
+    readNanoHostTargetAsync,
     operations: createNanoHostOperationImplementations({
       coreDb: { dataRoot },
       mode,
