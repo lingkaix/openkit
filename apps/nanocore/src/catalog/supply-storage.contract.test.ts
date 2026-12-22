@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
@@ -1853,5 +1853,140 @@ describe('Supply storage and composition contract', () => {
     expect(serverAfter.mcp.entries.find((item) => item.id === 'protected-tool')?.availability).toBe(
       'available'
     );
+  });
+
+  it('scopes Server command request keys by initiating actor across live and expired receipts and refuses Workspace revision replay when catalog.json is missing (A-PRT-102, A-PRT-105..106)', async () => {
+    const { fixture, members, ops } = setup(2);
+    const [adminA, adminB] = members as [string, string];
+    const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
+    const callerB = { kind: 'user' as const, userId: adminB, isDeploymentAdministrator: true };
+    const senderA = { actor: { kind: 'user' as const, id: adminA } };
+    const senderB = { actor: { kind: 'user' as const, id: adminB } };
+    const sharedReqId = randomUUID();
+
+    // Two distinct administrators may use the same Server request UUID independently.
+    const cmdA = {
+      requestId: sharedReqId,
+      expectedRevision: 0,
+      displayName: 'Admin A Tool',
+      allowedTools: [] as string[],
+      declaration: { kind: 'http' as const, endpoint: 'https://admin-a.example.test/mcp' },
+    };
+    const first = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: cmdA,
+    });
+    expect(first.replayed).toBe(false);
+    expect(first.value.revision).toBe(1);
+
+    const cmdB = {
+      requestId: sharedReqId,
+      expectedRevision: 1,
+      displayName: 'Admin B Tool',
+      allowedTools: [] as string[],
+      declaration: { kind: 'http' as const, endpoint: 'https://admin-b.example.test/mcp' },
+    };
+    const second = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerB,
+      sender: senderB,
+      command: cmdB,
+    });
+    expect(second.replayed).toBe(false);
+    expect(second.value.revision).toBe(2);
+
+    // Each actor replays its own result and conflicts on changed input under its own key.
+    const replayA = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: cmdA,
+    });
+    expect(replayA).toMatchObject({ replayed: true, value: { revision: 1 } });
+    const replayB = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerB,
+      sender: senderB,
+      command: cmdB,
+    });
+    expect(replayB).toMatchObject({ replayed: true, value: { revision: 2 } });
+    await expect(
+      createServerMcpOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: { ...cmdA, displayName: 'Changed Admin A Tool' },
+      })
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Expire both Server receipts and confirm actor-scoped Audit fallback still separates both actors.
+    fixture.core
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(sharedReqId);
+    const expiredReplayA = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerA,
+      sender: senderA,
+      command: cmdA,
+    });
+    expect(expiredReplayA).toMatchObject({ replayed: true, value: { revision: 1 } });
+    const expiredReplayB = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerB,
+      sender: senderB,
+      command: cmdB,
+    });
+    expect(expiredReplayB).toMatchObject({ replayed: true, value: { revision: 2 } });
+    await expect(
+      createServerMcpOffMain(fixture.dataRoot, {
+        caller: callerA,
+        sender: senderA,
+        command: { ...cmdA, displayName: 'Changed After Expiry' },
+      })
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Workspace revision-only replay (skill-select) also verifies canonical catalog presence.
+    const importRes = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Replay Check Skill',
+          activate: true,
+          tree: skillTree('replay-check-skill', 'v1 body'),
+        },
+        ctx
+      )
+    );
+    const selectReqId = randomUUID();
+    const selectInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: selectReqId,
+      skillId: importRes.entry.id,
+      digest: importRes.version.digest,
+      expectedCurrentDigest: importRes.version.digest,
+      expectedRevision: 1,
+    };
+    const selected = await runAs(fixture, adminA, (ctx) =>
+      ops['catalog.skill-select'](selectInput, ctx)
+    );
+    expect(selected.revision).toBe(2);
+
+    const wsCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
+      kind: 'workspace',
+      workspaceId: fixture.workspaceId,
+    });
+    const wsCatalogBackup = `${wsCatalogPath}.offline`;
+    renameSync(wsCatalogPath, wsCatalogBackup);
+    try {
+      await expect(
+        runAs(fixture, adminA, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    } finally {
+      renameSync(wsCatalogBackup, wsCatalogPath);
+    }
+    expect(
+      await runAs(fixture, adminA, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
+    ).toEqual(selected);
   });
 });
