@@ -23,6 +23,7 @@ import {
   audit,
   parseCommand,
   refuse,
+  refuseRepeatedCommand,
   type ThreadCommandRequest,
   text,
   visibleThread,
@@ -298,8 +299,8 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         responseId: turnId,
       }),
       authorizeReplay: authorizeHistoryCaller,
-      // Stopping a Turn again does no harm, and one that has ended is refused anyway.
-      checkPriorEffectOnMiss: () => undefined,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: InterruptTurnInput) =>
+        refuseRepeatedCommand(tx, 'turn.interrupt', input, input.threadId, input.turnId),
     },
     handler: (ctx: StorageWriteContext, input: InterruptTurnInput): void => {
       const row = stoppableTurn(ctx.tx, input);

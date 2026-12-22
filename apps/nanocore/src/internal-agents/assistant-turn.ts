@@ -177,6 +177,8 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         );
       return result;
     },
+    /** Whether a Turn runs here and can be stopped. */
+    runs: (turnId: string): boolean => runs.has(turnId),
     /** Stops a Turn that runs here and waits for its end. Returns false for any other Turn. */
     interrupt: async (turnId: string): Promise<boolean> => {
       const live = runs.get(turnId);

@@ -156,19 +156,23 @@ export function audit(
 
 /**
  * Without a live receipt, an Audit record of the same request proves that the change was made
- * before. Making it again could undo a later change of another person.
+ * before. Making it again could undo a later change of another person. A command on a Turn belongs to
+ * its Turn and its person, because two people can use the same request id.
  */
-function refuseRepeatedCommand(
+export function refuseRepeatedCommand(
   tx: StorageReadTx,
   command: Command,
   input: ThreadCommandRequest,
-  threadId: string
+  threadId: string,
+  turnId?: string
 ): void {
   const earlier = tx.get(
-    'SELECT 1 FROM audit_events WHERE request_id = ? AND action = ? AND thread_id = ? LIMIT 1',
+    `SELECT 1 FROM audit_events WHERE request_id = ? AND action = ? AND thread_id = ?
+     ${turnId ? "AND turn_id = ? AND json_extract(actor_json, '$.id') = ?" : ''} LIMIT 1`,
     input.requestId,
     command,
-    threadId
+    threadId,
+    ...(turnId ? [turnId, input.actor.id] : [])
   );
   if (earlier) refuse('recovery_required', 'expired-receipt');
 }

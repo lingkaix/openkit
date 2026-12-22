@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { CoreServices } from '../composition/core-module.js';
+import { createAssistantTurns } from '../internal-agents/assistant-turn.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { submitConversationTurn } from './conversation-turns.js';
 import { openThread } from './thread-commands.js';
+import { createTurnAdmission } from './turn-admission.js';
 import { workerInputId } from './turn-command-operations.js';
 import { admitStartedTurn, recordTurnInterruption } from './turn-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
@@ -186,6 +190,60 @@ it('A-FLT-59: a stop decides the end of a Turn whose Tool may have acted already
     status: 'interrupted',
     error,
   });
+});
+
+it('A-PRT-27: accepts no stop that nothing on this server can carry out', async () => {
+  const { signal } = new AbortController();
+  const { dataRoot, workspaceId } = fixture;
+  const { interrupt: stop } = createTurnAdmission({ dataRoot } as CoreServices, {
+    providerCredentialConfigured: () => false,
+    subscriptionAccounts: undefined,
+    assistantTurns: createAssistantTurns(dataRoot, signal),
+    execution: undefined,
+  });
+  const context = { ...from(OWNER), actorRef: from(OWNER).actor, caller: as(OWNER).caller, signal };
+  const ask = (threadId: string, turnId: string) =>
+    stop(
+      { workspaceId, threadId, turnId, requestId: randomUUID() },
+      context as unknown as AdmittedOperationContext
+    );
+  const threadId = await open();
+  const running = await runTool(threadId);
+  await expect(ask(threadId, running)).rejects.toMatchObject({ code: 'scheduler_unavailable' });
+  expect(audits('turn.interrupt')).toEqual([]);
+  expect((await getTurn(core(), running)).status).toBe('running');
+
+  // A queued Turn needs nobody to stop it.
+  const other = await open();
+  const { turn } = await start(other);
+  await ask(other, turn.id);
+  expect((await getTurn(core(), turn.id)).status).toBe('cancelled');
+});
+
+it.each([
+  ['a Turn that ended', false],
+  ['a Turn that still runs', true],
+])('A-PRT-41: does not repeat an expired request to stop %s', async (_what, running) => {
+  const threadId = await open();
+  const { turn } = await start(threadId);
+  if (running) await recordTurn(core(), turn.id, { start: true });
+  const requestId = randomUUID();
+  await interrupt(threadId, turn.id, OWNER, requestId);
+  fixture.workspace
+    .prepare(
+      `UPDATE idempotency_requests SET created_at = '2026-01-01T00:00:00.000Z',
+         expires_at = '2026-01-08T00:00:00.000Z' WHERE request_id = ?`
+    )
+    .run(requestId);
+  await expect(interrupt(threadId, turn.id, OWNER, requestId)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+  expect(audits('turn.interrupt')).toHaveLength(1);
+  // The same request id of another person is another request.
+  if (running)
+    expect(await interrupt(threadId, turn.id, MEMBER, requestId)).toMatchObject({
+      status: 'running',
+    });
 });
 
 it('hides a private Turn from a member who tries to stop it', async () => {

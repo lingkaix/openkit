@@ -51,13 +51,10 @@ export type TurnAdmission = ReturnType<typeof createTurnAdmission>;
 export function createTurnAdmission(services: CoreServices, ports: TurnAdmissionPorts) {
   const { admission, dataRoot, runtimeConfig } = services;
 
-  function requireExecution(): TurnExecution {
-    if (!ports.execution)
-      throw new OperationError(
-        'scheduler_unavailable',
-        'This server cannot run a Worker now. Nothing was started.',
-        503
-      );
+  function requireExecution(
+    explanation = 'This server cannot run a Worker now. Nothing was started.'
+  ): TurnExecution {
+    if (!ports.execution) throw new OperationError('scheduler_unavailable', explanation, 503);
     return ports.execution;
   }
 
@@ -219,7 +216,13 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       { workspaceId, threadId, turnId, requestId }: z.infer<typeof InterruptTurnRequestSchema>,
       context: AdmittedOperationContext
     ): Promise<void> => {
-      const turn = await recordTurnInterruption(historyOf(dataRoot, workspaceId, context), {
+      const history = historyOf(dataRoot, workspaceId, context);
+      const found = await findTurn(history, turnId);
+      // A request to stop is accepted only when something here can carry it out. A queued Turn needs
+      // nobody: it ends with the request.
+      if (found?.status === 'running' && !ports.assistantTurns.runs(turnId))
+        requireExecution('Nothing on this server can stop the Turn now. It was not changed.');
+      const turn = await recordTurnInterruption(history, {
         requestId,
         threadId,
         turnId,
@@ -227,8 +230,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         authentication: context.authentication ?? null,
       });
       if (turn.completedAt !== null || (await ports.assistantTurns.interrupt(turnId))) return;
-      requireExecution()
-        .stop({ workspaceId, threadId, turnId })
+      ports.execution
+        ?.stop({ workspaceId, threadId, turnId })
         .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));
     },
   };
