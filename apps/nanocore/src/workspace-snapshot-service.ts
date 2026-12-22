@@ -34,8 +34,8 @@ import {
   workspaceGenerationPath,
 } from './storage/fs-layout.js';
 import {
+  isProvenSqliteSidecarPath,
   isSqliteDatabasePath,
-  isSqliteSidecarPath,
   LIGHT_APP_DB_BASENAME,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   removeUnpublishedWorkspaceGeneration,
@@ -450,17 +450,23 @@ export async function captureWorkspaceBackupOffMain(
               const srcSubdir = join(workspaceRoot, subdir);
               if (!existsSync(srcSubdir)) continue;
               const relFiles = await walkRegularFiles(srcSubdir);
+              const knownLightAppDbFiles =
+                subdir === 'light-apps'
+                  ? new Set(
+                      relFiles.filter(
+                        (relFile) =>
+                          relFile.endsWith(`/${LIGHT_APP_DB_BASENAME}`) &&
+                          !relFile.includes('/snapshots/')
+                      )
+                    )
+                  : new Set<string>();
               for (const relFile of relFiles) {
-                if (isSqliteSidecarPath(relFile)) continue;
+                if (isProvenSqliteSidecarPath(relFile, knownLightAppDbFiles)) continue;
                 const fullRel = `${subdir}/${relFile}`;
                 const srcFile = join(srcSubdir, relFile);
                 const dstFile = join(stageDir, fullRel);
                 await mkdir(dirname(dstFile), { recursive: true });
-                if (
-                  subdir === 'light-apps' &&
-                  relFile.endsWith(`/${LIGHT_APP_DB_BASENAME}`) &&
-                  !relFile.includes('/snapshots/')
-                ) {
+                if (knownLightAppDbFiles.has(relFile)) {
                   await client.write(
                     core,
                     workspaceStorageOperations.ops.backupSnapshotWorkerStage,
@@ -683,6 +689,7 @@ export async function restoreWorkspaceBackupOffMain(
           manifest: verified.manifest,
           manifestDigest: verified.manifestDigest,
           currentRevision: existingReceipt.record.registryRevision,
+          interruptedTurnIds: existingReceipt.interruptedTurnIds,
         });
       }
 
@@ -842,6 +849,7 @@ export async function restoreWorkspaceBackupOffMain(
                     generation: nextGeneration,
                     expectedRegistryRevision: restoringRecord.registryRevision,
                     requestId: input.requestId,
+                    interruptedTurnIds: [...(stagedDb.value.interruptedTurnIds ?? [])],
                   },
                 }
               );

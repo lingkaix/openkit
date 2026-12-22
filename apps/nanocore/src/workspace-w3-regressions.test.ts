@@ -1,6 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -10,10 +18,11 @@ import { createKernelOperations } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
+import { prepareDatabases } from './storage/boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import { openCoreDb } from './storage/db.js';
-import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
+import { ensureLayout, serverStoragePath, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -450,11 +459,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Archive and restore backup.
     await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
       workspaceId,
       backupId,
-      requestId: randomUUID(),
+      requestId: restoreReqId,
       acknowledgeLostSafety: true,
     });
 
@@ -491,11 +501,20 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(inviteeMembership).toBeNull();
 
-    // B1: captured Running Turn returns as interrupted, NEVER running.
+    // B1: captured Running Turn returns as interrupted, NEVER running; exact replay preserves interruptedTurnIds (review2-n1-40603bb73 B1).
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
     const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
     expect(restoredTurn.status).toBe('interrupted');
     expect(restoredTurn.completedAt).not.toBeNull();
+
+    const replayWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+      requestId: restoreReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(replayWhileActive.capture?.interruptedTurnIds).toEqual([turnId]);
   });
 
   it('A4 + A5 + A6: blocks restore and direct W8 delete under legal holds, requires verified backup & closure on W8, and writes verified closure + catalog backup on normal delete', async () => {
@@ -668,5 +687,206 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     expect(verifiedClosure.closureId).toBe(deleted.closureId);
     expect(verifiedClosure.sourceWorkspaceId).toBe(cleanWorkspaceId);
+  });
+
+  it('review2-n1-40603bb73 A4 + A5: preserves user -journal/-wal files in backups and refuses W5 drain when an initialized NanoHost store is lost', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin4@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const ctx = makeAdmittedContext(adminId, true);
+
+    // A4: user files ending in -journal, -wal, -shm, or .sqlite-journal with no adjacent DB MUST be preserved in final backup,
+    // while a proven Light App data.sqlite-wal sidecar is excluded.
+    const created = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Journal User Files Workspace',
+    });
+    const workspaceId = created.id;
+    const wsRoot = join(dataRoot, 'workspaces', workspaceId);
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'work-journal'), 'daily journal notes\n');
+    writeFileSync(join(wsRoot, 'files', 'notes-wal'), 'user wal notes\n');
+    writeFileSync(join(wsRoot, 'files', 'orphan.sqlite-journal'), 'not a real db sidecar\n');
+
+    const kernel = createKernelOperations(dataRoot);
+    const app = await kernel['kernel.apps.create'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        format: 'openkit.light-app',
+        schemaVersion: 1,
+        title: 'Notes',
+        purpose: 'Notes app',
+        collections: [
+          {
+            name: 'notes',
+            type: 'base',
+            description: 'Notes.',
+            fields: [{ name: 'text', type: 'text', required: true, description: 'Text.' }],
+            indexes: [],
+          },
+        ],
+      },
+      ctx
+    );
+    writeFileSync(join(wsRoot, 'light-apps', app.appId, 'data.sqlite-wal'), 'sidecar-junk');
+
+    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    const regBeforeDelete = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId,
+    });
+    const revBeforeDelete =
+      regBeforeDelete.kind === 'registry' ? regBeforeDelete.record!.registryRevision : 0;
+    const deleted = await deleteWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      expectedRegistryRevision: revBeforeDelete,
+      confirmation: `permanently-delete-workspace:${workspaceId}:${revBeforeDelete}`,
+      requestId: randomUUID(),
+    });
+    expect(deleted.phase).toBe('cleaned');
+    const finalBackupDir = join(
+      dataRoot,
+      'server',
+      'backups',
+      'workspaces',
+      workspaceId,
+      deleted.recoveryBackupId
+    );
+    expect(readFileSync(join(finalBackupDir, 'files', 'work-journal'), 'utf8')).toBe(
+      'daily journal notes\n'
+    );
+    expect(readFileSync(join(finalBackupDir, 'files', 'notes-wal'), 'utf8')).toBe(
+      'user wal notes\n'
+    );
+    expect(readFileSync(join(finalBackupDir, 'files', 'orphan.sqlite-journal'), 'utf8')).toBe(
+      'not a real db sidecar\n'
+    );
+    expect(existsSync(join(finalBackupDir, 'light-apps', app.appId, 'data.sqlite'))).toBe(true);
+    expect(existsSync(join(finalBackupDir, 'light-apps', app.appId, 'data.sqlite-wal'))).toBe(
+      false
+    );
+
+    // A5: an initialized NanoHost store moved offline MUST refuse W5 drain (never count as 0 participants).
+    await shutdownAllCoreStorageClients();
+    await prepareDatabases(dataRoot, { freshInitialization: true });
+    const hostDbPath = serverStoragePath(dataRoot, 'nanohost');
+    expect(existsSync(hostDbPath)).toBe(true);
+
+    const hostedWs = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Hosted Drain Workspace',
+    });
+    const hostSeed = new Database(hostDbPath);
+    try {
+      hostSeed
+        .prepare(
+          `INSERT INTO sandbox_participants (
+             workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+             agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+             principal_id, role, sharing_group, exposure_digest, exposure_version,
+             physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+             attempt_id, harness_handle_id, harness_instance_id, harness_sequence, state, schema_version
+           ) VALUES (
+             ?, 1, 'sbx_1', 'inc_1', 'part_1',
+             'ag_1', 'th_1', 'tu_1', 'occ_1', 1,
+             ?, 'worker', 'default', 'sha256:0000', 'v1',
+             'pg_1', 'launch_1', 'sha256:1111', 'place_1',
+             'att_1', 'hh_1', 'hi_1', 1, 'claimed', 1
+           )`
+        )
+        .run(hostedWs.id, adminId);
+    } finally {
+      hostSeed.close();
+    }
+
+    // Active claimed participant blocks archive -> Workspace stays Archiving.
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+    ).rejects.toThrow();
+    const regArchiving = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: hostedWs.id,
+    });
+    expect(regArchiving.kind === 'registry' && regArchiving.record?.lifecycleState).toBe(
+      'archiving'
+    );
+    const archivingRev =
+      regArchiving.kind === 'registry' ? regArchiving.record!.registryRevision : 0;
+
+    // Move the recorded NanoHost DB offline (even before boot quarantine) -> BOTH archiveWorkspaceOffMain
+    // and direct lifecycleArchiveCommit(W5) MUST refuse recovery_required and never count as 0 participants.
+    await shutdownAllCoreStorageClients();
+    const offlinePath = `${hostDbPath}.offline`;
+    renameSync(hostDbPath, offlinePath);
+
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const client = getCoreStorageClient(dataRoot);
+    await expect(
+      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        caller: admin,
+        commit: {
+          dataRoot,
+          workspaceId: hostedWs.id,
+          edgeId: 'W5',
+          expectedRegistryRevision: archivingRev,
+          originalKey: `a5-forged-w5:${hostedWs.id}`,
+          evidence: {
+            kind: 'drained',
+            workspaceId: hostedWs.id,
+            registryRevision: archivingRev,
+            generation: 1,
+            unfinishedWork: 0,
+            unfinishedHosting: 0,
+            databaseClosed: true,
+          },
+        },
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    const regStillArchiving = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: hostedWs.id,
+    });
+    expect(regStillArchiving.kind === 'registry' && regStillArchiving.record?.lifecycleState).toBe(
+      'archiving'
+    );
+
+    // Restore NanoHost DB, dispose the participant, and verify archive now succeeds cleanly.
+    await shutdownAllCoreStorageClients();
+    renameSync(offlinePath, hostDbPath);
+    const hostClear = new Database(hostDbPath);
+    try {
+      hostClear
+        .prepare(`UPDATE sandbox_participants SET state = 'disposed' WHERE participant_id = ?`)
+        .run('part_1');
+    } finally {
+      hostClear.close();
+    }
+    const archivedAfterRecovery = await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: hostedWs.id,
+    });
+    expect(archivedAfterRecovery.state).toBe('archived');
+
+    // Also prove the exact boot-quarantined path: move NanoHost offline, run prepareDatabases, and refuse archive.
+    const hostedWs2 = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Hosted Boot Quarantine Workspace',
+    });
+    await shutdownAllCoreStorageClients();
+    renameSync(hostDbPath, offlinePath);
+    await prepareDatabases(dataRoot, { freshInitialization: false });
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs2.id })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 });

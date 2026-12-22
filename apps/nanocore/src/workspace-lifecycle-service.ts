@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
-import { refuseScope } from './bootstrap/readiness.js';
+import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
@@ -76,8 +76,17 @@ async function measureWorkspaceDrainEvidenceOffMain(
     caller: CORE_CALLER,
   });
   let unfinishedHosting = 0;
-  const hostDb = nanohostTarget(dataRoot);
-  if (existsSync(hostDb.dbPath)) {
+  assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
+  const hostStatus = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'nanohost-status' });
+  if (hostStatus.kind !== 'nanohost-status' || hostStatus.status === 'unavailable') {
+    throw new OperationError(
+      'recovery_required',
+      'NanoHost extension store is unavailable; Workspace drain cannot be proved.',
+      409
+    );
+  }
+  if (hostStatus.status === 'present') {
+    const hostDb = nanohostTarget(dataRoot);
     const hosting = await client.read(
       hostDb,
       workspaceStorageOperations.ops.drainHostingCensusRead,

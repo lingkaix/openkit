@@ -149,7 +149,8 @@ export type CoreWorkspaceRegistryQuery =
   | { readonly kind: 'restoring-list' }
   | { readonly kind: 'archiving-list' }
   | { readonly kind: 'deleted-list' }
-  | { readonly kind: 'email-lookup'; readonly email: string };
+  | { readonly kind: 'email-lookup'; readonly email: string }
+  | { readonly kind: 'nanohost-status' };
 
 /** Result union for `workspace.core.registry-read`. */
 export type CoreWorkspaceRegistryReadResult =
@@ -159,7 +160,11 @@ export type CoreWorkspaceRegistryReadResult =
   | { readonly kind: 'restoring-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'archiving-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'deleted-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
-  | { readonly kind: 'email-lookup'; readonly userId: string | null; readonly active: boolean };
+  | { readonly kind: 'email-lookup'; readonly userId: string | null; readonly active: boolean }
+  | {
+      readonly kind: 'nanohost-status';
+      readonly status: 'never-created' | 'present' | 'unavailable';
+    };
 
 const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
   schemaVersion: 1,
@@ -235,6 +240,34 @@ function resolvePersonalWorkspaceTargetInTx(
     }
   }
   return { workspaceId: primary, bound: false };
+}
+
+function nanoHostStoreStatusInCoreTx(
+  tx: StorageReadTx,
+  dataRoot: string
+): 'never-created' | 'present' | 'unavailable' {
+  const hostDbPath = nanohostTarget(dataRoot).dbPath;
+  const recorded =
+    tx.get<{ readonly ok: number }>(
+      'SELECT 1 AS ok FROM server_settings WHERE key = ? LIMIT 1',
+      'storage.server-owner:nanohost'
+    ) !== undefined;
+  if (existsSync(hostDbPath)) {
+    try {
+      return statSync(hostDbPath).size > 0 ? 'present' : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
+  }
+  if (
+    recorded ||
+    existsSync(`${hostDbPath}-wal`) ||
+    existsSync(`${hostDbPath}-shm`) ||
+    existsSync(`${hostDbPath}-journal`)
+  ) {
+    return 'unavailable';
+  }
+  return 'never-created';
 }
 
 function countUnfinishedWorkInTx(tx: StorageReadTx): number {
@@ -1008,6 +1041,7 @@ const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('archiving-list') }),
   z.strictObject({ kind: z.literal('deleted-list') }),
   z.strictObject({ kind: z.literal('email-lookup'), email: z.string().min(1) }),
+  z.strictObject({ kind: z.literal('nanohost-status') }),
 ]);
 
 const RestoredWorkspaceMemberSeedSchema = z.strictObject({
@@ -1221,6 +1255,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
+  interruptedTurnIds: z.array(z.string().min(1)).default([]),
 });
 
 const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
@@ -1743,6 +1778,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             kind: 'email-lookup',
             userId: activeRows.length === 1 ? (activeRows[0]?.id ?? null) : null,
             active: activeRows.length === 1,
+          };
+        }
+        case 'nanohost-status': {
+          const dataRoot = requireWorkerDataRoot(ctx.dataRoot, 'core-registry-nanohost-status');
+          return {
+            kind: 'nanohost-status',
+            status: nanoHostStoreStatusInCoreTx(ctx.tx, dataRoot),
           };
         }
       }
@@ -4146,7 +4188,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .discriminatedUnion('status', [
           z.strictObject({ status: z.literal('none') }),
           z.strictObject({ status: z.literal('conflict') }),
-          z.strictObject({ status: z.literal('match'), record: CoreWorkspaceRegistryRecordSchema }),
+          z.strictObject({
+            status: z.literal('match'),
+            record: CoreWorkspaceRegistryRecordSchema,
+            interruptedTurnIds: z.array(z.string().min(1)),
+          }),
         ])
         .parse(value),
     handler: (
@@ -4158,7 +4204,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     ):
       | { readonly status: 'none' }
       | { readonly status: 'conflict' }
-      | { readonly status: 'match'; readonly record: CoreWorkspaceRegistryRecord } => {
+      | {
+          readonly status: 'match';
+          readonly record: CoreWorkspaceRegistryRecord;
+          readonly interruptedTurnIds: readonly string[];
+        } => {
       const requestKey = storageIdempotencyKey('workspace.restore', input.query.requestId, {
         workspaceId: input.query.workspaceId,
         actorId: input.caller.userId,
@@ -4190,7 +4240,38 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!row || row.workspace_id !== input.query.workspaceId) {
         throw refusal('recovery_required', 'workspace-restore-receipt-row', 'execute');
       }
-      return { status: 'match', record: projectRegistryRow(row) };
+      // review2-n1-40603bb73 B1: read back committed interruptedTurnIds from the W1 original commit record.
+      const originalRow = ctx.tx.get<{ readonly intent_json: string }>(
+        `SELECT intent_json
+         FROM lifecycle_original_commits
+         WHERE object_name = 'Workspace'
+           AND edge_id = 'W1'
+           AND request_id = ?
+           AND original_key LIKE ?
+         ORDER BY committed_at DESC
+         LIMIT 1`,
+        input.query.requestId,
+        `workspace-w1-restore:${input.query.workspaceId}:%`
+      );
+      let interruptedTurnIds: string[] = [];
+      if (originalRow) {
+        try {
+          const parsedIntent = JSON.parse(originalRow.intent_json) as {
+            readonly interruptedTurnIds?: unknown;
+          };
+          if (
+            Array.isArray(parsedIntent.interruptedTurnIds) &&
+            parsedIntent.interruptedTurnIds.every(
+              (item): item is string => typeof item === 'string' && item.length > 0
+            )
+          ) {
+            interruptedTurnIds = [...parsedIntent.interruptedTurnIds];
+          }
+        } catch {
+          interruptedTurnIds = [];
+        }
+      }
+      return { status: 'match', record: projectRegistryRow(row), interruptedTurnIds };
     },
   },
 
@@ -4443,8 +4524,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
         }
         let liveHosting = 0;
-        const hostDb = nanohostTarget(dataRoot);
-        if (existsSync(hostDb.dbPath)) {
+        const hostStatus = nanoHostStoreStatusInCoreTx(ctx.tx, dataRoot);
+        if (hostStatus === 'unavailable') {
+          throw refusal('recovery_required', 'workspace-archive-w5-host-unavailable', 'execute');
+        }
+        if (hostStatus === 'present') {
+          const hostDb = nanohostTarget(dataRoot);
           try {
             liveHosting = withReadOnlyTxInWorker(hostDb.dbPath, (hostTx) =>
               countUnfinishedHostingInTx(hostTx, commit.workspaceId)
@@ -5122,6 +5207,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         decide: () => ({
           authorized: true,
           patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
+        }),
+        intent: () => ({
+          workspaceId: activate.workspaceId,
+          backupId: activate.backupId,
+          generation: activate.generation,
+          interruptedTurnIds: [...activate.interruptedTurnIds],
         }),
         audit: (tx) => {
           appendAuditEvent(

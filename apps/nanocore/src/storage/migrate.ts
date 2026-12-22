@@ -823,14 +823,33 @@ export const PORTABLE_WORKSPACE_DB_RELATIVE_PATH = 'db/workspace.sqlite';
 /** Basename of a live Light App SQLite file under `light-apps/<appId>/`. */
 export const LIGHT_APP_DB_BASENAME = 'data.sqlite';
 
-/** Checks whether a filename is a SQLite database or sidecar file. */
-export function isSqliteSidecarPath(relPath: string): boolean {
-  return (
-    relPath.endsWith('-wal') ||
-    relPath.endsWith('-shm') ||
-    relPath.endsWith('-journal') ||
-    relPath.endsWith('.creating')
-  );
+/**
+ * Checks whether `relPath` is a proven SQLite sidecar (`-wal`, `-shm`, `-journal`, `.creating`, or
+ * `.creating-*`) belonging to one of the known database files in `knownDbPaths` (review2-n1-40603bb73 A4).
+ *
+ * Ordinary user files whose names happen to end in `-journal`, `-wal`, `-shm`, or `.creating` with
+ * no matching known database file always return `false`.
+ */
+export function isProvenSqliteSidecarPath(
+  relPath: string,
+  knownDbPaths: ReadonlySet<string>
+): boolean {
+  if (knownDbPaths.size === 0) return false;
+  for (const suffix of [
+    '-wal',
+    '-shm',
+    '-journal',
+    '.creating',
+    '.creating-wal',
+    '.creating-shm',
+    '.creating-journal',
+  ]) {
+    if (relPath.endsWith(suffix)) {
+      const base = relPath.slice(0, -suffix.length);
+      if (knownDbPaths.has(base)) return true;
+    }
+  }
+  return false;
 }
 
 /** Checks whether a path ends with the SQLite database extension. */
