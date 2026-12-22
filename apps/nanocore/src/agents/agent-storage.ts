@@ -12,7 +12,11 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { agentScopeKey, chatAgentKey, readAgent } from '../storage/lifecycle-bindings-agents.js';
 import { runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
-import { authorizeWorkspaceCaller, parseStorageCaller } from '../storage/storage-caller.js';
+import {
+  authorizeWorkspaceCaller,
+  mayReadThreadRecord,
+  parseStorageCaller,
+} from '../storage/storage-caller.js';
 
 const request = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -47,6 +51,7 @@ function authorize(ctx: StorageReadContext, input: Start) {
   if (
     !thread ||
     thread.status !== 'active' ||
+    !mayReadThreadRecord(thread, caller) ||
     (thread.visibility === 'private' && thread.privateOwnerUserId !== actor(input))
   )
     throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code);

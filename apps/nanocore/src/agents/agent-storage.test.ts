@@ -212,6 +212,21 @@ it('A3 settles a stopping Agent in the same write as its Turn', async () => {
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
 });
 
+it('A4 enforces a closed Thread on first start and on replay', async () => {
+  const { seed, agent, start, turn } = await setup();
+  const closed = { ...caller, closed: { threadIds: [turn.threadId], workspaceIds: [] } };
+  seed('Stopped');
+  await expect(start({ caller: closed })).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: 9 });
+  await start();
+  await expect(start({ caller: closed })).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+  expect(agent()).toMatchObject({ state: 'Active', revision: 10 });
+});
+
 it('A4 starts an idle retained Chat Agent once, checks current visibility on replay, and preserves Thread revision', async () => {
   const { scopeKey, seed, agent, start } = await setup();
   seed('Stopped');

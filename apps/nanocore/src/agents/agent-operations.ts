@@ -41,9 +41,9 @@ export function createAgentOperationImplementations({ dataRoot, runtimeConfig }:
       if (!agent) throw new OperationError('not_found', 'Agent not found.', 404);
       return agent;
     },
-    'agent.health-refresh': () => {
-      const checkedAt = new Date().toISOString();
-      return { items: catalog().map(({ id, health }) => ({ ...health, agentId: id, checkedAt })) };
-    },
+    // Refresh the admitted catalog snapshot, not the time of an unobserved health check.
+    'agent.health-refresh': () => ({
+      items: catalog().map(({ id, health }) => ({ ...health, agentId: id })),
+    }),
   } satisfies FamilyImplementations<typeof AGENT_OPERATION_DEFINITIONS>;
 }

@@ -22,7 +22,7 @@ it('agent.list and agent.read expose only catalog facts; agent.start never creat
   expect(entry).not.toHaveProperty('sandbox');
   const refreshed = ok(await core.call('agent.health-refresh', { workspaceId }, owner.session));
   expect(refreshed.items).toContainEqual(
-    expect.objectContaining({ agentId, checkedAt: expect.any(String), status: 'unknown' })
+    expect.objectContaining({ agentId, checkedAt: null, status: 'unknown' })
   );
   const scopeKey = JSON.stringify([workspaceId, 1, 'chat', allocateEntityId('th')]);
   const missing = await core.call(
