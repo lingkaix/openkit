@@ -11,7 +11,7 @@ import {
   prepareRegisteredStorageRequest,
   type SerializedStorageError,
   type StorageOperationRegistry,
-  type StorageReadTx,
+  type StorageReadContext,
   type StorageScope,
   type StorageWriteIdempotency,
   serializeStorageError,
@@ -660,35 +660,47 @@ export function wireStorageWorker(
   };
 
   /**
-   * Runs an operation on a Light App inside one view of the Workspace that owns the app.
+   * Runs an operation inside one view of the other database that it reads, if it reads one.
    *
-   * The Workspace must admit the same kind of access, so nothing reaches the app of a deleted one,
-   * and nothing writes to the app of an archived one. Every other database runs without the view.
+   * An app operation sees the Workspace that owns the app. That Workspace must admit the same kind of
+   * access, so nothing reaches the app of a deleted one, and nothing writes to the app of an archived
+   * one. A Workspace operation that declares `readsCore` sees the Core database.
    */
-  const withAppWorkspace = <T>(
-    scope: StorageScope,
-    dbKey: string,
-    access: 'read' | 'write',
-    run: (workspaceTx?: StorageReadTx) => T
+  const withOtherView = <T>(
+    target: { readonly scope: StorageScope; readonly dbKey: string },
+    entry: { readonly kind: 'read' | 'write'; readonly readsCore?: true | undefined },
+    run: (view: Pick<StorageReadContext, 'workspaceTx' | 'coreTx'>) => T
   ): T => {
-    if (scope !== 'app') return run();
-    const workspaceId = dbKey.split(':')[1] ?? '';
-    const generation = readAuthoritativeWorkspaceSelection(workspaceId)?.generation ?? undefined;
-    if (generation === undefined) throw new ControlStoreWorkerError('not-open', 'not-committed');
-    const path = workspaceGenerationPath(
-      join(configuredRoot!, 'workspaces', workspaceId),
-      workspaceId,
-      generation
-    );
-    const workspace = ensureOpen(`workspace:${workspaceId}`, path, 'workspace', generation, access);
+    if (target.scope !== 'app' && !entry.readsCore) return run({});
+    let sqlite: Database.Database;
+    if (target.scope === 'app') {
+      const workspaceId = target.dbKey.split(':')[1] ?? '';
+      const generation = readAuthoritativeWorkspaceSelection(workspaceId)?.generation ?? undefined;
+      if (generation === undefined) throw new ControlStoreWorkerError('not-open', 'not-committed');
+      const path = workspaceGenerationPath(
+        join(configuredRoot!, 'workspaces', workspaceId),
+        workspaceId,
+        generation
+      );
+      ({ sqlite } = ensureOpen(
+        `workspace:${workspaceId}`,
+        path,
+        'workspace',
+        generation,
+        entry.kind
+      ));
+    } else {
+      if (!configuredRoot) throw new ControlStoreWorkerError('not-open', 'not-committed');
+      ({ sqlite } = ensureOpen('core', coreDbPath(configuredRoot), 'core', undefined, 'read'));
+    }
     let done: { readonly value: T } | undefined;
     try {
-      controlStoreFor(workspace.sqlite).read((workspaceTx) => {
-        done = { value: run(workspaceTx) };
+      controlStoreFor(sqlite).read((tx) => {
+        done = { value: run(target.scope === 'app' ? { workspaceTx: tx } : { coreTx: tx }) };
         return null;
       });
     } catch (error) {
-      // After the app operation finished, a failure to end the view changes nothing about it.
+      // After the operation finished, a failure to end the view changes nothing about it.
       if (!done) throw error;
     }
     return done!.value;
@@ -778,7 +790,7 @@ export function wireStorageWorker(
             message.idempotency
           );
           stage = 'open';
-          const result = withAppWorkspace(message.scope, message.dbKey, 'write', (workspaceTx) => {
+          const result = withOtherView(message, prepared.entry, (view) => {
             const execute = (sqlite: Database.Database, appStage?: string) => {
               stage = 'execute';
               return executeRegisteredStorageWrite(
@@ -793,7 +805,7 @@ export function wireStorageWorker(
                 {
                   ...(deadline ? { deadline } : {}),
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
-                  workspaceTx,
+                  ...view,
                   appStage,
                 },
                 prepared
@@ -860,7 +872,7 @@ export function wireStorageWorker(
           stage = 'execute';
           let value: unknown;
           try {
-            value = withAppWorkspace(entry.scope, entry.dbKey, 'read', (workspaceTx) =>
+            value = withOtherView(entry, prepared.entry, (view) =>
               executeRegisteredStorageRead(
                 registry,
                 entry.sqlite,
@@ -872,7 +884,7 @@ export function wireStorageWorker(
                 {
                   ...(deadline ? { deadline } : {}),
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
-                  workspaceTx,
+                  ...view,
                 },
                 prepared
               )

@@ -139,6 +139,8 @@ export interface StorageWriteContext {
   /** Private publication directory, supplied only by the worker while creating an app. */
   readonly appStage?: string | undefined;
   readonly workspaceTx?: StorageReadTx | undefined;
+  /** See `readsCore`. */
+  readonly coreTx?: StorageReadTx | undefined;
   readonly dataRoot?: string | undefined;
 }
 
@@ -150,6 +152,8 @@ export interface StorageReadContext {
   readonly generation: number | undefined;
   /** The active Workspace of a Light App, which holds the members that decide about its access. */
   readonly workspaceTx?: StorageReadTx | undefined;
+  /** See `readsCore`. */
+  readonly coreTx?: StorageReadTx | undefined;
   /** The data root that the storage worker serves. Prefer it to a path in the payload. */
   readonly dataRoot?: string | undefined;
 }
@@ -257,6 +261,13 @@ export interface StorageWriteSpec<
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
   /**
+   * Gives a Workspace operation a view of the Core database as `coreTx`, for a deciding fact that
+   * only Core stores, such as whether a User is active. One worker runs all storage work in turn, so
+   * no Core write can come between that read and this commit. It is a read only: the two databases
+   * still commit separately.
+   */
+  readonly readsCore?: true | undefined;
+  /**
    * The exact lifecycle subjects that this write changes, from the admitted payload and current rows.
    * Required with a stateful `lifecycleObjects`. It runs after authority and before the handler, so
    * the handler can neither choose another subject nor succeed without a required change.
@@ -288,6 +299,8 @@ export interface StorageReadSpec<
   readonly kind: 'read';
   readonly op: TOp;
   readonly families: readonly [TScope, ...TScope[]];
+  /** See `readsCore` of a write. */
+  readonly readsCore?: true | undefined;
   readonly validateInput: (payload: unknown) => SyncValue<TPayload>;
   readonly bindSubject: (payload: TPayload) => SyncValue<string>;
   readonly authorize: RejectAsync<
@@ -306,6 +319,7 @@ export type AnyStorageOperationSpec =
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
       readonly changesTables?: true | undefined;
       readonly createsApp?: true | undefined;
+      readonly readsCore?: true | undefined;
       readonly effects?: ((ctx: StorageReadContext, payload: never) => unknown) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
@@ -345,6 +359,7 @@ export type AnyStorageOperationSpec =
       readonly kind: 'read';
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
+      readonly readsCore?: true | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
       readonly authorize: (
@@ -418,6 +433,7 @@ interface RegisteredWriteEntry {
   readonly op: string;
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
+  readonly readsCore?: true | undefined;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly changesTables?: true | undefined;
   readonly createsApp?: true | undefined;
@@ -441,6 +457,7 @@ interface RegisteredReadEntry {
   readonly op: string;
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
+  readonly readsCore?: true | undefined;
   readonly validateInput: (payload: unknown) => unknown;
   readonly bindSubject: (payload: unknown) => string;
   readonly authorize: (
@@ -569,6 +586,9 @@ export function defineOwnerStorageOperations<
       throw new Error(
         `Storage operation "${spec.op}" may create an app only as a receipt-backed app write.`
       );
+    if (spec.readsCore && (spec.families.length !== 1 || spec.families[0] !== 'workspace')) {
+      throw new Error(`Only a Workspace operation reads Core as well, not "${spec.op}".`);
+    }
     if (spec.kind === 'write') {
       assertSyncFunction(spec.answer?.requested, `"${spec.op}" answer.requested`);
       assertSyncFunction(spec.answer.key, `"${spec.op}" answer.key`);
@@ -614,6 +634,7 @@ export function defineOwnerStorageOperations<
         op: spec.op,
         owner,
         families: familySet,
+        ...(spec.readsCore ? { readsCore: true as const } : {}),
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
@@ -643,6 +664,7 @@ export function defineOwnerStorageOperations<
         op: spec.op,
         owner,
         families: familySet,
+        ...(spec.readsCore ? { readsCore: true as const } : {}),
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
         authorize: spec.authorize as (
@@ -1137,7 +1159,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   payload: unknown,
   idempotency?: StorageWriteIdempotency,
   options?: ControlStoreWriteOptions &
-    Pick<StorageWriteContext, 'workspaceTx' | 'dataRoot' | 'appStage'>,
+    Pick<StorageWriteContext, 'workspaceTx' | 'coreTx' | 'dataRoot' | 'appStage'>,
   prepared?: PreparedStorageWriteRequest
 ): {
   readonly replayed: boolean;
@@ -1156,13 +1178,14 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const readTx = asReadOnlyTx(tx);
       const now = new Date().toISOString();
       const nowMs = Date.parse(now);
-      const { workspaceTx, dataRoot } = options ?? {};
+      const { workspaceTx, coreTx, dataRoot } = options ?? {};
       const readCtx: StorageReadContext = {
         tx: readTx,
         dbKey,
         scope,
         generation,
         workspaceTx,
+        coreTx,
         dataRoot,
       };
       const ctx: StorageWriteContext = {
@@ -1173,6 +1196,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         generation,
         now,
         workspaceTx,
+        coreTx,
         dataRoot,
         appStage: options?.appStage,
       };
@@ -1350,7 +1374,8 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   generation: number | undefined,
   op: string,
   payload: unknown,
-  options?: ControlStoreReadOptions & Pick<StorageReadContext, 'workspaceTx' | 'dataRoot'>,
+  options?: ControlStoreReadOptions &
+    Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'dataRoot'>,
   prepared?: PreparedStorageReadRequest
 ): TResult {
   const ready =
@@ -1364,6 +1389,7 @@ export function executeRegisteredStorageRead<TResult = unknown>(
       scope,
       generation,
       workspaceTx: options?.workspaceTx,
+      coreTx: options?.coreTx,
       dataRoot: options?.dataRoot,
     };
     const readGrant = enforceAuthorityDecision(
