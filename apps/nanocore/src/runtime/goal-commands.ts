@@ -32,7 +32,7 @@ import {
   parseStorageCaller,
 } from '../storage/storage-caller.js';
 import { stopAgent, stopAgentEffects } from './agent-stop.js';
-import { projectGoal, readCard, visibleGoal } from './goal-records.js';
+import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { readThreadRow } from './history-records.js';
 import { createThread } from './history-turns.js';
