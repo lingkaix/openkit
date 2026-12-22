@@ -28,8 +28,11 @@ import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './storage/worker-storage-binding-storage-ops.js';
-import { workspaceTarget } from './storage/workspace-target.js';
-import { readCoreWorkspaceRegistryOffMain } from './storage-operations/workspace.js';
+import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './storage-operations/workspace.js';
 import {
   archiveWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
@@ -324,6 +327,106 @@ it.each(['allocating', 'lost'])(
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
   }
 );
+
+it('W8 follows W5 with one archive receipt and no separate delete command', async () => {
+  const request = { caller, workspaceId, requestId: randomUUID(), deleteAfter: true };
+  expect((await archiveWorkspaceOffMain(dataRoot, request)).state).toBe('deleted');
+  expect(await lifecycleState()).toBe('deleted');
+  await shutdownAllCoreStorageClients();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect((await archiveWorkspaceOffMain(dataRoot, request)).state).toBe('deleted');
+  await expect(
+    archiveWorkspaceOffMain(dataRoot, { ...request, deleteAfter: false })
+  ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  await shutdownAllCoreStorageClients();
+  const db = openCoreDb(dataRoot);
+  try {
+    expect(
+      db.sqlite
+        .prepare('SELECT command_name AS command FROM idempotency_requests WHERE request_id=?')
+        .all(request.requestId)
+    ).toEqual([{ command: 'workspace.archive' }]);
+    expect(
+      db.sqlite
+        .prepare(
+          "SELECT edge_id AS edge,json_extract(intent_json,'$.actor.id') AS actor,json_extract(intent_json,'$.command') AS command FROM lifecycle_original_commits WHERE request_id=? ORDER BY edge_id"
+        )
+        .all(request.requestId)
+    ).toEqual(
+      ['W4', 'W5', 'W8'].map((edge) => ({
+        edge,
+        actor: caller.userId,
+        command: 'workspace.archive',
+      }))
+    );
+  } finally {
+    db.sqlite.close();
+  }
+});
+
+it('boot carries the W4 command from the W5 cut through W8', async () => {
+  const client = getCoreStorageClient(dataRoot);
+  const core = coreTarget(dataRoot);
+  const adminCaller = caller;
+  const delMarkedWs = { id: workspaceId };
+  const deletionRequest = randomUUID();
+  const beforeArchive = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId: delMarkedWs.id,
+  });
+  if (beforeArchive.kind !== 'registry' || !beforeArchive.record)
+    throw Error('Missing deletion target');
+  const { registryRevision, activeDbGeneration } = beforeArchive.record;
+  await client.withWorkspaceFreeze(delMarkedWs.id, async () => {
+    const begin = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+      caller: adminCaller,
+      commit: {
+        workspaceId: delMarkedWs.id,
+        requestId: deletionRequest,
+        edgeId: 'W4',
+        expectedRegistryRevision: registryRevision,
+        deleteAfter: true,
+      },
+    });
+    const finish = await client.write(
+      core,
+      workspaceStorageOperations.ops.lifecycleArchiveForDeletion,
+      {
+        caller: adminCaller,
+        commit: {
+          workspaceId: delMarkedWs.id,
+          requestId: deletionRequest,
+          edgeId: 'W5',
+          expectedRegistryRevision: begin.value.registryRevision,
+          deleteAfter: true,
+          evidence: {
+            kind: 'drained',
+            workspaceId: delMarkedWs.id,
+            registryRevision: begin.value.registryRevision,
+            generation: activeDbGeneration!,
+            unfinishedWork: 0,
+            unfinishedHosting: 0,
+            databaseClosed: true,
+          },
+        },
+      }
+    );
+    expect(finish.value.lifecycleState).toBe('archived');
+  });
+  await shutdownAllCoreStorageClients();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(await lifecycleState()).toBe('deleted');
+  expect(
+    (
+      await archiveWorkspaceOffMain(dataRoot, {
+        caller,
+        workspaceId,
+        requestId: deletionRequest,
+        deleteAfter: true,
+      })
+    ).state
+  ).toBe('deleted');
+});
 
 async function lifecycleState() {
   const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {

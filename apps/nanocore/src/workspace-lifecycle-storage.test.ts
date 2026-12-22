@@ -1432,11 +1432,53 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       name: 'DeleteMarkedTarget',
       requestId: randomUUID(),
     });
-    await archiveWorkspaceOffMain(dataRoot, {
-      requestId: randomUUID(),
-      caller: adminCaller,
+    const deletionRequest = randomUUID();
+    const beforeArchive = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
       workspaceId: delMarkedWs.id,
-      deleteAfter: true,
+    });
+    if (beforeArchive.kind !== 'registry' || !beforeArchive.record)
+      throw Error('Missing deletion target');
+    const { registryRevision, activeDbGeneration } = beforeArchive.record;
+    await client.withWorkspaceFreeze(delMarkedWs.id, async () => {
+      const begin = await client.write(
+        core,
+        workspaceStorageOperations.ops.lifecycleArchiveCommit,
+        {
+          caller: adminCaller,
+          commit: {
+            workspaceId: delMarkedWs.id,
+            requestId: deletionRequest,
+            edgeId: 'W4',
+            expectedRegistryRevision: registryRevision,
+            deleteAfter: true,
+          },
+        }
+      );
+      const finish = await client.write(
+        core,
+        workspaceStorageOperations.ops.lifecycleArchiveForDeletion,
+        {
+          caller: adminCaller,
+          commit: {
+            workspaceId: delMarkedWs.id,
+            requestId: deletionRequest,
+            edgeId: 'W5',
+            expectedRegistryRevision: begin.value.registryRevision,
+            deleteAfter: true,
+            evidence: {
+              kind: 'drained',
+              workspaceId: delMarkedWs.id,
+              registryRevision: begin.value.registryRevision,
+              generation: activeDbGeneration!,
+              unfinishedWork: 0,
+              unfinishedHosting: 0,
+              databaseClosed: true,
+            },
+          },
+        }
+      );
+      expect(finish.value.lifecycleState).toBe('archived');
     });
     const delMarkedReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',

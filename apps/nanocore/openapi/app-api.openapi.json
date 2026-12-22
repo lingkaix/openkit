@@ -42283,6 +42283,9 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "deletionPending": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -42467,6 +42470,9 @@
               "archived",
               "deleted"
             ]
+          },
+          "deletionPending": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -191718,5 +191724,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0ba513a5f33e86bb22d85876c22fc5f9586a9af5eb1aa3df901e05760f5366b6"
+  "x-openkit-source-digest": "sha256:0ad29ace4d3f909eb43c38fa562c0fdaa1990b2c419384dfd6ac7d4710d3ed29"
 }

@@ -1,7 +1,17 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from './test-support/core-process.js';
+import { openCoreDb } from './storage/db.js';
+import { workspaceGenerationPath } from './storage/fs-layout.js';
+import {
+  disposeCores,
+  joinWorkspace,
+  ok,
+  seedTeam,
+  startCore,
+} from './test-support/core-process.js';
 
 afterAll(disposeCores);
 
@@ -49,4 +59,111 @@ it('W4/W5 and W6 require public request identity and replay only for the current
   expect(
     ok(await next.call('workspace.unarchive', { workspaceId }, owner.session, unarchive))
   ).toMatchObject({ workspaceId, state: 'archived' });
+}, 60000);
+
+it('Deleted discloses only the initiating person’s archive outcome', async () => {
+  const { owner, administrator, workspaceId, dataRoot, member } = await seedTeam();
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const requestId = randomUUID();
+  const input = { workspaceId, deleteAfter: true };
+  const result = { workspaceId, state: 'deleted' };
+  expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
+  expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
+  for (const actor of [administrator, member]) {
+    const denied = await core.call('workspace.archive', input, actor.session, requestId);
+    expect(denied.status).toBe(403);
+    expect(denied.body.code).toBe('workspace_access_denied');
+  }
+  expect((await core.call('workspace.archive', input, owner.session)).status).toBe(403);
+  expect((await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(403);
+}, 60000);
+
+it('pending deletion is visible to the current owner and administrator, never to a former owner or another member', async () => {
+  const { dataRoot, workspaceId, owner, member, administrator, outsider } = await seedTeam();
+  const file = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+  const hold = new Database(file);
+  const id = `evb_${randomUUID()}`;
+  try {
+    hold
+      .prepare(`INSERT INTO evidence_bundles (evidence_bundle_id,workspace_id,source_kind,summary,raw_evidence_refs_json,redacted_evidence_refs_json,content_digests_json,retention_class,sensitivity_class,import_status,required_features_json,created_at)
+      VALUES (?,?,'operator','Active hold','[]','[]','{}','legal-hold','internal','native','[]',?)`)
+      .run(id, workspaceId, new Date().toISOString());
+  } finally {
+    hold.close();
+  }
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await joinWorkspace(core, workspaceId, owner, outsider);
+  const { items } = ok(await core.call('workspace.list', {}, administrator.session));
+  const revision = items.find(
+    (row: { workspace: { id: string } }) => row.workspace.id === workspaceId
+  ).registryRevision;
+  ok(
+    await core.call(
+      'workspace.ownership-transfer',
+      { workspaceId, targetUserId: member.userId, expectedRegistryRevision: revision },
+      owner.session
+    )
+  );
+  const requestId = randomUUID();
+  const input = { workspaceId, deleteAfter: true };
+  const pending = { workspaceId, state: 'archived', deletionPending: true };
+  expect(ok(await core.call('workspace.archive', input, administrator.session, requestId))).toEqual(
+    pending
+  );
+  expect(ok(await core.call('workspace.archive', input, administrator.session, requestId))).toEqual(
+    pending
+  );
+  for (const user of [member, administrator]) {
+    expect(ok(await core.call('workspace.read', { workspaceId }, user.session))).toMatchObject({
+      status: 'archived',
+      deletionPending: true,
+    });
+    expect((await core.call('workspace.dashboard', { workspaceId }, user.session)).status).toBe(
+      403
+    );
+    expect((await core.call('workspace.unarchive', { workspaceId }, user.session)).status).toBe(
+      403
+    );
+  }
+  const expectedRegistryRevision = revision + 3;
+  const deletion = {
+    workspaceId,
+    expectedRegistryRevision,
+    confirmation: `permanently-delete-workspace:${workspaceId}:${expectedRegistryRevision}`,
+  };
+  for (const user of [owner, outsider]) {
+    expect((await core.call('workspace.read', { workspaceId }, user.session)).status).toBe(403);
+    expect((await core.call('workspace.delete', deletion, user.session)).status).toBe(403);
+    expect((await core.call('workspace.archive', input, user.session, requestId)).status).toBe(403);
+  }
+  expect((await core.call('workspace.delete', deletion, member.session)).body.code).toBe(
+    'workspace_deletion_blocked'
+  );
+  await core.stop();
+  const db = openCoreDb(dataRoot);
+  try {
+    expect(
+      db.sqlite
+        .prepare("UPDATE users SET status='disabled',disabled_at=? WHERE id=?")
+        .run(Date.now(), administrator.userId).changes
+    ).toBe(1);
+  } finally {
+    db.sqlite.close();
+  }
+  const release = new Database(file);
+  try {
+    expect(
+      release.prepare('DELETE FROM evidence_bundles WHERE evidence_bundle_id=?').run(id).changes
+    ).toBe(1);
+  } finally {
+    release.close();
+  }
+  const next = await startCore({ dataRoot, mode: 'server', identified: true });
+  expect(ok(await next.call('workspace.read', { workspaceId }, member.session))).toMatchObject({
+    deletionPending: true,
+  });
+  expect(ok(await next.call('workspace.delete', deletion, member.session)).deletion).toMatchObject({
+    workspaceId,
+    status: 'deleted',
+  });
 }, 60000);

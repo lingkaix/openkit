@@ -330,10 +330,19 @@ export function createWorkspaceOperations(
     }
   };
 
-  const readWorkspaceRelationFromSnapshot = (actor: Actor, workspaceId: string) => {
+  const readWorkspaceRelationFromSnapshot = (
+    actor: Actor,
+    workspaceId: string,
+    allowPendingDelete = false
+  ) => {
     const authority = resolveWorkspaceAuthoritySnapshot(dataRoot);
     const reg = authority?.workspaces[workspaceId];
-    if (!reg || reg.status !== 'active' || reg.lifecycleState === 'deleted') {
+    if (
+      !reg ||
+      (reg.status !== 'active' &&
+        !(allowPendingDelete && reg.status === 'deleting' && reg.lifecycleState === 'archived')) ||
+      reg.lifecycleState === 'deleted'
+    ) {
       throw accessDenied();
     }
     const member = readLoadedMember(dataRoot, workspaceId, actor.userId);
@@ -513,7 +522,7 @@ export function createWorkspaceOperations(
         const actor = publicOperationActor(context);
         const caller = userCaller(actor, context);
         const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
-        const relation = readWorkspaceRelationFromSnapshot(actor, workspaceId);
+        const relation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
         const target = await workspaceTarget(dataRoot, workspaceId, {
           access: 'read',
           signal: context.signal,
@@ -537,7 +546,24 @@ export function createWorkspaceOperations(
           throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
         }
         await context.recheckAdmission?.();
-        const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId);
+        const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
+        if (relation.registryRevision !== finalRelation.registryRevision) throw accessDenied();
+        const pending =
+          resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId]?.deleteAfter === 1;
+        // Deleting Workspaces are excluded from the ordinary membership snapshots.
+        const membershipStatus = pending
+          ? ((
+              await readWorkspaceMemberStatusOffMain(
+                dataRoot,
+                workspaceId,
+                actor.userId,
+                caller,
+                context.signal
+              )
+            )?.status ?? null)
+          : finalRelation.membershipStatus;
+        if (pending && finalRelation.accessCause === 'membership' && membershipStatus !== 'active')
+          throw accessDenied();
         const workspaceRecord = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
@@ -549,8 +575,9 @@ export function createWorkspaceOperations(
         const repositoryView = repositorySupply.read(workspaceId, context);
         return WorkspaceReadResponseSchema.parse({
           ...workspaceRecord,
+          ...(pending ? { deletionPending: true } : {}),
           ownerUserId: finalRelation.ownerUserId,
-          membershipStatus: finalRelation.membershipStatus,
+          membershipStatus,
           accessCause: finalRelation.accessCause,
           ...(repositoryView ? { repositorySupply: repositoryView } : {}),
         });

@@ -86,6 +86,7 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
   },
   'workspace.archive': {
     ...lifecycleCommand,
+    outputSchema: lifecycleCommand.outputSchema.extend({ deletionPending: z.boolean().optional() }),
     description: 'Close Workspace admission and drain it. Optionally delete it after archive.',
     inputSchema: z.strictObject({ ...workspaceSelector, deleteAfter: z.boolean().optional() }),
   },

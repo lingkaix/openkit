@@ -16,7 +16,6 @@ import {
   classifyUnusableCredentialDenial,
   DeploymentAdminRequiredError,
   evaluateProductAuthorization,
-  hasWorkspaceDeletionRetryAuthority,
   isCanonicalUserOperationAuthorized,
   isCurrentDeploymentAdministrator,
   permitsEntry,
@@ -758,28 +757,37 @@ async function admitWorkspace(
   if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
 
   const registered = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];
-  const permission = await permitWorkspace(owner, definition, entry, workspaceId);
+  const terminal = registered?.lifecycleState === 'deleted';
+  const pending = registered?.status === 'deleting' && registered.lifecycleState === 'archived';
+  const deletionAccess = terminal || pending;
+  // Admission grants only the named operation. Storage binds replay to its original person and request.
+  if (
+    deletionAccess &&
+    (entry.kind !== 'public' ||
+      !(
+        id === 'workspace.delete' ||
+        id === 'workspace.archive' ||
+        (pending && id === 'workspace.read')
+      ) ||
+      evaluateProductAuthorization(
+        owner,
+        entry.actor,
+        { kind: 'workspace', workspaceId, deletionAccess: true },
+        definition.policyOperation,
+        definition.mutating
+      ).effect !== 'allow')
+  )
+    throw denied();
+  const permission = deletionAccess
+    ? { worker: null }
+    : await permitWorkspace(owner, definition, entry, workspaceId);
   if (
     definition.scope.kind === 'actor-quick-chat-workspace' &&
     (entry.kind !== 'public' || registered?.ownerUserId !== entry.actor.userId)
   )
     throw denied();
-  const deletion = definition.target.kind === 'workspace-deletion';
-  if (
-    !permission &&
-    !(
-      deletion &&
-      entry.kind === 'public' &&
-      hasWorkspaceDeletionRetryAuthority(owner, entry.actor, workspaceId, {
-        dataRoot,
-        requestId: text(input, 'requestId'),
-      })
-    )
-  )
-    throw denied();
-  if (registered?.lifecycleState === 'deleted') {
-    if (!deletion) throw denied();
-  } else {
+  if (!permission) throw denied();
+  if (!terminal) {
     assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   }
 
@@ -827,7 +835,7 @@ async function admitWorkspace(
     caller: await threadReader(owner, entry, [workspaceId], worker),
     lineage,
     ...(definition.mutating &&
-    !deletion &&
+    definition.target.kind !== 'workspace-deletion' &&
     definition.target.kind !== 'workspace-schema' &&
     !LIFECYCLE_MUTATIONS.has(id)
       ? { changesWorkspaceId: workspaceId }

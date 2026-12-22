@@ -24,6 +24,7 @@ import { workspaceRepositorySupplySchema } from './workspace-repository-operatio
 export const WorkspaceReadResponseSchema = WorkspaceAccessRelationSchema.safeExtend({
   ...WorkspaceRecordSchema.shape,
   repositorySupply: workspaceRepositorySupplySchema.optional(),
+  deletionPending: z.boolean().optional(),
 });
 
 /** Safe progress projection for one Workspace deletion request. */

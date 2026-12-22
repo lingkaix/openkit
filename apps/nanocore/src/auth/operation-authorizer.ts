@@ -719,7 +719,12 @@ export function evaluateProductAuthorization(
     | { readonly kind: 'user'; readonly userId?: string }
     | { readonly kind: 'invitation'; readonly invitationId: string }
     | { readonly kind: 'server'; readonly family?: string | undefined }
-    | { readonly kind: 'workspace'; readonly workspaceId: string; readonly deletedRecovery?: true },
+    | {
+        readonly kind: 'workspace';
+        readonly workspaceId: string;
+        readonly deletedRecovery?: true;
+        readonly deletionAccess?: true;
+      },
   operation: string,
   mutating = false,
   now = new Date(),
@@ -879,7 +884,12 @@ function readProductAuthorizationInput(
     | { readonly kind: 'user'; readonly userId?: string }
     | { readonly kind: 'invitation'; readonly invitationId: string }
     | { readonly kind: 'server'; readonly family?: string | undefined }
-    | { readonly kind: 'workspace'; readonly workspaceId: string; readonly deletedRecovery?: true },
+    | {
+        readonly kind: 'workspace';
+        readonly workspaceId: string;
+        readonly deletedRecovery?: true;
+        readonly deletionAccess?: true;
+      },
   operation: string,
   mutating = false,
   now = new Date()
@@ -898,6 +908,23 @@ function readProductAuthorizationInput(
             target.workspaceId,
             actor.userId
           ),
+          ...(target.deletionAccess
+            ? {
+                deletionAccess: (() => {
+                  const row = workspaceRegistryRowFromAuthority(authority, target.workspaceId);
+                  const pending = row?.status === 'deleting' && row.lifecycleState === 'archived';
+                  const terminal = row?.lifecycleState === 'deleted';
+                  return {
+                    eligible:
+                      !!row &&
+                      (pending || terminal) &&
+                      isUserActiveFromAuthority(authority, row.ownerUserId),
+                    owner: row?.ownerUserId === actor.userId,
+                    pending,
+                  };
+                })(),
+              }
+            : {}),
           ...(target.deletedRecovery
             ? {
                 deletedRecovery: (() => {

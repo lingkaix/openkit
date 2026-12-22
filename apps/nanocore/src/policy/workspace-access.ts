@@ -269,6 +269,11 @@ export type ProductAccessTarget =
       readonly membership: 'owner' | 'member' | null;
       /** Exact current registry/owner facts for original-identity recovery only. */
       readonly deletedRecovery?: { readonly ownerActive: boolean; readonly originalOwner: boolean };
+      readonly deletionAccess?: {
+        readonly eligible: boolean;
+        readonly owner: boolean;
+        readonly pending: boolean;
+      };
     };
 
 type ExposureGraphFacts = {
@@ -1016,7 +1021,17 @@ export function compilePolicyGraph(
       facts.userId
     ) {
       if (current.kind === 'workspace') {
-        if (current.deletedRecovery) {
+        if (current.deletionAccess) {
+          const { eligible, owner, pending } = current.deletionAccess;
+          if (eligible) {
+            const rights = pending
+              ? (['workspace.read', 'workspace.lifecycle'] as const)
+              : (['workspace.lifecycle'] as const);
+            if (owner) bind(member, rights, 'assoc:workspace-deletion-owner');
+            if (facts.administrator)
+              bind(administrator, rights, 'assoc:workspace-deletion-administrator');
+          }
+        } else if (current.deletedRecovery) {
           if (current.deletedRecovery.ownerActive) {
             if (current.deletedRecovery.originalOwner)
               bind(member, ['workspace.write'], 'assoc:workspace-recovery-owner');
