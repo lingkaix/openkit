@@ -1,28 +1,32 @@
 import {
-  type ActorRef,
   type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
+  readRetainedV1,
   type StopReason,
 } from '@openkit/protocol';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { StoredTurnRowV1Schema, TurnStateSchema } from '../storage/retained-work-metadata-v1.js';
 import {
-  clearWorkerCheckpointOffMain,
+  beginWorkerCheckpointOffMain,
+  bindWorkerCheckpointOffMain,
+  type CollectWorkerCheckpointResult,
+  collectWorkerCheckpointOffMain,
+  deriveWorkerCheckpointStage,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
   listExportableWorkerCheckpointsOffMain,
   listThreadWorkerCheckpointsOffMain,
   type WorkerCheckpointRecord,
-  workerCheckpointStorageOps,
 } from '../storage/worker-checkpoint-storage-ops.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { WORKER_TURN_STAGES, type WorkerTurnStage } from './worker-stage.js';
 
 export {
-  clearWorkerCheckpointOffMain,
+  beginWorkerCheckpointOffMain,
+  bindWorkerCheckpointOffMain,
+  type CollectWorkerCheckpointResult,
+  collectWorkerCheckpointOffMain,
+  deriveWorkerCheckpointStage,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
   listExportableWorkerCheckpointsOffMain,
@@ -32,7 +36,7 @@ export {
 
 const RetainedRetrievalTraceReferenceSchema = RetrievalTraceReferenceSchema.strip();
 
-interface WorkerCheckpointRow {
+interface JoinedWorkerCheckpointRow {
   readonly checkpoint_id: string;
   readonly workspace_id: string;
   readonly thread_id: string;
@@ -50,10 +54,13 @@ interface WorkerCheckpointRow {
   readonly replay_instruction: 0 | 1;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly turn_status: string | null;
+  readonly turn_thread_id: string | null;
+  readonly turn_record_json: string | null;
 }
 
-/** Input used to create or replace a worker checkpoint. */
-export interface UpsertWorkerCheckpointInput {
+/** Input used to begin preparation for one live worker Turn checkpoint. */
+export interface BeginWorkerCheckpointInput {
   /** Workspace that owns the worker turn. */
   readonly workspaceId: string;
   /** Thread that owns the worker turn. */
@@ -68,42 +75,32 @@ export interface UpsertWorkerCheckpointInput {
   readonly requestId: string;
   /** Hash of the canonical command input without raw request content. */
   readonly requestInputHash: string;
-  /** Recovery stage recorded for the worker turn. */
-  readonly stage: WorkerTurnStage;
-  /** Worker iteration count at the checkpoint. */
-  readonly iteration: number;
-  /** Optional host worker session id. */
-  readonly workerSessionId?: string | null;
+  /** Initial worker iteration count (defaults to 0). */
+  readonly iteration?: number;
   /** Optional context package digest used by the worker. */
   readonly contextDigest?: string | null;
-  /** Optional terminal stop reason when known. */
-  readonly stopReason?: StopReason | null;
   /** Redacted before storage when present. */
   readonly diagnosticsSummary?: string | null;
   /** Optional clock used by deterministic tests. */
   readonly now?: () => string;
 }
 
-/** Input used to update an existing worker checkpoint. */
-export interface UpdateWorkerCheckpointInput {
-  /** Exact actor responsible for the worker effect. */
-  readonly authorityActor: ActorRef;
+/** Input used to bind an existing checkpoint to the Turn's stored launch/session. */
+export interface BindWorkerCheckpointInput {
   /** Workspace that owns the worker turn. */
   readonly workspaceId: string;
   /** Thread that owns the worker turn. */
   readonly threadId: string;
   /** Turn represented by the checkpoint. */
   readonly turnId: string;
-  /** Optional updated worker stage. */
-  readonly stage?: WorkerTurnStage;
-  /** Optional updated iteration count. */
+  /** Launch/session id stored for this Turn. */
+  readonly workerSessionId: string;
+  /** Optional original request id to assert against the checkpoint. */
+  readonly requestId?: string;
+  /** Optional monotonically non-decreasing iteration count. */
   readonly iteration?: number;
-  /** Optional updated worker session id. */
-  readonly workerSessionId?: string | null;
-  /** Optional updated context package digest. */
+  /** Optional updated context package digest used by the worker. */
   readonly contextDigest?: string | null;
-  /** Optional updated stop reason. */
-  readonly stopReason?: StopReason | null;
   /** Optional updated diagnostics summary, redacted before storage. */
   readonly diagnosticsSummary?: string | null;
   /** Optional clock used by deterministic tests. */
@@ -255,11 +252,11 @@ export function getWorkerCheckpoint(
   const row = workspaceDb.sqlite
     .prepare(
       `${workerCheckpointSelectSql()}
-      WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`
+      WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ?`
     )
-    .get(workspaceId, threadId, turnId) as WorkerCheckpointRow | undefined;
+    .get(workspaceId, threadId, turnId) as JoinedWorkerCheckpointRow | undefined;
 
-  return row ? mapWorkerCheckpointRow(row) : null;
+  return row ? mapJoinedWorkerCheckpointRow(row) : null;
 }
 
 /** Reads uncleared checkpoints for one authorized Thread (legacy cross-lane read seam; prefer `listThreadWorkerCheckpointsOffMain`). */
@@ -269,9 +266,9 @@ export function listThreadWorkerCheckpoints(
   threadId: string
 ): WorkerCheckpointRecord[] {
   const rows = workspaceDb.sqlite
-    .prepare(`${workerCheckpointSelectSql()} WHERE workspace_id = ? AND thread_id = ?`)
-    .all(workspaceId, threadId) as WorkerCheckpointRow[];
-  return rows.map(mapWorkerCheckpointRow);
+    .prepare(`${workerCheckpointSelectSql()} WHERE c.workspace_id = ? AND c.thread_id = ?`)
+    .all(workspaceId, threadId) as JoinedWorkerCheckpointRow[];
+  return rows.map(mapJoinedWorkerCheckpointRow);
 }
 
 /** Lists all worker checkpoints for one workspace in export order (legacy cross-lane read seam; prefer `listExportableWorkerCheckpointsOffMain`). */
@@ -283,33 +280,37 @@ export function listExportableWorkerCheckpoints(
     workspaceDb.sqlite
       .prepare(
         `${workerCheckpointSelectSql()}
-        WHERE workspace_id = ?
-        ORDER BY updated_at ASC, checkpoint_id ASC`
+        WHERE c.workspace_id = ?
+        ORDER BY c.updated_at ASC, c.checkpoint_id ASC`
       )
-      .all(workspaceId) as WorkerCheckpointRow[]
-  ).map(mapWorkerCheckpointRow);
+      .all(workspaceId) as JoinedWorkerCheckpointRow[]
+  ).map(mapJoinedWorkerCheckpointRow);
 }
 
 function workerCheckpointSelectSql(): string {
   return `SELECT
-    checkpoint_id,
-    workspace_id,
-    thread_id,
-    turn_id,
-    goal_id,
-    task_id,
-    request_id,
-    request_input_hash,
-    stage,
-    iteration,
-    worker_session_id,
-    context_digest,
-    stop_reason,
-    diagnostics_summary,
-    replay_instruction,
-    created_at,
-    updated_at
-    FROM worker_turn_checkpoints`;
+    c.checkpoint_id,
+    c.workspace_id,
+    c.thread_id,
+    c.turn_id,
+    c.goal_id,
+    c.task_id,
+    c.request_id,
+    c.request_input_hash,
+    c.stage,
+    c.iteration,
+    c.worker_session_id,
+    c.context_digest,
+    c.stop_reason,
+    c.diagnostics_summary,
+    c.replay_instruction,
+    c.created_at,
+    c.updated_at,
+    t.status AS turn_status,
+    t.thread_id AS turn_thread_id,
+    t.record_json AS turn_record_json
+    FROM worker_turn_checkpoints c
+    LEFT JOIN control_turns t ON t.id = c.turn_id`;
 }
 
 function redactOptionalText(value: string | null | undefined): string | null {
@@ -330,11 +331,19 @@ function redactOptionalText(value: string | null | undefined): string | null {
   return redactInternalAgentText(value);
 }
 
-function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecord {
-  const stage = WORKER_TURN_STAGES.find((candidate) => candidate === row.stage);
-  if (stage === undefined) {
-    throw new Error('Worker checkpoint stage is unsupported.');
+function mapJoinedWorkerCheckpointRow(row: JoinedWorkerCheckpointRow): WorkerCheckpointRecord {
+  if (
+    row.turn_status === null ||
+    row.turn_record_json === null ||
+    row.turn_thread_id !== row.thread_id
+  ) {
+    throw new Error('Worker checkpoint Turn lineage is missing or contradictory.');
   }
+  const state = TurnStateSchema.parse(row.turn_status);
+  const stored = readRetainedV1(JSON.parse(row.turn_record_json) as Record<string, unknown>, (v) =>
+    StoredTurnRowV1Schema.parse(v)
+  );
+  const derived = deriveWorkerCheckpointStage(row, { state, stored });
   return {
     checkpointId: row.checkpoint_id,
     workspaceId: row.workspace_id,
@@ -344,11 +353,11 @@ function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecor
     taskId: row.task_id,
     requestId: row.request_id,
     requestInputHash: row.request_input_hash,
-    stage,
+    stage: derived.stage,
     iteration: row.iteration,
     workerSessionId: row.worker_session_id,
     contextDigest: row.context_digest,
-    stopReason: row.stop_reason,
+    stopReason: derived.stopReason,
     diagnosticsSummary: row.diagnostics_summary,
     replayInstruction: false,
     createdAt: row.created_at,
@@ -356,10 +365,10 @@ function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecor
   };
 }
 
-/** Publishes a checkpoint through the registered Execution storage operation off-Main. */
-export async function upsertWorkerCheckpoint(
+/** Begins checkpoint preparation for one live Turn through the registered Execution operation off-Main. */
+export async function beginWorkerCheckpoint(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
-  input: UpsertWorkerCheckpointInput
+  input: BeginWorkerCheckpointInput
 ): Promise<WorkerCheckpointRecord> {
   if (db.workspaceId !== input.workspaceId) {
     throw new OperationError(
@@ -368,35 +377,25 @@ export async function upsertWorkerCheckpoint(
       400
     );
   }
-  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(db.dataRoot).write(
-    target,
-    workerCheckpointStorageOps.upsert,
-    {
-      caller: CORE_CALLER,
-      workspaceId: db.workspaceId,
-      threadId: input.threadId,
-      turnId: input.turnId,
-      goalId: input.goalId ?? null,
-      taskId: input.taskId ?? null,
-      requestId: input.requestId,
-      requestInputHash: input.requestInputHash,
-      stage: input.stage,
-      iteration: input.iteration,
-      workerSessionId: input.workerSessionId ?? null,
-      contextDigest: input.contextDigest ?? null,
-      stopReason: input.stopReason ?? null,
-      diagnosticsSummary: redactOptionalText(input.diagnosticsSummary),
-      timestamp: input.now?.() ?? new Date().toISOString(),
-    }
-  );
-  return value;
+  return beginWorkerCheckpointOffMain(db.dataRoot, {
+    workspaceId: db.workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    goalId: input.goalId ?? null,
+    taskId: input.taskId ?? null,
+    requestId: input.requestId,
+    requestInputHash: input.requestInputHash,
+    iteration: input.iteration ?? 0,
+    contextDigest: input.contextDigest ?? null,
+    diagnosticsSummary: redactOptionalText(input.diagnosticsSummary),
+    timestamp: input.now?.() ?? new Date().toISOString(),
+  });
 }
 
-/** Publishes a checkpoint transition through the registered Execution storage operation off-Main. */
-export async function updateWorkerCheckpoint(
+/** Binds an existing checkpoint to the Turn's stored launch/session through the registered Execution operation off-Main. */
+export async function bindWorkerCheckpoint(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
-  input: UpdateWorkerCheckpointInput
+  input: BindWorkerCheckpointInput
 ): Promise<WorkerCheckpointRecord> {
   if (db.workspaceId !== input.workspaceId) {
     throw new OperationError(
@@ -405,26 +404,32 @@ export async function updateWorkerCheckpoint(
       400
     );
   }
-  const target = await workspaceTarget(db.dataRoot, db.workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(db.dataRoot).write(
-    target,
-    workerCheckpointStorageOps.update,
-    {
-      caller: CORE_CALLER,
-      authorityActor: input.authorityActor,
-      workspaceId: db.workspaceId,
-      threadId: input.threadId,
-      turnId: input.turnId,
-      ...(input.stage !== undefined ? { stage: input.stage } : {}),
-      ...(input.iteration !== undefined ? { iteration: input.iteration } : {}),
-      ...(input.workerSessionId !== undefined ? { workerSessionId: input.workerSessionId } : {}),
-      ...(input.contextDigest !== undefined ? { contextDigest: input.contextDigest } : {}),
-      ...(input.stopReason !== undefined ? { stopReason: input.stopReason } : {}),
-      ...(input.diagnosticsSummary !== undefined
-        ? { diagnosticsSummary: redactOptionalText(input.diagnosticsSummary) }
-        : {}),
-      timestamp: input.now?.() ?? new Date().toISOString(),
-    }
-  );
-  return value;
+  return bindWorkerCheckpointOffMain(db.dataRoot, {
+    workspaceId: db.workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    workerSessionId: input.workerSessionId,
+    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+    ...(input.iteration !== undefined ? { iteration: input.iteration } : {}),
+    ...(input.contextDigest !== undefined ? { contextDigest: input.contextDigest } : {}),
+    ...(input.diagnosticsSummary !== undefined
+      ? { diagnosticsSummary: redactOptionalText(input.diagnosticsSummary) }
+      : {}),
+    timestamp: input.now?.() ?? new Date().toISOString(),
+  });
+}
+
+/** Collects a checkpoint for an ended, collectable Turn through the registered Execution operation off-Main. */
+export async function collectWorkerCheckpoint(
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+): Promise<CollectWorkerCheckpointResult> {
+  if (db.workspaceId !== input.workspaceId) {
+    throw new OperationError(
+      'invalid_request',
+      'Checkpoint workspace does not match selected Workspace scope.',
+      400
+    );
+  }
+  return collectWorkerCheckpointOffMain(db.dataRoot, db.workspaceId, input.threadId, input.turnId);
 }

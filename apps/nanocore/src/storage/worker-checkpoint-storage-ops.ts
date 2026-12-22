@@ -1,22 +1,15 @@
-import { isDeepStrictEqual } from 'node:util';
 import {
-  type ActorRef,
-  ActorRefSchema,
+  isCheckpointCollectableTurnStatus,
+  LaunchIdSchema,
   type StopReason,
-  StopReasonSchema,
+  WorkerStorageTargetIdSchema,
 } from '@openkit/protocol';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { readTurnRow } from '../runtime/history-records.js';
-import {
-  isTerminalWorkerTurnStage,
-  turnStatusForCanonicalWorkerStopReason,
-  WORKER_TURN_STAGES,
-  type WorkerTurnStage,
-  workerTurnStageForStopReason,
-} from '../runtime/worker-stage.js';
+import { z } from 'zod';
+import { SandboxTurnAdmissionSchema } from '../runtime/execution-step-journal.js';
+import { readTurnRow, type TurnRow } from '../runtime/history-records.js';
+import type { TerminalWorkerTurnStage, WorkerTurnStage } from '../runtime/worker-stage.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
-  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
@@ -24,6 +17,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
+import type { TurnState } from './retained-work-metadata-v1.js';
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
@@ -32,7 +26,7 @@ import {
 } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
-/** Stored worker checkpoint record. */
+/** Stored worker checkpoint record with stage and stopReason derived from the stored Turn and session binding. */
 export interface WorkerCheckpointRecord {
   /** Stable checkpoint id derived from workspace, thread, and turn ids. */
   readonly checkpointId: string;
@@ -50,15 +44,15 @@ export interface WorkerCheckpointRecord {
   readonly requestId: string;
   /** Hash of the canonical command input without raw request content. */
   readonly requestInputHash: string;
-  /** Recovery stage recorded for the worker turn. */
+  /** Stage derived from the stored Turn lifecycle and bound session. */
   readonly stage: WorkerTurnStage;
   /** Worker iteration count at the checkpoint. */
   readonly iteration: number;
-  /** Optional host worker session id. */
+  /** Bound host worker launch/session id when running, or null during preparation. */
   readonly workerSessionId: string | null;
   /** Optional context package digest used by the worker. */
   readonly contextDigest: string | null;
-  /** Optional terminal stop reason when known. */
+  /** Terminal stop reason derived from the ended Turn, or null while live. */
   readonly stopReason: StopReason | null;
   /** Redacted checkpoint diagnostics summary. */
   readonly diagnosticsSummary: string | null;
@@ -68,6 +62,24 @@ export interface WorkerCheckpointRecord {
   readonly createdAt: string;
   /** ISO timestamp for latest checkpoint update. */
   readonly updatedAt: string;
+}
+
+/** Result of collecting a worker checkpoint for an ended, collectable Turn. */
+export interface CollectWorkerCheckpointResult {
+  /** Whether this write removed a remaining row or answered from an already-collected ended Turn. */
+  readonly status: 'collected' | 'already_collected';
+  /** Stable checkpoint id derived from workspace, thread, and turn ids. */
+  readonly checkpointId: string;
+  /** Workspace that owns the worker turn. */
+  readonly workspaceId: string;
+  /** Thread that owns the worker turn. */
+  readonly threadId: string;
+  /** Turn represented by the checkpoint. */
+  readonly turnId: string;
+  /** Terminal stage derived from the stored Turn. */
+  readonly stage: TerminalWorkerTurnStage;
+  /** Terminal stop reason derived from the stored Turn. */
+  readonly stopReason: StopReason;
 }
 
 interface WorkerCheckpointRow {
@@ -114,7 +126,7 @@ interface ListWorkspaceCheckpointsPayload {
   readonly workspaceId: string;
 }
 
-interface UpsertCheckpointPayload {
+interface BeginCheckpointPayload {
   readonly caller: StorageCaller;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -123,36 +135,71 @@ interface UpsertCheckpointPayload {
   readonly taskId: string | null;
   readonly requestId: string;
   readonly requestInputHash: string;
-  readonly stage: WorkerTurnStage;
   readonly iteration: number;
-  readonly workerSessionId: string | null;
   readonly contextDigest: string | null;
-  readonly stopReason: StopReason | null;
   readonly diagnosticsSummary: string | null;
   readonly timestamp: string;
 }
 
-interface UpdateCheckpointPayload {
+interface BindCheckpointPayload {
   readonly caller: StorageCaller;
-  readonly authorityActor: ActorRef;
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
-  readonly stage?: WorkerTurnStage | undefined;
+  readonly workerSessionId: string;
+  readonly requestId?: string | undefined;
   readonly iteration?: number | undefined;
-  readonly workerSessionId?: string | null | undefined;
   readonly contextDigest?: string | null | undefined;
-  readonly stopReason?: StopReason | null | undefined;
   readonly diagnosticsSummary?: string | null | undefined;
   readonly timestamp: string;
 }
 
-interface ClearCheckpointPayload {
+interface CollectCheckpointPayload {
   readonly caller: StorageCaller;
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
 }
+
+const LaunchEvidenceSchema = z.strictObject({
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  retainedStorage: z.strictObject({
+    storageRef: WorkerStorageTargetIdSchema,
+    workSlotRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    attachmentGeneration: z.number().int().positive(),
+  }),
+});
+
+const BEGIN_ALLOWED_KEYS = new Set([
+  'caller',
+  'workspaceId',
+  'threadId',
+  'turnId',
+  'goalId',
+  'taskId',
+  'requestId',
+  'requestInputHash',
+  'iteration',
+  'contextDigest',
+  'diagnosticsSummary',
+  'timestamp',
+]);
+
+const BIND_ALLOWED_KEYS = new Set([
+  'caller',
+  'workspaceId',
+  'threadId',
+  'turnId',
+  'workerSessionId',
+  'requestId',
+  'iteration',
+  'contextDigest',
+  'diagnosticsSummary',
+  'timestamp',
+]);
+
+const COLLECT_ALLOWED_KEYS = new Set(['caller', 'workspaceId', 'threadId', 'turnId']);
 
 const CHECKPOINT_SELECT_SQL = `SELECT
   checkpoint_id,
@@ -183,11 +230,70 @@ export function createWorkerCheckpointId(
   return `${workspaceId}:${threadId}:${turnId}`;
 }
 
-function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecord {
-  const stage = WORKER_TURN_STAGES.find((candidate) => candidate === row.stage);
-  if (stage === undefined) {
-    throw new Error('Worker checkpoint stage is unsupported.');
+function isEndedTurnState(state: TurnState): boolean {
+  return state === 'Completed' || state === 'Failed' || state === 'Cancelled';
+}
+
+/**
+ * Derives checkpoint stage and stopReason from the authoritative stored Turn and bound session.
+ *
+ * A Worker checkpoint has no independent lifecycle state: ended Turns derive their terminal stage
+ * and stopReason directly from `control_turns`, live Turns with a bound session derive
+ * `running_worker`, and unbound live Turns derive `preparing`.
+ */
+export function deriveWorkerCheckpointStage(
+  row: { readonly worker_session_id: string | null },
+  turnRow: Pick<TurnRow, 'state' | 'stored'>
+): { readonly stage: WorkerTurnStage; readonly stopReason: StopReason | null } {
+  if (isEndedTurnState(turnRow.state)) {
+    if (turnRow.state === 'Completed') {
+      const reason = turnRow.stored.terminalReason;
+      if (reason === undefined || reason === 'completed') {
+        return { stage: 'completed', stopReason: 'completed' };
+      }
+      if (reason === 'length' || reason === 'budget_exhausted') {
+        return { stage: 'completed', stopReason: reason };
+      }
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Execution',
+        check: 'checkpoint-turn-terminal-reason',
+        stage: 'read',
+      });
+    }
+    if (turnRow.state === 'Failed') {
+      return { stage: 'failed', stopReason: 'error' };
+    }
+    return { stage: 'aborted', stopReason: 'aborted' };
   }
+  if (row.worker_session_id !== null && row.worker_session_id.length > 0) {
+    return { stage: 'running_worker', stopReason: null };
+  }
+  return { stage: 'preparing', stopReason: null };
+}
+
+function deriveTerminalCheckpointOutcome(turnRow: Pick<TurnRow, 'state' | 'stored'>): {
+  readonly stage: TerminalWorkerTurnStage;
+  readonly stopReason: StopReason;
+} {
+  const derived = deriveWorkerCheckpointStage({ worker_session_id: null }, turnRow);
+  if (
+    (derived.stage !== 'completed' && derived.stage !== 'failed' && derived.stage !== 'aborted') ||
+    derived.stopReason === null
+  ) {
+    throw new StorageOperationRefusalError('worker_checkpoint_conflict', {
+      owner: 'Execution',
+      check: 'turn-not-ended',
+      stage: 'execute',
+    });
+  }
+  return { stage: derived.stage, stopReason: derived.stopReason };
+}
+
+function projectCheckpointWithTurn(
+  row: WorkerCheckpointRow,
+  turnRow: TurnRow
+): WorkerCheckpointRecord {
+  const derived = deriveWorkerCheckpointStage(row, turnRow);
   return {
     checkpointId: row.checkpoint_id,
     workspaceId: row.workspace_id,
@@ -197,16 +303,35 @@ function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecor
     taskId: row.task_id,
     requestId: row.request_id,
     requestInputHash: row.request_input_hash,
-    stage,
+    stage: derived.stage,
     iteration: row.iteration,
     workerSessionId: row.worker_session_id,
     contextDigest: row.context_digest,
-    stopReason: row.stop_reason,
+    stopReason: derived.stopReason,
     diagnosticsSummary: row.diagnostics_summary,
     replayInstruction: false,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function projectCheckpointRowInTx(
+  tx: StorageReadTx,
+  row: WorkerCheckpointRow
+): WorkerCheckpointRecord {
+  const turnRow = readTurnRow(
+    tx,
+    { kind: 'workspace', workspaceId: row.workspace_id },
+    row.turn_id
+  );
+  if (!turnRow || turnRow.turn.id !== row.turn_id || turnRow.turn.threadId !== row.thread_id) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Execution',
+      check: 'checkpoint-turn-lineage',
+      stage: 'read',
+    });
+  }
+  return projectCheckpointWithTurn(row, turnRow);
 }
 
 function invalid(check: string): never {
@@ -222,6 +347,16 @@ function assertObject(value: unknown, check: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  check: string
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) invalid(`${check}:${key}`);
+  }
+}
+
 function assertNonEmptyString(value: unknown, check: string): string {
   if (typeof value !== 'string' || value.length === 0) invalid(check);
   return value;
@@ -234,25 +369,11 @@ function assertOptionalNullableString(value: unknown, check: string): string | n
   return value;
 }
 
-function assertStage(value: unknown, check: string): WorkerTurnStage {
-  if (typeof value !== 'string') invalid(check);
-  const matched = WORKER_TURN_STAGES.find((candidate) => candidate === value);
-  if (!matched) invalid(check);
-  return matched;
-}
-
-function assertOptionalStopReason(value: unknown, check: string): StopReason | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  const parsed = StopReasonSchema.safeParse(value);
-  if (!parsed.success) invalid(check);
-  return parsed.data;
-}
-
-function stageRank(stage: WorkerTurnStage): number {
-  if (stage === 'preparing') return 0;
-  if (stage === 'running_worker') return 1;
-  return 2;
+function assertNonNegativeInteger(value: unknown, check: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    invalid(check);
+  }
+  return value;
 }
 
 function conflict(check: string): never {
@@ -263,20 +384,20 @@ function conflict(check: string): never {
   });
 }
 
-/** Enforces that terminal stages carry a matching stopReason and non-terminal stages carry null. */
-function assertStageStopReasonConsistent(
-  stage: WorkerTurnStage,
-  stopReason: StopReason | null
-): void {
-  if (isTerminalWorkerTurnStage(stage)) {
-    if (stopReason === null || workerTurnStageForStopReason(stopReason) !== stage) {
-      conflict('stage-stop-reason');
-    }
-    return;
-  }
-  if (stopReason !== null) {
-    conflict('non-terminal-stop-reason');
-  }
+function readRawWorkerCheckpointInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+): WorkerCheckpointRow | null {
+  return (
+    tx.get<WorkerCheckpointRow>(
+      `${CHECKPOINT_SELECT_SQL} WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`,
+      workspaceId,
+      threadId,
+      turnId
+    ) ?? null
+  );
 }
 
 /** Binds a checkpoint write to the stored Turn's actual parent Thread in this Workspace (RG-A6). */
@@ -285,7 +406,7 @@ function requireTurnParentBindingInTx(
   workspaceId: string,
   threadId: string,
   turnId: string
-) {
+): TurnRow {
   const turnRow = readTurnRow(tx, { kind: 'workspace', workspaceId }, turnId);
   if (!turnRow || turnRow.turn.id !== turnId || turnRow.turn.threadId !== threadId) {
     conflict('turn-thread-binding');
@@ -305,6 +426,297 @@ function requireTurnParentBindingInTx(
   return turnRow;
 }
 
+interface StoredAttemptRow {
+  readonly attempt_id: string;
+  readonly launch_id: string | null;
+  readonly phase: string;
+  readonly disposition: string;
+  readonly operation_id: string | null;
+  readonly terminal_cause: string | null;
+}
+
+function isBusyRefusalAttemptRow(attempt: StoredAttemptRow): boolean {
+  return (
+    attempt.phase === 'closed' &&
+    attempt.disposition === 'not_accepted' &&
+    attempt.operation_id === null &&
+    attempt.terminal_cause === 'backend-busy'
+  );
+}
+
+function readWorkspaceT1LaunchIdInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  turnRow: TurnRow
+): string | null {
+  const runId = turnRow.stored.runOccurrenceId;
+  if (runId === undefined || runId.startsWith(`turn-admit:${turnId}:`)) return null;
+  const rows = tx.all<{ readonly key: string; readonly intent: string }>(
+    `SELECT original_key AS key, intent_json AS intent
+     FROM lifecycle_original_commits
+     WHERE request_id = ? AND edge_id = 'T1'
+       AND owner_module = 'History' AND object_name = 'Turn' AND committed_state = 'Running'
+       AND json_extract(intent_json, '$.runOccurrenceId') = ?
+     LIMIT 2`,
+    turnId,
+    runId
+  );
+  if (rows.length !== 1) conflict('launch-binding-t1-missing');
+  try {
+    const fact = z.record(z.string(), z.unknown()).parse(JSON.parse(rows[0]!.intent));
+    const reservation = SandboxTurnAdmissionSchema.parse(fact.sandboxAdmission);
+    const participantId = fact.sandboxParticipantId;
+    if (
+      rows[0]!.key !== `turn-admit:${turnId}:${reservation.expectedTurnRevision}` ||
+      fact.threadId !== threadId ||
+      fact.turnId !== turnId ||
+      fact.harnessKind !== reservation.harnessKind ||
+      reservation.workspaceId !== workspaceId ||
+      reservation.threadId !== threadId ||
+      reservation.turnId !== turnId ||
+      reservation.attemptId !== runId ||
+      typeof participantId !== 'string' ||
+      participantId.length === 0 ||
+      fact.participantClaimRef !== `participant-run:${runId}:${reservation.operationId}`
+    ) {
+      conflict('launch-binding-t1-contradiction');
+    }
+    return LaunchEvidenceSchema.parse(fact.launch).launchId;
+  } catch (error) {
+    if (error instanceof StorageOperationRefusalError) throw error;
+    throw new StorageOperationRefusalError(
+      'worker_checkpoint_conflict',
+      { owner: 'Execution', check: 'launch-binding-t1-invalid', stage: 'execute' },
+      { cause: error }
+    );
+  }
+}
+
+function readWorkspaceMaterializationLaunchIdInTx(
+  tx: StorageReadTx,
+  turnId: string
+): string | null {
+  const rows = tx.all<{
+    readonly executionId: string;
+    readonly launchId: string | null;
+    readonly attemptId: string | null;
+  }>(
+    `SELECT e.id AS executionId,
+            json_extract(s.control_json, '$.authorityRefs[1]') AS launchId,
+            json_extract(s.control_json, '$.attemptId') AS attemptId
+     FROM control_executions e
+     JOIN control_execution_steps s ON s.execution_id = e.id
+     WHERE e.work_id = ?
+       AND json_extract(s.invocation_json, '$.carriage.operation') = 'worker.materialize'
+       AND json_extract(s.control_json, '$.authorityRefs[0]') = e.work_id
+       AND json_extract(s.control_json, '$.authorityRefs[2]') = json_extract(s.control_json, '$.attemptId')
+     ORDER BY s.ordinal ASC`,
+    turnId
+  );
+  if (rows.length === 0) return null;
+  const distinct = new Set(
+    rows.map((row) => row.launchId).filter((id): id is string => Boolean(id))
+  );
+  if (distinct.size === 1 && rows.every((row) => row.launchId === rows[0]!.launchId)) {
+    const parsed = LaunchIdSchema.safeParse(rows[0]!.launchId);
+    if (!parsed.success) conflict('launch-binding-materialize-invalid');
+    return parsed.data;
+  }
+  if (rows.length === 2 && rows[0]!.executionId === rows[1]!.executionId && rows[0]!.attemptId) {
+    const fenced = tx.get<{ readonly fenced: number }>(
+      `SELECT 1 AS fenced
+       FROM control_execution_steps
+       WHERE execution_id = ?
+         AND state = 'completed'
+         AND json_extract(control_json, '$.attemptId') = ?
+         AND json_extract(invocation_json, '$.carriage.operation') = 'worker.release'
+         AND json_extract(control_json, '$.outputRefs[0]') LIKE 'sandbox-release-refusal:%'
+       LIMIT 1`,
+      rows[0]!.executionId,
+      rows[0]!.attemptId
+    );
+    if (fenced?.fenced === 1) {
+      const parsed = LaunchIdSchema.safeParse(rows[1]!.launchId);
+      if (!parsed.success) conflict('launch-binding-materialize-invalid');
+      return parsed.data;
+    }
+  }
+  conflict('launch-binding-materialize-conflict');
+}
+
+function readCoreAttemptLaunchIdInTx(
+  coreTx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+): string | null {
+  const attempts = coreTx
+    .all<StoredAttemptRow>(
+      `SELECT attempt_id, launch_id, phase, disposition, operation_id, terminal_cause
+       FROM scheduler_execution_attempts
+       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+       ORDER BY created_at ASC, attempt_id ASC`,
+      workspaceId,
+      threadId,
+      turnId
+    )
+    .filter((attempt) => !isBusyRefusalAttemptRow(attempt));
+  if (attempts.length === 0) return null;
+  const boundAttempts = attempts.filter((attempt) => attempt.launch_id !== null);
+  if (boundAttempts.length === 0) return null;
+  const distinct = new Set(boundAttempts.map((attempt) => attempt.launch_id));
+  if (distinct.size !== 1) conflict('launch-binding-attempt-ambiguous');
+  return boundAttempts[0]!.launch_id;
+}
+
+/**
+ * Verifies that `workerSessionId` matches the exact launch/session stored for this Turn across all
+ * present durable owners (Workspace T1 admission, Workspace materialization journal, Core attempt).
+ */
+function assertStoredLaunchBindingForTurnInTx(
+  tx: StorageReadTx,
+  coreTx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  turnRow: TurnRow,
+  workerSessionId: string
+): void {
+  const sources = [
+    readWorkspaceT1LaunchIdInTx(tx, workspaceId, threadId, turnId, turnRow),
+    readWorkspaceMaterializationLaunchIdInTx(tx, turnId),
+    readCoreAttemptLaunchIdInTx(coreTx, workspaceId, threadId, turnId),
+  ].filter((id): id is string => id !== null && id.length > 0);
+  if (sources.length === 0) {
+    conflict('launch-binding-missing');
+  }
+  const unique = new Set(sources);
+  if (unique.size !== 1) {
+    conflict('launch-binding-contradiction');
+  }
+  if (!unique.has(workerSessionId)) {
+    conflict('launch-binding-mismatch');
+  }
+}
+
+/**
+ * Verifies the stored closeout facts required before collecting a checkpoint for an ended Turn:
+ * closed and fenced execution attempts, no queued/claimed scheduler admission, no open pending
+ * requests on non-completed Turns, and no contradicting checkpoint runtime evidence.
+ */
+function assertCheckpointCloseoutStoredInTx(
+  tx: StorageReadTx,
+  coreTx: StorageReadTx,
+  row: WorkerCheckpointRow,
+  turnRow: TurnRow,
+  derived: { readonly stage: TerminalWorkerTurnStage; readonly stopReason: StopReason }
+): void {
+  const attempts = coreTx.all<StoredAttemptRow>(
+    `SELECT attempt_id, launch_id, phase, disposition, operation_id, terminal_cause
+     FROM scheduler_execution_attempts
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+     ORDER BY created_at ASC, attempt_id ASC`,
+    row.workspace_id,
+    row.thread_id,
+    row.turn_id
+  );
+  for (const attempt of attempts) {
+    if (attempt.phase !== 'closed') {
+      conflict('attempt-not-closed');
+    }
+  }
+  const nonBusyAttempts = attempts.filter((attempt) => !isBusyRefusalAttemptRow(attempt));
+  const nonBusyLaunchIds = new Set(
+    nonBusyAttempts
+      .map((attempt) => attempt.launch_id)
+      .filter((launchId): launchId is string => launchId !== null && launchId.length > 0)
+  );
+  if (nonBusyLaunchIds.size > 1) {
+    conflict('attempt-ambiguous');
+  }
+  for (const attempt of nonBusyAttempts) {
+    if (
+      row.worker_session_id !== null &&
+      attempt.launch_id !== null &&
+      attempt.launch_id !== row.worker_session_id
+    ) {
+      conflict('attempt-launch-mismatch');
+    }
+    if (attempt.disposition !== 'not_accepted' && attempt.terminal_cause === null) {
+      const fenced = coreTx.get<{ readonly fenced: number }>(
+        `SELECT 1 AS fenced
+         FROM control_execution_steps AS step, json_each(step.control_json, '$.outputRefs') AS ref
+         WHERE step.execution_id = ?
+           AND step.state = 'completed'
+           AND json_extract(step.control_json, '$.kind') = 'release'
+           AND json_extract(step.control_json, '$.operationId') IS ?
+           AND ref.value GLOB 'fence:*'
+         LIMIT 1`,
+        `scheduler-lifecycle:${attempt.attempt_id}`,
+        attempt.operation_id
+      );
+      if (fenced?.fenced !== 1) {
+        conflict('attempt-not-fenced');
+      }
+    }
+  }
+
+  const activeAdmission = coreTx.get<{ readonly status: string }>(
+    `SELECT status
+     FROM scheduler_admission_entries
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+       AND status IN ('queued', 'claimed')
+     LIMIT 1`,
+    row.workspace_id,
+    row.thread_id,
+    row.turn_id
+  );
+  if (activeAdmission) {
+    conflict('scheduler-admission-active');
+  }
+
+  if (turnRow.state !== 'Completed') {
+    const openGate = tx.get<{ readonly request_id: string }>(
+      `SELECT request_id
+       FROM pending_requests
+       WHERE workspace_id = ? AND thread_id = ? AND raising_turn_id = ?
+         AND state = 'pending'
+       LIMIT 1`,
+      row.workspace_id,
+      row.thread_id,
+      row.turn_id
+    );
+    if (openGate) {
+      conflict('open-pending-request');
+    }
+  }
+
+  const evidenceRows = tx.all<{
+    readonly launch_id: string | null;
+    readonly outcome: string;
+    readonly stop_reason: string | null;
+  }>(
+    `SELECT launch_id, outcome, stop_reason
+     FROM runtime_evidence
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND phase = 'checkpoint'`,
+    row.workspace_id,
+    row.thread_id,
+    row.turn_id
+  );
+  const expectedOutcome = derived.stage === 'completed' ? 'succeeded' : 'failed';
+  for (const evidence of evidenceRows) {
+    if (
+      evidence.launch_id !== row.worker_session_id ||
+      evidence.outcome !== expectedOutcome ||
+      evidence.stop_reason !== derived.stopReason
+    ) {
+      conflict('evidence-contradiction');
+    }
+  }
+}
+
 function authorizeCoreOnly(
   _ctx: StorageReadContext,
   payload: { readonly caller: StorageCaller }
@@ -314,20 +726,15 @@ function authorizeCoreOnly(
     : { allowed: false, refusal: 'forbidden' };
 }
 
-/** Reads one worker checkpoint inside an active Workspace storage transaction. */
+/** Reads one worker checkpoint inside an active Workspace storage transaction with derived stage. */
 export function readWorkerCheckpointInTx(
   tx: StorageReadTx,
   workspaceId: string,
   threadId: string,
   turnId: string
 ): WorkerCheckpointRecord | null {
-  const row = tx.get<WorkerCheckpointRow>(
-    `${CHECKPOINT_SELECT_SQL} WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`,
-    workspaceId,
-    threadId,
-    turnId
-  );
-  return row ? mapWorkerCheckpointRow(row) : null;
+  const row = readRawWorkerCheckpointInTx(tx, workspaceId, threadId, turnId);
+  return row ? projectCheckpointRowInTx(tx, row) : null;
 }
 
 function requireWorkerCheckpointInTx(
@@ -347,206 +754,28 @@ function requireWorkerCheckpointInTx(
   return checkpoint;
 }
 
-/** Acknowledges an identical terminal write after collection already removed the checkpoint row. */
-function acknowledgeCollectedCheckpointInTx(
-  tx: StorageReadTx,
-  input: UpdateCheckpointPayload
-): WorkerCheckpointRecord | null {
-  const stage = input.stage;
-  const stopReason = input.stopReason ?? null;
-  if (!stage || !stopReason || !isTerminalWorkerTurnStage(stage)) return null;
-  if (workerTurnStageForStopReason(stopReason) !== stage) return null;
-  if (input.iteration !== undefined && input.iteration !== 0) return null;
-
-  const turnRow = readTurnRow(
-    tx,
-    { kind: 'workspace', workspaceId: input.workspaceId },
-    input.turnId
-  );
-  if (!turnRow) return null;
-  const turn = turnRow.turn;
-  if (
-    turn.id !== input.turnId ||
-    turn.threadId !== input.threadId ||
-    !isDeepStrictEqual(turn.triggerActor, input.authorityActor) ||
-    turn.status !== turnStatusForCanonicalWorkerStopReason(stopReason) ||
-    !turn.completedAt
-  ) {
-    return null;
+function beginCheckpointInTx(tx: StorageWriteTx, p: BeginCheckpointPayload): void {
+  const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  if (isEndedTurnState(turnRow.state)) {
+    conflict('turn-ended');
   }
-
-  const checkpointId = createWorkerCheckpointId(input.workspaceId, input.threadId, input.turnId);
-  const evidence = tx.get<{
-    readonly workspace_id: string;
-    readonly thread_id: string | null;
-    readonly turn_id: string | null;
-    readonly goal_id: string | null;
-    readonly task_id: string | null;
-    readonly launch_id: string | null;
-    readonly phase: string;
-    readonly summary: string;
-    readonly stop_reason: string | null;
-  }>(
-    `SELECT workspace_id, thread_id, turn_id, goal_id, task_id, launch_id, phase, summary, stop_reason
-     FROM runtime_evidence
-     WHERE runtime_evidence_id = ?`,
-    `ev_ckpt_${checkpointId}`
-  );
-  if (
-    !evidence ||
-    evidence.phase !== 'checkpoint' ||
-    evidence.workspace_id !== input.workspaceId ||
-    evidence.thread_id !== input.threadId ||
-    evidence.turn_id !== input.turnId ||
-    evidence.goal_id !== null ||
-    evidence.task_id !== null ||
-    evidence.summary !== `Worker checkpoint terminal: ${stage}.` ||
-    evidence.stop_reason !== stopReason
-  ) {
-    return null;
-  }
-  if (input.workerSessionId !== undefined && input.workerSessionId !== evidence.launch_id) {
-    return null;
-  }
-
-  const receipt = tx.get<{
-    readonly request_id: string;
-    readonly input_hash: string;
-    readonly scope_json: string;
-    readonly expires_at: string;
-  }>(
-    `SELECT request_id, input_hash, scope_json, expires_at
-     FROM idempotency_requests
-     WHERE command = 'task.start' AND response_kind = 'turn' AND response_id = ?
-     LIMIT 2`,
-    input.turnId
-  );
-  if (
-    !receipt ||
-    !(typeof receipt.expires_at === 'string' && receipt.expires_at > input.timestamp)
-  ) {
-    return null;
-  }
-  let scope: { actorId?: unknown; workspaceId?: unknown; threadId?: unknown };
-  try {
-    const parsed = JSON.parse(receipt.scope_json) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    scope = parsed as { actorId?: unknown; workspaceId?: unknown; threadId?: unknown };
-  } catch {
-    return null;
-  }
-  if (
-    scope.actorId !== input.authorityActor.id ||
-    scope.workspaceId !== input.workspaceId ||
-    scope.threadId !== input.threadId ||
-    receipt.request_id.length === 0 ||
-    receipt.input_hash.length === 0
-  ) {
-    return null;
-  }
-
-  return {
-    checkpointId,
-    workspaceId: input.workspaceId,
-    threadId: input.threadId,
-    turnId: input.turnId,
-    goalId: null,
-    taskId: null,
-    requestId: receipt.request_id,
-    requestInputHash: receipt.input_hash,
-    stage,
-    iteration: 0,
-    workerSessionId: evidence.launch_id,
-    contextDigest: input.contextDigest ?? null,
-    stopReason,
-    diagnosticsSummary: input.diagnosticsSummary ?? null,
-    replayInstruction: false,
-    createdAt: turn.startedAt ?? turn.completedAt,
-    updatedAt: turn.completedAt,
-  };
-}
-
-function projectUpdatedCheckpointInTx(
-  tx: StorageReadTx,
-  input: UpdateCheckpointPayload
-): WorkerCheckpointRecord {
-  const current = readWorkerCheckpointInTx(tx, input.workspaceId, input.threadId, input.turnId);
-  if (current) return current;
-  const collected = acknowledgeCollectedCheckpointInTx(tx, input);
-  if (collected) return collected;
-  throw new StorageOperationRefusalError('worker_checkpoint_not_found', {
-    owner: 'Execution',
-    check: 'checkpoint-project',
-    stage: 'project',
-  });
-}
-
-function upsertCheckpointInTx(tx: StorageWriteTx, p: UpsertCheckpointPayload): void {
-  assertStageStopReasonConsistent(p.stage, p.stopReason);
-  requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
-
-  const existing = readWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  const existing = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
   if (existing) {
     if (
-      existing.requestId !== p.requestId ||
-      existing.requestInputHash !== p.requestInputHash ||
-      existing.goalId !== p.goalId ||
-      existing.taskId !== p.taskId
+      existing.worker_session_id === null &&
+      existing.request_id === p.requestId &&
+      existing.request_input_hash === p.requestInputHash &&
+      existing.goal_id === p.goalId &&
+      existing.task_id === p.taskId &&
+      existing.iteration === p.iteration &&
+      existing.context_digest === p.contextDigest &&
+      existing.diagnostics_summary === p.diagnosticsSummary
     ) {
-      conflict('checkpoint-identity');
-    }
-    const candidate: WorkerCheckpointRecord = {
-      ...existing,
-      stage: p.stage,
-      iteration: p.iteration,
-      workerSessionId: p.workerSessionId,
-      contextDigest: p.contextDigest,
-      stopReason: p.stopReason,
-      diagnosticsSummary: p.diagnosticsSummary,
-    };
-    if (isTerminalWorkerTurnStage(existing.stage)) {
-      if (!isDeepStrictEqual(existing, candidate)) {
-        conflict('terminal-immutable');
-      }
       return;
     }
-    if (isTerminalWorkerTurnStage(p.stage)) {
-      conflict('terminal-via-update-only');
-    }
-    if (stageRank(p.stage) < stageRank(existing.stage) || p.iteration < existing.iteration) {
-      conflict('stage-regression');
-    }
-    if (existing.workerSessionId !== null && p.workerSessionId !== existing.workerSessionId) {
-      conflict('session-immutable');
-    }
-    if (isDeepStrictEqual(existing, candidate)) {
-      return;
-    }
-    tx.run(
-      `UPDATE worker_turn_checkpoints
-       SET stage = ?,
-           iteration = ?,
-           worker_session_id = ?,
-           context_digest = ?,
-           stop_reason = ?,
-           diagnostics_summary = ?,
-           updated_at = ?
-       WHERE checkpoint_id = ?`,
-      p.stage,
-      p.iteration,
-      p.workerSessionId,
-      p.contextDigest,
-      p.stopReason,
-      p.diagnosticsSummary,
-      p.timestamp,
-      existing.checkpointId
-    );
-    return;
+    conflict('checkpoint-already-exists');
   }
 
-  if (isTerminalWorkerTurnStage(p.stage)) {
-    conflict('terminal-via-update-only');
-  }
   const checkpointId = createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId);
   tx.run(
     `INSERT INTO worker_turn_checkpoints (
@@ -567,7 +796,7 @@ function upsertCheckpointInTx(tx: StorageWriteTx, p: UpsertCheckpointPayload): v
       replay_instruction,
       created_at,
       updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, NULL, ?, NULL, ?, 0, ?, ?)`,
     checkpointId,
     p.workspaceId,
     p.threadId,
@@ -576,15 +805,108 @@ function upsertCheckpointInTx(tx: StorageWriteTx, p: UpsertCheckpointPayload): v
     p.taskId,
     p.requestId,
     p.requestInputHash,
-    p.stage,
     p.iteration,
-    p.workerSessionId,
     p.contextDigest,
-    p.stopReason,
     p.diagnosticsSummary,
     p.timestamp,
     p.timestamp
   );
+}
+
+function bindCheckpointInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  p: BindCheckpointPayload
+): void {
+  const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  if (turnRow.state !== 'Running') {
+    conflict('turn-not-running');
+  }
+  const existing = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  if (!existing) {
+    throw new StorageOperationRefusalError('worker_checkpoint_not_found', {
+      owner: 'Execution',
+      check: 'checkpoint-exists',
+      stage: 'load',
+    });
+  }
+  if (p.requestId !== undefined && p.requestId !== existing.request_id) {
+    conflict('checkpoint-identity');
+  }
+  assertStoredLaunchBindingForTurnInTx(
+    tx,
+    coreTx,
+    p.workspaceId,
+    p.threadId,
+    p.turnId,
+    turnRow,
+    p.workerSessionId
+  );
+  if (existing.worker_session_id !== null && existing.worker_session_id !== p.workerSessionId) {
+    conflict('session-immutable');
+  }
+  const nextIteration = p.iteration ?? existing.iteration;
+  if (nextIteration < existing.iteration) {
+    conflict('iteration-regression');
+  }
+  const nextContextDigest =
+    p.contextDigest === undefined ? existing.context_digest : p.contextDigest;
+  const nextDiagnosticsSummary =
+    p.diagnosticsSummary === undefined ? existing.diagnostics_summary : p.diagnosticsSummary;
+
+  if (
+    existing.worker_session_id === p.workerSessionId &&
+    existing.stage === 'running_worker' &&
+    existing.stop_reason === null &&
+    nextIteration === existing.iteration &&
+    nextContextDigest === existing.context_digest &&
+    nextDiagnosticsSummary === existing.diagnostics_summary
+  ) {
+    return;
+  }
+
+  tx.run(
+    `UPDATE worker_turn_checkpoints
+     SET stage = 'running_worker',
+         iteration = ?,
+         worker_session_id = ?,
+         context_digest = ?,
+         stop_reason = NULL,
+         diagnostics_summary = ?,
+         updated_at = ?
+     WHERE checkpoint_id = ?`,
+    nextIteration,
+    p.workerSessionId,
+    nextContextDigest,
+    nextDiagnosticsSummary,
+    p.timestamp,
+    existing.checkpoint_id
+  );
+}
+
+function collectCheckpointInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  p: CollectCheckpointPayload
+): { readonly deleted: boolean } {
+  const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  if (!isEndedTurnState(turnRow.state) || !turnRow.turn.completedAt) {
+    conflict('turn-not-ended');
+  }
+  if (!isCheckpointCollectableTurnStatus(turnRow.turn.status)) {
+    conflict('turn-not-collectable');
+  }
+  const derived = deriveTerminalCheckpointOutcome(turnRow);
+  const existing = readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId);
+  if (!existing) {
+    return { deleted: false };
+  }
+  assertCheckpointCloseoutStoredInTx(tx, coreTx, existing, turnRow, derived);
+  const result = tx.run(
+    'DELETE FROM worker_turn_checkpoints WHERE checkpoint_id = ?',
+    existing.checkpoint_id
+  );
+  return { deleted: result.changes > 0 };
 }
 
 /** Registered Execution storage operations for `worker_turn_checkpoints`. */
@@ -641,7 +963,7 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         p.turnId
       );
       if (rows.length !== 1 || rows[0]!.thread_id !== turnRow.turn.threadId) return null;
-      return mapWorkerCheckpointRow(rows[0]!);
+      return projectCheckpointWithTurn(rows[0]!, turnRow);
     },
   },
 
@@ -668,7 +990,7 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
           p.workspaceId,
           p.threadId
         )
-        .map(mapWorkerCheckpointRow),
+        .map((row) => projectCheckpointRowInTx(ctx.tx, row)),
   },
 
   'execution.worker-checkpoint.list-workspace': {
@@ -692,22 +1014,16 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
           `${CHECKPOINT_SELECT_SQL} WHERE workspace_id = ? ORDER BY updated_at ASC, checkpoint_id ASC`,
           p.workspaceId
         )
-        .map(mapWorkerCheckpointRow),
+        .map((row) => projectCheckpointRowInTx(ctx.tx, row)),
   },
 
-  'execution.worker-checkpoint.upsert': {
-    op: 'execution.worker-checkpoint.upsert',
+  'execution.worker-checkpoint.begin': {
+    op: 'execution.worker-checkpoint.begin',
     kind: 'write',
     families: ['workspace'],
-    validateInput: (payload: unknown): UpsertCheckpointPayload => {
-      const obj = assertObject(payload, 'execution.worker-checkpoint.upsert');
-      if (
-        typeof obj.iteration !== 'number' ||
-        !Number.isInteger(obj.iteration) ||
-        obj.iteration < 0
-      ) {
-        invalid('iteration');
-      }
+    validateInput: (payload: unknown): BeginCheckpointPayload => {
+      const obj = assertObject(payload, 'execution.worker-checkpoint.begin');
+      assertAllowedKeys(obj, BEGIN_ALLOWED_KEYS, 'begin');
       return {
         caller: parseStorageCaller(obj.caller),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
@@ -717,65 +1033,52 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         taskId: assertOptionalNullableString(obj.taskId, 'taskId') ?? null,
         requestId: assertNonEmptyString(obj.requestId, 'requestId'),
         requestInputHash: assertNonEmptyString(obj.requestInputHash, 'requestInputHash'),
-        stage: assertStage(obj.stage, 'stage'),
-        iteration: obj.iteration,
-        workerSessionId:
-          assertOptionalNullableString(obj.workerSessionId, 'workerSessionId') ?? null,
+        iteration:
+          obj.iteration === undefined ? 0 : assertNonNegativeInteger(obj.iteration, 'iteration'),
         contextDigest: assertOptionalNullableString(obj.contextDigest, 'contextDigest') ?? null,
-        stopReason: assertOptionalStopReason(obj.stopReason, 'stopReason') ?? null,
         diagnosticsSummary:
           assertOptionalNullableString(obj.diagnosticsSummary, 'diagnosticsSummary') ?? null,
         timestamp: assertNonEmptyString(obj.timestamp, 'timestamp'),
       };
     },
-    bindSubject: (p: UpsertCheckpointPayload) => `workspace:${p.workspaceId}`,
+    bindSubject: (p: BeginCheckpointPayload) => `workspace:${p.workspaceId}`,
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown): WorkerCheckpointRecord => value as WorkerCheckpointRecord,
     answer: {
-      requested: (_ctx, p: UpsertCheckpointPayload) =>
+      requested: (_ctx, p: BeginCheckpointPayload) =>
         createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
       key: (result: WorkerCheckpointRecord) => result.checkpointId,
-      project: (tx, p: UpsertCheckpointPayload) =>
+      project: (tx, p: BeginCheckpointPayload) =>
         requireWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId),
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: UpsertCheckpointPayload): void => {
-      upsertCheckpointInTx(ctx.tx, p);
+    handler: (ctx, p: BeginCheckpointPayload): void => {
+      beginCheckpointInTx(ctx.tx, p);
     },
   },
 
-  'execution.worker-checkpoint.update': {
-    op: 'execution.worker-checkpoint.update',
+  'execution.worker-checkpoint.bind': {
+    op: 'execution.worker-checkpoint.bind',
     kind: 'write',
     families: ['workspace'],
-    validateInput: (payload: unknown): UpdateCheckpointPayload => {
-      const obj = assertObject(payload, 'execution.worker-checkpoint.update');
-      const actor = ActorRefSchema.safeParse(obj.authorityActor);
-      if (!actor.success) invalid('authorityActor');
-      if (
-        obj.iteration !== undefined &&
-        (typeof obj.iteration !== 'number' || !Number.isInteger(obj.iteration) || obj.iteration < 0)
-      ) {
-        invalid('iteration');
-      }
+    readsCore: true,
+    validateInput: (payload: unknown): BindCheckpointPayload => {
+      const obj = assertObject(payload, 'execution.worker-checkpoint.bind');
+      assertAllowedKeys(obj, BIND_ALLOWED_KEYS, 'bind');
       return {
         caller: parseStorageCaller(obj.caller),
-        authorityActor: actor.data,
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
         threadId: assertNonEmptyString(obj.threadId, 'threadId'),
         turnId: assertNonEmptyString(obj.turnId, 'turnId'),
-        ...(obj.stage !== undefined ? { stage: assertStage(obj.stage, 'stage') } : {}),
-        ...(obj.iteration !== undefined ? { iteration: obj.iteration } : {}),
-        ...(obj.workerSessionId !== undefined
-          ? {
-              workerSessionId: assertOptionalNullableString(obj.workerSessionId, 'workerSessionId'),
-            }
+        workerSessionId: assertNonEmptyString(obj.workerSessionId, 'workerSessionId'),
+        ...(obj.requestId !== undefined
+          ? { requestId: assertNonEmptyString(obj.requestId, 'requestId') }
+          : {}),
+        ...(obj.iteration !== undefined
+          ? { iteration: assertNonNegativeInteger(obj.iteration, 'iteration') }
           : {}),
         ...(obj.contextDigest !== undefined
           ? { contextDigest: assertOptionalNullableString(obj.contextDigest, 'contextDigest') }
-          : {}),
-        ...(obj.stopReason !== undefined
-          ? { stopReason: assertOptionalStopReason(obj.stopReason, 'stopReason') }
           : {}),
         ...(obj.diagnosticsSummary !== undefined
           ? {
@@ -788,108 +1091,37 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         timestamp: assertNonEmptyString(obj.timestamp, 'timestamp'),
       };
     },
-    bindSubject: (p: UpdateCheckpointPayload) => `workspace:${p.workspaceId}`,
+    bindSubject: (p: BindCheckpointPayload) => `workspace:${p.workspaceId}`,
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown): WorkerCheckpointRecord => value as WorkerCheckpointRecord,
     answer: {
-      requested: (_ctx, p: UpdateCheckpointPayload) =>
+      requested: (_ctx, p: BindCheckpointPayload) =>
         createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
       key: (result: WorkerCheckpointRecord) => result.checkpointId,
-      project: (tx, p: UpdateCheckpointPayload) => projectUpdatedCheckpointInTx(tx, p),
+      project: (tx, p: BindCheckpointPayload) =>
+        requireWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId),
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: UpdateCheckpointPayload): void => {
-      const turnRow = requireTurnParentBindingInTx(ctx.tx, p.workspaceId, p.threadId, p.turnId);
-      if (!isDeepStrictEqual(turnRow.turn.triggerActor, p.authorityActor)) {
-        conflict('authority-actor');
+    handler: (ctx, p: BindCheckpointPayload): void => {
+      if (!ctx.coreTx) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Execution',
+          check: 'bind-core-view',
+          stage: 'execute',
+        });
       }
-      const existing = readWorkerCheckpointInTx(ctx.tx, p.workspaceId, p.threadId, p.turnId);
-      if (!existing) {
-        const collected = acknowledgeCollectedCheckpointInTx(ctx.tx, p);
-        if (!collected) {
-          throw new StorageOperationRefusalError('worker_checkpoint_not_found', {
-            owner: 'Execution',
-            check: 'checkpoint-exists',
-            stage: 'load',
-          });
-        }
-        return;
-      }
-      const next: WorkerCheckpointRecord = {
-        ...existing,
-        stage: p.stage ?? existing.stage,
-        iteration: p.iteration ?? existing.iteration,
-        workerSessionId:
-          p.workerSessionId === undefined ? existing.workerSessionId : p.workerSessionId,
-        contextDigest: p.contextDigest === undefined ? existing.contextDigest : p.contextDigest,
-        stopReason: p.stopReason === undefined ? existing.stopReason : p.stopReason,
-        diagnosticsSummary:
-          p.diagnosticsSummary === undefined ? existing.diagnosticsSummary : p.diagnosticsSummary,
-      };
-      assertStageStopReasonConsistent(next.stage, next.stopReason);
-      if (isTerminalWorkerTurnStage(existing.stage)) {
-        if (!isDeepStrictEqual(existing, next)) {
-          conflict('terminal-immutable');
-        }
-        return;
-      }
-      if (
-        stageRank(next.stage) < stageRank(existing.stage) ||
-        next.iteration < existing.iteration
-      ) {
-        conflict('stage-regression');
-      }
-      if (existing.workerSessionId !== null && next.workerSessionId !== existing.workerSessionId) {
-        conflict('session-immutable');
-      }
-      ctx.tx.run(
-        `UPDATE worker_turn_checkpoints
-         SET stage = ?,
-             iteration = ?,
-             worker_session_id = ?,
-             context_digest = ?,
-             stop_reason = ?,
-             diagnostics_summary = ?,
-             updated_at = ?
-         WHERE checkpoint_id = ?`,
-        next.stage,
-        next.iteration,
-        next.workerSessionId,
-        next.contextDigest,
-        next.stopReason,
-        next.diagnosticsSummary,
-        p.timestamp,
-        existing.checkpointId
-      );
-      if (isTerminalWorkerTurnStage(next.stage)) {
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            action: 'worker.checkpoint.terminal',
-            actor: p.authorityActor,
-            launchId: next.workerSessionId,
-            requestId: existing.requestId,
-            category: 'system',
-            now: new Date(p.timestamp),
-            outcome: next.stage === 'completed' ? 'succeeded' : 'failed',
-            resource: `worker-checkpoint:${existing.checkpointId}`,
-            severity: next.stage === 'completed' ? 'info' : 'warning',
-            summary: `Worker checkpoint terminal: ${next.stage}`,
-            threadId: existing.threadId,
-            turnId: existing.turnId,
-            workspaceId: existing.workspaceId,
-          })
-        );
-      }
+      bindCheckpointInTx(ctx.tx, ctx.coreTx, p);
     },
   },
 
-  'execution.worker-checkpoint.clear': {
-    op: 'execution.worker-checkpoint.clear',
+  'execution.worker-checkpoint.collect': {
+    op: 'execution.worker-checkpoint.collect',
     kind: 'write',
     families: ['workspace'],
-    validateInput: (payload: unknown): ClearCheckpointPayload => {
-      const obj = assertObject(payload, 'execution.worker-checkpoint.clear');
+    readsCore: true,
+    validateInput: (payload: unknown): CollectCheckpointPayload => {
+      const obj = assertObject(payload, 'execution.worker-checkpoint.collect');
+      assertAllowedKeys(obj, COLLECT_ALLOWED_KEYS, 'collect');
       return {
         caller: parseStorageCaller(obj.caller),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
@@ -897,18 +1129,41 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         turnId: assertNonEmptyString(obj.turnId, 'turnId'),
       };
     },
-    bindSubject: (p: ClearCheckpointPayload) => `workspace:${p.workspaceId}`,
+    bindSubject: (p: CollectCheckpointPayload) => `workspace:${p.workspaceId}`,
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown): { readonly cleared: boolean } =>
-      value as { readonly cleared: boolean },
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown): CollectWorkerCheckpointResult =>
+      value as CollectWorkerCheckpointResult,
+    answer: {
+      requested: (_ctx, p: CollectCheckpointPayload) =>
+        createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
+      key: (result: CollectWorkerCheckpointResult) => result.checkpointId,
+      project: (tx, p: CollectCheckpointPayload, source): CollectWorkerCheckpointResult => {
+        const turnRow = requireTurnParentBindingInTx(tx, p.workspaceId, p.threadId, p.turnId);
+        if (readRawWorkerCheckpointInTx(tx, p.workspaceId, p.threadId, p.turnId) !== null) {
+          conflict('checkpoint-still-present');
+        }
+        const derived = deriveTerminalCheckpointOutcome(turnRow);
+        return {
+          status: source.written.deleted ? 'collected' : 'already_collected',
+          checkpointId: createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId),
+          workspaceId: p.workspaceId,
+          threadId: p.threadId,
+          turnId: p.turnId,
+          stage: derived.stage,
+          stopReason: derived.stopReason,
+        };
+      },
+    },
     receipt: { mode: 'none' },
-    handler: (ctx, p: ClearCheckpointPayload): { readonly cleared: boolean } => {
-      const result = ctx.tx.run(
-        'DELETE FROM worker_turn_checkpoints WHERE checkpoint_id = ?',
-        createWorkerCheckpointId(p.workspaceId, p.threadId, p.turnId)
-      );
-      return { cleared: result.changes > 0 };
+    handler: (ctx, p: CollectCheckpointPayload): { readonly deleted: boolean } => {
+      if (!ctx.coreTx) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Execution',
+          check: 'collect-core-view',
+          stage: 'execute',
+        });
+      }
+      return collectCheckpointInTx(ctx.tx, ctx.coreTx, p);
     },
   },
 });
@@ -919,9 +1174,9 @@ export const workerCheckpointStorageOps = {
   listThread: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.list-thread'],
   listWorkspace:
     workerCheckpointStorageOperations.ops['execution.worker-checkpoint.list-workspace'],
-  upsert: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.upsert'],
-  update: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.update'],
-  clear: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.clear'],
+  begin: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.begin'],
+  bind: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.bind'],
+  collect: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.collect'],
 } as const;
 
 /** Reads one worker checkpoint off-Main through the shared storage worker. */
@@ -984,23 +1239,46 @@ export async function listExportableWorkerCheckpointsOffMain(
   });
 }
 
-/** Clears one worker checkpoint off-Main through the shared storage worker. */
-export async function clearWorkerCheckpointOffMain(
+/** Begins checkpoint preparation for a live Turn off-Main. */
+export async function beginWorkerCheckpointOffMain(
+  dataRoot: string,
+  input: Omit<BeginCheckpointPayload, 'caller'>
+): Promise<WorkerCheckpointRecord> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    workerCheckpointStorageOps.begin,
+    { caller: CORE_CALLER, ...input }
+  );
+  return value;
+}
+
+/** Binds an existing checkpoint to the Turn's stored launch/session off-Main. */
+export async function bindWorkerCheckpointOffMain(
+  dataRoot: string,
+  input: Omit<BindCheckpointPayload, 'caller'>
+): Promise<WorkerCheckpointRecord> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    workerCheckpointStorageOps.bind,
+    { caller: CORE_CALLER, ...input }
+  );
+  return value;
+}
+
+/** Collects a worker checkpoint for an ended, collectable Turn after stored closeout checks pass. */
+export async function collectWorkerCheckpointOffMain(
   dataRoot: string,
   workspaceId: string,
   threadId: string,
   turnId: string
-): Promise<boolean> {
+): Promise<CollectWorkerCheckpointResult> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
   const { value } = await getCoreStorageClient(dataRoot).write(
     target,
-    workerCheckpointStorageOps.clear,
-    {
-      caller: CORE_CALLER,
-      workspaceId,
-      threadId,
-      turnId,
-    }
+    workerCheckpointStorageOps.collect,
+    { caller: CORE_CALLER, workspaceId, threadId, turnId }
   );
-  return value.cleared;
+  return value;
 }

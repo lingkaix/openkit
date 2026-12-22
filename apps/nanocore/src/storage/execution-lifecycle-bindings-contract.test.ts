@@ -18,22 +18,22 @@ import {
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { waitForTerminalWorkerTask } from '../runtime/task-turn-wait.js';
 import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { cancelTurn, createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import {
-  clearWorkerCheckpointOffMain,
+  beginWorkerCheckpoint,
+  bindWorkerCheckpoint,
+  collectWorkerCheckpoint,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
   listExportableWorkerCheckpointsOffMain,
   listThreadWorkerCheckpointsOffMain,
-  updateWorkerCheckpoint,
-  upsertWorkerCheckpoint,
 } from '../runtime/worker-checkpoints.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
@@ -53,6 +53,7 @@ import {
   readHarnessAdapterIdOffMain,
   readWorkerBackendSessionOffMain,
 } from './worker-backend-session-storage-ops.js';
+import { workerCheckpointStorageOps } from './worker-checkpoint-storage-ops.js';
 import {
   listWorkerStorageBindingsOffMain,
   mutateWorkerStorageBindingOffMain,
@@ -60,6 +61,7 @@ import {
   readWorkerStorageBindingOffMain,
   wipeDeletedWorkspaceVolumesOffMain,
 } from './worker-storage-binding-storage-ops.js';
+import { workspaceTarget } from './workspace-target.js';
 import {
   findWorkspaceWorkInputRefOffMain,
   readWorkspaceWorkInputOffMain,
@@ -1975,21 +1977,36 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     }
   });
 
-  it('persists, updates, audits terminal transitions, enforces identity/terminal/stage/lineage/actor invariants (A1-A3, B1), clears, and reads worker checkpoints off-Main', async () => {
+  it('derives worker checkpoint stage from Turn and bound session (begin/bind/collect), enforces A1-A3 and interrupted collectability, and survives restart before collect', async () => {
     const memberId = allocateEntityId('usr');
-    const otherMemberId = allocateEntityId('usr');
-    const fixture = createStorageFixture([memberId, otherMemberId]);
+    const fixture = createStorageFixture([memberId]);
     roots.push(fixture.dataRoot);
     try {
       const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
       const threadId = allocateEntityId('th');
       const otherThreadId = allocateEntityId('th');
+      const queuedThreadId = allocateEntityId('th');
+      const cancelledThreadId = allocateEntityId('th');
+      const limitThreadId = allocateEntityId('th');
+      const failedThreadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
-      const turn2Id = allocateEntityId('tu');
+      const interruptedTurnId = allocateEntityId('tu');
+      const queuedTurnId = allocateEntityId('tu');
+      const cancelledTurnId = allocateEntityId('tu');
+      const limitTurnId = allocateEntityId('tu');
+      const failedTurnId = allocateEntityId('tu');
       const launchId = allocateEntityId('launch');
+      const otherLaunchId = allocateEntityId('launch');
       const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
 
-      for (const tid of [threadId, otherThreadId]) {
+      for (const tid of [
+        threadId,
+        otherThreadId,
+        queuedThreadId,
+        cancelledThreadId,
+        limitThreadId,
+        failedThreadId,
+      ]) {
         await createThread(historyScope, {
           id: tid,
           owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
@@ -2002,175 +2019,318 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           status: 'active',
         } as never);
       }
-      await createTurn(historyScope, {
-        turn: {
-          id: turnId,
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          threadId,
-          triggerActor: { kind: 'user', id: memberId },
-          error: null,
-          agentId: 'agent-default',
-          agentProfileId: null,
-          configVersion: null,
-          startedAt: null,
-          completedAt: null,
-          durationMs: null,
-        },
-        preview: 'Turn 1',
-        start: true,
-        captureCoverage: { scope: 'server', value: 'off' },
-      });
-      await createTurn(historyScope, {
-        turn: {
-          id: turn2Id,
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          threadId: otherThreadId,
-          triggerActor: { kind: 'user', id: memberId },
-          error: null,
-          agentId: 'agent-default',
-          agentProfileId: null,
-          configVersion: null,
-          startedAt: null,
-          completedAt: null,
-          durationMs: null,
-        },
-        preview: 'Turn 2',
-        start: true,
-        captureCoverage: { scope: 'server', value: 'off' },
-      });
 
-      // A3: Selected Workspace mismatch in upsertWorkerCheckpoint/updateWorkerCheckpoint refuses invalid_request 400!
+      const seedTurn = async (id: string, tid: string, start: boolean) => {
+        await createTurn(historyScope, {
+          turn: {
+            id,
+            owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            threadId: tid,
+            triggerActor: { kind: 'user', id: memberId },
+            error: null,
+            agentId: 'agent-default',
+            agentProfileId: null,
+            configVersion: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: `Turn ${id}`,
+          start,
+          captureCoverage: { scope: 'server', value: 'off' },
+        });
+      };
+
+      await seedTurn(turnId, threadId, true);
+      await seedTurn(interruptedTurnId, otherThreadId, true);
+      await seedTurn(queuedTurnId, queuedThreadId, false);
+      await seedTurn(cancelledTurnId, cancelledThreadId, true);
+      await seedTurn(limitTurnId, limitThreadId, true);
+      await seedTurn(failedTurnId, failedThreadId, true);
+
+      // Selected Workspace mismatch refuses invalid_request 400 on begin, bind, collect.
       const otherWorkspaceId = allocateEntityId('ws');
       await expect(
-        upsertWorkerCheckpoint(scope, {
+        beginWorkerCheckpoint(scope, {
           workspaceId: otherWorkspaceId,
           threadId,
           turnId,
           requestId: 'req_wrong_ws',
           requestInputHash: 'h'.repeat(64),
-          stage: 'preparing',
-          iteration: 0,
         })
       ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
       await expect(
-        updateWorkerCheckpoint(scope, {
-          authorityActor: { kind: 'user', id: memberId },
+        bindWorkerCheckpoint(scope, {
           workspaceId: otherWorkspaceId,
           threadId,
           turnId,
-          stage: 'running_worker',
+          workerSessionId: launchId,
+        })
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+      await expect(
+        collectWorkerCheckpoint(scope, {
+          workspaceId: otherWorkspaceId,
+          threadId,
+          turnId,
         })
       ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
 
-      // A3: Wrong Thread for stored Turn (or nonexistent Turn) refuses worker_checkpoint_conflict 409!
+      // Caller-supplied stage / stopReason / workerSessionId on begin or stage / stopReason on bind/collect are refused as invalid_request.
+      const writeTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+        access: 'write',
+      });
       await expect(
-        upsertWorkerCheckpoint(scope, {
+        getCoreStorageClient(fixture.dataRoot).write(
+          writeTarget,
+          workerCheckpointStorageOps.begin,
+          {
+            caller: CORE_CALLER,
+            workspaceId: fixture.workspaceId,
+            threadId,
+            turnId,
+            requestId: 'req_stage_forbidden',
+            requestInputHash: 'h'.repeat(64),
+            iteration: 0,
+            contextDigest: null,
+            diagnosticsSummary: null,
+            goalId: null,
+            taskId: null,
+            timestamp: '2026-12-22T02:00:00.000Z',
+            stage: 'running_worker',
+          } as never
+        )
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+      await expect(
+        getCoreStorageClient(fixture.dataRoot).write(
+          writeTarget,
+          workerCheckpointStorageOps.begin,
+          {
+            caller: CORE_CALLER,
+            workspaceId: fixture.workspaceId,
+            threadId,
+            turnId,
+            requestId: 'req_session_forbidden',
+            requestInputHash: 'h'.repeat(64),
+            iteration: 0,
+            contextDigest: null,
+            diagnosticsSummary: null,
+            goalId: null,
+            taskId: null,
+            timestamp: '2026-12-22T02:00:00.000Z',
+            workerSessionId: launchId,
+          } as never
+        )
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+
+      // Wrong Thread or nonexistent Turn refuses worker_checkpoint_conflict 409.
+      await expect(
+        beginWorkerCheckpoint(scope, {
           workspaceId: fixture.workspaceId,
           threadId: otherThreadId,
           turnId,
           requestId: 'req_wrong_thread',
           requestInputHash: 'h'.repeat(64),
-          stage: 'preparing',
-          iteration: 0,
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
       await expect(
-        upsertWorkerCheckpoint(scope, {
+        beginWorkerCheckpoint(scope, {
           workspaceId: fixture.workspaceId,
           threadId,
           turnId: allocateEntityId('tu'),
           requestId: 'req_missing_turn',
           requestInputHash: 'h'.repeat(64),
-          stage: 'preparing',
-          iteration: 0,
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
 
-      const originalUpsert = {
+      // Reviewer A3: cannot jump directly to running_worker via bind before begin exists.
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          now: () => '2026-12-22T02:00:00.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_not_found', status: 404 });
+
+      const originalBegin = {
         workspaceId: fixture.workspaceId,
         threadId,
         turnId,
         requestId: 'req_ckpt_1',
         requestInputHash: 'h'.repeat(64),
-        stage: 'preparing' as const,
         iteration: 0,
         now: () => '2026-12-22T02:00:00.000Z',
       };
-      const created = await upsertWorkerCheckpoint(scope, originalUpsert);
+      const created = await beginWorkerCheckpoint(scope, originalBegin);
       expect(created.stage).toBe('preparing');
+      expect(created.stopReason).toBeNull();
+      expect(created.workerSessionId).toBeNull();
       expect(created.replayInstruction).toBe(false);
 
-      // A1: Upsert with conflicting requestId or requestInputHash refuses 409 and leaves original intact!
+      // Exact repeat of begin answers the same row; any differing begin refuses 409.
+      expect(
+        await beginWorkerCheckpoint(scope, {
+          ...originalBegin,
+          now: () => '2026-12-22T02:00:05.000Z',
+        })
+      ).toEqual(created);
       await expect(
-        upsertWorkerCheckpoint(scope, {
-          ...originalUpsert,
+        beginWorkerCheckpoint(scope, {
+          ...originalBegin,
           requestId: 'req_other',
           requestInputHash: 'x'.repeat(64),
-          stage: 'running_worker',
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
       expect(
         await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
       ).toEqual(created);
 
-      // A2: Contradictory stage + stopReason (stage: 'completed' with stopReason: 'error', or non-terminal with stopReason) refuses 409 with zero Audit!
+      // Reviewer A3: bind refuses on a Queued Turn (not Running) and refuses when no launch is stored for this Turn.
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: queuedThreadId,
+        turnId: queuedTurnId,
+        requestId: 'req_ckpt_queued',
+        requestInputHash: 'q'.repeat(64),
+        now: () => '2026-12-22T02:00:10.000Z',
+      });
       await expect(
-        updateWorkerCheckpoint(scope, {
-          authorityActor: { kind: 'user', id: memberId },
+        bindWorkerCheckpoint(scope, {
           workspaceId: fixture.workspaceId,
-          threadId,
-          turnId,
-          stage: 'completed',
-          stopReason: 'error',
-          now: () => '2026-12-22T02:00:30.000Z',
-        })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-      await expect(
-        updateWorkerCheckpoint(scope, {
-          authorityActor: { kind: 'user', id: memberId },
-          workspaceId: fixture.workspaceId,
-          threadId,
-          turnId,
-          stage: 'running_worker',
-          stopReason: 'completed',
-          now: () => '2026-12-22T02:00:31.000Z',
-        })
-      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-      expect(
-        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toEqual(created);
-
-      // B1: Live update with a different person's actor refuses 409 and writes zero Audit!
-      await expect(
-        updateWorkerCheckpoint(scope, {
-          authorityActor: { kind: 'user', id: otherMemberId },
-          workspaceId: fixture.workspaceId,
-          threadId,
-          turnId,
-          stage: 'completed',
-          iteration: 1,
-          stopReason: 'completed',
+          threadId: queuedThreadId,
+          turnId: queuedTurnId,
           workerSessionId: launchId,
-          now: () => '2026-12-22T02:00:40.000Z',
+          now: () => '2026-12-22T02:00:11.000Z',
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
-      expect(
-        (await listWorkspaceAuditEvents(fixture.dataRoot, fixture.workspaceId, CORE_CALLER)).filter(
-          (e) => e.action === 'worker.checkpoint.terminal'
-        )
-      ).toHaveLength(0);
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          now: () => '2026-12-22T02:00:12.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
 
+      // Seed the Core scheduler admission + open execution attempt storing launchId for turnId.
+      const queueEntryId = 'q_ckpt_1';
+      const attemptId = 'att_ckpt_1';
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+            backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+            workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+            requested_agent_id, enqueued_at, status, schema_version
+          ) VALUES ('openshell', ?, ?, 'req_ckpt_1', ?, '[]', ?, ?, ?, 'in_ckpt_1', ?, 'agent-default', '2026-12-22T02:00:00.000Z', 'queued', 1)`
+        )
+        .run(
+          'a'.repeat(64),
+          queueEntryId,
+          JSON.stringify({ kind: 'user', id: memberId }),
+          fixture.workspaceId,
+          threadId,
+          turnId,
+          'b'.repeat(64)
+        );
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+            attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id,
+            phase, disposition, operation_id, created_at, schema_version
+          ) VALUES (?, ?, ?, ?, ?, ?, 'open', 'accepted', 'op_ckpt_1', '2026-12-22T02:00:15.000Z', 1)`
+        )
+        .run(attemptId, queueEntryId, fixture.workspaceId, threadId, turnId, launchId);
+
+      // Reviewer A3: bind with a launch different from the stored launch refuses 409.
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: otherLaunchId,
+          now: () => '2026-12-22T02:00:16.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      // Bind with caller-supplied stage or stopReason is refused at validateInput.
+      await expect(
+        getCoreStorageClient(fixture.dataRoot).write(writeTarget, workerCheckpointStorageOps.bind, {
+          caller: CORE_CALLER,
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          timestamp: '2026-12-22T02:00:17.000Z',
+          stage: 'completed',
+          stopReason: 'completed',
+        } as never)
+      ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+
+      // Exact stored launch binds cleanly to derived running_worker; repeat replays without mutating updatedAt.
+      const bound = await bindWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        workerSessionId: launchId,
+        requestId: 'req_ckpt_1',
+        iteration: 1,
+        now: () => '2026-12-22T02:00:20.000Z',
+      });
+      expect(bound.stage).toBe('running_worker');
+      expect(bound.stopReason).toBeNull();
+      expect(bound.workerSessionId).toBe(launchId);
+      expect(bound.iteration).toBe(1);
+      expect(
+        await bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          iteration: 1,
+          now: () => '2026-12-22T02:00:21.000Z',
+        })
+      ).toEqual(bound);
+
+      // Iteration regression, conflicting session, and begin after bind all refuse 409.
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          iteration: 0,
+          now: () => '2026-12-22T02:00:22.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: otherLaunchId,
+          iteration: 2,
+          now: () => '2026-12-22T02:00:23.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      await expect(beginWorkerCheckpoint(scope, originalBegin)).rejects.toMatchObject({
+        code: 'worker_checkpoint_conflict',
+        status: 409,
+      });
+
+      // All readers + composition recoveryCheckpoint resolve off-Main with derived stage.
       expect(
         await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
-      ).toEqual(created);
+      ).toEqual(bound);
       expect(
         await listThreadWorkerCheckpointsOffMain(fixture.dataRoot, fixture.workspaceId, threadId)
-      ).toEqual([created]);
+      ).toEqual([bound]);
       expect(
-        await listExportableWorkerCheckpointsOffMain(fixture.dataRoot, fixture.workspaceId)
-      ).toEqual([created]);
-
-      // Execution composition recoveryCheckpoint reader resolves off-Main and refuses absent turns with 404.
+        (await listExportableWorkerCheckpointsOffMain(fixture.dataRoot, fixture.workspaceId)).find(
+          (row) => row.turnId === turnId
+        )
+      ).toEqual(bound);
       const execModule = createExecutionModule({
         dataRoot: fixture.dataRoot,
       } as unknown as CoreServices);
@@ -2182,97 +2342,292 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, allocateEntityId('tu'))
       ).rejects.toMatchObject({ code: 'not_found', status: 404 });
 
-      // Transition to terminal appends worker.checkpoint.terminal audit once and freezes terminal state.
-      const completed = await updateWorkerCheckpoint(scope, {
-        authorityActor: { kind: 'user', id: memberId },
+      // Collect refuses while Turn is still Running.
+      await expect(
+        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      // Reviewer A2: ending the Turn via History derives completed/completed immediately without any terminal write or worker.checkpoint.terminal Audit!
+      await endTurn(historyScope, turnId, {
+        outcome: 'completed',
+        completedAt: '2026-12-22T02:01:00.000Z',
+      });
+      const rawStored = fixture.workspace
+        .prepare('SELECT stage, stop_reason FROM worker_turn_checkpoints WHERE turn_id = ?')
+        .get(turnId) as { stage: string; stop_reason: string | null };
+      expect(rawStored).toEqual({ stage: 'running_worker', stop_reason: null });
+      const derivedAfterEnd = await getWorkerCheckpointOffMain(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        threadId,
+        turnId
+      );
+      expect(derivedAfterEnd).toMatchObject({
+        stage: 'completed',
+        stopReason: 'completed',
+        workerSessionId: launchId,
+        iteration: 1,
+      });
+      expect(
+        (await listWorkspaceAuditEvents(fixture.dataRoot, fixture.workspaceId, CORE_CALLER)).filter(
+          (e) => e.action === 'worker.checkpoint.terminal'
+        )
+      ).toHaveLength(0);
+      // bind on an ended Turn refuses 409.
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          iteration: 2,
+          now: () => '2026-12-22T02:01:05.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      // Restart between Turn end and collect: close Main handles, drain/shut down the storage worker, and re-read from disk.
+      const wsPath = fixture.workspace.name;
+      fixture.core.close();
+      fixture.workspace.close();
+      await shutdownAllCoreStorageClients();
+      expect(
+        await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
+      ).toMatchObject({
+        stage: 'completed',
+        stopReason: 'completed',
+        workerSessionId: launchId,
+      });
+
+      // Collect refuses while the Core execution attempt is still open or scheduler admission is still queued.
+      await expect(
+        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      await shutdownAllCoreStorageClients();
+      const coreCloseAttempt = new Database(coreDbPath(fixture.dataRoot));
+      try {
+        coreCloseAttempt
+          .prepare(
+            `UPDATE scheduler_execution_attempts
+             SET phase = 'closed', terminal_cause = 'completed'
+             WHERE attempt_id = ?`
+          )
+          .run(attemptId);
+      } finally {
+        coreCloseAttempt.close();
+      }
+      // Still refuses while scheduler_admission_entries is queued.
+      await expect(
+        collectWorkerCheckpoint(scope, { workspaceId: fixture.workspaceId, threadId, turnId })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      await shutdownAllCoreStorageClients();
+      const coreSettleAdmission = new Database(coreDbPath(fixture.dataRoot));
+      try {
+        coreSettleAdmission
+          .prepare(
+            `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+          )
+          .run(queueEntryId);
+      } finally {
+        coreSettleAdmission.close();
+      }
+
+      // Once closeout facts are stored, collect succeeds and removes the row; repeat answers already_collected directly from the Turn.
+      const collected = await collectWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+      });
+      expect(collected).toEqual({
+        status: 'collected',
+        checkpointId: `${fixture.workspaceId}:${threadId}:${turnId}`,
         workspaceId: fixture.workspaceId,
         threadId,
         turnId,
         stage: 'completed',
-        iteration: 1,
         stopReason: 'completed',
-        workerSessionId: launchId,
-        now: () => '2026-12-22T02:01:00.000Z',
       });
-      expect(completed.stage).toBe('completed');
-      expect(completed.stopReason).toBe('completed');
-      expect(completed.workerSessionId).toBe(launchId);
+      expect(
+        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toBeNull();
+      const collectedRepeat = await collectWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+      });
+      expect(collectedRepeat).toEqual({
+        ...collected,
+        status: 'already_collected',
+      });
 
-      // A1: Repeating the original preparing upsert after terminal MUST refuse 409 and preserve completed!
-      await expect(upsertWorkerCheckpoint(scope, originalUpsert)).rejects.toMatchObject({
+      // Reviewer A1: delayed retry of the original begin after collect MUST refuse 409 and never resurrect the checkpoint!
+      await expect(beginWorkerCheckpoint(scope, originalBegin)).rejects.toMatchObject({
         code: 'worker_checkpoint_conflict',
         status: 409,
       });
       expect(
         await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toEqual(completed);
+      ).toBeNull();
+      expect(
+        await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
+      ).toBeNull();
 
-      // Identical terminal update is idempotent; contradictory update is refused with 409.
-      const replayed = await updateWorkerCheckpoint(scope, {
-        authorityActor: { kind: 'user', id: memberId },
+      // docs/core/protocol.md A-PRT-23: interrupted Turn derives aborted/aborted and is NOT collectable.
+      await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
-        threadId,
-        turnId,
-        stage: 'completed',
-        iteration: 1,
-        stopReason: 'completed',
-        workerSessionId: launchId,
+        threadId: otherThreadId,
+        turnId: interruptedTurnId,
+        requestId: 'req_ckpt_int',
+        requestInputHash: 'i'.repeat(64),
         now: () => '2026-12-22T02:02:00.000Z',
       });
-      expect(replayed).toEqual(completed);
-
+      await cancelTurn(historyScope, interruptedTurnId, { outcome: 'interrupted' });
+      expect(
+        await getWorkerCheckpointOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          otherThreadId,
+          interruptedTurnId
+        )
+      ).toMatchObject({ stage: 'aborted', stopReason: 'aborted' });
       await expect(
-        updateWorkerCheckpoint(scope, {
-          authorityActor: { kind: 'user', id: memberId },
+        collectWorkerCheckpoint(scope, {
           workspaceId: fixture.workspaceId,
-          threadId,
-          turnId,
-          stage: 'failed',
-          stopReason: 'error',
-          now: () => '2026-12-22T02:03:00.000Z',
+          threadId: otherThreadId,
+          turnId: interruptedTurnId,
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      expect(
+        await getWorkerCheckpointOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          otherThreadId,
+          interruptedTurnId
+        )
+      ).not.toBeNull();
 
-      const audits = await listWorkspaceAuditEvents(
-        fixture.dataRoot,
-        fixture.workspaceId,
-        CORE_CALLER
-      );
-      const terminalAudits = audits.filter((e) => e.action === 'worker.checkpoint.terminal');
-      expect(terminalAudits).toHaveLength(1);
-      expect(terminalAudits[0]).toMatchObject({
-        turnId,
-        threadId,
-        actor: { kind: 'user', id: memberId },
-        outcome: 'succeeded',
-      });
-
-      // Turn 2 under otherThreadId can still be checkpointed and found cleanly under its own Thread.
-      const created2 = await upsertWorkerCheckpoint(scope, {
+      // Cancelled Turn IS collectable (aborted/aborted).
+      await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
-        threadId: otherThreadId,
-        turnId: turn2Id,
-        requestId: 'req_ckpt_2',
-        requestInputHash: 'j'.repeat(64),
-        stage: 'preparing',
-        iteration: 0,
+        threadId: cancelledThreadId,
+        turnId: cancelledTurnId,
+        requestId: 'req_ckpt_cancel',
+        requestInputHash: 'c'.repeat(64),
+        now: () => '2026-12-22T02:03:00.000Z',
+      });
+      await cancelTurn(historyScope, cancelledTurnId, { outcome: 'cancelled' });
+      expect(
+        await collectWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: cancelledThreadId,
+          turnId: cancelledTurnId,
+        })
+      ).toMatchObject({ status: 'collected', stage: 'aborted', stopReason: 'aborted' });
+
+      // Completed Turn with limit='budget_exhausted' derives completed/budget_exhausted.
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: limitThreadId,
+        turnId: limitTurnId,
+        requestId: 'req_ckpt_limit',
+        requestInputHash: 'l'.repeat(64),
         now: () => '2026-12-22T02:04:00.000Z',
       });
-      expect(await execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, turn2Id)).toEqual({
-        workspaceId: fixture.workspaceId,
-        threadId: otherThreadId,
+      await endTurn(historyScope, limitTurnId, {
+        outcome: 'completed',
+        limit: 'budget_exhausted',
+        completedAt: '2026-12-22T02:04:30.000Z',
       });
-      expect(created2.threadId).toBe(otherThreadId);
+      expect(
+        await getWorkerCheckpointOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          limitThreadId,
+          limitTurnId
+        )
+      ).toMatchObject({ stage: 'completed', stopReason: 'budget_exhausted' });
+      expect(
+        await collectWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: limitThreadId,
+          turnId: limitTurnId,
+        })
+      ).toMatchObject({ status: 'collected', stage: 'completed', stopReason: 'budget_exhausted' });
 
+      // Failed Turn derives failed/error, refuses collect while an open pending request remains, and collects cleanly once closed.
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: failedThreadId,
+        turnId: failedTurnId,
+        requestId: 'req_ckpt_failed',
+        requestInputHash: 'f'.repeat(64),
+        now: () => '2026-12-22T02:05:00.000Z',
+      });
+      await endTurn(historyScope, failedTurnId, {
+        outcome: 'failed',
+        error: { code: 'worker_error', message: 'Worker failed.' },
+        completedAt: '2026-12-22T02:05:30.000Z',
+      });
       expect(
-        await clearWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toBe(true);
+        await getWorkerCheckpointOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          failedThreadId,
+          failedTurnId
+        )
+      ).toMatchObject({ stage: 'failed', stopReason: 'error' });
+      const gateId = 'req_ckpt_gate_1';
+      await shutdownAllCoreStorageClients();
+      const wsOpenGate = new Database(wsPath);
+      try {
+        wsOpenGate
+          .prepare(
+            `INSERT INTO pending_requests (
+              request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
+              kind, requester_kind, responsible_user_id, state, claim, delivery,
+              created_at, updated_at, schema_version
+            ) VALUES (?, ?, ?, ?, ?, 'user-input', 'worker', ?, 'pending', 'unclaimed', 'undelivered', '2026-12-22T02:05:10.000Z', '2026-12-22T02:05:10.000Z', 1)`
+          )
+          .run(
+            gateId,
+            fixture.workspaceId,
+            failedThreadId,
+            failedTurnId,
+            allocateEntityId('it'),
+            memberId
+          );
+      } finally {
+        wsOpenGate.close();
+      }
+      await expect(
+        collectWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: failedThreadId,
+          turnId: failedTurnId,
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+      await shutdownAllCoreStorageClients();
+      const wsCloseGate = new Database(wsPath);
+      try {
+        wsCloseGate
+          .prepare(
+            `UPDATE pending_requests
+             SET state = 'ended', ending = 'withdrawn', ending_actor_kind = 'system',
+                 ending_actor_id = 'system:turn-ending', ended_at = '2026-12-22T02:05:30.000Z'
+             WHERE request_id = ?`
+          )
+          .run(gateId);
+      } finally {
+        wsCloseGate.close();
+      }
       expect(
-        await clearWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toBe(false);
-      expect(
-        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
-      ).toBeNull();
+        await collectWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId: failedThreadId,
+          turnId: failedTurnId,
+        })
+      ).toMatchObject({ status: 'collected', stage: 'failed', stopReason: 'error' });
     } finally {
       await fixture.close();
     }
