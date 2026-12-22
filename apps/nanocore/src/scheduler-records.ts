@@ -165,7 +165,7 @@ export interface CoreSchedulerQueueEntry {
 }
 
 /** Raw scheduler admission row. */
-interface SchedulerAdmissionEntryRow {
+export interface SchedulerAdmissionEntryRow {
   readonly schemaVersion: unknown;
   readonly backend_id: string;
   readonly input_hash: string;
@@ -353,175 +353,57 @@ export function createSchedulerAdmissionEntry(
     triggerActor,
     workerStorageChoice: storageChoice,
   });
-  return coreDb.sqlite
-    .transaction(() => {
-      const entry = findSchedulerAdmissionForStart(coreDb, input);
-      if (entry) {
-        if (entry.queueEntryId !== input.queueEntryId || entry.inputHash !== inputHash)
-          throw new SchedulerAdmissionTransitionError(
-            'Scheduler admission request conflicts with its retained input.'
-          );
-        return entry;
-      }
-      const queued = coreDb.sqlite
-        .prepare(
-          "SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'"
-        )
-        .get() as { count: number };
-      if (queued.count >= 20)
-        throw new SchedulerAdmissionTransitionError(
-          'Scheduler admission queue is full.',
-          'queue-full'
-        );
-      coreDb.sqlite
-        .prepare(`INSERT INTO scheduler_admission_entries (
+  const entry = findSchedulerAdmissionForStart(coreDb, input);
+  if (entry) {
+    if (entry.queueEntryId !== input.queueEntryId || entry.inputHash !== inputHash)
+      throw new SchedulerAdmissionTransitionError(
+        'Scheduler admission request conflicts with its retained input.'
+      );
+    return entry;
+  }
+  const queued = coreDb.sqlite
+    .prepare("SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'")
+    .get() as { count: number };
+  if (queued.count >= 20)
+    throw new SchedulerAdmissionTransitionError('Scheduler admission queue is full.', 'queue-full');
+  coreDb.sqlite
+    .prepare(`INSERT INTO scheduler_admission_entries (
       queue_entry_id, backend_id, input_hash, request_id, workspace_id, thread_id, turn_id,
       input_id, input_digest,
       worker_storage_choice_json, requested_agent_id, profile_ref, model_id, reasoning_effort,
       enqueued_at, status, denial_reason, trigger_actor_json,
       server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json, schema_version
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          input.queueEntryId,
-          input.backendId,
-          inputHash,
-          input.requestId ?? null,
-          input.workspaceId,
-          input.threadId,
-          input.turnId,
-          input.inputRef.inputId,
-          input.inputRef.digest,
-          storageChoice ? JSON.stringify(storageChoice) : null,
-          input.requestedAgentId,
-          input.profileRef ?? null,
-          input.modelId ?? null,
-          input.reasoningEffort !== undefined
-            ? ReasoningEffortSchema.parse(input.reasoningEffort)
-            : null,
-          timestamp,
-          'queued',
-          null,
-          JSON.stringify(triggerActor),
-          input.serverAdminTokenId ?? null,
-          input.credentialRef
-            ? JSON.stringify(SchedulerCredentialRefSchema.parse(input.credentialRef))
-            : null,
-          input.workspaceCwd ?? null,
-          JSON.stringify(input.workspaceRoots ?? []),
-          writeRetainedV1({}).schemaVersion
-        );
-      return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId);
-    })
-    .immediate();
-}
-
-/**
- * Denies one queued scheduler admission entry.
- *
- * @param coreDb Open Core database handle.
- * @param input Denial input.
- * @returns Denied admission entry.
- * @throws Error when the entry does not exist or is not queued.
- */
-export function denySchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  input: DenySchedulerAdmissionEntryInput
-): CoreSchedulerQueueEntry {
-  const entry = requireSchedulerAdmissionEntry(coreDb, input.queueEntryId);
-
-  if (entry.status !== 'queued') {
-    throw new Error(`Scheduler admission entry ${input.queueEntryId} is not queued.`);
-  }
-
-  coreDb.sqlite
-    .prepare(
-      "UPDATE scheduler_admission_entries SET status = 'denied', denial_reason = ? WHERE queue_entry_id = ?"
-    )
-    .run(input.denialReason, input.queueEntryId);
-
+    .run(
+      input.queueEntryId,
+      input.backendId,
+      inputHash,
+      input.requestId ?? null,
+      input.workspaceId,
+      input.threadId,
+      input.turnId,
+      input.inputRef.inputId,
+      input.inputRef.digest,
+      storageChoice ? JSON.stringify(storageChoice) : null,
+      input.requestedAgentId,
+      input.profileRef ?? null,
+      input.modelId ?? null,
+      input.reasoningEffort !== undefined
+        ? ReasoningEffortSchema.parse(input.reasoningEffort)
+        : null,
+      timestamp,
+      'queued',
+      null,
+      JSON.stringify(triggerActor),
+      input.serverAdminTokenId ?? null,
+      input.credentialRef
+        ? JSON.stringify(SchedulerCredentialRefSchema.parse(input.credentialRef))
+        : null,
+      input.workspaceCwd ?? null,
+      JSON.stringify(input.workspaceRoots ?? []),
+      writeRetainedV1({}).schemaVersion
+    );
   return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId);
-}
-
-/**
- * Requeues one denied scheduler admission entry for explicit human retry.
- *
- * @param coreDb Open Core database handle.
- * @param input Retry input.
- * @returns Requeued admission entry.
- * @throws Error when the entry is not denied or its global queue is full.
- */
-export function retryDeniedSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  input: RetryDeniedSchedulerAdmissionEntryInput
-): CoreSchedulerQueueEntry {
-  return coreDb.sqlite
-    .transaction(() => {
-      const entry = requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-      if (entry.status !== 'denied') {
-        throw new SchedulerAdmissionTransitionError(
-          `Scheduler admission entry ${input.queueEntryId} is not denied.`
-        );
-      }
-      const queued = coreDb.sqlite
-        .prepare(
-          "SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'"
-        )
-        .get() as { count: number };
-      if (queued.count >= 20)
-        throw new SchedulerAdmissionTransitionError(
-          'Scheduler admission queue is full.',
-          'queue-full'
-        );
-      const updated = coreDb.sqlite
-        .prepare(
-          "UPDATE scheduler_admission_entries SET status = 'queued', denial_reason = NULL WHERE queue_entry_id = ? AND workspace_id = ? AND status = 'denied'"
-        )
-        .run(input.queueEntryId, entry.workspaceId);
-
-      if (updated.changes !== 1) {
-        throw new SchedulerAdmissionTransitionError(
-          `Scheduler admission entry could not be retried: ${input.queueEntryId}`
-        );
-      }
-
-      return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-    })
-    .immediate();
-}
-
-/**
- * Cancels one queued or denied scheduler admission entry.
- *
- * @param coreDb Open Core database handle.
- * @param input Cancellation input.
- * @returns Cancelled admission entry.
- * @throws Error when the entry does not exist or is not human-actionable.
- */
-export function cancelSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  input: CancelSchedulerAdmissionEntryInput
-): CoreSchedulerQueueEntry {
-  const entry = requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-
-  if (entry.status !== 'queued' && entry.status !== 'denied') {
-    throw new SchedulerAdmissionTransitionError(
-      `Scheduler admission entry ${input.queueEntryId} cannot be cancelled.`
-    );
-  }
-
-  const updated = coreDb.sqlite
-    .prepare(
-      "UPDATE scheduler_admission_entries SET status = 'cancelled', denial_reason = NULL WHERE queue_entry_id = ? AND workspace_id = ? AND status = ?"
-    )
-    .run(input.queueEntryId, entry.workspaceId, entry.status);
-
-  if (updated.changes !== 1) {
-    throw new SchedulerAdmissionTransitionError(
-      `Scheduler admission entry could not be cancelled: ${input.queueEntryId}`
-    );
-  }
-
-  return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
 }
 
 /**
@@ -553,15 +435,9 @@ export function listSchedulerAdmissionEntriesForWorkspace(
   coreDb: CoreDb,
   input: ListSchedulerAdmissionEntriesForWorkspaceInput
 ): CoreSchedulerQueueEntry[] {
-  // Preserve the original single-SELECT snapshot for synchronous authority consumers.
-  return coreDb.sqlite
-    .transaction(() => {
-      const result: CoreSchedulerQueueEntry[] = [];
-      for (const page of readSchedulerAdmissionPagesForWorkspace(coreDb, input))
-        result.push(...page);
-      return result;
-    })
-    .deferred();
+  const result: CoreSchedulerQueueEntry[] = [];
+  for (const page of readSchedulerAdmissionPagesForWorkspace(coreDb, input)) result.push(...page);
+  return result;
 }
 
 /**
@@ -664,7 +540,7 @@ export function listSchedulerAdmissionLineage(
  *
  * @returns SQL select fragment.
  */
-function schedulerAdmissionSelectSql(): string {
+export function schedulerAdmissionSelectSql(): string {
   return `SELECT
     schema_version AS schemaVersion,
     queue_entry_id,
@@ -698,7 +574,9 @@ function schedulerAdmissionSelectSql(): string {
  * @param row Raw SQLite row.
  * @returns Admission entry record.
  */
-function mapSchedulerAdmissionEntryRow(row: SchedulerAdmissionEntryRow): CoreSchedulerQueueEntry {
+export function mapSchedulerAdmissionEntryRow(
+  row: SchedulerAdmissionEntryRow
+): CoreSchedulerQueueEntry {
   return readRetainedV1(row, () => ({
     queueEntryId: row.queue_entry_id,
     backendId: row.backend_id,
@@ -741,7 +619,7 @@ function mapSchedulerAdmissionEntryRow(row: SchedulerAdmissionEntryRow): CoreSch
 }
 
 /** Parses storage selection exactly for fresh commands and drops only descriptive additions from retained reads. */
-function parseSchedulerWorkerStorageChoice(
+export function parseSchedulerWorkerStorageChoice(
   input: unknown,
   retained = false
 ): SchedulerWorkerStorageChoice {

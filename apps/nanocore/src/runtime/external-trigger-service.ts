@@ -3,13 +3,15 @@ import { type ActorRef, allocateEntityId, SubmitTurnInputRequestSchema } from '@
 import { z } from 'zod';
 
 import { AutomationRecordNotFoundError, type AutomationStore } from '../lib/automation-store.js';
-import {
-  findSchedulerAdmissionForStart,
-  findSchedulerAdmissionForTurn,
-  type SchedulerExecutionLineage,
-} from '../scheduler-records.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import { matchesOccurrence } from '../storage/recurring-records.js';
+import {
+  findSchedulerAdmissionForStartOffMain,
+  findSchedulerAdmissionForTurnOffMain,
+} from '../storage/scheduler-storage-ops.js';
 import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 
 import { TurnStartValidationError } from './orchestrator.js';
 import {
@@ -24,10 +26,8 @@ import {
   readOriginalEventPoll,
   validatePollSource,
 } from './recurring-schedule-service.js';
-import {
-  readScheduledTurn,
-  recurringCanonicalTurnPublicationIssue,
-} from './recurring-turn-publication.js';
+import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
+import { getTurnMetadata, workspaceHistory } from './work-history.js';
 
 /** Authenticated package lineage; none of these fields may come from model arguments. */
 export interface ExternalTriggerPollContext extends SchedulerExecutionLineage {
@@ -64,7 +64,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
     if (!eventKey.success || !brief.success)
       throw new TurnStartValidationError('invalid_request', 'Invalid external event input.', 400);
     const source = input.source;
-    const entry = findSchedulerAdmissionForTurn(coreDb, source);
+    const entry = await findSchedulerAdmissionForTurnOffMain(coreDb.dataRoot, source);
     if (
       source.triggerActor.kind !== 'automation' ||
       !entry ||
@@ -148,12 +148,18 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
         (original.pollEntry.turnId !== source.turnId &&
           recurringCanonicalTurnPublicationIssue(
             original.pollEntry,
-            readScheduledTurn(input.store, original.pollEntry)
+            await getTurnMetadata(
+              workspaceHistory(coreDb.dataRoot, original.pollEntry.workspaceId, CORE_CALLER),
+              original.pollEntry.turnId
+            ).catch((error) => {
+              if (error instanceof StoreRecordNotFoundError) return null;
+              throw error;
+            })
           ))
       )
         throw externalTriggerRecoveryRequired();
     }
-    const accepted = findSchedulerAdmissionForStart(coreDb, record);
+    const accepted = await findSchedulerAdmissionForStartOffMain(coreDb.dataRoot, record);
     if (
       !accepted ||
       !matchesOccurrence(record, accepted) ||
@@ -161,7 +167,13 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       record.source.kind !== 'event'
     )
       throw externalTriggerRecoveryRequired();
-    const turn = readScheduledTurn(input.store, accepted);
+    const turn = await getTurnMetadata(
+      workspaceHistory(coreDb.dataRoot, accepted.workspaceId, CORE_CALLER),
+      accepted.turnId
+    ).catch((error) => {
+      if (error instanceof StoreRecordNotFoundError) return null;
+      throw error;
+    });
     if (!turn || recurringCanonicalTurnPublicationIssue(accepted, turn))
       throw externalTriggerRecoveryRequired();
     return {

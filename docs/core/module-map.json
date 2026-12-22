@@ -1556,12 +1556,7 @@
         {
           "id": "P78",
           "path": "apps/nanocore/src/auth/nanohost-transport-token-store.ts",
-          "exports": [
-            "NanoHostTransportTokenRecord",
-            "getNanoHostTransportTokenRecord",
-            "listNanoHostTransportTokenRecords",
-            "isNanoHostTransportIdentityActive"
-          ]
+          "exports": ["NanoHostTransportTokenRecord"]
         },
         {
           "id": "P81",
@@ -1752,6 +1747,8 @@
         "apps/nanocore/src/storage/automation-definition-native.ts",
         "apps/nanocore/src/storage/automation-scanner-codecs.ts",
         "apps/nanocore/src/storage/automation-scanner-native.ts",
+        "apps/nanocore/src/storage/automation-storage-ops.ts",
+        "apps/nanocore/src/storage/scheduler-storage-ops.ts",
         "apps/nanocore/src/storage/control-store-admission-codecs.ts",
         "apps/nanocore/src/storage/control-store-admission.ts",
         "apps/nanocore/src/storage/control-store-checkpoints.ts",

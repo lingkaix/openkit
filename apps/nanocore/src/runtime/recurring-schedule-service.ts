@@ -6,23 +6,21 @@ import {
   currentWorkspaceAuthority,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import type { AutomationStore } from '../lib/automation-store.js';
+import { type AutomationStore, scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  type CoreSchedulerQueueEntry,
-  findSchedulerAdmissionForStart,
-} from '../scheduler-records.js';
-import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
+import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
+import { findSchedulerAdmissionForStartOffMain } from '../storage/scheduler-storage-ops.js';
 import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 
 import { readOccupiedWorker } from './nanohost-attempt-records.js';
 import { startProductTurn } from './product-turn-start.js';
-import {
-  readScheduledTurn,
-  recurringCanonicalTurnPublicationIssue,
-} from './recurring-turn-publication.js';
+import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
+import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
+import { createThread, createTurn } from './work-history-writes.js';
 
 type Start = Parameters<typeof startProductTurn>[0];
 type Dependencies = Pick<
@@ -142,19 +140,7 @@ export function deniedPoll() {
 }
 
 /** History needs only the canonical Turn header, never a page of Item histories. */
-export function scheduledHistoryPublicationIssue(
-  store: Dependencies['store'],
-  entry: CoreSchedulerQueueEntry
-) {
-  let turn: ReturnType<typeof store.getTurnMetadata> | null;
-  try {
-    turn = store.getTurnMetadata(entry.workspaceId, entry.threadId, entry.turnId);
-  } catch (error) {
-    if (!(error instanceof StoreRecordNotFoundError)) throw error;
-    turn = null;
-  }
-  return recurringCanonicalTurnPublicationIssue(entry, turn);
-}
+export { scheduledHistoryPublicationIssue };
 
 /** The original poll backend determines whether a NanoHost launch can authorize delivery. */
 function readPollWorker(coreDb: AutomationStore['coreDb'], entry: CoreSchedulerQueueEntry) {
@@ -170,7 +156,13 @@ export async function validatePollSource(
 ) {
   const coreDb = input.schedules.coreDb;
   const session = await readPollWorker(coreDb, entry);
-  const turn = readScheduledTurn(input.store, entry);
+  const turn = await getTurnMetadata(
+    workspaceHistory(coreDb.dataRoot, entry.workspaceId, CORE_CALLER),
+    entry.turnId
+  ).catch((error) => {
+    if (error instanceof StoreRecordNotFoundError) return null;
+    throw error;
+  });
   if (
     occurrence.snapshot.threadId !== source.threadId ||
     occurrence.turnId !== source.turnId ||
@@ -201,7 +193,7 @@ export async function readOriginalEventPoll(
   event: RecurringOccurrence
 ) {
   if (event.source.kind !== 'event') throw externalTriggerRecoveryRequired();
-  const pollEntry = findSchedulerAdmissionForStart(schedules.coreDb, {
+  const pollEntry = await findSchedulerAdmissionForStartOffMain(schedules.coreDb.dataRoot, {
     turnId: event.source.sourceTurnId,
   });
   if (pollEntry?.workspaceId !== event.workspaceId) return null;
@@ -258,31 +250,44 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
     summary:
       r.source.kind === 'slot' ? 'Recurring schedule admission.' : 'Scheduled event admission.',
   };
-  const original = () => findSchedulerAdmissionForStart(db, r);
+  const original = () => findSchedulerAdmissionForStartOffMain(db.dataRoot, r);
   const hold = () =>
     new TurnStartValidationError(
       'recovery_required',
       'The original scheduled admission requires inspection.',
       409
     );
-  const current = readWorkspaceLifecycleAtRoot(db.dataRoot, workspaceId);
-  if (current?.state !== 'active' || current.generation !== r.generation) throw hold();
-  const entry = original();
+  const target = await workspaceTarget(db.dataRoot, workspaceId, { access: 'write' }).catch(
+    () => null
+  );
+  if (!target || target.generation !== r.generation) throw hold();
+  const entry = await original();
   if (entry) {
     if (!matchesOccurrence(r, entry)) throw hold();
-    let turn: ReturnType<typeof store.getTurn>;
+    const historyScope = workspaceHistory(db.dataRoot, workspaceId, CORE_CALLER);
+    let turn: Awaited<ReturnType<typeof getTurnMetadata>>;
     try {
-      turn = store.getTurn(workspaceId, threadId, turnId);
+      turn = await getTurnMetadata(historyScope, turnId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError) || entry.status !== 'queued') throw hold();
-      turn = await store.createTurn(workspaceId, threadId, prompt, actor, null, {
-        turnId,
-        status: 'pending',
-        agentId: entry.requestedAgentId,
-        admitThreadInNativeWriter: true,
-        executorKind: 'worker',
-        triggerSource,
-        ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+      turn = await createTurn(historyScope, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId },
+          threadId,
+          triggerActor: actor,
+          error: null,
+          agentId: entry.requestedAgentId,
+          agentProfileId: entry.profileRef,
+          triggerSource,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+          ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+        },
+        preview: prompt.slice(0, 120),
+        start: false,
       });
     }
     if (recurringCanonicalTurnPublicationIssue(entry, turn)) throw hold();
@@ -320,18 +325,26 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
   let checkVisibility = !externalAdmission;
   const prepareEventThread = async () => {
     const parentThreadId = externalAdmission!.source.threadId;
-    let child: ReturnType<typeof store.getThread>;
+    const historyScope = workspaceHistory(db.dataRoot, workspaceId, CORE_CALLER);
+    let child: Awaited<ReturnType<typeof getThread>>;
     try {
-      child = store.getThread(workspaceId, threadId);
+      child = await getThread(historyScope, threadId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError)) throw error;
-      child = await store.createThread(
-        workspaceId,
-        prompt.trim().split(/\r?\n/, 1)[0] || 'External event',
-        threadId,
-        'conversation',
-        { visibility: 'workspace', threadSource: 'worker', parentThreadId }
-      );
+      const timestamp = now();
+      child = await createThread(historyScope, {
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId },
+        parentThreadId,
+        name: null,
+        preview: prompt.trim().split(/\r?\n/, 1)[0] || 'External event',
+        status: 'active',
+        entryPath: 'conversation',
+        threadSource: 'worker',
+        visibility: 'workspace',
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
     }
     if (
       child.threadSource !== 'worker' ||
@@ -389,7 +402,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
           ...(modelId ? { modelId } : {}),
         },
         onTurnCreated: async (turn) => {
-          const accepted = original();
+          const accepted = await original();
           if (
             !accepted ||
             !matchesOccurrence(r, accepted) ||
@@ -402,7 +415,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
     });
   } catch (error) {
     if (
-      original() ||
+      (await original()) ||
       !(error instanceof TurnStartValidationError) ||
       error.code === 'recovery_required' ||
       error.status >= 500

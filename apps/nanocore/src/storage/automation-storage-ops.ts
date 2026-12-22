@@ -82,20 +82,6 @@ export interface ActiveWorkspaceSelection {
   readonly generation: number | null;
 }
 
-/** Unexpired command receipt metadata returned by `execution.idempotency-receipt.get`. */
-export interface StoredCommandReceiptRow {
-  readonly key: string;
-  readonly command: string;
-  readonly requestId: string;
-  readonly scopeJson: string;
-  readonly inputHash: string;
-  readonly responseKind: string;
-  readonly responseId: string;
-  readonly responseJson: string | null;
-  readonly createdAt: string;
-  readonly expiresAt: string | null;
-}
-
 interface WorkspaceScopedPayload {
   readonly workspaceId: string;
   readonly caller: StorageCaller;
@@ -149,12 +135,6 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
 interface SettleOutcomePayload extends WorkspaceScopedPayload {
   readonly queueEntryId: string;
   readonly outcome: NonNullable<RecurringOccurrence['outcome']>;
-}
-
-interface ReadIdempotencyReceiptPayload {
-  readonly dbKey: string;
-  readonly requestKey: string;
-  readonly nowIso: string;
 }
 
 function assertObject(value: unknown, check: string): Record<string, unknown> {
@@ -777,7 +757,7 @@ function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): R
   return settled;
 }
 
-/** Sealed Execution operations for recurring automations and idempotency receipt reads. */
+/** Sealed Execution operations for recurring automations. */
 export const automationStorageOperations = defineOwnerStorageOperations('Execution', {
   activeWorkspaces: {
     kind: 'read',
@@ -1257,42 +1237,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     receipt: { mode: 'none' },
     handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence => settleOutcomeInTx(ctx.tx, p),
   },
-
-  idempotencyReceiptGet: {
-    kind: 'read',
-    op: 'execution.idempotency-receipt.get',
-    families: ['user', 'core', 'workspace'],
-    validateInput: (payload: unknown): ReadIdempotencyReceiptPayload => {
-      const obj = assertObject(payload, 'execution.idempotency-receipt.get');
-      return {
-        dbKey: assertNonEmptyString(obj.dbKey, 'dbKey'),
-        requestKey: assertNonEmptyString(obj.requestKey, 'requestKey'),
-        nowIso: assertNonEmptyString(obj.nowIso, 'nowIso'),
-      };
-    },
-    bindSubject: (p: ReadIdempotencyReceiptPayload) => p.dbKey,
-    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
-      allowed: true,
-      grant: CORE_CALLER,
-    }),
-    validateOutput: (value: unknown): StoredCommandReceiptRow | null =>
-      value as StoredCommandReceiptRow | null,
-    handler: (ctx, p: ReadIdempotencyReceiptPayload): StoredCommandReceiptRow | null => {
-      const row = ctx.tx.get<StoredCommandReceiptRow>(
-        `SELECT request_key AS key, command_name AS command, request_id AS requestId,
-                scope_json AS scopeJson, input_hash AS inputHash,
-                response_kind AS responseKind, response_id AS responseId,
-                response_json AS responseJson, created_at AS createdAt, expires_at AS expiresAt
-         FROM idempotency_requests
-         WHERE request_key = ?`,
-        p.requestKey
-      );
-      if (!row) return null;
-      if (row.expiresAt !== null && row.expiresAt <= p.nowIso) return null;
-      return row;
-    },
-  },
 });
 
-/** Sealed operation tokens for Automation & idempotency receipt storage. */
+/** Sealed operation tokens for Automation storage. */
 export const automationStorageOps = automationStorageOperations.ops;

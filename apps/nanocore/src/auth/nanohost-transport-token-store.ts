@@ -10,9 +10,7 @@ import {
   type ControlNanoHostTransportInput,
   ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
-  type NanoHostTransportTokenRow,
   nanoHostTransportAdminFacts,
-  readNanoHostTransportTokenRecord,
 } from './nanohost-transport-codecs.js';
 import {
   isNanoHostStorageAvailableOffMain,
@@ -119,7 +117,6 @@ export interface NanoHostTransportTokenRecord {
 /** Verified durable NanoHost transport Token record. */
 export type VerifiedNanoHostTransportTokenRecord = NanoHostTransportTokenRecord;
 
-type NanoHostTransportReadDb = { readonly sqlite: Pick<CoreDb['sqlite'], 'prepare'> };
 type NanoHostTransportMutationStorage = CoreDb | AdmittedNanoHostTransportStorage;
 type NanoHostTransportWriterSource =
   | NanoHostTransportMutationStorage
@@ -476,51 +473,8 @@ export async function recordNanoHostTransportAudit(
   nativeResult(await commitNanoHostTransportStage(writer, input), 'audit');
 }
 
-/** Existing Main read; this function has no mutation or post-ACK reconstruction. */
-export function isNanoHostTransportIdentityActive(
-  owner: NanoHostTransportReadDb,
-  identityId: string,
-  deploymentId: string
-): boolean {
-  return Boolean(
-    owner.sqlite
-      .prepare(
-        `SELECT 1 FROM nanohost_integration_identities
-         WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
-      )
-      .get(identityId, deploymentId)
-  );
-}
-
 /** Injected credential inventory read bound to the admitted NanoHost owner. */
 export type NanoHostTransportTokenReader = () => StorageResult<
   'nanohost',
   readonly NanoHostTransportTokenRecord[]
 >;
-
-/** Reads the redacted inventory on the caller's already admitted owner handle. */
-export function listNanoHostTransportTokenRecords(
-  owner: NanoHostTransportReadDb
-): NanoHostTransportTokenRecord[] {
-  const rows = owner.sqlite
-    .prepare(`SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
-      status, issued_at, expires_at, revoked_at, predecessor_token_id,
-      rotation_overlap_expires_at, responsible_server_admin_actor_id,
-      last_used_at, last_used_channel, last_used_source
-      FROM nanohost_transport_tokens ORDER BY issued_at DESC, token_id DESC`)
-    .all() as Omit<NanoHostTransportTokenRow, 'token_hash'>[];
-
-  return rows.map(readNanoHostTransportTokenRecord);
-}
-
-/** Existing Main read; this function has no mutation or post-ACK reconstruction. */
-export function getNanoHostTransportTokenRecord(
-  owner: NanoHostTransportReadDb,
-  tokenId: string
-): NanoHostTransportTokenRecord | null {
-  const row = owner.sqlite
-    .prepare('SELECT * FROM nanohost_transport_tokens WHERE token_id = ?')
-    .get(tokenId) as NanoHostTransportTokenRow | undefined;
-
-  return row ? readNanoHostTransportTokenRecord(row) : null;
-}

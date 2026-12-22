@@ -1,4 +1,6 @@
-import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import type { AutomationOccurrence } from '@openkit/app-api-schemas';
+import { type AuditEvent, allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import {
   type CreateAutomationRequest,
   CreateAutomationRequestSchema,
@@ -7,6 +9,8 @@ import {
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import { OperationError } from '../operation-error.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import {
   type ActiveWorkspaceSelection,
   type AutomationDefinitionMutation,
@@ -23,8 +27,9 @@ import {
   enterWorkspaceMutationGate,
   isWorkspaceMutationGateClosed,
 } from '../storage/server-owner-bindings.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { StoreRecordNotFoundError } from './store-errors.js';
 
 export {
   type AutomationDefinitionMutation,
@@ -32,6 +37,37 @@ export {
   AutomationMutationError,
   AutomationRecordNotFoundError,
 };
+
+/** Checks off-Main whether the canonical History Turn matches its queued scheduler admission. */
+export async function scheduledHistoryPublicationIssue(
+  dataRoot: string,
+  entry: CoreSchedulerQueueEntry,
+  caller: StorageCaller = CORE_CALLER
+): Promise<AutomationOccurrence['publicationIssue']> {
+  let turn: Awaited<ReturnType<typeof getTurnMetadata>> | null;
+  try {
+    turn = await getTurnMetadata(
+      workspaceHistory(dataRoot, entry.workspaceId, caller),
+      entry.turnId
+    );
+  } catch (error) {
+    if (!(error instanceof StoreRecordNotFoundError)) throw error;
+    turn = null;
+  }
+  if (!turn) return 'turn_missing';
+  if (
+    turn.id !== entry.turnId ||
+    workspaceIdForOwner(turn.owner) !== entry.workspaceId ||
+    turn.threadId !== entry.threadId ||
+    turn.agentId !== entry.requestedAgentId ||
+    !isDeepStrictEqual(turn.triggerActor, entry.triggerActor) ||
+    (entry.reasoningEffort !== undefined && turn.reasoningEffort !== entry.reasoningEffort) ||
+    (entry.status === 'queued' && turn.status !== 'pending')
+  ) {
+    return 'turn_contradictory';
+  }
+  return null;
+}
 
 /** A fenced schedule read cannot run until capture releases the Workspace. */
 export class AutomationScheduleUnavailableError extends Error {
@@ -44,6 +80,7 @@ export class AutomationScheduleUnavailableError extends Error {
 type Auth = {
   readonly actor: Actor;
   readonly authentication: AuditEvent['authentication'];
+  readonly caller?: StorageCaller | undefined;
   readonly revalidate?: () => Promise<void>;
 };
 
@@ -162,7 +199,10 @@ export class AutomationStore {
     }
   }
 
-  async listAuthorizedAutomations(workspaceIds: readonly string[]): Promise<Schedule[]> {
+  async listAuthorizedAutomations(
+    workspaceIds: readonly string[],
+    caller: StorageCaller = CORE_CALLER
+  ): Promise<Schedule[]> {
     const ids = new Set(workspaceIds);
     const result: Schedule[] = [];
     for (const { workspaceId } of await this.active()) {
@@ -170,7 +210,7 @@ export class AutomationStore {
       const items = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
         getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.list, {
           workspaceId,
-          caller: CORE_CALLER,
+          caller,
         })
       );
       for (const item of items) this.homes.set(item.id, workspaceId);
@@ -179,12 +219,16 @@ export class AutomationStore {
     return result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
-  async getAutomation(id: string, workspaceId?: string): Promise<Schedule> {
+  async getAutomation(
+    id: string,
+    workspaceId?: string,
+    caller: StorageCaller = CORE_CALLER
+  ): Promise<Schedule> {
     const wsId = workspaceId ?? (await this.owner(id));
     const record = await this.withWorkspaceGate(wsId, 'read', (target) =>
       getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.get, {
         workspaceId: wsId,
-        caller: CORE_CALLER,
+        caller,
         id,
       })
     );
@@ -208,7 +252,11 @@ export class AutomationStore {
           automationStorageOps.define,
           {
             workspaceId,
-            caller: CORE_CALLER,
+            caller: auth?.caller ?? {
+              kind: 'user',
+              userId,
+              isDeploymentAdministrator: false,
+            },
             timestamp: this.now(),
             userId,
             mutation,
@@ -259,7 +307,8 @@ export class AutomationStore {
     id: string,
     limit = 50,
     before?: string,
-    workspaceId?: string
+    workspaceId?: string,
+    caller: StorageCaller = CORE_CALLER
   ): Promise<{ readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 128) {
       throw new AutomationMutationError('History limit must be between 1 and 128.');
@@ -268,7 +317,7 @@ export class AutomationStore {
     return this.withWorkspaceGate(wsId, 'read', (target) =>
       getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.history, {
         workspaceId: wsId,
-        caller: CORE_CALLER,
+        caller,
         id,
         limit,
         ...(before !== undefined ? { before } : {}),

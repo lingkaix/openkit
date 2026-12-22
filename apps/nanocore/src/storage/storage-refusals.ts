@@ -146,6 +146,23 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 503,
     message: 'Core journal operation requires migration to the shared storage path.',
   },
+  idempotent_command_retired: {
+    status: 503,
+    message:
+      'Legacy idempotent-command wrapper is retired; declare receipt on the registered storage operation.',
+  },
+  scheduler_admission_conflict: {
+    status: 409,
+    message: 'Scheduler admission conflicts with current state.',
+  },
+  scheduler_admission_not_found: {
+    status: 404,
+    message: 'Scheduler admission entry not found.',
+  },
+  scheduler_queue_full: {
+    status: 409,
+    message: 'Scheduler admission queue is full.',
+  },
 } as const;
 
 /** Closed union of approved public refusal codes crossing the off-Main storage boundary. */
