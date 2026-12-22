@@ -653,6 +653,14 @@ export function wireStorageWorker(
     return ensureOpen(`workspace:${workspaceId}`, path, 'workspace', generation, access);
   };
 
+  /** Opens the NanoHost store, or returns null when it was never created. A lost one is an error. */
+  const openNanoHost = (): OpenDbEntry | null => {
+    const core = ensureOpen('core', coreDbPath(configuredRoot!), 'core', undefined, 'read').sqlite;
+    if (nanoHostDatabaseState(core, configuredRoot!) === 'never-created') return null;
+    const path = serverStoragePath(configuredRoot!, 'nanohost');
+    return ensureOpen('nanohost', path, 'nanohost', undefined, 'read');
+  };
+
   type OtherView = Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'ownerTx'>;
 
   /**
@@ -660,8 +668,8 @@ export function wireStorageWorker(
    *
    * An app operation sees the Workspace that owns the app. That Workspace must admit the same kind of
    * access, so nothing reaches the app of a deleted one, and nothing writes to the app of an archived
-   * one. A Workspace operation that declares `readsCore` sees the Core database, and a Core operation
-   * that declares `readsOwnerOf` sees the database of the Workspace or person that its input names.
+   * one. A Workspace or NanoHost operation that declares `readsCore` sees the Core database, and a
+   * Core operation that declares `readsOwnerOf` sees the database that its input names.
    */
   const withOtherView = <T>(
     target: {
@@ -685,16 +693,12 @@ export function wireStorageWorker(
         throw new ControlStoreWorkerError('precondition', 'not-committed');
     } else if (owner) {
       field = 'ownerTx';
-      other =
-        owner.scope === 'workspace'
-          ? openActiveWorkspace(owner.workspaceId, 'read')
-          : ensureOpen(
-              `user:${owner.userId}`,
-              userDbPath(configuredRoot, owner.userId),
-              'user',
-              undefined,
-              'read'
-            );
+      if (owner.scope === 'workspace') other = openActiveWorkspace(owner.workspaceId, 'read');
+      else if (owner.scope === 'nanohost') other = openNanoHost();
+      else {
+        const path = userDbPath(configuredRoot, owner.userId);
+        other = ensureOpen(`user:${owner.userId}`, path, 'user', undefined, 'read');
+      }
       if (!other) return run({});
     } else {
       field = 'coreTx';

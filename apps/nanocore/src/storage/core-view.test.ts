@@ -1,4 +1,7 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
@@ -7,7 +10,8 @@ import {
   defineOwnerStorageOperations,
   type StorageReadContext,
 } from './core-write-operation-table.js';
-import { coreDbPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { applyServerOwnerJournal } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -78,6 +82,25 @@ const registry = createStorageOperationRegistry([
         return stored.revision;
       },
     },
+    hostFact: {
+      ...probe,
+      kind: 'read',
+      op: 'probe.host-fact',
+      families: ['core'],
+      bindSubject: () => 'core',
+      readsOwnerOf: () => ({ scope: 'nanohost' }),
+      handler: ({ ownerTx }: StorageReadContext) =>
+        ownerTx?.get('SELECT count(*) AS targets FROM nanohost_runtime_targets') ?? 'no store',
+    },
+    hostReadsCore: {
+      ...probe,
+      kind: 'read',
+      op: 'probe.host-reads-core',
+      families: ['nanohost'],
+      bindSubject: () => 'nanohost',
+      readsCore: true,
+      handler: ({ coreTx }: StorageReadContext) => coreTx!.get('SELECT count(*) AS n FROM users'),
+    },
     ownerChange: {
       ...probe,
       kind: 'write',
@@ -106,19 +129,37 @@ afterEach(async () => {
   await fixture.close();
 });
 
-async function run(
-  op: 'state' | 'change' | 'ignores' | 'without' | 'grant' | 'owner-change'
-): Promise<unknown> {
+type Probe =
+  | 'state'
+  | 'change'
+  | 'ignores'
+  | 'without'
+  | 'grant'
+  | 'owner-change'
+  | 'host-fact'
+  | 'host-reads-core';
+
+const reads: readonly Probe[] = ['without', 'host-fact', 'host-reads-core'];
+
+async function targetOf(op: Probe) {
   const { dataRoot, workspaceId } = fixture;
-  const target =
-    op === 'grant' || op === 'owner-change'
-      ? { dbKey: 'core', dbPath: coreDbPath(dataRoot), scope: 'core' }
-      : await workspaceTarget(dataRoot, workspaceId);
+  if (op === 'host-reads-core')
+    return { dbKey: 'nanohost', dbPath: nanoHostPath(), scope: 'nanohost' };
+  return op === 'grant' || op === 'owner-change' || op === 'host-fact'
+    ? { dbKey: 'core', dbPath: coreDbPath(dataRoot), scope: 'core' }
+    : await workspaceTarget(dataRoot, workspaceId);
+}
+
+const nanoHostPath = () => serverStoragePath(fixture.dataRoot, 'nanohost');
+
+async function run(op: Probe): Promise<unknown> {
+  const { workspaceId } = fixture;
+  const target = await targetOf(op);
   const reply = await new Promise<StorageWorkerReply>((resolve) => {
     channel.port1.once('message', resolve);
     channel.port1.postMessage({
       id: 1,
-      kind: op === 'without' ? 'read' : 'write',
+      kind: reads.includes(op) ? 'read' : 'write',
       ...target,
       op: `probe.${op}`,
       payload: { workspaceId },
@@ -175,7 +216,7 @@ it('refuses the declaration for any other database', () => {
         handler: () => null,
       },
     })
-  ).toThrow('Only a Workspace operation reads Core');
+  ).toThrow('Only a Workspace or a NanoHost operation reads Core');
   expect(() =>
     defineOwnerStorageOperations('Execution', {
       workspace: {
@@ -187,4 +228,21 @@ it('refuses the declaration for any other database', () => {
       },
     })
   ).toThrow('Only a Core operation reads a record owner');
+});
+
+it('lets Core and the NanoHost store decide from the facts of each other', async () => {
+  expect(await run('host-fact')).toBe('no store');
+  mkdirSync(dirname(nanoHostPath()), { recursive: true });
+  const store = new Database(nanoHostPath());
+  store.pragma('journal_mode = WAL');
+  applyServerOwnerJournal(store, 'nanohost', () => new Database(':memory:'));
+  store.close();
+  expect(await run('host-fact')).toEqual({ targets: 0 });
+  expect(await run('host-reads-core')).toEqual({ n: expect.any(Number) });
+});
+
+it('refuses, and reports no missing fact, when the NanoHost store was emptied', async () => {
+  mkdirSync(dirname(nanoHostPath()), { recursive: true });
+  writeFileSync(nanoHostPath(), '');
+  expect(await run('host-fact')).toEqual({ refused: true });
 });

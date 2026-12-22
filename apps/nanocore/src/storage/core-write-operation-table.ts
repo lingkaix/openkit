@@ -128,8 +128,9 @@ export type StorageAuthorityDecision<TGrant = unknown> =
       readonly refusal?: ApprovedStorageRefusalCode | undefined;
     };
 
-/** The Workspace or person whose database a Core operation reads as well. */
+/** The Workspace, person or NanoHost store whose database a Core operation reads as well. */
 export type StorageRecordOwner =
+  | { readonly scope: 'nanohost' }
   | { readonly scope: 'workspace'; readonly workspaceId: string }
   | { readonly scope: 'user'; readonly userId: string };
 
@@ -306,18 +307,19 @@ export interface StorageWriteSpec<
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
   /**
-   * Gives a Workspace operation a view of the Core database as `coreTx`, for a deciding fact that
+   * Gives a Workspace or NanoHost operation a view of the Core database as `coreTx`, for a deciding fact that
    * only Core stores, such as whether a User is active. One worker runs all storage work in turn, so
    * no Core write can come between that read and this commit. It is a read only: the two databases
    * still commit separately.
    */
   readonly readsCore?: true | undefined;
   /**
-   * Gives a Core operation a view of one Workspace or person database as `ownerTx`, for a deciding
-   * fact that only that owner stores, such as whether a grant is still active. It holds for the same
-   * reason as `readsCore`: nothing can change that fact between the read and this commit, so Core
-   * needs no copy of it. Null names no owner. There is no `ownerTx` then, and none either when the
-   * Workspace has no active database; an operation that needs the fact must refuse in both cases.
+   * Gives a Core operation a view of one Workspace, person or NanoHost database as `ownerTx`, for a
+   * deciding fact that only that owner stores, such as whether a grant is still active. It holds for
+   * the same reason as `readsCore`: nothing can change that fact between the read and this commit, so
+   * Core needs no copy of it. Null names no owner. There is no `ownerTx` then, and none either when
+   * the Workspace has no active database or no NanoHost store was ever created; an operation that
+   * needs the fact must refuse in these cases. A lost or damaged store refuses the operation itself.
    */
   readonly readsOwnerOf?: ((payload: TPayload) => StorageRecordOwner | null) | undefined;
   /**
@@ -650,8 +652,13 @@ export function defineOwnerStorageOperations<
       throw new Error(
         `Storage operation "${spec.op}" may create an app only as a receipt-backed app write.`
       );
-    if (spec.readsCore && (spec.families.length !== 1 || spec.families[0] !== 'workspace')) {
-      throw new Error(`Only a Workspace operation reads Core as well, not "${spec.op}".`);
+    if (
+      spec.readsCore &&
+      (spec.families.length !== 1 || !['workspace', 'nanohost'].includes(spec.families[0]))
+    ) {
+      throw new Error(
+        `Only a Workspace or a NanoHost operation reads Core as well, not "${spec.op}".`
+      );
     }
     if (spec.readsOwnerOf && (spec.families.length !== 1 || spec.families[0] !== 'core')) {
       throw new Error(`Only a Core operation reads a record owner as well, not "${spec.op}".`);
