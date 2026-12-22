@@ -4,6 +4,7 @@ import { createFilesModule } from './files.js';
 import { createHistoryModule } from './history.js';
 import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
+import { createLightAppsModule } from './light-apps.js';
 import { createPolicyModule } from './policy.js';
 import { createVaultModule } from './vault.js';
 import { createWorkspaceModule } from './workspace.js';
@@ -23,6 +24,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createHistoryModule(services),
     createFilesModule(services),
     createHostsModule(services),
+    createLightAppsModule(services),
   ];
   // Entry joins what the other owners offer, so it is the last one.
   return [

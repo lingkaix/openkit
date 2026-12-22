@@ -10,9 +10,7 @@ import {
   LightAppSelectFieldOptionsSchema,
   LightAppTextFieldOptionsSchema,
 } from '@openkit/protocol/retained';
-import { actionDiscovery } from './administration/server-mcp-operations.js';
 import { type LightAppAction, lightAppsPort } from './generative-kernel/commands.js';
-import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 
@@ -88,44 +86,62 @@ function describeApp(action: LightAppAction): Description | null {
   return parsed.success ? parsed.data : null;
 }
 
+/** Only authorized connector descriptions from Supply, never connection secrets. */
+export type ConnectorActions = (
+  workspaceId: string,
+  context: AdmittedOperationContext,
+  pin?: OperationInput<'action.describe'>
+) => Promise<Iterable<Description>>;
+
 /** Discovery and exact description share a projection. Neither grants execution. */
 export function createActionOperations(
-  dependencies: OperationInvocationDependencies
+  dataRoot: string,
+  connectors?: ConnectorActions
 ): FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS> {
-  const { discoverConnectorAction, store } = dependencies;
-
   async function* current(
     workspaceId: string,
     context: AdmittedOperationContext,
     pin?: OperationInput<'action.describe'>
   ): AsyncGenerator<Iterable<Description>> {
     if (context.scope.kind !== 'workspace' || context.scope.workspaceId !== workspaceId) return;
-    const dataRoot = store?.getDataRoot();
-    if (!dataRoot)
-      throw new OperationError('storage_unavailable', 'Action storage is unavailable.', 503);
-    if (discoverConnectorAction && pin?.key.origin !== 'app') {
-      yield actionDiscovery.connectors(
-        dataRoot,
-        workspaceId,
-        (descriptor) => {
-          if (
-            context.kind === 'worker' &&
-            !context.connectors?.some(
-              (selection) =>
-                selection.scope === descriptor.key.scope.kind &&
-                selection.entryId === descriptor.key.entryId &&
-                selection.version === descriptor.version &&
-                selection.bindingRevision === descriptor.bindingRevision
-            )
+    if (connectors && pin?.key.origin !== 'app') {
+      const visible = [];
+      for (const descriptor of await connectors(workspaceId, context, pin)) {
+        const { key, version, bindingRevision } = descriptor;
+        if (key.origin !== 'connector') continue;
+        if (
+          pin &&
+          (pin.key.origin !== 'connector' ||
+            pin.key.scope.kind !== key.scope.kind ||
+            pin.key.entryId !== key.entryId ||
+            pin.key.actionId !== key.actionId ||
+            pin.version !== version ||
+            pin.bindingRevision !== bindingRevision)
+        )
+          continue;
+        if (
+          context.kind === 'worker' &&
+          !context.connectors?.some(
+            (selection) =>
+              selection.scope === key.scope.kind &&
+              selection.entryId === key.entryId &&
+              selection.version === version &&
+              selection.bindingRevision === bindingRevision
           )
-            return false;
-          return discoverConnectorAction(descriptor, context);
-        },
-        pin
-      );
+        )
+          continue;
+        visible.push(descriptor);
+      }
+      yield visible;
     }
     if (pin && pin.key.origin !== 'app') return;
-    const access = { dataRoot, workspaceId, recheckAdmission: context.recheckAdmission };
+    const access = {
+      dataRoot,
+      workspaceId,
+      caller: context.caller,
+      signal: context.signal,
+      recheckAdmission: context.recheckAdmission,
+    };
     const requested = pin?.key.origin === 'app' ? pin.key.appId : undefined;
     for await (const actions of lightAppsPort.currentLightAppActions(access, requested)) {
       const entries: Description[] = [];
@@ -149,18 +165,14 @@ export function createActionOperations(
       const term = query.trim().toLowerCase();
       const items: OperationOutput<'action.search'>['items'] = [];
       for await (const batch of current(workspaceId, context)) {
-        const visible = actionDiscovery.operationView(
-          batch,
-          (entry) =>
-            entry.origin !== 'core' &&
-            [entry.descriptor.key.actionId, entry.descriptor.purpose].some((text) =>
+        for (const descriptor of batch) {
+          if (
+            ![descriptor.key.actionId, descriptor.purpose].some((text) =>
               text.toLowerCase().includes(term)
-            ),
-          false
-        );
-        for (const entry of visible) {
-          if (entry.origin === 'core') continue;
-          const { input: _input, output: _output, ...summary } = entry.descriptor;
+            )
+          )
+            continue;
+          const { input: _input, output: _output, ...summary } = descriptor;
           items.push(summary);
           if (items.length === limit) return { items };
         }
