@@ -2266,14 +2266,32 @@ describe('a decision that is sent again after its receipt has gone', () => {
     return [await send('granted'), await send('denied')];
   }
 
+  function expire(db: Database.Database, requestId: string) {
+    const at = Date.now() - 8 * DAY_MS;
+    db.prepare(
+      'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+    ).run(new Date(at).toISOString(), new Date(at + 7 * DAY_MS).toISOString(), requestId);
+  }
+
   it('is answered from the records when the receipt has expired', async () => {
-    const answers = await decideAgainAfter((db, requestId) => {
-      const at = Date.now() - 8 * DAY_MS;
-      db.prepare(
-        'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
-      ).run(new Date(at).toISOString(), new Date(at + 7 * DAY_MS).toISOString(), requestId);
-    });
+    const answers = await decideAgainAfter(expire);
     expect(answers).toEqual([200, 'idempotency_key_conflict']);
+  });
+
+  it.each([
+    ['the Audit', `UPDATE audit_events SET outcome = 'denied' WHERE action = 'gate.respond'`],
+    [
+      'the Item',
+      `UPDATE control_product_entries
+       SET identity_json = json_set(identity_json, '$.causationId', 'it_other')
+       WHERE json_extract(identity_json, '$.type') = 'approval-decision'`,
+    ],
+  ])('needs recovery when %s tells something else', async (_name, damage) => {
+    const answers = await decideAgainAfter((db, requestId) => {
+      expire(db, requestId);
+      expect(db.prepare(damage).run().changes).toBe(1);
+    });
+    expect(answers).toEqual(['recovery_required', 'recovery_required']);
   });
 
   it('needs recovery when a receipt is missing that has to be there', async () => {

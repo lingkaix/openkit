@@ -1042,19 +1042,91 @@ const withdrawnInput = (input: WithdrawGateInput) => ({
   workspaceId: input.workspaceId,
 });
 
+/** What the person who ended a Gate must have left behind, or null when nobody ended it. */
+function evidenceOf(row: StoredGateRow): {
+  readonly actorId: string | null;
+  readonly at: string | null;
+  readonly action: string;
+  readonly outcome: 'succeeded' | 'denied';
+  /** The Items that may show it. Another Turn than the raising one names a withdrawal differently. */
+  readonly steps: readonly GateItemStep[];
+  readonly itemType: Item['type'];
+} | null {
+  if (row.ending === 'withdrawn')
+    return {
+      actorId: row.ending_actor_id,
+      at: row.ended_at,
+      action: 'gate.withdraw',
+      outcome: 'denied',
+      steps: ['withdrawn', 'ending'],
+      itemType: 'status',
+    };
+  if (row.state !== 'resolved') return null;
+  const decision = { actorId: row.deciding_actor_id, at: row.decided_at };
+  return row.kind === 'approval'
+    ? {
+        ...decision,
+        action: 'gate.respond',
+        outcome: row.resolution === 'granted' ? 'succeeded' : 'denied',
+        steps: ['decision'],
+        itemType: 'approval-decision',
+      }
+    : {
+        ...decision,
+        action: 'gate.answer',
+        outcome: 'succeeded',
+        steps: ['answer'],
+        itemType: 'user-input-response',
+      };
+}
+
+/** Whether the Audit tells the same as the Gate, and the Item too once a Turn has shown it. */
+function isEvidenced(tx: StorageReadTx, row: StoredGateRow): boolean {
+  const evidence = evidenceOf(row);
+  if (!evidence) return false;
+  const { action, actorId, at, itemType, outcome, steps } = evidence;
+  const audits = tx.all<{ action: string; outcome: string; actorId: string; occurred_at: string }>(
+    `SELECT action, outcome, json_extract(actor_json, '$.id') AS actorId, occurred_at
+     FROM audit_events
+     WHERE resource = ? AND action IN ('gate.respond', 'gate.answer', 'gate.withdraw')`,
+    `gate:${row.request_id}`
+  );
+  const [audit] = audits;
+  if (
+    audits.length !== 1 ||
+    audit?.action !== action ||
+    audit.outcome !== outcome ||
+    audit.actorId !== actorId ||
+    audit.occurred_at !== at
+  )
+    return false;
+  // Until a later Turn starts, nothing shows the end of a request that no Turn waited for.
+  if (row.publication_turn_id === null) return true;
+  const items = tx.all<{ readonly causationId: string; readonly type: string }>(
+    `SELECT json_extract(identity_json, '$.causationId') AS causationId,
+            json_extract(identity_json, '$.type') AS type
+     FROM control_product_entries
+     WHERE kind = 'item' AND is_current = 1 AND turn_id = ?
+       AND id IN (${steps.map(() => '?').join(', ')})`,
+    row.publication_turn_id,
+    ...steps.map((step) => gateItemId(row.request_id, step))
+  );
+  const [item] = items;
+  return items.length === 1 && item?.causationId === row.request_item_id && item.type === itemType;
+}
+
 /**
  * Finds the decision that this request made, when no valid receipt tells about it. The commit of a
  * decision names its Gate and its request, and a decided Gate never changes. They prove what was asked
- * when the Audit and the Item of the decision are there as well.
+ * when the Audit and the Item of the decision tell the same.
  *
  * A receipt that is missing before its time is damage, and then no answer is safe.
  *
- * @param step The Item that this kind of decision leaves.
  * @param earlier What the Gate says was asked, or null when another command ended it.
  */
 function findEarlierDecision(
   tx: StorageReadTx,
-  { gateId, requestId, step }: { gateId: string; requestId: string; step: GateItemStep },
+  { gateId, requestId }: { readonly gateId: string; readonly requestId: string },
   expired: StoredIdempotencyReceipt | null,
   earlier: (row: StoredGateRow) => unknown,
   now: unknown
@@ -1067,16 +1139,13 @@ function findEarlierDecision(
   );
   if (!commit) return 'never-happened';
   const row = selectGateRow(tx, gateId);
-  const decidedAt = tx.get<{ occurred_at: string }>(
-    `SELECT occurred_at FROM audit_events
-     WHERE resource = ? AND action IN ('gate.respond', 'gate.answer', 'gate.withdraw')
-       AND EXISTS (SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ?)`,
-    `gate:${gateId}`,
-    gateItemId(gateId, step)
-  )?.occurred_at;
   const receiptIsDue =
-    !expired && !(Date.parse(decidedAt ?? '') + DEFAULT_IDEMPOTENCY_TTL_MS <= Date.now());
-  if (!row || row.state === 'pending' || !decidedAt || receiptIsDue)
+    !expired &&
+    !(
+      Date.parse(row?.decided_at ?? row?.ended_at ?? '') + DEFAULT_IDEMPOTENCY_TTL_MS <=
+      Date.now()
+    );
+  if (!row || receiptIsDue || !isEvidenced(tx, row))
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'History',
       check: 'earlier-decision',
@@ -1895,7 +1964,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       checkPriorEffectOnMiss: (readTx, input: RespondGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          { gateId: input.approvalRequestId, requestId: input.requestId, step: 'decision' },
+          { gateId: input.approvalRequestId, requestId: input.requestId },
           expired,
           decided.approval,
           respondedInput(input)
@@ -2258,7 +2327,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       checkPriorEffectOnMiss: (readTx, input: AnswerGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          { gateId: input.userInputRequestId, requestId: input.requestId, step: 'answer' },
+          { gateId: input.userInputRequestId, requestId: input.requestId },
           expired,
           (row) =>
             row.resolution === 'answered' && row.answer_map_json !== null
@@ -2528,7 +2597,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          { gateId: input.pendingRequestId, requestId: input.requestId, step: 'withdrawn' },
+          { gateId: input.pendingRequestId, requestId: input.requestId },
           expired,
           (row) => (row.ending === 'withdrawn' ? decided.withdrawal(row) : null),
           withdrawnInput(input)

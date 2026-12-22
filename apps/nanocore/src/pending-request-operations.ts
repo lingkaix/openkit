@@ -112,18 +112,21 @@ export function createPendingRequestOperationImplementations({
       const actor = context.actor as Actor;
       try {
         const target = await resolveWorkspaceTarget(input.workspaceId);
-        const actorAuthority = await evaluateActorAuthority({
-          actor,
-          workspaceId: input.workspaceId,
-          policyOperation: 'approval.respond',
-        });
-        if (!actorAuthority.policyPermits) {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            WORKSPACE_ACCESS_DENIED.message,
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        const authority = async () => {
+          const current = await evaluateActorAuthority({
+            actor,
+            workspaceId: input.workspaceId,
+            policyOperation: 'approval.respond',
+          });
+          if (!current.policyPermits)
+            throw new OperationError(
+              WORKSPACE_ACCESS_DENIED.code,
+              WORKSPACE_ACCESS_DENIED.message,
+              WORKSPACE_ACCESS_DENIED.status
+            );
+          return current;
+        };
+        const actorAuthority = await authority();
         const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
         const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
@@ -145,6 +148,9 @@ export function createPendingRequestOperationImplementations({
               await requireExactEffect(dataRoot, current);
           }
         }
+        // Those checks took time. The write is sent before any later loss of authority can take effect,
+        // so work that starts after such a loss also starts after this decision.
+        const decidingAuthority = await authority();
         const { record, replayed } = await respondGate(dataRoot, target, {
           channelProof: context.channelProof,
           approvalRequestId: input.approvalRequestId,
@@ -153,7 +159,7 @@ export function createPendingRequestOperationImplementations({
           turnId: input.turnId,
           decision: input.decision,
           actorId: actor.userId,
-          actorAuthority,
+          actorAuthority: decidingAuthority,
           decidingCredential: actor,
           requestId: input.requestId,
           expectedUpdatedAt: lineage.updatedAt,

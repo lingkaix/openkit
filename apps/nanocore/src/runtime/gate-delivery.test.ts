@@ -246,6 +246,47 @@ it('says who withdrew a request, and when', async () => {
   expect(item!.summary).toContain(endedAt);
 });
 
+it.each([
+  { shown: 'by the Turn that waited', blocking: true },
+  { shown: 'by a later Turn', blocking: false },
+])('repeats a withdrawal whose receipt has expired, shown $shown', async ({ blocking }) => {
+  // A-PRT-105, A-PRT-106
+  const gate = await ask(raisingTurnId, { blocking });
+  const command = {
+    pendingRequestId: gate.requestId,
+    workspaceId: fixture.workspaceId,
+    threadId,
+    expectedUpdatedAt: gate.updatedAt,
+    expectedGeneration: 1,
+    expectedTurnRevision: revisionOf(raisingTurnId),
+    actorId: USER,
+    actorAuthority: AUTHORITY,
+    requestId: randomUUID(),
+  };
+  const withdraw = async () => withdrawGate(fixture.dataRoot, await target(), command);
+  const { record } = await withdraw();
+  const expire = fixture.workspace.prepare(
+    `UPDATE idempotency_requests SET created_at = '2026-01-01T00:00:00.000Z',
+       expires_at = '2026-01-08T00:00:00.000Z' WHERE request_id = ?`
+  );
+  expect(expire.run(command.requestId).changes).toBe(1);
+  const repeated = {
+    replayed: true,
+    record: { requestId: gate.requestId, endedAt: record.endedAt },
+  };
+  expect(await withdraw()).toMatchObject(repeated);
+  if (!blocking) {
+    await endTurn(core(), raisingTurnId, { outcome: 'completed' });
+    expect(await laterTurns()).toHaveLength(1);
+    expect(await withdraw()).toMatchObject(repeated);
+  }
+  // What the Audit tells has to agree, or nothing is proved.
+  fixture.workspace
+    .prepare(`UPDATE audit_events SET outcome = 'succeeded' WHERE action = 'gate.withdraw'`)
+    .run();
+  await expect(withdraw()).rejects.toMatchObject({ code: 'recovery_required' });
+});
+
 it.each(['assistant', 'goal-coordinator', 'administration-agent'])(
   'does not take a waiting Turn for its own because its Agent is called %s',
   async (agentId) => {
