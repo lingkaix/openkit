@@ -7,6 +7,7 @@ import {
   claimWorkerTurnOffMain,
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
+  updateWorkerAttemptOffMain,
 } from '../storage/execution-turn-storage-ops.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -719,11 +720,11 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const { workspaceId, owner, member, administrator } = seed.team;
     const { core, host } = await openBeforeTheHost(seed);
     const due = new Date(Date.now() + 1_500).toISOString();
-    const scheduled = await scheduleWork(core, workspaceId, member, due);
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
 
     const historyOf = async (c: Core) =>
       (ok(
-        await c.call('automation.history', { automationId: scheduled.automationId }, owner.session)
+        await c.call('automation.history', { automationId: scheduled.automationId }, member.session)
       ).items[0]?.record ?? null) as {
         readonly state: string;
         readonly turnId: string | null;
@@ -733,7 +734,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
 
     let acceptedTurnId: string | null = null;
     await eventually(
-      'member schedule accepted while Host offline',
+      'owner schedule accepted while Host offline',
       async () => {
         const rec = await historyOf(core);
         if (rec?.state === 'admission-accepted' && rec.turnId) {
@@ -742,12 +743,11 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         }
         return undefined;
       },
-      host,
-      20_000
+      host
     );
 
-    // Disable the member while the accepted occurrence waits for the Host to connect.
-    ok(await core.call('user.disable', { targetUserId: member.userId }, administrator.session));
+    // Disable the owner while the accepted occurrence waits for the Host to connect.
+    ok(await core.call('user.disable', { targetUserId: owner.userId }, administrator.session));
     await host.connect();
 
     // Post-slot launch authority refuses launch and fails the Turn with workspace_access_denied.
@@ -755,7 +755,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       core,
       host,
       { workspaceId, threadId: scheduled.threadId, turnId: acceptedTurnId! },
-      owner
+      member
     );
     expect(ended.status).toBe('failed');
     expect(ended.error).toMatchObject({ code: 'workspace_access_denied' });
@@ -781,5 +781,207 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       publicationIssue: null,
     });
     await restarted.stop();
+  });
+
+  it('closes the proved unsubmitted attempt across kill/restart when authority is lost before Host connects so App Update stays idle (review2-n2-c154627d6 A1)', async () => {
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const due = new Date(Date.now() + 1_500).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
+
+    const historyOf = async (c: Core) =>
+      (ok(
+        await c.call('automation.history', { automationId: scheduled.automationId }, member.session)
+      ).items[0]?.record ?? null) as {
+        readonly state: string;
+        readonly turnId: string | null;
+        readonly publicationIssue: string | null;
+        readonly schedulerStatus: string | null;
+      } | null;
+
+    let acceptedTurnId: string | null = null;
+    await eventually(
+      'owner schedule accepted while Host offline',
+      async () => {
+        const rec = await historyOf(core);
+        if (rec?.state === 'admission-accepted' && rec.turnId) {
+          acceptedTurnId = rec.turnId;
+          return true;
+        }
+        return undefined;
+      },
+      host
+    );
+    await eventually(
+      'scheduled Turn claimed as open/not_accepted before authority loss and kill',
+      async () => {
+        const preflight = ok(await core.call('app-update.preflight', {}, administrator.session));
+        const turnState = ok(
+          await core.call(
+            'turn.read',
+            { workspaceId, threadId: scheduled.threadId, turnId: acceptedTurnId! },
+            member.session
+          )
+        );
+        if (turnState.status !== 'pending' && turnState.status !== 'queued') {
+          throw new Error(
+            `Scheduled Turn ended unexpectedly before disable: status=${String(turnState.status)} error=${JSON.stringify(turnState.error)} preflight=${JSON.stringify(preflight.counts)}`
+          );
+        }
+        if (preflight.counts.openAttempts < 1) return undefined;
+        const ro = new Database(coreDbPath(core.dataRoot), { readonly: true });
+        try {
+          const row = ro
+            .prepare(
+              `SELECT phase, disposition
+               FROM scheduler_execution_attempts
+               WHERE turn_id = ?`
+            )
+            .get(acceptedTurnId) as
+            | { readonly phase: string; readonly disposition: string }
+            | undefined;
+          return row?.phase === 'open' && row.disposition === 'not_accepted' ? true : undefined;
+        } finally {
+          ro.close();
+        }
+      },
+      host
+    );
+
+    // Disable the owner while the accepted occurrence is claimed and waiting for the Host, then kill Core.
+    ok(await core.call('user.disable', { targetUserId: owner.userId }, administrator.session));
+    const dataRoot = core.dataRoot;
+    await core.kill();
+
+    // First restart: connect the Host. The Turn must fail with workspace_access_denied, preserve
+    // admission-accepted + failed Turn link, launch zero Workers, and leave App Update idle with 0 open attempts.
+    const firstRestart = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const ended = await endOfTask(
+      firstRestart,
+      host,
+      { workspaceId, threadId: scheduled.threadId, turnId: acceptedTurnId! },
+      member
+    );
+    expect(ended.status).toBe('failed');
+    expect(ended.error).toMatchObject({ code: 'workspace_access_denied' });
+    expect(host.turns).toHaveLength(0);
+    expect(await historyOf(firstRestart)).toMatchObject({
+      state: 'admission-accepted',
+      turnId: acceptedTurnId,
+      publicationIssue: null,
+      schedulerStatus: 'admitted',
+    });
+
+    const firstPreflight = ok(
+      await firstRestart.call('app-update.preflight', {}, administrator.session)
+    );
+    expect(firstPreflight.state).toBe('idle');
+    expect(firstPreflight.counts).toMatchObject({
+      runningTurns: 0,
+      pendingTurns: 0,
+      queuedAdmissions: 0,
+      openAttempts: 0,
+      closingAttempts: 0,
+    });
+
+    // Second clean restart: App Update must remain idle with zero open attempts and zero launches.
+    await host.disconnect();
+    await firstRestart.stop();
+    const secondRestart = await startCore({ dataRoot, mode: 'server', identified: true });
+    const secondPreflight = ok(
+      await secondRestart.call('app-update.preflight', {}, administrator.session)
+    );
+    expect(secondPreflight.state).toBe('idle');
+    expect(secondPreflight.counts).toMatchObject({
+      runningTurns: 0,
+      pendingTurns: 0,
+      queuedAdmissions: 0,
+      openAttempts: 0,
+      closingAttempts: 0,
+    });
+    expect(await historyOf(secondRestart)).toMatchObject({
+      state: 'admission-accepted',
+      turnId: acceptedTurnId,
+      publicationIssue: null,
+      schedulerStatus: 'admitted',
+    });
+    expect(host.turns).toHaveLength(0);
+    await secondRestart.stop();
+  });
+
+  it('keeps exclusion intact on close-unsubmitted-authority-denied when an attempt already accepted an external effect (review2-n2-c154627d6 A1 negative)', async () => {
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const due = new Date(Date.now() + 1_500).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
+    let claimed: {
+      readonly attemptId: string;
+      readonly queueEntryId: string;
+      readonly turnId: string;
+    } | null = null;
+    await eventually(
+      'scheduled Turn claimed before marking accepted',
+      async () => {
+        const preflight = ok(await core.call('app-update.preflight', {}, administrator.session));
+        if (preflight.counts.openAttempts < 1) return undefined;
+        const ro = new Database(coreDbPath(core.dataRoot), { readonly: true });
+        try {
+          const row = ro
+            .prepare(
+              `SELECT attempt_id AS attemptId, queue_entry_id AS queueEntryId, turn_id AS turnId, phase, disposition
+               FROM scheduler_execution_attempts
+               WHERE thread_id = ?`
+            )
+            .get(scheduled.threadId) as
+            | {
+                readonly attemptId: string;
+                readonly queueEntryId: string;
+                readonly turnId: string;
+                readonly phase: string;
+                readonly disposition: string;
+              }
+            | undefined;
+          if (row && row.phase === 'open' && row.disposition === 'not_accepted') {
+            claimed = {
+              attemptId: row.attemptId,
+              queueEntryId: row.queueEntryId,
+              turnId: row.turnId,
+            };
+            return true;
+          }
+          return undefined;
+        } finally {
+          ro.close();
+        }
+      },
+      host
+    );
+
+    const dataRoot = core.dataRoot;
+    await core.stop();
+    // Mark the attempt as accepted (an external effect is now possible).
+    await updateWorkerAttemptOffMain(dataRoot, {
+      kind: 'accept',
+      attemptId: claimed!.attemptId,
+      bindingRef: 'binding_effect_possible',
+      operationId: 'op_effect_possible',
+      deadline: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const refused = await updateWorkerAttemptOffMain(dataRoot, {
+      kind: 'close-unsubmitted-authority-denied',
+      workspaceId,
+      threadId: scheduled.threadId,
+      turnId: claimed!.turnId,
+      queueEntryId: claimed!.queueEntryId,
+      terminalCause: 'authority_denied',
+      preserveReservationAsAdmitted: true,
+    });
+    expect(refused.phase).toBe('effect-possible');
+    const stillOpen = await listOpenWorkerAttemptsOffMain(dataRoot);
+    expect(stillOpen.some((a) => a.attemptId === claimed!.attemptId && a.phase === 'open')).toBe(
+      true
+    );
+    await shutdownAllCoreStorageClients();
   });
 });

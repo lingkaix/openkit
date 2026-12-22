@@ -5,6 +5,7 @@ import {
 import {
   type CommandFinalAck,
   type CoreWriteClassifiedOutcome,
+  type CoreWriteOriginalKey,
   classifyOutcomeFromAckEvidence,
   type ProvedTemporaryCause,
 } from './core-write-outcomes.js';

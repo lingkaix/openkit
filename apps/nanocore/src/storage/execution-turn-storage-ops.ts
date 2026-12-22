@@ -147,6 +147,16 @@ const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
     turnId: TurnIdSchema,
     terminalCause: z.string().min(1).nullable().optional(),
   }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('close-unsubmitted-authority-denied'),
+    workspaceId: WorkspaceIdSchema,
+    threadId: ThreadIdSchema,
+    turnId: TurnIdSchema,
+    queueEntryId: z.string().min(1),
+    terminalCause: z.string().min(1).nullable().optional(),
+    preserveReservationAsAdmitted: z.boolean().optional(),
+  }),
 ]);
 type UpdateAttemptInput = z.output<typeof UpdateAttemptInputSchema>;
 
@@ -753,6 +763,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     kind: 'write',
     op: 'execution.turn.attempt-update',
     families: ['core'],
+    readsOwnerOf: (input: UpdateAttemptInput) =>
+      input.kind === 'close-unsubmitted-authority-denied' ? ({ scope: 'nanohost' } as const) : null,
     validateInput: (payload: unknown): UpdateAttemptInput =>
       parseInput(UpdateAttemptInputSchema, payload, 'execution.turn.attempt-update'),
     bindSubject: () => 'core',
@@ -761,11 +773,88 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       value as { readonly attemptId: string; readonly phase: string },
     answer: {
       requested: (_ctx, input: UpdateAttemptInput) =>
-        input.kind === 'close-cancelled-queued' ? input.turnId : input.attemptId,
+        input.kind === 'close-cancelled-queued' ||
+        input.kind === 'close-unsubmitted-authority-denied'
+          ? input.turnId
+          : input.attemptId,
       key: (value: { readonly attemptId: string }) => value.attemptId,
     },
     receipt: { mode: 'none' },
     handler: (ctx, input: UpdateAttemptInput) => {
+      if (input.kind === 'close-unsubmitted-authority-denied') {
+        const participantCount = ctx.ownerTx
+          ? (ctx.ownerTx.get<{ readonly count: number }>(
+              `SELECT COUNT(*) AS count
+               FROM sandbox_participants
+               WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`,
+              input.workspaceId,
+              input.threadId,
+              input.turnId
+            )?.count ?? 0)
+          : 0;
+        if (participantCount > 0) {
+          return { attemptId: input.turnId, phase: 'effect-possible' };
+        }
+        const sessionCount = ctx.ownerTx
+          ? (ctx.ownerTx.get<{ readonly count: number }>(
+              `SELECT COUNT(*) AS count
+               FROM worker_backend_sessions
+               WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`,
+              input.workspaceId,
+              input.threadId,
+              input.turnId
+            )?.count ?? 0)
+          : 0;
+        if (sessionCount > 0) {
+          return { attemptId: input.turnId, phase: 'effect-possible' };
+        }
+        const effectPossibleAttempt = ctx.readTx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count
+           FROM scheduler_execution_attempts
+           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+             AND (disposition <> 'not_accepted' OR phase = 'closing')`,
+          input.workspaceId,
+          input.threadId,
+          input.turnId
+        );
+        if ((effectPossibleAttempt?.count ?? 0) > 0) {
+          return { attemptId: input.turnId, phase: 'effect-possible' };
+        }
+        const selected = selectEffectiveAttemptForTurnInTx(ctx.readTx, {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          turnId: input.turnId,
+        });
+        const attempt = selected.effectiveAttempt;
+        if (attempt && attempt.phase === 'open' && attempt.disposition === 'not_accepted') {
+          ctx.tx.run(
+            `UPDATE scheduler_execution_attempts
+             SET phase = 'closed',
+                 terminal_cause = COALESCE(terminal_cause, ?)
+             WHERE attempt_id = ? AND phase = 'open' AND disposition = 'not_accepted'`,
+            input.terminalCause ?? 'authority_denied',
+            attempt.attemptId
+          );
+        }
+        if (input.preserveReservationAsAdmitted) {
+          ctx.tx.run(
+            `UPDATE scheduler_admission_entries
+             SET status = 'admitted', denial_reason = NULL
+             WHERE queue_entry_id = ? AND workspace_id = ? AND status = 'queued'`,
+            input.queueEntryId,
+            input.workspaceId
+          );
+        } else {
+          ctx.tx.run(
+            `UPDATE scheduler_admission_entries
+             SET status = 'cancelled', denial_reason = NULL
+             WHERE queue_entry_id = ? AND workspace_id = ? AND status = 'queued'`,
+            input.queueEntryId,
+            input.workspaceId
+          );
+        }
+        return { attemptId: input.turnId, phase: 'closed' };
+      }
       if (input.kind === 'close-cancelled-queued') {
         const selected = selectEffectiveAttemptForTurnInTx(ctx.readTx, {
           workspaceId: input.workspaceId,
@@ -1720,6 +1809,15 @@ export async function updateWorkerAttemptOffMain(
         readonly threadId: string;
         readonly turnId: string;
         readonly terminalCause?: string | null | undefined;
+      }
+    | {
+        readonly kind: 'close-unsubmitted-authority-denied';
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly queueEntryId: string;
+        readonly terminalCause?: string | null | undefined;
+        readonly preserveReservationAsAdmitted?: boolean | undefined;
       },
   signal?: AbortSignal
 ): Promise<{ readonly attemptId: string; readonly phase: string }> {

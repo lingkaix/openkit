@@ -52,7 +52,6 @@ import {
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
 import { readWorkerImageEnvironmentOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
 import {
-  cancelSchedulerAdmissionOffMain,
   findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
 } from '../storage/scheduler-storage-ops.js';
@@ -2908,10 +2907,26 @@ export function createWorkerTurnRunner(deps: {
     const reservation = lookup.entry;
     const verified = await verifyAutomationQueueEntryForDispatch(automationStore, reservation);
     if (!verified) {
-      await cancelSchedulerAdmissionOffMain(dataRoot, {
-        workspaceId,
-        queueEntryId: reservation.queueEntryId,
-      }).catch(() => {});
+      const existingOccurrence = await automationStore
+        .occurrence(workspaceId, { queueEntryId: reservation.queueEntryId })
+        .catch(() => null);
+      const settled = await updateWorkerAttemptOffMain(
+        dataRoot,
+        {
+          kind: 'close-unsubmitted-authority-denied',
+          workspaceId,
+          threadId,
+          turnId,
+          queueEntryId: reservation.queueEntryId,
+          terminalCause: 'authority_denied',
+          preserveReservationAsAdmitted: existingOccurrence?.outcome?.kind === 'accepted',
+        },
+        shutdown
+      );
+      if (settled.phase !== 'closed') {
+        // An external effect is still possible; keep exclusion intact for inspection/recovery.
+        return;
+      }
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
