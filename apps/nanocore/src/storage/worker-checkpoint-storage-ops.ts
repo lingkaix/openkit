@@ -17,6 +17,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
+import { selectEffectiveAttemptForTurnInTx } from './execution-turn-storage-ops.js';
 import type { TurnState } from './retained-work-metadata-v1.js';
 import {
   authorizeWorkspaceCaller,
@@ -455,24 +456,6 @@ function requireTurnParentBindingInTx(
   return turnRow;
 }
 
-interface StoredAttemptRow {
-  readonly attempt_id: string;
-  readonly launch_id: string | null;
-  readonly phase: string;
-  readonly disposition: string;
-  readonly operation_id: string | null;
-  readonly terminal_cause: string | null;
-}
-
-function isBusyRefusalAttemptRow(attempt: StoredAttemptRow): boolean {
-  return (
-    attempt.phase === 'closed' &&
-    attempt.disposition === 'not_accepted' &&
-    attempt.operation_id === null &&
-    attempt.terminal_cause === 'backend-busy'
-  );
-}
-
 function readWorkspaceT1LaunchIdInTx(
   tx: StorageReadTx,
   workspaceId: string,
@@ -581,23 +564,20 @@ function readCoreAttemptLaunchIdInTx(
   threadId: string,
   turnId: string
 ): string | null {
-  const attempts = coreTx
-    .all<StoredAttemptRow>(
-      `SELECT attempt_id, launch_id, phase, disposition, operation_id, terminal_cause
-       FROM scheduler_execution_attempts
-       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-       ORDER BY created_at ASC, attempt_id ASC`,
-      workspaceId,
-      threadId,
-      turnId
-    )
-    .filter((attempt) => !isBusyRefusalAttemptRow(attempt));
-  if (attempts.length === 0) return null;
-  const boundAttempts = attempts.filter((attempt) => attempt.launch_id !== null);
-  if (boundAttempts.length === 0) return null;
-  const distinct = new Set(boundAttempts.map((attempt) => attempt.launch_id));
-  if (distinct.size !== 1) conflict('launch-binding-attempt-ambiguous');
-  return boundAttempts[0]!.launch_id;
+  const { effectiveAttempt, nonBusyAttempts } = selectEffectiveAttemptForTurnInTx(coreTx, {
+    workspaceId,
+    threadId,
+    turnId,
+  });
+  if (!effectiveAttempt) return null;
+  if (nonBusyAttempts.length > 2) conflict('launch-binding-attempt-ambiguous');
+  if (
+    nonBusyAttempts.length === 2 &&
+    (nonBusyAttempts[0]!.phase !== 'closed' || nonBusyAttempts[0]!.launchId === null)
+  ) {
+    conflict('launch-binding-attempt-ambiguous');
+  }
+  return effectiveAttempt.launchId;
 }
 
 /**
@@ -697,34 +677,23 @@ function evaluateInterruptedWorkerRetryInTx(
   if (t1LaunchId !== null && t1LaunchId !== row.worker_session_id) {
     return 'recovery-required';
   }
-  const attempts = coreTx
-    .all<
-      StoredAttemptRow & {
-        readonly queue_entry_id: string;
-        readonly input_ref: string | null;
-      }
-    >(
-      `SELECT attempt_id, queue_entry_id, launch_id, input_ref, phase, disposition, operation_id, terminal_cause
-       FROM scheduler_execution_attempts
-       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-       ORDER BY created_at ASC, attempt_id ASC`,
-      row.workspace_id,
-      row.thread_id,
-      row.turn_id
-    )
-    .filter((attempt) => !isBusyRefusalAttemptRow(attempt));
-  if (attempts.length !== 1) {
+  const selected = selectEffectiveAttemptForTurnInTx(coreTx, {
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+  });
+  if (selected.nonBusyAttempts.length !== 1 || !selected.effectiveAttempt) {
     return 'recovery-required';
   }
-  const attempt = attempts[0]!;
-  if (attempt.launch_id !== row.worker_session_id) {
+  const attempt = selected.effectiveAttempt;
+  if (attempt.launchId !== row.worker_session_id) {
     return 'recovery-required';
   }
   const admission = coreTx.get<{ readonly request_id: string | null }>(
     `SELECT request_id
      FROM scheduler_admission_entries
      WHERE queue_entry_id = ? AND workspace_id = ? AND thread_id = ? AND turn_id = ?`,
-    attempt.queue_entry_id,
+    attempt.queueEntryId,
     row.workspace_id,
     row.thread_id,
     row.turn_id
@@ -759,8 +728,8 @@ function evaluateInterruptedWorkerRetryInTx(
     turnRow.turn.status !== 'interrupted' ||
     turnRow.turn.error?.code === 'worker_outcome_unknown' ||
     attempt.disposition !== 'accepted' ||
-    !attempt.terminal_cause ||
-    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminal_cause)
+    !attempt.terminalCause ||
+    !CONFIRMED_INTERRUPTION_CAUSES.has(attempt.terminalCause)
   ) {
     return 'recovery-required';
   }
@@ -769,9 +738,9 @@ function evaluateInterruptedWorkerRetryInTx(
     if (backendCloseout.status === 'stale') return 'stale';
     if (
       backendCloseout.status !== 'closed-clean' ||
-      backendCloseout.attemptId !== attempt.attempt_id ||
+      backendCloseout.attemptId !== attempt.attemptId ||
       backendCloseout.launchId !== row.worker_session_id ||
-      (attempt.input_ref !== null && backendCloseout.packageSnapshotId !== attempt.input_ref)
+      (attempt.inputRef !== null && backendCloseout.packageSnapshotId !== attempt.inputRef)
     ) {
       return 'recovery-required';
     }

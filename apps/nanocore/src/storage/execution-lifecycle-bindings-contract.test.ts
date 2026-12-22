@@ -42,6 +42,11 @@ import {
   executeRegisteredStorageWrite,
   type StorageAuthorityDecision,
 } from './core-write-operation-table.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  selectEffectiveAttemptForTurnInTx,
+} from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyServerOwnerJournal } from './migrate.js';
@@ -4521,6 +4526,334 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           } as never
         )
       ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('refuses complete-stop when host_desired_objects has an admitted unknown Sandbox without exact_stop proof (review2-n2-a37c4e5dc A1)', async () => {
+    const { dataRoot, nhPath } = createNanoHostFixture();
+    const targetId = 'host-a1-proof';
+    const deploymentId = 'dep-a1';
+    const physicalEpoch = allocateEntityId('hepoch');
+    const receiptStoreId = 'c'.repeat(64);
+    const workspaceId = allocateEntityId('ws');
+    const threadId = allocateEntityId('th');
+    const userId = allocateEntityId('usr');
+    const launchId = allocateEntityId('launch');
+    const sandboxRuntimeId = allocateEntityId('sbxi');
+    const sandboxBindingRef = `sbind_${sandboxRuntimeId}`;
+    const createRequestId = '1'.repeat(64);
+    const stopRequestId = '2'.repeat(64);
+    const layout: WorkerStorageLayout = {
+      family: 'openkit-base',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { os: 'linux', architecture: 'x86_64' },
+      targets: [{ target: '/workspace' }],
+    };
+
+    const nh = new Database(nhPath);
+    nh.prepare(
+      `INSERT INTO nanohost_runtime_targets (
+         target_id, identity_id, deployment_id, connection_generation,
+         predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+         observed_at, slot_count, lifecycle_state, reattach_pending
+       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, '2026-12-22T00:00:00.000Z', 1, 'Online', 0)`
+    ).run(targetId, targetId, deploymentId, physicalEpoch, receiptStoreId);
+    nh.close();
+
+    const storageRef = 'vol_a1_proof';
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      '2026-12-22T00:01:00.000Z',
+      1
+    );
+    const reserved = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      storageRef,
+      expectedRevision: 1,
+      deploymentId,
+      runtimeTargetId: targetId,
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId,
+      purpose: 'work',
+      launchId,
+      sandboxBindingRef,
+      authorizedContributorRefs: [contributor.contributorRef],
+      sandboxAllocation: {
+        sandboxRuntimeId,
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: `sibind_${sandboxRuntimeId}`,
+        sandboxCompatibilityKey: 'compat-a1',
+        originPhysicalEpoch: physicalEpoch,
+        imageDigest: `sha256:${'d'.repeat(64)}`,
+        createRequestId,
+        allocDeadlineAt: '2026-12-22T01:00:00.000Z',
+        maxActiveTurns: 1,
+      },
+      now: '2026-12-22T00:01:00.000Z',
+    });
+    expect(reserved.state).toBe('attached');
+
+    // Admit desired sandbox object in core.sqlite with unknown create outcome (no exact_stop proof).
+    const core = new Database(coreDbPath(dataRoot));
+    core
+      .prepare(
+        `INSERT INTO host_desired_objects (
+           target_id, object_id, kind, want, spec_json, spec_digest,
+           desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+           created_at, updated_at, schema_version
+         ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 1, ?, ?, '2026-12-22T00:01:01.000Z', '2026-12-22T00:01:01.000Z', 1)`
+      )
+      .run(
+        targetId,
+        sandboxRuntimeId,
+        JSON.stringify({
+          incarnationId: sandboxRuntimeId,
+          sandboxId: sandboxRuntimeId,
+          createRequestId,
+          deleteRequestId: stopRequestId,
+        }),
+        `sha256:${'e'.repeat(64)}`,
+        physicalEpoch,
+        JSON.stringify({
+          id: sandboxRuntimeId,
+          kind: 'sandbox',
+          phase: 'unknown',
+          reason: 'host_reply_ambiguous',
+        })
+      );
+
+    // Claiming never-admitted on an admitted Sandbox in allocating refuses worker_storage_fenced.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId,
+        workspaceCleanupVerified: true,
+        stopProof: { kind: 'never-admitted' },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+
+    // Transition Sandbox Allocating -> Stopping (S2).
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'begin-stop',
+      sandboxRuntimeId,
+      stopRequestId,
+      stopDeadlineAt: '2026-12-22T00:05:00.000Z',
+    });
+
+    // complete-stop without want='absent' and exact_stop proof refuses worker_storage_fenced; hold stays intact.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId,
+        workspaceCleanupVerified: true,
+        stopProof: { kind: 'exact-stop', stopRequestId },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
+    expect((await readWorkerStorageBindingOffMain(dataRoot, reserved.storageRef))?.state).toBe(
+      'attached'
+    );
+
+    // Record want='absent' + exact_stop proof on the same Epoch -> complete-stop commits S12 + V2.
+    core
+      .prepare(
+        `UPDATE host_desired_objects
+         SET want = 'absent',
+             last_status_json = ?,
+             updated_at = '2026-12-22T00:02:00.000Z'
+         WHERE target_id = ? AND object_id = ?`
+      )
+      .run(
+        JSON.stringify({
+          id: sandboxRuntimeId,
+          kind: 'sandbox',
+          phase: 'absent',
+          proof: {
+            kind: 'exact_stop',
+            incarnationId: sandboxRuntimeId,
+            sandboxId: sandboxRuntimeId,
+            originPhysicalEpoch: physicalEpoch,
+            observingPhysicalEpoch: physicalEpoch,
+            writerObservation: {},
+          },
+        }),
+        targetId,
+        sandboxRuntimeId
+      );
+    core.close();
+
+    const stopped = await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'complete-stop',
+      sandboxRuntimeId,
+      physicalEpoch,
+      receiptStoreId,
+      workspaceCleanupVerified: true,
+      stopProof: { kind: 'exact-stop', stopRequestId },
+    });
+    expect(stopped.lifecycleState).toBe('stopped');
+    expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(0);
+    expect((await readWorkerStorageBindingOffMain(dataRoot, reserved.storageRef))?.state).toBe(
+      'idle'
+    );
+  });
+
+  it('selectEffectiveAttemptForTurnInTx skips busy refusals and binds checkpoint to the latest non-busy successor (review2-n2-a37c4e5dc B2)', async () => {
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([memberId]);
+    try {
+      const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const queueEntryId = `qe_${allocateEntityId('tu')}`;
+      const busyAttemptId = allocateEntityId('attempt');
+      const predAttemptId = allocateEntityId('attempt');
+      const succAttemptId = allocateEntityId('attempt');
+      const predLaunchId = allocateEntityId('launch');
+      const succLaunchId = allocateEntityId('launch');
+
+      await createThread(historyScope, {
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'B2 successor selection',
+        preview: 'B2 successor selection',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T03:00:00.000Z',
+        updatedAt: '2026-12-22T03:00:00.000Z',
+        status: 'active',
+      } as never);
+      await createTurn(historyScope, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId,
+          triggerActor: { kind: 'user', id: memberId },
+          error: null,
+          agentId: 'agent_codex_host',
+          agentProfileId: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'B2 turn',
+        start: true,
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             queue_entry_id, backend_id, input_hash, request_id, workspace_id, thread_id, turn_id,
+             input_id, input_digest, requested_agent_id, enqueued_at, status, trigger_actor_json,
+             workspace_roots_json, schema_version
+           ) VALUES (?, 'openshell', ?, 'req_b2', ?, ?, ?, 'in_b2', ?, 'agent_codex_host', '2026-12-22T03:00:01.000Z', 'admitted', ?, '[]', 1)`
+        )
+        .run(
+          queueEntryId,
+          'a'.repeat(64),
+          fixture.workspaceId,
+          threadId,
+          turnId,
+          'b'.repeat(64),
+          JSON.stringify({ kind: 'user', id: memberId })
+        );
+
+      // 1. Closed busy refusal (must be skipped).
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at
+           ) VALUES (1, ?, ?, ?, ?, ?, NULL, 'aep_busy', NULL, 'closed', 'not_accepted', NULL, NULL, 'busy', '2026-12-22T03:00:02.000Z')`
+        )
+        .run(busyAttemptId, queueEntryId, fixture.workspaceId, threadId, turnId);
+
+      // 2. Closed refused-release predecessor A.
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, 'aep_pred', 'sbind_pred', 'closed', 'not_accepted', NULL, NULL, 'release_refused', '2026-12-22T03:00:03.000Z')`
+        )
+        .run(predAttemptId, queueEntryId, fixture.workspaceId, threadId, turnId, predLaunchId);
+
+      // 3. Active successor B.
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, 'aep_succ', 'sbind_succ', 'open', 'accepted', 'op_succ', '2026-12-22T03:10:00.000Z', NULL, '2026-12-22T03:00:04.000Z')`
+        )
+        .run(succAttemptId, queueEntryId, fixture.workspaceId, threadId, turnId, succLaunchId);
+
+      const readTx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          fixture.core.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          fixture.core.prepare(sql).all(...params) as T[],
+      };
+      const selected = selectEffectiveAttemptForTurnInTx(readTx, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+      });
+      expect(selected.originalAttempt?.attemptId).toBe(predAttemptId);
+      expect(selected.effectiveAttempt?.attemptId).toBe(succAttemptId);
+      expect(selected.effectiveAttempt?.launchId).toBe(succLaunchId);
+      expect(selected.nonBusyAttempts).toHaveLength(2);
+
+      // Checkpoint bind through the real off-Main storage owner binds to succLaunchId and refuses predLaunchId.
+      const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        requestId: 'req_b2',
+        requestInputHash: 'f'.repeat(64),
+        iteration: 0,
+        now: () => '2026-12-22T03:00:05.000Z',
+      });
+      await expect(
+        bindWorkerCheckpoint(scope, {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: predLaunchId,
+          requestId: 'req_b2',
+          iteration: 1,
+          now: () => '2026-12-22T03:00:06.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      const bound = await bindWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        workerSessionId: succLaunchId,
+        requestId: 'req_b2',
+        iteration: 1,
+        now: () => '2026-12-22T03:00:07.000Z',
+      });
+      expect(bound.workerSessionId).toBe(succLaunchId);
+      expect(bound.stage).toBe('running_worker');
     } finally {
       await fixture.close();
     }

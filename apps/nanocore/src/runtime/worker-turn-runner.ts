@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { lstat, readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   type AgentEnvironmentPackage,
@@ -14,7 +14,7 @@ import {
   responsibleUserIdForActor,
   type Turn,
 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import {
@@ -36,6 +36,7 @@ import {
 import { OperationError } from '../operation-error.js';
 import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   claimWorkerTurnOffMain,
   listOpenExecutionSandboxesOffMain,
@@ -58,6 +59,7 @@ import {
   readWorkerStorageBindingsByRefsOffMain,
 } from '../storage/worker-storage-binding-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
@@ -113,8 +115,79 @@ const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+const WORKSPACE_CANDIDATE_MAX_BYTES = 256 * 1024 * 1024;
 const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
+const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
+const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
+
+/** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
+export interface WorkerTurnBudgets {
+  readonly startupMs?: number | undefined;
+  readonly executionMs?: number | undefined;
+  readonly interruptGraceMs?: number | undefined;
+  readonly stopWaitMs?: number | undefined;
+}
+
+async function readVerifiedStagedCandidate(
+  value: Readonly<Record<string, unknown>>
+): Promise<{ readonly bytes: Buffer; readonly path: string }> {
+  const stagingPath = value.stagingPath;
+  const byteLength = value.byteLength;
+  const sha256 = value.sha256;
+  if (
+    typeof stagingPath !== 'string' ||
+    stagingPath.length === 0 ||
+    typeof byteLength !== 'number' ||
+    !Number.isInteger(byteLength) ||
+    byteLength <= 0 ||
+    byteLength > WORKSPACE_CANDIDATE_MAX_BYTES ||
+    typeof sha256 !== 'string' ||
+    !/^sha256:[0-9a-f]{64}$/.test(sha256)
+  ) {
+    throw new Error('Workspace candidate archive metadata is incomplete or invalid.');
+  }
+  const metadata = await lstat(stagingPath);
+  if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size !== byteLength) {
+    throw new Error('Workspace candidate archive does not match its staged regular file.');
+  }
+  const bytes = await readFile(stagingPath);
+  if (`sha256:${sha256Hex(bytes)}` !== sha256) {
+    throw new Error('Workspace candidate archive digest disagrees with its staged bytes.');
+  }
+  return { bytes, path: stagingPath };
+}
+
+function parseSnapshotPair(
+  value: unknown
+): { readonly tree: string; readonly manifest: string } | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.tree === 'string' &&
+    /^[0-9a-f]{40}$/.test(record.tree) &&
+    typeof record.manifest === 'string' &&
+    /^[0-9a-f]{40}$/.test(record.manifest)
+  ) {
+    return { tree: record.tree, manifest: record.manifest };
+  }
+  return null;
+}
+
+function isVerifiedExactSandboxStop(
+  result: Readonly<Record<string, unknown>>,
+  expectedEpoch: string,
+  expectedSandboxId: string
+): boolean {
+  return (
+    result.state === 'deleted' &&
+    result.proofKind === 'exact' &&
+    result.originPhysicalEpoch === expectedEpoch &&
+    result.observingPhysicalEpoch === expectedEpoch &&
+    result.sandboxId === expectedSandboxId &&
+    result.incarnationId === expectedSandboxId
+  );
+}
 
 interface QueuedWorkerJob {
   readonly turn: AdmittedTurn;
@@ -137,6 +210,7 @@ interface ActiveWorkerRun {
   readonly secrets: readonly string[];
   interruptSent: boolean;
   interruptedByStop: boolean;
+  armInterruptDeadline?: (() => void) | undefined;
   readonly done: Promise<void>;
 }
 
@@ -611,6 +685,7 @@ export function createWorkerTurnRunner(deps: {
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   readonly broker: WorkerHarnessBroker;
   readonly automationStore?: AutomationStore | undefined;
+  readonly budgets?: WorkerTurnBudgets | undefined;
   readonly shutdown: AbortSignal;
 }): WorkerTurnRunner {
   const {
@@ -621,8 +696,13 @@ export function createWorkerTurnRunner(deps: {
     runtimeEffects,
     broker,
     automationStore,
+    budgets,
     shutdown,
   } = deps;
+  const startupBudgetMs = budgets?.startupMs ?? DEFAULT_STARTUP_BUDGET_MS;
+  const executionBudgetMs = budgets?.executionMs ?? EXECUTION_ATTEMPT_BUDGET_MS;
+  const interruptGraceMs = budgets?.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
+  const stopWaitMs = budgets?.stopWaitMs ?? STOP_DEADLINE_MS;
 
   const queue: QueuedWorkerJob[] = [];
   const activeRuns = new Map<string, ActiveWorkerRun>();
@@ -697,15 +777,20 @@ export function createWorkerTurnRunner(deps: {
             shutdown
           ).catch(() => {});
         }
+        let deleteResult: Record<string, unknown>;
         try {
-          await executeTurnSandboxObject(hosts.objectExchange, NANOHOST_SANDBOX_DELETE_OPERATION, {
-            identity: { backendSessionId, packageSnapshotId },
-            attemptId,
-            originPhysicalEpoch: sandbox.originPhysicalEpoch,
-            requestId: stopRequestId,
-            carriage: { sandboxId: sandbox.sandboxRuntimeId },
-            signal: shutdown,
-          });
+          deleteResult = await executeTurnSandboxObject(
+            hosts.objectExchange,
+            NANOHOST_SANDBOX_DELETE_OPERATION,
+            {
+              identity: { backendSessionId, packageSnapshotId },
+              attemptId,
+              originPhysicalEpoch: sandbox.originPhysicalEpoch,
+              requestId: stopRequestId,
+              carriage: { sandboxId: sandbox.sandboxRuntimeId },
+              signal: shutdown,
+            }
+          );
         } catch (error) {
           if (shutdown.aborted) return;
           logRedactedErrorCause('worker_lingering_sandbox_delete_retry', error, {
@@ -715,7 +800,15 @@ export function createWorkerTurnRunner(deps: {
           continue;
         }
         const postReadiness = hosts.readCurrentReadiness();
-        if (!postReadiness || postReadiness.physicalEpoch !== sandbox.originPhysicalEpoch) {
+        if (
+          !postReadiness ||
+          postReadiness.physicalEpoch !== sandbox.originPhysicalEpoch ||
+          !isVerifiedExactSandboxStop(
+            deleteResult,
+            sandbox.originPhysicalEpoch,
+            sandbox.sandboxRuntimeId
+          )
+        ) {
           await delay(500, shutdown);
           continue;
         }
@@ -726,6 +819,8 @@ export function createWorkerTurnRunner(deps: {
             sandboxRuntimeId: sandbox.sandboxRuntimeId,
             physicalEpoch: postReadiness.physicalEpoch,
             receiptStoreId: postReadiness.receiptStoreId,
+            workspaceCleanupVerified: true,
+            stopProof: { kind: 'exact-stop', stopRequestId },
           },
           shutdown
         );
@@ -844,20 +939,38 @@ export function createWorkerTurnRunner(deps: {
     const { attemptId, launchId, packageSnapshotId } = claim;
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
-    if (interruptRequested.has(turnId)) {
-      interruptRequested.delete(turnId);
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'interrupted_before_launch',
-        admissionStatus: 'cancelled',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'interrupted',
-        completedAt: new Date().toISOString(),
-        error: { code: 'turn_interrupted', message: 'Turn was interrupted before launch.' },
-        requestId: start.requestId,
-      });
+    async function closeIfTurnAlreadyEnded(): Promise<boolean> {
+      const current = await getTurnMetadata(history, turnId).catch(() => null);
+      if (current && isTurnTerminalStatus(current.status)) {
+        interruptRequested.delete(turnId);
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'cancelled_before_launch',
+          admissionStatus: 'cancelled',
+        }).catch(() => {});
+        return true;
+      }
+      if (interruptRequested.has(turnId)) {
+        interruptRequested.delete(turnId);
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'interrupted_before_launch',
+          admissionStatus: 'cancelled',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'cancelled',
+          completedAt: new Date().toISOString(),
+          error: { code: 'turn_interrupted', message: 'Turn was cancelled before launch.' },
+          requestId: start.requestId,
+        });
+        return true;
+      }
+      return false;
+    }
+
+    if (await closeIfTurnAlreadyEnded()) {
       return;
     }
 
@@ -891,7 +1004,9 @@ export function createWorkerTurnRunner(deps: {
     }
 
     // 1. Recheck live user & Workspace launch authority (and Automation occurrence proof) before claiming Host resources.
-    if (!(await verifyLiveLaunchAuthority())) {
+    const launchAuthorized = await verifyLiveLaunchAuthority();
+    if (shutdown.aborted) return;
+    if (!launchAuthorized) {
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -979,6 +1094,7 @@ export function createWorkerTurnRunner(deps: {
       },
       { signal: shutdown }
     ).catch(() => null);
+    if (shutdown.aborted) return;
     const imageDigest = pinnedDigest ?? imageEnv?.defaults?.imageDigest ?? null;
     if (!imageDigest || !imageEnv?.defaults) {
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -1002,8 +1118,15 @@ export function createWorkerTurnRunner(deps: {
     const slot = await waitForAvailableHostSlot();
     if (shutdown.aborted) return;
 
+    // 3a. Recheck durable Turn status right after obtaining a slot (never open Sandbox for cancelled Turn).
+    if (await closeIfTurnAlreadyEnded()) {
+      return;
+    }
+
     // 3b. Recheck live authority after waiting for the Host slot (member may have lost access while queued).
-    if (!(await verifyLiveLaunchAuthority())) {
+    const postSlotAuthorized = await verifyLiveLaunchAuthority();
+    if (shutdown.aborted) return;
+    if (!postSlotAuthorized) {
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -1339,9 +1462,11 @@ export function createWorkerTurnRunner(deps: {
       backendSessionState = 'none';
     }
 
-    let sandboxOpenedOnHost = false;
+    let sandboxCreateAdmitted = false;
     let participantJoined = false;
     let turnStartedOnWorker = false;
+    let workspaceCleanupVerified = false;
+    let timedOutByBudget = false;
     let finalOutcome: 'completed' | 'failed' | 'interrupted' = 'failed';
     let finalError: { readonly code: string; readonly message: string } | null = null;
     let finalItems: readonly Item[] = [];
@@ -1349,6 +1474,13 @@ export function createWorkerTurnRunner(deps: {
     const runDone = createDeferred<void>();
 
     try {
+      // Recheck durable Turn cancellation immediately before the first Host Sandbox effect.
+      if (await closeIfTurnAlreadyEnded()) {
+        workspaceCleanupVerified = true;
+        finalOutcome = 'interrupted';
+        return;
+      }
+
       // Register Harness BEFORE sandbox.create because the Host begins polling as soon as bridge.open runs.
       broker.registerHarness({
         harnessInstanceId,
@@ -1365,6 +1497,9 @@ export function createWorkerTurnRunner(deps: {
         storageRef: binding.storageRef,
         targets: binding.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
       };
+      // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
+      // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1).
+      sandboxCreateAdmitted = true;
       const createResult = await executeTurnSandboxObject(hosts.objectExchange, 'sandbox.create', {
         identity,
         attemptId,
@@ -1383,7 +1518,6 @@ export function createWorkerTurnRunner(deps: {
         },
         signal: shutdown,
       });
-      sandboxOpenedOnHost = true;
 
       const initializedTargets = binding.targets.map((t) => ({ ...t, initialized: true }));
       const expectedDigest = `sha256:${sha256CanonicalJson({
@@ -1479,7 +1613,42 @@ export function createWorkerTurnRunner(deps: {
         signal: shutdown,
       });
 
+      const workSlot = binding.currentWorkSlotRef ?? 'slot_default';
       const baselineCollectionId = allocateEntityId('col');
+      const baselineIdentity = {
+        workspaceId,
+        storageRef: binding.storageRef,
+        scopeDigest: binding.scopeDigest,
+        workSlot,
+        attachmentGeneration: binding.attachmentGeneration,
+        sandboxId: incarnationId,
+        collectionId: baselineCollectionId,
+        launchId,
+        threadId,
+        turnId,
+        packageSnapshotId,
+      };
+      const wsWriteTarget = await workspaceTarget(dataRoot, workspaceId, {
+        access: 'write',
+        signal: shutdown,
+      });
+      const isNewWorkSlot = !binding.contributors.some(
+        (contributor) =>
+          contributor.workSlotRef === workSlot &&
+          contributor.attachmentGeneration < binding.attachmentGeneration
+      );
+      if (isNewWorkSlot) {
+        await getCoreStorageClient(dataRoot).write(
+          wsWriteTarget,
+          filesSyncStorageOperations.ops.baselinePublish,
+          {
+            workspaceId,
+            caller: CORE_CALLER,
+            baseline: { action: 'initialize', identity: baselineIdentity },
+          },
+          { signal: shutdown }
+        );
+      }
       const baselineResult = await executeTurnTransferObject(
         hosts.objectExchange,
         'workspace.collect',
@@ -1496,18 +1665,33 @@ export function createWorkerTurnRunner(deps: {
             storageRef: binding.storageRef,
             scopeDigest: binding.scopeDigest,
             attachmentGeneration: binding.attachmentGeneration,
-            workSlot: binding.currentWorkSlotRef ?? 'slot_default',
+            workSlot,
             collectionId: baselineCollectionId,
           },
           signal: shutdown,
         }
       );
-      const baselineHead =
-        baselineResult.head && typeof baselineResult.head === 'object'
-          ? (baselineResult.head as Record<string, unknown>)
-          : null;
+      const baselineHead = parseSnapshotPair(baselineResult.head);
+      if (baselineResult.outcome === 'baseline' && baselineHead && isNewWorkSlot) {
+        await getCoreStorageClient(dataRoot).write(
+          wsWriteTarget,
+          filesSyncStorageOperations.ops.baselinePublish,
+          {
+            workspaceId,
+            caller: CORE_CALLER,
+            baseline: {
+              action: 'accept',
+              identity: baselineIdentity,
+              head: baselineHead,
+              expectedTree: baselineHead.tree,
+              acceptedCommit: null,
+            },
+          },
+          { signal: shutdown }
+        );
+      }
 
-      // 9. Register Worker session and wait for openkit-worker-v2 contract check!
+      // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by startup allowance)!
       const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef);
 
       activeRunRecord = {
@@ -1529,132 +1713,169 @@ export function createWorkerTurnRunner(deps: {
       };
       activeRuns.set(turnId, activeRunRecord);
 
-      await broker.waitForCompatiblePoll(sandboxBindingRef, shutdown);
+      const startupController = new AbortController();
+      const onShutdownStartup = () => startupController.abort();
+      shutdown.addEventListener('abort', onShutdownStartup, { once: true });
+      const startupTimer = setTimeout(() => {
+        timedOutByBudget = true;
+        startupController.abort();
+      }, startupBudgetMs);
+      try {
+        await broker.waitForCompatiblePoll(sandboxBindingRef, startupController.signal);
 
-      // 10. Open Harness session.
-      const sessionOpen = await broker.sendHarnessCommand(
-        sandboxBindingRef,
-        'session.open',
-        {
-          launchId,
-          packageSnapshotId,
-          maxActiveTurns: 1,
-          workspaceId,
-          threadId,
-        },
-        shutdown
-      );
-      if (sessionOpen.disposition !== 'succeeded') {
-        throw new OperationError(
-          'harness_session_open_failed',
-          'Worker Harness refused to open a session.',
-          409
-        );
-      }
-
-      // 11. Join SandboxParticipant (S4 + Claimed), mark Attempt accepted, start Turn in History.
-      await mutateExecutionSandboxLifecycleOffMain(
-        dataRoot,
-        {
-          kind: 'join-participant',
-          sandboxRuntimeId: incarnationId,
+        // 10. Open Harness session.
+        const sessionOpen = await broker.sendHarnessCommand(
           sandboxBindingRef,
-          workspaceId,
-          threadId,
-          turnId,
-          attemptId,
-          launchId,
-          agentId: agent.id,
-          principalId: contributorUserId,
-          adapterId: adapterKind,
-          adapterVersion: agent.runtime.version ?? '1.0.0',
-          runtimeFamily: agent.runtime.kind,
-          imageDigest,
-          storageRef: binding.storageRef,
-          attachmentGeneration: binding.attachmentGeneration,
-          workSlotRef: binding.currentWorkSlotRef ?? 'slot_default',
-          harnessInstanceId,
-          harnessHandleId,
-          participantId,
-        },
-        shutdown
-      );
-      participantJoined = true;
-
-      const deadline = new Date(Date.now() + EXECUTION_ATTEMPT_BUDGET_MS).toISOString();
-      await updateWorkerAttemptOffMain(
-        dataRoot,
-        {
-          kind: 'accept',
-          attemptId,
-          bindingRef: sandboxBindingRef,
-          operationId: `turn-start:${turnId}`,
-          deadline,
-        },
-        shutdown
-      );
-      await recordTurn(history, turnId, { start: true, requestId: start.requestId });
-      await bindWorkerCheckpointOffMain(dataRoot, {
-        workspaceId,
-        threadId,
-        turnId,
-        workerSessionId: launchId,
-        requestId: start.requestId,
-        timestamp: new Date().toISOString(),
-      }).catch(() => {});
-      if (backendSessionState === 'materialized') {
-        try {
-          await mutateWorkerBackendSessionOffMain(dataRoot, {
-            kind: 'handoff',
-            attemptId,
-          });
-          await mutateWorkerBackendSessionOffMain(dataRoot, {
-            kind: 'launching',
-            attemptId,
-          });
-          backendSessionState = 'launching';
-        } catch {
-          // Retain materialized state for cleanup/recovery inspection.
-        }
-      }
-
-      // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
-      const turnStartResult = await broker.sendHarnessCommand(
-        sandboxBindingRef,
-        'turn.start',
-        {
-          launchId,
-          packageSnapshotId,
-          requestId: start.requestId,
-          workspaceId,
-          threadId,
-          turnId,
-          workerControlToken: registration.token,
-          capabilityToken: registration.workerCapabilityToken,
-          inferenceToken: registration.workerInferenceToken,
-        },
-        shutdown
-      );
-      if (turnStartResult.disposition !== 'succeeded') {
-        throw new OperationError(
-          'harness_turn_start_failed',
-          'Worker Harness refused to start the Turn.',
-          409
+          'session.open',
+          {
+            launchId,
+            packageSnapshotId,
+            maxActiveTurns: 1,
+            workspaceId,
+            threadId,
+          },
+          startupController.signal
         );
-      }
-      turnStartedOnWorker = true;
+        if (sessionOpen.disposition !== 'succeeded') {
+          throw new OperationError(
+            'harness_session_open_failed',
+            'Worker Harness refused to open a session.',
+            409
+          );
+        }
 
-      // If turn.interrupt arrived right during launch, deliver turn.interrupt now.
+        // 11. Join SandboxParticipant (S4 + Claimed), mark Attempt accepted, start Turn in History.
+        await mutateExecutionSandboxLifecycleOffMain(
+          dataRoot,
+          {
+            kind: 'join-participant',
+            sandboxRuntimeId: incarnationId,
+            sandboxBindingRef,
+            workspaceId,
+            threadId,
+            turnId,
+            attemptId,
+            launchId,
+            agentId: agent.id,
+            principalId: contributorUserId,
+            adapterId: adapterKind,
+            adapterVersion: agent.runtime.version ?? '1.0.0',
+            runtimeFamily: agent.runtime.kind,
+            imageDigest,
+            storageRef: binding.storageRef,
+            attachmentGeneration: binding.attachmentGeneration,
+            workSlotRef: workSlot,
+            harnessInstanceId,
+            harnessHandleId,
+            participantId,
+          },
+          shutdown
+        );
+        participantJoined = true;
+
+        const deadline = new Date(Date.now() + executionBudgetMs).toISOString();
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'accept',
+            attemptId,
+            bindingRef: sandboxBindingRef,
+            operationId: `turn-start:${turnId}`,
+            deadline,
+          },
+          shutdown
+        );
+        await recordTurn(history, turnId, { start: true, requestId: start.requestId });
+        await bindWorkerCheckpointOffMain(dataRoot, {
+          workspaceId,
+          threadId,
+          turnId,
+          workerSessionId: launchId,
+          requestId: start.requestId,
+          timestamp: new Date().toISOString(),
+        }).catch(() => {});
+        if (backendSessionState === 'materialized') {
+          try {
+            await mutateWorkerBackendSessionOffMain(dataRoot, {
+              kind: 'handoff',
+              attemptId,
+            });
+            await mutateWorkerBackendSessionOffMain(dataRoot, {
+              kind: 'launching',
+              attemptId,
+            });
+            backendSessionState = 'launching';
+          } catch {
+            // Retain materialized state for cleanup/recovery inspection.
+          }
+        }
+
+        // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
+        const turnStartResult = await broker.sendHarnessCommand(
+          sandboxBindingRef,
+          'turn.start',
+          {
+            launchId,
+            packageSnapshotId,
+            requestId: start.requestId,
+            workspaceId,
+            threadId,
+            turnId,
+            workerControlToken: registration.token,
+            capabilityToken: registration.workerCapabilityToken,
+            inferenceToken: registration.workerInferenceToken,
+          },
+          startupController.signal
+        );
+        if (turnStartResult.disposition !== 'succeeded') {
+          throw new OperationError(
+            'harness_turn_start_failed',
+            'Worker Harness refused to start the Turn.',
+            409
+          );
+        }
+        turnStartedOnWorker = true;
+      } finally {
+        clearTimeout(startupTimer);
+        shutdown.removeEventListener('abort', onShutdownStartup);
+      }
+
+      // 13. Wait for Worker final-status bounded by execution budget (and interrupt grace after stop!).
+      const runWaitController = new AbortController();
+      const onShutdownRun = () => runWaitController.abort();
+      shutdown.addEventListener('abort', onShutdownRun, { once: true });
+      const runTimer = setTimeout(() => {
+        timedOutByBudget = true;
+        runWaitController.abort();
+      }, executionBudgetMs);
+      let interruptTimer: ReturnType<typeof setTimeout> | null = null;
+      const armInterruptDeadline = () => {
+        if (interruptTimer !== null) return;
+        interruptTimer = setTimeout(() => {
+          timedOutByBudget = true;
+          runWaitController.abort();
+        }, interruptGraceMs);
+      };
+      activeRunRecord.armInterruptDeadline = armInterruptDeadline;
+
+      // If turn.interrupt arrived right during launch, deliver turn.interrupt and arm its deadline now.
       if (interruptRequested.has(turnId) && !activeRunRecord.interruptSent) {
         activeRunRecord.interruptSent = true;
         activeRunRecord.interruptedByStop = true;
+        armInterruptDeadline();
         void broker
           .sendHarnessCommand(sandboxBindingRef, 'turn.interrupt', { turnId }, shutdown)
           .catch(() => {});
       }
 
-      // 13. Wait for Worker final-status (stays open across transient Host disconnects!).
-      const finalStatus = await broker.waitForFinalStatus(packageSnapshotId, shutdown);
+      let finalStatus: BrokerWorkerFinalStatus;
+      try {
+        finalStatus = await broker.waitForFinalStatus(packageSnapshotId, runWaitController.signal);
+      } finally {
+        clearTimeout(runTimer);
+        if (interruptTimer !== null) clearTimeout(interruptTimer);
+        shutdown.removeEventListener('abort', onShutdownRun);
+      }
       const liveEvents = broker.readLiveEventFingerprints(packageSnapshotId);
 
       // Immediately revoke all 3 live Worker tokens now that final-status was accepted!
@@ -1713,10 +1934,14 @@ export function createWorkerTurnRunner(deps: {
       });
       finalItems = transcript.items;
 
-      // Collect Workspace changes even if transcript had an error (so collection is always checked).
+      // Collect Workspace changes AND durably publish candidate archives to the Files owner (A2).
       let collectionFailure: { readonly code: string; readonly message: string } | null = null;
       try {
         const captureCollectionId = allocateEntityId('col');
+        const captureIdentity = {
+          ...baselineIdentity,
+          collectionId: captureCollectionId,
+        };
         const captureResult = await executeTurnTransferObject(
           hosts.objectExchange,
           'workspace.collect',
@@ -1733,7 +1958,7 @@ export function createWorkerTurnRunner(deps: {
               storageRef: binding.storageRef,
               scopeDigest: binding.scopeDigest,
               attachmentGeneration: binding.attachmentGeneration,
-              workSlot: binding.currentWorkSlotRef ?? 'slot_default',
+              workSlot,
               collectionId: captureCollectionId,
               ...(baselineHead ? { acceptedBase: baselineHead, previousHead: baselineHead } : {}),
             },
@@ -1741,16 +1966,79 @@ export function createWorkerTurnRunner(deps: {
           }
         );
         const outcome = captureResult.outcome;
-        if (outcome !== 'no_new_head' && outcome !== 'captured' && outcome !== 'candidate') {
+        if (outcome === 'candidate') {
+          // Verify staged candidate bytes before publishing; on any publication failure keep staged archive intact.
+          const staged = await readVerifiedStagedCandidate(captureResult);
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const capturePayload = {
+            ...durable,
+            outcome: 'candidate' as const,
+            unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
+          };
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: capturePayload,
+                idleAnchor: null,
+              },
+              candidateBytes: staged.bytes,
+            },
+            { signal: shutdown }
+          );
+          workspaceCleanupVerified = true;
+          await removePrivateTree(dirname(staged.path)).catch(() => {});
+        } else if (outcome === 'no_new_head' || outcome === 'empty') {
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const capturePayload =
+            outcome === 'empty'
+              ? {
+                  ...durable,
+                  outcome: 'empty' as const,
+                  unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
+                }
+              : {
+                  ...durable,
+                  outcome: 'no_new_head' as const,
+                  unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
+                };
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: capturePayload,
+                idleAnchor: null,
+              },
+              candidateBytes: null,
+            },
+            { signal: shutdown }
+          );
+          workspaceCleanupVerified = true;
+        } else {
           collectionFailure = {
             code: 'workspace_collection_failed',
-            message: 'Workspace file changes could not be collected from the Sandbox.',
+            message: `Workspace file changes could not be collected from the Sandbox (outcome: ${String(outcome ?? 'unknown')}).`,
           };
         }
       } catch (error) {
         collectionFailure = {
-          code: 'workspace_collection_failed',
-          message: errorMessageOf(error, 'Workspace file changes could not be collected.'),
+          code: 'workspace_publication_failed',
+          message: errorMessageOf(
+            error,
+            'Workspace file changes could not be published to the Workspace owner.'
+          ),
         };
       }
 
@@ -1803,7 +2091,29 @@ export function createWorkerTurnRunner(deps: {
         runDone.resolve();
         return;
       }
-      if (error instanceof WorkerReleaseIncompatibleError) {
+      if (timedOutByBudget) {
+        const wasInterrupted =
+          Boolean(activeRunRecord?.interruptedByStop) || interruptRequested.has(turnId);
+        finalOutcome = wasInterrupted ? 'interrupted' : 'failed';
+        finalError = {
+          code: 'worker_deadline_exceeded',
+          message:
+            'Worker Harness did not respond within its execution budget; outcome is unknown.',
+        };
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'closing',
+            attemptId,
+            disposition: 'unknown',
+            terminalCause: 'worker_deadline_exceeded',
+          },
+          shutdown
+        ).catch(() => {});
+        // After a deadline expiry with unknown Harness response, stop the Sandbox to reclaim the slot
+        // once the Host provides separate physical exact_stop proof.
+        workspaceCleanupVerified = true;
+      } else if (error instanceof WorkerReleaseIncompatibleError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
       } else if (error instanceof OperationError) {
@@ -1827,105 +2137,150 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 15. Stop Sandbox on Host (waits for exact_stop proof!) and atomically commit J2 + S12 + V2 + Attempt close.
+    // 15. Stop Sandbox on Host (ALWAYS requires exact_stop proof once sandbox.create was admitted!)
+    //     and atomically commit J2 + S12 + V2 + Attempt close ONLY with verified stop & cleanup proof.
+    if (!turnStartedOnWorker && !workspaceCleanupVerified) {
+      workspaceCleanupVerified = true;
+    }
     const stopRequestId = deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId);
-    try {
-      await mutateExecutionSandboxLifecycleOffMain(
-        dataRoot,
-        {
-          kind: 'begin-stop',
-          sandboxRuntimeId: incarnationId,
-          stopRequestId,
-          stopDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
-        },
-        shutdown
-      );
-      if (
-        backendSessionState === 'materializing' ||
-        backendSessionState === 'materialized' ||
-        backendSessionState === 'launching'
-      ) {
-        try {
-          await mutateWorkerBackendSessionOffMain(dataRoot, {
-            kind: 'transition',
-            attemptId,
-            fromState: backendSessionState,
-            toState: 'cleanup-pending',
-          });
-          backendSessionState = 'cleanup-pending';
-        } catch {
-          // Continue physical stop; incomplete backend state stays non-cleaned.
-        }
-      }
-      if (sandboxOpenedOnHost) {
-        await executeTurnSandboxObject(hosts.objectExchange, NANOHOST_SANDBOX_DELETE_OPERATION, {
-          identity,
-          attemptId,
-          originPhysicalEpoch: slot.physicalEpoch,
-          requestId: stopRequestId,
-          carriage: { sandboxId: incarnationId },
-          signal: shutdown,
-        });
-      }
-      const postReadiness = hosts.readCurrentReadiness();
-      const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
-      const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
-      await mutateExecutionSandboxLifecycleOffMain(
-        dataRoot,
-        {
-          kind: 'complete-stop',
-          sandboxRuntimeId: incarnationId,
-          physicalEpoch: stopEpoch,
-          receiptStoreId: stopStoreId,
-        },
-        shutdown
-      );
-      if (backendSessionState === 'cleanup-pending') {
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId,
-          fromState: 'cleanup-pending',
-          toState: 'physical-cleaned',
-        });
-        backendSessionState = 'physical-cleaned';
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId,
-          fromState: 'physical-cleaned',
-          toState: 'cleaned',
-        });
-        backendSessionState = 'cleaned';
-      }
+    if (turnStartedOnWorker && !workspaceCleanupVerified) {
+      // Publication failed after Worker ran: preserve Sandbox & staged material on disk, hold attempt closing.
       await updateWorkerAttemptOffMain(
         dataRoot,
         {
-          kind: 'close',
+          kind: 'closing',
           attemptId,
-          terminalCause: finalError?.code ?? finalOutcome,
+          terminalCause: finalError?.code ?? 'workspace_publication_failed',
         },
         shutdown
-      );
-    } catch (error) {
-      if (backendSessionState === 'cleanup-pending') {
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId,
-          fromState: 'cleanup-pending',
-          toState: 'cleanup-failed',
-        }).catch(() => {});
-      }
-      if (!shutdown.aborted) {
-        logRedactedErrorCause('worker_turn_cleanup_failed', error, {
-          workspaceId,
-          turnId,
-          attemptId,
-          sandboxRuntimeId: incarnationId,
-          participantJoined,
-          turnStartedOnWorker,
-        });
-      }
-    } finally {
+      ).catch(() => {});
       broker.unregisterHarness(sandboxBindingRef);
+    } else {
+      try {
+        await mutateExecutionSandboxLifecycleOffMain(
+          dataRoot,
+          {
+            kind: 'begin-stop',
+            sandboxRuntimeId: incarnationId,
+            stopRequestId,
+            stopDeadlineAt: new Date(Date.now() + stopWaitMs).toISOString(),
+          },
+          shutdown
+        );
+        if (
+          backendSessionState === 'materializing' ||
+          backendSessionState === 'materialized' ||
+          backendSessionState === 'launching'
+        ) {
+          try {
+            await mutateWorkerBackendSessionOffMain(dataRoot, {
+              kind: 'transition',
+              attemptId,
+              fromState: backendSessionState,
+              toState: 'cleanup-pending',
+            });
+            backendSessionState = 'cleanup-pending';
+          } catch {
+            // Continue physical stop; incomplete backend state stays non-cleaned.
+          }
+        }
+        if (sandboxCreateAdmitted) {
+          const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
+          const deleteResult = await executeTurnSandboxObject(
+            hosts.objectExchange,
+            NANOHOST_SANDBOX_DELETE_OPERATION,
+            {
+              identity,
+              attemptId,
+              originPhysicalEpoch: slot.physicalEpoch,
+              requestId: stopRequestId,
+              carriage: { sandboxId: incarnationId },
+              signal: stopSignal,
+            }
+          );
+          if (!isVerifiedExactSandboxStop(deleteResult, slot.physicalEpoch, incarnationId)) {
+            throw new OperationError(
+              'recovery_required',
+              'Host did not return exact same-Epoch stop proof for Sandbox deletion.',
+              409
+            );
+          }
+        }
+        const postReadiness = hosts.readCurrentReadiness();
+        const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
+        const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
+        await mutateExecutionSandboxLifecycleOffMain(
+          dataRoot,
+          {
+            kind: 'complete-stop',
+            sandboxRuntimeId: incarnationId,
+            physicalEpoch: stopEpoch,
+            receiptStoreId: stopStoreId,
+            workspaceCleanupVerified: true,
+            stopProof: sandboxCreateAdmitted
+              ? { kind: 'exact-stop', stopRequestId }
+              : { kind: 'never-admitted' },
+          },
+          shutdown
+        );
+        if (backendSessionState === 'cleanup-pending') {
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: 'cleanup-pending',
+            toState: 'physical-cleaned',
+          });
+          backendSessionState = 'physical-cleaned';
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: 'physical-cleaned',
+            toState: 'cleaned',
+          });
+          backendSessionState = 'cleaned';
+        }
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'close',
+            attemptId,
+            terminalCause: finalError?.code ?? finalOutcome,
+          },
+          shutdown
+        );
+      } catch (error) {
+        if (backendSessionState === 'cleanup-pending') {
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: 'cleanup-pending',
+            toState: 'cleanup-failed',
+          }).catch(() => {});
+        }
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'closing',
+            attemptId,
+            disposition: 'unknown',
+            terminalCause: finalError?.code ?? 'sandbox_stop_unconfirmed',
+          },
+          shutdown
+        ).catch(() => {});
+        if (!shutdown.aborted) {
+          logRedactedErrorCause('worker_turn_cleanup_failed', error, {
+            workspaceId,
+            turnId,
+            attemptId,
+            sandboxRuntimeId: incarnationId,
+            participantJoined,
+            turnStartedOnWorker,
+            sandboxCreateAdmitted,
+          });
+        }
+      } finally {
+        broker.unregisterHarness(sandboxBindingRef);
+      }
     }
 
     // 16. Publish final Turn ending in History (after Sandbox/Volume release when clean).
@@ -2010,7 +2365,23 @@ export function createWorkerTurnRunner(deps: {
         shutdown
       );
       if (claim.status === 'already-owned') {
-        // Exact repeat / lost reply for a Turn already claimed: never launch a second Worker!
+        // Exact repeat / lost reply for a Turn already claimed: if still queued (open + not_accepted)
+        // and not yet tracked in memory, resume the exact same claim once; never launch a second Worker.
+        if (
+          claim.phase === 'open' &&
+          claim.disposition === 'not_accepted' &&
+          !activeRuns.has(turn.turnId) &&
+          !queue.some((item) => item.turn.turnId === turn.turnId)
+        ) {
+          queue.push({
+            turn,
+            start,
+            inputText: input.text,
+            claim,
+            storedTurn,
+          });
+          notifyPump();
+        }
         return;
       }
       queue.push({
@@ -2052,9 +2423,10 @@ export function createWorkerTurnRunner(deps: {
       const active = activeRuns.get(turn.turnId);
       if (active) {
         active.interruptedByStop = true;
+        active.armInterruptDeadline?.();
         if (!active.interruptSent) {
           active.interruptSent = true;
-          // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status.
+          // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
           void broker
             .sendHarnessCommand(
               active.sandboxBindingRef,
@@ -2067,7 +2439,19 @@ export function createWorkerTurnRunner(deps: {
         return;
       }
 
-      // Case 3: Unknown to this process — if still open in History, seal as interrupted.
+      // Case 3: Not tracked in memory — close any open queued scheduler admission/attempt immediately
+      // and seal if still open in History (A6).
+      await updateWorkerAttemptOffMain(
+        dataRoot,
+        {
+          kind: 'close-cancelled-queued',
+          workspaceId: turn.workspaceId,
+          threadId: turn.threadId,
+          turnId: turn.turnId,
+          terminalCause: 'cancelled_before_launch',
+        },
+        shutdown
+      ).catch(() => {});
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
       const meta = await getTurnMetadata(history, turn.turnId).catch(() => null);
       if (meta && !isTurnTerminalStatus(meta.status)) {
@@ -2261,23 +2645,31 @@ export function createWorkerTurnRunner(deps: {
     },
 
     async recover() {
-      const [openAttempts, openSandboxes] = await Promise.all([
-        listOpenWorkerAttemptsOffMain(dataRoot, shutdown).catch(() => []),
-        listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(() => []),
+      // Never swallow storage inventory failures as empty (A4).
+      const [openAttempts, openSandboxes, targets] = await Promise.all([
+        listOpenWorkerAttemptsOffMain(dataRoot, shutdown),
+        listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
+        activeWorkspaceTargets(dataRoot),
       ]);
-      const attemptByTurnId = new Map(openAttempts.map((a) => [a.turnId, a]));
+      // Preserve ordered effective-attempt selection per Turn (latest open non-busy attempt, B2).
+      const attemptByTurnId = new Map<string, (typeof openAttempts)[number]>();
+      for (const openAttempt of openAttempts) {
+        if (
+          openAttempt.phase === 'closed' &&
+          openAttempt.disposition === 'not_accepted' &&
+          openAttempt.terminalCause === 'busy'
+        ) {
+          continue;
+        }
+        attemptByTurnId.set(openAttempt.turnId, openAttempt);
+      }
       const sandboxTurnIds = new Set(
         openSandboxes.map((s) => s.turnId).filter((id): id is string => id !== null)
       );
 
-      const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);
       for (const target of targets) {
         const workspaceId = target.dbKey.slice('workspace:'.length);
-        const unfinished = await listUnfinishedWorkerTurnsOffMain(
-          dataRoot,
-          workspaceId,
-          shutdown
-        ).catch(() => []);
+        const unfinished = await listUnfinishedWorkerTurnsOffMain(dataRoot, workspaceId, shutdown);
         for (const row of unfinished) {
           const attempt = attemptByTurnId.get(row.turnId);
           const launched =
@@ -2285,20 +2677,21 @@ export function createWorkerTurnRunner(deps: {
             attempt?.disposition === 'accepted' ||
             sandboxTurnIds.has(row.turnId);
           if (launched) {
-            // Core restarted while a Worker was running: outcome is unknown, never relaunch!
+            // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
             if (attempt && attempt.phase === 'open') {
               await updateWorkerAttemptOffMain(
                 dataRoot,
                 {
                   kind: 'closing',
                   attemptId: attempt.attemptId,
+                  disposition: 'unknown',
                   terminalCause: 'core_restarted_during_execution',
                 },
                 shutdown
               ).catch(() => {});
             }
             await safeEndTurn(row.workspaceId, row.turnId, {
-              outcome: 'failed',
+              outcome: 'interrupted',
               completedAt: new Date().toISOString(),
               error: {
                 code: 'worker_outcome_unknown',
@@ -2306,12 +2699,12 @@ export function createWorkerTurnRunner(deps: {
               },
             });
           } else {
-            // Crash fell before any Worker or Sandbox existed: resume queued Turn once.
+            // Crash fell before any Worker or Sandbox existed: resume ONLY with verified durable scheduler ownership (A4).
             try {
               if (row.triggerActor.kind === 'automation') {
                 const reservation = await findSchedulerAdmissionForStartOffMain(dataRoot, {
                   turnId: row.turnId,
-                }).catch(() => null);
+                });
                 if (reservation && automationStore) {
                   await beginAutomationTurn({
                     workspaceId: row.workspaceId,
@@ -2327,6 +2720,13 @@ export function createWorkerTurnRunner(deps: {
                   409
                 );
               }
+              if (!attempt || !attempt.requestId || !attempt.launchId || !attempt.inputRef) {
+                throw new OperationError(
+                  'recovery_required',
+                  'Queued Worker Turn has no durable scheduler admission after restart; submit a new request.',
+                  409
+                );
+              }
               const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
               const storedTurn = await getTurn(history, row.turnId);
               const input = await readWorkerInput(history, storedTurn);
@@ -2337,45 +2737,21 @@ export function createWorkerTurnRunner(deps: {
                   409
                 );
               }
-              const parsedCredential = attempt?.credentialRefJson
+              const parsedCredential = attempt.credentialRefJson
                 ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
                 : null;
-              const parsedStorageChoice = attempt?.workerStorageChoiceJson
+              const parsedStorageChoice = attempt.workerStorageChoiceJson
                 ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
                 : null;
-              const requestId = attempt?.requestId ?? randomUUID();
-              const claim: WorkerTurnClaimResult =
-                attempt && attempt.launchId && attempt.inputRef
-                  ? {
-                      status: 'claimed',
-                      queueEntryId: attempt.queueEntryId,
-                      attemptId: attempt.attemptId,
-                      launchId: attempt.launchId,
-                      packageSnapshotId: attempt.inputRef,
-                      phase: attempt.phase,
-                      disposition: attempt.disposition,
-                    }
-                  : await claimWorkerTurnOffMain(
-                      dataRoot,
-                      {
-                        backendId: 'openshell',
-                        requestId,
-                        workspaceId: row.workspaceId,
-                        threadId: row.threadId,
-                        turnId: row.turnId,
-                        inputId: input.itemId,
-                        inputDigest: sha256HexText(input.text),
-                        triggerActor: storedTurn.triggerActor,
-                        requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
-                        profileRef: storedTurn.agentProfileId ?? null,
-                        modelId: attempt?.modelId ?? null,
-                        reasoningEffort: storedTurn.reasoningEffort ?? null,
-                        workerStorageChoice: parsedStorageChoice,
-                        credentialRef: parsedCredential,
-                        serverAdminTokenId: attempt?.serverAdminTokenId ?? null,
-                      },
-                      shutdown
-                    );
+              const claim: WorkerTurnClaimResult = {
+                status: 'claimed',
+                queueEntryId: attempt.queueEntryId,
+                attemptId: attempt.attemptId,
+                launchId: attempt.launchId,
+                packageSnapshotId: attempt.inputRef,
+                phase: attempt.phase,
+                disposition: attempt.disposition,
+              };
               queue.push({
                 turn: {
                   workspaceId: row.workspaceId,
@@ -2383,11 +2759,11 @@ export function createWorkerTurnRunner(deps: {
                   turnId: row.turnId,
                 },
                 start: {
-                  requestId,
-                  modelId: attempt?.modelId ?? null,
+                  requestId: attempt.requestId,
+                  modelId: attempt.modelId,
                   storageChoice: parsedStorageChoice,
                   credential: parsedCredential,
-                  serverAdminTokenId: attempt?.serverAdminTokenId ?? null,
+                  serverAdminTokenId: attempt.serverAdminTokenId,
                 },
                 inputText: input.text,
                 claim,

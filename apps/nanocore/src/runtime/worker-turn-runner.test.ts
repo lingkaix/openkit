@@ -6,7 +6,9 @@ import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import {
   claimWorkerTurnOffMain,
   listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
 } from '../storage/execution-turn-storage-ops.js';
+import { coreDbPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type Core,
@@ -443,7 +445,27 @@ describe('WorkerTurnRunner end-to-end execution', () => {
 
     const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
     const afterRestart = await readTask(restarted, crashed, owner);
-    expect(afterRestart.status).toBe('failed');
+    expect(afterRestart.status).toBe('interrupted');
+    expect(afterRestart.error).toMatchObject({ code: 'worker_outcome_unknown' });
+    // Unknown-outcome crash is NOT eligible for clean checkpoint retry (A3).
+    const crashedList = ok(await restarted.call('recovery.worker-list', {}, owner.session)) as {
+      readonly items: readonly unknown[];
+    };
+    expect(crashedList.items).toEqual([]);
+    const crashedRetryReq = randomUUID();
+    const crashedRetry = await restarted.call(
+      'recovery.checkpoint-retry',
+      {
+        workspaceId,
+        threadId: crashed.threadId,
+        turnId: crashed.turnId,
+        requestId: crashedRetryReq,
+      },
+      owner.session,
+      crashedRetryReq
+    );
+    expect(crashedRetry.status).toBe(409);
+    expect(crashedRetry.body).toMatchObject({ code: 'recovery_required' });
 
     // Reconnect the same Host: lingering Sandbox must be cleaned up and no second Worker launched.
     await host.connect();
@@ -517,5 +539,91 @@ describe('WorkerTurnRunner end-to-end execution', () => {
 
     await host.disconnect();
     await core.stop();
+  });
+
+  it('cancels a queued Turn without opening an extra Sandbox or Harness session (review2-n2-a37c4e5dc A6)', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+
+    const first = await startWorkerTask(core, workspaceId, owner, 'Task one.');
+    const cancelled = await startWorkerTask(core, workspaceId, owner, 'Task two cancelled.');
+
+    ok(
+      await core.call(
+        'turn.interrupt',
+        { workspaceId, threadId: cancelled.threadId, turnId: cancelled.turnId },
+        owner.session
+      )
+    );
+    const cancelledRead = await readTask(core, cancelled, owner);
+    expect(cancelledRead.status).toBe('cancelled');
+
+    const third = await startWorkerTask(core, workspaceId, owner, 'Task three.');
+
+    await host.connect();
+    expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, third, owner)).status).toBe('completed');
+
+    const sessionOpens = host.commands.filter((c) => c.operation === 'session.open');
+    expect(sessionOpens).toHaveLength(2);
+    expect(host.turns).toHaveLength(2);
+    expect(host.turns.map((t) => t.input)).toEqual(['Task one.', 'Task three.']);
+    await eventually(
+      'all execution attempts closed after queued cancel',
+      async () => {
+        const open = await listOpenWorkerAttemptsOffMain(core.dataRoot);
+        return open.length === 0 ? true : undefined;
+      },
+      host
+    );
+
+    await host.disconnect();
+    await core.stop();
+  });
+
+  it('refuses uncertainty on boot for a queued Turn with no durable scheduler admission (review2-n2-a37c4e5dc A4)', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await host.disconnect();
+
+    const unowned = await startWorkerTask(core, workspaceId, owner, 'Missing core admission.');
+    const dataRoot = core.dataRoot;
+    await core.stop();
+    await shutdownAllCoreStorageClients();
+
+    // Simulate crash right after Workspace Turn commit before Core scheduler admission committed.
+    const coreDb = new Database(coreDbPath(dataRoot));
+    try {
+      coreDb
+        .prepare('DELETE FROM scheduler_execution_attempts WHERE turn_id = ?')
+        .run(unowned.turnId);
+      coreDb
+        .prepare('DELETE FROM scheduler_admission_entries WHERE turn_id = ?')
+        .run(unowned.turnId);
+    } finally {
+      coreDb.close();
+    }
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    const ended = await readTask(restarted, unowned, owner);
+    expect(ended.status).toBe('failed');
+    expect(ended.error).toMatchObject({ code: 'core_restarted_before_launch' });
+
+    await host.connect();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(host.turns).toHaveLength(0);
+
+    await host.disconnect();
+    await restarted.stop();
+    await shutdownAllCoreStorageClients();
+    const verifyCore = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      const fabricated = verifyCore
+        .prepare('SELECT COUNT(*) AS count FROM scheduler_admission_entries WHERE turn_id = ?')
+        .get(unowned.turnId) as { count: number };
+      expect(fabricated.count).toBe(0);
+    } finally {
+      verifyCore.close();
+    }
   });
 });
