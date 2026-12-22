@@ -1,27 +1,34 @@
+import { sha256Hex } from '@openkit/protocol/digest';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   decidedGateEffect,
+  type OutcomeForAgent,
+  outcomeForAgent,
   outcomeItems,
-  outcomeText,
   type ShownOutcome,
   unshownParts,
 } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import { putItems } from './history-items.js';
-import { readTurnRow, type TurnRow } from './history-records.js';
+import {
+  historyIntegrityError,
+  readItemEntry,
+  readTurnRow,
+  type TurnRow,
+} from './history-records.js';
 import { isEndedTurn, itemEffects } from './history-turns.js';
 
 /*
  * How a Worker gets the outcome of what it asked (`A-PRT-65`, `A-PRT-67`).
  *
  * The admission of a Turn of the same Agent freezes the ready outcomes of its Thread: they are input of
- * that Turn and of no other one. What the Turn did decides what became of them, so nothing else has
- * to report it. Only a Turn that completed has processed its input. A Turn that never started did not
- * send it, and the outcomes are free again. After anything else nobody knows, and Core does not send
- * them a second time.
+ * that Turn and of no other one. They count as delivered when the Worker reports the digest of the
+ * exact input that it processes. A Turn that never started did not send its input, and the outcomes
+ * are free again. After anything else nobody knows, also when the Turn completed, and Core does not
+ * send them a second time.
  */
 
 /** How many outcomes one Turn carries. The rest wait for the next one. */
@@ -46,19 +53,27 @@ export const outcomeTrigger = (approvals: number, questions: number) => ({
   summary: `Outcomes of requests: ${approvals} approvals, ${questions} questions.`,
 });
 
-/** The outcomes that a Turn of this Agent takes as input now, the oldest first. */
+/**
+ * The outcomes that a Turn of this Agent takes as input now, the oldest first.
+ *
+ * @param userId A Turn that Core starts by itself works for one person, and takes only what the Agent
+ * asked on behalf of that person. A Turn that somebody asked for takes them all.
+ */
 export function readyForWorker(
   tx: StorageReadTx,
   threadId: string,
-  agentId: string
+  agentId: string,
+  userId: string | null
 ): ShownOutcome[] {
   return tx
     .all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-       WHERE thread_id = ? AND agent_id = ? AND ${READY_FOR_WORKER}
+       WHERE thread_id = ? AND agent_id = ? AND responsible_user_id = coalesce(?, responsible_user_id)
+         AND ${READY_FOR_WORKER}
        ORDER BY coalesce(decided_at, ended_at), request_id LIMIT ${OUTCOMES_PER_TURN}`,
       threadId,
-      agentId
+      agentId,
+      userId
     )
     .map((gate) => ({ gate, ...unshownParts(tx, gate), unusedBecause: null }));
 }
@@ -128,10 +143,6 @@ export function settleDelivery(
   { gate, turn }: { readonly gate: StoredGateRow; readonly turn: TurnRow },
   threadIsActive: boolean
 ): boolean {
-  if (turn.state === 'Completed') {
-    recordDelivery(writer, gate, { delivery: 'delivered' });
-    return false;
-  }
   // Execution records the start of a Turn before it sends anything to the Worker.
   if (turn.turn.startedAt !== null) {
     recordDelivery(writer, gate, { delivery: 'delivery-unknown' });
@@ -170,23 +181,45 @@ export function recordDelivery(
 export interface DeliveredOutcomes {
   /** The Item of the first request. */
   readonly requestItemId: string;
-  /** What the Worker is told. It is the same at every read. */
-  readonly text: string;
+  readonly outcomes: readonly OutcomeForAgent[];
 }
 
-export function outcomesInTurn(tx: StorageReadTx, turnId: string): DeliveredOutcomes | null {
-  const gates = tx.all<StoredGateRow>(
+export function outcomesInTurn(
+  { tx, owner }: Pick<HistoryReader, 'tx' | 'owner'>,
+  turnId: string
+): DeliveredOutcomes | null {
+  const gates = deliveredBy(tx, turnId);
+  const [first] = gates;
+  const promptOf = ({ kind, request_item_id }: StoredGateRow): string | null => {
+    if (kind !== 'user-input') return null;
+    const entry = readItemEntry(tx, owner, request_item_id)?.entry;
+    if (!entry || !('value' in entry) || entry.value.type !== 'user-input-request')
+      throw historyIntegrityError('request-item');
+    return entry.value.prompt;
+  };
+  return first
+    ? {
+        requestItemId: first.request_item_id,
+        outcomes: gates.map((gate) => outcomeForAgent(gate, promptOf(gate))),
+      }
+    : null;
+}
+
+const deliveredBy = (tx: StorageReadTx, turnId: string) =>
+  tx.all<StoredGateRow>(
     `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE delivery_turn_id = ?
      ORDER BY coalesce(decided_at, ended_at), request_id`,
     turnId
   );
-  const [first] = gates;
-  return first
-    ? {
-        requestItemId: first.request_item_id,
-        text: ['Results of your earlier requests in this Thread:', ...gates.map(outcomeText)].join(
-          '\n\n'
-        ),
-      }
-    : null;
-}
+
+/** Whether outcomes of earlier requests are input of a Turn. */
+export const carriesOutcomes = (tx: StorageReadTx, turnId: string): boolean =>
+  deliveredBy(tx, turnId).length > 0;
+
+/** The outcomes of a Turn that its Worker has not confirmed yet. */
+export const unconfirmed = (tx: StorageReadTx, turnId: string): StoredGateRow[] =>
+  deliveredBy(tx, turnId).filter(({ delivery }) => delivery !== 'delivered');
+
+/** Names the exact outcomes of a Turn, in their order. */
+export const outcomesDigest = (outcomes: readonly OutcomeForAgent[]): string =>
+  sha256Hex(JSON.stringify(outcomes));

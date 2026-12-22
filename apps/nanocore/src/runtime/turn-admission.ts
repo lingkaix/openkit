@@ -205,8 +205,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   }
 
   /**
-   * Hands a stored Turn to Execution. The Turn is accepted already, so a failure here does not take
-   * the answer away: the Turn stays queued, where a person sees it and can stop it.
+   * Hands a stored Turn to Execution. Without that claim no Worker runs, so a failure here fails the
+   * command. The Turn stays queued: a repeat of the command hands it over, and a person can stop it.
    */
   async function begin(
     turn: AdmittedTurn,
@@ -217,14 +217,17 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       workerStorageChoice,
     }: { readonly requestId: string } & Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'>
   ): Promise<void> {
-    await requireExecution()
-      .begin(turn, {
+    try {
+      await requireExecution().begin(turn, {
         requestId,
         modelId: modelId ?? null,
         storageChoice: workerStorageChoice ?? null,
         ...credentialOf(actor),
-      })
-      .catch((error: unknown) => logRedactedErrorCause('turn_not_handed_over', error));
+      });
+    } catch (error) {
+      logRedactedErrorCause('turn_not_handed_over', error);
+      throw error;
+    }
   }
 
   return {

@@ -1,22 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createGate, type GateRecord, getGate, respondGate } from './gate.js';
+import { answerGate, createGate, type GateRecord, getGate, respondGate } from './gate.js';
 import { deliverOutcomes, onThreadSettled, waitingWorker } from './gate-delivery.js';
 import { changeThread, openThread } from './thread-commands.js';
 import {
   admitOutcomeTurn,
   admitStartedTurn,
   readWorkerInput,
+  recordInputConsumed,
   recordTurnInterruption,
+  submittedInput,
 } from './turn-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
 import { endTurn, recordTurn } from './work-history-writes.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
+const OTHER_USER = 'usr_00000000-0000-7000-8000-000000000002';
+const LEASE = 'attempt-1';
 const ACTOR = { kind: 'user' as const, id: USER };
 const AGENT = 'agent-pi';
 const actorAuthority = {
@@ -32,7 +37,7 @@ let held: boolean[];
 let stopListening: () => void;
 
 beforeEach(async () => {
-  fixture = createStorageFixture([USER]);
+  fixture = createStorageFixture([USER, OTHER_USER]);
   const thread = { userId: USER, visibility: 'workspace' as const, name: 'Plan' };
   const sender = { actor: ACTOR, authentication: null };
   threadId = (await openThread(person(), { ...sender, ...thread, requestId: randomUUID() })).id;
@@ -45,16 +50,25 @@ afterEach(async () => {
 });
 
 const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
-const person = () =>
+const person = (userId = USER) =>
   workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
     kind: 'user',
-    userId: USER,
+    userId,
     isDeploymentAdministrator: false,
   });
 const target = () => workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' });
 const waiting = () => waitingWorker(fixture.dataRoot, fixture.workspaceId, threadId);
 const inputOf = async (turnId: string) =>
   readWorkerInput(core(), await getTurn(core(), turnId)).then((input) => input?.text);
+/** A real Worker reports the exact input that it processes, with the mark of its lease. */
+async function processInput(turnId: string, change: { lease?: string; text?: string } = {}) {
+  const turn = await getTurn(core(), turnId);
+  const text = change.text ?? submittedInput((await readWorkerInput(core(), turn))!, LEASE);
+  await recordInputConsumed(core(), turn, LEASE, {
+    submissionId: sha256Hex(change.lease ?? LEASE),
+    inputDigest: sha256Hex(text),
+  });
+}
 const deliveryOf = async ({ requestId }: GateRecord) => {
   const reader = { actorId: USER, actorAuthority };
   return (await getGate(fixture.dataRoot, await target(), requestId, reader))?.delivery;
@@ -68,9 +82,9 @@ const facts = (agentId: string) => ({
 });
 
 /** A person writes to an Agent. */
-async function write(text: string, agentId = AGENT): Promise<string> {
-  const { turn } = await admitStartedTurn(person(), 'turn.start', {
-    actor: ACTOR,
+async function write(text: string, agentId = AGENT, userId = USER): Promise<string> {
+  const { turn } = await admitStartedTurn(person(userId), 'turn.start', {
+    actor: { kind: 'user', id: userId },
     authentication: null,
     requestId: randomUUID(),
     threadId,
@@ -96,43 +110,77 @@ const end = (turnId: string, outcome: 'completed' | 'failed') =>
 
 /** A Worker asked, ended its Turn, and the person decided. */
 async function decidedRequest(title: string): Promise<GateRecord> {
-  const raisingTurnId = await write(`Work on ${title}`);
+  return deny(await ask(title));
+}
+
+const revisionOf = (turnId: string) =>
+  (
+    fixture.workspace.prepare('SELECT revision FROM control_turns WHERE id = ?').get(turnId) as {
+      revision: number;
+    }
+  ).revision;
+
+/** A Worker asks on behalf of a person, and its Turn ends. */
+async function ask(
+  title: string,
+  userId = USER,
+  question?: { readonly prompt: string; readonly questions: readonly unknown[] },
+  requesterKind: 'worker' | 'person' = 'worker'
+): Promise<GateRecord> {
+  const raisingTurnId = await write(`Work on ${title}`, AGENT, userId);
   await start(raisingTurnId);
-  const revision = () =>
-    (
-      fixture.workspace
-        .prepare('SELECT revision FROM control_turns WHERE id = ?')
-        .get(raisingTurnId) as { revision: number }
-    ).revision;
   const gate = await createGate(fixture.dataRoot, await target(), {
     requestId: allocateEntityId('ar'),
     workspaceId: fixture.workspaceId,
     threadId,
     raisingTurnId,
     requestItemId: allocateEntityId('it'),
-    kind: 'approval',
-    requesterKind: 'worker',
-    agentId: AGENT,
-    responsibleUserId: USER,
+    requesterKind,
+    ...(requesterKind === 'worker' ? { agentId: AGENT } : {}),
+    responsibleUserId: userId,
     expectedGeneration: 1,
-    expectedTurnRevision: revision(),
-    policyVersionId: 'pol_v1',
-    approval: { kind: 'permission', title, description: title },
+    expectedTurnRevision: revisionOf(raisingTurnId),
+    ...(question
+      ? { kind: 'user-input', ...question }
+      : {
+          kind: 'approval',
+          policyVersionId: 'pol_v1',
+          approval: { kind: 'permission', title, description: title },
+        }),
     blocking: false,
   });
   await end(raisingTurnId, 'completed');
-  await respondGate(fixture.dataRoot, await target(), {
-    approvalRequestId: gate.requestId,
+  return gate;
+}
+
+async function answer(gate: GateRecord, answers: Record<string, readonly [string]>) {
+  await answerGate(fixture.dataRoot, await target(), {
+    userInputRequestId: gate.requestId,
     workspaceId: fixture.workspaceId,
     threadId,
-    turnId: raisingTurnId,
-    decision: 'denied',
+    answers,
     actorId: USER,
     actorAuthority,
     requestId: randomUUID(),
     expectedUpdatedAt: gate.updatedAt,
     expectedGeneration: 1,
-    expectedTurnRevision: revision(),
+    expectedTurnRevision: revisionOf(gate.raisingTurnId),
+  });
+}
+
+async function deny(gate: GateRecord): Promise<GateRecord> {
+  await respondGate(fixture.dataRoot, await target(), {
+    approvalRequestId: gate.requestId,
+    workspaceId: fixture.workspaceId,
+    threadId,
+    turnId: gate.raisingTurnId,
+    decision: 'denied',
+    actorId: gate.responsibleUserId,
+    actorAuthority,
+    requestId: randomUUID(),
+    expectedUpdatedAt: gate.updatedAt,
+    expectedGeneration: 1,
+    expectedTurnRevision: revisionOf(gate.raisingTurnId),
   });
   held = [];
   return gate;
@@ -149,13 +197,21 @@ it('A-PRT-65, A-PRT-68: the next Turn of the same Agent takes an outcome as inpu
   const next = await write('Go on');
   const input = await inputOf(next);
   expect(input).toMatch(/^Go on\n\n/);
-  expect(input).toContain(`Request ${gate.requestId} (Publish?):\nIt was denied.`);
+  expect(JSON.parse(input!.slice(input!.indexOf('\n[') + 1))).toEqual([
+    {
+      requestId: gate.requestId,
+      request: { kind: 'approval', title: 'Publish?', description: 'Publish?' },
+      outcome: 'denied',
+    },
+  ]);
   expect((await getTurn(core(), next)).items.map(({ type }) => type)).toEqual([
     'user-message',
     'approval-decision',
   ]);
   expect(await deliveryOf(gate)).toBe('frozen');
   await start(next);
+  await processInput(next);
+  expect(await deliveryOf(gate)).toBe('delivered');
   await end(next, 'completed');
   expect(await deliveryOf(gate)).toBe('delivered');
   expect(await waiting()).toBeNull();
@@ -178,15 +234,80 @@ it('A-PRT-66: Core starts one Turn for an outcome, and none for nothing', async 
   expect(await startForOutcomes()).toBeNull();
 });
 
-it('A-PRT-67: an outcome is not sent again when nobody knows whether the Worker got it', async () => {
+it('A-PRT-67: only the report about the exact input of the Turn confirms its outcomes', async () => {
   const gate = await decidedRequest('Publish?');
-  const turnId = await startForOutcomes();
-  await start(turnId!);
-  await end(turnId!, 'failed');
-  expect(await deliveryOf(gate)).toBe('delivery-unknown');
-  expect(await waiting()).toBeNull();
-  expect(await inputOf(await write('Go on'))).toBe('Go on');
+  const turnId = (await startForOutcomes())!;
+  await start(turnId);
+  for (const wrong of [{ lease: 'attempt-2' }, { text: 'Another input' }])
+    await expect(processInput(turnId, wrong)).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(await deliveryOf(gate)).toBe('frozen');
+  await processInput(turnId);
+  // The Worker repeats a report whose answer it did not get, also when its Turn has ended.
+  await end(turnId, 'failed');
+  await processInput(turnId);
+  expect(await deliveryOf(gate)).toBe('delivered');
 });
+
+it('A-PRT-67: the late report of a Worker settles an unknown delivery', async () => {
+  const gate = await decidedRequest('Publish?');
+  const turnId = (await startForOutcomes())!;
+  await start(turnId);
+  await end(turnId, 'failed');
+  expect(await deliveryOf(gate)).toBe('delivery-unknown');
+  await processInput(turnId);
+  expect(await deliveryOf(gate)).toBe('delivered');
+});
+
+it('A-PRT-65: an Agent sees what it asked with each answer', async () => {
+  const options = ['Here', 'There'].map((label) => ({ label, description: label }));
+  const questions = [
+    { id: 'where', header: 'Place', question: 'Where?', options, isOther: false, isSecret: false },
+  ];
+  const first = await ask('one', USER, { prompt: 'The report', questions });
+  const second = await ask('two', USER, { prompt: 'The backup', questions });
+  await answer(first, { where: ['Here'] });
+  await answer(second, { where: ['There'] });
+  const input = await inputOf((await startForOutcomes())!);
+  expect(JSON.parse(input!.slice(input!.indexOf('\n[') + 1))).toEqual(
+    [[first, 'The report', 'Here'] as const, [second, 'The backup', 'There'] as const].map(
+      ([gate, prompt, choice]) => ({
+        requestId: gate.requestId,
+        request: { kind: 'question', prompt, questions },
+        outcome: 'answered',
+        answers: { where: [choice] },
+      })
+    )
+  );
+});
+
+it('A-PRT-66: a Turn that Core starts takes the outcomes of one person only', async () => {
+  const mine = await ask('Mine?');
+  const theirs = await ask('Theirs?', OTHER_USER);
+  await deny(mine);
+  await deny(theirs);
+  const turnId = (await startForOutcomes())!;
+  const input = await inputOf(turnId);
+  expect(input).toContain(mine.requestId);
+  expect(input).not.toContain(theirs.requestId);
+  await start(turnId);
+  await end(turnId, 'completed');
+  expect(await waiting()).toMatchObject({ userId: OTHER_USER });
+  // A message of a person takes what is left in the Thread.
+  expect(await inputOf(await write('Go on'))).toContain(theirs.requestId);
+});
+
+it.each(['completed', 'failed'] as const)(
+  'A-PRT-67: an outcome is not sent again when its Turn %s without a report',
+  async (ending) => {
+    const gate = await decidedRequest('Publish?');
+    const turnId = await startForOutcomes();
+    await start(turnId!);
+    await end(turnId!, ending);
+    expect(await deliveryOf(gate)).toBe('delivery-unknown');
+    expect(await waiting()).toBeNull();
+    expect(await inputOf(await write('Go on'))).toBe('Go on');
+  }
+);
 
 it('A-PRT-66, A-PRT-68: a Turn that never started gives its outcome back, and none follows it at once', async () => {
   const gate = await decidedRequest('Publish?');
@@ -210,6 +331,34 @@ it('A-PRT-66, A-PRT-68: a Turn that never started gives its outcome back, and no
   });
   expect(turn.completedAt).not.toBeNull();
   expect(held).toEqual([false]);
+  expect(await waiting()).not.toBeNull();
+});
+
+it('A-PRT-66: the Turn of an Agent goes before a Turn that only shows what people asked', async () => {
+  const personal = await ask('Personal?', USER, undefined, 'person');
+  const gate = await ask('Publish?');
+  await deny(personal);
+  await deny(gate);
+  let started: string | null = null;
+  const stop = onThreadSettled(fixture.dataRoot, async () => {
+    started ??= await startForOutcomes();
+  });
+  const later = async () =>
+    (await listThreadTurns(core(), threadId)).slice(2).map(({ id, agentId }) => ({ id, agentId }));
+  await deliverOutcomes(fixture.dataRoot, fixture.workspaceId, threadId);
+  expect(await later()).toEqual([{ id: started, agentId: AGENT }]);
+  await start(started!);
+  await end(started!, 'completed');
+  expect(await later()).toMatchObject([{ id: started }, { agentId: null }]);
+  stop();
+});
+
+it('A-PRT-68: what people asked is shown also when no Turn of the waiting Agent starts', async () => {
+  const personal = await ask('Personal?', USER, undefined, 'person');
+  await deny(await ask('Publish?'));
+  await deny(personal);
+  await deliverOutcomes(fixture.dataRoot, fixture.workspaceId, threadId);
+  expect((await listThreadTurns(core(), threadId)).slice(2)).toMatchObject([{ agentId: null }]);
   expect(await waiting()).not.toBeNull();
 });
 

@@ -18,12 +18,12 @@ export interface SettledThread {
   readonly held: boolean;
 }
 
-type ThreadListener = (thread: SettledThread) => void;
+type ThreadListener = (thread: SettledThread) => void | Promise<void>;
 const settledListeners = new Map<string, Set<ThreadListener>>();
 
 /**
- * Calls `listener` each time that a Thread may have become idle and its outcomes are shown. Returns
- * the function that removes it.
+ * Calls `listener` each time that a Thread may have become idle. What only people read is shown after
+ * the listeners have finished: the Turn of an agent goes first. Returns the function that removes it.
  */
 export function onThreadSettled(dataRoot: string, listener: ThreadListener): () => void {
   const listeners = settledListeners.get(dataRoot) ?? new Set();
@@ -52,22 +52,29 @@ export async function deliverOutcomes(
   const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   const { owner, caller } = history;
   let held = false;
-  try {
-    const target = (await historyTarget(history, 'write')) as StorageDbTarget<'workspace'>;
-    const contentRoot = contentMount(dataRoot, owner).root;
-    const client = getCoreStorageClient(dataRoot);
-    for (let more = true; more; ) {
-      const turnId = allocateEntityId('tu');
-      const input = { owner, caller, contentRoot, threadId, turnId, lost };
-      const { value } = await client.write(target, gateDeliveryOperations.ops.deliver, input);
-      more = value.more;
-      held ||= value.held;
+  /** Tells whether an agent waits that has to go first. */
+  const deliver = async (agentsFirst: boolean): Promise<boolean> => {
+    try {
+      const target = (await historyTarget(history, 'write')) as StorageDbTarget<'workspace'>;
+      const contentRoot = contentMount(dataRoot, owner).root;
+      const client = getCoreStorageClient(dataRoot);
+      for (;;) {
+        const turnId = allocateEntityId('tu');
+        const input = { owner, caller, contentRoot, threadId, turnId, lost, agentsFirst };
+        const { value } = await client.write(target, gateDeliveryOperations.ops.deliver, input);
+        held ||= value.held;
+        if (!value.more) return value.agentWaits;
+      }
+    } catch (error) {
+      console.warn('The outcome of a request is not in its Thread yet.', error);
+      return false;
     }
-  } catch (error) {
-    console.warn('The outcome of a request is not in its Thread yet.', error);
-  }
-  for (const listener of settledListeners.get(dataRoot) ?? [])
-    listener({ workspaceId, threadId, held });
+  };
+  const agentWaits = await deliver(lost === null);
+  const listeners = [...(settledListeners.get(dataRoot) ?? [])];
+  await Promise.all(listeners.map((listener) => listener({ workspaceId, threadId, held })));
+  // No Turn of an agent may have started. Before anyone listens, at boot, the first listener decides.
+  if (agentWaits && listeners.length > 0) await deliver(false);
 }
 
 /** The Worker that waits for an outcome in an idle Thread, or null. */

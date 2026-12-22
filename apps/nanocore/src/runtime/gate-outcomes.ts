@@ -215,24 +215,65 @@ export function outcomeItems(
   return items;
 }
 
-/** What the agent that asked is told about one request. Its own request id names it. */
-export function outcomeText(gate: StoredGateRow): string {
-  const lines = [`Request ${gate.request_id}${gate.title ? ` (${gate.title})` : ''}:`];
+/** What the agent that asked is told about one request. A new session of it knows nothing else. */
+export interface OutcomeForAgent {
+  /** The id that the agent got when it asked. */
+  readonly requestId: string;
+  readonly request: Readonly<Record<string, unknown>>;
+  readonly outcome: 'answered' | 'granted' | 'denied' | 'ended';
+  /** One answer list for each question id. */
+  readonly answers?: unknown;
+  readonly endedBecause?: string;
+  /** What became of the call that a person approved. */
+  readonly call?: {
+    readonly disposition: string;
+    readonly reason: string | null;
+    readonly result: unknown;
+  };
+}
+
+/** @param prompt Why the questions were asked. Only the Item of the request holds it. */
+export function outcomeForAgent(gate: StoredGateRow, prompt: string | null): OutcomeForAgent {
+  const json = (text: string | null) => (text === null ? null : (JSON.parse(text) as unknown));
+  const { requestId, request } = {
+    requestId: gate.request_id,
+    request:
+      gate.kind === 'user-input'
+        ? { kind: 'question', prompt, questions: json(gate.questions_json) }
+        : {
+            kind: 'approval',
+            title: gate.title,
+            description: gate.description,
+            ...(gate.server_id === null
+              ? {}
+              : {
+                  server: gate.server_id,
+                  tool: gate.tool_name,
+                  arguments: json(gate.canonical_arguments_json),
+                }),
+          },
+  };
   if (gate.state === 'ended') {
-    lines.push(ENDING_TEXT[gate.invalidating_event ?? gate.ending ?? ''] ?? 'It has ended.');
-  } else if (gate.kind === 'approval') {
-    lines.push(gate.resolution === 'granted' ? 'It was approved.' : 'It was denied.');
-    if (gate.disposition && !approvesCommand(gate)) lines.push(DISPOSITION_TEXT[gate.disposition]);
-  } else {
-    const answers = JSON.parse(gate.answer_map_json ?? '{}') as Record<string, readonly string[]>;
-    const questions = JSON.parse(gate.questions_json ?? '[]') as {
-      readonly id: string;
-      readonly question: string;
-    }[];
-    for (const { id, question } of questions)
-      lines.push(`Question: ${question}`, `Answer: ${answers[id]?.join(', ') || 'none'}`);
+    const endedBecause =
+      ENDING_TEXT[gate.invalidating_event ?? gate.ending ?? ''] ?? 'It has ended.';
+    return { requestId, request, outcome: 'ended', endedBecause };
   }
-  return lines.join('\n');
+  if (gate.kind === 'user-input')
+    return { requestId, request, outcome: 'answered', answers: json(gate.answer_map_json) };
+  return {
+    requestId,
+    request,
+    outcome: gate.resolution === 'granted' ? 'granted' : 'denied',
+    ...(gate.server_id === null || gate.disposition === null
+      ? {}
+      : {
+          call: {
+            disposition: gate.disposition,
+            reason: gate.disposition_reason,
+            result: json(gate.held_result_json),
+          },
+        }),
+  };
 }
 
 /** The lifecycle subject of a write that changes a fact of a decided request. */

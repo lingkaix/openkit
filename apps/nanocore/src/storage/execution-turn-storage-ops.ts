@@ -14,7 +14,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
-import { outcomesInTurn } from '../runtime/worker-outcomes.js';
+import { carriesOutcomes } from '../runtime/worker-outcomes.js';
 import {
   parseSchedulerWorkerStorageChoice,
   SchedulerCredentialRefSchema,
@@ -1319,7 +1319,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               row.id,
               workerInputId(row.id)
             ) !== undefined ||
-            outcomesInTurn(ctx.tx, row.id) !== null;
+            carriesOutcomes(ctx.tx, row.id);
           if (!hasWorkerInput) continue;
           result.push({
             workspaceId: input.workspaceId,

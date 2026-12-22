@@ -1,4 +1,6 @@
 import type { Turn } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { deliverOutcomes } from './gate-delivery.js';
@@ -12,6 +14,7 @@ import {
   workerInputId,
 } from './turn-command-operations.js';
 import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
+import { outcomesDigest } from './worker-outcomes.js';
 
 /** How long an effect that is still running may take to report its end after a stop. */
 const ABORT_WAIT_MS = 30_000;
@@ -55,6 +58,8 @@ export async function admitOutcomeTurn(
 export interface WorkerInput {
   readonly itemId: string;
   readonly text: string;
+  /** Names the outcomes of earlier requests in it. Null without any. */
+  readonly outcomesDigest: string | null;
 }
 
 /**
@@ -73,9 +78,61 @@ export async function readWorkerInput(
     { signal: scope.signal }
   );
   const message = items.find(({ id }) => id === workerInputId(turnId));
-  const parts = [message?.type === 'user-message' ? message.text : undefined, outcomes?.text];
+  const parts = [
+    message?.type === 'user-message' ? message.text : undefined,
+    outcomes &&
+      `What became of your earlier requests in this Thread, as JSON:\n${JSON.stringify(outcomes.outcomes)}`,
+  ];
   const itemId = message?.id ?? outcomes?.requestItemId;
-  return itemId ? { itemId, text: parts.filter(Boolean).join('\n\n') } : null;
+  return itemId
+    ? {
+        itemId,
+        text: parts.filter(Boolean).join('\n\n'),
+        outcomesDigest: outcomes && outcomesDigest(outcomes.outcomes),
+      }
+    : null;
+}
+
+/**
+ * The exact text that goes to a Worker, byte for byte. Outcomes come with a mark of the one submission that carries
+ * them: the Worker reports it with `input.consumed` when it processes this text.
+ */
+export function submittedInput({ text, outcomesDigest }: WorkerInput, leaseId: string): string {
+  return outcomesDigest === null
+    ? text
+    : `${text.trim()}\n\nOpenKit submission ${sha256Hex(leaseId)}`;
+}
+
+/**
+ * Takes the report of a Worker that it processes its input, before Core acknowledges it.
+ *
+ * It refuses a report about any other input: the outcomes then stay unconfirmed.
+ */
+export async function recordInputConsumed(
+  scope: WorkspaceHistoryScope,
+  turn: Turn,
+  leaseId: string,
+  report: { readonly submissionId: string; readonly inputDigest: string }
+): Promise<void> {
+  const input = await readWorkerInput(scope, turn);
+  if (
+    !input ||
+    input.outcomesDigest === null ||
+    report.submissionId !== sha256Hex(leaseId) ||
+    report.inputDigest !== sha256Hex(submittedInput(input, leaseId))
+  )
+    throw new OperationError(
+      'recovery_required',
+      'The Worker reports an input that this Turn did not give it.',
+      409
+    );
+  const { client, target, request, options } = await writer(scope);
+  await client.write(
+    target,
+    turnCommandOperations.ops.confirmOutcomes,
+    { ...request, turnId: turn.id, digest: input.outcomesDigest },
+    options
+  );
 }
 
 /**

@@ -3569,7 +3569,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           readonly dbGeneration: number;
           readonly state: 'claimed' | 'closing' | 'disposed';
           readonly occupied: 0 | 1;
-          readonly originalRef: string;
           readonly committedAt: string;
           readonly packageSnapshotId?: string;
         }) => {
@@ -3579,7 +3578,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
               intent_json, receipt_digest, committed_at
             ) VALUES (?, 'Execution', 'SandboxParticipant', 'J0', 'Claimed', ?, ?, ?)`
           ).run(
-            `participant-join:${row.originalRef}`,
+            `sp-join:${sbxId}:${row.participantId}`,
             JSON.stringify({ launchId: row.launchId }),
             'c'.repeat(64),
             row.committedAt
@@ -3605,7 +3604,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             row.runId,
             row.occupied,
             'f'.repeat(64),
-            row.originalRef,
+            row.launchId,
             'e'.repeat(64),
             `worker_backend_sessions:${row.runId}`,
             row.runId,
@@ -3647,7 +3646,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           dbGeneration: 1,
           state: 'claimed',
           occupied: 1,
-          originalRef: 'ref_a',
           committedAt: '2026-12-22T07:01:00.000Z',
           packageSnapshotId: 'pkg_a',
         });
@@ -3662,7 +3660,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           dbGeneration: 1,
           state: 'closing',
           occupied: 0,
-          originalRef: 'ref_b',
           committedAt: '2026-12-22T07:02:00.000Z',
         });
         // Disposed resident: excluded.
@@ -3676,7 +3673,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           dbGeneration: 1,
           state: 'disposed',
           occupied: 0,
-          originalRef: 'ref_c',
           committedAt: '2026-12-22T07:03:00.000Z',
         });
         // Different Workspace generation: excluded.
@@ -3690,7 +3686,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           dbGeneration: 2,
           state: 'claimed',
           occupied: 1,
-          originalRef: 'ref_d',
           committedAt: '2026-12-22T07:04:00.000Z',
         });
       } finally {
@@ -3738,9 +3733,13 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             `INSERT INTO lifecycle_original_commits (
               original_key, owner_module, object_name, edge_id, committed_state,
               intent_json, receipt_digest, committed_at
-            ) VALUES ('participant-join:ref_dup', 'Execution', 'SandboxParticipant', 'J0', 'Claimed', ?, ?, '2026-12-22T07:06:00.000Z')`
+            ) VALUES (?, 'Execution', 'SandboxParticipant', 'J0', 'Claimed', ?, ?, '2026-12-22T07:06:00.000Z')`
           )
-          .run(JSON.stringify({ launchId: 'lnch_dup' }), 'c'.repeat(64));
+          .run(
+            `sp-join:${sbxRow.id}:part_dup`,
+            JSON.stringify({ launchId: 'lnch_dup' }),
+            'c'.repeat(64)
+          );
         nhDup
           .prepare(
             `INSERT INTO sandbox_participants (
@@ -3750,7 +3749,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
               physical_group_id, original_launch_ref, launch_spec_digest,
               original_placement_ref, attempt_id, harness_handle_id, harness_instance_id,
               harness_sequence, state, schema_version
-            ) VALUES (?, 1, ?, ?, 'part_dup', 'agent_codex_host', 'thr_a', 'trn_a2', 'att_a2', 1, 'usr_1', 'worker', 'grp_1', ?, '1', 'grp_1', 'ref_dup', ?, 'worker_backend_sessions:att_a2', 'att_a2', 'hnd_dup', 'hinst_1', 1, 'claimed', 1)`
+            ) VALUES (?, 1, ?, ?, 'part_dup', 'agent_codex_host', 'thr_a', 'trn_a2', 'att_a2', 1, 'usr_1', 'worker', 'grp_1', ?, '1', 'grp_1', 'lnch_dup', ?, 'worker_backend_sessions:att_a2', 'att_a2', 'hnd_dup', 'hinst_1', 1, 'claimed', 1)`
           )
           .run(workspaceId, allocateEntityId('sbx'), sbxRow.id, 'f'.repeat(64), 'e'.repeat(64));
       } finally {

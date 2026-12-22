@@ -1,5 +1,5 @@
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
-import { deriveEntityId, TurnIdSchema } from '@openkit/protocol';
+import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import {
   ANSWERS_NO_RECORD,
@@ -15,7 +15,7 @@ import {
   StoredCaptureCoverageV1Schema,
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
-import type { ShownOutcome } from './gate-outcomes.js';
+import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import { isOpenEffect, putItems, readOpenItems } from './history-items.js';
 import {
@@ -46,9 +46,12 @@ import {
   type DeliveredOutcomes,
   freezeOutcomes,
   freezeOutcomesEffects,
+  outcomesDigest,
   outcomesInTurn,
   outcomeTrigger,
   readyForWorker,
+  recordDelivery,
+  unconfirmed,
 } from './worker-outcomes.js';
 
 /** What a Worker shall do in a Turn, as its admission decided it. */
@@ -123,7 +126,11 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
 /** Lifecycle subjects of the admission of one Worker Turn. */
 export function admitWorkerTurnEffects(
   reader: HistoryReader,
-  turn: { readonly id: string; readonly threadId: string },
+  turn: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly triggerActor: Turn['triggerActor'];
+  },
   { agentId, text: message }: Pick<WorkerTurnFacts, 'agentId' | 'text'>
 ): LifecycleEffect[] {
   return [
@@ -137,7 +144,11 @@ export function admitWorkerTurnEffects(
             endsIn: ['Complete'],
           } satisfies LifecycleEffect,
         ]),
-    ...freezeOutcomesEffects(reader, turn.id, readyForWorker(reader.tx, turn.threadId, agentId)),
+    ...freezeOutcomesEffects(
+      reader,
+      turn.id,
+      readyForWorker(reader.tx, turn.threadId, agentId, personOfOutcomes(message, turn))
+    ),
   ];
 }
 
@@ -161,7 +172,12 @@ export function admitWorkerTurn(
   const threadId = thread.thread.id;
   // The other kinds of Thread belong to an Assistant that Core runs itself.
   if (thread.thread.entryPath !== 'conversation') refuse('invalid_request', 'thread-entry-path');
-  const outcomes = readyForWorker(writer.tx, threadId, facts.agentId);
+  const outcomes = readyForWorker(
+    writer.tx,
+    threadId,
+    facts.agentId,
+    personOfOutcomes(facts.text, turn)
+  );
   if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
   const row = createTurn(writer, thread, {
     turn: {
@@ -200,6 +216,12 @@ export function admitWorkerTurn(
   }
   freezeOutcomes(writer, row, outcomes, facts.text === null ? 'outcome' : 'carried');
 }
+
+/** A Turn without a message of its own works for one person and takes only what concerns that person. */
+const personOfOutcomes = (
+  message: string | null,
+  { triggerActor }: Pick<Turn, 'triggerActor'>
+): string | null => (message === null ? responsibleUserIdForActor(triggerActor) : null);
 
 /** A Turn of the addressed Thread that the caller may see; any other one is reported as missing. */
 function visibleTurn(
@@ -251,7 +273,11 @@ function startCommand(command: StartCommand) {
     effects: ({ tx }: StorageReadContext, input: StartTurnInput) =>
       admitWorkerTurnEffects(
         { ...input, tx },
-        { id: startedTurnId(command, input), threadId: input.threadId },
+        {
+          id: startedTurnId(command, input),
+          threadId: input.threadId,
+          triggerActor: input.actor,
+        },
         input.facts
       ),
     validateInput: (payload: unknown): StartTurnInput => {
@@ -327,13 +353,18 @@ export interface StartForOutcomesInput extends HistoryRequest {
   readonly facts: WorkerTurnFacts;
 }
 
+export type ConfirmOutcomesInput = HistoryRequest & {
+  readonly turnId: string;
+  readonly digest: string;
+};
+
 type OutcomesInput = HistoryRequest & { readonly threadId: string; readonly turnId: string };
 
 /** The outcomes that this Turn would bring. Without any, or in a busy Thread, no Turn starts. */
 function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): readonly ShownOutcome[] {
   const { thread } = visibleThread(tx, input, input.threadId);
   return thread.status === 'active' && !readActiveTurnRow(tx, input.owner, input.threadId)
-    ? readyForWorker(tx, input.threadId, input.facts.agentId)
+    ? readyForWorker(tx, input.threadId, input.facts.agentId, input.userId)
     : [];
 }
 
@@ -373,7 +404,11 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
       outcomesToStart(tx, input).length > 0
         ? admitWorkerTurnEffects(
             { ...input, tx },
-            { id: input.turnId, threadId: input.threadId },
+            {
+              id: input.turnId,
+              threadId: input.threadId,
+              triggerActor: { kind: 'user', id: input.userId },
+            },
             input.facts
           )
         : [],
@@ -409,7 +444,43 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     validateOutput: (value: unknown) => value as DeliveredOutcomes | null,
     handler: ({ tx }: StorageReadContext, input: OutcomesInput): DeliveredOutcomes | null => {
       visibleThread(tx, input, input.threadId);
-      return outcomesInTurn(tx, input.turnId);
+      return outcomesInTurn({ tx, owner: input.owner }, input.turnId);
+    },
+  },
+  /**
+   * Records that the Worker of a Turn processes the outcomes that the Turn brought (`A-PRT-67`).
+   *
+   * Execution compares the report of the Worker with the whole input first. This write compares the
+   * outcomes once more with what the Turn holds. A repeat changes nothing.
+   */
+  confirmOutcomes: {
+    kind: 'write',
+    op: 'history.turn-command.confirm-outcomes',
+    families: ['workspace'],
+    lifecycleObjects: ['Gate'],
+    bindSubject: (input: ConfirmOutcomesInput) => historyDbKey(input.owner),
+    authorize: (_ctx: StorageReadContext, { caller }: ConfirmOutcomesInput) =>
+      caller.kind === 'core'
+        ? { allowed: true as const, grant: caller }
+        : { allowed: false as const, refusal: 'forbidden' as const },
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    validateInput: (payload: unknown): ConfirmOutcomesInput => ({
+      ...parseHistoryRequest(payload),
+      turnId: text(payload, 'turnId'),
+      digest: text(payload, 'digest'),
+    }),
+    validateOutput: (value: unknown) => value as null,
+    effects: ({ tx }: StorageReadContext, { turnId }: ConfirmOutcomesInput): LifecycleEffect[] =>
+      unconfirmed(tx, turnId).map(decidedGateEffect),
+    handler: ({ tx, now }: StorageWriteContext, input: ConfirmOutcomesInput): null => {
+      const { owner, turnId, digest } = input;
+      const held = outcomesInTurn({ tx, owner }, turnId);
+      if (!held || outcomesDigest(held.outcomes) !== digest)
+        refuse('recovery_required', 'confirmed-outcomes');
+      for (const gate of unconfirmed(tx, turnId))
+        recordDelivery({ tx, now }, gate, { delivery: 'delivered' });
+      return null;
     },
   },
   /**

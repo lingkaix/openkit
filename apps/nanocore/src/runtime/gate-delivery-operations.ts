@@ -60,6 +60,8 @@ interface DeliverRequest extends HistoryRequest {
   readonly turnId: string;
   /** Whose outcomes nobody can receive any more. */
   readonly lost: LostRequester | null;
+  /** Shows nothing yet while an agent waits for an outcome: its Turn goes first. */
+  readonly agentsFirst: boolean;
 }
 
 /** An Agent that is gone, or that may not act for this person any more. */
@@ -74,6 +76,8 @@ export interface DeliveryStep {
   readonly more: boolean;
   /** A Turn that existed only for its outcomes never started, so none may follow it at once. */
   readonly held: boolean;
+  /** An agent waits for an outcome, so nothing is shown yet. */
+  readonly agentWaits: boolean;
 }
 
 /** The outcome of a Worker that Core offers to that Worker next. */
@@ -89,10 +93,20 @@ interface ReadyOutcome extends ShownOutcome {
 
 type WaitingWorkerRequest = HistoryRequest & { readonly threadId: string };
 
+/** The outcome that an Agent of this Thread takes first. */
+const waitingGate = (tx: StorageReadTx, threadId: string): StoredGateRow | undefined =>
+  tx.get<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE thread_id = ? AND agent_id IS NOT NULL AND ${READY_FOR_WORKER}
+     ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
+    threadId
+  );
+
 function readyOutcomes(tx: StorageReadTx, input: DeliverRequest): ReadyOutcome[] {
   const thread = readThreadRow(tx, input.owner, input.threadId);
   if (thread?.thread.status !== 'active' || readActiveTurnRow(tx, input.owner, input.threadId))
     return [];
+  if (input.agentsFirst && waitingGate(tx, input.threadId)) return [];
   const lost = input.lost ?? { agentId: '', userId: '' };
   return tx
     .all<StoredGateRow>(
@@ -157,6 +171,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       threadId: text(payload, 'threadId'),
       turnId: TurnIdSchema.parse(text(payload, 'turnId')),
       lost: (payload as Partial<DeliverRequest>).lost ?? null,
+      agentsFirst: (payload as Partial<DeliverRequest>).agentsFirst === true,
     }),
     validateOutput: (value: unknown) => value as DeliveryStep,
     effects: (ctx: StorageReadContext, input: DeliverRequest): LifecycleEffect[] => {
@@ -177,11 +192,14 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       if (ended.length > 0) {
         const isActive = thread?.thread.status === 'active';
         const held = ended.map((one) => settleDelivery({ tx, now }, one, isActive));
-        return { more: true, held: held.includes(true) };
+        return { more: true, held: held.includes(true), agentWaits: false };
       }
       const ready = readyOutcomes(tx, input);
       const [first] = ready;
-      if (!first || !thread) return { more: false, held: false };
+      if (!first || !thread) {
+        const agentWaits = input.agentsFirst && waitingGate(tx, threadId) !== undefined;
+        return { more: false, held: false, agentWaits };
+      }
       const approvals = ready.filter(({ gate }) => gate.kind === 'approval').length;
       showOutcomes(
         { tx, owner, contentRoot, requestId: null, now },
@@ -203,7 +221,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
               : {}),
           ...(unusedBecause === null ? {} : { invalidationTurnId: turnId }),
         });
-      return { more: true, held: false };
+      return { more: true, held: false, agentWaits: false };
     },
   },
   /** Threads with an outcome that has not arrived, also those whose Turn still runs. */
@@ -239,12 +257,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       const { owner, threadId } = input;
       if (readThreadRow(tx, owner, threadId)?.thread.status !== 'active') return null;
       if (readActiveTurnRow(tx, owner, threadId)) return null;
-      const gate = tx.get<StoredGateRow>(
-        `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-         WHERE thread_id = ? AND agent_id IS NOT NULL AND ${READY_FOR_WORKER}
-         ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
-        threadId
-      );
+      const gate = waitingGate(tx, threadId);
       return gate?.agent_id
         ? {
             agentId: gate.agent_id,

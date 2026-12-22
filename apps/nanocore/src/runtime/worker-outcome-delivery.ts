@@ -71,7 +71,7 @@ export function createWorkerOutcomeDelivery(
   return {
     /** Listens from now on, and offers what an earlier process left. */
     start: async (): Promise<void> => {
-      stopListening = onThreadSettled(dataRoot, (thread) => void offer(thread));
+      stopListening = onThreadSettled(dataRoot, offer);
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot))
         await deliverWaitingOutcomes(dataRoot, dbKey.slice('workspace:'.length));
     },
