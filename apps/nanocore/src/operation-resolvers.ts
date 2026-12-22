@@ -639,7 +639,15 @@ export async function admitOperation(
               (await readPendingOperationLineage(
                 coreDb.dataRoot,
                 target,
-                selector(input, definition.scope.childField)
+                selector(input, definition.scope.childField),
+                {
+                  actorId: entry.actor.userId,
+                  actorAuthority: {
+                    isDeploymentAdministrator: entry.administratorEligible === true,
+                    policyPermits: true,
+                    policyVersionId: 'admission',
+                  },
+                }
               )) ?? undefined;
             break;
           }

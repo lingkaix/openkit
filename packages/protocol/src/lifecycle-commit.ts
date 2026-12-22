@@ -26,9 +26,10 @@ export class LifecycleGateError extends Error {
     public readonly object: CoreObjectName,
     public readonly code: LifecycleGateErrorCode,
     message: string,
-    public readonly edgeId?: LifecycleEdgeId
+    public readonly edgeId?: LifecycleEdgeId,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'LifecycleGateError';
   }
 }

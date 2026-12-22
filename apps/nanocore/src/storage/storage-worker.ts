@@ -19,7 +19,13 @@ import {
   hasRemainingTime,
   type MonotonicMs,
 } from './core-write-time.js';
-import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  lightAppDbPath,
+  serverStoragePath,
+  userDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
 
 /**
@@ -219,7 +225,7 @@ function resolveOwnedTargetPath(
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       }
       subjectId = `${match[1]}:${match[2]}`;
-      expectedPath = resolve(dataRoot, 'workspaces', match[1]!, 'apps', match[2]!, 'app.sqlite');
+      expectedPath = resolve(lightAppDbPath(dataRoot, match[1]!, match[2]!));
       break;
     }
   }
@@ -324,8 +330,10 @@ export function wireStorageWorker(
     }
     try {
       return realpathSync(configuredRoot);
-    } catch {
-      throw new ControlStoreWorkerError('not-open', 'not-committed');
+    } catch (error) {
+      throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
+        cause: error,
+      });
     }
   };
 
@@ -448,7 +456,9 @@ export function wireStorageWorker(
 
   /**
    * Enforces authoritative selection for BOTH cold and cached handles before use
-   * (CR-STORAGE-INV-1222 #1). Never silently retargets stale work to a newer generation.
+   * (CR-STORAGE-INV-1222 #1, A1). Missing Core DB, missing `workspace_registry`, deleted/inactive
+   * Workspace, or mismatched generation all fail closed — never silently retargeting or treating
+   * absence of selection as permission.
    */
   const assertWorkspaceSelectionCurrent = (
     dbKey: string,
@@ -456,20 +466,21 @@ export function wireStorageWorker(
     requestedGeneration: number
   ): void => {
     const authoritative = readAuthoritativeWorkspaceSelection(workspaceId);
-    if (authoritative !== undefined) {
-      if (
-        authoritative.state !== 'active' ||
-        authoritative.generation === null ||
-        authoritative.generation !== requestedGeneration
-      ) {
-        const cached = openDbs.get(dbKey);
-        if (cached && cached.generation !== authoritative.generation) {
-          try {
-            closeEntry(dbKey, false);
-          } catch {
-            openDbs.delete(dbKey);
-          }
+    if (
+      authoritative === undefined ||
+      authoritative.state !== 'active' ||
+      authoritative.generation === null ||
+      authoritative.generation !== requestedGeneration
+    ) {
+      const cached = openDbs.get(dbKey);
+      if (cached && cached.generation !== authoritative?.generation) {
+        try {
+          closeEntry(dbKey, false);
+        } catch {
+          openDbs.delete(dbKey);
         }
+      }
+      if (authoritative !== undefined) {
         explicitSelectionByKey.set(dbKey, authoritative.generation);
         if (authoritative.generation !== null) {
           const prev = highestGenerationByKey.get(dbKey) ?? 0;
@@ -477,26 +488,22 @@ export function wireStorageWorker(
             highestGenerationByKey.set(dbKey, authoritative.generation);
           }
         }
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      explicitSelectionByKey.set(dbKey, authoritative.generation);
-      const prev = highestGenerationByKey.get(dbKey) ?? 0;
-      if (authoritative.generation > prev) {
-        highestGenerationByKey.set(dbKey, authoritative.generation);
-      }
-      return;
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
     }
-
     if (explicitSelectionByKey.has(dbKey)) {
-      if (explicitSelectionByKey.get(dbKey) !== requestedGeneration) {
+      const explicit = explicitSelectionByKey.get(dbKey);
+      if (explicit !== null && explicit !== undefined && explicit > authoritative.generation) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      return;
     }
-
     const floor = highestGenerationByKey.get(dbKey);
     if (floor !== undefined && requestedGeneration < floor) {
       throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    explicitSelectionByKey.set(dbKey, authoritative.generation);
+    if (floor === undefined || authoritative.generation > floor) {
+      highestGenerationByKey.set(dbKey, authoritative.generation);
     }
   };
 
@@ -531,8 +538,17 @@ export function wireStorageWorker(
       let current: { readonly canonicalPath: string; readonly fileIdentity: string };
       try {
         current = canonicalizeExistingPath(expectedPath);
-      } catch {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      } catch (error) {
+        throw new ControlStoreWorkerError(
+          'precondition',
+          'not-committed',
+          undefined,
+          undefined,
+          null,
+          {
+            cause: error,
+          }
+        );
       }
       if (
         !isPathInsideRoot(canonicalRoot, current.canonicalPath) ||
@@ -551,8 +567,10 @@ export function wireStorageWorker(
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {
       existingPhysical = canonicalizeExistingPath(expectedPath);
-    } catch {
-      throw new ControlStoreWorkerError('not-open', 'not-committed');
+    } catch (error) {
+      throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
+        cause: error,
+      });
     }
     if (!isPathInsideRoot(canonicalRoot, existingPhysical.canonicalPath)) {
       throw new ControlStoreWorkerError('precondition', 'not-committed');

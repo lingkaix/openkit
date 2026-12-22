@@ -13,6 +13,7 @@ import {
 import {
   answerGate,
   type GateActorAuthority,
+  type GateReadCaller,
   type GateRecord,
   getGate,
   type PendingRequestRecord,
@@ -74,12 +75,13 @@ export function createPendingRequestOperationImplementations({
         if (!actorAuthority.policyPermits) {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         }
-        const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId);
+        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         }
         if (checkCommandIntent && input.decision === 'granted' && lineage.state === 'pending') {
-          const current = await getGate(dataRoot, target, input.approvalRequestId);
+          const current = await getGate(dataRoot, target, input.approvalRequestId, caller);
           if (current) {
             await checkCommandIntent(current, actor);
           }
@@ -123,7 +125,8 @@ export function createPendingRequestOperationImplementations({
         if (!actorAuthority.policyPermits) {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         }
-        const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId);
+        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
             'recovery_required',
@@ -161,7 +164,8 @@ export function createPendingRequestOperationImplementations({
         if (!actorAuthority.policyPermits) {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         }
-        const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId);
+        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
             'recovery_required',
@@ -206,13 +210,14 @@ function pendingCommandFailure(error: unknown, code: string): OperationError {
   throw error;
 }
 
-/** Reads selected-Workspace minimal Gate lineage off the Main loop. */
+/** Reads selected-Workspace caller-authorized minimal Gate lineage off the Main loop. */
 export async function readPendingOperationLineage(
   dataRoot: string,
   target: StorageDbTarget<'workspace'>,
-  childId: string
+  childId: string,
+  caller: GateReadCaller
 ) {
-  return readGateLineage(dataRoot, target, childId);
+  return readGateLineage(dataRoot, target, childId, caller);
 }
 
 /** Pending-owned Tool preflight translates only its known command refusal. */

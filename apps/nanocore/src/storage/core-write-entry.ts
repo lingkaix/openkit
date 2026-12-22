@@ -217,7 +217,7 @@ export class CoreStorageClient {
     options: CoreStorageWriteOptions = {}
   ): Promise<{ readonly replayed: boolean; readonly value: SyncValue<TResult> }> {
     assertValidTarget(target);
-    if (!operation.families.includes(target.scope)) {
+    if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
@@ -266,7 +266,7 @@ export class CoreStorageClient {
     options: CoreStorageReadOptions = {}
   ): Promise<SyncValue<TResult>> {
     assertValidTarget(target);
-    if (!operation.families.includes(target.scope)) {
+    if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
@@ -345,11 +345,13 @@ export class CoreStorageClient {
   }
 
   /**
-   * Shuts down the off-Main worker thread.
+   * Shuts down the off-Main worker thread (CR-STORAGE-INV-1222 #1, #6, B3).
    *
    * - Stops new admissions immediately.
-   * - When idle (or when `drain: true`), drains in-flight calls within `drainTimeoutMs` and issues
-   *   a verified clean `close` for all open handles before terminating; clean-close errors surface.
+   * - When `drain: true` and calls remain in flight, waits up to `drainTimeoutMs`. If calls still
+   *   remain, reports failed drain explicitly rather than resolving as a clean shutdown.
+   * - When idle, issues a verified clean `close` for all open handles; any close failure surfaces
+   *   explicitly on both default and drained shutdowns (never suppressed, never deleting sidecars).
    * - Any unanswered already-posted mutating call at termination rejects as typed `commit: 'unknown'`,
    *   never `not-committed` (`A-FLT-59`, `A-STO-17`).
    */
@@ -359,17 +361,19 @@ export class CoreStorageClient {
     if (!slot) return;
 
     const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
-    let closeError: unknown;
+    let shutdownError: unknown;
 
     if (options.drain === true && slot.pending.size > 0) {
       await this.waitForPendingDrain(slot, drainTimeoutMs);
     }
 
-    if (slot.pending.size === 0 && this.activeWorker === slot) {
+    if (slot.pending.size > 0) {
+      shutdownError = new ControlStoreWorkerError('busy', 'unknown');
+    } else if (this.activeWorker === slot) {
       try {
         await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
       } catch (error) {
-        closeError = error;
+        shutdownError = error;
       }
     }
 
@@ -382,8 +386,8 @@ export class CoreStorageClient {
     } catch {
       // Ignore already-terminated worker.
     }
-    if (closeError !== undefined && options.drain === true) {
-      throw closeError;
+    if (shutdownError !== undefined) {
+      throw shutdownError;
     }
   }
 

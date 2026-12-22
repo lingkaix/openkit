@@ -93,6 +93,7 @@ export interface StorageTxBinding {
 interface InternalTxState {
   readonly sqlite: Database.Database;
   readonly mode: 'read' | 'write';
+  readonly guardedObjects: ReadonlySet<CoreObjectName>;
   expired: boolean;
   aborted: boolean;
   mutationCount: number;
@@ -106,7 +107,7 @@ interface BrandedTx {
   readonly [TX_STATE]: InternalTxState;
 }
 
-/** Leading SQL verbs forbidden inside every participant callback (no raw tx/connection control). */
+/** Leading SQL verbs forbidden inside every participant callback (no raw tx/connection/DDL control). */
 const FORBIDDEN_PARTICIPANT_SQL_VERBS = new Set([
   'BEGIN',
   'COMMIT',
@@ -119,7 +120,225 @@ const FORBIDDEN_PARTICIPANT_SQL_VERBS = new Set([
   'DETACH',
   'VACUUM',
   'REINDEX',
+  'CREATE',
+  'DROP',
+  'ALTER',
 ]);
+
+/** Internal TEMP guard identifiers forbidden in participant SQL so handlers cannot tamper with guards. */
+const FORBIDDEN_GUARD_IDENTIFIERS = /_openkit_lifecycle_guard|_openkit_lg_/i;
+
+interface LifecycleTableGuardSpec {
+  readonly object: CoreObjectName;
+  readonly table: string;
+  readonly pk: string;
+  /** SQLite expression over `OLD` / `NEW` computing canonical contract state name. */
+  readonly stateExpr: (row: 'OLD' | 'NEW') => string;
+  /** Extra condition for UPDATE firing (default: canonical state OR primary key changed). */
+  readonly updateWatchExpr?: string | undefined;
+  /** Whether INSERT of a row requires an active `create` guard from `runObjectFactWrite`. */
+  readonly guardInsert: boolean;
+  /** Whether DELETE of a lifecycle row is forbidden inside ordinary write transactions. */
+  readonly forbidDelete: boolean;
+}
+
+/**
+ * Stateful entity tables guarded by connection-private SQLite TEMP triggers (CR-STORAGE-INV-1222 #4, A5).
+ *
+ * Uses SQLite's own native trigger engine — no SQL parser, no per-statement allowlist, and no second
+ * transition matrix. `docs/core/lifecycle-contract.json` (`verifyLifecycleGate`) remains the single
+ * authority over permitted edges; these triggers verify that every lifecycle-state mutation hits ONLY
+ * the exact `(object, subjectId, expectedFrom, expectedTo)` row authorized by `runLifecycleTransition`
+ * or `runObjectFactWrite(kind: 'create')`.
+ */
+const LIFECYCLE_TABLE_GUARDS: readonly LifecycleTableGuardSpec[] = [
+  {
+    object: 'Gate',
+    table: 'pending_requests',
+    pk: 'request_id',
+    stateExpr: (r) =>
+      `CASE WHEN ${r}.state = 'pending' THEN 'Pending' WHEN ${r}.state = 'resolved' AND ${r}.resolution IN ('granted', 'answered') THEN 'Approved' ELSE 'Denied' END`,
+    updateWatchExpr:
+      'OLD.state IS NOT NEW.state OR OLD.resolution IS NOT NEW.resolution OR OLD.ending IS NOT NEW.ending OR OLD.request_id IS NOT NEW.request_id',
+    guardInsert: true,
+    forbidDelete: true,
+  },
+  {
+    object: 'Turn',
+    table: 'control_turns',
+    pk: 'id',
+    stateExpr: (r) => `${r}.status`,
+    updateWatchExpr: 'OLD.status IS NOT NEW.status OR OLD.id IS NOT NEW.id',
+    guardInsert: true,
+    forbidDelete: true,
+  },
+  {
+    object: 'Workspace',
+    table: 'workspace_registry',
+    pk: 'workspace_id',
+    stateExpr: (r) =>
+      `CASE ${r}.lifecycle_state WHEN 'active' THEN 'Active' WHEN 'restoring' THEN 'Restoring' WHEN 'archiving' THEN 'Archiving' WHEN 'archived' THEN 'Archived' WHEN 'deleted' THEN 'Deleted' ELSE ${r}.lifecycle_state END`,
+    updateWatchExpr:
+      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.workspace_id IS NOT NEW.workspace_id',
+    guardInsert: true,
+    forbidDelete: false,
+  },
+  {
+    object: 'Host',
+    table: 'nanohost_runtime_targets',
+    pk: 'target_id',
+    stateExpr: (r) => `${r}.lifecycle_state`,
+    updateWatchExpr:
+      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.target_id IS NOT NEW.target_id',
+    guardInsert: true,
+    forbidDelete: false,
+  },
+  {
+    object: 'Sandbox',
+    table: 'sandbox_runtime_records',
+    pk: 'sandbox_runtime_id',
+    stateExpr: (r) =>
+      `CASE ${r}.lifecycle_state WHEN 'allocating' THEN 'Allocating' WHEN 'ready' THEN 'Ready' WHEN 'in_use' THEN 'InUse' WHEN 'stopping' THEN 'Stopping' WHEN 'lost' THEN 'Lost' WHEN 'stopped' THEN 'Stopped' ELSE ${r}.lifecycle_state END`,
+    updateWatchExpr:
+      'OLD.lifecycle_state IS NOT NEW.lifecycle_state OR OLD.sandbox_runtime_id IS NOT NEW.sandbox_runtime_id',
+    guardInsert: true,
+    forbidDelete: false,
+  },
+  {
+    object: 'SandboxParticipant',
+    table: 'sandbox_participants',
+    pk: 'participant_id',
+    stateExpr: (r) =>
+      `CASE ${r}.state WHEN 'claimed' THEN 'Claimed' WHEN 'closing' THEN 'Closing' WHEN 'disposed' THEN 'Disposed' ELSE ${r}.state END`,
+    updateWatchExpr: 'OLD.state IS NOT NEW.state OR OLD.participant_id IS NOT NEW.participant_id',
+    guardInsert: true,
+    forbidDelete: false,
+  },
+  {
+    object: 'Volume',
+    table: 'worker_storage_bindings',
+    pk: 'storage_ref',
+    stateExpr: (r) =>
+      `CASE ${r}.state WHEN 'ready' THEN 'Ready' WHEN 'attached' THEN 'Attached' WHEN 'deleting' THEN 'Deleting' WHEN 'deleted' THEN 'Deleted' WHEN 'lost' THEN 'Lost' ELSE ${r}.state END`,
+    updateWatchExpr: 'OLD.state IS NOT NEW.state OR OLD.storage_ref IS NOT NEW.storage_ref',
+    guardInsert: true,
+    forbidDelete: false,
+  },
+  {
+    object: 'Item',
+    table: 'control_product_entries',
+    pk: 'id',
+    stateExpr: (r) =>
+      `CASE json_extract(${r}.content_json, '$.status') WHEN 'open' THEN 'Open' WHEN 'in_progress' THEN 'Open' WHEN 'streaming' THEN 'Open' WHEN 'completed' THEN 'Complete' WHEN 'complete' THEN 'Complete' WHEN 'incomplete' THEN 'Incomplete' WHEN 'failed' THEN 'Incomplete' WHEN 'cancelled' THEN 'Incomplete' ELSE json_extract(${r}.content_json, '$.status') END`,
+    updateWatchExpr:
+      "OLD.kind = 'item' AND NEW.kind = 'item' AND ((CASE json_extract(OLD.content_json, '$.status') WHEN 'open' THEN 'Open' WHEN 'in_progress' THEN 'Open' WHEN 'streaming' THEN 'Open' WHEN 'completed' THEN 'Complete' WHEN 'complete' THEN 'Complete' WHEN 'incomplete' THEN 'Incomplete' WHEN 'failed' THEN 'Incomplete' WHEN 'cancelled' THEN 'Incomplete' ELSE json_extract(OLD.content_json, '$.status') END) IS NOT (CASE json_extract(NEW.content_json, '$.status') WHEN 'open' THEN 'Open' WHEN 'in_progress' THEN 'Open' WHEN 'streaming' THEN 'Open' WHEN 'completed' THEN 'Complete' WHEN 'complete' THEN 'Complete' WHEN 'incomplete' THEN 'Incomplete' WHEN 'failed' THEN 'Incomplete' WHEN 'cancelled' THEN 'Incomplete' ELSE json_extract(NEW.content_json, '$.status') END) OR OLD.id IS NOT NEW.id)",
+    guardInsert: false,
+    forbidDelete: false,
+  },
+];
+
+function installLifecycleTempGuards(sqlite: Database.Database): ReadonlySet<CoreObjectName> {
+  sqlite.exec(
+    `CREATE TEMP TABLE IF NOT EXISTS _openkit_lifecycle_guard (
+       guard_id INTEGER PRIMARY KEY AUTOINCREMENT,
+       object_name TEXT NOT NULL,
+       subject_id TEXT NOT NULL,
+       expected_from TEXT,
+       expected_to TEXT NOT NULL,
+       mode TEXT NOT NULL CHECK (mode IN ('create', 'transition')),
+       touched INTEGER NOT NULL DEFAULT 0
+     )`
+  );
+  const existingTables = new Set(
+    (
+      sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{
+        readonly name: string;
+      }>
+    ).map((r) => r.name)
+  );
+  const guarded = new Set<CoreObjectName>();
+  for (const spec of LIFECYCLE_TABLE_GUARDS) {
+    if (!existingTables.has(spec.table)) continue;
+    guarded.add(spec.object);
+    const oldState = spec.stateExpr('OLD');
+    const newState = spec.stateExpr('NEW');
+    const updateWhen =
+      spec.updateWatchExpr ??
+      `((${oldState}) IS NOT (${newState}) OR OLD.${spec.pk} IS NOT NEW.${spec.pk})`;
+
+    if (spec.guardInsert) {
+      sqlite.exec(
+        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ins_${spec.table}
+         BEFORE INSERT ON "${spec.table}"
+         WHEN NOT EXISTS (
+           SELECT 1 FROM temp._openkit_lifecycle_guard
+           WHERE object_name = '${spec.object}'
+             AND mode = 'create'
+             AND subject_id = NEW."${spec.pk}"
+             AND expected_to = (${newState})
+         )
+         BEGIN
+           SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:unregistered_create');
+         END`
+      );
+      sqlite.exec(
+        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_ains_${spec.table}
+         AFTER INSERT ON "${spec.table}"
+         BEGIN
+           UPDATE temp._openkit_lifecycle_guard
+           SET touched = touched + 1
+           WHERE object_name = '${spec.object}'
+             AND mode = 'create'
+             AND subject_id = NEW."${spec.pk}"
+             AND expected_to = (${newState});
+         END`
+      );
+    }
+
+    sqlite.exec(
+      `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_upd_${spec.table}
+       BEFORE UPDATE ON "${spec.table}"
+       WHEN (${updateWhen})
+         AND NOT EXISTS (
+           SELECT 1 FROM temp._openkit_lifecycle_guard
+           WHERE object_name = '${spec.object}'
+             AND mode = 'transition'
+             AND subject_id = OLD."${spec.pk}"
+             AND subject_id = NEW."${spec.pk}"
+             AND expected_from = (${oldState})
+             AND expected_to = (${newState})
+         )
+       BEGIN
+         SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:unregistered_transition');
+       END`
+    );
+    sqlite.exec(
+      `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_aupd_${spec.table}
+       AFTER UPDATE ON "${spec.table}"
+       WHEN (${updateWhen})
+       BEGIN
+         UPDATE temp._openkit_lifecycle_guard
+         SET touched = touched + 1
+         WHERE object_name = '${spec.object}'
+           AND mode = 'transition'
+           AND subject_id = NEW."${spec.pk}"
+           AND expected_from = (${oldState})
+           AND expected_to = (${newState});
+       END`
+    );
+
+    if (spec.forbidDelete) {
+      sqlite.exec(
+        `CREATE TEMP TRIGGER IF NOT EXISTS _openkit_lg_del_${spec.table}
+         BEFORE DELETE ON "${spec.table}"
+         BEGIN
+           SELECT RAISE(ABORT, 'LIFECYCLE_GUARD:${spec.object}:delete_forbidden');
+         END`
+      );
+    }
+  }
+  return guarded;
+}
 
 /** Extracts the leading SQL keyword after skipping whitespace and SQL comments. */
 function leadingSqlVerb(sql: string): string {
@@ -159,6 +378,9 @@ function assertParticipantSqlAllowed(sql: string): void {
   if (typeof sql !== 'string' || sql.trim().length === 0) {
     throw new ControlStoreWorkerError('invalid-request', 'not-committed');
   }
+  if (FORBIDDEN_GUARD_IDENTIFIERS.test(sql)) {
+    throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+  }
   const verb = leadingSqlVerb(sql);
   if (!verb || FORBIDDEN_PARTICIPANT_SQL_VERBS.has(verb)) {
     throw new ControlStoreWorkerError('invalid-request', 'not-committed');
@@ -188,9 +410,9 @@ function createReadOnlyView(state: InternalTxState): StorageReadTx {
       }
       return result;
     } catch (error) {
-      if (error instanceof ControlStoreWorkerError) {
-        state.aborted = true;
-      }
+      // Any statement failure (including SQLite constraint/runtime errors) ends the transaction;
+      // handlers cannot catch it and still commit partial work (CR-STORAGE-INV-1222 #3, A4).
+      state.aborted = true;
       throw error;
     }
   };
@@ -206,11 +428,13 @@ function createReadOnlyView(state: InternalTxState): StorageReadTx {
 
 function createWriteTx(
   sqlite: Database.Database,
+  guardedObjects: ReadonlySet<CoreObjectName>,
   binding?: StorageTxBinding
 ): { readonly tx: StorageWriteTx; readonly state: InternalTxState } {
   const state: InternalTxState = {
     sqlite,
     mode: 'write',
+    guardedObjects,
     expired: false,
     aborted: false,
     mutationCount: 0,
@@ -239,9 +463,9 @@ function createWriteTx(
         }
         return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
       } catch (error) {
-        if (error instanceof ControlStoreWorkerError) {
-          state.aborted = true;
-        }
+        // Any statement failure (including SQLITE_CONSTRAINT_*, LIFECYCLE_GUARD aborts, syntax
+        // errors, or forbidden commands) poisons the enclosing transaction immediately (A4).
+        state.aborted = true;
         throw error;
       }
     },
@@ -257,6 +481,7 @@ function createReadTx(sqlite: Database.Database): {
   const state: InternalTxState = {
     sqlite,
     mode: 'read',
+    guardedObjects: new Set<CoreObjectName>(),
     expired: false,
     aborted: false,
     mutationCount: 0,
@@ -346,6 +571,55 @@ export function asReadOnlyTx(tx: StorageWriteTx): StorageReadTx {
   return state.readOnlyView;
 }
 
+/**
+ * Internal Database-only helper: acquires one connection-private SQLite TEMP guard row for a
+ * verified lifecycle create or transition inside `runLifecycleTransition` / `runObjectFactWrite`.
+ * Never exposed on `StorageWriteTx` or any cross-owner port.
+ */
+export function enterLifecycleGuard(
+  tx: StorageWriteTx,
+  guard: {
+    readonly object: CoreObjectName;
+    readonly subjectId: string;
+    readonly expectedFrom: string | null;
+    readonly expectedTo: string;
+    readonly mode: 'create' | 'transition';
+  }
+): { readonly guardId: number | bigint; readonly guardedTable: boolean } {
+  const state = readInternalTxState(tx);
+  if (!state || state.mode !== 'write') {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  assertTxStateAlive(state);
+  const info = state.sqlite
+    .prepare(
+      `INSERT INTO temp._openkit_lifecycle_guard (
+         object_name, subject_id, expected_from, expected_to, mode, touched
+       ) VALUES (?, ?, ?, ?, ?, 0)`
+    )
+    .run(guard.object, guard.subjectId, guard.expectedFrom, guard.expectedTo, guard.mode);
+  return {
+    guardId: info.lastInsertRowid,
+    guardedTable: state.guardedObjects.has(guard.object),
+  };
+}
+
+/**
+ * Internal Database-only helper: reads the actual SQLite trigger-verified `touched` count for a
+ * lifecycle guard row and removes the guard row cleanly.
+ */
+export function exitLifecycleGuard(tx: StorageWriteTx, guardId: number | bigint): number {
+  const state = readInternalTxState(tx);
+  if (!state || state.mode !== 'write' || !state.sqlite.open || !state.sqlite.inTransaction) {
+    return 0;
+  }
+  const row = state.sqlite
+    .prepare(`SELECT touched FROM temp._openkit_lifecycle_guard WHERE guard_id = ?`)
+    .get(guardId) as { readonly touched: number } | undefined;
+  state.sqlite.prepare(`DELETE FROM temp._openkit_lifecycle_guard WHERE guard_id = ?`).run(guardId);
+  return row?.touched ?? 0;
+}
+
 /** Options bounding one synchronous single-file write transaction inside `ControlStore.write`. */
 export interface ControlStoreWriteOptions {
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
@@ -408,6 +682,7 @@ export class ControlStore {
   private completeCheckpointAt: number | null = null;
   private successfulCommitMs = 0;
   private uncheckpointedSince: number | null = null;
+  private guardedObjects: ReadonlySet<CoreObjectName> | undefined;
 
   constructor(
     private readonly sqlite: Database.Database,
@@ -493,8 +768,9 @@ export class ControlStore {
       ? Math.max(0, Math.floor(clampRemainingMs(deadline, localLockCapMs)))
       : Math.max(0, Math.floor(localLockCapMs));
     const previousBusyTimeout = this.sqlite.pragma('busy_timeout', { simple: true }) as number;
+    this.guardedObjects ??= installLifecycleTempGuards(this.sqlite);
 
-    const { tx, state } = createWriteTx(this.sqlite, binding);
+    const { tx, state } = createWriteTx(this.sqlite, this.guardedObjects, binding);
     let enteredTx = false;
     let enteredCommit = false;
     this.active = true;
@@ -507,6 +783,12 @@ export class ControlStore {
       assertSynchronousValue(result);
 
       if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      const leakedGuards = this.sqlite
+        .prepare(`SELECT COUNT(*) AS count FROM temp._openkit_lifecycle_guard`)
+        .get() as { readonly count: number };
+      if (leakedGuards.count !== 0) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
 
@@ -560,11 +842,11 @@ export class ControlStore {
       }
 
       if (isNoSpace(error)) {
-        throw new ControlStoreNoSpaceError(error);
+        throw new ControlStoreNoSpaceError(error, { cause: error });
       }
       const driverCode = controlStoreDriverFailure(error);
       if (typeof driverCode === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(driverCode)) {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({ cause: error });
       }
       throw error;
     } finally {
@@ -600,6 +882,9 @@ export class ControlStore {
       this.sqlite.exec('BEGIN');
       const result = select(tx);
       assertSynchronousValue(result);
+      if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
       if (performance.now() - started > this.budget.maxReadMs) {
         throw new Error('Control database read exceeded its page budget.');
       }

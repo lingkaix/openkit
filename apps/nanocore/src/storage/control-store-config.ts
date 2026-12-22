@@ -35,8 +35,8 @@ export const CONTROL_STORE_BUDGET: ControlStoreBudget = {
 
 /** Scope-local overload; no transition was admitted when this error is thrown. */
 export class ControlStoreBusyError extends Error {
-  constructor() {
-    super('Control database admission is blocked by checkpoint pressure.');
+  constructor(options?: ErrorOptions) {
+    super('Control database admission is blocked by checkpoint pressure.', options);
     this.name = 'ControlStoreBusyError';
   }
 }
@@ -44,8 +44,8 @@ export class ControlStoreBusyError extends Error {
 /** A physical-capacity refusal with proved rollback; the original failure remains private. */
 export class ControlStoreNoSpaceError extends Error {
   /** Only the owning transaction can establish this definite non-commit classification. */
-  constructor(cause: unknown) {
-    super('Control database storage capacity is unavailable.', { cause });
+  constructor(cause: unknown, options?: ErrorOptions) {
+    super('Control database storage capacity is unavailable.', options ?? { cause });
     this.name = 'ControlStoreNoSpaceError';
   }
 }

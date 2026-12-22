@@ -49,6 +49,7 @@ import {
   createGate,
   expireGate,
   type GateActorAuthority,
+  type GateReadCaller,
   getGate,
   listGates,
   readGateLineage,
@@ -116,6 +117,24 @@ function makeActor(
     sessionId: `auth_${userId}`,
   };
 }
+
+function makeReadCaller(
+  actorId: string,
+  options: { readonly admin?: boolean; readonly policyPermits?: boolean } = {}
+): GateReadCaller {
+  return {
+    actorId,
+    actorAuthority: {
+      isDeploymentAdministrator: options.admin === true,
+      policyPermits: options.policyPermits !== false,
+      policyVersionId: 'pol_v1',
+    },
+  };
+}
+
+const OWNER_CALLER = makeReadCaller(OWNER_USER_ID);
+const SECOND_MEMBER_CALLER = makeReadCaller(SECOND_MEMBER_USER_ID);
+const OUTSIDER_CALLER = makeReadCaller(OUTSIDER_USER_ID);
 
 function initializeCoreSqlite(
   dataRoot: string,
@@ -244,7 +263,7 @@ function createPublicGateFixture(
   const generation = options.generation ?? 1;
   const dbPath = workspaceGenerationPath(workspaceRoot, WORKSPACE_ID, generation);
   const turnId = allocateEntityId('tu');
-  if (options.withCore) {
+  if (options.withCore !== false) {
     initializeCoreSqlite(dataRoot, WORKSPACE_ID, generation);
   }
   initializeWorkspaceSqlite(dbPath, [turnId]);
@@ -438,6 +457,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       turnId: fixture.turnId,
+      caller: OWNER_CALLER,
     });
     expect(waitingTurn?.status).toBe('Waiting');
     expect(waitingTurn?.revision).toBe(2);
@@ -460,7 +480,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     expect(approveRes.json.status).toBe('granted');
     expect(approveRes.json.resolvedAt).not.toBeNull();
 
-    const decidedGate = await getGate(fixture.dataRoot, fixture.target, approvalId);
+    const decidedGate = await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER);
     expect(decidedGate?.state).toBe('resolved');
     expect(decidedGate?.resolution).toBe('granted');
     expect(decidedGate?.claim).toBe('claimed');
@@ -470,6 +490,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       turnId: fixture.turnId,
+      caller: OWNER_CALLER,
     });
     expect(resumedTurn?.status).toBe('Queued');
     expect(resumedTurn?.revision).toBe(3);
@@ -574,9 +595,9 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     });
     expect(adminDeny.status).toBe(200);
     expect(adminDeny.json.status).toBe('denied');
-    expect((await getGate(fixture.dataRoot, fixture.target, approvalId))?.disposition).toBe(
-      'denied-not-executed'
-    );
+    expect(
+      (await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER))?.disposition
+    ).toBe('denied-not-executed');
   });
 
   it('proves question.answer, pending-request.withdraw, gate.expire, stale version refusal, and expiry refusal', async () => {
@@ -723,7 +744,13 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     });
     expect(expired.state).toBe('ended');
     expect(expired.ending).toBe('invalidated');
-    const listed = await listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, THREAD_ID);
+    const listed = await listGates(
+      fixture.dataRoot,
+      fixture.target,
+      WORKSPACE_ID,
+      OWNER_CALLER,
+      THREAD_ID
+    );
     expect(listed.length).toBe(3);
   });
 });
@@ -790,7 +817,7 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
           expectedTurnRevision: 2,
         }).catch((error: unknown) => error);
 
-        heldRead = getGate(fixture.dataRoot, fixture.target, approvalId).catch(
+        heldRead = getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER).catch(
           (error: unknown) => error
         );
 
@@ -825,7 +852,9 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     });
 
     // 2. Cold path after switch: gen 7 is NOT open in worker -> still MUST refuse!
-    await expect(getGate(fixture.dataRoot, fixture.target, approvalId)).rejects.toMatchObject({
+    await expect(
+      getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER)
+    ).rejects.toMatchObject({
       name: 'ControlStoreWorkerError',
       code: 'precondition',
       commit: 'not-committed',
@@ -837,7 +866,9 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     });
 
     // 3. Cached path: open gen 8 (succeeds and is still pending), then retry gen 7 -> MUST refuse!
-    expect((await getGate(fixture.dataRoot, targetGen8, approvalId))?.state).toBe('pending');
+    expect((await getGate(fixture.dataRoot, targetGen8, approvalId, OWNER_CALLER))?.state).toBe(
+      'pending'
+    );
     await expect(
       respondGate(fixture.dataRoot, fixture.target, {
         approvalRequestId: approvalId,
@@ -881,7 +912,9 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     } finally {
       coreDb.close();
     }
-    await expect(getGate(fixture.dataRoot, targetGen8, approvalId)).rejects.toMatchObject({
+    await expect(
+      getGate(fixture.dataRoot, targetGen8, approvalId, OWNER_CALLER)
+    ).rejects.toMatchObject({
       name: 'ControlStoreWorkerError',
       code: 'precondition',
       commit: 'not-committed',
@@ -907,6 +940,7 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     const wsRoot = join(dataRoot, 'workspaces', WORKSPACE_ID);
 
     // Case A: Predecessor `schema_migrations` ledger -> refused BEFORE writable open or sidecars.
+    const coreAdmitPath = initializeCoreSqlite(dataRoot, WORKSPACE_ID, 1);
     const predecessorPath = workspaceGenerationPath(wsRoot, WORKSPACE_ID, 1);
     initializeWorkspaceSqlite(predecessorPath, [allocateEntityId('tu')]);
     const predDb = new Database(predecessorPath);
@@ -929,6 +963,14 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     expect(existsSync(`${predecessorPath}-shm`)).toBe(false);
 
     // Case B: Unsupported Drizzle journal timestamp -> refused BEFORE writable open or sidecars.
+    const advanceCore = new Database(coreAdmitPath);
+    try {
+      advanceCore
+        .prepare(`UPDATE workspace_registry SET active_db_generation = 2 WHERE workspace_id = ?`)
+        .run(WORKSPACE_ID);
+    } finally {
+      advanceCore.close();
+    }
     const unsupportedPath = workspaceGenerationPath(wsRoot, WORKSPACE_ID, 2);
     initializeWorkspaceSqlite(unsupportedPath, [allocateEntityId('tu')]);
     const unsupDb = new Database(unsupportedPath);
@@ -989,9 +1031,9 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     }
 
     // Reopen and perform normal drained close -> MUST succeed with zero -wal / -shm sidecars!
-    expect((await getGate(cleanFixture.dataRoot, cleanFixture.target, approvalId))?.state).toBe(
-      'pending'
-    );
+    expect(
+      (await getGate(cleanFixture.dataRoot, cleanFixture.target, approvalId, OWNER_CALLER))?.state
+    ).toBe('pending');
     await getCoreStorageClient(cleanFixture.dataRoot).closeDb(cleanFixture.target.dbKey);
     expect(existsSync(`${cleanFixture.dbPath}-wal`)).toBe(false);
     expect(existsSync(`${cleanFixture.dbPath}-shm`)).toBe(false);
@@ -1039,7 +1081,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
     const triggerDb = new Database(fixture.dbPath);
     try {
       triggerDb.exec(
-        `CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events
+        `CREATE TRIGGER fail_audit_insert AFTER INSERT ON audit_events
          WHEN NEW.action = 'gate.respond'
          BEGIN SELECT RAISE(ABORT, 'SECRET_SQL_VALUE_12345'); END;`
       );
@@ -1074,14 +1116,26 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
     expect(String(auditErr)).not.toContain('SECRET_SQL_VALUE_12345');
 
     await shutdownAllCoreStorageClients();
-    expect((await getGate(fixture.dataRoot, fixture.target, approvalId))?.state).toBe('pending');
+    expect((await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER))?.state).toBe(
+      'pending'
+    );
     const turn = await readGateParentTurn(fixture.dataRoot, fixture.target, {
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       turnId: fixture.turnId,
+      caller: OWNER_CALLER,
     });
     expect(turn?.status).toBe('Waiting');
     expect(turn?.items.map((i) => i.type)).toEqual(['approval-request']);
+    const checkAuditRollback = new Database(fixture.dbPath, { readonly: true });
+    try {
+      const respondAudits = checkAuditRollback
+        .prepare(`SELECT COUNT(*) AS n FROM audit_events WHERE action = 'gate.respond'`)
+        .get() as { n: number };
+      expect(respondAudits.n).toBe(0);
+    } finally {
+      checkAuditRollback.close();
+    }
 
     // 2. Direct confinement probes: async/deferred audit, early COMMIT/PRAGMA/ATTACH, write-through-read,
     //    and non-cloneable pre-commit result rollback.
@@ -1106,6 +1160,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         lifecycleObjects: ['Gate'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1121,6 +1176,22 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
               liveAuthority: true,
             }),
             apply: (tx) => {
+              const nowIso = relativeIso(0);
+              tx.run(
+                `INSERT INTO pending_requests (
+                   request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
+                   kind, requester_kind, responsible_user_id, state, claim, delivery,
+                   created_at, updated_at, schema_version
+                 ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'pending', 'unclaimed', 'undelivered', ?, ?, 1)`,
+                input.gateId,
+                WORKSPACE_ID,
+                THREAD_ID,
+                probeTurnId,
+                allocateEntityId('it'),
+                OWNER_USER_ID,
+                nowIso,
+                nowIso
+              );
               tx.run(
                 `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
                  VALUES ('ws_deferred_audit_leak', 1, 1, '{}')`
@@ -1152,6 +1223,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly sql: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1169,6 +1241,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx) => {
@@ -1190,6 +1263,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly fn: () => number },
         receipt: { mode: 'none' },
         handler: (ctx) => {
@@ -1206,6 +1280,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v,
         handler: (ctx) => {
           return ctx.tx.get(
@@ -1334,6 +1409,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly marker: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: () => ({ ok: true }),
@@ -1390,6 +1466,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
       WORKSPACE_ID,
       1
     );
+    initializeCoreSqlite(cloneRoot, WORKSPACE_ID, 1);
     initializeWorkspaceSqlite(cloneDbPath, [allocateEntityId('tu')]);
 
     let handlerExecutions = 0;
@@ -1400,6 +1477,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly marker: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly marker: string },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1518,7 +1596,9 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
     } finally {
       lockDb.close();
     }
-    expect((await getGate(fixture.dataRoot, fixture.target, approvalId1))?.state).toBe('pending');
+    expect(
+      (await getGate(fixture.dataRoot, fixture.target, approvalId1, OWNER_CALLER))?.state
+    ).toBe('pending');
 
     const turn2 = fixture.insertFreshRunningTurn();
     const approvalId2 = allocateEntityId('ar');
@@ -1605,7 +1685,9 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
     await firstWrite.catch(() => undefined);
     clearTimeout(releaseTimer);
     await new Promise((r) => setTimeout(r, 40));
-    expect((await getGate(fixture.dataRoot, fixture.target, approvalId2))?.state).toBe('pending');
+    expect(
+      (await getGate(fixture.dataRoot, fixture.target, approvalId2, OWNER_CALLER))?.state
+    ).toBe('pending');
   });
 });
 
@@ -1638,6 +1720,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
             readonly lieChangedRows: boolean;
           },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1671,6 +1754,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         lifecycleObjects: ['Gate'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1703,6 +1787,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         lifecycleObjects: ['Gate'],
         validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
         bindSubject: (p) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
@@ -1883,15 +1968,16 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
       code: 'integrity',
       commit: 'not-committed',
     });
-    expect((await getGate(fixtureNoIdem.dataRoot, fixtureNoIdem.target, gateA))?.state).toBe(
-      'pending'
-    );
+    expect(
+      (await getGate(fixtureNoIdem.dataRoot, fixtureNoIdem.target, gateA, OWNER_CALLER))?.state
+    ).toBe('pending');
     expect(
       (
         await readGateParentTurn(fixtureNoIdem.dataRoot, fixtureNoIdem.target, {
           workspaceId: WORKSPACE_ID,
           threadId: THREAD_ID,
           turnId: fixtureNoIdem.turnId,
+          caller: OWNER_CALLER,
         })
       )?.status
     ).toBe('Waiting');
@@ -1943,9 +2029,9 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
       code: 'integrity',
       commit: 'not-committed',
     });
-    expect((await getGate(fixtureNoOrig.dataRoot, fixtureNoOrig.target, gateB))?.state).toBe(
-      'pending'
-    );
+    expect(
+      (await getGate(fixtureNoOrig.dataRoot, fixtureNoOrig.target, gateB, OWNER_CALLER))?.state
+    ).toBe('pending');
     const checkOrigDb = new Database(fixtureNoOrig.dbPath, { readonly: true });
     try {
       const idemCount = checkOrigDb
@@ -2152,7 +2238,9 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
     const client = getCoreStorageClient(fixture.dataRoot);
     // Warm up the off-Main worker thread with an explicit `open` + `read` before measuring steady-state.
     await client.openDb(fixture.target);
-    expect(await readGateLineage(fixture.dataRoot, fixture.target, 'ar_missing')).toBeNull();
+    expect(
+      await readGateLineage(fixture.dataRoot, fixture.target, 'ar_missing', OWNER_CALLER)
+    ).toBeNull();
 
     // Exercise all 4 envelope kinds (`open`, `close`, `write`, `read`) across 100 cycles (>500 off-Main ops).
     const monitor = monitorEventLoopDelay({ resolution: 1 });
@@ -2198,13 +2286,14 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
         });
         expect(res.status).toBe(200);
 
-        const gate = await getGate(fixture.dataRoot, fixture.target, gateId);
+        const gate = await getGate(fixture.dataRoot, fixture.target, gateId, OWNER_CALLER);
         expect(gate?.state).toBe('resolved');
 
         const turn = await readGateParentTurn(fixture.dataRoot, fixture.target, {
           workspaceId: WORKSPACE_ID,
           threadId,
           turnId,
+          caller: OWNER_CALLER,
         });
         expect(turn?.status).toBe('Queued');
       }
@@ -2220,5 +2309,745 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
     expect(monitor.count).toBeGreaterThanOrEqual(50);
     expect(p99Ms).toBeLessThanOrEqual(20);
     expect(p999Ms).toBeLessThanOrEqual(50);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Regressions for reclass-087ae12d0.md (A1, A2, A3, A4, A5, A6, B3, B4)
+// ---------------------------------------------------------------------------
+
+describe('reclass-087ae12d0 shared-path regressions', () => {
+  it('A1: refuses Workspace serving when core.sqlite or workspace_registry selection is absent or deleted', async () => {
+    const noCoreRoot = mkdtempSync(join(tmpdir(), 'openkit-a1-nocore-'));
+    tempRoots.push(noCoreRoot);
+    const wsDir = join(noCoreRoot, 'workspaces', WORKSPACE_ID);
+    const gen7Path = workspaceGenerationPath(wsDir, WORKSPACE_ID, 7);
+    const turnId = allocateEntityId('tu');
+    initializeWorkspaceSqlite(gen7Path, [turnId]);
+    const gen7Target = workspaceStorageTarget(WORKSPACE_ID, gen7Path, 7);
+
+    // Cold worker with NO core.sqlite must refuse before mutating gen7.
+    await expect(
+      createGate(noCoreRoot, gen7Target, {
+        requestId: allocateEntityId('ar'),
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'person',
+        responsibleUserId: OWNER_USER_ID,
+        expectedGeneration: 7,
+        expectedTurnRevision: 1,
+        approval: { kind: 'permission', title: 'No core', description: 'Must refuse.' },
+      })
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'precondition',
+      commit: 'not-committed',
+    });
+
+    const checkNoCore = new Database(gen7Path, { readonly: true });
+    try {
+      const count = checkNoCore.prepare(`SELECT COUNT(*) AS n FROM pending_requests`).get() as {
+        n: number;
+      };
+      expect(count.n).toBe(0);
+    } finally {
+      checkNoCore.close();
+    }
+
+    // Deleted Workspace in core.sqlite must also stay refused.
+    const corePath = initializeCoreSqlite(noCoreRoot, WORKSPACE_ID, 7);
+    const delCore = new Database(corePath);
+    try {
+      delCore
+        .prepare(
+          `UPDATE workspace_registry SET lifecycle_state = 'deleted', active_db_generation = NULL WHERE workspace_id = ?`
+        )
+        .run(WORKSPACE_ID);
+    } finally {
+      delCore.close();
+    }
+    await expect(
+      createGate(noCoreRoot, gen7Target, {
+        requestId: allocateEntityId('ar'),
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'person',
+        responsibleUserId: OWNER_USER_ID,
+        expectedGeneration: 7,
+        expectedTurnRevision: 1,
+        approval: { kind: 'permission', title: 'Deleted ws', description: 'Must refuse.' },
+      })
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'precondition',
+      commit: 'not-committed',
+    });
+  });
+
+  it('A2: requires current authority on every registered operation and gates disclosure on gate.get/gate.list', async () => {
+    // Part 1: Registering a write or read without an `authorize` decision must fail closed.
+    expect(() =>
+      defineOwnerStorageOperations('History', {
+        noAuthRead: {
+          kind: 'read',
+          op: 'probe.no-auth-read',
+          families: ['workspace'],
+          validateInput: (p: unknown) => p as { readonly workspaceId: string },
+          bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+          validateOutput: (v: unknown) => v,
+          handler: () => 'leaked',
+        } as never,
+      })
+    ).toThrow(/authorize/i);
+
+    // Part 2: gate.get and gate.list must enforce current caller authority and private Thread boundaries.
+    const fixture = createPublicGateFixture();
+    const privateThreadId = allocateEntityId('th');
+    const privateTurnId = allocateEntityId('tu');
+    const seedPrivate = new Database(fixture.dbPath);
+    try {
+      const now = relativeIso(0);
+      const deadlineAt = relativeIso(24 * 60 * 60 * 1000);
+      seedPrivate
+        .prepare(
+          `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+           VALUES (?, ?, 'active', 1, 1, ?)`
+        )
+        .run(
+          privateThreadId,
+          WORKSPACE_ID,
+          JSON.stringify({
+            id: privateThreadId,
+            workspaceId: WORKSPACE_ID,
+            visibility: 'private',
+            privateOwnerUserId: OWNER_USER_ID,
+            createdAt: now,
+          })
+        );
+      seedPrivate
+        .prepare(
+          `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
+           VALUES (?, ?, 'Running', 1, 1, ?)`
+        )
+        .run(
+          privateTurnId,
+          privateThreadId,
+          JSON.stringify({
+            id: privateTurnId,
+            threadId: privateThreadId,
+            startedAt: now,
+            deadlineAt,
+          })
+        );
+    } finally {
+      seedPrivate.close();
+    }
+
+    const privateGateId = allocateEntityId('ar');
+    await createGate(fixture.dataRoot, fixture.target, {
+      requestId: privateGateId,
+      workspaceId: WORKSPACE_ID,
+      threadId: privateThreadId,
+      raisingTurnId: privateTurnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'person',
+      responsibleUserId: OWNER_USER_ID,
+      expectedGeneration: fixture.generation,
+      expectedTurnRevision: 1,
+      approval: { kind: 'permission', title: 'Private gate', description: 'Owner private thread.' },
+    });
+
+    // Unauthenticated / missing caller input on gate.get must be refused at the registry boundary.
+    const rawClient = getCoreStorageClient(fixture.dataRoot);
+    await expect(
+      rawClient.read(
+        fixture.target,
+        {
+          kind: 'read',
+          op: 'gate.get',
+          owner: 'History',
+          families: ['workspace'],
+        } as never,
+        { workspaceId: WORKSPACE_ID, requestId: privateGateId } as never
+      )
+    ).rejects.toThrow();
+
+    // Non-member outsider and policy-denied caller are refused 403 before handler executes.
+    await expect(
+      getGate(fixture.dataRoot, fixture.target, privateGateId, OUTSIDER_CALLER)
+    ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
+    await expect(
+      listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, OUTSIDER_CALLER)
+    ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
+    await expect(
+      getGate(
+        fixture.dataRoot,
+        fixture.target,
+        privateGateId,
+        makeReadCaller(OWNER_USER_ID, { policyPermits: false })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
+
+    // Private Thread Gate: owner sees it, another active member gets null / omitted from list!
+    expect(
+      (await getGate(fixture.dataRoot, fixture.target, privateGateId, OWNER_CALLER))?.requestId
+    ).toBe(privateGateId);
+    expect(
+      await getGate(fixture.dataRoot, fixture.target, privateGateId, SECOND_MEMBER_CALLER)
+    ).toBeNull();
+    const secondMemberList = await listGates(
+      fixture.dataRoot,
+      fixture.target,
+      WORKSPACE_ID,
+      SECOND_MEMBER_CALLER
+    );
+    expect(secondMemberList.some((g) => g.requestId === privateGateId)).toBe(false);
+
+    // Shared Thread Gate with sensitive governedIntent: responsible user sees it; non-decider
+    // member gets approved redacted projection (`governedIntent: null`, `answerMap: null`).
+    const sharedGateId = allocateEntityId('ar');
+    await createGate(fixture.dataRoot, fixture.target, {
+      requestId: sharedGateId,
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      raisingTurnId: fixture.turnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'person',
+      responsibleUserId: OWNER_USER_ID,
+      expectedGeneration: fixture.generation,
+      expectedTurnRevision: 1,
+      governedIntent: { operation: 'resource.grant', secretScope: 'private-detail' },
+      approval: { kind: 'permission', title: 'Shared gate', description: 'Shared thread.' },
+    });
+    const ownerView = await getGate(fixture.dataRoot, fixture.target, sharedGateId, OWNER_CALLER);
+    expect(ownerView?.governedIntent).toEqual({
+      operation: 'resource.grant',
+      secretScope: 'private-detail',
+    });
+    const memberView = await getGate(
+      fixture.dataRoot,
+      fixture.target,
+      sharedGateId,
+      SECOND_MEMBER_CALLER
+    );
+    expect(memberView?.requestId).toBe(sharedGateId);
+    expect(memberView?.governedIntent).toBeNull();
+    expect(memberView?.answerMap).toBeNull();
+
+    // Denied `authorize` stops execution BEFORE handler runs (handlerRuns stays 0).
+    let handlerRuns = 0;
+    const deniedBundle = defineOwnerStorageOperations('History', {
+      blockedWrite: {
+        kind: 'write',
+        op: 'probe.blocked-write',
+        families: ['workspace'],
+        validateInput: (p: unknown) => p as { readonly workspaceId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: false, refusal: 'workspace_access_denied' }),
+        validateOutput: (v: unknown) => v as string,
+        receipt: { mode: 'none' },
+        handler: () => {
+          handlerRuns += 1;
+          return 'must-not-run';
+        },
+      },
+    });
+    const deniedReg = createStorageOperationRegistry([deniedBundle]);
+    const checkDb = new Database(fixture.dbPath);
+    try {
+      expect(() =>
+        executeRegisteredStorageWrite(
+          deniedReg,
+          checkDb,
+          `workspace:${WORKSPACE_ID}`,
+          'workspace',
+          fixture.generation,
+          'probe.blocked-write',
+          { workspaceId: WORKSPACE_ID }
+        )
+      ).toThrow();
+      expect(handlerRuns).toBe(0);
+    } finally {
+      checkDb.close();
+    }
+  });
+
+  it('A3: never forwards arbitrary free-form error text across serializeStorageError', () => {
+    const marker = 'ARBITRARY_SYNTHETIC_MARKER_A3';
+    const fakeRefusal = Object.assign(new Error(`Sensitive ${marker}`), {
+      code: 'conflict',
+      status: 409,
+    });
+    const serializedFake = serializeStorageError(fakeRefusal, 'gate.respond');
+    expect(JSON.stringify(serializedFake)).not.toContain(marker);
+    expect(serializedFake.kind).toBe('ControlStoreWorkerError');
+
+    const lifecycleErr = new LifecycleGateError(
+      'History',
+      'Gate',
+      'state_mismatch',
+      `Free text ${marker}`,
+      'G_1'
+    );
+    const serializedLifecycle = serializeStorageError(lifecycleErr, 'gate.respond');
+    expect(JSON.stringify(serializedLifecycle)).not.toContain(marker);
+    expect(serializedLifecycle.kind).toBe('LifecycleGateError');
+
+    const domainErr = new ControlStoreWorkerError('precondition', 'not-committed', {
+      operation: 'gate.respond',
+      code: 'pending_request_conflict',
+      message: `Arbitrary ${marker}`,
+      status: 409,
+    });
+    const serializedDomain = serializeStorageError(domainErr, 'gate.respond');
+    expect(JSON.stringify(serializedDomain)).not.toContain(marker);
+    expect(serializedDomain).toMatchObject({
+      kind: 'OperationRefusal',
+      code: 'pending_request_conflict',
+      status: 409,
+    });
+  });
+
+  it('A4: poisons the transaction on any caught SQLite statement failure so partial work cannot commit', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-a4-poison-'));
+    tempRoots.push(root);
+    const dbPath = workspaceGenerationPath(join(root, 'workspaces', WORKSPACE_ID), WORKSPACE_ID, 1);
+    initializeWorkspaceSqlite(dbPath, [allocateEntityId('tu')]);
+
+    const probeBundle = defineOwnerStorageOperations('History', {
+      swallowSqlError: {
+        kind: 'write',
+        op: 'probe.swallow-sql-error',
+        families: ['workspace'],
+        validateInput: (p: unknown) => p as { readonly workspaceId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
+        validateOutput: (v: unknown) => v as string,
+        receipt: { mode: 'none' },
+        handler: (ctx) => {
+          ctx.tx.run(
+            `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+             VALUES ('ws_partial_must_rollback', 1, 1, '{}')`
+          );
+          try {
+            ctx.tx.run(
+              `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+               VALUES (NULL, 1, 1, '{}')`
+            );
+          } catch {
+            // Handler catches SQLITE_CONSTRAINT_NOTNULL and attempts to return normally.
+          }
+          return 'ok';
+        },
+      },
+    });
+    const registry = createStorageOperationRegistry([probeBundle]);
+
+    const sqlite = new Database(dbPath);
+    try {
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          sqlite,
+          `workspace:${WORKSPACE_ID}`,
+          'workspace',
+          1,
+          'probe.swallow-sql-error',
+          { workspaceId: WORKSPACE_ID }
+        )
+      ).toThrow(ControlStoreWorkerError);
+
+      const leaked = sqlite
+        .prepare(`SELECT id FROM control_workspaces WHERE id = 'ws_partial_must_rollback'`)
+        .get();
+      expect(leaked).toBeUndefined();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('A5: refuses lifecycle updates to a different subject row and blocks direct lifecycle state writes outside the runner', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-a5-subject-'));
+    tempRoots.push(root);
+    const dbPath = workspaceGenerationPath(join(root, 'workspaces', WORKSPACE_ID), WORKSPACE_ID, 1);
+    const turnId = allocateEntityId('tu');
+    initializeWorkspaceSqlite(dbPath, [turnId]);
+    const gateA = allocateEntityId('ar');
+    const gateB = allocateEntityId('ar');
+    const now = relativeIso(0);
+
+    const seed = new Database(dbPath);
+    try {
+      const insertGate = seed.prepare(
+        `INSERT INTO pending_requests (
+           request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
+           kind, requester_kind, responsible_user_id, state, claim, delivery,
+           created_at, updated_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'pending', 'unclaimed', 'undelivered', ?, ?, 1)`
+      );
+      insertGate.run(
+        gateA,
+        WORKSPACE_ID,
+        THREAD_ID,
+        turnId,
+        allocateEntityId('it'),
+        OWNER_USER_ID,
+        now,
+        now
+      );
+      insertGate.run(
+        gateB,
+        WORKSPACE_ID,
+        THREAD_ID,
+        turnId,
+        allocateEntityId('it'),
+        OWNER_USER_ID,
+        now,
+        now
+      );
+    } finally {
+      seed.close();
+    }
+
+    const probeBundle = defineOwnerStorageOperations('History', {
+      wrongSubjectEdge: {
+        kind: 'write',
+        op: 'probe.wrong-subject-edge',
+        families: ['workspace'],
+        lifecycleObjects: ['Gate'],
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateA: string; readonly gateB: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
+        validateOutput: (v: unknown) => v as string,
+        receipt: { mode: 'none' },
+        handler: (ctx, input) => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Gate',
+            ownerModule: 'History',
+            edgeId: 'G_1',
+            subjectId: input.gateA,
+            originalKey: `gate:G_1:${input.gateA}`,
+            nextState: 'Approved',
+            load: () => ({
+              row: { request_id: input.gateA },
+              currentState: 'Pending',
+              versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+            }),
+            authorize: () => true,
+            apply: (tx) => {
+              const res = tx.run(
+                `UPDATE pending_requests SET state = 'resolved', resolution = 'granted'
+                 WHERE request_id = ? AND state = 'pending'`,
+                input.gateB
+              );
+              return { output: 'wrong-subject-mutated', changedRows: res.changes };
+            },
+          });
+          return 'ok';
+        },
+      },
+      unrelatedTableEdge: {
+        kind: 'write',
+        op: 'probe.unrelated-table-edge',
+        families: ['workspace'],
+        lifecycleObjects: ['Gate'],
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateA: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
+        validateOutput: (v: unknown) => v as string,
+        receipt: { mode: 'none' },
+        handler: (ctx, input) => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Gate',
+            ownerModule: 'History',
+            edgeId: 'G_1',
+            subjectId: input.gateA,
+            originalKey: `gate:G_1:fake:${input.gateA}`,
+            nextState: 'Approved',
+            load: () => ({
+              row: { request_id: input.gateA },
+              currentState: 'Pending',
+              versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+            }),
+            authorize: () => true,
+            apply: (tx) => {
+              const res = tx.run(
+                `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+                 VALUES ('ws_fake_edge_mutation', 1, 1, '{}')`
+              );
+              return { output: 'unrelated-mutated', changedRows: res.changes };
+            },
+          });
+          return 'ok';
+        },
+      },
+      directStateWrite: {
+        kind: 'write',
+        op: 'probe.direct-state-write',
+        families: ['workspace'],
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateA: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
+        authorize: () => ({ allowed: true, grant: { ok: true } }),
+        validateOutput: (v: unknown) => v as string,
+        receipt: { mode: 'none' },
+        handler: (ctx, input) => {
+          ctx.tx.run(
+            `UPDATE pending_requests SET state = 'resolved', resolution = 'granted' WHERE request_id = ?`,
+            input.gateA
+          );
+          return 'bypassed';
+        },
+      },
+    });
+    const registry = createStorageOperationRegistry([probeBundle]);
+
+    const sqlite = new Database(dbPath);
+    try {
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          sqlite,
+          `workspace:${WORKSPACE_ID}`,
+          'workspace',
+          1,
+          'probe.wrong-subject-edge',
+          { workspaceId: WORKSPACE_ID, gateA, gateB }
+        )
+      ).toThrow(LifecycleGateError);
+
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          sqlite,
+          `workspace:${WORKSPACE_ID}`,
+          'workspace',
+          1,
+          'probe.unrelated-table-edge',
+          { workspaceId: WORKSPACE_ID, gateA }
+        )
+      ).toThrow(LifecycleGateError);
+
+      expect(() =>
+        executeRegisteredStorageWrite(
+          registry,
+          sqlite,
+          `workspace:${WORKSPACE_ID}`,
+          'workspace',
+          1,
+          'probe.direct-state-write',
+          { workspaceId: WORKSPACE_ID, gateA }
+        )
+      ).toThrow();
+
+      const rows = sqlite
+        .prepare(`SELECT request_id, state FROM pending_requests WHERE request_id IN (?, ?)`)
+        .all(gateA, gateB) as Array<{ request_id: string; state: string }>;
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row.state).toBe('pending');
+      const commits = sqlite
+        .prepare(`SELECT COUNT(*) AS n FROM lifecycle_original_commits`)
+        .get() as { n: number };
+      expect(commits.n).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('A6: refuses receipts with NULL expiry or mismatched stored command/requestId/scope/responseId', async () => {
+    const fixture = createPublicGateFixture();
+    const approvalA = allocateEntityId('ar');
+    const approvalB = allocateEntityId('ar');
+    await createGate(fixture.dataRoot, fixture.target, {
+      requestId: approvalA,
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      raisingTurnId: fixture.turnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'person',
+      responsibleUserId: OWNER_USER_ID,
+      expectedGeneration: fixture.generation,
+      expectedTurnRevision: 1,
+      approval: { kind: 'permission', title: 'Gate A', description: 'A' },
+    });
+    const reqId = randomUUID();
+    const first = await fixture.postOperation('approval.respond', {
+      actor: makeActor(OWNER_USER_ID),
+      requestId: reqId,
+      body: {
+        approvalRequestId: approvalA,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        turnId: fixture.turnId,
+        decision: 'granted',
+      },
+    });
+    expect(first.status).toBe(200);
+
+    // Part 1: NULL expiry on an old 2010 receipt must be refused (never live indefinitely).
+    await shutdownAllCoreStorageClients();
+    const tamper1 = new Database(fixture.dbPath);
+    try {
+      tamper1
+        .prepare(
+          `UPDATE idempotency_requests SET created_at = '2010-01-01T00:00:00.000Z', expires_at = NULL WHERE request_id = ?`
+        )
+        .run(reqId);
+    } finally {
+      tamper1.close();
+    }
+    const nullExpiryReplay = await fixture.postOperation('approval.respond', {
+      actor: makeActor(OWNER_USER_ID),
+      requestId: reqId,
+      body: {
+        approvalRequestId: approvalA,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        turnId: fixture.turnId,
+        decision: 'granted',
+      },
+    });
+    expect(nullExpiryReplay.status).toBe(409);
+    expect((nullExpiryReplay.json.error as Record<string, unknown>).code).toBe('recovery_required');
+
+    // Part 2: Mismatched stored command_name / response_id with future expiry must be refused.
+    await shutdownAllCoreStorageClients();
+    const tamper2 = new Database(fixture.dbPath);
+    try {
+      tamper2
+        .prepare(
+          `UPDATE idempotency_requests
+           SET command_name = 'other.command', response_id = ?, expires_at = ?
+           WHERE request_id = ?`
+        )
+        .run(approvalB, relativeIso(24 * 60 * 60 * 1000), reqId);
+    } finally {
+      tamper2.close();
+    }
+    const mismatchedReplay = await fixture.postOperation('approval.respond', {
+      actor: makeActor(OWNER_USER_ID),
+      requestId: reqId,
+      body: {
+        approvalRequestId: approvalA,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        turnId: fixture.turnId,
+        decision: 'granted',
+      },
+    });
+    expect(mismatchedReplay.status).toBe(409);
+    expect((mismatchedReplay.json.error as Record<string, unknown>).code).toBe('recovery_required');
+  });
+
+  it('B3: reports failed drain and failed clean close explicitly from shutdown()', async () => {
+    const fixture = createPublicGateFixture();
+    // Part 1: Held write lock -> drain times out -> write rejects as unknown AND shutdown({ drain: true }) rejects.
+    const client1 = new CoreStorageClient(fixture.dataRoot);
+    await client1.openDb(fixture.target);
+    const lockConn = new Database(fixture.dbPath);
+    try {
+      lockConn.exec('BEGIN IMMEDIATE');
+      const inFlight = client1.write(
+        fixture.target,
+        {
+          kind: 'write',
+          op: 'gate.create',
+          owner: 'History',
+          families: ['workspace'],
+        } as never,
+        {
+          requestId: allocateEntityId('ar'),
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          raisingTurnId: fixture.turnId,
+          requestItemId: allocateEntityId('it'),
+          kind: 'approval',
+          requesterKind: 'person',
+          responsibleUserId: OWNER_USER_ID,
+          expectedGeneration: fixture.generation,
+          expectedTurnRevision: 1,
+          approval: { kind: 'permission', title: 'Locked', description: 'Held lock.' },
+        } as never
+      );
+      await new Promise((res) => setTimeout(res, 20));
+      const [writeResult, shutdownResult] = await Promise.allSettled([
+        inFlight,
+        client1.shutdown({ drain: true, drainTimeoutMs: 15 }),
+      ]);
+      expect(writeResult.status).toBe('rejected');
+      if (writeResult.status === 'rejected') {
+        expect(writeResult.reason).toMatchObject({
+          name: 'ControlStoreWorkerError',
+          commit: 'unknown',
+        });
+      }
+      expect(shutdownResult.status).toBe('rejected');
+      // Shutdown must NOT manually delete WAL/SHM sidecars while the external lock connection is open.
+      expect(existsSync(`${fixture.dbPath}-wal`)).toBe(true);
+    } finally {
+      if (lockConn.inTransaction) lockConn.exec('ROLLBACK');
+      lockConn.close();
+    }
+
+    // Part 2: Default shutdown() (no drain option) must NOT suppress a failed clean close.
+    const client2 = new CoreStorageClient(fixture.dataRoot);
+    await client2.openDb(fixture.target);
+    const readerConn = new Database(fixture.dbPath, { readonly: true });
+    try {
+      readerConn.exec('BEGIN');
+      readerConn.prepare(`SELECT COUNT(*) FROM control_workspaces`).get();
+      await expect(client2.shutdown()).rejects.toThrow(ControlStoreWorkerError);
+    } finally {
+      if (readerConn.inTransaction) readerConn.exec('ROLLBACK');
+      readerConn.close();
+    }
+  });
+
+  it('B4: reconciles P21, P188 and active module-map operations with storage-worker-entry.ts', async () => {
+    const p03Mod = (await import('./storage/lifecycle-commit-p03.js')) as Record<string, unknown>;
+    expect('runSingleFileTransaction' in p03Mod).toBe(false);
+
+    const moduleMap = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL('../../../docs/core/module-map.json', import.meta.url)),
+        'utf8'
+      )
+    ) as {
+      readonly modules: Array<{
+        readonly id: string;
+        readonly ports: Array<{ readonly id: string; readonly exports: readonly string[] }>;
+      }>;
+      readonly operations: { readonly entries: Record<string, unknown> };
+    };
+    const dbMod = moduleMap.modules.find((m) => m.id === 'Database')!;
+    const p21 = dbMod.ports.find((p) => p.id === 'P21')!;
+    const p188 = dbMod.ports.find((p) => p.id === 'P188')!;
+    expect(p21.exports).not.toContain('runSingleFileTransaction');
+    expect(p188.exports).not.toContain('StorageReplayAuthorizer');
+    expect(p188.exports).toContain('StorageReadTx');
+    expect(p188.exports).toContain('StorageWriteTx');
+    expect(p188.exports).toContain('StoredIdempotencyReceipt');
+    expect(Object.keys(moduleMap.operations.entries).sort()).toEqual([
+      'gate.answer',
+      'gate.create',
+      'gate.expire',
+      'gate.get',
+      'gate.lineage',
+      'gate.list',
+      'gate.read-turn',
+      'gate.respond',
+      'gate.withdraw',
+    ]);
   });
 });

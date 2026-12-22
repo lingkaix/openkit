@@ -66,6 +66,97 @@ export interface StorageWriteIdempotency {
   readonly responseId?: string | undefined;
 }
 
+/** Closed non-secret diagnostic tuple permitted across the worker boundary (CR-STORAGE-INV-1222 #2). */
+export interface StorageErrorDiagnostic {
+  readonly owner?: CoreOwnerModuleId | undefined;
+  readonly check?: string | undefined;
+  readonly stage?: string | undefined;
+}
+
+/**
+ * Closed catalog of approved public refusal codes and their fixed safe messages permitted across
+ * the off-Main worker boundary (CR-STORAGE-INV-1222 #2, A-DOC-15, A-FLT-62, A3).
+ *
+ * Arbitrary or caller-derived `error.message` strings are NEVER forwarded across the boundary.
+ */
+export const APPROVED_STORAGE_REFUSALS = {
+  invalid_request: { status: 400, message: 'Invalid request.' },
+  workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
+  pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
+  forbidden: { status: 403, message: 'Operation is not permitted.' },
+  pending_request_not_found: { status: 404, message: 'Pending request not found.' },
+  not_found: { status: 404, message: 'Requested record not found.' },
+  conflict: { status: 409, message: 'Operation conflict.' },
+  idempotency_key_conflict: {
+    status: 409,
+    message: 'The requestId was already used for different command input.',
+  },
+  pending_request_conflict: { status: 409, message: 'Pending request version conflict.' },
+  pending_request_already_decided: {
+    status: 409,
+    message: 'Pending request has already been decided.',
+  },
+  pending_request_expired: { status: 409, message: 'Pending request has expired.' },
+  pending_request_not_expired: {
+    status: 409,
+    message: 'Pending request has not reached its expiry deadline yet.',
+  },
+  pending_request_parent_invalid: {
+    status: 409,
+    message: 'Pending request parent state is not active.',
+  },
+  recovery_required: {
+    status: 409,
+    message: 'Recovery is required before retrying this operation.',
+  },
+} as const;
+
+/** Closed union of approved public refusal codes crossing the off-Main storage boundary. */
+export type ApprovedStorageRefusalCode = keyof typeof APPROVED_STORAGE_REFUSALS;
+
+/**
+ * Branded refusal thrown by registered off-Main storage handlers (CR-STORAGE-INV-1222 #2, A3).
+ *
+ * Accepts ONLY a code from `APPROVED_STORAGE_REFUSALS` and binds its public message and HTTP status
+ * strictly from that fixed catalog — free-form error text cannot cross the worker boundary.
+ */
+export class StorageOperationRefusalError extends Error {
+  public readonly code: ApprovedStorageRefusalCode;
+  public readonly status: number;
+  public readonly diagnostic?: StorageErrorDiagnostic | undefined;
+
+  public constructor(
+    code: ApprovedStorageRefusalCode,
+    diagnostic?: StorageErrorDiagnostic,
+    options?: ErrorOptions
+  ) {
+    const entry = APPROVED_STORAGE_REFUSALS[code];
+    if (!entry) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    super(entry.message, options);
+    this.name = 'StorageOperationRefusalError';
+    this.code = code;
+    this.status = entry.status;
+    this.diagnostic = diagnostic;
+  }
+}
+
+/**
+ * Mandatory current-authority decision returned synchronously by every registered operation's
+ * `authorize` (and `receipt.authorizeReplay`) before any write handler runs or data is disclosed
+ * (CR-STORAGE-INV-1222 #2, A2).
+ */
+export type StorageAuthorityDecision<TGrant = unknown> =
+  | {
+      readonly allowed: true;
+      readonly grant: SyncValue<TGrant>;
+    }
+  | {
+      readonly allowed: false;
+      readonly refusal?: ApprovedStorageRefusalCode | undefined;
+    };
+
 /** Context supplied to every registered off-Main synchronous write handler. */
 export interface StorageWriteContext {
   readonly tx: StorageWriteTx;
@@ -84,8 +175,8 @@ export interface StorageReadContext {
   readonly generation: number | undefined;
 }
 
-/** Registered write receipt contract (CR-STORAGE-INV-1222 #5): declared on the operation, never optional by missing table. */
-export type StorageReceiptContract<TPayload = unknown, TResult = unknown> =
+/** Registered write receipt contract (CR-STORAGE-INV-1222 #2, #5): declared on the operation, never optional by missing table. */
+export type StorageReceiptContract<TPayload = unknown, TResult = unknown, TReplayGrant = unknown> =
   | { readonly mode: 'none' }
   | {
       readonly mode: 'required';
@@ -93,14 +184,25 @@ export type StorageReceiptContract<TPayload = unknown, TResult = unknown> =
       readonly ttlMs?: number | undefined;
       readonly keyFromInput: RejectAsync<(payload: TPayload) => SyncValue<ReceiptDescriptor>>;
       /**
-       * Re-checks current read authority and projects CURRENT state from the owner (never stored bytes).
-       * Runs BEFORE revealing `idempotency_key_conflict` or returning a replayed result.
+       * Mandatory current replay read-authority decision (distinct from mutation permission, A2).
+       * Runs inside the read-only view BEFORE revealing `idempotency_key_conflict` or projecting data.
+       */
+      readonly authorizeReplay: RejectAsync<
+        (
+          ctx: StorageReadContext,
+          payload: TPayload,
+          receipt: StoredIdempotencyReceipt
+        ) => SyncValue<StorageAuthorityDecision<TReplayGrant>>
+      >;
+      /**
+       * Projects CURRENT state from the owner (never stored bytes) after `authorizeReplay` succeeds.
        */
       readonly projectReplay: RejectAsync<
         (
           tx: StorageReadTx,
           payload: TPayload,
-          receipt: StoredIdempotencyReceipt
+          receipt: StoredIdempotencyReceipt,
+          grant: TReplayGrant
         ) => SyncValue<TResult>
       >;
       /**
@@ -117,23 +219,27 @@ export type StorageReceiptContract<TPayload = unknown, TResult = unknown> =
     };
 
 /** Synchronous write callback; Promise / thenable results are excluded at compile time and runtime. */
-export type StorageWriteHandler<TPayload = unknown, TResult = unknown> = (
+export type StorageWriteHandler<TPayload = unknown, TResult = unknown, TGrant = unknown> = (
   ctx: StorageWriteContext,
-  payload: TPayload
+  payload: TPayload,
+  grant: TGrant
 ) => SyncValue<TResult>;
 
 /** Synchronous read callback; Promise / thenable results are excluded at compile time and runtime. */
-export type StorageReadHandler<TPayload = unknown, TResult = unknown> = (
+export type StorageReadHandler<TPayload = unknown, TResult = unknown, TGrant = unknown> = (
   ctx: StorageReadContext,
-  payload: TPayload
+  payload: TPayload,
+  grant: TGrant
 ) => SyncValue<TResult>;
 
-/** Declared write operation spec bound to its deciding owner, families, validators, receipt, and lifecycle objects. */
+/** Declared write operation spec bound to its deciding owner, authority decision, families, validators, receipt, and lifecycle objects. */
 export interface StorageWriteSpec<
   TOp extends string = string,
   TScope extends StorageScope = StorageScope,
   TPayload = unknown,
   TResult = unknown,
+  TGrant = unknown,
+  TReplayGrant = unknown,
 > {
   readonly kind: 'write';
   readonly op: TOp;
@@ -141,25 +247,32 @@ export interface StorageWriteSpec<
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly validateInput: (payload: unknown) => SyncValue<TPayload>;
   readonly bindSubject: (payload: TPayload) => SyncValue<string>;
-  readonly validateOutput: (value: unknown) => SyncValue<TResult>;
-  readonly receipt: StorageReceiptContract<TPayload, TResult>;
-  readonly handler: StorageWriteHandler<TPayload, TResult>;
+  readonly authorize: RejectAsync<
+    (ctx: StorageReadContext, payload: TPayload) => SyncValue<StorageAuthorityDecision<TGrant>>
+  >;
+  readonly validateOutput: (value: unknown, grant?: TGrant | TReplayGrant) => SyncValue<TResult>;
+  readonly receipt: StorageReceiptContract<TPayload, TResult, TReplayGrant>;
+  readonly handler: StorageWriteHandler<TPayload, TResult, TGrant>;
 }
 
-/** Declared read operation spec bound to its deciding owner, families, and runtime input/output contracts. */
+/** Declared read operation spec bound to its deciding owner, authority decision, families, and approved output projection. */
 export interface StorageReadSpec<
   TOp extends string = string,
   TScope extends StorageScope = StorageScope,
   TPayload = unknown,
   TResult = unknown,
+  TGrant = unknown,
 > {
   readonly kind: 'read';
   readonly op: TOp;
   readonly families: readonly [TScope, ...TScope[]];
   readonly validateInput: (payload: unknown) => SyncValue<TPayload>;
   readonly bindSubject: (payload: TPayload) => SyncValue<string>;
-  readonly validateOutput: (value: unknown) => SyncValue<TResult>;
-  readonly handler: StorageReadHandler<TPayload, TResult>;
+  readonly authorize: RejectAsync<
+    (ctx: StorageReadContext, payload: TPayload) => SyncValue<StorageAuthorityDecision<TGrant>>
+  >;
+  readonly validateOutput: (value: unknown, grant: TGrant) => SyncValue<TResult>;
+  readonly handler: StorageReadHandler<TPayload, TResult, TGrant>;
 }
 
 /** Any declared operation spec within an owner bundle. */
@@ -171,7 +284,11 @@ export type AnyStorageOperationSpec =
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
-      readonly validateOutput: (value: unknown) => unknown;
+      readonly authorize: (
+        ctx: StorageReadContext,
+        payload: never
+      ) => StorageAuthorityDecision<unknown>;
+      readonly validateOutput: (value: unknown, grant?: never) => unknown;
       readonly receipt:
         | { readonly mode: 'none' }
         | {
@@ -179,10 +296,16 @@ export type AnyStorageOperationSpec =
             readonly commandName: string;
             readonly ttlMs?: number | undefined;
             readonly keyFromInput: (payload: never) => ReceiptDescriptor;
+            readonly authorizeReplay: (
+              ctx: StorageReadContext,
+              payload: never,
+              receipt: StoredIdempotencyReceipt
+            ) => StorageAuthorityDecision<unknown>;
             readonly projectReplay: (
               tx: StorageReadTx,
               payload: never,
-              receipt: StoredIdempotencyReceipt
+              receipt: StoredIdempotencyReceipt,
+              grant: never
             ) => unknown;
             readonly checkPriorEffectOnMiss: (
               tx: StorageReadTx,
@@ -190,7 +313,7 @@ export type AnyStorageOperationSpec =
               expiredReceipt: StoredIdempotencyReceipt | null
             ) => unknown;
           };
-      readonly handler: (ctx: StorageWriteContext, payload: never) => unknown;
+      readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => unknown;
     }
   | {
       readonly kind: 'read';
@@ -198,8 +321,12 @@ export type AnyStorageOperationSpec =
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
-      readonly validateOutput: (value: unknown) => unknown;
-      readonly handler: (ctx: StorageReadContext, payload: never) => unknown;
+      readonly authorize: (
+        ctx: StorageReadContext,
+        payload: never
+      ) => StorageAuthorityDecision<unknown>;
+      readonly validateOutput: (value: unknown, grant: never) => unknown;
+      readonly handler: (ctx: StorageReadContext, payload: never, grant: never) => unknown;
     };
 
 /** Sealed compile-time & runtime token for invoking one registered write operation on Main. */
@@ -238,14 +365,16 @@ type TokenForSpec<TOwner extends CoreOwnerModuleId, TSpec> = TSpec extends {
   readonly kind: 'write';
   readonly op: infer TOp extends string;
   readonly families: readonly (infer TScope extends StorageScope)[];
-  readonly handler: (ctx: StorageWriteContext, payload: infer TPayload) => infer TResult;
+  readonly validateInput: (payload: unknown) => infer TPayload;
+  readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => infer TResult;
 }
   ? StorageWriteOperationToken<TOp, TOwner, TScope, TPayload, TResult>
   : TSpec extends {
         readonly kind: 'read';
         readonly op: infer TOp extends string;
         readonly families: readonly (infer TScope extends StorageScope)[];
-        readonly handler: (ctx: StorageReadContext, payload: infer TPayload) => infer TResult;
+        readonly validateInput: (payload: unknown) => infer TPayload;
+        readonly handler: (ctx: StorageReadContext, payload: never, grant: never) => infer TResult;
       }
     ? StorageReadOperationToken<TOp, TOwner, TScope, TPayload, TResult>
     : never;
@@ -258,9 +387,13 @@ interface RegisteredWriteEntry {
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly validateInput: (payload: unknown) => unknown;
   readonly bindSubject: (payload: unknown) => string;
-  readonly validateOutput: (value: unknown) => unknown;
-  readonly receipt: StorageReceiptContract<unknown, unknown>;
-  readonly handler: StorageWriteHandler<unknown, unknown>;
+  readonly authorize: (
+    ctx: StorageReadContext,
+    payload: unknown
+  ) => StorageAuthorityDecision<unknown>;
+  readonly validateOutput: (value: unknown, grant?: unknown) => unknown;
+  readonly receipt: StorageReceiptContract<unknown, unknown, unknown>;
+  readonly handler: StorageWriteHandler<unknown, unknown, unknown>;
 }
 
 interface RegisteredReadEntry {
@@ -270,8 +403,12 @@ interface RegisteredReadEntry {
   readonly families: ReadonlySet<StorageScope>;
   readonly validateInput: (payload: unknown) => unknown;
   readonly bindSubject: (payload: unknown) => string;
-  readonly validateOutput: (value: unknown) => unknown;
-  readonly handler: StorageReadHandler<unknown, unknown>;
+  readonly authorize: (
+    ctx: StorageReadContext,
+    payload: unknown
+  ) => StorageAuthorityDecision<unknown>;
+  readonly validateOutput: (value: unknown, grant: unknown) => unknown;
+  readonly handler: StorageReadHandler<unknown, unknown, unknown>;
 }
 
 type RegisteredEntry = RegisteredWriteEntry | RegisteredReadEntry;
@@ -304,27 +441,36 @@ type SyncSpecGuard<TSpec> = TSpec extends {
   readonly handler: (...args: never[]) => PromiseLike<unknown>;
 }
   ? { readonly __error: 'Storage operation handlers must be synchronous (no Promise return).' }
-  : TSpec extends { readonly validateInput: (...args: never[]) => PromiseLike<unknown> }
-    ? { readonly __error: 'validateInput must be synchronous.' }
-    : TSpec extends { readonly bindSubject: (...args: never[]) => PromiseLike<unknown> }
-      ? { readonly __error: 'bindSubject must be synchronous.' }
-      : TSpec extends { readonly validateOutput: (...args: never[]) => PromiseLike<unknown> }
-        ? { readonly __error: 'validateOutput must be synchronous.' }
-        : TSpec extends {
-              readonly receipt: {
-                readonly mode: 'required';
-                readonly projectReplay: (...args: never[]) => PromiseLike<unknown>;
-              };
-            }
-          ? { readonly __error: 'projectReplay must be synchronous.' }
+  : TSpec extends { readonly authorize: (...args: never[]) => PromiseLike<unknown> }
+    ? { readonly __error: 'authorize must be synchronous.' }
+    : TSpec extends { readonly validateInput: (...args: never[]) => PromiseLike<unknown> }
+      ? { readonly __error: 'validateInput must be synchronous.' }
+      : TSpec extends { readonly bindSubject: (...args: never[]) => PromiseLike<unknown> }
+        ? { readonly __error: 'bindSubject must be synchronous.' }
+        : TSpec extends { readonly validateOutput: (...args: never[]) => PromiseLike<unknown> }
+          ? { readonly __error: 'validateOutput must be synchronous.' }
           : TSpec extends {
                 readonly receipt: {
                   readonly mode: 'required';
-                  readonly checkPriorEffectOnMiss: (...args: never[]) => PromiseLike<unknown>;
+                  readonly authorizeReplay: (...args: never[]) => PromiseLike<unknown>;
                 };
               }
-            ? { readonly __error: 'checkPriorEffectOnMiss must be synchronous.' }
-            : TSpec;
+            ? { readonly __error: 'authorizeReplay must be synchronous.' }
+            : TSpec extends {
+                  readonly receipt: {
+                    readonly mode: 'required';
+                    readonly projectReplay: (...args: never[]) => PromiseLike<unknown>;
+                  };
+                }
+              ? { readonly __error: 'projectReplay must be synchronous.' }
+              : TSpec extends {
+                    readonly receipt: {
+                      readonly mode: 'required';
+                      readonly checkPriorEffectOnMiss: (...args: never[]) => PromiseLike<unknown>;
+                    };
+                  }
+                ? { readonly __error: 'checkPriorEffectOnMiss must be synchronous.' }
+                : TSpec;
 
 function isAsyncFunction(fn: unknown): boolean {
   return typeof fn === 'function' && fn.constructor?.name === 'AsyncFunction';
@@ -365,6 +511,7 @@ export function defineOwnerStorageOperations<
     assertSyncFunction(spec.handler, `"${spec.op}" handler`);
     assertSyncFunction(spec.validateInput, `"${spec.op}" validateInput`);
     assertSyncFunction(spec.bindSubject, `"${spec.op}" bindSubject`);
+    assertSyncFunction(spec.authorize, `"${spec.op}" authorize`);
     assertSyncFunction(spec.validateOutput, `"${spec.op}" validateOutput`);
 
     seenOps.add(spec.op);
@@ -377,6 +524,7 @@ export function defineOwnerStorageOperations<
           throw new Error(`Storage write "${spec.op}" receipt requires a commandName.`);
         }
         assertSyncFunction(spec.receipt.keyFromInput, `"${spec.op}" receipt.keyFromInput`);
+        assertSyncFunction(spec.receipt.authorizeReplay, `"${spec.op}" receipt.authorizeReplay`);
         assertSyncFunction(spec.receipt.projectReplay, `"${spec.op}" receipt.projectReplay`);
         assertSyncFunction(
           spec.receipt.checkPriorEffectOnMiss,
@@ -393,9 +541,13 @@ export function defineOwnerStorageOperations<
           : {}),
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
-        validateOutput: spec.validateOutput,
-        receipt: spec.receipt as StorageReceiptContract<unknown, unknown>,
-        handler: spec.handler as StorageWriteHandler<unknown, unknown>,
+        authorize: spec.authorize as (
+          ctx: StorageReadContext,
+          payload: unknown
+        ) => StorageAuthorityDecision<unknown>,
+        validateOutput: spec.validateOutput as (value: unknown, grant?: unknown) => unknown,
+        receipt: spec.receipt as StorageReceiptContract<unknown, unknown, unknown>,
+        handler: spec.handler as StorageWriteHandler<unknown, unknown, unknown>,
       });
       ops[key] = Object.freeze({
         kind: 'write',
@@ -411,8 +563,12 @@ export function defineOwnerStorageOperations<
         families: familySet,
         validateInput: spec.validateInput,
         bindSubject: spec.bindSubject as (payload: unknown) => string,
-        validateOutput: spec.validateOutput,
-        handler: spec.handler as StorageReadHandler<unknown, unknown>,
+        authorize: spec.authorize as (
+          ctx: StorageReadContext,
+          payload: unknown
+        ) => StorageAuthorityDecision<unknown>,
+        validateOutput: spec.validateOutput as (value: unknown, grant: unknown) => unknown,
+        handler: spec.handler as StorageReadHandler<unknown, unknown, unknown>,
       });
       ops[key] = Object.freeze({
         kind: 'read',
@@ -468,24 +624,18 @@ export function createStorageOperationRegistry(
   });
 }
 
-/** Closed non-secret diagnostic tuple permitted across the worker boundary (CR-STORAGE-INV-1222 #2). */
-export interface StorageErrorDiagnostic {
-  readonly owner?: CoreOwnerModuleId | undefined;
-  readonly check?: string | undefined;
-  readonly stage?: string | undefined;
-}
-
 /**
  * Structured error payload round-tripped across the off-Main worker thread boundary.
  *
- * Domain refusals share ONE generic `OperationRefusal` variant without arbitrary details,
- * raw SQL, file paths, or untrusted error messages (CR-STORAGE-INV-1222 #2).
+ * Domain refusals share ONE generic `OperationRefusal` variant carrying ONLY approved refusal codes
+ * and fixed catalog messages, with closed `(owner, check, stage)` diagnostics — never arbitrary
+ * `error.message` text, raw SQL, file paths, or native handles (CR-STORAGE-INV-1222 #2, A3).
  */
 export type SerializedStorageError =
   | {
       readonly kind: 'OperationRefusal';
       readonly operation: string;
-      readonly code: string;
+      readonly code: ApprovedStorageRefusalCode;
       readonly message: string;
       readonly status: number;
       readonly diagnostic?: StorageErrorDiagnostic | undefined;
@@ -678,8 +828,17 @@ export function prepareRegisteredStorageRequest(
 function assertStructuredCloneable<T>(value: T): T {
   try {
     return structuredClone(value);
-  } catch {
-    throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+  } catch (error) {
+    throw new ControlStoreWorkerError(
+      'invalid-request',
+      'not-committed',
+      undefined,
+      undefined,
+      null,
+      {
+        cause: error,
+      }
+    );
   }
 }
 
@@ -692,13 +851,107 @@ function requireIdempotencyRequestsTable(tx: StorageReadTx): void {
   }
 }
 
+function enforceAuthorityDecision<TGrant>(
+  decision: StorageAuthorityDecision<TGrant>,
+  owner: CoreOwnerModuleId,
+  stage: 'authorize' | 'authorize-replay'
+): TGrant {
+  assertSynchronousValue(decision);
+  if (!decision || typeof decision !== 'object' || typeof decision.allowed !== 'boolean') {
+    throw new StorageOperationRefusalError('forbidden', { owner, check: 'authority', stage });
+  }
+  if (!decision.allowed) {
+    const code: ApprovedStorageRefusalCode =
+      decision.refusal && decision.refusal in APPROVED_STORAGE_REFUSALS
+        ? decision.refusal
+        : 'forbidden';
+    throw new StorageOperationRefusalError(code, { owner, check: 'authority', stage });
+  }
+  assertSynchronousValue(decision.grant);
+  return decision.grant;
+}
+
+/**
+ * Validates retained receipt identity, locator, and expiry metadata against the derived receipt
+ * contract before treating a row as live or expired (CR-STORAGE-INV-1222 #5, A6).
+ *
+ * Refuses NULL/invalid expiry (enforcing the 7-day bound unless an accepted exception exists) and
+ * refuses any stored `command_name`, `request_id`, `scope_json`, `response_kind`, or `response_id`
+ * mismatch against the derived receipt.
+ */
+function classifyStoredReceipt(
+  existing: StoredIdempotencyReceipt,
+  derived: DerivedReceiptMetadata,
+  nowMs: number,
+  owner: CoreOwnerModuleId
+): 'live' | 'expired' {
+  let storedScopeHash: string;
+  try {
+    const parsedScope = JSON.parse(existing.scopeJson) as unknown;
+    if (!parsedScope || typeof parsedScope !== 'object' || Array.isArray(parsedScope)) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner,
+        check: 'receipt-scope',
+        stage: 'replay',
+      });
+    }
+    storedScopeHash = sha256CanonicalJson(parsedScope);
+  } catch (error) {
+    if (error instanceof StorageOperationRefusalError) throw error;
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner, check: 'receipt-scope', stage: 'replay' },
+      { cause: error }
+    );
+  }
+  const derivedScopeHash = sha256CanonicalJson(derived.scope);
+  if (
+    existing.commandName !== derived.commandName ||
+    existing.requestId !== derived.requestId ||
+    storedScopeHash !== derivedScopeHash ||
+    existing.responseKind !== derived.responseKind ||
+    existing.responseId !== derived.responseId
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner,
+      check: 'receipt-identity',
+      stage: 'replay',
+    });
+  }
+
+  if (existing.expiresAt === null) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner,
+      check: 'receipt-expiry-missing',
+      stage: 'replay',
+    });
+  }
+  const createdAtMs = Date.parse(existing.createdAt);
+  const expiresAtMs = Date.parse(existing.expiresAt);
+  if (
+    !Number.isFinite(createdAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= createdAtMs ||
+    expiresAtMs - createdAtMs > derived.ttlMs
+  ) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner,
+      check: 'receipt-expiry-invalid',
+      stage: 'replay',
+    });
+  }
+  return expiresAtMs > nowMs ? 'live' : 'expired';
+}
+
 /**
  * Executes one registered write transaction inside `ControlStore.write`, enforcing all six
  * CR-STORAGE-INV-1222 invariants inside the single transaction owner:
  * - pre-validated operation, subject, and receipt contract
+ * - mandatory current authority decision (`authorize` for writes, `authorizeReplay` for replays)
+ *   before any mutation, conflict disclosure, or data disclosure (A2)
  * - confined `StorageWriteTx` / `StorageReadTx` participant views (zero raw DB/tx control)
- * - mandatory `idempotency_requests` presence (zero silent skip) with closed metadata only
- *   (`response_json = NULL`) and 7-day expiry
+ * - mandatory `idempotency_requests` presence (zero silent skip), identity/locator/expiry checks
+ *   (A6), closed metadata only (`response_json = NULL`), and 7-day expiry
  * - current-owner replay projection and prior-effect check on miss/expiry
  * - synchronous output validation and pre-commit structured-clone verification.
  */
@@ -725,6 +978,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const readTx = asReadOnlyTx(tx);
       const now = new Date().toISOString();
       const nowMs = Date.parse(now);
+      const readCtx: StorageReadContext = { tx: readTx, dbKey, scope, generation };
       const ctx: StorageWriteContext = { tx, readTx, dbKey, scope, generation, now };
 
       if (entry.receipt.mode === 'required') {
@@ -750,27 +1004,43 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           derived.requestKey
         );
 
-        const isLive =
-          existing !== undefined &&
-          (existing.expiresAt === null || Date.parse(existing.expiresAt) > nowMs);
-
-        if (isLive && existing) {
-          // Check live authority and project CURRENT owner state BEFORE disclosing conflict or data.
-          const projected = entry.receipt.projectReplay(readTx, ready.payload, existing);
-          assertSynchronousValue(projected);
-          if (existing.inputHash !== derived.inputHash) {
-            throw new ControlStoreWorkerError('precondition', 'not-committed', {
-              operation: op,
-              code: 'idempotency_key_conflict',
-              message: 'The requestId was already used for different command input.',
-              status: 409,
-            });
+        if (existing) {
+          // Verify retained receipt identity, locator, and 7-day expiry BEFORE using it (A6).
+          const receiptState = classifyStoredReceipt(existing, derived, nowMs, entry.owner);
+          if (receiptState === 'live') {
+            // Decide current replay read authority BEFORE revealing conflict or projecting data (A2).
+            const replayGrant = enforceAuthorityDecision(
+              entry.receipt.authorizeReplay(readCtx, ready.payload, existing),
+              entry.owner,
+              'authorize-replay'
+            );
+            if (existing.inputHash !== derived.inputHash) {
+              throw new StorageOperationRefusalError('idempotency_key_conflict', {
+                owner: entry.owner,
+                check: 'receipt-input-hash',
+                stage: 'replay',
+              });
+            }
+            const projected = entry.receipt.projectReplay(
+              readTx,
+              ready.payload,
+              existing,
+              replayGrant
+            );
+            assertSynchronousValue(projected);
+            const validated = entry.validateOutput(projected, replayGrant);
+            assertSynchronousValue(validated);
+            const cloned = assertStructuredCloneable(validated);
+            return { replayed: true, value: cloned as TResult };
           }
-          const validated = entry.validateOutput(projected);
-          assertSynchronousValue(validated);
-          const cloned = assertStructuredCloneable(validated);
-          return { replayed: true, value: cloned as TResult };
         }
+
+        // Fresh or expired receipt: enforce current mutation authority BEFORE miss check or handler (A2).
+        const writeGrant = enforceAuthorityDecision(
+          entry.authorize(readCtx, ready.payload),
+          entry.owner,
+          'authorize'
+        );
 
         // Receipt miss or expired receipt: require owner check for existing prior effects before mutating.
         const missCheck: unknown = entry.receipt.checkPriorEffectOnMiss(
@@ -780,9 +1050,9 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         );
         assertSynchronousValue(missCheck);
 
-        const rawValue = entry.handler(ctx, ready.payload);
+        const rawValue = entry.handler(ctx, ready.payload, writeGrant);
         assertSynchronousValue(rawValue);
-        const validated = entry.validateOutput(rawValue);
+        const validated = entry.validateOutput(rawValue, writeGrant);
         assertSynchronousValue(validated);
         const cloned = assertStructuredCloneable(validated);
 
@@ -831,9 +1101,15 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         return { replayed: false, value: cloned as TResult };
       }
 
-      const rawValue = entry.handler(ctx, ready.payload);
+      // Non-receipt write: enforce current authority BEFORE handler runs (A2).
+      const writeGrant = enforceAuthorityDecision(
+        entry.authorize(readCtx, ready.payload),
+        entry.owner,
+        'authorize'
+      );
+      const rawValue = entry.handler(ctx, ready.payload, writeGrant);
       assertSynchronousValue(rawValue);
-      const validated = entry.validateOutput(rawValue);
+      const validated = entry.validateOutput(rawValue, writeGrant);
       assertSynchronousValue(validated);
       const cloned = assertStructuredCloneable(validated);
       return { replayed: false, value: cloned as TResult };
@@ -849,7 +1125,10 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   );
 }
 
-/** Executes one registered bounded synchronous read inside `ControlStore.read` with a read-only view. */
+/**
+ * Executes one registered bounded synchronous read inside `ControlStore.read` with a read-only view,
+ * mandatory current authority decision, and caller-bound output validation (CR-STORAGE-INV-1222 #2, A2).
+ */
 export function executeRegisteredStorageRead<TResult = unknown>(
   registry: StorageOperationRegistry,
   sqlite: Database.Database,
@@ -866,16 +1145,38 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   const { entry } = ready;
   const store = controlStoreFor(sqlite);
   return store.read((tx) => {
-    const rawValue = entry.handler({ tx, dbKey, scope, generation }, ready.payload);
+    const readCtx: StorageReadContext = { tx, dbKey, scope, generation };
+    const readGrant = enforceAuthorityDecision(
+      entry.authorize(readCtx, ready.payload),
+      entry.owner,
+      'authorize'
+    );
+    const rawValue = entry.handler(readCtx, ready.payload, readGrant);
     assertSynchronousValue(rawValue);
-    const validated = entry.validateOutput(rawValue);
+    const validated = entry.validateOutput(rawValue, readGrant);
     assertSynchronousValue(validated);
     return assertStructuredCloneable(validated) as SyncValue<TResult>;
   }, options) as TResult;
 }
 
-const SAFE_REFUSAL_CODE = /^[a-z][a-z0-9_.-]{0,63}$/;
-const MAX_SAFE_MESSAGE_CHARS = 256;
+const SAFE_DIAGNOSTIC_TOKEN = /^[a-z][a-z0-9_-]{0,47}$/;
+const SAFE_OPERATION_NAME = /^[a-z][a-z0-9_.-]{0,63}$/;
+
+function sanitizeOperationName(operation: string): string {
+  return SAFE_OPERATION_NAME.test(operation) ? operation : 'storage';
+}
+
+const LIFECYCLE_GATE_SAFE_MESSAGES: Readonly<Record<LifecycleGateErrorCode, string>> = {
+  invalid_original_key: 'Lifecycle original key is invalid.',
+  owner_mismatch: 'Lifecycle owner mismatch.',
+  object_mismatch: 'Lifecycle object mismatch.',
+  state_mismatch: 'Lifecycle state precondition failed.',
+  terminal_state_immutable: 'Lifecycle terminal state is immutable.',
+  missing_version_evidence: 'Lifecycle version evidence is missing.',
+  revision_conflict: 'Lifecycle revision conflict.',
+  generation_conflict: 'Lifecycle generation conflict.',
+  authority_denied: 'Lifecycle authority denied.',
+};
 
 const BOOT_CONFIG_WORKER_CODES = new Set<ControlWorkerFailureCode>([
   'migration_missing',
@@ -886,63 +1187,77 @@ const BOOT_CONFIG_WORKER_CODES = new Set<ControlWorkerFailureCode>([
   'migration_unsupported_app',
 ]);
 
-function boundSafeMessage(message: string): string {
-  const collapsed = message.replace(/[\r\n\t]+/g, ' ').trim();
-  if (collapsed.length === 0) return 'Storage operation refused.';
-  return collapsed.length > MAX_SAFE_MESSAGE_CHARS
-    ? `${collapsed.slice(0, MAX_SAFE_MESSAGE_CHARS - 1)}…`
-    : collapsed;
+function sanitizeDiagnostic(
+  diagnostic: StorageErrorDiagnostic | undefined
+): StorageErrorDiagnostic | undefined {
+  if (!diagnostic) return undefined;
+  const check =
+    typeof diagnostic.check === 'string' && SAFE_DIAGNOSTIC_TOKEN.test(diagnostic.check)
+      ? diagnostic.check
+      : undefined;
+  const stage =
+    typeof diagnostic.stage === 'string' && SAFE_DIAGNOSTIC_TOKEN.test(diagnostic.stage)
+      ? diagnostic.stage
+      : undefined;
+  const owner = diagnostic.owner;
+  if (!owner && !check && !stage) return undefined;
+  return {
+    ...(owner ? { owner } : {}),
+    ...(check ? { check } : {}),
+    ...(stage ? { stage } : {}),
+  };
 }
 
-function asOperationRefusalLike(error: unknown): {
-  readonly code: string;
-  readonly message: string;
-  readonly status: number;
-} | null {
-  if (!(error instanceof Error)) return null;
-  const candidate = error as Error & { code?: unknown; status?: unknown };
-  if (
-    typeof candidate.code === 'string' &&
-    SAFE_REFUSAL_CODE.test(candidate.code) &&
-    typeof candidate.status === 'number' &&
-    Number.isInteger(candidate.status) &&
-    candidate.status >= 400 &&
-    candidate.status <= 599
-  ) {
-    return {
-      code: candidate.code,
-      message: boundSafeMessage(candidate.message),
-      status: candidate.status,
-    };
-  }
-  return null;
+function isApprovedRefusalCode(code: unknown): code is ApprovedStorageRefusalCode {
+  return typeof code === 'string' && Object.hasOwn(APPROVED_STORAGE_REFUSALS, code);
 }
 
 /**
- * Encodes a worker-side error into a structured-clone-safe payload containing ONLY approved
- * refusal fields or closed `(owner, check, stage)` diagnostics — never raw SQL, file paths,
- * native handles, stack traces, or untrusted input (CR-STORAGE-INV-1222 #2).
+ * Encodes a worker-side error into a structured-clone-safe payload containing ONLY fixed approved
+ * refusal codes/messages and closed `(owner, check, stage)` diagnostics — NEVER arbitrary
+ * `error.message` text, raw SQL, file paths, native handles, stack traces, or untrusted input
+ * (CR-STORAGE-INV-1222 #2, A3).
  */
 export function serializeStorageError(
   error: unknown,
   operation = 'storage',
   diagnostic?: StorageErrorDiagnostic
 ): SerializedStorageError {
+  const safeDiag = sanitizeDiagnostic(diagnostic);
+
+  if (error instanceof StorageOperationRefusalError) {
+    const entry = APPROVED_STORAGE_REFUSALS[error.code];
+    const mergedDiag = sanitizeDiagnostic(error.diagnostic ?? diagnostic);
+    return {
+      kind: 'OperationRefusal',
+      operation: sanitizeOperationName(operation),
+      code: error.code,
+      message: entry.message,
+      status: entry.status,
+      ...(mergedDiag ? { diagnostic: mergedDiag } : {}),
+    };
+  }
   if (error instanceof LifecycleGateError) {
     return {
       kind: 'LifecycleGateError',
       ownerModule: error.ownerModule,
       object: error.object,
       code: error.code,
-      message: boundSafeMessage(error.message),
+      message: LIFECYCLE_GATE_SAFE_MESSAGES[error.code] ?? 'Lifecycle precondition failed.',
       ...(error.edgeId === undefined ? {} : { edgeId: error.edgeId }),
     };
   }
   if (error instanceof ControlStoreBusyError) {
-    return { kind: 'ControlStoreBusyError', message: error.message };
+    return {
+      kind: 'ControlStoreBusyError',
+      message: 'Control database admission is blocked by checkpoint pressure.',
+    };
   }
   if (error instanceof ControlStoreNoSpaceError) {
-    return { kind: 'ControlStoreNoSpaceError', message: error.message };
+    return {
+      kind: 'ControlStoreNoSpaceError',
+      message: 'Control database storage capacity is unavailable.',
+    };
   }
   if (error instanceof BootConfigError) {
     const code: ControlWorkerFailureCode = BOOT_CONFIG_WORKER_CODES.has(
@@ -955,26 +1270,23 @@ export function serializeStorageError(
       code,
       commit: 'not-committed',
       message: 'Control database writer operation failed.',
-      ...(diagnostic ? { diagnostic } : { diagnostic: { check: 'disk-admission', stage: 'open' } }),
+      diagnostic: safeDiag ?? { check: 'disk-admission', stage: 'open' },
     };
   }
   if (error instanceof ControlStoreWorkerError) {
     if (
       error.commit === 'not-committed' &&
       error.domain &&
-      'status' in error.domain &&
-      typeof error.domain.status === 'number' &&
-      'message' in error.domain &&
-      typeof error.domain.message === 'string' &&
-      SAFE_REFUSAL_CODE.test(error.domain.code)
+      isApprovedRefusalCode(error.domain.code)
     ) {
+      const approved = APPROVED_STORAGE_REFUSALS[error.domain.code];
       return {
         kind: 'OperationRefusal',
-        operation: error.domain.operation,
+        operation: sanitizeOperationName(error.domain.operation),
         code: error.domain.code,
-        message: boundSafeMessage(error.domain.message),
-        status: error.domain.status,
-        ...(diagnostic ? { diagnostic } : {}),
+        message: approved.message,
+        status: approved.status,
+        ...(safeDiag ? { diagnostic: safeDiag } : {}),
       };
     }
     return {
@@ -982,27 +1294,35 @@ export function serializeStorageError(
       code: error.code,
       commit: error.commit,
       message: 'Control database writer operation failed.',
-      ...(diagnostic ? { diagnostic } : {}),
+      ...(safeDiag ? { diagnostic: safeDiag } : {}),
     };
   }
-  const refusal = asOperationRefusalLike(error);
-  if (refusal) {
+  // Map SQLite lifecycle-guard aborts and raw driver/unexpected errors strictly to closed worker codes.
+  if (
+    error instanceof Error &&
+    typeof error.message === 'string' &&
+    error.message.startsWith('LIFECYCLE_GUARD:')
+  ) {
     return {
-      kind: 'OperationRefusal',
-      operation,
-      code: refusal.code,
-      message: refusal.message,
-      status: refusal.status,
-      ...(diagnostic ? { diagnostic } : {}),
+      kind: 'ControlStoreWorkerError',
+      code: 'constraint',
+      commit: 'not-committed',
+      message: 'Control database writer operation failed.',
+      diagnostic: safeDiag ?? { check: 'lifecycle-guard', stage: 'apply' },
     };
   }
-  // Map raw SQLite / unexpected errors strictly to closed non-leaking worker failure codes.
   const driverCode = controlStoreDriverFailure(error);
   if (driverCode instanceof ControlStoreBusyError) {
-    return { kind: 'ControlStoreBusyError', message: driverCode.message };
+    return {
+      kind: 'ControlStoreBusyError',
+      message: 'Control database admission is blocked by checkpoint pressure.',
+    };
   }
   if (driverCode instanceof ControlStoreNoSpaceError) {
-    return { kind: 'ControlStoreNoSpaceError', message: driverCode.message };
+    return {
+      kind: 'ControlStoreNoSpaceError',
+      message: 'Control database storage capacity is unavailable.',
+    };
   }
   let mappedCode: ControlWorkerFailureCode = 'sql-failed';
   if (typeof driverCode === 'string') {
@@ -1016,7 +1336,7 @@ export function serializeStorageError(
     code: mappedCode,
     commit: 'not-committed',
     message: 'Control database writer operation failed.',
-    ...(diagnostic ? { diagnostic } : {}),
+    ...(safeDiag ? { diagnostic: safeDiag } : {}),
   };
 }
 
