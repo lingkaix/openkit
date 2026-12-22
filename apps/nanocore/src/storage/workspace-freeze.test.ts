@@ -7,6 +7,7 @@ import { auditStorageOperations } from '../audit-events.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { CoreStorageClient, type StorageDbTarget } from './core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
 } from './core-write-operation-table.js';
@@ -140,8 +141,8 @@ it('lets nested work join only the freeze that is still held for the same Worksp
   ).rejects.toThrow('does not cover');
 });
 
-/** A worker on this thread with one Core operation that reads the Workspace, and a way to lose it. */
-function ownerReader() {
+/** A worker on this thread with Core operations about the Workspace, and a way to lose it. */
+function ownDecisions() {
   const registry = createStorageOperationRegistry([
     defineOwnerStorageOperations('Workspace', {
       read: {
@@ -154,6 +155,19 @@ function ownerReader() {
         authorize: () => ({ allowed: true, grant: null }),
         validateOutput: (value: unknown) => value as boolean,
         handler: (ctx) => ctx.ownerTx !== undefined,
+      },
+      decide: {
+        kind: 'write',
+        op: 'probe.decide',
+        families: ['core'],
+        whileFrozen: () => fixture.workspaceId,
+        validateInput: () => null,
+        bindSubject: () => 'core',
+        authorize: () => ({ allowed: true, grant: null }),
+        validateOutput: (value: unknown) => value as string,
+        answer: ANSWERS_NO_RECORD,
+        receipt: { mode: 'none' },
+        handler: () => 'decided',
       },
     }),
   ]);
@@ -172,11 +186,17 @@ function ownerReader() {
       ports.at(-1)!.emit('exit');
     },
     read: () => reader.read(coreTarget(fixture.dataRoot), token as never, null as never),
+    decide: () =>
+      reader.write(
+        coreTarget(fixture.dataRoot),
+        { ...token, kind: 'write', op: 'probe.decide' } as never,
+        null as never
+      ),
   };
 }
 
 it('keeps a Core operation waiting that reads the frozen Workspace, also when the worker was lost', async () => {
-  const { reader, lose, read: readOwner } = ownerReader();
+  const { reader, lose, read: readOwner } = ownDecisions();
   expect(await readOwner()).toBe(true);
   let calls: Promise<unknown>[] = [];
   await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
@@ -187,6 +207,17 @@ it('keeps a Core operation waiting that reads the frozen Workspace, also when th
     expect(await stillWaits(calls[1]!)).toBe(true);
   });
   expect(await Promise.all(calls)).toEqual([true, true]);
+  fixture.core.close();
+  await reader.shutdown();
+});
+
+it('lets a Core operation that decides about a frozen Workspace run only while it is frozen', async () => {
+  const { reader, decide } = ownDecisions();
+  await expect(decide()).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  expect(await reader.withWorkspaceFreeze(fixture.workspaceId, decide)).toMatchObject({
+    value: 'decided',
+  });
+  await expect(decide()).rejects.toMatchObject({ code: 'precondition' });
   fixture.core.close();
   await reader.shutdown();
 });

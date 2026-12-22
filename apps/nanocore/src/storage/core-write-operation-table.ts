@@ -287,6 +287,11 @@ export interface StorageWriteSpec<
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   /** Allows a receipt-backed app write to initialize its own absent database. */
   readonly createsApp?: true | undefined;
+  /**
+   * Names the Workspace that must be frozen while a Core operation decides, so that the facts it
+   * was given about that Workspace still hold. The worker checks its own freeze, not the caller.
+   */
+  readonly whileFrozen?: ((payload: TPayload) => string) | undefined;
   /** Admits the write while its Workspace is archiving, to end work that is still open there. */
   readonly whileArchiving?: true | undefined;
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
@@ -358,6 +363,7 @@ export type AnyStorageOperationSpec =
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+      readonly whileFrozen?: ((payload: never) => string) | undefined;
       readonly whileArchiving?: true | undefined;
       readonly changesTables?: true | undefined;
       readonly createsApp?: true | undefined;
@@ -480,6 +486,7 @@ interface RegisteredWriteEntry {
   readonly readsCore?: true | undefined;
   readonly readsOwnerOf?: ((payload: unknown) => StorageRecordOwner | null) | undefined;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
+  readonly whileFrozen?: ((payload: unknown) => string) | undefined;
   readonly whileArchiving?: true | undefined;
   readonly changesTables?: true | undefined;
   readonly createsApp?: true | undefined;
@@ -647,6 +654,10 @@ export function defineOwnerStorageOperations<
       }
       if (spec.changesTables && (spec.families.length !== 1 || spec.families[0] !== 'app'))
         throw new Error(`Storage write "${spec.op}" may change tables of an app database only.`);
+      if (spec.whileFrozen && (spec.families.length !== 1 || spec.families[0] !== 'core'))
+        throw new Error(
+          `Only a Core operation decides about a frozen Workspace, not "${spec.op}".`
+        );
       if (spec.whileArchiving && spec.families.includes('core'))
         throw new Error(`Only a Workspace has an archiving state, not Core ("${spec.op}").`);
       if (spec.lifecycleObjects) {
@@ -692,6 +703,9 @@ export function defineOwnerStorageOperations<
           : {}),
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
+          : {}),
+        ...(spec.whileFrozen
+          ? { whileFrozen: spec.whileFrozen as RegisteredWriteEntry['whileFrozen'] }
           : {}),
         ...(spec.whileArchiving ? { whileArchiving: true as const } : {}),
         ...(spec.changesTables ? { changesTables: true as const } : {}),

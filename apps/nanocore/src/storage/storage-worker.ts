@@ -789,6 +789,9 @@ export function wireStorageWorker(
             message.payload,
             message.idempotency
           );
+          const needed = prepared.entry.whileFrozen?.(prepared.payload);
+          if (needed !== undefined && !frozen.has(needed))
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
           stage = 'open';
           const result = withOtherView(message, prepared, (view) => {
             const execute = (sqlite: Database.Database, appStage?: string) => {
