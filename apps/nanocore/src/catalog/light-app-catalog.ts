@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   type CatalogProducer,
   type LightAppDefinitionEntryRecord,
@@ -11,6 +10,7 @@ import {
   ResourceCatalogIdSchema,
 } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   LightAppAdmittedDefinitionSchema,
   type LightAppSchemaInput,
@@ -23,7 +23,6 @@ import {
   CatalogInputError,
   CatalogNotFoundError,
   loadWorkspaceResourceCatalog,
-  publishWorkspaceResourceCatalog,
   readWorkspaceResourceCatalog,
   validateLightAppDefinitionCatalog,
 } from './resource-catalog.js';
@@ -51,7 +50,7 @@ interface DefinitionScope extends CatalogScope {
   readonly entryId: string;
 }
 
-const DefinitionExportSchema = z
+export const DefinitionExportSchema = z
   .object({
     schemaVersion: z.literal(1),
     entry: LightAppDefinitionEntryRecordSchema,
@@ -65,10 +64,10 @@ const DefinitionExportSchema = z
  * Same-name authored reimports reuse retained identities; identical bytes keep their first history.
  *
  * @param input Exact definition, historical producer and optional future-use default selection.
- * @returns Published catalog and retained version.
+ * @returns Candidate catalog and retained version for the registered command.
  * @throws CatalogInputError, CatalogConflictError or CatalogNotFoundError before publication.
  */
-export function importWorkspaceLightAppDefinition(
+export function prepareDefinitionImport(
   input: DefinitionScope & {
     readonly expectedRevision: number;
     readonly displayName: string;
@@ -159,19 +158,16 @@ export function importWorkspaceLightAppDefinition(
       id,
     })
   );
-  const catalog = publishWorkspaceResourceCatalog({
-    ...input,
-    catalog: {
-      ...current,
-      lightApps: {
-        ...current.lightApps,
-        entries: existing
-          ? current.lightApps.entries.map((item) => (item.id === id ? { ...item, ...entry } : item))
-          : [...current.lightApps.entries, entry],
-        versions: retained ? current.lightApps.versions : [...current.lightApps.versions, version],
-      },
+  const catalog = {
+    ...current,
+    lightApps: {
+      ...current.lightApps,
+      entries: existing
+        ? current.lightApps.entries.map((item) => (item.id === id ? { ...item, ...entry } : item))
+        : [...current.lightApps.entries, entry],
+      versions: retained ? current.lightApps.versions : [...current.lightApps.versions, version],
     },
-  });
+  };
   return {
     catalog,
     version: catalog.lightApps.versions.find(
@@ -217,10 +213,10 @@ export function exportWorkspaceLightAppDefinition(
  * Source defaults and pins remain historical; existing target selection stays under its owner.
  *
  * @param input Exact exported history and optional explicit target catalog ID.
- * @returns Published catalog and target entry.
+ * @returns Candidate catalog and target entry for the registered command.
  * @throws CatalogInputError for invalid history without changing the existing catalog.
  */
-export function importWorkspaceLightAppDefinitionHistory(
+export function prepareDefinitionHistory(
   input: CatalogScope & {
     readonly expectedRevision: number;
     readonly export: LightAppDefinitionExport;
@@ -260,22 +256,19 @@ export function importWorkspaceLightAppDefinitionHistory(
     if (!versions.some((retained) => retained.entryId === id && retained.digest === version.digest))
       versions.push({ ...version, entryId: id });
   }
-  const catalog = publishWorkspaceResourceCatalog({
-    ...input,
-    catalog: {
-      ...current,
-      lightApps: {
-        ...current.lightApps,
-        entries: existing ? current.lightApps.entries : [...current.lightApps.entries, entry],
-        versions,
-      },
+  const catalog = {
+    ...current,
+    lightApps: {
+      ...current.lightApps,
+      entries: existing ? current.lightApps.entries : [...current.lightApps.entries, entry],
+      versions,
     },
-  });
+  };
   return { catalog, entry: catalog.lightApps.entries.find((item) => item.id === id)! };
 }
 
 /** Selects an exact template default for a later explicit app create or activation. */
-export function selectWorkspaceLightAppDefinitionDefault(
+export function prepareDefinitionDefault(
   input: DefinitionScope & {
     readonly expectedRevision: number;
     readonly digest: string;
@@ -289,22 +282,19 @@ export function selectWorkspaceLightAppDefinitionDefault(
     entry.currentDigest !== input.expectedCurrentDigest
   )
     throw new CatalogConflictError('Light App definition default digest conflict.');
-  return publishWorkspaceResourceCatalog({
-    ...input,
-    catalog: {
-      ...current,
-      lightApps: {
-        ...current.lightApps,
-        entries: current.lightApps.entries.map((item) =>
-          item.id === input.entryId ? { ...item, currentDigest: input.digest } : item
-        ),
-      },
+  return {
+    ...current,
+    lightApps: {
+      ...current.lightApps,
+      entries: current.lightApps.entries.map((item) =>
+        item.id === input.entryId ? { ...item, currentDigest: input.digest } : item
+      ),
     },
-  });
+  };
 }
 
 /** Sets or clears an exact template pin without changing any existing app. */
-export function setWorkspaceLightAppDefinitionPin(
+export function prepareDefinitionPin(
   input: DefinitionScope & {
     readonly expectedRevision: number;
     readonly digest: string | null;
@@ -323,10 +313,7 @@ export function setWorkspaceLightAppDefinitionPin(
   if (input.digest !== null) requireVersion(current, input.entryId, input.digest);
   const pins = current.lightApps.pins.filter((pin) => pin.entryId !== input.entryId);
   if (input.digest !== null) pins.push({ ...prior, entryId: input.entryId, digest: input.digest });
-  return publishWorkspaceResourceCatalog({
-    ...input,
-    catalog: { ...current, lightApps: { ...current.lightApps, pins } },
-  });
+  return { ...current, lightApps: { ...current.lightApps, pins } };
 }
 
 /** Resolves explicit digest, then pin, then default for one explicit future app operation. */
@@ -375,7 +362,7 @@ function requireVersion(catalog: ResourceCatalogDocument, entryId: string, diges
 
 /** Hashes the exact canonical UTF-8 template bytes, without including mutable catalog selection. */
 function definitionDigest(definitionJson: string): string {
-  return `sha256:${createHash('sha256').update(definitionJson, 'utf8').digest('hex')}`;
+  return `sha256:${sha256Hex(definitionJson)}`;
 }
 
 /** Converts refused request-derived values to the existing catalog input error. */

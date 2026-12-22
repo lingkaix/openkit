@@ -1,0 +1,249 @@
+import { randomUUID } from 'node:crypto';
+import type { OperationInput } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { createKernelOperations } from '../generative-kernel/commands.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createDefinitionOperations } from './light-app-commands.js';
+
+const userId = allocateEntityId('usr');
+let fixture: StorageFixture;
+let caller: AdmittedOperationContext;
+let ops: ReturnType<typeof createDefinitionOperations> & ReturnType<typeof createKernelOperations>;
+let proposal: OperationInput<'catalog.light-app-import'>;
+
+beforeEach(() => {
+  fixture = createStorageFixture([userId]);
+  const { workspaceId, dataRoot } = fixture;
+  caller = {
+    kind: 'public',
+    actor: { kind: 'session', userId },
+    actorRef: { kind: 'user', id: userId },
+    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+    scope: { kind: 'workspace', workspaceId },
+  };
+  ops = { ...createDefinitionOperations(dataRoot), ...createKernelOperations(dataRoot) };
+  proposal = {
+    workspaceId,
+    requestId: randomUUID(),
+    entryId: 'notes',
+    expectedRevision: 0,
+    selectDefault: true,
+    displayName: 'Notes',
+    definition: {
+      format: 'openkit.light-app',
+      schemaVersion: 1,
+      title: 'Notes',
+      purpose: 'Track notes.',
+      references: [],
+      collections: [
+        {
+          name: 'entries',
+          type: 'base',
+          description: 'Entries.',
+          fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+          indexes: [],
+        },
+      ],
+    },
+  };
+});
+afterEach(() => fixture.close());
+
+it('A-GEN-20/22: a template changes only future instances until an explicit, recoverable activation', async () => {
+  const { workspaceId, entryId } = proposal;
+  const key = { workspaceId, entryId };
+  const initial = await ops['catalog.light-app-import'](proposal, caller);
+  expect(initial).toMatchObject({
+    revision: 1,
+    version: { producer: { kind: 'user', id: userId }, parentDigest: null },
+  });
+  const instantiate = { ...key, requestId: randomUUID() };
+  const app = await ops['kernel.apps.instantiate'](instantiate, caller);
+  expect(app.definitionSource).toEqual({ entryId, digest: initial.version.digest });
+  const target = { workspaceId, appId: app.appId };
+  const record = await ops['kernel.records.create'](
+    {
+      ...target,
+      collection: 'entries',
+      schemaRevision: 1,
+      requestId: randomUUID(),
+      data: { note: 'business data' },
+    },
+    caller
+  );
+  const next = await ops['catalog.light-app-import'](
+    {
+      ...proposal,
+      expectedRevision: 1,
+      requestId: randomUUID(),
+      definition: { ...proposal.definition, title: 'Notebook' },
+    },
+    caller
+  );
+  expect(next.version.parentDigest).toBe(initial.version.digest);
+  expect((await ops['catalog.light-app-import'](proposal, caller)).version).toEqual(
+    initial.version
+  );
+  expect(await ops['kernel.apps.instantiate'](instantiate, caller)).toEqual(app);
+  expect((await ops['kernel.apps.get'](target, caller)).title).toBe('Notes');
+  const pin = {
+    ...key,
+    digest: initial.version.digest,
+    expectedRevision: 2,
+    expectedPinDigest: null,
+    requestId: randomUUID(),
+  };
+  expect(await ops['catalog.light-app-pin'](pin, caller)).toEqual({ revision: 3 });
+  expect(await ops['catalog.light-app-pin'](pin, caller)).toEqual({ revision: 3 });
+  const pinned = await ops['kernel.apps.instantiate']({ ...key, requestId: randomUUID() }, caller);
+  expect(pinned.definitionSource).toEqual(app.definitionSource);
+  const activate = {
+    ...key,
+    appId: app.appId,
+    requestId: randomUUID(),
+    expectedAppRevision: 1,
+    expectedSchemaRevision: 1,
+    digest: next.version.digest,
+  };
+  const edited = await ops['kernel.schema.activate'](activate, caller);
+  expect(edited).toMatchObject({
+    schemaRevision: 2,
+    appRevision: 2,
+    title: 'Notebook',
+    definitionSource: { entryId, digest: next.version.digest },
+  });
+  expect(await ops['kernel.schema.activate'](activate, caller)).toEqual(edited);
+  expect(
+    await ops['kernel.records.get'](
+      { ...target, collection: 'entries', recordId: record.id, schemaRevision: 2 },
+      caller
+    )
+  ).toMatchObject({ data: { note: 'business data' } });
+  const { snapshots } = await ops['kernel.snapshots.list'](target, caller);
+  expect(snapshots).toHaveLength(1);
+  const restored = await ops['kernel.snapshots.rollback'](
+    {
+      ...target,
+      requestId: randomUUID(),
+      expectedAppRevision: 2,
+      snapshotId: snapshots[0]!.snapshotId,
+    },
+    caller
+  );
+  expect(restored.definitionSource).toEqual(app.definitionSource);
+  const history = await ops['catalog.light-app-export'](key, caller);
+  expect(JSON.stringify(history)).not.toContain('business data');
+  const copied = await ops['catalog.light-app-history-import'](
+    { workspaceId, entryId: 'copy', expectedRevision: 3, requestId: randomUUID(), export: history },
+    caller
+  );
+  expect(copied).toMatchObject({ revision: 4, entry: { id: 'copy', currentDigest: null } });
+  const copy = { workspaceId, entryId: 'copy' };
+  expect(await ops['catalog.light-app-read'](copy, caller)).toMatchObject({
+    pin: null,
+    versions: [{ digest: initial.version.digest }, { digest: next.version.digest }],
+  });
+  await expect(
+    ops['kernel.apps.instantiate']({ ...copy, requestId: randomUUID() }, caller)
+  ).rejects.toMatchObject({ code: 'not_found' });
+  expect(
+    await ops['catalog.light-app-select'](
+      {
+        ...copy,
+        expectedRevision: 4,
+        requestId: randomUUID(),
+        expectedCurrentDigest: null,
+        digest: next.version.digest,
+      },
+      caller
+    )
+  ).toEqual({ revision: 5 });
+}, 20000);
+
+it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without publishing', async () => {
+  const { workspaceId, entryId } = proposal;
+  const { version } = await ops['catalog.light-app-import'](proposal, caller);
+  const history = await ops['catalog.light-app-export']({ workspaceId, entryId }, caller);
+  const modified = {
+    ...history,
+    versions: [{ ...version, definitionJson: version.definitionJson.replace('Notes', 'Other') }],
+  };
+  await expect(
+    ops['catalog.light-app-history-import'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        entryId: 'other',
+        export: modified,
+      },
+      caller
+    )
+  ).rejects.toMatchObject({ code: 'validation_failed' });
+  await expect(
+    ops['catalog.light-app-select'](
+      {
+        workspaceId,
+        entryId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        digest: version.digest,
+        expectedCurrentDigest: null,
+      },
+      caller
+    )
+  ).rejects.toMatchObject({ code: 'revision_conflict' });
+  await expect(
+    ops['catalog.light-app-import']({ ...proposal, requestId: randomUUID() }, caller)
+  ).rejects.toMatchObject({ code: 'revision_conflict', details: { revision: 1 } });
+  expect(await ops['catalog.light-app-export']({ workspaceId, entryId }, caller)).toEqual(history);
+  fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
+  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+  await expect(ops['catalog.light-app-list']({ workspaceId }, caller)).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+});
+
+it('A-GEN-22: a failed Audit before publication leaves no catalog effect', async () => {
+  fixture.workspace.exec(
+    `CREATE TRIGGER refuse_catalog BEFORE INSERT ON audit_events WHEN NEW.action='catalog.light-app-import' BEGIN SELECT RAISE(ABORT,'audit failed'); END`
+  );
+  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
+    commit: 'not-committed',
+  });
+  expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
+    { revision: 0, entries: [] }
+  );
+  fixture.workspace.exec('DROP TRIGGER refuse_catalog');
+  await expect(ops['catalog.light-app-import'](proposal, caller)).resolves.toMatchObject({
+    revision: 1,
+  });
+});
+
+it('A-PRT-106: a failed receipt after publication is unknown and retry cannot publish twice', async () => {
+  // A trigger on this protected table would fail connection admission before the write. An expression index evaluates only at INSERT.
+  fixture.workspace.exec(
+    `CREATE INDEX refuse_receipt ON idempotency_requests(json_extract(command_name,'$.name')) WHERE command_name='catalog.light-app-import'`
+  );
+  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
+    commit: 'unknown',
+  });
+  fixture.workspace.exec('DROP INDEX refuse_receipt');
+  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
+    code: 'revision_conflict',
+    details: { revision: 1 },
+  });
+  expect(
+    await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)
+  ).toMatchObject({ revision: 1, entries: [{ id: 'notes' }] });
+  expect(
+    fixture.workspace
+      .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
+      .pluck()
+      .get(proposal.requestId)
+  ).toBe(0);
+});

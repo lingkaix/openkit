@@ -1,0 +1,254 @@
+import {
+  CatalogProducerSchema,
+  LightAppDefinitionEntryRecordSchema,
+  LightAppDefinitionPinRecordSchema,
+  LightAppDefinitionVersionRecordSchema,
+  type ResourceCatalogDocument,
+  ResourceCatalogIdSchema,
+  ResourceDigestSchema,
+} from '@openkit/config-schema';
+import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  authorize,
+  executionIdentity,
+  parseRead,
+  parseWrite,
+  type Read,
+  type Sender,
+  type Write,
+  workspaceSubject,
+} from '../generative-kernel/app-operations.js';
+import { catalogCall } from '../generative-kernel/definition.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import {
+  DefinitionExportSchema,
+  exportWorkspaceLightAppDefinition,
+  listWorkspaceLightAppDefinitions,
+  prepareDefinitionDefault,
+  prepareDefinitionHistory,
+  prepareDefinitionImport,
+  prepareDefinitionPin,
+  readWorkspaceLightAppDefinition,
+} from './light-app-catalog.js';
+import { publishWorkspaceResourceCatalog } from './resource-catalog.js';
+
+const workspace = { workspaceId: WorkspaceIdSchema };
+const entry = { ...workspace, entryId: ResourceCatalogIdSchema };
+const revision = z.int().nonnegative();
+const command = { ...workspace, expectedRevision: revision, requestId: RequestIdSchema };
+const digest = ResourceDigestSchema;
+const published = z.strictObject({
+  entryId: ResourceCatalogIdSchema,
+  revision,
+  digest: digest.nullable(),
+});
+type Scope = { workspaceId: string };
+type Command = Scope & { requestId: string; expectedRevision: number };
+
+function root(ctx: StorageReadContext | StorageWriteContext) {
+  if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
+  return ctx.dataRoot;
+}
+function read<I extends Scope, O>(
+  op: string,
+  schema: z.ZodType<I>,
+  output: z.ZodType<O>,
+  project: (input: I & { dataRoot: string }) => O
+) {
+  return {
+    kind: 'read',
+    op,
+    families: ['workspace'],
+    bindSubject: workspaceSubject,
+    authorize,
+    validateInput: (value: unknown) => parseRead(schema, value),
+    validateOutput: (value: unknown) => output.parse(value),
+    handler: (ctx: StorageReadContext, { input }: Read<I>) =>
+      catalogCall(() => project({ ...input, dataRoot: root(ctx) })),
+  } as const;
+}
+
+/** The Workspace receipt locates the entry. Its Audit fact identifies the immutable version, even after a new default. */
+function mutation<I extends Command>(
+  op: string,
+  schema: z.ZodType<I>,
+  id: (input: I) => string,
+  prepare: (
+    input: I & { dataRoot: string },
+    sender: Sender,
+    now: string
+  ) => { catalog: ResourceCatalogDocument; digest?: string }
+) {
+  function event(tx: StorageReadTx, input: I) {
+    return tx.get<{ resource: string; revision: number }>(
+      'SELECT resource,resource_revision AS revision FROM audit_events WHERE workspace_id=? AND request_id=? AND action=?',
+      input.workspaceId,
+      input.requestId,
+      op
+    );
+  }
+  return {
+    kind: 'write',
+    op,
+    families: ['workspace'],
+    bindSubject: workspaceSubject,
+    authorize,
+    validateInput: (value: unknown) => parseWrite(schema, value),
+    validateOutput: (value: unknown) => published.parse(value),
+    receipt: {
+      mode: 'required',
+      commandName: op,
+      keyFromInput: ({ input, sender }: Write<I>) => ({
+        requestId: input.requestId,
+        scope: { workspaceId: input.workspaceId },
+        semanticInput: { input, execution: executionIdentity(sender) },
+        responseKind: 'light_app_definition',
+        responseId: id(input),
+      }),
+      authorizeReplay: authorize,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
+        if (event(tx, input)) throw new StorageOperationRefusalError('recovery_required');
+      },
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, { input }: Write<I>) => id(input),
+      key: (result: z.output<typeof published>) => result.entryId,
+      project: (tx: StorageReadTx, { input }: Write<I>) => {
+        const row = event(tx, input);
+        const prefix = `light-app-definition:${id(input)}`;
+        if (
+          !row ||
+          row.revision !== input.expectedRevision + 1 ||
+          !(row.resource === prefix || row.resource.startsWith(`${prefix}:sha256:`))
+        )
+          throw new StorageOperationRefusalError('recovery_required');
+        return {
+          entryId: id(input),
+          revision: row.revision,
+          digest: row.resource.slice(prefix.length + 1) || null,
+        };
+      },
+    },
+    handler: (ctx: StorageWriteContext, { input, sender }: Write<I>) => {
+      const dataRoot = root(ctx);
+      const { workspaceId, requestId, expectedRevision } = input;
+      const candidate = catalogCall(() => prepare({ ...input, dataRoot }, sender, ctx.now));
+      const resource = `light-app-definition:${id(input)}${candidate.digest ? `:${candidate.digest}` : ''}`;
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          ...sender,
+          workspaceId,
+          requestId,
+          category: 'command',
+          action: op,
+          resource,
+          resourceRevision: expectedRevision + 1,
+          outcome: 'succeeded',
+          summary: 'Changed the Light App definition catalog.',
+          now: new Date(ctx.now),
+        })
+      );
+      // Last owner effect: the JSON publication and SQLite commit are separate durability boundaries.
+      catalogCall(() =>
+        publishWorkspaceResourceCatalog({
+          dataRoot,
+          workspaceId,
+          expectedRevision,
+          catalog: candidate.catalog,
+        })
+      );
+    },
+  } as const;
+}
+
+export const definitionOperations = defineOwnerStorageOperations('Light Apps', {
+  list: read(
+    'catalog.light-app-list',
+    z.strictObject(workspace),
+    z.strictObject({ revision, entries: z.array(LightAppDefinitionEntryRecordSchema) }),
+    listWorkspaceLightAppDefinitions
+  ),
+  read: read(
+    'catalog.light-app-read',
+    z.strictObject(entry),
+    z.strictObject({
+      revision,
+      entry: LightAppDefinitionEntryRecordSchema,
+      versions: z.array(LightAppDefinitionVersionRecordSchema),
+      pin: LightAppDefinitionPinRecordSchema.nullable(),
+    }),
+    readWorkspaceLightAppDefinition
+  ),
+  export: read(
+    'catalog.light-app-export',
+    z.strictObject(entry),
+    DefinitionExportSchema,
+    exportWorkspaceLightAppDefinition
+  ),
+  import: mutation(
+    'catalog.light-app-import',
+    z.strictObject({
+      ...entry,
+      ...command,
+      displayName: z.string().min(1),
+      definition: LightAppSchemaInputSchema,
+      parentDigest: digest.nullable().optional(),
+      selectDefault: z.boolean(),
+    }),
+    (input) => input.entryId,
+    (input, sender, now) => {
+      const { kind, id } = sender.actor;
+      const producer = CatalogProducerSchema.safeParse({ kind, id });
+      if (!producer.success) throw new StorageOperationRefusalError('forbidden');
+      const { parentDigest, ...rest } = input;
+      const { catalog, version } = prepareDefinitionImport({
+        ...rest,
+        ...(parentDigest === undefined ? {} : { parentDigest }),
+        producer: producer.data,
+        createdAt: now,
+      });
+      return { catalog, digest: version.digest };
+    }
+  ),
+  history: mutation(
+    'catalog.light-app-history-import',
+    z.strictObject({
+      ...command,
+      entryId: ResourceCatalogIdSchema.optional(),
+      export: DefinitionExportSchema,
+    }),
+    (input) => input.entryId ?? input.export.entry.id,
+    ({ entryId, ...input }) =>
+      prepareDefinitionHistory({ ...input, ...(entryId === undefined ? {} : { entryId }) })
+  ),
+  select: mutation(
+    'catalog.light-app-select',
+    z.strictObject({ ...entry, ...command, digest, expectedCurrentDigest: digest.nullable() }),
+    (input) => input.entryId,
+    (input) => ({ catalog: prepareDefinitionDefault(input), digest: input.digest })
+  ),
+  pin: mutation(
+    'catalog.light-app-pin',
+    z.strictObject({
+      ...entry,
+      ...command,
+      digest: digest.nullable(),
+      expectedPinDigest: digest.nullable(),
+    }),
+    (input) => input.entryId,
+    (input) => ({
+      catalog: prepareDefinitionPin(input),
+      ...(input.digest ? { digest: input.digest } : {}),
+    })
+  ),
+});

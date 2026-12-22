@@ -7,6 +7,7 @@ import { lightAppRoot, writeDurableFile } from '../storage/app-db.js';
 import { changeTables } from '../storage/control-store.js';
 import type { StorageWriteContext } from '../storage/core-write-operation-table.js';
 import { type AppMetadataRow, assertWritable, requireCurrentSchema } from './app-model.js';
+import { selectedSchema } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { additiveSchemaDdl } from './native.js';
 import { admitLightAppSchema } from './schema.js';
@@ -16,7 +17,9 @@ import { publishSnapshot, type SnapshotProof } from './snapshots.js';
 export function updateSchema(
   ctx: StorageWriteContext,
   app: AppMetadataRow,
-  input: OperationInput<'kernel.schema.update'> & { proof: SnapshotProof | null },
+  input: (OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>) & {
+    proof: SnapshotProof | null;
+  },
   sender: { actor: ActorRef }
 ) {
   const { tx, dataRoot } = ctx;
@@ -26,12 +29,11 @@ export function updateSchema(
     throw new KernelCommandError('conflict', 'App revision is stale.');
   if (!dataRoot || !input.proof)
     throw new KernelCommandError('unavailable', 'The recovery copy is unavailable.');
-  const next = admitLightAppSchema(
-    input.schema,
-    app.appId,
-    input.proof.highestSchemaRevision + 1,
-    previous
-  );
+  const revision = input.proof.highestSchemaRevision + 1;
+  const { schema: next, source } =
+    'entryId' in input
+      ? selectedSchema(dataRoot, input, app.appId, revision, previous)
+      : { schema: admitLightAppSchema(input.schema, app.appId, revision, previous), source: null };
   const statements = additiveSchemaDdl(previous, next);
   const schemaJson = JSON.stringify(next);
   const digest = sha256Hex(schemaJson);
@@ -49,12 +51,13 @@ export function updateSchema(
     else changeTables(tx, [sql]);
   }
   const result = tx.run(
-    `UPDATE app_metadata SET title=?,purpose=?,app_revision=app_revision+1,schema_revision=?,schema_digest=?,schema_json=?,definition_source_json=NULL,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND lifecycle='active' AND app_revision=? AND schema_revision=?`,
+    `UPDATE app_metadata SET title=?,purpose=?,app_revision=app_revision+1,schema_revision=?,schema_digest=?,schema_json=?,definition_source_json=?,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND lifecycle='active' AND app_revision=? AND schema_revision=?`,
     next.title,
     next.purpose,
     next.schemaRevision,
     `sha256:${digest}`,
     schemaJson,
+    source ? JSON.stringify(source) : null,
     ctx.now,
     JSON.stringify(sender.actor),
     input.requestId,

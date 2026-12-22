@@ -44,5 +44,36 @@ it('A-GEN-27/29: Core serves Light App records through JSON after a restart', as
   expect
     .soft((await next.call('kernel.snapshots.list', { workspaceId: other, appId })).status)
     .toBe(404);
+  const { revision } = ok(await next.call('catalog.light-app-list', { workspaceId }));
+  const key = { workspaceId, entryId: 'log' };
+  const published = ok(
+    await next.call('catalog.light-app-import', {
+      ...key,
+      expectedRevision: revision,
+      selectDefault: true,
+      displayName: 'Log',
+      definition: {
+        format: 'openkit.light-app',
+        schemaVersion: 1,
+        title: 'Log',
+        purpose: 'Track entries.',
+        collections: [
+          {
+            name: 'entries',
+            type: 'base',
+            description: 'Entries.',
+            fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+            indexes: [],
+          },
+        ],
+      },
+    })
+  );
+  const instance = ok(await next.call('kernel.apps.instantiate', key));
+  expect(instance.definitionSource).toEqual({
+    entryId: key.entryId,
+    digest: published.version.digest,
+  });
+  expect(instance.appId).not.toBe(appId);
   expect(await next.stop()).toBe(0);
 }, 30000);

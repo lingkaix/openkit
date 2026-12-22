@@ -50,9 +50,11 @@ import {
   readRecordRow,
   verifyMetadata,
 } from './app-model.js';
+import { selectedSchema, selection } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { updateSchema } from './migration.js';
 import { changesFor, getRecord, listRecords, writeRecords } from './records.js';
+import { admitLightAppSchema } from './schema.js';
 import {
   readLightAppSnapshots,
   SnapshotProofSchema,
@@ -232,18 +234,23 @@ function inventory(dataRoot: string, workspaceId: string) {
   return ids.sort();
 }
 
-type Creation = Write<OperationInput<'kernel.apps.create'>>;
-function createdId({ input }: Creation) {
-  return allocateAppId(input.workspaceId, input.requestId);
-}
-const create = definitions['kernel.apps.create'];
 const list = definitions['kernel.apps.list'];
-
-/** Creation and replay use the deterministic app target, never a second Workspace receipt. */
-export const appInventoryOperations = defineOwnerStorageOperations('Light Apps', {
-  create: {
+function creation<I extends { workspaceId: string; requestId: string }>(
+  commandName: 'kernel.apps.create' | 'kernel.apps.instantiate',
+  schema: z.ZodType<I>,
+  resolve: (
+    dataRoot: string,
+    input: I,
+    appId: string
+  ) => Pick<Parameters<typeof initializeApp>[1], 'schema' | 'source'>
+) {
+  type Creation = Write<I>;
+  function createdId({ input }: Creation) {
+    return allocateAppId(input.workspaceId, input.requestId);
+  }
+  return {
     kind: 'write',
-    op: 'kernel.apps.create',
+    op: commandName,
     families: ['app'],
     changesTables: true,
     createsApp: true,
@@ -252,12 +259,12 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
         caller: request.caller,
         input: { workspaceId: request.input.workspaceId, appId: createdId(request) },
       }),
-    validateInput: (payload: unknown) => parseWrite(create.inputSchema, payload),
+    validateInput: (payload: unknown) => parseWrite(schema, payload),
     authorize,
     validateOutput: (value: unknown) => CreateLightAppResponseSchema.parse(value),
     receipt: {
       mode: 'required',
-      commandName: 'kernel.apps.create',
+      commandName: commandName,
       keyFromInput: (request: Creation) => {
         const { workspaceId, requestId, ...schema } = request.input;
         return {
@@ -274,7 +281,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
           input: { workspaceId: request.input.workspaceId, appId: createdId(request) },
         }),
       checkPriorEffectOnMiss: (tx: StorageReadTx, request: Creation) =>
-        priorEffect(tx, 'kernel.apps.create', request.input.requestId),
+        priorEffect(tx, commandName, request.input.requestId),
     },
     answer: {
       requested: (_ctx: StorageReadContext, request: Creation) => createdId(request),
@@ -285,8 +292,9 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
           app.appId !== createdId(request) ||
           app.workspaceId !== request.input.workspaceId ||
           !tx.get(
-            "SELECT 1 FROM audit_events WHERE workspace_id=? AND action='kernel.apps.create' AND request_id=? AND resource=?",
+            'SELECT 1 FROM audit_events WHERE workspace_id=? AND action=? AND request_id=? AND resource=?',
             app.workspaceId,
+            commandName,
             request.input.requestId,
             `light-app:${app.appId}`
           )
@@ -296,12 +304,18 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
       },
     },
     handler: (ctx: StorageWriteContext, request: Creation) => {
-      const { workspaceId, requestId, ...schema } = request.input;
+      const { workspaceId, requestId } = request.input;
       const appId = createdId(request);
       if (inventory(root(ctx), workspaceId).length >= LIGHT_APP_CAPABILITIES.maxAppDirectories)
         throw new StorageOperationRefusalError('limit_exceeded');
       kernel(() =>
-        initializeApp(ctx, { appId, workspaceId, requestId, actor: request.sender.actor, schema })
+        initializeApp(ctx, {
+          appId,
+          workspaceId,
+          requestId,
+          actor: request.sender.actor,
+          ...resolve(root(ctx), request.input, appId),
+        })
       );
       appendAuditEvent(
         ctx.tx,
@@ -310,7 +324,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
           workspaceId,
           requestId,
           category: 'command',
-          action: 'kernel.apps.create',
+          action: commandName,
           resource: `light-app:${appId}`,
           resourceRevision: 1,
           outcome: 'succeeded',
@@ -319,7 +333,24 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
         })
       );
     },
-  },
+  } as const;
+}
+
+/** Creation and replay use the deterministic app target, never a second Workspace receipt. */
+export const appInventoryOperations = defineOwnerStorageOperations('Light Apps', {
+  create: creation(
+    'kernel.apps.create',
+    definitions['kernel.apps.create'].inputSchema,
+    (_root, { workspaceId: _workspaceId, requestId: _requestId, ...schema }, appId) => ({
+      schema: admitLightAppSchema(schema, appId, 1),
+      source: null,
+    })
+  ),
+  instantiate: creation(
+    'kernel.apps.instantiate',
+    z.strictObject({ ...workspace, ...request, ...selection }),
+    (root, input, appId) => selectedSchema(root, input, appId, 1)
+  ),
   list: {
     kind: 'read',
     op: 'kernel.apps.list',
@@ -545,6 +576,29 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
       key: (result) => result.appId,
       semanticInput: ({ proof: _proof, ...input }) => input,
       apply: restoreSnapshot,
+      project: (_tx, app) => projectApp(app),
+    }
+  ),
+  activate: appWrite(
+    'kernel.schema.activate',
+    {
+      inputSchema: z.strictObject({
+        ...appKey,
+        ...request,
+        ...selection,
+        expectedAppRevision: revision,
+        expectedSchemaRevision: revision,
+        proof: SnapshotProofSchema.nullable(),
+      }),
+      outputSchema: CreateLightAppResponseSchema,
+    },
+    {
+      changesTables: true,
+      responseKind: 'light_app',
+      id: (input) => input.appId,
+      key: (result) => result.appId,
+      semanticInput: ({ proof: _proof, ...input }) => input,
+      apply: updateSchema,
       project: (_tx, app) => projectApp(app),
     }
   ),

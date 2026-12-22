@@ -128,19 +128,71 @@ export function createKernelOperations(dataRoot: string) {
     sender: appSender(context),
     input,
   });
+  const publicationTarget = async (
+    input: { workspaceId: string; requestId: string },
+    context: AdmittedOperationContext
+  ) => {
+    await target(scope(input.workspaceId, context), 'write');
+    return lightAppTarget(
+      dataRoot,
+      input.workspaceId,
+      allocateAppId(input.workspaceId, input.requestId)
+    );
+  };
+  const evolve = async (
+    input: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>,
+    context: AdmittedOperationContext
+  ) => {
+    const { workspaceId, appId } = input;
+    const current = await inspect(scope(workspaceId, context), appId);
+    const commit = async (proof: SnapshotProof | null) => {
+      const db = await app(input, context, 'write');
+      const options = { signal: context.signal };
+      return 'entryId' in input
+        ? (
+            await client().write(
+              db,
+              operations.activate,
+              command({ ...input, proof }, context),
+              options
+            )
+          ).value
+        : (
+            await client().write(
+              db,
+              operations.updateSchema,
+              command({ ...input, proof }, context),
+              options
+            )
+          ).value;
+    };
+    if (
+      current.lifecycle !== 'active' ||
+      current.appRevision !== input.expectedAppRevision ||
+      current.schemaRevision !== input.expectedSchemaRevision
+    )
+      return commit(null);
+    return withSnapshot(dataRoot, workspaceId, appId, context.signal, commit);
+  };
   return {
-    'kernel.apps.create': async (input, context) => {
-      const appId = allocateAppId(input.workspaceId, input.requestId);
-      await target(scope(input.workspaceId, context), 'write');
-      return (
+    'kernel.apps.instantiate': async (input, context) =>
+      (
         await client().write(
-          lightAppTarget(dataRoot, input.workspaceId, appId),
+          await publicationTarget(input, context),
+          apps.instantiate,
+          command(input, context),
+          { signal: context.signal }
+        )
+      ).value,
+    'kernel.apps.create': async (input, context) =>
+      (
+        await client().write(
+          await publicationTarget(input, context),
           apps.create,
           command(input, context),
           { signal: context.signal }
         )
-      ).value;
-    },
+      ).value,
     'kernel.apps.list': async (input, context) => {
       const access = scope(input.workspaceId, context);
       const { page = 1, perPage = 30 } = input;
@@ -247,33 +299,18 @@ export function createKernelOperations(dataRoot: string) {
         { caller: context.caller, input },
         { signal: context.signal }
       ),
-    'kernel.schema.update': async (input, context) => {
-      const { workspaceId, appId } = input;
-      const current = await inspect(scope(workspaceId, context), appId);
-      const commit = async (proof: SnapshotProof | null) =>
-        (
-          await client().write(
-            await app(input, context, 'write'),
-            operations.updateSchema,
-            command({ ...input, proof }, context),
-            { signal: context.signal }
-          )
-        ).value;
-      // Replays and stale requests are settled by the write owner, without another copy.
-      if (
-        current.lifecycle !== 'active' ||
-        current.appRevision !== input.expectedAppRevision ||
-        current.schemaRevision !== input.expectedSchemaRevision
-      )
-        return commit(null);
-      return withSnapshot(dataRoot, workspaceId, appId, context.signal, commit);
-    },
+    'kernel.schema.update': evolve,
+    'kernel.schema.activate': evolve,
   } satisfies FamilyImplementations<
     typeof KERNEL_OPERATION_DEFINITIONS &
       typeof KERNEL_REMAINING_OPERATION_DEFINITIONS &
       Pick<
         typeof import('@openkit/app-api-schemas').LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
-        'kernel.snapshots.list' | 'kernel.snapshots.rollback' | 'kernel.format.upgrade'
+        | 'kernel.apps.instantiate'
+        | 'kernel.schema.activate'
+        | 'kernel.snapshots.list'
+        | 'kernel.snapshots.rollback'
+        | 'kernel.format.upgrade'
       >
   >;
 }

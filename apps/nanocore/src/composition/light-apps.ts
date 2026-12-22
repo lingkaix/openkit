@@ -1,4 +1,5 @@
 import { type ConnectorActions, createActionOperations } from '../action-operations.js';
+import { createDefinitionOperations } from '../catalog/light-app-commands.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createPresentationOperations } from '../generative-ui/commands.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -13,6 +14,7 @@ export function createLightAppsModule(
     owner: 'Light Apps',
     operations: {
       ...kernel,
+      ...createDefinitionOperations(dataRoot),
       ...createPresentationOperations(dataRoot, kernel),
       ...createActionOperations(dataRoot, connectors),
     },

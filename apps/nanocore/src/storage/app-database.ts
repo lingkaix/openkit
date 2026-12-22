@@ -11,7 +11,7 @@ import {
 import { dirname, join } from 'node:path';
 import type { ActorRef } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { LightAppSchemaInput } from '@openkit/protocol/retained';
+import type { LightAppAdmittedSchema, LightAppDefinitionSource } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import {
   type AppMetadataRow,
@@ -25,7 +25,7 @@ import {
   fieldColumnName,
   quoteIdent,
 } from '../generative-kernel/native.js';
-import { admitLightAppSchema } from '../generative-kernel/schema.js';
+
 import {
   MAX_RESTORE_BYTES,
   publishSnapshot,
@@ -252,26 +252,28 @@ export function initializeApp(
     workspaceId: string;
     requestId: string;
     actor: ActorRef;
-    schema: LightAppSchemaInput;
+    schema: LightAppAdmittedSchema;
+    source: LightAppDefinitionSource | null;
   }
 ) {
   if (!ctx.appStage) damaged();
   const { appId, workspaceId, requestId, actor } = input;
-  const schema = admitLightAppSchema(input.schema, appId, 1);
+  const { schema, source } = input;
   const schemaJson = JSON.stringify(schema);
   const hash = sha256Hex(schemaJson);
   writeDurableFile(join(ctx.appStage, 'definitions', `${hash}.json`), schemaJson);
   changeTables(ctx.tx, createSchemaDdl(schema));
   const actorJson = JSON.stringify(actor);
   const inserted = ctx.tx.run(
-    `INSERT INTO app_metadata (app_id,workspace_id,title,purpose,app_revision,schema_revision,schema_digest,schema_json,lifecycle,created_at,updated_at,creator_json,last_mutator_json,create_request_id,last_request_id)
-        VALUES (?,?,?,?,1,1,?,?,'active',?,?,?,?,?,?)`,
+    `INSERT INTO app_metadata (app_id,workspace_id,title,purpose,app_revision,schema_revision,schema_digest,schema_json,definition_source_json,lifecycle,created_at,updated_at,creator_json,last_mutator_json,create_request_id,last_request_id)
+        VALUES (?,?,?,?,1,1,?,?,?,'active',?,?,?,?,?,?)`,
     appId,
     workspaceId,
     schema.title,
     schema.purpose,
     `sha256:${hash}`,
     schemaJson,
+    source ? JSON.stringify(source) : null,
     ctx.now,
     ctx.now,
     actorJson,
