@@ -12,6 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   type ContentRead,
   writeLightApp,
@@ -26,6 +27,8 @@ let captured: { readonly dataRoot: string; readonly backupId: string; readonly l
 let content: readonly ContentRead[];
 let original: ReadonlyMap<string, string>;
 let automationId: string;
+/** Threads that the member cannot read: one that a governed change restricts, and one that is private. */
+let closed: readonly string[];
 
 /** Calls one operation, and waits while a backup of its own or of Core holds the Workspace. */
 async function call(
@@ -110,6 +113,8 @@ beforeAll(async () => {
     )
   );
   expect(enabled.status).toBe('active');
+  const own = ok(await core.call('thread.create', { workspaceId, name: 'Own' }, owner.session));
+  closed = [await restrictThread(core, workspaceId, owner), own.id];
   original = await readContent(core);
   await core.stop();
 
@@ -202,6 +207,21 @@ describe('a Workspace backup', () => {
     ok(await restore(core));
     expect((await call(core, thread!.operation, thread!.input, owner.session)).status).toBe(200);
     expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(403);
+  });
+
+  it('keeps a restricted Thread and a private Thread closed for the other members', async () => {
+    // A-POL-35, A-POL-52
+    const { workspaceId, member } = team;
+    const core = await resume();
+    ok(await restore(core));
+    const [thread] = content;
+    expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(200);
+    for (const threadId of closed) {
+      const reply = await call(core, 'thread.read', { workspaceId, threadId }, member.session);
+      expect([403, 404], reply.raw).toContain(reply.status);
+    }
+    const listed = await call(core, 'thread.list', { workspaceId }, member.session);
+    for (const threadId of closed) expect(ok(listed) && listed.raw).not.toContain(threadId);
   });
 
   it('starts no scheduled work after a restore before a person enables it again', async () => {

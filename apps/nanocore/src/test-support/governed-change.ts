@@ -63,3 +63,28 @@ export async function raiseRestriction(
     throw new Error(`The governed change does not wait for a decision: ${JSON.stringify(raised)}`);
   return { request, target, desk, approvalRequestId: raised.id, turnId: raised.turnId };
 }
+
+/** Restricts one new shared Thread to its named members: the person asks, grants and applies the change. */
+export async function restrictThread(
+  core: Core,
+  workspaceId: string,
+  person: Person
+): Promise<string> {
+  const { target, desk, turnId, approvalRequestId } = await raiseRestriction(
+    core,
+    workspaceId,
+    person
+  );
+  const request = { workspaceId, threadId: desk, approvalRequestId };
+  ok(
+    await core.call('approval.respond', { ...request, turnId, decision: 'granted' }, person.session)
+  );
+  ok(
+    await core.call(
+      'workspace.resource-access-apply',
+      { ...request, confirmation: 'APPLY WORKSPACE RESOURCE POLICY' },
+      person.session
+    )
+  );
+  return target;
+}
