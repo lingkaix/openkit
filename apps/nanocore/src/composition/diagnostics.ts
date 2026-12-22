@@ -22,8 +22,7 @@ export function createDiagnosticsModule(
       runtimeConfigManager: runtimeConfig,
       getBootReadiness: readiness,
       gatewayUsageTracker: gateway.gatewayUsageTracker,
-      providerCredentialConfigured: gateway.providerCredentialConfigured,
-      providerSubscriptionAccountManager: gateway.providerSubscriptionAccountManager,
+      observeSupply: gateway.observeSupply,
       // Advertise worker.harness-login.v1 only once the native harness lifecycle binder is installed.
       supportedRequiredFeatures: () => [],
       readinessPorts: () => ({

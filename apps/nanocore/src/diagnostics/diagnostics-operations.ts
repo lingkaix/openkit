@@ -4,12 +4,12 @@ import type {
   DIAGNOSTICS_OPERATION_DEFINITIONS,
   ReleaseBuildIdentity,
 } from '@openkit/app-api-schemas';
+import type { ObservedGatewaySupply } from '../composition/gateway.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import type { GatewayUsageTracker } from '../llm/gateway-usage.js';
 import { resolveLogicalModelCatalog, resolveTranscriptionRoute } from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
-import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import type { RuntimeCapabilities } from '../runtime/types.js';
 import { mapRuntimeCapabilitiesToFlags } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
@@ -35,10 +35,8 @@ export interface DiagnosticsOperationServices {
   readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'status'>;
   readonly getBootReadiness: () => BootReadinessSnapshot;
   readonly gatewayUsageTracker: Pick<GatewayUsageTracker, 'snapshot'>;
-  readonly providerCredentialConfigured: ProviderCredentialConfigured;
-  readonly providerSubscriptionAccountManager?:
-    | Parameters<typeof resolveLogicalModelCatalog>[2]
-    | undefined;
+  /** Live off-Main Gateway supply observation shared by boot, model, transcription, and setup projections. */
+  readonly observeSupply: (config: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly capabilities?: RuntimeCapabilities | undefined;
   readonly supportedRequiredFeatures?: (() => readonly string[]) | undefined;
   readonly readinessPorts: () => OperationalReadinessPorts;
@@ -49,12 +47,13 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
   return {
     'diagnostics.app': async (_input, context) => {
       const config = services.runtimeConfig();
+      const supply = await services.observeSupply(config);
       const boot = services.getBootReadiness();
       const transcription = resolveTranscriptionRoute(
         config.gatewayConfig,
         config.providerRegistry,
-        services.providerSubscriptionAccountManager ?? undefined,
-        services.providerCredentialConfigured
+        supply.subscriptionAccounts,
+        supply.providerCredentialConfigured
       );
       return {
         service: 'nanocore',
@@ -73,8 +72,8 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
           models: resolveLogicalModelCatalog(
             config.gatewayConfig,
             config.providerRegistry,
-            services.providerSubscriptionAccountManager ?? undefined,
-            services.providerCredentialConfigured
+            supply.subscriptionAccounts,
+            supply.providerCredentialConfigured
           ).map(
             ({
               id,
@@ -141,8 +140,9 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
       };
     },
 
-    'diagnostics.setup': () => {
+    'diagnostics.setup': async () => {
       const config = services.runtimeConfig();
+      const supply = await services.observeSupply(config);
       return createSetupDiagnostics({
         supportedRequiredFeatures: services.supportedRequiredFeatures?.() ?? [],
         dataRoot: services.dataRoot,
@@ -150,8 +150,8 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         mode: services.mode,
         openKitConfig: config.openKitConfig,
         providerRegistry: config.providerRegistry,
-        providerCredentialConfigured: services.providerCredentialConfigured,
-        subscriptionAccounts: services.providerSubscriptionAccountManager,
+        providerCredentialConfigured: supply.providerCredentialConfigured,
+        subscriptionAccounts: supply.subscriptionAccounts,
         agentManifests: config.agentManifests,
         runtimeConfig: services.runtimeConfigManager.status(),
       });

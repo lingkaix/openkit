@@ -18,6 +18,7 @@ import {
 } from '../capability/gateway-storage.js';
 import { loadResourceCatalog } from '../catalog/resource-catalog.js';
 import { createComposerOperationImplementations } from '../composer-transcribe-operations.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
@@ -45,6 +46,7 @@ import {
 import {
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
+  observeProviderCredentialConfiguredAsync,
 } from '../providers/vault-credential-resolver.js';
 import {
   createDefaultWorkerMcpGateway,
@@ -68,6 +70,16 @@ const UsageReadContinuation = z
   ])
   .refine((value) => value[3] !== null || value[4] !== null);
 
+/** Pure in-memory supply snapshot produced asynchronously off Main for Gateway and Diagnostics. */
+export interface ObservedGatewaySupply {
+  readonly providerCredentialConfigured: ProviderCredentialConfigured;
+  readonly subscriptionAccounts: Pick<
+    ProviderSubscriptionAccountManager,
+    'gatewayUnavailableReason'
+  >;
+  readonly modelsAvailable: boolean;
+}
+
 /** Live Gateway objects shared with later modules (Vault, Supply, Execution). */
 export interface GatewayModule extends CoreModule {
   readonly dispatcher: LLMGatewayProviderDispatcher;
@@ -75,6 +87,7 @@ export interface GatewayModule extends CoreModule {
   readonly providerSubscriptionAccountManager: ProviderSubscriptionAccountManager;
   readonly workerMcpGateway: WorkerMcpGateway;
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
+  readonly observeSupply: (snapshot?: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
   readonly closeMcpCredentialGrants: (grantIds: readonly string[]) => Promise<void>;
   readonly closeServerMcpSessions: (workspaceId?: string, serverId?: string) => Promise<void>;
@@ -190,14 +203,20 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       })
       .map((profile) => profile.id);
 
-  const modelsAvailable = (): boolean => {
+  const fallbackSecretRef = (secretRef: string): string | null =>
+    secretRef.startsWith('vault://') ? null : resolveEnvSecretRef(secretRef);
+
+  const computeModelsAvailableFromSupply = (
+    snapshot: RuntimeConfigSnapshot,
+    subscriptionAccounts: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
+    credentialConfigured: ProviderCredentialConfigured
+  ): boolean => {
     try {
-      const snapshot = runtimeConfig.current();
       const models = resolveLogicalModelCatalog(
         snapshot.gatewayConfig,
         snapshot.providerRegistry,
-        providerSubscriptionAccountManager,
-        providerCredentialConfigured
+        subscriptionAccounts,
+        credentialConfigured
       );
       return (
         snapshot.gatewayConfig.enabled &&
@@ -218,6 +237,54 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     }
   };
 
+  let lastObservedModelsAvailable = false;
+
+  const observeSupply = async (
+    snapshot: RuntimeConfigSnapshot = runtimeConfig.current()
+  ): Promise<ObservedGatewaySupply> => {
+    const profiles = snapshot.providerRegistry.list();
+    const secretRefs = profiles.map((profile) => profile.secretRef);
+    const subscriptionPairs: Array<{
+      readonly subscriptionProviderId: SubscriptionProviderId;
+      readonly accountSlotId: ProviderSubscriptionAccountSlotId;
+    }> = [];
+    for (const profile of profiles) {
+      if (profile.kind !== 'oauth') continue;
+      const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
+      if (!accountSlotId) continue;
+      let family: ReturnType<typeof resolveProviderSubscriptionFamily> = null;
+      try {
+        family = resolveProviderSubscriptionFamily(profile);
+      } catch {
+        family = null;
+      }
+      if (family) {
+        subscriptionPairs.push({ subscriptionProviderId: family, accountSlotId });
+      }
+    }
+    const [credentialConfigured, subscriptionAccounts] = await Promise.all([
+      observeProviderCredentialConfiguredAsync({
+        vaultBackend: () => vault.backend(),
+        fallback: fallbackSecretRef,
+        secretRefs,
+      }),
+      providerSubscriptionAccountManager.observeGatewaySupplyAsync(subscriptionPairs),
+    ]);
+    const available = computeModelsAvailableFromSupply(
+      snapshot,
+      subscriptionAccounts,
+      credentialConfigured
+    );
+    lastObservedModelsAvailable = available;
+    return {
+      providerCredentialConfigured: credentialConfigured,
+      subscriptionAccounts,
+      modelsAvailable: available,
+    };
+  };
+
+  const modelsAvailable = (): boolean => lastObservedModelsAvailable;
+
   return {
     owner: 'Gateway',
     dispatcher,
@@ -225,6 +292,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     providerSubscriptionAccountManager,
     workerMcpGateway,
     providerCredentialConfigured,
+    observeSupply,
     resolveGatewayProvider,
     closeMcpCredentialGrants,
     closeServerMcpSessions,
@@ -342,6 +410,9 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       });
     },
     recover: async () => {
+      await observeSupply().catch(() => {
+        lastObservedModelsAvailable = false;
+      });
       await recoverRunningCapabilityCallsOffMain({ scope: 'core', dataRoot });
       for (const target of await activeWorkspaceTargets(dataRoot)) {
         const workspaceId = target.dbKey.slice('workspace:'.length);

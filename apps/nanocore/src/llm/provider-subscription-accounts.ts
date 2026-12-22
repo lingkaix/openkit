@@ -11,6 +11,7 @@ import {
   rmdirSync,
   unlinkSync,
 } from 'node:fs';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual, TextDecoder, toUSVString } from 'node:util';
 import {
@@ -1056,6 +1057,87 @@ export class ProviderSubscriptionAccountManager {
       }
       return 'subscription_account_integrity_unavailable';
     }
+  }
+
+  /**
+   * Observes current Gateway subscription supply asynchronously off Main and returns a pure
+   * in-memory snapshot for model-catalog, transcription, and setup projections.
+   */
+  public async observeGatewaySupplyAsync(
+    pairs: readonly ProviderSubscriptionAccountPair[]
+  ): Promise<Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>> {
+    const reasons = new Map<string, string | null>();
+    const uniquePairs = new Map<string, ProviderSubscriptionAccountPair>();
+    for (const pair of pairs) {
+      const exactPair = this.requirePair(pair);
+      uniquePairs.set(`${exactPair.subscriptionProviderId}:${exactPair.accountSlotId}`, exactPair);
+    }
+    if (uniquePairs.size > 0) {
+      let backendAvailable = false;
+      let inventory: VaultReferenceInventoryEntry[] | null = null;
+      let inventoryFailureReason: string | null = null;
+      try {
+        const backend = this.currentBackend();
+        if (backend.health().state !== 'available') {
+          inventoryFailureReason = 'subscription_vault_unavailable';
+        } else {
+          backendAvailable = true;
+          inventory = await this.listInventoryAsync();
+        }
+      } catch (error) {
+        const normalized = normalizeAccountError(error);
+        inventoryFailureReason =
+          normalized.code === 'provider_subscription_vault_locked' ||
+          normalized.code === 'provider_subscription_vault_unavailable'
+            ? 'subscription_vault_unavailable'
+            : 'subscription_account_integrity_unavailable';
+      }
+
+      for (const [key, exactPair] of uniquePairs) {
+        if (!backendAvailable || !inventory) {
+          reasons.set(key, inventoryFailureReason ?? 'subscription_vault_unavailable');
+          continue;
+        }
+        try {
+          const record = await this.readAccountAsync(exactPair);
+          const entries = inventory.filter((entry) =>
+            samePair(entry.providerSubscriptionAccount, exactPair)
+          );
+          const live = entries.filter((entry) => !entry.revoked);
+          if (!record) {
+            if (live.length > 0) throw persistenceError();
+            reasons.set(key, 'subscription_account_absent');
+            continue;
+          }
+          if (!record.vaultReferenceId) {
+            if (live.length > 0) throw persistenceError();
+            reasons.set(key, 'subscription_account_logged_out');
+            continue;
+          }
+          const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
+          if (currentLive.length !== 1 || live.length !== 1) throw persistenceError();
+          reasons.set(key, null);
+        } catch (error) {
+          const normalized = normalizeAccountError(error);
+          reasons.set(
+            key,
+            normalized.code === 'provider_subscription_vault_locked' ||
+              normalized.code === 'provider_subscription_vault_unavailable'
+              ? 'subscription_vault_unavailable'
+              : 'subscription_account_integrity_unavailable'
+          );
+        }
+      }
+    }
+    return {
+      gatewayUnavailableReason: (pair) => {
+        const exactPair = this.requirePair(pair);
+        const key = `${exactPair.subscriptionProviderId}:${exactPair.accountSlotId}`;
+        return reasons.has(key)
+          ? (reasons.get(key) ?? null)
+          : 'subscription_account_integrity_unavailable';
+      },
+    };
   }
 
   /**
@@ -2287,6 +2369,13 @@ export class ProviderSubscriptionAccountManager {
     return this.currentBackend().listReferences();
   }
 
+  private async listInventoryAsync(): Promise<VaultReferenceInventoryEntry[]> {
+    const backend = this.currentBackend();
+    return backend.observeReferencesAsync
+      ? await backend.observeReferencesAsync()
+      : backend.listReferences();
+  }
+
   /**
    * Returns the current backend after verifying its supported concrete kind.
    *
@@ -2389,6 +2478,53 @@ export class ProviderSubscriptionAccountManager {
     return parseAccountRecord(value, pair);
   }
 
+  private async readAccountAsync(
+    pair: ProviderSubscriptionAccountPair
+  ): Promise<ProviderSubscriptionAccountRecord | null> {
+    const directory = this.accountDirectory(pair);
+    await this.assertSafeAncestorsAsync(directory);
+    const stat = await lstatOrNullAsync(directory);
+    if (!stat) {
+      return null;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw persistenceError();
+    }
+    return await this.requireAccountRecordAsync(pair);
+  }
+
+  private async requireAccountRecordAsync(
+    pair: ProviderSubscriptionAccountPair
+  ): Promise<ProviderSubscriptionAccountRecord> {
+    const directory = this.accountDirectory(pair);
+    const names = (await readdir(directory)).sort();
+    if (names.length !== 1 || names[0] !== 'account.json') {
+      throw persistenceError();
+    }
+
+    const path = join(directory, 'account.json');
+    const stat = await lstatOrNullAsync(path);
+    if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > MAX_ACCOUNT_RECORD_BYTES) {
+      throw persistenceError();
+    }
+    const bytes = await readFile(path);
+    if (bytes.byteLength > MAX_ACCOUNT_RECORD_BYTES) {
+      throw persistenceError();
+    }
+
+    let value: unknown;
+    try {
+      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    } catch (cause) {
+      throw new ProviderSubscriptionAccountError(
+        'provider_subscription_persistence_failed',
+        'Provider subscription persistence failed.',
+        { cause }
+      );
+    }
+    return parseAccountRecord(value, pair);
+  }
+
   /**
    * Atomically replaces one strict account record through a same-directory temp file.
    *
@@ -2487,6 +2623,18 @@ export class ProviderSubscriptionAccountManager {
     for (const component of relative.slice(0, -1)) {
       current = join(current, component);
       const stat = lstatOrNull(current);
+      if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
+        throw persistenceError();
+      }
+    }
+  }
+
+  private async assertSafeAncestorsAsync(target: string): Promise<void> {
+    const relative = target.slice(this.coreDb.dataRoot.length + 1).split('/');
+    let current = this.coreDb.dataRoot;
+    for (const component of relative.slice(0, -1)) {
+      current = join(current, component);
+      const stat = await lstatOrNullAsync(current);
       if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
         throw persistenceError();
       }
@@ -3214,6 +3362,21 @@ function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
   }
 }
 
+async function lstatOrNullAsync(path: string): Promise<Awaited<ReturnType<typeof lstat>> | null> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return null;
+    }
+    throw new ProviderSubscriptionAccountError(
+      'provider_subscription_persistence_failed',
+      'Provider subscription persistence failed.',
+      { cause: error }
+    );
+  }
+}
+
 /**
  * Checks exact object keys against one allowlist.
  *
@@ -3481,9 +3644,10 @@ function vaultUnavailableError(): ProviderSubscriptionAccountError {
  *
  * @returns Typed persistence error.
  */
-function persistenceError(): ProviderSubscriptionAccountError {
+function persistenceError(cause?: unknown): ProviderSubscriptionAccountError {
   return new ProviderSubscriptionAccountError(
     'provider_subscription_persistence_failed',
-    'Provider subscription persistence failed.'
+    'Provider subscription persistence failed.',
+    cause === undefined ? undefined : { cause }
   );
 }

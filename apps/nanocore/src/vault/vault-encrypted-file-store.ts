@@ -18,6 +18,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   isEntityId,
@@ -33,6 +34,7 @@ import {
 } from './vault-backend.js';
 import {
   assertEncryptedFileVaultDirectory,
+  assertEncryptedFileVaultDirectoryAsync,
   ensureEncryptedFileVaultChildDirectory,
   ensureEncryptedFileVaultStoreDirectory,
 } from './vault-store-directory.js';
@@ -349,17 +351,14 @@ export function writeEncryptedFileVaultEntry(
  * @returns Parsed entry envelope.
  * @throws VaultBackendError when the envelope is invalid or not bound to the requested identity.
  */
-export function readEncryptedFileVaultEntry(
-  input: ReadEncryptedFileVaultEntryInput
+function parseEncryptedFileVaultEntryText(
+  rawText: string,
+  input: Pick<ReadEncryptedFileVaultEntryInput, 'referenceId' | 'version'>
 ): EncryptedFileVaultEntry {
-  assertSafeReferenceId(input.referenceId);
-  assertPositiveVersion(input.version);
-  const path = entrySourcePath(input);
-
   let value: unknown;
 
   try {
-    value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
+    value = readRetainedV1(JSON.parse(rawText), (record) => record);
   } catch (cause) {
     throw invalidStoreFormatError('Encrypted-file vault entry is invalid.', { cause });
   }
@@ -438,6 +437,25 @@ export function readEncryptedFileVaultEntry(
   return entry;
 }
 
+export function readEncryptedFileVaultEntry(
+  input: ReadEncryptedFileVaultEntryInput
+): EncryptedFileVaultEntry {
+  assertSafeReferenceId(input.referenceId);
+  assertPositiveVersion(input.version);
+  const path = entrySourcePath(input);
+  return parseEncryptedFileVaultEntryText(readEncryptedFileVaultText(path), input);
+}
+
+/** Reads and validates one encrypted-file vault entry envelope asynchronously off Main. */
+export async function readEncryptedFileVaultEntryAsync(
+  input: ReadEncryptedFileVaultEntryInput
+): Promise<EncryptedFileVaultEntry> {
+  assertSafeReferenceId(input.referenceId);
+  assertPositiveVersion(input.version);
+  const path = await entrySourcePathAsync(input);
+  return parseEncryptedFileVaultEntryText(await readEncryptedFileVaultTextAsync(path), input);
+}
+
 /**
  * Seals one secret material value into an encrypted-file vault entry.
  *
@@ -506,15 +524,17 @@ export function sealEncryptedFileVaultEntry(
  * @returns Secret material bytes.
  * @throws VaultBackendError when authentication fails or key material is invalid.
  */
-export function openEncryptedFileVaultEntry(input: OpenEncryptedFileVaultEntryInput): Uint8Array {
-  assertMasterKey(input.masterKey);
+function decryptEncryptedFileVaultEntry(
+  entry: EncryptedFileVaultEntry,
+  masterKey: Uint8Array
+): Uint8Array {
+  assertMasterKey(masterKey);
   let dataKey: Buffer | undefined;
 
   try {
-    const entry = readEncryptedFileVaultEntry(input);
     dataKey = decryptAesGcm({
       ciphertext: entry.dataKey.wrapped,
-      key: input.masterKey,
+      key: masterKey,
       nonce: entry.dataKey.nonce,
       associatedData: dataKeyAssociatedDataBuffer(entry.referenceId, entry.version),
       tag: entry.dataKey.tag,
@@ -538,6 +558,23 @@ export function openEncryptedFileVaultEntry(input: OpenEncryptedFileVaultEntryIn
   } finally {
     dataKey?.fill(0);
   }
+}
+
+export function openEncryptedFileVaultEntry(input: OpenEncryptedFileVaultEntryInput): Uint8Array {
+  assertMasterKey(input.masterKey);
+  const entry = readEncryptedFileVaultEntry(input);
+  return decryptEncryptedFileVaultEntry(entry, input.masterKey);
+}
+
+/** Authenticates one encrypted-file vault entry asynchronously without retaining plaintext. */
+export async function authenticateEncryptedFileVaultEntryAsync(
+  input: OpenEncryptedFileVaultEntryInput
+): Promise<EncryptedFileVaultEntry> {
+  assertMasterKey(input.masterKey);
+  const entry = await readEncryptedFileVaultEntryAsync(input);
+  const material = decryptEncryptedFileVaultEntry(entry, input.masterKey);
+  material.fill(0);
+  return entry;
 }
 
 /**
@@ -601,10 +638,7 @@ function headerPath(storeDir: string): string {
  * @returns Validated source path inside the canonical reference directory.
  * @throws VaultBackendError when a directory or source filename is unsafe.
  */
-function entrySourcePath(input: ReadEncryptedFileVaultEntryInput): string {
-  const canonicalStoreDir = assertEncryptedFileVaultDirectory(input.storeDir);
-  const entriesDir = assertEncryptedFileVaultDirectory(join(canonicalStoreDir, 'entries'));
-  const referenceDirectory = assertEncryptedFileVaultDirectory(join(entriesDir, input.referenceId));
+function resolveEntrySourceFileName(input: ReadEncryptedFileVaultEntryInput): string {
   const canonicalFileName = `${input.version}.enc`;
   const sourceFileName = input.sourceFileName ?? canonicalFileName;
   const tempMatch = new RegExp(
@@ -623,7 +657,25 @@ function entrySourcePath(input: ReadEncryptedFileVaultEntryInput): string {
     throw invalidStoreFormatError('Encrypted-file vault entry source is invalid.');
   }
 
-  return join(referenceDirectory, sourceFileName);
+  return sourceFileName;
+}
+
+function entrySourcePath(input: ReadEncryptedFileVaultEntryInput): string {
+  const canonicalStoreDir = assertEncryptedFileVaultDirectory(input.storeDir);
+  const entriesDir = assertEncryptedFileVaultDirectory(join(canonicalStoreDir, 'entries'));
+  const referenceDirectory = assertEncryptedFileVaultDirectory(join(entriesDir, input.referenceId));
+  return join(referenceDirectory, resolveEntrySourceFileName(input));
+}
+
+async function entrySourcePathAsync(input: ReadEncryptedFileVaultEntryInput): Promise<string> {
+  const canonicalStoreDir = await assertEncryptedFileVaultDirectoryAsync(input.storeDir);
+  const entriesDir = await assertEncryptedFileVaultDirectoryAsync(
+    join(canonicalStoreDir, 'entries')
+  );
+  const referenceDirectory = await assertEncryptedFileVaultDirectoryAsync(
+    join(entriesDir, input.referenceId)
+  );
+  return join(referenceDirectory, resolveEntrySourceFileName(input));
 }
 
 /**
@@ -796,6 +848,73 @@ function assertEncryptedFileVaultDescriptor(fileDescriptor: number): void {
 
   if (!stats.isFile() || (stats.mode & 0o777) !== REQUIRED_STORE_FILE_MODE) {
     throw invalidStoreFormatError('Encrypted-file vault file must be a regular 0600 file.');
+  }
+}
+
+/** Reads one exact owner-only regular Vault file asynchronously through a no-follow descriptor. */
+export async function readEncryptedFileVaultTextAsync(path: string): Promise<string> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+
+  try {
+    if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
+      throw invalidStoreFormatError('Encrypted-file vault reads are unavailable on this platform.');
+    }
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await handle.stat();
+    if (!stats.isFile() || (stats.mode & 0o777) !== REQUIRED_STORE_FILE_MODE) {
+      throw invalidStoreFormatError('Encrypted-file vault file must be a regular 0600 file.');
+    }
+    return await handle.readFile({ encoding: 'utf8' });
+  } catch (error) {
+    if (error instanceof VaultBackendError) {
+      throw error;
+    }
+    throw new VaultBackendError(
+      'backend-unavailable',
+      'Encrypted-file vault file could not be read securely.',
+      { cause: error }
+    );
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch {
+        // Every exposed failure remains redacted.
+      }
+    }
+  }
+}
+
+/** Validates one exact owner-only regular Vault file asynchronously without following a leaf symlink. */
+export async function assertEncryptedFileVaultRegularFileAsync(path: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+
+  try {
+    if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
+      throw invalidStoreFormatError('Encrypted-file vault reads are unavailable on this platform.');
+    }
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = await handle.stat();
+    if (!stats.isFile() || (stats.mode & 0o777) !== REQUIRED_STORE_FILE_MODE) {
+      throw invalidStoreFormatError('Encrypted-file vault file must be a regular 0600 file.');
+    }
+  } catch (error) {
+    if (error instanceof VaultBackendError) {
+      throw error;
+    }
+    throw new VaultBackendError(
+      'backend-unavailable',
+      'Encrypted-file vault file could not be validated securely.',
+      { cause: error }
+    );
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch {
+        // Every exposed failure remains redacted.
+      }
+    }
   }
 }
 

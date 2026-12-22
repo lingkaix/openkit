@@ -124,6 +124,59 @@ export function createProviderCredentialConfigured(input: {
 }
 
 /**
+ * Observes live API-key presence asynchronously off Main for the configured secret references
+ * and returns a pure in-memory predicate for diagnostics and catalog projections.
+ */
+export async function observeProviderCredentialConfiguredAsync(input: {
+  readonly vaultBackend?: () => VaultBackend;
+  readonly fallback: (secretRef: string) => string | null;
+  readonly secretRefs: Iterable<string | undefined>;
+}): Promise<ProviderCredentialConfigured> {
+  const vaultPresence = new Map<string, { readonly hasCurrentVersion: boolean }>();
+  const backend = input.vaultBackend?.();
+  const backendAvailable = Boolean(backend && backend.health().state === 'available');
+  const uniqueVaultRefs = new Set<string>();
+  for (const secretRef of input.secretRefs) {
+    if (!secretRef) continue;
+    if (input.fallback(secretRef) != null) continue;
+    const referenceId = readVaultReferenceId(secretRef);
+    if (referenceId) uniqueVaultRefs.add(referenceId);
+  }
+  if (backendAvailable && backend && uniqueVaultRefs.size > 0) {
+    for (const referenceId of uniqueVaultRefs) {
+      try {
+        const entries = backend.observeReferencesAsync
+          ? await backend.observeReferencesAsync({ ownerScope: 'server', referenceId })
+          : backend.listReferences({ ownerScope: 'server', referenceId });
+        const entry = entries.find((candidate) => candidate.referenceId === referenceId);
+        if (
+          entry &&
+          !entry.revoked &&
+          entry.ownerScope === 'server' &&
+          entry.workspaceId === undefined &&
+          entry.userId === undefined &&
+          entry.providerSubscriptionAccount === undefined
+        ) {
+          vaultPresence.set(referenceId, { hasCurrentVersion: entry.currentVersion >= 1 });
+        }
+      } catch {
+        // Missing, locked, or invalid Vault entries stay unavailable.
+      }
+    }
+  }
+  return (secretRef, purpose) => {
+    if (!secretRef) return false;
+    const fallbackValue = input.fallback(secretRef);
+    if (fallbackValue != null) return Boolean(fallbackValue);
+    const referenceId = readVaultReferenceId(secretRef);
+    if (!referenceId) return false;
+    const observed = vaultPresence.get(referenceId);
+    if (!observed) return false;
+    return purpose === 'handover' ? observed.hasCurrentVersion : true;
+  };
+}
+
+/**
  * Reads a vault reference id from a supported provider credential reference.
  *
  * @param secretRef Provider credential reference.

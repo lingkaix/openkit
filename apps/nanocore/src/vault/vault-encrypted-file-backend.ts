@@ -1,4 +1,5 @@
 import { lstatSync, readdirSync, rmSync } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -17,15 +18,21 @@ import {
 } from './vault-backend.js';
 import {
   assertEncryptedFileVaultRegularFile,
+  assertEncryptedFileVaultRegularFileAsync,
+  authenticateEncryptedFileVaultEntryAsync,
   type EncryptedFileVaultEntry,
   initializeOrVerifyEncryptedFileVaultStore,
   openEncryptedFileVaultEntry,
   readEncryptedFileVaultEntry,
   readEncryptedFileVaultText,
+  readEncryptedFileVaultTextAsync,
   sealEncryptedFileVaultEntry,
   writeEncryptedFileVaultJsonAtomically,
 } from './vault-encrypted-file-store.js';
-import { assertEncryptedFileVaultDirectory } from './vault-store-directory.js';
+import {
+  assertEncryptedFileVaultDirectory,
+  assertEncryptedFileVaultDirectoryAsync,
+} from './vault-store-directory.js';
 
 const SAFE_REFERENCE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const ENTRY_FILE_PATTERN = /^([1-9][0-9]*)\.enc$/;
@@ -442,6 +449,31 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
+   * Observes authenticated non-secret inventory asynchronously off the main thread without mutating storage.
+   *
+   * @param input Optional exact reference and owner filters.
+   * @returns Sorted inventory rows that match the filters.
+   * @throws VaultBackendError when a selected reference is inconsistent.
+   */
+  public async observeReferencesAsync(
+    input: VaultListReferencesInput = {}
+  ): Promise<VaultReferenceInventoryEntry[]> {
+    this.assertKeyActive();
+    if (input.referenceId !== undefined) this.assertReferenceId(input.referenceId);
+    const referenceIds =
+      input.referenceId === undefined ? await this.referenceIdsAsync() : [input.referenceId];
+    const results: VaultReferenceInventoryEntry[] = [];
+    for (const referenceId of referenceIds) {
+      const snapshot = await this.requireSnapshotAsync(referenceId);
+      const entry = this.inventory(referenceId, snapshot);
+      if (matchesFilter(entry, input)) {
+        results.push(entry);
+      }
+    }
+    return results;
+  }
+
+  /**
    * Builds inventory from a validated snapshot.
    *
    * @param referenceId Stable reference id.
@@ -535,6 +567,76 @@ class EncryptedFileVaultBackend implements VaultBackend {
     return { entries, state };
   }
 
+  private async requireSnapshotAsync(referenceId: string): Promise<ReferenceSnapshot> {
+    const versions = await this.referenceVersionsAsync(referenceId);
+    const state = await this.readReferenceStateAsync(referenceId);
+    if (!state) {
+      if (
+        versions.length === 0 &&
+        !(await pathExistsWithoutFollowingAsync(referenceDir(this.storeDir, referenceId)))
+      ) {
+        throw new VaultBackendError(
+          'reference-not-found',
+          'Vault reference material was not found.'
+        );
+      }
+      throw unavailable('Encrypted-file vault reference state is missing.');
+    }
+    if (state.revoked) {
+      if (versions.length !== 0) {
+        throw unavailable('Encrypted-file vault revoked reference retains material.');
+      }
+      return { entries: new Map(), state };
+    }
+    if (state.versionCount !== state.currentVersion || !versions.includes(state.currentVersion)) {
+      throw unavailable('Encrypted-file vault current material is missing.');
+    }
+    if (versions.some((version) => version > state.currentVersion)) {
+      throw unavailable('Encrypted-file vault contains material absent from state.');
+    }
+
+    const versionSet = new Set(versions);
+    for (const [versionText, expiresAt] of Object.entries(state.versionExpirations)) {
+      const version = Number(versionText);
+      if (!versionSet.has(version) && Date.parse(this.now()) <= Date.parse(expiresAt)) {
+        throw unavailable('Encrypted-file vault material is missing.');
+      }
+    }
+
+    const entries = new Map<number, EncryptedFileVaultEntry>();
+    for (const version of versions) {
+      const entry = await authenticateEncryptedFileVaultEntryAsync({
+        masterKey: this.masterKey,
+        referenceId,
+        storeDir: this.storeDir,
+        version,
+      });
+      if (!sameMetadata(state.metadata, entry.metadata)) {
+        throw unavailable('Encrypted-file vault entry metadata contradicts state.');
+      }
+      if (
+        !isExactExpirationPrefix(
+          entry.associatedData.versionExpirations,
+          state.versionExpirations,
+          version
+        )
+      ) {
+        throw unavailable('Encrypted-file vault expiry metadata contradicts state.');
+      }
+      entries.set(version, entry);
+    }
+
+    const current = entries.get(state.currentVersion);
+    if (
+      !current ||
+      current.createdAt !== state.updatedAt ||
+      !sameExpirations(current.associatedData.versionExpirations, state.versionExpirations)
+    ) {
+      throw unavailable('Encrypted-file vault current entry contradicts state.');
+    }
+    return { entries, state };
+  }
+
   /**
    * Reads and authenticates one entry without retaining plaintext.
    *
@@ -574,19 +676,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @returns Validated state, or undefined when no state file exists.
    * @throws VaultBackendError when the format is unsupported or admitted v1 state is invalid.
    */
-  private readReferenceState(referenceId: string): EncryptedFileReferenceState | undefined {
-    const path = statePath(this.storeDir, referenceId);
-    if (!pathExistsWithoutFollowing(path)) {
-      return undefined;
-    }
-
-    let value: unknown;
-    try {
-      assertReferenceDirectory(this.storeDir, referenceId);
-      value = JSON.parse(readEncryptedFileVaultText(path));
-    } catch (cause) {
-      throw unavailable('Encrypted-file vault state is invalid.', { cause });
-    }
+  private parseReferenceStateValue(
+    referenceId: string,
+    value: unknown
+  ): EncryptedFileReferenceState {
     // Unsupported formats must not enter malformed-v1 revocation recovery.
     try {
       readRetainedV1(value, () => undefined);
@@ -629,6 +722,42 @@ class EncryptedFileVaultBackend implements VaultBackend {
       throw unavailable('Encrypted-file vault state is invalid.');
     }
     return value as unknown as EncryptedFileReferenceState;
+  }
+
+  private readReferenceState(referenceId: string): EncryptedFileReferenceState | undefined {
+    const path = statePath(this.storeDir, referenceId);
+    if (!pathExistsWithoutFollowing(path)) {
+      return undefined;
+    }
+
+    let value: unknown;
+    try {
+      assertReferenceDirectory(this.storeDir, referenceId);
+      value = JSON.parse(readEncryptedFileVaultText(path));
+    } catch (cause) {
+      throw unavailable('Encrypted-file vault state is invalid.', { cause });
+    }
+    return this.parseReferenceStateValue(referenceId, value);
+  }
+
+  private async readReferenceStateAsync(
+    referenceId: string
+  ): Promise<EncryptedFileReferenceState | undefined> {
+    const path = statePath(this.storeDir, referenceId);
+    if (!(await pathExistsWithoutFollowingAsync(path))) {
+      return undefined;
+    }
+
+    let value: unknown;
+    try {
+      await assertReferenceDirectoryAsync(this.storeDir, referenceId);
+      value = JSON.parse(await readEncryptedFileVaultTextAsync(path));
+    } catch (cause) {
+      throw new VaultBackendError('backend-unavailable', 'Encrypted-file vault state is invalid.', {
+        cause,
+      });
+    }
+    return this.parseReferenceStateValue(referenceId, value);
   }
 
   /**
@@ -678,6 +807,50 @@ class EncryptedFileVaultBackend implements VaultBackend {
     }
   }
 
+  private async referenceVersionsAsync(referenceId: string): Promise<number[]> {
+    const entriesDir = join(this.storeDir, 'entries');
+    const dir = referenceDir(this.storeDir, referenceId);
+    await assertEncryptedFileVaultDirectoryAsync(this.storeDir);
+    if (!(await pathExistsWithoutFollowingAsync(entriesDir))) {
+      return [];
+    }
+    await assertEncryptedFileVaultDirectoryAsync(entriesDir);
+    if (!(await pathExistsWithoutFollowingAsync(dir))) {
+      return [];
+    }
+    try {
+      await assertReferenceDirectoryAsync(this.storeDir, referenceId);
+      const versions: number[] = [];
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        if (entry.name === 'state.json' && entry.isFile()) {
+          await assertEncryptedFileVaultRegularFileAsync(join(dir, entry.name));
+          continue;
+        }
+        const match = entry.isFile() ? ENTRY_FILE_PATTERN.exec(entry.name) : null;
+        if (!match) {
+          throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
+        }
+        const versionText = match[1];
+        const version = versionText ? parseCanonicalPositiveInteger(versionText) : undefined;
+        if (version === undefined) {
+          throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
+        }
+        await assertEncryptedFileVaultRegularFileAsync(join(dir, entry.name));
+        versions.push(version);
+      }
+      return versions.sort((left, right) => left - right);
+    } catch (error) {
+      if (error instanceof VaultBackendError) {
+        throw error;
+      }
+      throw new VaultBackendError(
+        'backend-unavailable',
+        'Encrypted-file vault reference could not be inspected.',
+        { cause: error }
+      );
+    }
+  }
+
   /**
    * Lists exact reference directories.
    *
@@ -706,6 +879,35 @@ class EncryptedFileVaultBackend implements VaultBackend {
         throw error;
       }
       throw unavailable('Encrypted-file vault entries could not be inspected.', { cause: error });
+    }
+  }
+
+  private async referenceIdsAsync(): Promise<string[]> {
+    const dir = join(this.storeDir, 'entries');
+    await assertEncryptedFileVaultDirectoryAsync(this.storeDir);
+    if (!(await pathExistsWithoutFollowingAsync(dir))) {
+      return [];
+    }
+    try {
+      await assertEncryptedFileVaultDirectoryAsync(dir);
+      const ids: string[] = [];
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !SAFE_REFERENCE_ID_PATTERN.test(entry.name)) {
+          throw unavailable('Encrypted-file vault entries contain an unknown artifact.');
+        }
+        await assertEncryptedFileVaultDirectoryAsync(join(dir, entry.name));
+        ids.push(entry.name);
+      }
+      return ids.sort();
+    } catch (error) {
+      if (error instanceof VaultBackendError) {
+        throw error;
+      }
+      throw new VaultBackendError(
+        'backend-unavailable',
+        'Encrypted-file vault entries could not be inspected.',
+        { cause: error }
+      );
     }
   }
 
@@ -1192,6 +1394,17 @@ function assertReferenceDirectory(storeDir: string, referenceId: string): string
   return assertEncryptedFileVaultDirectory(join(entriesDir, referenceId));
 }
 
+async function assertReferenceDirectoryAsync(
+  storeDir: string,
+  referenceId: string
+): Promise<string> {
+  const canonicalStoreDir = await assertEncryptedFileVaultDirectoryAsync(storeDir);
+  const entriesDir = await assertEncryptedFileVaultDirectoryAsync(
+    join(canonicalStoreDir, 'entries')
+  );
+  return await assertEncryptedFileVaultDirectoryAsync(join(entriesDir, referenceId));
+}
+
 /**
  * Checks path existence without following a leaf symlink.
  *
@@ -1236,6 +1449,26 @@ function pathExistsWithoutFollowing(path: string): boolean {
     throw unavailable('Encrypted-file vault path could not be inspected.', {
       cause: vaultPathDiagnostic(error),
     });
+  }
+}
+
+async function pathExistsWithoutFollowingAsync(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (filesystemErrorCode(error) === 'ENOENT') return false;
+    const diagnostic = vaultPathDiagnostic(error);
+    try {
+      logRedactedErrorCause('replaced_error', diagnostic);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
+    throw new VaultBackendError(
+      'backend-unavailable',
+      'Encrypted-file vault path could not be inspected.',
+      { cause: error }
+    );
   }
 }
 

@@ -177,6 +177,16 @@ export interface VaultBackend {
    * @throws VaultBackendError when the backend cannot list references.
    */
   listReferences(input?: VaultListReferencesInput): VaultReferenceInventoryEntry[];
+  /**
+   * Observes non-secret inventory metadata asynchronously off the main thread without mutating storage.
+   *
+   * @param input Optional exact reference and owner-scope filters.
+   * @returns Non-secret reference inventory rows.
+   * @throws VaultBackendError when the backend cannot authenticate the observed references.
+   */
+  observeReferencesAsync?(
+    input?: VaultListReferencesInput
+  ): Promise<VaultReferenceInventoryEntry[]>;
 }
 
 /** Error raised by vault backends without carrying secret material. */

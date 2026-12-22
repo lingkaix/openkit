@@ -4,8 +4,9 @@ This directory owns redacted NanoCore diagnostics projections; canonical public 
 
 ## Boundaries
 
-- `snapshot.ts` projects runtime mode, authentication state, migrations, providers, and agent readiness.
-- `setup.ts` projects configuration and agent-setup readiness from current runtime inputs.
+- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`) and operational readiness without performing synchronous filesystem or SQLite work on the serving thread.
+- `readiness.ts` owns operational readiness projection across service availability, product admission, update configuration, content-free maintenance safety from App Update preflight, and stored execution-host snapshots.
+- `setup.ts` projects configuration and agent-setup readiness from current runtime inputs and the off-Main supply snapshot.
 - `process-sample.ts` samples authorized process observations and local telemetry configuration without persistence or host-health claims.
 - `release-identity.ts` reads the App image release identity file at boot. A missing file has unknown identity. Untagged source builds retain an exact source commit with a null tag; internal-agent observations reuse this identity instead of the package version. A present malformed file fails boot with `invalid_release_identity`. The file supplies an independent immutable build identity. App updates replay environment overrides while the candidate supplies its own defaults.
 - Do not duplicate public response DTOs, expose host paths or secret material, or read deployment-owned state before deployment-admin authorization.
@@ -13,7 +14,7 @@ This directory owns redacted NanoCore diagnostics projections; canonical public 
 
 ## Verification
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/diagnostics.test.ts src/diagnostics` and the App API schema tests, then regenerate and validate OpenAPI when a public shape changes.
+Run `pnpm --filter @openkit/nanocore exec vitest run src/diagnostics src/bootstrap/readiness.test.ts src/bootstrap/core-start-and-stop.test.ts` and the App API schema tests, then regenerate and validate OpenAPI when a public shape changes.
 
 See [NanoCore Bootstrap And Readiness](legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md).
 
