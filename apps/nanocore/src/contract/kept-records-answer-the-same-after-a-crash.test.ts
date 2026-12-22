@@ -247,16 +247,25 @@ const GROUPS: Readonly<Record<string, Write>> = {
     const keep = keeper(kept);
     keep('turn.read', 'Work gadwall', { threadId, turnId });
     keep('thread.items', 'Work gadwall', { threadId, limit: 100 });
+    keep('thread.timeline', 'Work gadwall', { threadId });
     keep('thread.read-state', itemIds[0], { threadId, itemIds });
     keep('artifact.list', 'Report wigeon', {}, 'reorder');
     keep('generative-ui.get', 'View teal', { presentationId });
     keep('attention.list', requestId);
+    kept.push({
+      operation: 'notification.list',
+      input: {},
+      reader: owner.session,
+      marker: requestId,
+    });
     keep('usage.read', turnId, {}, 'grow');
     keep('audit.workspace-list', turnId, {}, 'grow');
     for (const operation of [
       'environment.snapshot-list',
       'evidence.bundle-list',
       'evidence.runtime-list',
+      'sync.input-snapshot-list',
+      'sync.backend-handle-list',
       'sync.materialization-list',
       'permission.workspace-list',
     ])
