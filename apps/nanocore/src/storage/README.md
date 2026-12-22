@@ -1,5 +1,9 @@
 # Storage
 
+## Changing a lifecycle object
+
+Only `runLifecycleTransition` in `lifecycle-commit-p03.ts` moves a lifecycle object along an edge. It loads the row, asks the caller's `decide` who may act and what to store, applies the edge's guard from the object's binding (`lifecycle-bindings-*.ts`), writes one row and checks the stored result. The guard is the edge's rule in `docs/core/lifecycle-contract.json`, and the module that owns the object writes it. Each binding has one guard for every edge. Use `ruleNotWritten` for an edge that no operation takes yet: it refuses. When a guard needs a fact that its database does not hold, the caller passes `evidence` that names the generation or the physical Epoch that was examined, and the guard compares it with the row. Do not put such a rule only in the caller, because the next caller will not know it.
+
 The M3 product writer persists born-terminal Turns, private observation revisions, Thread Login projections and private MOVE remaps within their admitted Workspace transactions. The product record layer applies the private observation patch with its original Turn revision and byte limit.
 
 A cold writable serving Workspace open passes the shared `admitWorkspaceWriter` gate. The ordinary authority counts admission and verifies the active Core registry and exact physical file through native acknowledgement. Attempt-addressed operations require registration and retain admission through their owner call. Lifecycle authority proves the exact original recovery freeze, drained ordinary admission and bound physical file before opening. A retiring lifecycle closes an existing writer and opens a cold writer only when retained WAL needs checkpointing. Pre-registration staging and stopped or Boot opens under the exclusive root lock keep their original owners. Historical cleanup reads through the existing query-only path.
