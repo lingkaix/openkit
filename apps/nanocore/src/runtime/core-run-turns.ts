@@ -3,18 +3,29 @@ import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 
 /*
- * Turns that this process runs itself, without a scheduler, a Worker or an Agent of the Thread.
+ * Turns that this process runs itself, without a scheduler or a Worker.
  *
- * The proof is the message that admitted the Turn: only that admission writes an Item with this
+ * The proof is the Item that admitted the Turn: only that admission writes an Item with this
  * identity, before the Turn starts. The name of an Agent proves nothing, because people choose names.
  */
+
+/** The Agent of a Goal that plans its work. */
+export const GOAL_COORDINATOR_AGENT_ID = 'goal-coordinator';
+
+/** Error of a Turn that Core ran and that ended only because the server stopped. */
+export const SERVER_STOPPED = 'server_stopped';
 
 /** The Item that holds the message of a conversation Turn. */
 export function conversationMessageId(turnId: string): string {
   return deriveEntityId('it', ['conversation-message', turnId]);
 }
 
-/** The Item that holds the answer of a conversation Turn. */
+/** The Item that tells why a Turn of the Goal Coordinator started. */
+export function goalWakeItemId(turnId: string): string {
+  return deriveEntityId('it', ['goal-wake', turnId]);
+}
+
+/** The Item that holds the answer of a Turn that Core runs. */
 export function conversationAnswerId(turnId: string): string {
   return deriveEntityId('it', ['assistant-answer', turnId]);
 }
@@ -30,22 +41,25 @@ export function hasAssistantAnswer(tx: StorageReadTx, threadId: string): boolean
     )
     .some(({ id }) =>
       // Answers of earlier releases have the second identity.
-      [conversationAnswerId(id), deriveEntityId('it', ['chat-answer', id])].some(
-        (answerId) =>
-          tx.get(
-            `SELECT 1 FROM control_product_entries WHERE id = ? AND kind = 'item'`,
-            answerId
-          ) !== undefined
+      [conversationAnswerId(id), deriveEntityId('it', ['chat-answer', id])].some((answerId) =>
+        hasItem(tx, answerId)
       )
     );
 }
 
-/** Whether Core itself runs a Turn. */
-export function isCoreRunTurn(tx: StorageReadTx, turnId: string): boolean {
+/** Whether a Turn answers a message of a person. It is no work of an Agent of the Thread. */
+export function isConversationTurn(tx: StorageReadTx, turnId: string): boolean {
+  return hasItem(tx, conversationMessageId(turnId));
+}
+
+/** Whether a Turn is the Coordinator of the Goal that owns the Thread. It holds the Goal's Agent. */
+export function isCoordinatorTurn(tx: StorageReadTx, turnId: string): boolean {
+  return hasItem(tx, goalWakeItemId(turnId));
+}
+
+function hasItem(tx: StorageReadTx, itemId: string): boolean {
   return (
-    tx.get(
-      `SELECT 1 FROM control_product_entries WHERE id = ? AND kind = 'item'`,
-      conversationMessageId(turnId)
-    ) !== undefined
+    tx.get(`SELECT 1 FROM control_product_entries WHERE id = ? AND kind = 'item'`, itemId) !==
+    undefined
   );
 }

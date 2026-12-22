@@ -1,17 +1,8 @@
-import {
-  type JsonOperationId,
-  OPERATION_DEFINITIONS,
-  operationModelInput,
-} from '@openkit/app-api-schemas';
-import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { z } from 'zod';
+import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { createAssistantGenerativeTools } from '../generative-ui/internal-tools.js';
-import { OperationError } from '../operation-error.js';
-import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
-import { redactInternalAgentText } from './redaction.js';
-
-const MAX_RESULT_BYTES = 64 * 1024;
+import type { AgentTool } from './internal-agent-loop.js';
+import { createOperationTool } from './operation-tool.js';
 
 /** Operations that the Assistant may run as the person who asked, in any conversation. */
 const WORKSPACE_OPERATIONS = [
@@ -45,61 +36,19 @@ export function createAssistantTools(scope: AssistantToolScope): readonly AgentT
   const requestId = (name: string, occurrence: number) =>
     uuidv5(JSON.stringify(['assistant-tool', turnId, name, occurrence]));
 
-  const operationTool = (id: JsonOperationId): AgentTool => {
-    const definition = OPERATION_DEFINITIONS[id];
-    const fields = definition.inputSchema.shape;
-    const base = operationModelInput(definition.inputSchema, [
-      'workspaceId',
-      'threadId',
-      'turnId',
-      'requestId',
-      'originThreadId',
-    ]);
-    // A Goal lives in its own Thread, which is never the conversation itself.
-    const namesThread = id.startsWith('goal.') && 'threadId' in fields;
-    const schema = (
-      namesThread ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType }) : base
-    ).strict();
-    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
-    return {
-      name: id,
-      description: definition.description,
-      inputSchema,
-      async execute(value, { signal, toolOccurrence }) {
-        signal.throwIfAborted();
-        const parsed = schema.safeParse(value);
-        if (!parsed.success) return failed({ code: 'invalid_tool_input' });
-        const { targetThreadId, ...given } = parsed.data as Record<string, unknown>;
-        const bound = {
-          workspaceId,
-          threadId: namesThread ? targetThreadId : threadId,
-          turnId,
-          requestId: requestId(id, toolOccurrence),
-        };
-        try {
-          return succeeded(
-            await invoke(
-              id,
-              {
-                ...given,
-                ...Object.fromEntries(Object.entries(bound).filter(([field]) => field in fields)),
-              },
-              signal
-            )
-          );
-        } catch (error) {
-          signal.throwIfAborted();
-          logRedactedErrorCause('assistant_tool_failed', error);
-          return failed({
-            code: error instanceof OperationError ? error.code : 'tool_unavailable',
-            message: definition.mutating
-              ? 'Inspect the current state before you try again. A missing result does not prove that nothing happened.'
-              : 'The operation gave no result.',
-          });
-        }
-      },
-    };
-  };
+  const operationTool = (id: JsonOperationId): AgentTool =>
+    createOperationTool(id, {
+      bound: ['workspaceId', 'threadId', 'turnId', 'requestId', 'originThreadId'],
+      values: (_id, occurrence) => ({
+        workspaceId,
+        threadId,
+        turnId,
+        requestId: requestId(id, occurrence),
+      }),
+      // A Goal lives in its own Thread, which is never the conversation itself.
+      namesThread: id.startsWith('goal.'),
+      invoke,
+    });
 
   return [
     ...WORKSPACE_OPERATIONS.map(operationTool),
@@ -117,20 +66,4 @@ export function createAssistantTools(scope: AssistantToolScope): readonly AgentT
       );
     }),
   ];
-}
-
-const failed = (value: { code: string; message?: string }): AgentToolResult => ({
-  isError: true,
-  content: [{ type: 'text', text: JSON.stringify(value) }],
-});
-
-/** A result that is too large, or that holds something like a credential, is not shown. */
-function succeeded(value: unknown): AgentToolResult {
-  const text = JSON.stringify(value);
-  return Buffer.byteLength(text) > MAX_RESULT_BYTES || redactInternalAgentText(text) !== text
-    ? failed({
-        code: 'tool_result_unavailable',
-        message: 'The operation ran, but its result cannot be shown here.',
-      })
-    : { isError: false, content: [{ type: 'text', text }] };
 }

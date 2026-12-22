@@ -1,0 +1,90 @@
+import {
+  type JsonOperationId,
+  OPERATION_DEFINITIONS,
+  operationModelInput,
+} from '@openkit/app-api-schemas';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { z } from 'zod';
+import { OperationError } from '../operation-error.js';
+import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
+import { redactInternalAgentText } from './redaction.js';
+
+const MAX_RESULT_BYTES = 64 * 1024;
+
+export interface OperationToolBinding {
+  /** Input that Core supplies. A Tool never shows it to the model, and refuses it from the model. */
+  readonly bound: readonly string[];
+  /** The value of each bound field for one call. Fields that the operation does not have are left out. */
+  readonly values: (id: JsonOperationId, occurrence: number) => Readonly<Record<string, unknown>>;
+  /** Has the model name the Thread that the operation is about. */
+  readonly namesThread?: boolean;
+  readonly invoke: (id: JsonOperationId, value: unknown, signal: AbortSignal) => Promise<unknown>;
+}
+
+/** Offers one published operation to a model. What it may do is decided when the operation runs. */
+export function createOperationTool(
+  id: JsonOperationId,
+  { bound, values, namesThread = false, invoke }: OperationToolBinding
+): AgentTool {
+  const definition = OPERATION_DEFINITIONS[id];
+  const fields = definition.inputSchema.shape;
+  const base = operationModelInput(definition.inputSchema, [...bound]);
+  const schema = (
+    namesThread && 'threadId' in fields
+      ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType })
+      : base
+  ).strict();
+  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
+  return {
+    name: id,
+    description: definition.description,
+    inputSchema,
+    async execute(value, { signal, toolOccurrence }) {
+      signal.throwIfAborted();
+      const parsed = schema.safeParse(value);
+      if (!parsed.success) return failed({ code: 'invalid_tool_input' });
+      const { targetThreadId, ...given } = parsed.data as Record<string, unknown>;
+      const supplied = {
+        ...values(id, toolOccurrence),
+        ...(namesThread ? { threadId: targetThreadId } : {}),
+      };
+      try {
+        return succeeded(
+          await invoke(
+            id,
+            {
+              ...given,
+              ...Object.fromEntries(Object.entries(supplied).filter(([field]) => field in fields)),
+            },
+            signal
+          )
+        );
+      } catch (error) {
+        signal.throwIfAborted();
+        logRedactedErrorCause('assistant_tool_failed', error);
+        return failed({
+          code: error instanceof OperationError ? error.code : 'tool_unavailable',
+          message: definition.mutating
+            ? 'Inspect the current state before you try again. A missing result does not prove that nothing happened.'
+            : 'The operation gave no result.',
+        });
+      }
+    },
+  };
+}
+
+const failed = (value: { code: string; message?: string }): AgentToolResult => ({
+  isError: true,
+  content: [{ type: 'text', text: JSON.stringify(value) }],
+});
+
+/** A result that is too large, or that holds something like a credential, is not shown. */
+function succeeded(value: unknown): AgentToolResult {
+  const text = JSON.stringify(value);
+  return Buffer.byteLength(text) > MAX_RESULT_BYTES || redactInternalAgentText(text) !== text
+    ? failed({
+        code: 'tool_result_unavailable',
+        message: 'The operation ran, but its result cannot be shown here.',
+      })
+    : { isError: false, content: [{ type: 'text', text }] };
+}

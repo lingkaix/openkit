@@ -2,6 +2,7 @@ import {
   deriveEntityId,
   RequestIdSchema,
   ThreadIdSchema,
+  TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { GoalActorContextSchema, type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
@@ -19,6 +20,7 @@ import {
   type GoalFact,
   type GoalRow,
   goalState,
+  isOpenGoal,
   readAgent,
 } from '../storage/lifecycle-bindings-agents.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
@@ -28,6 +30,7 @@ import {
   parseStorageCaller,
 } from '../storage/storage-caller.js';
 import { stopAgentEffects } from './agent-stop.js';
+import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from './core-run-turns.js';
 import { selectGateRow } from './gate-records.js';
 import {
   endGoalRequests,
@@ -39,7 +42,7 @@ import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
 import { planProposal, proposePlan, proposePlanEffects } from './goal-plan.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { stopGoal } from './goal-stop.js';
-import { readThreadRow } from './history-records.js';
+import { readActiveTurnRow, readThreadRow } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
 
 const id = z.string().min(1).max(160);
@@ -57,9 +60,17 @@ const requestLookup = z.strictObject({
 type RequestLookup = z.output<typeof requestLookup>;
 const approvalCheck = z.strictObject({ ...scope, pendingRequestId: id });
 type ApprovalCheck = z.output<typeof approvalCheck>;
+const coordinatorCheck = z.strictObject({
+  ...scope,
+  threadId: ThreadIdSchema,
+  goalId: id,
+  turnId: TurnIdSchema,
+});
 const command = { ...scope, actor: GoalActorContextSchema, requestId: RequestIdSchema };
 const address = { ...command, threadId: ThreadIdSchema, goalId: id };
-const card = { ...address, cardId: id, expectedRevision: revision };
+/** The Coordinator does this work too. Then the command names the Turn in which it does. */
+const work = { ...address, coordinatorTurnId: TurnIdSchema.optional() };
+const card = { ...work, cardId: id, expectedRevision: revision };
 const changes = z.discriminatedUnion('operation', [
   z.strictObject({
     ...command,
@@ -74,7 +85,7 @@ const changes = z.discriminatedUnion('operation', [
     expectedRevision: revision,
   }),
   z.strictObject({
-    ...address,
+    ...work,
     operation: z.literal('goal.card.create'),
     description: text,
     priority: z.int(),
@@ -87,7 +98,7 @@ const changes = z.discriminatedUnion('operation', [
   }),
   z.strictObject({ ...card, operation: z.literal('goal.card.cancel'), reason: text }),
   z.strictObject({
-    ...address,
+    ...work,
     ...planProposal,
     operation: z.literal('goal.plan.propose'),
     expectedRevision: revision,
@@ -141,6 +152,24 @@ function current(tx: StorageReadTx, input: Change) {
   if (!row) throw new StorageOperationRefusalError('not_found');
   return row;
 }
+/** The running Turn of the Coordinator that gives a command, or null when a person gives it. */
+function coordinatorTurnOf(input: Change): string | null {
+  return ('coordinatorTurnId' in input && input.coordinatorTurnId) || null;
+}
+/** Only the Turn that considers this Goal now may work on it in place of a person. */
+function requireRunningCoordinator(tx: StorageReadTx, { goal }: GoalRow, turnId: string) {
+  const turn = readActiveTurnRow(
+    tx,
+    { kind: 'workspace', workspaceId: goal.workspaceId },
+    goal.threadId
+  );
+  if (turn?.turn.id !== turnId || turn.state !== 'Running' || !isCoordinatorTurn(tx, turnId))
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'History',
+      check: 'goal-coordinator-turn',
+      stage: 'execute',
+    });
+}
 type Creation = Extract<Change, { operation: 'goal.create' }>;
 function originHandoff(input: Creation) {
   if (!input.originThreadId) return null;
@@ -170,13 +199,12 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
     return created;
   }
   const row = current(ctx.tx, input);
-  if (row.goal.disposition || row.goal.stopping)
-    throw new StorageOperationRefusalError('goal_closed');
+  if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
   const expectedVersion = row.goal.changeRevision;
   if (input.operation === 'goal.plan.propose')
     return [
       { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Blocked'] },
-      ...proposePlanEffects(ctx.tx, row, input.requestId),
+      ...proposePlanEffects(ctx.tx, row, input),
     ];
   if (input.operation !== 'goal.cancel')
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] }];
@@ -331,7 +359,18 @@ function apply(ctx: StorageWriteContext, input: Change) {
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
   const { goal } = row;
   const { goalId, workspaceId, requestId } = input;
-  const patch = { ...goal, updatedAt: now, changeRevision: goal.changeRevision + 1 };
+  const coordinatorTurnId = coordinatorTurnOf(input);
+  if (coordinatorTurnId) requireRunningCoordinator(tx, row, coordinatorTurnId);
+  const changeRevision = goal.changeRevision + 1;
+  const patch = {
+    ...goal,
+    updatedAt: now,
+    changeRevision,
+    // The Coordinator knows its own change. One that a person made meanwhile stays to be considered.
+    ...(coordinatorTurnId && goal.consideredRevision === goal.changeRevision
+      ? { consideredRevision: changeRevision }
+      : {}),
+  };
   if (input.operation === 'goal.intent.revise') {
     expectRevision(goal.intentRevision, input.expectedRevision);
     patch.intent = input.intent;
@@ -454,10 +493,15 @@ function write<K extends GoalCommand>(operation: K) {
     handler: (ctx: StorageWriteContext, input: Change) => {
       apply(ctx, input);
       const { workspaceId, threadId, goalId } = addressOf(input);
+      const turnId = coordinatorTurnOf(input);
+      const { userId } = input.actor;
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
-          actor: { kind: 'user', id: input.actor.userId },
+          actor: turnId
+            ? { kind: 'agent', id: GOAL_COORDINATOR_AGENT_ID, responsibleUserId: userId }
+            : { kind: 'user', id: userId },
+          ...(turnId ? { turnId } : {}),
           workspaceId,
           threadId,
           resource: goalId,
@@ -472,6 +516,8 @@ function write<K extends GoalCommand>(operation: K) {
     },
   };
 }
+
+type CoordinatorCheck = z.output<typeof coordinatorCheck>;
 
 export const goalOperations = defineOwnerStorageOperations('History', {
   read: {
@@ -515,6 +561,24 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       )
         throw new StorageOperationRefusalError('not_found');
       return { turnId: gate.raising_turn_id };
+    },
+  },
+  /** Answers nothing while one Turn is the running Coordinator of an open Goal, and refuses otherwise. */
+  coordinating: {
+    kind: 'read',
+    op: 'history.goal.coordinating',
+    families: ['workspace'],
+    bindSubject: (input: CoordinatorCheck) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => coordinatorCheck.parse(payload),
+    validateOutput: (value: unknown) => z.null().parse(value),
+    authorize: (ctx: StorageReadContext, input: CoordinatorCheck) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: CoordinatorCheck) => {
+      const row = visibleGoal(ctx.tx, input, input.caller);
+      if (!row) throw new StorageOperationRefusalError('not_found');
+      if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
+      requireRunningCoordinator(ctx.tx, row, input.turnId);
+      return null;
     },
   },
   approvable: {

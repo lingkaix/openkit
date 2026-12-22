@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
@@ -8,6 +9,22 @@ import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 afterAll(disposeCores);
+
+/** A Goal view without the mark of the Coordinator, which reads the Goal on its own after a change. */
+const recorded = <T extends { goal: object }>(view: T) => ({
+  ...view,
+  goal: { ...view.goal, consideredRevision: null },
+});
+
+/** Repeats a command that needs an idle Thread while the Coordinator has its Turn. */
+async function whenIdle<T extends { body: { code?: string } }>(run: () => Promise<T>): Promise<T> {
+  let answer = await run();
+  while (answer.body?.code === 'thread_busy') {
+    await setTimeout(50);
+    answer = await run();
+  }
+  return answer;
+}
 
 it('A-POL-53: goal.create publishes one handoff on the origin without copying its history, including after restart', async () => {
   const { workspaceId, dataRoot, owner } = await seedTeam();
@@ -35,12 +52,14 @@ it('A-POL-53: goal.create publishes one handoff on the origin without copying it
       status: 'completed',
       triggerActor: { kind: 'user', id: owner.userId },
     });
-    expect(ok(await call('thread.items', { threadId })).items).toEqual([]);
+    // The Goal starts without the text of the origin.
+    const { items: own } = ok(await call('thread.items', { threadId }));
+    expect(own.map(({ type }: { type: string }) => type)).not.toContain('assistant-message');
   };
   await inspect();
   await core.kill();
   core = await startCore({ dataRoot, mode: 'server', identified: true });
-  expect(ok(await call('goal.create', input, requestId))).toEqual(created);
+  expect(recorded(ok(await call('goal.create', input, requestId)))).toEqual(recorded(created));
   await inspect();
 });
 
@@ -63,12 +82,12 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
   expect(created.tasks).toEqual([]);
   const { threadId, goalId } = created.goal;
   const address = { threadId, goalId };
-  expect(ok(await call('goal.create', { intent }, requestId))).toEqual(created);
+  expect(recorded(ok(await call('goal.create', { intent }, requestId)))).toEqual(recorded(created));
   expect((await call('goal.create', { intent: 'Other work' }, requestId)).status).toBe(409);
   const cardRequest = randomUUID();
   const card = { ...address, description: 'Draw maps', priority: 1 };
   const view = ok(await call('goal.card.create', card, cardRequest));
-  expect(ok(await call('goal.card.create', card, cardRequest))).toEqual(view);
+  expect(recorded(ok(await call('goal.card.create', card, cardRequest)))).toEqual(recorded(view));
   expect(view.cards).toMatchObject([
     { cardId: `gc_${cardRequest}`, revision: 0, description: card.description },
   ]);
@@ -99,9 +118,9 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
   );
   await core.kill();
   core = await startCore({ dataRoot, mode: 'server', identified: true });
-  expect(ok(await core.call('goal.read', { workspaceId, threadId }, member.session))).toEqual(
-    revised
-  );
+  expect(
+    recorded(ok(await core.call('goal.read', { workspaceId, threadId }, member.session)))
+  ).toEqual(recorded(revised));
   const closed = ok(
     await call('goal.card.cancel', {
       ...address,
@@ -155,7 +174,11 @@ async function goalTeam() {
   });
   const read = async () => ok(await call('goal.read', address));
   const propose = async (boundaries?: string) =>
-    ok(await call('goal.plan.propose', proposal((await read()).goal.changeRevision, boundaries)));
+    ok(
+      await whenIdle(async () =>
+        call('goal.plan.propose', proposal((await read()).goal.changeRevision, boundaries))
+      )
+    );
   const decide = (pendingRequestId: string, decision: string, requestId?: string) =>
     call('goal.plan.approve', { ...address, pendingRequestId, decision }, requestId);
   return {
@@ -177,7 +200,7 @@ it('A-FLT-57: goal.plan.approve activates exactly the approved Plan version; a n
   const { call, address, proposal, propose, decide, read, owner } = await goalTeam();
   const requestId = randomUUID();
   const input = proposal((await read()).goal.changeRevision);
-  const first = ok(await call('goal.plan.propose', input, requestId));
+  const first = ok(await whenIdle(() => call('goal.plan.propose', input, requestId)));
   const [version] = first.versions;
   expect(version).toMatchObject({ sequence: 1, commitment: input.commitment });
   expect(first.goal).toMatchObject({
@@ -196,7 +219,7 @@ it('A-FLT-57: goal.plan.approve activates exactly the approved Plan version; a n
       },
     },
   ]);
-  expect(ok(await call('goal.plan.propose', input, requestId))).toEqual(first);
+  expect(recorded(ok(await call('goal.plan.propose', input, requestId)))).toEqual(recorded(first));
   expect((await call('goal.plan.propose', input)).body.code).toBe('revision_conflict');
 
   // A later edit of the intent does not change what the version says.
@@ -218,8 +241,9 @@ it('A-FLT-57: goal.plan.approve activates exactly the approved Plan version; a n
       disposition: 'approved-executed',
     },
   ]);
-  expect(approved.goal.changeRevision).toBeGreaterThan(approved.goal.consideredRevision);
-  expect(ok(await decide(version.pendingRequestId, 'granted', approval))).toEqual(approved);
+  expect(recorded(ok(await decide(version.pendingRequestId, 'granted', approval)))).toEqual(
+    recorded(approved)
+  );
 
   const second = await propose('Day walks only');
   const third = await propose('Evening walks only');
@@ -242,9 +266,10 @@ it('A-FLT-57: approval.respond activates a Plan like goal.plan.approve does; goa
   const proposed = await propose();
   const approvalRequestId = proposed.versions[0].pendingRequestId;
   const { items } = ok(await call('thread.items', { threadId: address.threadId }));
+  const request = items.find(({ type }: { type: string }) => type === 'approval-request');
   const respond = {
     threadId: address.threadId,
-    turnId: items[0].turnId,
+    turnId: request.turnId,
     approvalRequestId,
     decision: 'granted',
   };

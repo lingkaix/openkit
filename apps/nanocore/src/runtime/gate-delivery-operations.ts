@@ -99,6 +99,16 @@ const authorize = (
     ? { allowed: true, grant: caller }
     : { allowed: false, refusal: 'forbidden' };
 
+/** The lifecycle subject of a write that changes a fact of a decided request. */
+export function decidedGateEffect(gate: StoredGateRow): LifecycleEffect {
+  const approved = gate.resolution === 'granted' || gate.resolution === 'answered';
+  return {
+    object: 'Gate',
+    subjectKey: { requestId: gate.request_id },
+    endsIn: [approved ? 'Approved' : 'Denied'],
+  };
+}
+
 export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
   /** Shows the next ready outcomes of an idle Thread, and tells whether there were any. */
   deliver: {
@@ -121,17 +131,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       const ready = readyOutcomes(ctx.tx, input);
       return [
         ...showOutcomesEffects({ tx: ctx.tx, owner: input.owner }, input.turnId, ready),
-        ...ready.map(
-          ({ gate }): LifecycleEffect => ({
-            object: 'Gate',
-            subjectKey: { requestId: gate.request_id },
-            endsIn: [
-              gate.resolution === 'granted' || gate.resolution === 'answered'
-                ? 'Approved'
-                : 'Denied',
-            ],
-          })
-        ),
+        ...ready.map(({ gate }) => decidedGateEffect(gate)),
       ];
     },
     handler: (ctx: StorageWriteContext, input: DeliverRequest): boolean => {

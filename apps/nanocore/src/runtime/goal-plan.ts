@@ -9,6 +9,7 @@ import {
 import type { GoalRow } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import { GOAL_COORDINATOR_AGENT_ID } from './core-run-turns.js';
 import { createGateInTx, gateCreationEffects } from './gate.js';
 import {
   endGoalRequests,
@@ -36,13 +37,17 @@ type Proposal = z.output<typeof proposal> & {
   readonly requestId: string;
   readonly caller: StorageCaller;
   readonly actor: { readonly userId: string };
+  readonly coordinatorTurnId?: string | undefined;
 };
 
-function idsOf(requestId: string) {
+type Identity = Pick<Proposal, 'requestId' | 'coordinatorTurnId'>;
+
+function idsOf({ requestId, coordinatorTurnId }: Identity) {
   return {
     planVersionId: `gp_${requestId}`,
     pendingRequestId: `ap_${requestId}`,
-    turnId: deriveEntityId('tu', ['goal_plan', requestId]),
+    // The Coordinator asks in its own running Turn. The proposal of a person gets a Turn that ends.
+    turnId: coordinatorTurnId ?? deriveEntityId('tu', ['goal_plan', requestId]),
     itemId: deriveEntityId('it', ['goal_plan', requestId]),
   };
 }
@@ -91,12 +96,14 @@ function requireOwnDomain(tx: StorageReadTx, { goal }: GoalRow, input: Proposal,
 export function proposePlanEffects(
   tx: StorageReadTx,
   row: GoalRow,
-  requestId: string
+  input: Identity
 ): LifecycleEffect[] {
-  const { pendingRequestId, turnId, itemId } = idsOf(requestId);
+  const { pendingRequestId, turnId, itemId } = idsOf(input);
   return [
     ...endGoalRequestsEffects(tx, row),
-    { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
+    ...(input.coordinatorTurnId
+      ? []
+      : [{ object: 'Turn' as const, subjectKey: { id: turnId }, endsIn: ['Completed'] as const }]),
     ...gateCreationEffects({ requestId: pendingRequestId, requestItemId: itemId, blocking: false }),
   ];
 }
@@ -110,12 +117,12 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
   if (!generation) throw new StorageOperationRefusalError('recovery_required');
   const { goal } = row;
   const { goalId, workspaceId, threadId } = goal;
-  const { requestId, actor, commitment } = input;
+  const { requestId, actor, commitment, coordinatorTurnId } = input;
   requireOwnDomain(tx, row, input, now);
   const owner = { kind: 'workspace' as const, workspaceId };
   const thread = readThreadRow(tx, owner, threadId);
   if (!thread) throw new StorageOperationRefusalError('not_found');
-  const { planVersionId, pendingRequestId, turnId, itemId } = idsOf(requestId);
+  const { planVersionId, pendingRequestId, turnId, itemId } = idsOf(input);
   const person = { kind: 'human' as const, id: actor.userId };
   const bytes = JSON.stringify(commitment);
   const digest = goalPlanDigest(bytes);
@@ -124,7 +131,7 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
     kind: 'delegation',
     state: 'inactive',
     purpose: 'goal-domain',
-    delegate: { kind: 'agent', id: 'goal-coordinator' },
+    delegate: { kind: 'agent', id: GOAL_COORDINATOR_AGENT_ID },
     author: person,
     authority: { kind: 'human', userId: actor.userId },
     authoredAt: now,
@@ -139,22 +146,23 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
 
   endGoalRequests(tx, row, { reason: 'plan-superseded', actorId: actor.userId, now });
   const writer = { tx, now, owner, contentRoot: null, requestId };
-  createTurn(writer, thread, {
-    turn: {
-      id: turnId,
-      threadId,
-      owner,
-      triggerActor: { kind: 'user', id: actor.userId },
-      error: null,
-      configVersion: null,
-      startedAt: now,
-      completedAt: null,
-      durationMs: null,
-    },
-    preview: 'Goal Plan proposed',
-    start: true,
-    captureCoverage: null,
-  });
+  if (!coordinatorTurnId)
+    createTurn(writer, thread, {
+      turn: {
+        id: turnId,
+        threadId,
+        owner,
+        triggerActor: { kind: 'user', id: actor.userId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Goal Plan proposed',
+      start: true,
+      captureCoverage: null,
+    });
   createGateInTx(ctx, {
     requestId: pendingRequestId,
     workspaceId,
@@ -162,7 +170,9 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
     raisingTurnId: turnId,
     requestItemId: itemId,
     kind: 'approval',
-    requesterKind: 'person',
+    ...(coordinatorTurnId
+      ? { requesterKind: 'coordinator' as const, agentId: GOAL_COORDINATOR_AGENT_ID }
+      : { requesterKind: 'person' as const }),
     responsibleUserId: goal.responsibleUserId,
     expectedGeneration: generation,
     expectedTurnRevision: 0,
@@ -182,7 +192,7 @@ export function proposePlan(ctx: StorageWriteContext, row: GoalRow, input: Propo
     },
     now,
   });
-  endTurn(writer, turnId, { outcome: 'completed' });
+  if (!coordinatorTurnId) endTurn(writer, turnId, { outcome: 'completed' });
 
   const last = tx.get<{ sequence: number | null }>(
     `SELECT max(json_extract(payload_json, '$.sequence')) AS sequence

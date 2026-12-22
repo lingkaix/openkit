@@ -6,7 +6,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { settleInterruptedCommands } from './approved-commands.js';
-import { listUnfinishedConversationTurns, submitConversationTurn } from './conversation-turns.js';
+import { listUnfinishedCoreTurns, submitConversationTurn } from './conversation-turns.js';
 import {
   type CreateGateInput,
   createGate,
@@ -254,7 +254,7 @@ it.each(['assistant', 'goal-coordinator', 'administration-agent'])(
     await endTurn(core(), raisingTurnId, { outcome: 'completed' });
     const waiting = await runTurn(agentId);
     await ask(waiting, { requesterKind: 'worker', blocking: true });
-    expect(await listUnfinishedConversationTurns(core())).toEqual([]);
+    expect(await listUnfinishedCoreTurns(core())).toEqual([]);
   }
 );
 
@@ -274,5 +274,5 @@ it('finds the conversation Turn that a stopped process left', async () => {
     targetRef: 'administration',
     captureCoverage: { scope: 'server', value: 'off' },
   });
-  expect(await listUnfinishedConversationTurns(core())).toMatchObject([{ id: turn.id }]);
+  expect(await listUnfinishedCoreTurns(core())).toMatchObject([{ id: turn.id }]);
 });

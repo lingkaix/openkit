@@ -6,6 +6,19 @@ import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { gateDeliveryOperations } from './gate-delivery-operations.js';
 import { historyTarget, workspaceHistory } from './work-history.js';
 
+type ThreadListener = (workspaceId: string, threadId: string) => void;
+const settledListeners = new Map<string, ThreadListener>();
+
+/**
+ * Calls `listener` each time that a Thread may have become idle and its outcomes are shown. A process
+ * has one listener for each data root. Returns the function that removes it.
+ */
+export function onThreadSettled(dataRoot: string, listener: ThreadListener): () => void {
+  if (settledListeners.has(dataRoot)) throw new Error('A second owner listens to settled Threads.');
+  settledListeners.set(dataRoot, listener);
+  return () => settledListeners.delete(dataRoot);
+}
+
 /**
  * Shows what became of the requests of an idle Thread that no agent receives.
  *
@@ -32,6 +45,7 @@ export async function deliverOutcomes(
   } catch (error) {
     console.warn('The outcome of a request is not in its Thread yet.', error);
   }
+  settledListeners.get(dataRoot)?.(workspaceId, threadId);
 }
 
 /** Does the same for every Thread of a Workspace, and reports a failure in the same way. */

@@ -16,7 +16,12 @@ import {
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
-import { conversationMessageId, hasAssistantAnswer, isCoreRunTurn } from './core-run-turns.js';
+import {
+  conversationMessageId,
+  hasAssistantAnswer,
+  isConversationTurn,
+  isCoordinatorTurn,
+} from './core-run-turns.js';
 import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -318,7 +323,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       return { thread, assistantAnswered: hasAssistantAnswer(tx, thread.id) };
     },
   },
-  /** Turns of messages that have not ended. An earlier process can have left them. */
+  /** Turns that Core runs itself and that have not ended. An earlier process can have left them. */
   unfinished: {
     kind: 'read',
     op: 'history.conversation.unfinished',
@@ -332,7 +337,9 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     validateOutput: (value: unknown) => value as readonly TurnMetadata[],
     handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
       listUnfinishedTurnRows(ctx.tx, owner)
-        .filter((row) => isCoreRunTurn(ctx.tx, row.turn.id))
+        .filter(
+          ({ turn: { id } }) => isConversationTurn(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id)
+        )
         .map((row) => row.turn),
   },
 });

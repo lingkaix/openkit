@@ -1,0 +1,261 @@
+import type { JsonOperationId } from '@openkit/app-api-schemas';
+import type { GoalRecord } from '@openkit/protocol/retained';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  authorizeWorkspace,
+  isCurrentDeploymentAdministrator,
+} from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import type { CoreServices } from '../composition/core-module.js';
+import type { GatewayModule } from '../composition/gateway.js';
+import { captureCoverageOf } from '../config/runtime-config.js';
+import { uuidv5 } from '../generative-kernel/uuid.js';
+import { type AdmissionReaders, workspaceAuthority } from '../operation-admission.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
+import { goalOperations } from '../runtime/goal-commands.js';
+import { goalActor } from '../runtime/goal-owner.js';
+import { type DueGoal, goalWakeOperations } from '../runtime/goal-wake-operations.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { contentMount } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { answerWithModel, refused, selectRoleModel } from './assistant-answer.js';
+import type { AssistantRun, AssistantTurns } from './assistant-turn.js';
+import { assembleBuiltInSystemPrompt } from './builtin-prompts.js';
+import type { AgentTool } from './internal-agent-loop.js';
+import { createOperationTool } from './operation-tool.js';
+
+/** The role under which people and administrators choose the model of the Coordinator. */
+const COORDINATOR_ROLE_ID = 'goal-orchestrator';
+const NAME = 'The Goal Coordinator';
+const LIMITS = { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 120_000 } as const;
+
+/** What the Coordinator may do to its Goal. A person decides about each Plan, so approval is no Tool. */
+const GOAL_OPERATIONS = [
+  'goal.read',
+  'goal.card.create',
+  'goal.card.edit',
+  'goal.card.cancel',
+  'goal.plan.propose',
+] as const satisfies readonly JsonOperationId[];
+
+/** What it may do as the responsible person. A shared Goal never reads the Memory of one person. */
+const KNOWLEDGE_OPERATIONS = [
+  'knowledge.ask',
+  'knowledge.tell',
+] as const satisfies readonly JsonOperationId[];
+
+export type GoalCoordinator = ReturnType<typeof createGoalCoordinator>;
+
+/**
+ * Runs the Coordinator of each Goal: one Turn at a time in the Thread of the Goal, started when the
+ * Goal has changed since the last one. The Goal record itself tells what is due, so a wake that is
+ * lost or repeated does no harm.
+ */
+export function createGoalCoordinator(
+  services: CoreServices,
+  gateway: GatewayModule,
+  turns: AssistantTurns
+) {
+  const { admission, dataRoot, invoke, runtimeConfig, shutdown } = services;
+  /** The Turn that runs in the Thread of each Goal. */
+  const running = new Map<string, string>();
+
+  /**
+   * On whose authority the Coordinator works by the facts of this moment. Throws when the responsible
+   * person may not change this Workspace.
+   */
+  const requireAuthority = (actor: Actor, workspaceId: string): Promise<StorageCaller> =>
+    withWorkerWorkspaceMembership(
+      admission,
+      workspaceAuthority(admission, actor, workspaceId),
+      () => {
+        const allowed = authorizeWorkspace(admission, actor, workspaceId, {
+          mutating: true,
+          policyOperation: 'workspace.write',
+        });
+        const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+        if (!allowed) throw new OperationError(code, message, status);
+        return {
+          kind: 'user',
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
+        };
+      }
+    );
+
+  /** Throws unless this Turn is the running Coordinator of an open Goal. */
+  async function requireRunning(
+    { workspaceId, threadId, goalId, turnId }: GoalTurn,
+    caller: StorageCaller
+  ): Promise<void> {
+    await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalOperations.ops.coordinating,
+      { workspaceId, threadId, goalId, turnId, caller }
+    );
+  }
+
+  async function answer(goal: GoalTurn, actor: Actor, run: AssistantRun) {
+    const { workspaceId, threadId, turnId } = goal;
+    const { signal } = run;
+    const requestId = (id: string, occurrence: number) =>
+      uuidv5(JSON.stringify(['goal-coordinator-tool', turnId, id, occurrence]));
+    const asCoordinator = (
+      id: JsonOperationId,
+      value: unknown,
+      request: string,
+      end: AbortSignal
+    ) =>
+      invoke(id, value, { kind: 'coordinator', actor, ...goal, requestId: request, signal: end });
+
+    const goalTool = (id: JsonOperationId): AgentTool =>
+      createOperationTool(id, {
+        bound: ['workspaceId', 'threadId', 'goalId', 'requestId'],
+        values: (_id, occurrence) => ({ requestId: requestId(id, occurrence) }),
+        invoke: (_id, value, end) => {
+          const { requestId: request } = value as { requestId?: string };
+          // A read has no request of its own.
+          return asCoordinator(id, value, request ?? requestId(id, 0), end);
+        },
+      });
+    const knowledgeTool = (id: JsonOperationId): AgentTool =>
+      createOperationTool(id, {
+        bound: ['workspaceId', 'threadId', 'turnId', 'requestId'],
+        values: (_id, occurrence) => ({
+          workspaceId,
+          threadId,
+          turnId,
+          requestId: requestId(id, occurrence),
+        }),
+        invoke: (_id, value, end) =>
+          invoke(id, value, {
+            kind: 'public',
+            actor,
+            delivery: 'model',
+            signal: end,
+            queryContext: { threadId, turnId },
+          }),
+      });
+
+    const view = await asCoordinator('goal.read', {}, requestId('goal.read', 0), signal);
+    return answerWithModel(services, gateway, run, {
+      name: NAME,
+      actorRef: { kind: 'user', id: actor.userId },
+      authentication: auditAuthenticationFromActor(actor),
+      selection: selectRoleModel(services, gateway, {
+        roleId: COORDINATOR_ROLE_ID,
+        userId: actor.userId,
+        workspaceId,
+      }),
+      systemPrompt: assembleBuiltInSystemPrompt('goal-orchestrator'),
+      text: JSON.stringify(view),
+      tools: [...GOAL_OPERATIONS.map(goalTool), ...KNOWLEDGE_OPERATIONS.map(knowledgeTool)],
+      limits: LIMITS,
+      assertCurrent: async () => {
+        await requireAuthority(actor, workspaceId);
+        await requireRunning(goal, CORE_CALLER);
+      },
+      refusalOf: (error) =>
+        error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
+          ? refused(error.code, 'The responsible person may no longer change this Workspace.')
+          : null,
+      usage: {
+        agentId: GOAL_COORDINATOR_AGENT_ID,
+        operation: 'goal_coordinator',
+        summary: 'Goal Coordinator Turn.',
+        endpoint: 'responses',
+      },
+    });
+  }
+
+  async function wakeGoal(workspaceId: string, { goalId, threadId, responsible }: DueGoal) {
+    const actor = goalActor({ responsibleActorContext: responsible });
+    let person: StorageCaller;
+    try {
+      person = await requireAuthority(actor, workspaceId);
+    } catch (error) {
+      // The Goal stays due. Nobody runs a model for a person who lost the Workspace.
+      if (error instanceof OperationError && error.status === 403) return;
+      throw error;
+    }
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const { value: turnId } = await getCoreStorageClient(dataRoot).write(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'write' }),
+      goalWakeOperations.ops.wake,
+      {
+        owner,
+        caller: CORE_CALLER,
+        goalId,
+        contentRoot: contentMount(dataRoot, owner).root,
+        captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
+      }
+    );
+    if (!turnId) return;
+    const turn = await getTurnMetadata(
+      workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+      turnId
+    );
+    running.set(threadId, turnId);
+    turns.start(turn, workspaceHistory(dataRoot, workspaceId, person), {
+      name: NAME,
+      answer: (run) =>
+        answer({ workspaceId, threadId, goalId, turnId }, actor, run).finally(() => {
+          if (running.get(threadId) === turnId) running.delete(threadId);
+        }),
+    });
+  }
+
+  /** Starts the Coordinator of each due Goal of a Workspace, or of the Goal of one Thread. */
+  async function wake(workspaceId: string, threadId: string | null): Promise<void> {
+    if (shutdown.aborted) return;
+    try {
+      // The Goals stay due while the work of agents is paused.
+      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+    } catch {
+      return;
+    }
+    try {
+      const due = await getCoreStorageClient(dataRoot).read(
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+        goalWakeOperations.ops.due,
+        { owner: { kind: 'workspace', workspaceId }, caller: CORE_CALLER, threadId }
+      );
+      for (const goal of due) await wakeGoal(workspaceId, goal);
+    } catch (error) {
+      if (!shutdown.aborted)
+        console.warn('The Coordinator of a Goal did not start. The next change starts it.', error);
+    }
+  }
+
+  const readers: AdmissionReaders = {
+    coordinatorGoal: ({ workspaceId, threadId, goalId, turnId }) =>
+      requireRunning({ workspaceId, threadId, goalId, turnId }, CORE_CALLER),
+  };
+  return {
+    readers,
+    wake,
+    /** Tells about a change that a command made. A Goal that ended needs no answer any more. */
+    goalChanged: ({ workspaceId, threadId, disposition, stopping }: GoalRecord): void => {
+      const turnId = running.get(threadId);
+      if (!disposition && !stopping) void wake(workspaceId, threadId);
+      else if (turnId) void turns.interrupt(turnId);
+    },
+    /** Continues every Goal that changed, or whose Turn a stop of the server cut off. */
+    start: async (): Promise<void> => {
+      for (const { dbKey } of await activeWorkspaceTargets(dataRoot))
+        await wake(dbKey.slice('workspace:'.length), null);
+    },
+  };
+}
+
+interface GoalTurn {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly goalId: string;
+  readonly turnId: string;
+}

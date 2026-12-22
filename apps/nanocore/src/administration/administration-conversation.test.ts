@@ -164,7 +164,7 @@ describe('the administration conversation', () => {
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     expect(ok(await submit(input, undefined, requestId))).toMatchObject({
       outcome: 'refused',
-      turn: { status: 'interrupted', error: { code: 'internal_agent_aborted' } },
+      turn: { status: 'interrupted', error: { code: 'server_stopped' } },
     });
     expect(provider.requests).toHaveLength(sent);
   });

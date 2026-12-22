@@ -4,10 +4,14 @@ import { OperationError } from '../operation-error.js';
 import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
 import {
   type ConversationMessage,
-  listUnfinishedConversationTurns,
+  listUnfinishedCoreTurns,
   submitConversationTurn,
 } from '../runtime/conversation-turns.js';
-import { conversationAnswerId } from '../runtime/core-run-turns.js';
+import {
+  conversationAnswerId,
+  GOAL_COORDINATOR_AGENT_ID,
+  SERVER_STOPPED,
+} from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   getTurn,
@@ -129,22 +133,30 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       };
     }
     const stopped = stop.aborted
-      ? `${role.name} was explicitly interrupted.`
+      ? { code: 'internal_agent_aborted', explanation: `${role.name} was explicitly interrupted.` }
       : shutdown.aborted
-        ? `${role.name} was interrupted because the server stopped.`
+        ? {
+            code: SERVER_STOPPED,
+            explanation: `${role.name} was interrupted because the server stopped.`,
+          }
         : null;
     // A stop that arrives after the answer was complete still counts: nothing was published yet.
     await (stopped
-      ? end(
-          input.turn,
-          role.name,
-          { kind: 'refused', code: 'internal_agent_aborted', explanation: stopped },
-          'interrupted'
-        )
+      ? end(input.turn, role.name, { kind: 'refused', ...stopped }, 'interrupted')
       : end(input.turn, role.name, outcome, 'failed'));
   }
 
+  /** Runs a Turn that has started, and returns at once. Its end shows in the stored Turn. */
+  function start(turn: TurnMetadata, history: WorkspaceHistoryScope, role: AssistantRole): void {
+    const stop = new AbortController();
+    const ended = run(role, { turn, history }, stop.signal)
+      .catch((error) => logRedactedErrorCause('assistant_turn_not_ended', error))
+      .finally(() => runs.delete(turn.id));
+    runs.set(turn.id, { stop, ended });
+  }
+
   return {
+    start,
     /**
      * Accepts a message, waits for its answer, and returns the ended Turn as the person sees it.
      *
@@ -158,17 +170,11 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       role: AssistantRole
     ): Promise<Turn> => {
       const { turn, replayed } = await submitConversationTurn(history, message);
-      if (!replayed) {
-        // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
-        const stop = new AbortController();
-        const ended = run(role, { turn, history }, stop.signal).finally(() => runs.delete(turn.id));
-        runs.set(turn.id, { stop, ended });
-      }
+      // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
+      if (!replayed) start(turn, history, role);
       const turnId = conversationTurnId(message);
       // A failure to end the Turn shows in the stored Turn, which is read next.
-      await runs.get(turnId)?.ended.catch((error) => {
-        logRedactedErrorCause('assistant_turn_not_ended', error);
-      });
+      await runs.get(turnId)?.ended;
       const result = await getTurn(history, turnId);
       if (!isEnded(result))
         throw new OperationError(
@@ -192,13 +198,13 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     recover: async (): Promise<void> => {
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
         const history = workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER);
-        for (const turn of await listUnfinishedConversationTurns(history)) {
+        for (const turn of await listUnfinishedCoreTurns(history)) {
           await end(
             turn,
-            'Assistant',
+            turn.agentId === GOAL_COORDINATOR_AGENT_ID ? 'Coordinator' : 'Assistant',
             {
               kind: 'refused',
-              code: 'internal_agent_aborted',
+              code: SERVER_STOPPED,
               explanation: 'The server stopped before this request had its answer.',
             },
             'interrupted'

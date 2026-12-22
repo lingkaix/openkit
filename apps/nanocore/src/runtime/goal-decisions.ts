@@ -7,7 +7,12 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
-import { type GoalRow, goalState, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import {
+  type GoalRow,
+  goalState,
+  isOpenGoal,
+  readGoal,
+} from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import {
   type LifecycleEffect,
@@ -105,7 +110,7 @@ function requireGoal(
   return row;
 }
 
-const isClosed = ({ goal }: GoalRow) => !!goal.disposition || !!goal.stopping;
+const isClosed = (row: GoalRow) => !isOpenGoal(row);
 
 /**
  * Refuses an approval that the Goal can no longer carry out. The request then stays open, so nothing

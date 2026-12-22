@@ -10,6 +10,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import { isCoordinatorTurn } from './core-run-turns.js';
 import { type HistoryReader, type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 
@@ -22,7 +23,11 @@ function initialKey(
   const { owner, threadId, agentId } = turn;
   if (owner.kind !== 'workspace' || !requiresAgent(tx, turn.id, agentId)) return null;
   if (!generation) return refuseHistoryConflict('agent-generation');
-  return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, 'chat', threadId) };
+  const goalId = isCoordinatorTurn(tx, turn.id)
+    ? tx.get<{ id: string }>('SELECT goal_id AS id FROM goals WHERE thread_id=?', threadId)?.id
+    : undefined;
+  const [kind, ref] = goalId ? (['goal', goalId] as const) : (['chat', threadId] as const);
+  return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, kind, ref) };
 }
 
 export function claimEffects(

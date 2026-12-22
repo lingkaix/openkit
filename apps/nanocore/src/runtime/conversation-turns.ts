@@ -54,8 +54,8 @@ async function submission(scope: WorkspaceHistoryScope, message: ConversationMes
   ] as const;
 }
 
-/** Turns of messages that have not ended. Only Core asks, when no run of this process has them. */
-export async function listUnfinishedConversationTurns(
+/** Turns that Core runs itself and that have not ended. Only Core asks, when no run of this process has them. */
+export async function listUnfinishedCoreTurns(
   scope: WorkspaceHistoryScope
 ): Promise<readonly TurnMetadata[]> {
   const { owner, caller, dataRoot, signal } = scope;

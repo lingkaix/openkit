@@ -11,6 +11,7 @@ import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { rowToGateRecord } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
+import { PLAN_APPROVAL } from './goal-decisions.js';
 import {
   StoredGoalCardTaskV1Schema,
   StoredGoalCardV1Schema,
@@ -134,11 +135,21 @@ export function projectGoal(
           ? gate.governedIntent
           : {},
     }));
-  return GoalViewSchema.parse({ goal, cards, versions, tasks, requests });
+  // A Turn that failed ends the requests that it raised, and then nothing is proposed any more.
+  const isProposed = requests.some(
+    ({ operation, state }) => operation === PLAN_APPROVAL && state === 'pending'
+  );
+  return GoalViewSchema.parse({
+    goal: isProposed ? goal : { ...goal, proposedPlanVersionId: null },
+    cards,
+    versions,
+    tasks,
+    requests,
+  });
 }
 
 /** Restores a stored non-secret credential identity without undefined optional properties. */
-export function goalActor(goal: GoalRecord): Actor {
+export function goalActor(goal: Pick<GoalRecord, 'responsibleActorContext'>): Actor {
   const value = goal.responsibleActorContext;
   return {
     userId: value.userId,

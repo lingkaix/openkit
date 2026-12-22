@@ -10,7 +10,12 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { AssistantOutcome, AssistantRun } from './assistant-turn.js';
 import { createInternalAgentGatewayProvider } from './gateway-provider.js';
-import { type AgentMessage, type AgentTool, runInternalAgentLoop } from './internal-agent-loop.js';
+import {
+  type AgentMessage,
+  type AgentTool,
+  type InternalAgentLoopInput,
+  runInternalAgentLoop,
+} from './internal-agent-loop.js';
 import {
   type ResolvedInternalRoleProfile,
   resolveInternalRoleProfile,
@@ -43,6 +48,8 @@ export interface AssistantQuestion {
   /** What the person asked, as the model shall read it. */
   readonly text: string;
   readonly tools: readonly AgentTool[];
+  /** Bounds of the run, when the chosen profile sets none. */
+  readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
   /** The refusal for an error that this Assistant knows, such as a loss of authority. */
@@ -186,7 +193,7 @@ export async function answerWithModel(
       bounds: logicalModel.contract ?? { context: undefined, output: undefined },
       requiredMessages: [{ role: 'user', content: [{ type: 'text', text: question.text }] }],
       profileId: profile?.id ?? null,
-      limits: profile?.limits ?? DEFAULT_LIMITS,
+      limits: profile?.limits ?? question.limits ?? DEFAULT_LIMITS,
       signal,
       assertCurrent,
       callProvider: provider,

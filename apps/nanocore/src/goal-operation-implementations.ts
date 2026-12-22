@@ -1,5 +1,6 @@
 import type { GOAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from './composition/core-module.js';
+import type { GoalCoordinator } from './internal-agents/goal-coordinator.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -10,15 +11,27 @@ import { type Change, goalOperations } from './runtime/goal-commands.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
-type OmitAuthority<T> = T extends Change ? Omit<T, 'caller' | 'actor'> : never;
+type OmitAuthority<T> = T extends Change
+  ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
+  : never;
 
-/** Only the operation entry supplies a person. A Coordinator needs its own live Turn proof. */
-export function createGoalOperationImplementations({
-  dataRoot,
-  invoke,
-}: Pick<CoreServices, 'dataRoot' | 'invoke'>) {
+/** Work that the Coordinator does itself. Everything else about a Goal is for a person to decide. */
+const COORDINATOR_WORK: readonly string[] = [
+  'goal.card.create',
+  'goal.card.edit',
+  'goal.card.cancel',
+  'goal.plan.propose',
+] satisfies Change['operation'][];
+
+/** Only the operation entry supplies who gives a command: a person, or a Turn of the Coordinator. */
+export function createGoalOperationImplementations(
+  { dataRoot, invoke }: Pick<CoreServices, 'dataRoot' | 'invoke'>,
+  coordinator: GoalCoordinator
+) {
   async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
-    if (context.kind !== 'public')
+    const byCoordinator =
+      context.kind === 'coordinator' && COORDINATOR_WORK.includes(input.operation);
+    if (context.kind !== 'public' && !byCoordinator)
       throw new OperationError('forbidden', 'A person must issue this Goal command.', 403);
     const target = await workspaceTarget(dataRoot, input.workspaceId, {
       access: 'write',
@@ -28,9 +41,16 @@ export function createGoalOperationImplementations({
     const result = await getCoreStorageClient(dataRoot).write(
       target,
       goalOperations.ops[input.operation],
-      { ...input, caller: context.caller, actor: publicOperationActor(context) },
+      {
+        ...input,
+        ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
+        caller: context.caller,
+        actor: publicOperationActor(context),
+      },
       { signal: context.signal }
     );
+    const { goal } = result.value;
+    if (goal) coordinator.goalChanged(goal);
     return result.value;
   }
   async function view(

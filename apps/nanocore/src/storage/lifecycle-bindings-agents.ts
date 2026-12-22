@@ -7,7 +7,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { isCoreRunTurn } from '../runtime/core-run-turns.js';
+import { isConversationTurn, isCoordinatorTurn } from '../runtime/core-run-turns.js';
 import { StoredGoalV1Schema } from '../runtime/goal-retained-v1.js';
 import type { StorageReadTx } from './control-store.js';
 import {
@@ -120,7 +120,7 @@ export function requiresAgent(
   turnId: string,
   agentId: string | null | undefined
 ) {
-  return !!agentId && !isCoreRunTurn(tx, turnId);
+  return !!agentId && !isConversationTurn(tx, turnId);
 }
 
 export type GoalFact = z.output<typeof StoredGoalV1Schema>;
@@ -172,6 +172,9 @@ export function goalState({ goal, pending }: GoalRow) {
   if (goal.stopping) return 'Stopping';
   return !goal.activePlanVersionId || pending ? 'Blocked' : 'Active';
 }
+/** A Goal that still takes work, also while it waits for a Plan or for a person. */
+export const isOpenGoal = ({ goal }: GoalRow) => !goal.disposition && !goal.stopping;
+
 function activeGoal(tx: StorageReadTx, workspaceId: string, goalId: string, threadId?: string) {
   const row = readGoal(tx, { workspaceId, goalId });
   return (
@@ -277,6 +280,15 @@ const finishedChild = parentTask.extend({
   unresolvedIds: z.array(z.string().min(1)),
 });
 
+/** What the Coordinator has read is no change of the Goal, so it makes no command of a person stale. */
+function onlyConsiders(before: GoalFact, after: GoalFact) {
+  return (
+    after.consideredRevision > before.consideredRevision &&
+    after.consideredRevision <= after.changeRevision &&
+    isDeepStrictEqual(after, { ...before, consideredRevision: after.consideredRevision })
+  );
+}
+
 function goalUpdate(current: GoalRow, patch: GoalFact): BuiltRunnerStatement {
   const value = StoredGoalV1Schema.parse(patch);
   const before = current.goal;
@@ -286,7 +298,7 @@ function goalUpdate(current: GoalRow, patch: GoalFact): BuiltRunnerStatement {
     value.threadId !== before.threadId ||
     value.responsibleUserId !== before.responsibleUserId ||
     !isDeepStrictEqual(value.responsibleActorContext, before.responsibleActorContext) ||
-    value.changeRevision !== before.changeRevision + 1
+    (value.changeRevision !== before.changeRevision + 1 && !onlyConsiders(before, value))
   )
     invalidGoal('Goal identity or revision changed unexpectedly.');
   return {
@@ -406,7 +418,8 @@ export function agentMayRun(
   const scope = z
     .object({ scopeKey: z.string(), scopeThreadId: ThreadIdSchema })
     .safeParse(agentScope);
-  if (!scope.success || !('workspaceId' in owner)) return 'an exact Agent scope';
+  if (!scope.success || !('workspaceId' in owner) || typeof owner.workspaceId !== 'string')
+    return 'an exact Agent scope';
   const { scopeKey, scopeThreadId } = scope.data;
   const agent = readAgent(tx, { threadId: scopeThreadId, scopeKey });
   if (
@@ -418,6 +431,13 @@ export function agentMayRun(
     (agent.fact.scope_kind === 'chat' && scopeThreadId !== threadId)
   )
     return 'an Active Agent holding this Turn';
+  // The Coordinator prepares the Plan that makes the Goal active, so an open Goal is enough for it.
+  if (isCoordinatorTurn(tx, turnId)) {
+    const { scope_kind, scope_ref: goalId } = agent.fact;
+    const row =
+      scope_kind === 'goal' ? readGoal(tx, { workspaceId: owner.workspaceId, goalId }) : null;
+    return row?.goal.threadId === threadId && isOpenGoal(row) ? null : 'an open Goal';
+  }
   return agentParentsActive(tx, agent) ? null : 'active Task and Goal parents';
 }
 /** A missing Turn or a Turn in a different scope proves neither ownership nor completion. */

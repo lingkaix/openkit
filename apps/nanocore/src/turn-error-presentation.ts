@@ -15,6 +15,7 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   turn_cancelled: 'work',
   worker_governance_turn_cancelled: 'work',
   internal_agent_aborted: 'work',
+  server_stopped: 'system',
   provider_call_aborted: 'work',
   internal_agent_model_turns_limit: 'work',
   internal_agent_tool_calls_limit: 'work',
