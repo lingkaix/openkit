@@ -14,21 +14,8 @@ import {
 import { endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { ASSISTANT_AGENT_IDS } from './assistant-ids.js';
 import { redactInternalAgentText } from './redaction.js';
-
-/**
- * Agents that this process runs itself. Their Turns live only as long as it does; a scheduler or a
- * Worker recovery must leave them alone.
- */
-export const ASSISTANT_AGENT_IDS = [
-  'assistant',
-  'administration',
-  'quick-chat',
-  'knowledge-manager',
-  'security-investigation',
-  'goal-coordinator',
-  'goal-orchestrator',
-] as const;
 
 /** One accepted message while its answer is made. */
 export interface AssistantRun {
