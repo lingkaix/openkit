@@ -97,6 +97,7 @@ import {
 } from './worker-storage-bindings.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
+import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -1980,11 +1981,14 @@ export function createWorkerTurnRunner(deps: {
           // Verify staged candidate bytes before publishing; on any publication failure keep staged archive intact.
           const staged = await readVerifiedStagedCandidate(captureResult);
           const { stagingPath: _stagingPath, ...durable } = captureResult;
-          const capturePayload = {
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse({
             ...durable,
             outcome: 'candidate' as const,
             unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
-          };
+          });
+          if (!parsedCapture.success) {
+            throw new Error('Workspace candidate capture observation is malformed.');
+          }
           await getCoreStorageClient(dataRoot).write(
             wsWriteTarget,
             filesSyncStorageOperations.ops.capturePublish,
@@ -1995,7 +1999,7 @@ export function createWorkerTurnRunner(deps: {
                 action: 'accept',
                 identity: captureIdentity,
                 source: null,
-                result: capturePayload,
+                result: parsedCapture.data,
                 idleAnchor: null,
               },
               candidateBytes: staged.bytes,
@@ -2006,7 +2010,7 @@ export function createWorkerTurnRunner(deps: {
           await removePrivateTree(dirname(staged.path)).catch(() => {});
         } else if (outcome === 'no_new_head' || outcome === 'empty') {
           const { stagingPath: _stagingPath, ...durable } = captureResult;
-          const capturePayload =
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(
             outcome === 'empty'
               ? {
                   ...durable,
@@ -2017,7 +2021,11 @@ export function createWorkerTurnRunner(deps: {
                   ...durable,
                   outcome: 'no_new_head' as const,
                   unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
-                };
+                }
+          );
+          if (!parsedCapture.success) {
+            throw new Error('Workspace capture observation is malformed.');
+          }
           await getCoreStorageClient(dataRoot).write(
             wsWriteTarget,
             filesSyncStorageOperations.ops.capturePublish,
@@ -2028,7 +2036,7 @@ export function createWorkerTurnRunner(deps: {
                 action: 'accept',
                 identity: captureIdentity,
                 source: null,
-                result: capturePayload,
+                result: parsedCapture.data,
                 idleAnchor: null,
               },
               candidateBytes: null,

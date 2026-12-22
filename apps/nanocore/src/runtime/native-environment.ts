@@ -1,8 +1,12 @@
 import {
   isProtectedNativeEnvironmentName,
-  type NativeEnvironmentRecord,
+  type NativeEnvironmentRecordSchema,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
+import type { z } from 'zod';
+
+type NativeEnvironmentRecord = z.output<typeof NativeEnvironmentRecordSchema>;
+
 import type { AgentManifest } from '../agents/manifest.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -40,7 +44,7 @@ export async function readImageEnvironment(
         503
       );
     }
-    value = result.value;
+    value = result.value as ReadWorkerImageEnvironmentResult;
   } else if (coreDb) {
     try {
       value = await readWorkerImageEnvironmentOffMain(coreDb.dataRoot, input);

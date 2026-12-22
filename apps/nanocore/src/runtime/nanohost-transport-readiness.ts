@@ -358,6 +358,13 @@ export function registerNanoHostTransportReadinessRoute(input: {
       const targetId = input.nanoHostConfig.identityId;
       const deploymentId = input.nanoHostConfig.deploymentId;
       const identityId = input.nanoHostConfig.identityId;
+      if (!deploymentId) {
+        throw new ReadinessRouteError(
+          503,
+          'nanohost_transport_storage_unavailable',
+          'NanoHost deployment identity is not configured.'
+        );
+      }
       const applied = await transitionAdmittedNanoHostRuntimeTarget(input.nativeStorage.value, {
         kind: 'ready',
         connectionGeneration,

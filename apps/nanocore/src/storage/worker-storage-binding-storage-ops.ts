@@ -1436,7 +1436,7 @@ function mutateVolumeInTx(
     );
     const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
     const deadlineElapsed =
-      binding.deleteDeadlineAt !== null && Date.parse(now) >= Date.parse(binding.deleteDeadlineAt);
+      binding.deleteDeadlineAt != null && Date.parse(now) >= Date.parse(binding.deleteDeadlineAt);
     if (!hostIsFenced && !deadlineElapsed) {
       // Transient uncertainty within delete bound keeps Deleting unchanged (no write).
       return;
@@ -1674,7 +1674,20 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
           readonly message: string;
         } | null;
       } | null,
-    handler: (ctx, p) => {
+    handler: (
+      ctx,
+      p: {
+        readonly adjudicatedThreadIds?: readonly string[];
+        readonly expectedRevision: number;
+        readonly goalId: string | null;
+        readonly purpose: 'work' | 'independent-review';
+        readonly responsibleUserId: string;
+        readonly storageRef: string;
+        readonly taskId: string | null;
+        readonly threadId: string;
+        readonly workspaceId: string;
+      }
+    ) => {
       const binding = readVolumeBindingInTx(ctx.tx, p.storageRef);
       if (!binding || binding.workspaceId !== p.workspaceId || binding.state === 'purged') {
         return null;
@@ -1730,7 +1743,7 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
         }[];
         readonly binding: WorkerStorageBinding | null;
       } | null,
-    handler: (ctx, p) => {
+    handler: (ctx, p: { readonly workspaceId: string; readonly threadId: string }) => {
       const selectedRows = ctx.tx.all<{
         readonly threadId: string;
         readonly turnId: string | null;

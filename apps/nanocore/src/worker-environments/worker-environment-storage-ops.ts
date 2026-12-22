@@ -326,12 +326,17 @@ function parseJsonObject(body: string, check: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+type JsonTurnOutputArtifact = Artifact & {
+  readonly origin: Extract<Artifact['origin'], { readonly kind: 'turn-output' }>;
+  readonly content: { readonly format: 'json'; readonly body: string };
+};
+
 function requireCandidateArtifactInTx(
   tx: StorageReadTx,
   request: { readonly workspaceId: string; readonly workspaceRoot: string },
   ref: WorkerEnvironmentCandidateRef,
   check: string
-): Artifact & { readonly origin: Extract<Artifact['origin'], { readonly kind: 'turn-output' }> } {
+): JsonTurnOutputArtifact {
   const version = readArtifactVersion(
     { tx, workspaceId: request.workspaceId, workspaceRoot: request.workspaceRoot },
     ref.artifactId,
@@ -350,9 +355,7 @@ function requireCandidateArtifactInTx(
   ) {
     refuseWorkerEnv('candidate_conflict', check, 'load');
   }
-  return artifact as Artifact & {
-    readonly origin: Extract<Artifact['origin'], { readonly kind: 'turn-output' }>;
-  };
+  return artifact as JsonTurnOutputArtifact;
 }
 
 function readCandidatePairInTx(
@@ -460,9 +463,7 @@ function findDirectPreparationSource(
   turnRow: NonNullable<ReturnType<typeof readTurnRow>>
 ): {
   readonly requestId: string;
-  readonly authoredArtifact: Artifact & {
-    readonly origin: Extract<Artifact['origin'], { readonly kind: 'turn-output' }>;
-  };
+  readonly authoredArtifact: JsonTurnOutputArtifact;
   readonly items: readonly Item[];
 } | null {
   const { turn } = turnRow;
@@ -492,9 +493,7 @@ function findDirectPreparationSource(
     ) {
       refuseWorkerEnv('candidate_conflict', 'authored-missing', 'load');
     }
-    const authoredArtifact = version.artifact as Artifact & {
-      readonly origin: Extract<Artifact['origin'], { readonly kind: 'turn-output' }>;
-    };
+    const authoredArtifact = version.artifact as JsonTurnOutputArtifact;
     if (
       authoredArtifact.origin.requestId !== requestId ||
       authoredArtifact.origin.turnId !== turn.id ||
@@ -1712,7 +1711,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       if (!source) return null;
       const adminDecision = authorizePersonalAdmin(ctx, input.workspaceId, input.caller);
       if (!adminDecision.allowed) {
-        refuseWorkerEnv(adminDecision.refusal, 'read-preparation-admin', 'authorize');
+        refuseWorkerEnv(
+          adminDecision.refusal ?? 'forbidden',
+          'read-preparation-admin',
+          'authorize'
+        );
       }
       const caller = adminDecision.grant;
       if (turnRow.turn.triggerActor.id !== caller.userId) {
@@ -1767,10 +1770,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         );
         if (resolvedVersion && resolvedVersion.artifact.origin.kind === 'turn-output') {
           const { artifact: resolvedArtifact } = resolvedVersion;
+          const resolvedOrigin = resolvedVersion.artifact.origin;
           if (
-            resolvedArtifact.origin.requestId !== source.requestId ||
-            resolvedArtifact.origin.turnId !== turnRow.turn.id ||
-            resolvedArtifact.origin.threadId !== turnRow.turn.threadId
+            resolvedOrigin.requestId !== source.requestId ||
+            resolvedOrigin.turnId !== turnRow.turn.id ||
+            resolvedOrigin.threadId !== turnRow.turn.threadId
           ) {
             refuseWorkerEnv('candidate_conflict', 'read-preparation-resolved-origin', 'load');
           }
@@ -1798,12 +1802,18 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(ListPendingPreparationsInputSchema, payload, 'list-pending-input'),
     bindSubject: (input: z.output<typeof ListPendingPreparationsInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (_ctx, input): StorageAuthorityDecision<StorageCaller> =>
+    authorize: (
+      _ctx,
+      input: z.output<typeof ListPendingPreparationsInputSchema>
+    ): StorageAuthorityDecision<StorageCaller> =>
       input.caller.kind === 'core'
         ? { allowed: true, grant: CORE_CALLER }
         : { allowed: false, refusal: 'forbidden' },
     validateOutput: (value: unknown) => value as PendingWorkerEnvironmentPreparation[],
-    handler: (ctx, input): PendingWorkerEnvironmentPreparation[] => {
+    handler: (
+      ctx,
+      input: z.output<typeof ListPendingPreparationsInputSchema>
+    ): PendingWorkerEnvironmentPreparation[] => {
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
       const unfinished = listUnfinishedTurnRows(ctx.tx, owner);
       const result: PendingWorkerEnvironmentPreparation[] = [];
@@ -1867,9 +1877,14 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(ReadCandidatePairInputSchema, payload, 'read-candidate-pair-input'),
     bindSubject: (input: z.output<typeof ReadCandidatePairInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (ctx, input) => authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
+    authorize: (ctx, input: z.output<typeof ReadCandidatePairInputSchema>) =>
+      authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as StoredWorkerEnvironmentCandidatePair,
-    handler: (ctx, input, grant): StoredWorkerEnvironmentCandidatePair =>
+    handler: (
+      ctx,
+      input: z.output<typeof ReadCandidatePairInputSchema>,
+      grant
+    ): StoredWorkerEnvironmentCandidatePair =>
       readCandidatePairInTx(
         ctx.tx,
         {
@@ -1890,7 +1905,8 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(ReadAuthoredForRecoveryInputSchema, payload, 'read-authored-recovery-input'),
     bindSubject: (input: z.output<typeof ReadAuthoredForRecoveryInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (ctx, input) => authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
+    authorize: (ctx, input: z.output<typeof ReadAuthoredForRecoveryInputSchema>) =>
+      authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as
         | { readonly status: 'replayed'; readonly pair: StoredWorkerEnvironmentCandidatePair }
@@ -1907,7 +1923,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             readonly authoredRequestId: string;
             readonly sourceWasDirect: boolean;
           },
-    handler: (ctx, input, grant) => {
+    handler: (ctx, input: z.output<typeof ReadAuthoredForRecoveryInputSchema>, grant) => {
       const caller = grant as Extract<StorageCaller, { readonly kind: 'user' }>;
       requireAdminThread(ctx.tx, input.workspaceId, input.administrationThreadId, caller);
       const scope = {
@@ -2225,12 +2241,13 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(CheckActivateInputSchema, payload, 'check-activate-input'),
     bindSubject: (input: z.output<typeof CheckActivateInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (ctx, input) => authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
+    authorize: (ctx, input: z.output<typeof CheckActivateInputSchema>) =>
+      authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as
         | { readonly status: 'replayed'; readonly responseBodyJson: string }
         | { readonly status: 'ready' },
-    handler: (ctx, input, grant) => {
+    handler: (ctx, input: z.output<typeof CheckActivateInputSchema>, grant) => {
       const caller = grant as Extract<StorageCaller, { readonly kind: 'user' }>;
       requireAdminThread(ctx.tx, input.workspaceId, input.threadId, caller);
       const scope = {
@@ -2665,10 +2682,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(ReadAudienceAndWorkInputSchema, payload, 'read-audience-input'),
     bindSubject: (input: z.output<typeof ReadAudienceAndWorkInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (ctx, input) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    authorize: (ctx, input: z.output<typeof ReadAudienceAndWorkInputSchema>) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as { readonly visibleThreadIds: string[]; readonly hasNonterminalTurn: boolean },
-    handler: (ctx, input) => {
+    handler: (ctx, input: z.output<typeof ReadAudienceAndWorkInputSchema>) => {
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
       const visibleThreadIds: string[] = [];
       for (const threadId of new Set(input.threadIds)) {
@@ -2697,10 +2715,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       parseInput(CheckPurgeReceiptInputSchema, payload, 'check-purge-receipt-input'),
     bindSubject: (input: z.output<typeof CheckPurgeReceiptInputSchema>) =>
       `workspace:${input.workspaceId}`,
-    authorize: (ctx, input) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    authorize: (ctx, input: z.output<typeof CheckPurgeReceiptInputSchema>) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as { readonly storageRef: string; readonly outcome: PurgeOutcome | null } | null,
-    handler: (ctx, input) => {
+    handler: (ctx, input: z.output<typeof CheckPurgeReceiptInputSchema>) => {
       if (input.caller.kind !== 'user') return null;
       const incomingHash = sha256CanonicalJson(input.semanticInput);
       const scope = {

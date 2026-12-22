@@ -5,10 +5,12 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
   type HostDesiredObject,
-  type NativeEnvironmentRecord,
   NativeEnvironmentRecordSchema,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
+
+type NativeEnvironmentRecord = z.output<typeof NativeEnvironmentRecordSchema>;
+
 import { OperationError } from '../operation-error.js';
 import {
   type WorkerImageSettlement,

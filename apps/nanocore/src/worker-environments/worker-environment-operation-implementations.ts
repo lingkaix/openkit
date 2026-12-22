@@ -45,10 +45,19 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
       if (
         error instanceof RuntimeConfigFileServiceError ||
         error instanceof IdempotencyKeyConflictError ||
-        error instanceof WorkerImageSettlementConflict ||
         error instanceof WorkerImageSettlementDeferred
       ) {
         throw new OperationError(error.code, error.message, error.status, { cause: error });
+      }
+      if (error instanceof WorkerImageSettlementConflict) {
+        throw new OperationError(
+          'nanohost_image_settlement_conflict',
+          error.message,
+          error.status,
+          {
+            cause: error,
+          }
+        );
       }
       if (error instanceof WorkerEnvironmentOperationError) {
         const status =
