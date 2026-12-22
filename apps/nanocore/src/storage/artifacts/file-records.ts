@@ -127,6 +127,18 @@ export function readArtifactFileBytes(input: {
   }
 }
 
+/** Verifies that one stored file Artifact payload still matches its accepted size and digest. */
+export function verifyArtifactFileDigest(input: {
+  readonly workspaceRoot: string;
+  readonly artifactId: string;
+  readonly version: number;
+  readonly byteLength: number;
+  readonly contentDigest: string;
+}): void {
+  const descriptor = openArtifactFilePayload(input);
+  closeSync(descriptor);
+}
+
 /** Verifies the owner path and original digest, retaining one descriptor on success. */
 function openArtifactFilePayload(
   input: {

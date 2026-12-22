@@ -18,12 +18,14 @@ import {
   EvaluationExtensionsSchema,
   EvaluationNoteSchema,
   type JudgementRecord,
+  JudgementRecordReaderSchema,
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   addReviewJudgement,
   createArtifactReview,
+  listArtifactReviewRecords,
   readArtifactReview,
 } from '../artifact-review-storage-operations.js';
 import {
@@ -36,6 +38,7 @@ import {
 import { appendMaterialJudgement, readMaterialJudgement } from '../material-range-corrections.js';
 import { readTurnRow } from '../runtime/history-records.js';
 import { readArtifactVersion } from '../storage/artifacts/artifact-version-records.js';
+import { verifyArtifactFileDigest } from '../storage/artifacts/file-records.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type ApprovedStorageRefusalCode,
@@ -46,6 +49,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import {
   assertActorIsCaller,
@@ -222,7 +226,34 @@ function readCandidateSetRow(
   return row ? parseCandidateSetRow(workspaceId, row) : null;
 }
 
-/** Verifies current source audience and exact content digest for every member Artifact version. */
+function readVerifiedArtifactVersion(
+  store: ReturnType<typeof artifactStore>,
+  artifactId: string,
+  version: number
+) {
+  const exact = readArtifactVersion(store, artifactId, version);
+  if (!exact) return null;
+  if (exact.artifact.content.format === 'file') {
+    try {
+      verifyArtifactFileDigest({
+        workspaceRoot: store.workspaceRoot,
+        artifactId: exact.artifact.id,
+        version: exact.artifact.version,
+        byteLength: exact.artifact.content.byteLength,
+        contentDigest: exact.artifact.contentDigest,
+      });
+    } catch (cause) {
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'History', check: 'artifact-version-file-digest', stage: 'load' },
+        { cause }
+      );
+    }
+  }
+  return exact;
+}
+
+/** Verifies current source audience and exact content digest (including file bytes) for every member Artifact version. */
 function admitCandidates(
   tx: StorageReadTx,
   request: ArtifactRequest,
@@ -233,7 +264,11 @@ function admitCandidates(
     if (!mayReadArtifact(tx, request, candidate.artifactId)) {
       refuseEvaluation('not_found', 'candidate-source-visibility', 'load');
     }
-    const exact = readArtifactVersion(store, candidate.artifactId, candidate.artifactVersion);
+    const exact = readVerifiedArtifactVersion(
+      store,
+      candidate.artifactId,
+      candidate.artifactVersion
+    );
     if (!exact) {
       refuseEvaluation('not_found', 'candidate-source-version', 'load');
     }
@@ -241,6 +276,82 @@ function admitCandidates(
       refuseEvaluation('source_digest_mismatch', 'candidate-source-digest', 'load');
     }
   }
+}
+
+function isAssessmentKind(kind: JudgementRecord['kind']): boolean {
+  return kind === 'accept' || kind === 'reject' || kind === 'rate';
+}
+
+/**
+ * Searches all three durable Workspace judgement owners (candidate sets, Artifact reviews, and
+ * Material revisions) for a prior `evaluation.judgement-add` record carrying `requestId`.
+ * Fails closed on damaged owner records or duplicate conflicting matches.
+ */
+function findPriorWorkspaceJudgement(
+  tx: StorageReadTx,
+  workspaceId: string,
+  requestId: string
+): JudgementRecord | null {
+  const matches: JudgementRecord[] = [];
+
+  const setRows = tx.all<StoredCandidateSetRow>(
+    `SELECT candidate_set_id AS candidateSetId, payload_json AS payloadJson
+     FROM evaluation_candidate_sets
+     WHERE workspace_id = ?
+     ORDER BY rowid`,
+    workspaceId
+  );
+  for (const row of setRows) {
+    const { record } = parseCandidateSetRow(workspaceId, row);
+    for (const entry of record.judgements) {
+      if (entry.requestId === requestId && isAssessmentKind(entry.kind)) {
+        matches.push(entry);
+      }
+    }
+  }
+
+  for (const review of listArtifactReviewRecords(tx)) {
+    if (review.workspaceId !== workspaceId) continue;
+    for (const entry of review.judgements) {
+      if (entry.requestId === requestId && isAssessmentKind(entry.kind)) {
+        matches.push(entry);
+      }
+    }
+  }
+
+  const materialRows = tx.all<{ readonly judgements: string }>(
+    `SELECT judgements
+     FROM workspace_material_revisions
+     WHERE workspace_id = ?
+     ORDER BY material_id, revision_id`,
+    workspaceId
+  );
+  for (const row of materialRows) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(row.judgements);
+    } catch (cause) {
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'History', check: 'material-judgements-json', stage: 'load' },
+        { cause }
+      );
+    }
+    const parsed = JudgementRecordReaderSchema.array().safeParse(raw);
+    if (!parsed.success) {
+      refuseEvaluation('recovery_required', 'material-judgements-shape', 'load');
+    }
+    for (const entry of parsed.data) {
+      if (entry.requestId === requestId && isAssessmentKind(entry.kind)) {
+        matches.push(entry);
+      }
+    }
+  }
+
+  if (matches.length > 1) {
+    refuseEvaluation('recovery_required', 'judgement-duplicate-request', 'replay');
+  }
+  return matches[0] ?? null;
 }
 
 function normalizeAssessmentBody(judgement: EvaluationAssessment) {
@@ -292,7 +403,7 @@ function admitArtifactVersionTarget(
   if (isReviewBackingArtifact(tx, target.artifactId)) {
     refuseEvaluation('conflict', 'workspace-sync-review', 'load');
   }
-  const exact = readArtifactVersion(
+  const exact = readVerifiedArtifactVersion(
     artifactStore(tx, request),
     target.artifactId,
     target.artifactVersion
@@ -504,9 +615,13 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
         }
         return decision;
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: CreateSetInput): EarlierRequest => {
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: CreateSetInput,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ): EarlierRequest => {
         const existing = readCandidateSetRow(tx, payload.workspaceId, payload.requestId);
-        if (!existing) return 'never-happened';
+        if (!existing) return expiredReceipt !== null ? 'unknown' : 'never-happened';
         return compareWithEarlier(
           existing.record.candidateSetId,
           { createdBy: existing.record.createdBy, candidates: existing.record.candidates },
@@ -610,12 +725,16 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
         }
         return decision;
       },
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: SelectSetInput): EarlierRequest => {
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: SelectSetInput,
+        expiredReceipt: StoredIdempotencyReceipt | null
+      ): EarlierRequest => {
         const existing = readCandidateSetRow(tx, payload.workspaceId, payload.candidateSetId);
         const earlier = existing?.record.judgements.find(
-          (entry) => entry.requestId === payload.requestId
+          (entry) => entry.requestId === payload.requestId && entry.kind === 'select'
         );
-        if (!existing || !earlier) return 'never-happened';
+        if (!existing || !earlier) return expiredReceipt !== null ? 'unknown' : 'never-happened';
         return compareWithEarlier(
           existing.record.candidateSetId,
           {
@@ -794,30 +913,11 @@ export const evaluationStorageOperations = defineOwnerStorageOperations('History
       },
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
-        payload: EvaluationJudgementInput
+        payload: EvaluationJudgementInput,
+        expiredReceipt: StoredIdempotencyReceipt | null
       ): EarlierRequest => {
-        const { target } = payload.judgement;
-        let earlier: JudgementRecord | null | undefined;
-        if (target.kind === 'candidate-set') {
-          const existing = readCandidateSetRow(tx, payload.workspaceId, target.candidateSetId);
-          earlier = existing?.record.judgements.find(
-            (entry) => entry.requestId === payload.requestId
-          );
-        } else if (target.kind === 'artifact-version') {
-          const review = readArtifactReview(tx, target.artifactId, target.artifactVersion);
-          earlier = review?.judgements.find((entry) => entry.requestId === payload.requestId);
-        } else {
-          // A Material that cannot be read refuses here: a failed lookup is not a request that never happened.
-          assertMaterialRangeAdmitted(tx, payload.workspaceId, payload.delivery, target);
-          earlier = withMaterialBoundary('replay', () =>
-            readMaterialJudgement(
-              { workspaceId: payload.workspaceId, tx },
-              target,
-              payload.requestId
-            )
-          );
-        }
-        if (!earlier) return 'never-happened';
+        const earlier = findPriorWorkspaceJudgement(tx, payload.workspaceId, payload.requestId);
+        if (!earlier) return expiredReceipt !== null ? 'unknown' : 'never-happened';
         const body = normalizeAssessmentBody(payload.judgement);
         return compareWithEarlier(
           payload.requestId,

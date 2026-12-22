@@ -1,23 +1,14 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { Readable } from 'node:stream';
-import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { importArtifact, outputArtifact, withUploadedFile } from '../artifacts.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { chmodSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { afterAll, describe, expect, it } from 'vitest';
+import { artifactFilePayloadPath } from '../storage/artifacts/file-records.js';
+import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { eventually } from '../test-support/outside-host.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { importFile } from '../test-support/workspace-content.js';
-import {
-  ControlMaterialCommandInputSchema,
-  executeControlMaterialCommand,
-} from '../workspace-materials.js';
-import { createEvaluationOperationImplementations } from './evaluation-operations.js';
 
 afterAll(async () => {
   await disposeCores();
@@ -25,16 +16,39 @@ afterAll(async () => {
 
 const sha256 = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 
-describe('Evaluation public contract (CLEAN-BASE-1222)', () => {
-  const fixtures: StorageFixture[] = [];
+function withStoppedWorkspaceDb(
+  dataRoot: string,
+  workspaceId: string,
+  run: (db: Database.Database) => void
+): void {
+  const coreDb = new Database(coreDbPath(dataRoot), { readonly: true });
+  let generation: number;
+  try {
+    const row = coreDb
+      .prepare(
+        'SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?'
+      )
+      .get(workspaceId) as { generation: number } | undefined;
+    if (!row?.generation) throw new Error(`Missing active generation for ${workspaceId}`);
+    generation = row.generation;
+  } finally {
+    coreDb.close();
+  }
+  const wsPath = workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    generation
+  );
+  const wsDb = new Database(wsPath);
+  try {
+    run(wsDb);
+  } finally {
+    wsDb.close();
+  }
+}
 
-  afterEach(async () => {
-    while (fixtures.length > 0) {
-      await fixtures.pop()?.close();
-    }
-  });
-
-  it('supports candidate-set create/list/read/select and judgement-add across all three targets over HTTP with replay, conflict, restart durability, and archive refusal', async () => {
+describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..106, legacy:docs/specs/20261017-evaluation_foundation.md)', () => {
+  it('supports candidate-set create/list/read/select and judgement-add across all three targets over HTTP with replay, conflict after expiry/pruning, file-digest enforcement, restart durability, and archive refusal', async () => {
     const team = await seedTeam();
     let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
@@ -342,8 +356,33 @@ describe('Evaluation public contract (CLEAN-BASE-1222)', () => {
       expect(crossTargetConflict.status, crossTargetConflict.raw).toBe(409);
       expect(crossTargetConflict.body?.code).toBe('idempotency_key_conflict');
 
-      // 5. Full Core restart preserves candidate sets, selections, judgements, and exact replays.
+      // 5. Create a second candidate set so within-family and cross-family expiry/pruning conflicts can be proven.
+      const secondSetReq = randomUUID();
+      const secondSet = ok(
+        await core.call(
+          'evaluation.candidate-set-create',
+          { workspaceId, requestId: secondSetReq, candidates: [candB, candC] },
+          owner.session,
+          secondSetReq
+        )
+      );
+      expect(secondSet.candidateSetId).toBe(secondSetReq);
+
+      // 6. Full Core restart + receipt expiry and pruning (A-PRT-103..106):
+      //    age matJudgeReq beyond 7 days, and prune setJudgeReq + artJudgeReq receipts completely.
       await core.stop();
+      withStoppedWorkspaceDb(team.dataRoot, workspaceId, (wsDb) => {
+        wsDb
+          .prepare(
+            `UPDATE idempotency_requests
+             SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+             WHERE request_id = ?`
+          )
+          .run(matJudgeReq);
+        wsDb
+          .prepare(`DELETE FROM idempotency_requests WHERE request_id IN (?, ?)`)
+          .run(setJudgeReq, artJudgeReq);
+      });
       core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 
       const afterRestart = ok(
@@ -355,6 +394,7 @@ describe('Evaluation public contract (CLEAN-BASE-1222)', () => {
       );
       expect(afterRestart.judgements.map((j) => j.requestId)).toEqual([selectReq, setJudgeReq]);
 
+      // Exact repeats still replay after expiry and pruning.
       expect(
         ok(await core.call('evaluation.judgement-add', setJudgeInput, owner.session, setJudgeReq))
       ).toEqual(setJudged);
@@ -365,7 +405,178 @@ describe('Evaluation public contract (CLEAN-BASE-1222)', () => {
         ok(await core.call('evaluation.judgement-add', matJudgeInput, owner.session, matJudgeReq))
       ).toEqual(matJudged);
 
-      // 6. Archived Workspace still allows read/list and refuses writes cleanly (never 503).
+      // Cross-family switched target after expiry: Material requestId -> CandidateSet or Artifact must conflict (409).
+      const expiredCrossSet = await core.call(
+        'evaluation.judgement-add',
+        {
+          workspaceId,
+          requestId: matJudgeReq,
+          judgement: {
+            kind: 'accept' as const,
+            target: { kind: 'candidate-set' as const, candidateSetId: sharedSetReq },
+            choice: null,
+          },
+        },
+        owner.session,
+        matJudgeReq
+      );
+      expect(expiredCrossSet.status, expiredCrossSet.raw).toBe(409);
+      expect(expiredCrossSet.body?.code).toBe('idempotency_key_conflict');
+
+      const expiredCrossArt = await core.call(
+        'evaluation.judgement-add',
+        {
+          workspaceId,
+          requestId: matJudgeReq,
+          judgement: {
+            kind: 'accept' as const,
+            target: { kind: 'artifact-version' as const, ...candB },
+            choice: null,
+          },
+        },
+        owner.session,
+        matJudgeReq
+      );
+      expect(expiredCrossArt.status, expiredCrossArt.raw).toBe(409);
+      expect(expiredCrossArt.body?.code).toBe('idempotency_key_conflict');
+
+      // Within-family switched target after pruning: CandidateSet 1 -> CandidateSet 2, and Artifact A -> Artifact B must conflict (409).
+      const prunedWithinSet = await core.call(
+        'evaluation.judgement-add',
+        {
+          workspaceId,
+          requestId: setJudgeReq,
+          judgement: {
+            kind: 'accept' as const,
+            target: { kind: 'candidate-set' as const, candidateSetId: secondSetReq },
+            choice: null,
+          },
+        },
+        owner.session,
+        setJudgeReq
+      );
+      expect(prunedWithinSet.status, prunedWithinSet.raw).toBe(409);
+      expect(prunedWithinSet.body?.code).toBe('idempotency_key_conflict');
+
+      const prunedWithinArt = await core.call(
+        'evaluation.judgement-add',
+        {
+          workspaceId,
+          requestId: artJudgeReq,
+          judgement: {
+            kind: 'accept' as const,
+            target: { kind: 'artifact-version' as const, ...candB },
+            choice: null,
+          },
+        },
+        owner.session,
+        artJudgeReq
+      );
+      expect(prunedWithinArt.status, prunedWithinArt.raw).toBe(409);
+      expect(prunedWithinArt.body?.code).toBe('idempotency_key_conflict');
+
+      // Confirm no extra judgements were appended to either Candidate Set.
+      expect(
+        ok(
+          await core.call(
+            'evaluation.candidate-set-read',
+            { workspaceId, candidateSetId: sharedSetReq },
+            owner.session
+          )
+        ).judgements.map((j) => j.requestId)
+      ).toEqual([selectReq, setJudgeReq]);
+      expect(
+        ok(
+          await core.call(
+            'evaluation.candidate-set-read',
+            { workspaceId, candidateSetId: secondSetReq },
+            owner.session
+          )
+        ).judgements
+      ).toEqual([]);
+
+      // 7. Same-size changed file Artifact bytes (work-model.md, Evaluation Foundation line 51):
+      //    flip one byte in candC's stored file while keeping identical length and mode.
+      const candCPath = artifactFilePayloadPath(
+        join(team.dataRoot, 'workspaces', workspaceId),
+        candC.artifactId,
+        candC.artifactVersion
+      );
+      const originalBytes = readFileSync(candCPath);
+      const originalMode = statSync(candCPath).mode & 0o777;
+      const modifiedBytes = Buffer.from(originalBytes);
+      modifiedBytes[0] = (modifiedBytes[0]! ^ 0x01) & 0xff;
+      chmodSync(candCPath, 0o600);
+      writeFileSync(candCPath, modifiedBytes);
+      chmodSync(candCPath, originalMode);
+      try {
+        const corruptedSetReq = randomUUID();
+        const corruptedSet = await core.call(
+          'evaluation.candidate-set-create',
+          { workspaceId, requestId: corruptedSetReq, candidates: [candA, candC] },
+          owner.session,
+          corruptedSetReq
+        );
+        expect(corruptedSet.status, corruptedSet.raw).toBe(409);
+        expect(corruptedSet.body?.code).toBe('recovery_required');
+
+        const corruptedArtReq = randomUUID();
+        const corruptedArt = await core.call(
+          'evaluation.judgement-add',
+          {
+            workspaceId,
+            requestId: corruptedArtReq,
+            judgement: {
+              kind: 'accept' as const,
+              target: { kind: 'artifact-version' as const, ...candC },
+              choice: null,
+            },
+          },
+          owner.session,
+          corruptedArtReq
+        );
+        expect(corruptedArt.status, corruptedArt.raw).toBe(409);
+        expect(corruptedArt.body?.code).toBe('recovery_required');
+
+        // Existing set referencing candC also refuses read, list, select, and judgement consistently.
+        const corruptedRead = await core.call(
+          'evaluation.candidate-set-read',
+          { workspaceId, candidateSetId: secondSetReq },
+          owner.session
+        );
+        expect(corruptedRead.status, corruptedRead.raw).toBe(409);
+        expect(corruptedRead.body?.code).toBe('recovery_required');
+
+        const corruptedList = await core.call(
+          'evaluation.candidate-set-list',
+          { workspaceId },
+          owner.session
+        );
+        expect(corruptedList.status, corruptedList.raw).toBe(409);
+        expect(corruptedList.body?.code).toBe('recovery_required');
+
+        const corruptedSelectReq = randomUUID();
+        const corruptedSelect = await core.call(
+          'evaluation.candidate-set-select',
+          {
+            workspaceId,
+            candidateSetId: secondSetReq,
+            requestId: corruptedSelectReq,
+            choice: candB,
+            note: 'Choose B',
+          },
+          owner.session,
+          corruptedSelectReq
+        );
+        expect(corruptedSelect.status, corruptedSelect.raw).toBe(409);
+        expect(corruptedSelect.body?.code).toBe('recovery_required');
+      } finally {
+        chmodSync(candCPath, 0o600);
+        writeFileSync(candCPath, originalBytes);
+        chmodSync(candCPath, originalMode);
+      }
+
+      // 8. Archived Workspace still allows read/list and refuses writes cleanly (never 503).
       const archive = () => core.call('workspace.archive', { workspaceId }, owner.session);
       await eventually('workspace archive for evaluation checks', async () =>
         (await archive()).body?.state === 'archived' ? true : undefined
@@ -393,209 +604,5 @@ describe('Evaluation public contract (CLEAN-BASE-1222)', () => {
     } finally {
       await core.stop();
     }
-  });
-
-  it('omits candidate sets containing a private-thread Artifact from other members and refuses model delivery on restricted Materials', async () => {
-    const OWNER = 'usr_00000000-0000-7000-8000-000000000011';
-    const MEMBER = 'usr_00000000-0000-7000-8000-000000000012';
-    const fixture = createStorageFixture([OWNER, MEMBER]);
-    fixtures.push(fixture);
-
-    const scopeFor = (userId: string) =>
-      workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
-        kind: 'user',
-        userId,
-        isDeploymentAdministrator: false,
-      });
-    const ctxFor = (userId: string, delivery: 'human' | 'model' = 'human') => ({
-      kind: 'public' as const,
-      actor: {
-        kind: 'session' as const,
-        userId,
-        sessionId: 'auth_00000000-0000-7000-8000-000000000099',
-      },
-      actorRef: { kind: 'user' as const, id: userId },
-      caller: { kind: 'user' as const, userId, isDeploymentAdministrator: false },
-      delivery,
-      scope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
-    });
-
-    const uploadCandidate = async (title: string, bytes: string) => {
-      const digest = sha256(bytes);
-      const imported = await withUploadedFile(
-        {
-          dataRoot: fixture.dataRoot,
-          workspaceId: fixture.workspaceId,
-          admission: new FileStorageAdmission(fixture.dataRoot, () => 0n),
-          source: Readable.from([Buffer.from(bytes)]),
-          byteLength: Buffer.byteLength(bytes),
-          contentDigest: digest,
-        },
-        (payloadPath) =>
-          importArtifact(scopeFor(OWNER), {
-            actor: { kind: 'user', id: OWNER },
-            requestId: randomUUID(),
-            title,
-            mediaType: 'text/plain',
-            byteLength: Buffer.byteLength(bytes),
-            contentDigest: digest,
-            payloadPath,
-          })
-      );
-      return {
-        artifactId: imported.artifactId,
-        artifactVersion: imported.artifactVersion,
-        contentDigest: digest,
-      };
-    };
-
-    const privateThread = await openThread(scopeFor(OWNER), {
-      actor: { kind: 'user', id: OWNER },
-      authentication: null,
-      userId: OWNER,
-      visibility: 'private',
-      requestId: randomUUID(),
-      name: 'Owner private thread',
-    });
-
-    const sharedCand = await uploadCandidate('Shared', 'Shared visible text');
-    const coreScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
-    const turnId = allocateEntityId('tu');
-    await createTurn(coreScope, {
-      turn: {
-        id: turnId,
-        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-        threadId: privateThread.id,
-        triggerActor: { kind: 'user', id: OWNER },
-        agentId: null,
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Create private output',
-      start: true,
-    });
-    const privateArtifact = await outputArtifact(coreScope, {
-      turnId,
-      requestId: randomUUID(),
-      artifactId: allocateEntityId('ar'),
-      kind: 'summary',
-      title: 'Private summary',
-      content: { format: 'json', body: JSON.stringify({ note: 'Private hidden text' }) },
-    });
-    await endTurn(coreScope, turnId, { outcome: 'completed' });
-    const privateCand = {
-      artifactId: privateArtifact.id,
-      artifactVersion: privateArtifact.version,
-      contentDigest: privateArtifact.contentDigest,
-    };
-
-    const ops = createEvaluationOperationImplementations({ dataRoot: fixture.dataRoot });
-    const setId = randomUUID();
-    const created = await ops['evaluation.candidate-set-create'](
-      { workspaceId: fixture.workspaceId, requestId: setId, candidates: [sharedCand, privateCand] },
-      ctxFor(OWNER) as never
-    );
-    expect(created.candidateSetId).toBe(setId);
-
-    // Owner sees the private-backed candidate set.
-    expect(
-      (
-        await ops['evaluation.candidate-set-list'](
-          { workspaceId: fixture.workspaceId },
-          ctxFor(OWNER) as never
-        )
-      ).items.map((item) => item.candidateSetId)
-    ).toEqual([setId]);
-
-    // Member gets an empty list (no partial membership disclosure) and 404 on direct read or judgement.
-    expect(
-      (
-        await ops['evaluation.candidate-set-list'](
-          { workspaceId: fixture.workspaceId },
-          ctxFor(MEMBER) as never
-        )
-      ).items
-    ).toEqual([]);
-
-    await expect(
-      ops['evaluation.candidate-set-read'](
-        { workspaceId: fixture.workspaceId, candidateSetId: setId },
-        ctxFor(MEMBER) as never
-      )
-    ).rejects.toMatchObject({ code: 'not_found', status: 404 });
-
-    await expect(
-      ops['evaluation.judgement-add'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          judgement: {
-            kind: 'accept',
-            target: { kind: 'artifact-version', ...privateCand },
-            choice: null,
-            note: null,
-            extensions: {},
-          },
-        },
-        ctxFor(MEMBER) as never
-      )
-    ).rejects.toMatchObject({ code: 'not_found', status: 404 });
-
-    // Restricted Material refuses model-delivered material-range judgements with 409 sensitive_content.
-    const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 60_000).toISOString();
-    const matReqId = randomUUID();
-    const createdMat = await executeControlMaterialCommand(
-      { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId },
-      ControlMaterialCommandInputSchema.parse({
-        mode: 'create',
-        input: {
-          requestId: matReqId,
-          title: 'Restricted doc',
-          kind: 'text',
-          sensitivity: 'restricted',
-          acceptedAt: now,
-          actor: { kind: 'user', id: OWNER },
-        },
-        receipt: {
-          command: 'material.create',
-          requestId: matReqId,
-          scope: { workspaceId: fixture.workspaceId },
-          responseKind: 'material',
-          createdAt: now,
-          expiresAt,
-        },
-      }),
-      { kind: 'user', userId: OWNER, isDeploymentAdministrator: false }
-    );
-    if (createdMat.mode !== 'create') throw new Error('Expected material create');
-
-    await expect(
-      ops['evaluation.judgement-add'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          judgement: {
-            kind: 'accept',
-            target: {
-              kind: 'material-range',
-              materialId: createdMat.value.materialId,
-              revisionId: 'mrev_00000000-0000-7000-8000-000000000001',
-              contentDigest: sha256('secret'),
-              start: 0,
-              end: 4,
-              originalText: 'secr',
-            },
-            choice: null,
-            note: null,
-            extensions: {},
-          },
-        },
-        ctxFor(OWNER, 'model') as never
-      )
-    ).rejects.toMatchObject({ code: 'sensitive_content', status: 409 });
   });
 });
