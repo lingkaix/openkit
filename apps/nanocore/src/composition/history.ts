@@ -17,6 +17,7 @@ import {
 } from '../pending-request-operations.js';
 import { settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
+import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
 import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadOperations } from '../thread-operations.js';
@@ -97,11 +98,15 @@ export function createHistoryModule(services: CoreServices): CoreModule {
       registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
       registerTurnEventRoutes({ app, owner: admission, mayReadReference });
     },
-    recover: () => settleInterruptedCommands(dataRoot),
+    recover: async () => {
+      await settleInterruptedCommands(dataRoot);
+      await recoverOutcomes(dataRoot);
+    },
     start: () => {
       expiry.stop = startGateExpirySweep({
         dataRoot,
         listWorkspaceTargets: () => activeWorkspaceTargets(dataRoot),
+        onExpired: ({ workspaceId, threadId }) => deliverOutcomes(dataRoot, workspaceId, threadId),
         onError: (error) => console.warn('Expired requests could not be closed.', error),
       }).stop;
     },

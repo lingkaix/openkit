@@ -23,6 +23,7 @@ import {
   rowToGateRecord,
   workspaceIdFromTarget,
 } from './gate.js';
+import { deliverOutcomes } from './gate-delivery.js';
 import { selectGateRow } from './gate-records.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
@@ -261,12 +262,14 @@ export async function runApprovedCommand<T extends Readonly<Record<string, unkno
     { ...requestOf(workspaceId), requestId, operation },
     { signal }
   );
-  if (request.claim !== 'claimed')
+  if (request.claim !== 'claimed') {
+    await deliverOutcomes(dataRoot, workspaceId, request.threadId);
     throw new OperationError(
       'pending_request_invalidated',
       'The approval no longer holds. The command did not run.',
       409
     );
+  }
   // The claim is committed: its outcome is recorded even when the caller is gone.
   const finish = (outcome: CommandOutcome) =>
     finishCommand(dataRoot, target, { workspaceId, requestId, outcome });

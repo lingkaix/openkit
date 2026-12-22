@@ -11,15 +11,21 @@ import {
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
+import { conversationMessageId, listUnfinishedConversationTurns } from './core-run-turns.js';
 import { putItems } from './history-items.js';
-import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
+import {
+  authorizeHistoryCaller,
+  type HistoryRequest,
+  historyDbKey,
+  parseHistoryRequest,
+} from './history-operations.js';
 import {
   readThreadRow,
   readTurnRow,
   type ThreadRow,
   type TurnMetadata,
 } from './history-records.js';
-import { createThread, createTurn } from './history-turns.js';
+import { createThread, createTurn, startTurn } from './history-turns.js';
 import {
   audit,
   parseCommand,
@@ -63,11 +69,6 @@ export function conversationThreadId(input: MessageIdentity): string {
 export function conversationTurnId(input: MessageIdentity): string {
   const { entryPath, userId, requestId } = input;
   return deriveEntityId('tu', [entryPath, userId, conversationThreadId(input), requestId]);
-}
-
-/** The Item that holds a message. */
-export function conversationMessageId(turnId: string): string {
-  return deriveEntityId('it', ['conversation-message', turnId]);
 }
 
 /** The Thread of a message. A private one takes messages of its own person only. */
@@ -201,7 +202,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           durationMs: null,
         },
         preview: input.text.slice(0, 120),
-        start: true,
+        start: false,
         captureCoverage: input.captureCoverage,
       });
       const message: z.infer<typeof UserMessageItemSchema> = {
@@ -217,8 +218,25 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         createdAt: now,
         completedAt: now,
       };
+      // The message goes first: it is what tells that Core runs this Turn.
       putItems(writer, turnId, [message]);
+      startTurn(writer, turnId);
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);
     },
+  },
+  /** Turns of messages that have not ended. An earlier process can have left them. */
+  unfinished: {
+    kind: 'read',
+    op: 'history.conversation.unfinished',
+    families: ['workspace'],
+    bindSubject: (input: HistoryRequest) => historyDbKey(input.owner),
+    authorize: (_ctx: StorageReadContext, { caller }: HistoryRequest) =>
+      caller.kind === 'core'
+        ? { allowed: true as const, grant: caller }
+        : { allowed: false as const, refusal: 'forbidden' as const },
+    validateInput: (payload: unknown) => parseHistoryRequest(payload),
+    validateOutput: (value: unknown) => value as readonly TurnMetadata[],
+    handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
+      listUnfinishedConversationTurns(ctx.tx, owner).map((row) => row.turn),
   },
 });

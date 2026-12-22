@@ -2,19 +2,21 @@ import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { OperationError } from '../operation-error.js';
 import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
-import { type ConversationMessage, submitConversationTurn } from '../runtime/conversation-turns.js';
+import {
+  type ConversationMessage,
+  listUnfinishedConversationTurns,
+  submitConversationTurn,
+} from '../runtime/conversation-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   getTurn,
   getTurnMetadata,
-  listUnfinishedTurns,
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
 import { endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
-import { ASSISTANT_AGENT_IDS } from './assistant-ids.js';
 import { redactInternalAgentText } from './redaction.js';
 
 /** One accepted message while its answer is made. */
@@ -187,7 +189,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     recover: async (): Promise<void> => {
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
         const history = workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER);
-        for (const turn of await listUnfinishedTurns(history, ASSISTANT_AGENT_IDS)) {
+        for (const turn of await listUnfinishedConversationTurns(history)) {
           await end(
             turn,
             'Assistant',

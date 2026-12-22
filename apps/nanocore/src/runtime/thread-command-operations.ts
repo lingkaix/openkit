@@ -196,7 +196,7 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
     effects: (ctx: StorageReadContext, input: ChangeThreadInput): LifecycleEffect[] => {
       if (!archives(input)) return [];
       const { closed, turnId } = planCloseout(ctx.tx, input);
-      return closeoutEffects(closed, turnId);
+      return closeoutEffects({ tx: ctx.tx, owner: input.owner }, closed, turnId);
     },
     validateInput: (payload: unknown): ChangeThreadInput => {
       const { name, status: given } = payload as Partial<ChangeThreadInput>;

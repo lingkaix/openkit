@@ -3410,6 +3410,8 @@ export function startGateExpirySweep(options: {
     | Promise<readonly StorageDbTarget<'workspace'>[]>;
   readonly intervalMs?: number | undefined;
   readonly now?: (() => string) | undefined;
+  /** Runs for each request that a sweep ended. */
+  readonly onExpired?: ((gate: GateRecord) => Promise<void>) | undefined;
   readonly onError?: ((error: unknown) => void) | undefined;
 }): { readonly runOnce: () => Promise<GateRecord[]>; readonly stop: () => void } {
   let stopped = false;
@@ -3424,6 +3426,7 @@ export function startGateExpirySweep(options: {
       for (const target of targets) {
         if (stopped) break;
         const swept = await sweepExpiredGates(options.dataRoot, target, { now });
+        for (const gate of swept) await options.onExpired?.(gate);
         results.push(...swept);
       }
       return results;

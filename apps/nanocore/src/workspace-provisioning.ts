@@ -21,6 +21,7 @@ import {
   OperationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
+import { deliverWaitingOutcomes } from './runtime/gate-delivery.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
@@ -656,6 +657,7 @@ export async function removeWorkspaceMemberOffMain(
       }
     );
     invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+    await deliverWaitingOutcomes(dataRoot, input.workspaceId);
     await settleWorkspaceSharingServerAuditOffMain(dataRoot, {
       workspaceId: input.workspaceId,
       action: input.mode === 'leave' ? 'workspace.leave' : 'workspace.member.remove',

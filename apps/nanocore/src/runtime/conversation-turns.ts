@@ -27,3 +27,16 @@ export async function submitConversationTurn(
   );
   return { turn: value, replayed };
 }
+
+/** Turns of messages that have not ended. Only Core asks, when no run of this process has them. */
+export async function listUnfinishedConversationTurns(
+  scope: WorkspaceHistoryScope
+): Promise<readonly TurnMetadata[]> {
+  const { owner, caller, dataRoot, signal } = scope;
+  return getCoreStorageClient(dataRoot).read(
+    (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>,
+    conversationTurnOperations.ops.unfinished,
+    { owner, caller },
+    { signal }
+  );
+}

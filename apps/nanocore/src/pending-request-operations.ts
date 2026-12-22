@@ -26,6 +26,7 @@ import {
   respondGate,
   withdrawGate,
 } from './runtime/gate.js';
+import { deliverOutcomes } from './runtime/gate-delivery.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import type { StorageDbTarget } from './storage/core-write-entry.js';
 
@@ -149,6 +150,7 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
+        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         const projected = projectApprovalRequest(record);
         if (!projected) {
           throw new PendingRequestCommandError(
@@ -202,6 +204,7 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
+        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
         throw pendingCommandFailure(error, 'user_input_answer_failed');
@@ -244,6 +247,7 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
+        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
         throw pendingCommandFailure(error, 'pending_request_withdraw_failed');

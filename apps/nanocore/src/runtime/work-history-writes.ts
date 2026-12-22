@@ -1,6 +1,7 @@
 import type { ActorRef, Item, ReasoningEffort, Thread, Turn } from '@openkit/protocol';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 import type { PlainThreadFacts, TurnEnding, TurnFacts } from './history-turns.js';
 import { historyWriteOperations } from './history-write-operations.js';
@@ -184,7 +185,14 @@ export async function cancelTurn(
     },
     options
   );
+  await afterTurn(scope, value);
   return value;
+}
+
+/** An idle Thread shows what became of its requests. A Turn that still stops is not over yet. */
+async function afterTurn({ dataRoot, owner }: HistoryScope, turn: TurnMetadata): Promise<void> {
+  if (owner.kind === 'workspace' && turn.completedAt !== null)
+    await deliverOutcomes(dataRoot, owner.workspaceId, turn.threadId);
 }
 
 /**
@@ -201,5 +209,7 @@ export async function endTurn(
   const { requestId, ...rest } = ending;
   const { client, target, request, options } = await writer(scope, requestId);
   const input = { ...request, turnId, ending: { ...rest, items: [...(rest.items ?? [])] } };
-  return (await client.write(target, operations.turnEnd, input, options)).value;
+  const { value } = await client.write(target, operations.turnEnd, input, options);
+  await afterTurn(scope, value);
+  return value;
 }
