@@ -73,7 +73,8 @@ export function refuse(
     | 'recovery_required'
     | 'shared_thread_required'
     | 'idempotency_key_conflict'
-    | 'steer_target_stale',
+    | 'steer_target_stale'
+    | 'shared_conversation_required',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });

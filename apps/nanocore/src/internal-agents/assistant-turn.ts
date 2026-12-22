@@ -34,9 +34,19 @@ export interface AssistantRun {
   readonly signal: AbortSignal;
 }
 
+/** What a maintenance run of the Knowledge Manager did to a notebook. */
+export type MaintenanceOutcome = NonNullable<
+  Extract<Item, { type: 'status' }>['knowledgeMaintenanceResult']
+>;
+
 /** How a run ended: with the text of the answer, or with the reason why there is none. */
 export type AssistantOutcome =
-  | { readonly kind: 'answered'; readonly text: string }
+  | {
+      readonly kind: 'answered';
+      readonly text: string;
+      /** What a maintenance run did to a notebook. Its text is the summary of that. */
+      readonly maintenance?: MaintenanceOutcome;
+    }
   | {
       readonly kind: 'refused';
       readonly code: string;
@@ -107,13 +117,26 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     } as const;
     try {
       if (outcome.kind === 'answered') {
-        const answer: Item = {
-          ...base,
-          id: conversationAnswerId(turn.id),
-          type: 'assistant-message',
-          ingress: 'provider',
-          text: redactInternalAgentText(outcome.text),
-        };
+        const { maintenance, text } = outcome;
+        const id = conversationAnswerId(turn.id);
+        const answer: Item = maintenance
+          ? {
+              ...base,
+              id,
+              type: 'status',
+              ingress: 'core',
+              level: 'info',
+              title: 'Knowledge maintenance completed',
+              summary: maintenance.summary,
+              knowledgeMaintenanceResult: maintenance,
+            }
+          : {
+              ...base,
+              id,
+              type: 'assistant-message',
+              ingress: 'provider',
+              text: redactInternalAgentText(text),
+            };
         await endTurn(history, turn.id, { outcome: 'completed', completedAt: at, items: [answer] });
         return;
       }
@@ -233,6 +256,8 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         );
       return result;
     },
+    /** Waits for the end of a Turn that runs here. Returns at once for any other Turn. */
+    ended: async (turnId: string): Promise<void> => runs.get(turnId)?.ended,
     /** Whether a Turn runs here and can be stopped. */
     runs: (turnId: string): boolean => runs.has(turnId),
     /** Stops a Turn because a person asked for it. */

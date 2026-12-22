@@ -1,6 +1,7 @@
 import {
   type ActorRef,
   ActorRefSchema,
+  deriveEntityId,
   type Item,
   type Thread,
   ThreadIdSchema,
@@ -9,6 +10,8 @@ import {
 import { z } from 'zod';
 import {
   defineOwnerStorageOperations,
+  onlyReceiptTells,
+  type ReceiptDescriptor,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -24,19 +27,18 @@ import {
   historyDbKey,
   parseHistoryRequest,
 } from './history-operations.js';
-import { readTurnRow, type TurnMetadata } from './history-records.js';
+import { readThreadRow, readTurnRow, type TurnMetadata } from './history-records.js';
 import { createThread, createTurn, startTurn } from './history-turns.js';
 import { refuse, visibleThread } from './thread-command-operations.js';
 
 /*
- * The work of the Knowledge Manager. Each request has a Thread and a Turn of its own, apart from the
- * work that asks: what the Knowledge Manager reads and spends never mixes with that conversation.
+ * The work of the Knowledge Manager, apart from the work that asks: what the Knowledge Manager reads
+ * and spends never mixes with that conversation. Each question has a Thread and a Turn of its own.
+ * All maintenance of the notebook of a Workspace has one Thread, which lets one run in at a time.
  */
 
-/** One request to the Knowledge Manager. The ids are new for each request. */
-export interface StartKnowledgeWorkInput extends HistoryRequest {
-  readonly threadId: string;
-  readonly turnId: string;
+/** One request to the Knowledge Manager. */
+interface KnowledgeWorkRequest extends HistoryRequest {
   readonly contentRoot: string;
   readonly actor: ActorRef;
   readonly name: string;
@@ -46,9 +48,50 @@ export interface StartKnowledgeWorkInput extends HistoryRequest {
   readonly captureCoverage: z.output<typeof StoredCaptureCoverageV1Schema>;
 }
 
-const inputOf = z.looseObject({
-  threadId: ThreadIdSchema,
-  turnId: TurnIdSchema,
+/** One question. The ids are new for each request. */
+export interface StartKnowledgeWorkInput extends KnowledgeWorkRequest {
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
+/** One request to maintain the notebook of a Workspace. */
+export interface StartKnowledgeMaintenanceInput extends KnowledgeWorkRequest {
+  readonly command: 'knowledge.tell' | 'knowledge.maintain';
+  readonly requestId: string;
+  /** Everything that was asked for. A repeat must ask for the same. */
+  readonly conditions: Readonly<Record<string, unknown>>;
+}
+
+/** The name of the maintenance Thread. It also finds the Thread of an earlier release. */
+export const KNOWLEDGE_MAINTENANCE = 'Knowledge maintenance';
+
+/** The Turn of one maintenance request. */
+export function maintenanceTurnId({
+  owner,
+  command,
+  actor,
+  requestId,
+}: Pick<StartKnowledgeMaintenanceInput, 'owner' | 'command' | 'actor' | 'requestId'>): string {
+  return deriveEntityId('tu', [command, historyDbKey(owner), actor.id, requestId]);
+}
+
+/** The open maintenance Thread of a Workspace, or the id of the next one. */
+function maintenanceThreadId(tx: StorageReadTx, workspaceId: string): string {
+  const threads = tx.all<{ readonly id: string; readonly status: string }>(
+    `SELECT id, status FROM control_threads
+     WHERE json_extract(record_json, '$.entryPath') = 'knowledge-manager'
+       AND json_extract(record_json, '$.visibility') = 'workspace'
+       AND json_extract(record_json, '$.name') = ?
+     ORDER BY rowid`,
+    KNOWLEDGE_MAINTENANCE
+  );
+  return (
+    threads.find(({ status }) => status === 'active')?.id ??
+    deriveEntityId('th', ['knowledge-maintenance', workspaceId, String(threads.length)])
+  );
+}
+
+const requestOf = z.looseObject({
   contentRoot: z.string().min(1),
   actor: ActorRefSchema,
   name: z.string().min(1),
@@ -56,11 +99,17 @@ const inputOf = z.looseObject({
   asking: z.object({ threadId: ThreadIdSchema, turnId: TurnIdSchema.optional() }).nullable(),
   captureCoverage: StoredCaptureCoverageV1Schema,
 });
+const inputOf = requestOf.extend({ threadId: ThreadIdSchema, turnId: TurnIdSchema });
+const maintenanceOf = requestOf.extend({
+  command: z.enum(['knowledge.tell', 'knowledge.maintain']),
+  requestId: z.string().min(1),
+  conditions: z.record(z.string(), z.unknown()),
+});
 
 /** Who may read this work, and whether its question may carry words from outside. */
 function inherited(
   tx: StorageReadTx,
-  input: StartKnowledgeWorkInput
+  input: KnowledgeWorkRequest
 ): Pick<Thread, 'visibility' | 'privateOwnerUserId'> & { readonly externallyInfluenced: boolean } {
   const { asking, caller, owner } = input;
   if (caller.kind !== 'user') return refuse('invalid_request', 'user');
@@ -74,6 +123,85 @@ function inherited(
     // What is not known about the asking Turn counts as influenced.
     externallyInfluenced: turn !== undefined && turn.externallyInfluenced !== false,
   };
+}
+
+const workspaceOf = ({ owner }: Pick<HistoryRequest, 'owner'>): string =>
+  owner.kind === 'workspace' ? owner.workspaceId : refuse('invalid_request', 'workspace');
+
+const startedWork = (turnId: string): LifecycleEffect[] => [
+  { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Running'] },
+  { object: 'Item', subjectKey: { id: knowledgeWorkItemId(turnId) }, endsIn: ['Complete'] },
+];
+
+/** Starts the Turn of a request. It opens the Thread if there is none yet. */
+function begin(
+  { tx, now, generation }: StorageWriteContext,
+  input: KnowledgeWorkRequest,
+  place: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly audience: Pick<Thread, 'visibility' | 'privateOwnerUserId'>;
+    readonly externallyInfluenced: boolean;
+  }
+): void {
+  const { owner, contentRoot, actor, name, request, captureCoverage } = input;
+  const { threadId, turnId, audience, externallyInfluenced } = place;
+  const writer = { tx, now, owner, contentRoot, requestId: null, generation };
+  const preview = request.slice(0, 120);
+  if (!readThreadRow(tx, owner, threadId))
+    createThread(writer, {
+      id: threadId,
+      owner,
+      name,
+      preview,
+      status: 'active',
+      entryPath: 'knowledge-manager',
+      threadSource: 'conversation',
+      ...audience,
+      segment: 0,
+      segmentation: DEFAULT_THREAD_SEGMENTATION,
+      createdAt: now,
+      updatedAt: now,
+    });
+  createTurn(writer, visibleThread(tx, input, threadId), {
+    turn: {
+      id: turnId,
+      owner,
+      threadId,
+      triggerActor: actor,
+      triggerSource: { kind: 'system-input', summary: `${name}.` },
+      agentId: KNOWLEDGE_MANAGER_AGENT_ID,
+      agentProfileId: null,
+      error: null,
+      configVersion: null,
+      externallyInfluenced,
+      startedAt: now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview,
+    start: false,
+    captureCoverage,
+  });
+  // This Item goes first: it is what tells that Core runs this Turn.
+  const item: Item = {
+    id: knowledgeWorkItemId(turnId),
+    owner,
+    threadId,
+    turnId,
+    type: 'status',
+    ingress: 'core',
+    status: 'completed',
+    level: 'info',
+    title: name,
+    summary: request,
+    // The work that asked. It stays known also when this Turn fails at once.
+    causationId: input.asking?.turnId ?? input.asking?.threadId ?? null,
+    createdAt: now,
+    completedAt: now,
+  };
+  putItems(writer, turnId, [item]);
+  startTurn(writer, turnId);
 }
 
 export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
@@ -91,75 +219,80 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
       ...inputOf.parse(payload),
     }),
     validateOutput: (value: unknown) => value as TurnMetadata,
-    effects: (_ctx: StorageReadContext, { turnId }: StartKnowledgeWorkInput): LifecycleEffect[] => [
-      { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Running'] },
-      { object: 'Item', subjectKey: { id: knowledgeWorkItemId(turnId) }, endsIn: ['Complete'] },
-    ],
+    effects: (_ctx: StorageReadContext, { turnId }: StartKnowledgeWorkInput) => startedWork(turnId),
     answer: {
       requested: (_ctx: StorageReadContext, { turnId }: StartKnowledgeWorkInput) => turnId,
       key: (turn: TurnMetadata) => turn.id,
       project: (tx: StorageReadTx, { owner, turnId }: StartKnowledgeWorkInput) =>
         readTurnRow(tx, owner, turnId)?.turn ?? refuse('not_found', 'turn'),
     },
-    handler: ({ tx, now, generation }: StorageWriteContext, input: StartKnowledgeWorkInput) => {
-      const { owner, threadId, turnId, contentRoot, actor, name, request, captureCoverage } = input;
-      const { externallyInfluenced, ...audience } = inherited(tx, input);
-      const writer = { tx, now, owner, contentRoot, requestId: null, generation };
-      const preview = request.slice(0, 120);
-      const thread: Thread = {
-        id: threadId,
-        owner,
-        name,
-        preview,
-        status: 'active',
-        entryPath: 'knowledge-manager',
-        threadSource: 'conversation',
-        ...audience,
-        segment: 0,
-        segmentation: DEFAULT_THREAD_SEGMENTATION,
-        createdAt: now,
-        updatedAt: now,
-      };
-      createThread(writer, thread);
-      createTurn(writer, visibleThread(tx, input, threadId), {
-        turn: {
-          id: turnId,
-          owner,
-          threadId,
-          triggerActor: actor,
-          triggerSource: { kind: 'system-input', summary: `${name}.` },
-          agentId: KNOWLEDGE_MANAGER_AGENT_ID,
-          agentProfileId: null,
-          error: null,
-          configVersion: null,
-          externallyInfluenced,
-          startedAt: now,
-          completedAt: null,
-          durationMs: null,
+    handler: (ctx: StorageWriteContext, input: StartKnowledgeWorkInput) => {
+      const { externallyInfluenced, ...audience } = inherited(ctx.tx, input);
+      begin(ctx, input, { ...input, audience, externallyInfluenced });
+    },
+  },
+  /**
+   * Starts one maintenance run in the maintenance Thread. A repeat finds the Turn of its request.
+   * While a run is active the Thread is busy, and a request leaves nothing behind.
+   */
+  maintain: {
+    kind: 'write',
+    op: 'history.knowledge-work.maintain',
+    families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Item'],
+    bindSubject: (input: StartKnowledgeMaintenanceInput) => historyDbKey(input.owner),
+    authorize: authorizeHistoryCaller,
+    validateInput: (payload: unknown): StartKnowledgeMaintenanceInput => ({
+      ...parseHistoryRequest(payload),
+      ...maintenanceOf.parse(payload),
+    }),
+    validateOutput: (value: unknown) => value as TurnMetadata,
+    effects: (_ctx: StorageReadContext, input: StartKnowledgeMaintenanceInput) =>
+      startedWork(maintenanceTurnId(input)),
+    answer: {
+      requested: (_ctx: StorageReadContext, input: StartKnowledgeMaintenanceInput) =>
+        maintenanceTurnId(input),
+      key: (turn: TurnMetadata) => turn.id,
+      project: (tx: StorageReadTx, input: StartKnowledgeMaintenanceInput) =>
+        readTurnRow(tx, input.owner, maintenanceTurnId(input))?.turn ?? refuse('not_found', 'turn'),
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'knowledge.maintenance',
+      keyFromInput: (input: StartKnowledgeMaintenanceInput): ReceiptDescriptor => ({
+        requestId: input.requestId,
+        scope: {
+          actorId: input.actor.id,
+          command: input.command,
+          workspaceId: workspaceOf(input),
         },
-        preview,
-        start: false,
-        captureCoverage,
+        semanticInput: input.conditions,
+        responseKind: 'turn',
+        responseId: maintenanceTurnId(input),
+      }),
+      authorizeReplay: authorizeHistoryCaller,
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: StartKnowledgeMaintenanceInput,
+        expired
+      ) => {
+        // The Turn shows the request, not each page and Source that it named.
+        if (readTurnRow(tx, input.owner, maintenanceTurnId(input)))
+          return expired ? 'key-used' : 'unknown';
+        return onlyReceiptTells(expired);
+      },
+    },
+    handler: (ctx: StorageWriteContext, input: StartKnowledgeMaintenanceInput) => {
+      const { visibility, externallyInfluenced } = inherited(ctx.tx, input);
+      // What a private conversation holds stays there, also when its own Agent passes it on.
+      if (input.asking && visibility === 'private')
+        refuse('shared_conversation_required', 'asking-thread');
+      begin(ctx, input, {
+        threadId: maintenanceThreadId(ctx.tx, workspaceOf(input)),
+        turnId: maintenanceTurnId(input),
+        audience: { visibility: 'workspace' },
+        externallyInfluenced,
       });
-      // This Item goes first: it is what tells that Core runs this Turn.
-      const item: Item = {
-        id: knowledgeWorkItemId(turnId),
-        owner,
-        threadId,
-        turnId,
-        type: 'status',
-        ingress: 'core',
-        status: 'completed',
-        level: 'info',
-        title: name,
-        summary: request,
-        // The work that asked. It stays known also when this Turn fails at once.
-        causationId: input.asking?.turnId ?? input.asking?.threadId ?? null,
-        createdAt: now,
-        completedAt: now,
-      };
-      putItems(writer, turnId, [item]);
-      startTurn(writer, turnId);
     },
   },
 });

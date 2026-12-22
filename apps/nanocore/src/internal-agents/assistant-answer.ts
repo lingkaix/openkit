@@ -24,7 +24,11 @@ import {
   type ResolvedInternalRoleProfile,
   resolveInternalRoleProfile,
 } from './profile-resolver.js';
-import { internalContextFailure, prepareInternalAgentContext } from './rolling-context.js';
+import {
+  internalContextFailure,
+  type KnowledgeWork,
+  prepareInternalAgentContext,
+} from './rolling-context.js';
 
 const DEFAULT_LIMITS = {
   maxModelTurns: 16,
@@ -67,6 +71,8 @@ export interface AssistantQuestion {
     /** What the model is told, once, when it stops without handing in an answer. */
     readonly reminder: string;
   };
+  /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
+  readonly knowledge?: KnowledgeWork;
   /** How the use of the model is attributed. */
   readonly usage: {
     readonly agentId: string;
@@ -241,6 +247,7 @@ export async function answerWithModel(
       signal,
       assertCurrent,
       callProvider: provider,
+      knowledge: question.knowledge,
     });
     answering = true;
     const { handedIn } = question;

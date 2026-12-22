@@ -1,4 +1,5 @@
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import { createKnowledgeMaintenanceOperations } from '../knowledge/knowledge-maintenance.js';
 import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
 import { createKnowledgeQuestionOperations } from '../knowledge/knowledge-questions.js';
 import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retrieval.js';
@@ -23,15 +24,22 @@ export function createKnowledgeModule(
   gateway: GatewayModule,
   turns: AssistantTurns
 ): CoreModule {
+  const notebook = createKnowledgeOperationImplementations({ dataRoot: services.dataRoot });
   return {
     owner: 'Knowledge',
     operations: {
-      ...createKnowledgeOperationImplementations({ dataRoot: services.dataRoot }),
+      ...notebook,
       ...createUserMemoryOperationImplementations({
         dataRoot: services.dataRoot,
         runtimeConfig: services.runtimeConfig,
       }),
       ...createKnowledgeQuestionOperations(services, gateway, turns),
+      ...createKnowledgeMaintenanceOperations(
+        services,
+        gateway,
+        turns,
+        notebook['knowledge.source.register']
+      ),
       ...createKnowledgeRetrievalOperations({
         dataRoot: services.dataRoot,
         serverId: services.deploymentId,

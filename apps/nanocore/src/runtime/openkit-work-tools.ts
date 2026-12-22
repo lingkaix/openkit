@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import {
   type JsonOperationId,
   KnowledgeAskRequestSchema,
+  KnowledgeTellRequestSchema,
   OPERATION_DEFINITIONS,
   operationToolName,
 } from '@openkit/app-api-schemas';
@@ -44,9 +45,18 @@ import type {
 /** What a person can be asked in one request. */
 const QUESTION_BYTES = 16 * 1024;
 
-const KNOWLEDGE_ASK = 'knowledge.ask' satisfies JsonOperationId;
-const KNOWLEDGE_ASK_TOOL = operationToolName(KNOWLEDGE_ASK);
+/** The operations of the Knowledge Manager that a Worker may use, by the name of their Tool. */
+const KNOWLEDGE_TOOLS = new Map(
+  (['knowledge.ask', 'knowledge.tell'] as const satisfies readonly JsonOperationId[]).map((id) => [
+    operationToolName(id),
+    id,
+  ])
+);
 const KnowledgeQuestionArgsSchema = KnowledgeAskRequestSchema.omit({ workspaceId: true });
+const KnowledgeInformationArgsSchema = KnowledgeTellRequestSchema.omit({
+  workspaceId: true,
+  requestId: true,
+});
 
 /** One finished file that the Host copied out of the Sandbox of a running Worker. */
 export interface CapturedWorkerFile {
@@ -198,29 +208,41 @@ export function createOpenkitWorkTools(
   const askKnowledge: Tool = ({ environment }, value, use) => {
     const input = parse(KnowledgeQuestionArgsSchema, value);
     const run = async (callId: string) => {
-      const definition = OPERATION_DEFINITIONS[KNOWLEDGE_ASK];
+      const definition = OPERATION_DEFINITIONS['knowledge.ask'];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
-      const answer = await services.invoke(KNOWLEDGE_ASK, input, entry);
+      const answer = await services.invoke('knowledge.ask', input, entry);
       assertAnswerLength(answer);
       return answer;
     };
     return { run, answersFromKnowledge: true };
   };
 
+  const tellKnowledge: Tool = ({ environment }, value, use) => {
+    const input = parse(KnowledgeInformationArgsSchema, value);
+    const run = async (callId: string) => {
+      const definition = OPERATION_DEFINITIONS['knowledge.tell'];
+      const entry = workerEntry(environment, definition, requestOfCall(callId), use);
+      return await services.invoke('knowledge.tell', input, entry);
+    };
+    return { run };
+  };
+
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
     ['work_artifact_submit', submit],
-    [KNOWLEDGE_ASK_TOOL, askKnowledge],
+    [operationToolName('knowledge.ask'), askKnowledge],
+    [operationToolName('knowledge.tell'), tellKnowledge],
   ]);
 
   /** The Tools that no administrator turned off. */
   async function offered(): Promise<ReadonlySet<string>> {
-    const available = await availableOperations(services, [KNOWLEDGE_ASK]);
+    const available = await availableOperations(services, [...KNOWLEDGE_TOOLS.values()]);
     return new Set(
-      [...tools.keys()].filter(
-        (name) => name !== KNOWLEDGE_ASK_TOOL || available.has(KNOWLEDGE_ASK)
-      )
+      [...tools.keys()].filter((name) => {
+        const operation = KNOWLEDGE_TOOLS.get(name);
+        return !operation || available.has(operation);
+      })
     );
   }
 

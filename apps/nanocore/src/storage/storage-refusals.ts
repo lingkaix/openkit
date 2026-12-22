@@ -107,6 +107,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'The Turn does not run any more, so its Worker cannot take this instruction.',
   },
+  shared_conversation_required: {
+    status: 409,
+    message:
+      'What is told in a private conversation stays there. Tell it where the whole Workspace can read it, or add it to the notebook yourself.',
+  },
   turn_not_interruptible: { status: 409, message: 'The Turn has already ended.' },
   request_executing: {
     status: 409,

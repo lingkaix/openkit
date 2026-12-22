@@ -14,8 +14,11 @@ import {
   accepted,
   endOfTask,
   eventually,
+  openWorkers,
   seedWorkers,
+  WORKER_AGENT,
   type WorkerSeed,
+  workerTurn,
 } from '../test-support/outside-host.js';
 import {
   reportOf as report,
@@ -49,13 +52,14 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
   const { tools } = JSON.parse(reply.text).result;
   expect(tools.map(({ name }: { name: string }) => name).sort()).toEqual([
     'knowledge_ask',
+    'knowledge_tell',
     SUBMIT,
     'work_input_request',
   ]);
   expect(tools.find(({ name }: { name: string }) => name === SUBMIT).description).toContain(
     `/openkit/sessions/${worker.lineage.launchId}/outputs`
   );
-  expect(await use(worker, 'knowledge_tell', { content: 'A bird.' })).toMatchObject({
+  expect(await use(worker, 'work_peer_list', {})).toMatchObject({
     code: 'tool_unavailable',
   });
   expect((await worker.tools('another-server')).status).toBe(404);
@@ -137,6 +141,36 @@ it('knowledge.md: the record of a call keeps exactly the answer of the Knowledge
   expect(delivered.filter(Boolean)).toEqual([JSON.stringify(answer)]);
 });
 
+it('knowledge.md: what a Worker tells becomes a Source of its Turn, and the Worker gets what became of it', async () => {
+  const { worker, read } = await runningWorker();
+  provider.answer = () => ({
+    toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Nothing changed.' } }],
+  });
+  const result = await use(worker, 'knowledge_tell', { content: 'The bird is a heron.' });
+  expect(result).toMatchObject({ outcome: 'no-change', summary: 'Nothing changed.' });
+  const { threadId, turnId } = worker.lineage;
+  expect((await read('knowledge.source.list')).items).toMatchObject([
+    { originatingThreadId: threadId, originatingTurnId: turnId },
+  ]);
+});
+
+it('knowledge.md: what a Worker tells in a private Thread stays there, and nothing of it is kept', async () => {
+  const { core, host } = await openWorkers(seed);
+  const { owner, workspaceId } = seed.team;
+  const call = async (operation: string, input: object) =>
+    ok(await core.call(operation, { workspaceId, ...input }, owner.session));
+  host.worker = (turn) => turn.start();
+  const threadId = (await call('thread.create', { name: 'Mine' })).id as string;
+  const work = { threadId, input: 'Do the work.', agentId: WORKER_AGENT };
+  const { id: turnId } = await call('turn.start', work);
+  const worker = await workerTurn(host, { workspaceId, threadId, turnId });
+  provider.requests.length = 0;
+  const told = await use(worker, 'knowledge_tell', { content: 'The bird is a heron.' });
+  expect(told).toMatchObject({ code: 'shared_conversation_required' });
+  expect(provider.requests).toEqual([]);
+  expect((await call('knowledge.source.list', {})).items).toEqual([]);
+});
+
 it('knowledge.md: an approved question also keeps the answer that the next Turn gets', async () => {
   const { core, host, worker, task, owner, read, workspaceId } = await runningWorker(
     await restricted(KNOWLEDGE, 'require_approval')
@@ -168,7 +202,7 @@ it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', a
   const { worker, read } = await runningWorker(await restricted('work_input_request', 'prohibit'));
   const reply = await worker.tools('openkit-work');
   const names = JSON.parse(reply.text).result.tools.map(({ name }: { name: string }) => name);
-  expect(names.sort()).toEqual(['knowledge_ask', SUBMIT]);
+  expect(names.sort()).toEqual(['knowledge_ask', 'knowledge_tell', SUBMIT]);
   const question = { id: 'side', header: 'Side', question: 'Left or right?', options: null };
   const questions = [{ ...question, isOther: true, isSecret: false }];
   const input = { requestId: randomUUID(), prompt: 'The path divides.', questions };

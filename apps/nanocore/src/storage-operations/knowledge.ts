@@ -603,7 +603,12 @@ function verifyExpiredOrPrunedReceiptInTx(
 
 type ExpectedAdmissionAuthority =
   | { readonly kind: 'direct'; readonly instructionReference: string }
-  | { readonly kind: 'proposal'; readonly proposalId: string };
+  | { readonly kind: 'proposal'; readonly proposalId: string }
+  | {
+      readonly kind: 'delegated';
+      readonly settingReference: string;
+      readonly settingDigest: string;
+    };
 
 function semanticInputDigest(semanticInput: Readonly<Record<string, unknown>>): string {
   return `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -898,13 +903,15 @@ function findPriorDirectWorkspaceAdmission(
     readonly requestId: string;
     readonly commandName: string;
     readonly actor: ActorRef;
+    /** Without it, the request itself is the authority. */
+    readonly authority?: ExpectedAdmissionAuthority | undefined;
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly expiredReceipt: StoredIdempotencyReceipt | null;
     readonly resourceKind: 'notebook' | 'source';
     readonly expectedSourceId?: string | undefined;
   }
 ): EarlierRequest {
-  const authority: ExpectedAdmissionAuthority = {
+  const authority: ExpectedAdmissionAuthority = input.authority ?? {
     kind: 'direct',
     instructionReference: `${input.commandName}:${input.requestId}`,
   };
@@ -1013,7 +1020,15 @@ function validateAuditsForWorkspace(
   }
 }
 
-function defineNotebookHeadPublishOp(op: string, commandName: string) {
+function defineNotebookHeadPublishOp(
+  op: string,
+  commandName: string,
+  /** By default the request itself is the authority. */
+  authorityOf: (input: NotebookHeadPublishInput) => ExpectedAdmissionAuthority = (input) => ({
+    kind: 'direct',
+    instructionReference: `${commandName}:${input.requestId}`,
+  })
+) {
   return {
     kind: 'write' as const,
     op,
@@ -1095,7 +1110,7 @@ function defineNotebookHeadPublishOp(op: string, commandName: string) {
           actor: input.actor,
           admitResource: resource,
           completionResource: resource,
-          authority: { kind: 'direct', instructionReference: `${commandName}:${input.requestId}` },
+          authority: authorityOf(input),
           candidateRevision: revision,
           inputDigest: semanticInputDigest(input.semanticInput),
           producer: input.actor,
@@ -1131,6 +1146,7 @@ function defineNotebookHeadPublishOp(op: string, commandName: string) {
           requestId: input.requestId,
           commandName,
           actor: input.actor,
+          authority: authorityOf(input),
           semanticInput: input.semanticInput,
           expiredReceipt,
           resourceKind: 'notebook',
@@ -1148,6 +1164,29 @@ function defineNotebookHeadPublishOp(op: string, commandName: string) {
     },
   };
 }
+
+const maintenanceEffectPayload = z.strictObject({
+  workspaceId: z.string().min(1),
+  requestId: z.string().min(1),
+});
+type MaintenanceEffectInput = z.output<typeof maintenanceEffectPayload> & {
+  readonly caller: StorageCaller;
+};
+
+/** What one maintenance request has left. Each member is null when there is no such thing. */
+export interface MaintenanceEffect {
+  /** The revision that is current now. */
+  readonly currentRevision: string | null;
+  /** The revision that the request published. */
+  readonly notebookRevision: string | null;
+  readonly proposalId: string | null;
+  readonly sourceId: string | null;
+}
+
+const delegatedSetting = z.strictObject({
+  settingReference: z.string().min(1),
+  settingDigest: z.string().min(1),
+});
 
 /** Registered off-Main Knowledge storage operations (Workspace scope). */
 export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledge', {
@@ -1211,7 +1250,12 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           readonly id: string;
           readonly turn_id: string;
           readonly thread_id: string;
-        }>('SELECT id, turn_id, thread_id FROM control_items WHERE id = ?', itemId);
+        }>(
+          `SELECT e.id, e.turn_id, t.thread_id
+           FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+           WHERE e.kind = 'item' AND e.is_current = 1 AND e.id = ?`,
+          itemId
+        );
         if (!itemRow) {
           items[itemId] = { exists: false, threadId: null, turnId: null, readable: false };
         } else {
@@ -1491,6 +1535,44 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
     'knowledge.notebook.restore-commit',
     'knowledge.notebook.restore'
   ),
+  /** An edit by the Knowledge Manager. The setting of the Workspace that allows it is part of it. */
+  notebookMaintainCommit: defineNotebookHeadPublishOp(
+    'knowledge.notebook.maintain-commit',
+    'knowledge.notebook.maintain',
+    ({ semanticInput }) => ({ kind: 'delegated', ...delegatedSetting.parse(semanticInput.setting) })
+  ),
+  /** What one maintenance request has left in the notebook, whatever became of its Turn. */
+  maintenanceEffect: {
+    kind: 'read',
+    op: 'knowledge.notebook.maintenance-effect',
+    families: ['workspace'],
+    validateInput: (payload: unknown): MaintenanceEffectInput => {
+      const { caller, ...rest } = payload as Record<string, unknown>;
+      return { ...maintenanceEffectPayload.parse(rest), caller: parseStorageCaller(caller) };
+    },
+    bindSubject: (input: MaintenanceEffectInput) => `workspace:${input.workspaceId}`,
+    authorize: (ctx: StorageReadContext, input: MaintenanceEffectInput) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as MaintenanceEffect,
+    handler: ({ tx }: StorageReadContext, input: MaintenanceEffectInput): MaintenanceEffect => {
+      const named = (action: string, prefix: string): string | null => {
+        const row = tx.get<{ readonly resource: string }>(
+          `SELECT resource FROM audit_events
+           WHERE workspace_id = ? AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+          input.workspaceId,
+          input.requestId,
+          action
+        );
+        return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
+      };
+      return {
+        currentRevision: readHeadRowInTx(tx, input.workspaceId)?.notebookCommit ?? null,
+        notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
+        proposalId: named('knowledge.proposal.draft', 'knowledge-proposal:'),
+        sourceId: named('knowledge.source.register', 'knowledge-source:'),
+      };
+    },
+  },
   proposalReverseCommit: defineNotebookHeadPublishOp(
     'knowledge.proposal.reverse-commit',
     'knowledge.proposal.reverse'

@@ -20,6 +20,9 @@ import {
 } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 
+/** What a run of the Knowledge Manager works on. */
+export type KnowledgeWork = NonNullable<Turn['internalExecution']>['knowledge'];
+
 type Summary = Extract<Item, { type: 'context-summary' }>;
 type SourceRange = Pick<Summary['sourceRange'], 'firstItemId' | 'lastItemId' | 'sourceDigest'>;
 
@@ -54,6 +57,8 @@ export interface InternalAgentContextInput {
     | ((items: readonly Item[], signal: AbortSignal) => Promise<string>)
     | undefined;
   readonly callProvider: InternalAgentProviderCall;
+  /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
+  readonly knowledge?: KnowledgeWork;
 }
 
 /** The messages of one run and what is left of its limits. */
@@ -287,6 +292,7 @@ export async function prepareInternalAgentContext(
     logicalModelId: model.logicalModelId,
     contextStrategy: 'rolling' as const,
     threshold: (input.bounds.context ?? 0) - (input.bounds.output ?? 0),
+    ...(input.knowledge ? { knowledge: input.knowledge } : {}),
   };
   const core = { ...history, caller: CORE_CALLER };
   await recordTurn(core, turn.id, {

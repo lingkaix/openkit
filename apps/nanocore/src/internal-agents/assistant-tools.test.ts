@@ -33,6 +33,11 @@ describe('Tools of the Personal Assistant', () => {
     expect(arrange(false).names).toContain('knowledge.ask');
   });
 
+  it('offers to give Knowledge to the Workspace only where the Workspace can read along', () => {
+    expect(arrange(true).names).not.toContain('knowledge.tell');
+    expect(arrange(false).names).toContain('knowledge.tell');
+  });
+
   it('refuses a Workspace that the model names itself', async () => {
     const { calls, run } = arrange(true);
     const result = await run('workspace.dashboard', { workspaceId: 'ws_other' });

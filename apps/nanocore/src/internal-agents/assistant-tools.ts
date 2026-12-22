@@ -8,7 +8,6 @@ import { createOperationTool } from './operation-tool.js';
 const WORKSPACE_OPERATIONS = [
   'workspace.dashboard',
   'knowledge.ask',
-  'knowledge.tell',
   'workspace.create',
   'goal.intent.revise',
   'goal.card.create',
@@ -18,6 +17,9 @@ const WORKSPACE_OPERATIONS = [
 
 /** Personal Memory belongs to one person, so only the private conversation offers it. */
 const PERSONAL_OPERATIONS = ['memory.ask', 'memory.tell'] as const satisfies JsonOperationId[];
+
+/** What is told in a private conversation stays there, so only a shared one can give Knowledge. */
+const SHARED_OPERATIONS = ['knowledge.tell'] as const satisfies JsonOperationId[];
 
 /** What binds each call of a Tool. The model chooses none of it. */
 export interface AssistantToolScope {
@@ -52,7 +54,7 @@ export function createAssistantTools(scope: AssistantToolScope): readonly AgentT
 
   return [
     ...WORKSPACE_OPERATIONS.map(operationTool),
-    ...(scope.privateConversation ? PERSONAL_OPERATIONS.map(operationTool) : []),
+    ...(scope.privateConversation ? PERSONAL_OPERATIONS : SHARED_OPERATIONS).map(operationTool),
     ...createAssistantGenerativeTools((id, value, { signal, toolOccurrence }) => {
       const fields = OPERATION_DEFINITIONS[id].inputSchema.shape;
       const bound = { workspaceId, threadId, turnId, requestId: requestId(id, toolOccurrence) };

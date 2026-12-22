@@ -1378,7 +1378,12 @@ export function attributedNotebookPageBytes(
     );
   if (parsed.document.reserved) return content;
   const profile = validateOpenKitKnowledgeProfile(parsed.document, ownerScope);
-  if (profile.conformance !== 'OpenKit-profile-valid') throw new NotebookError('invalid_request');
+  if (profile.conformance !== 'OpenKit-profile-valid')
+    throw new NotebookError(
+      'invalid_request',
+      undefined,
+      profile.errors.map(({ code }) => code)
+    );
   return parsed.document.frontmatter.review_state === reviewState
     ? content
     : updateOkfFrontmatter({ path, content, updates: { review_state: reviewState } });

@@ -116,8 +116,19 @@ function readPage(id: string, content: string): Omit<NotebookPage, 'isOpen'> {
 }
 
 /** Whether a page is kept from every model. */
-const isSensitive = ({ sensitivity }: Pick<NotebookPage, 'sensitivity'>): boolean =>
+export const isSensitive = ({ sensitivity }: Pick<NotebookPage, 'sensitivity'>): boolean =>
   sensitivity === 'restricted' || sensitivity === 'confidential';
+
+/** A public address names nothing that this server keeps from anybody. */
+const isPublicAddress = (reference: string): boolean => /^https?:\/\//.test(reference);
+
+/** Whether the text of a page is open for everybody who may read its notebook, whatever else changes. */
+export function isOpenByItself(id: string, content: string): boolean {
+  const page = readPage(id, content);
+  return (
+    page.document !== null && !isSensitive(page) && page.sourceReferences.every(isPublicAddress)
+  );
+}
 
 /** The record of work that a reference names, or null for a reference of another kind. */
 export function workReference(
@@ -296,8 +307,7 @@ async function readCurrent(
             isOpen(target)
           );
         }
-        // A public address names nothing that this server keeps from anybody.
-        return /^https?:\/\//.test(reference);
+        return isPublicAddress(reference);
       });
     decided.set(page.id, answer);
     return answer;
