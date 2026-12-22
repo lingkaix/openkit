@@ -454,6 +454,12 @@ export function wireStorageWorker(
     }
   };
 
+  /** An archiving or archived Workspace stays readable on its selected generation; only an active one accepts writes. */
+  const admittedStates = {
+    read: new Set(['active', 'archiving', 'archived']),
+    write: new Set(['active']),
+  } as const satisfies Record<'read' | 'write', ReadonlySet<string>>;
+
   /**
    * Enforces authoritative selection for BOTH cold and cached handles before use
    * (CR-STORAGE-INV-1222 #1, A1). Missing Core DB, missing `workspace_registry`, deleted/inactive
@@ -463,12 +469,13 @@ export function wireStorageWorker(
   const assertWorkspaceSelectionCurrent = (
     dbKey: string,
     workspaceId: string,
-    requestedGeneration: number
+    requestedGeneration: number,
+    access: 'read' | 'write'
   ): void => {
     const authoritative = readAuthoritativeWorkspaceSelection(workspaceId);
     if (
       authoritative === undefined ||
-      authoritative.state !== 'active' ||
+      !admittedStates[access].has(authoritative.state) ||
       authoritative.generation === null ||
       authoritative.generation !== requestedGeneration
     ) {
@@ -511,7 +518,8 @@ export function wireStorageWorker(
     dbKey: string,
     dbPath: string,
     scope: StorageScope,
-    generation: number | undefined
+    generation: number | undefined,
+    access: 'read' | 'write'
   ): OpenDbEntry => {
     const canonicalRoot = getCanonicalRoot();
     const { subjectId, expectedPath, normalizedGeneration } = resolveOwnedTargetPath(
@@ -523,7 +531,7 @@ export function wireStorageWorker(
     );
 
     if (scope === 'workspace') {
-      assertWorkspaceSelectionCurrent(dbKey, subjectId, normalizedGeneration!);
+      assertWorkspaceSelectionCurrent(dbKey, subjectId, normalizedGeneration!, access);
     }
 
     const existing = openDbs.get(dbKey);
@@ -686,7 +694,7 @@ export function wireStorageWorker(
       switch (message.kind) {
         case 'open': {
           stage = 'open';
-          ensureOpen(message.dbKey, message.dbPath, message.scope, message.generation);
+          ensureOpen(message.dbKey, message.dbPath, message.scope, message.generation, 'read');
           postReadReply({ id, ok: true, value: undefined });
           return;
         }
@@ -716,7 +724,8 @@ export function wireStorageWorker(
             message.dbKey,
             message.dbPath,
             message.scope,
-            message.generation
+            message.generation,
+            'write'
           );
           stage = 'execute';
           let result: { readonly replayed: boolean; readonly value: unknown };
@@ -766,7 +775,8 @@ export function wireStorageWorker(
             message.dbKey,
             message.dbPath,
             message.scope,
-            message.generation
+            message.generation,
+            'read'
           );
           stage = 'execute';
           let value: unknown;

@@ -27,6 +27,7 @@ import {
 } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
+import { APPROVED_STORAGE_REFUSALS, type ApprovedStorageRefusalCode } from './storage-refusals.js';
 
 export type { StorageReadTx, StorageWriteTx, SyncValue };
 
@@ -75,46 +76,7 @@ export interface StorageErrorDiagnostic {
   readonly stage?: string | undefined;
 }
 
-/**
- * Closed catalog of approved public refusal codes and their fixed safe messages permitted across
- * the off-Main worker boundary (CR-STORAGE-INV-1222 #2, A-DOC-15, A-FLT-62, A3).
- *
- * Arbitrary or caller-derived `error.message` strings are NEVER forwarded across the boundary.
- */
-export const APPROVED_STORAGE_REFUSALS = {
-  invalid_request: { status: 400, message: 'Invalid request.' },
-  workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
-  pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
-  forbidden: { status: 403, message: 'Operation is not permitted.' },
-  pending_request_not_found: { status: 404, message: 'Pending request not found.' },
-  not_found: { status: 404, message: 'Requested record not found.' },
-  conflict: { status: 409, message: 'Operation conflict.' },
-  idempotency_key_conflict: {
-    status: 409,
-    message: 'The requestId was already used for different command input.',
-  },
-  pending_request_conflict: { status: 409, message: 'Pending request version conflict.' },
-  pending_request_already_decided: {
-    status: 409,
-    message: 'Pending request has already been decided.',
-  },
-  pending_request_expired: { status: 409, message: 'Pending request has expired.' },
-  pending_request_not_expired: {
-    status: 409,
-    message: 'Pending request has not reached its expiry deadline yet.',
-  },
-  pending_request_parent_invalid: {
-    status: 409,
-    message: 'Pending request parent state is not active.',
-  },
-  recovery_required: {
-    status: 409,
-    message: 'Recovery is required before retrying this operation.',
-  },
-} as const;
-
-/** Closed union of approved public refusal codes crossing the off-Main storage boundary. */
-export type ApprovedStorageRefusalCode = keyof typeof APPROVED_STORAGE_REFUSALS;
+export { APPROVED_STORAGE_REFUSALS, type ApprovedStorageRefusalCode };
 
 /**
  * Branded refusal thrown by registered off-Main storage handlers (CR-STORAGE-INV-1222 #2, A3).

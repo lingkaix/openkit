@@ -1,0 +1,89 @@
+/**
+ * Closed catalog of public refusals that a storage operation may return across the worker boundary.
+ *
+ * Each code has one fixed HTTP status and one fixed message. Message text never carries caller
+ * input, identifiers, paths, or driver errors. An owner adds its codes in its own section below.
+ */
+export const APPROVED_STORAGE_REFUSALS = {
+  // Shared
+  invalid_request: { status: 400, message: 'Invalid request.' },
+  workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
+  pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
+  forbidden: { status: 403, message: 'Operation is not permitted.' },
+  pending_request_not_found: { status: 404, message: 'Pending request not found.' },
+  not_found: { status: 404, message: 'Requested record not found.' },
+  conflict: { status: 409, message: 'Operation conflict.' },
+  idempotency_key_conflict: {
+    status: 409,
+    message: 'The requestId was already used for different command input.',
+  },
+  pending_request_conflict: { status: 409, message: 'Pending request version conflict.' },
+  pending_request_already_decided: {
+    status: 409,
+    message: 'Pending request has already been decided.',
+  },
+  pending_request_expired: { status: 409, message: 'Pending request has expired.' },
+  pending_request_not_expired: {
+    status: 409,
+    message: 'Pending request has not reached its expiry deadline yet.',
+  },
+  pending_request_parent_invalid: {
+    status: 409,
+    message: 'Pending request parent state is not active.',
+  },
+  recovery_required: {
+    status: 409,
+    message: 'Recovery is required before retrying this operation.',
+  },
+
+  // Identity
+  registration_forbidden: {
+    status: 403,
+    message: 'Registration invitation requires current authority.',
+  },
+  registration_unavailable: {
+    status: 409,
+    message: 'Registration is unavailable for this account.',
+  },
+  registration_expiry_invalid: { status: 400, message: 'Registration requires a future expiry.' },
+  registration_invalid: {
+    status: 400,
+    message: 'Registration invitation is invalid or expired.',
+  },
+  bootstrap_incomplete: { status: 403, message: 'Server bootstrap is incomplete.' },
+  user_disabled: { status: 403, message: 'User is disabled.' },
+  session_invalid: { status: 401, message: 'Unauthorized' },
+  session_not_fresh: { status: 403, message: 'Session is not fresh' },
+  last_account: { status: 400, message: "You can't unlink your last account" },
+  credential_account_not_found: { status: 400, message: 'Credential account not found' },
+  password_already_set: { status: 400, message: 'User already has a password set' },
+  account_not_found: { status: 400, message: 'Account not found' },
+  deployment_admin_required: {
+    status: 403,
+    message: 'Current deployment administrator authority is required.',
+  },
+  access_token_owner_invalid: {
+    status: 400,
+    message: 'Access token owner must be an exact active canonical user.',
+  },
+  'core.auth.scope_forbidden': {
+    status: 403,
+    message: 'Access token scope does not allow this request.',
+  },
+  access_token_not_found: { status: 404, message: 'Access token not found or not rotatable.' },
+  access_token_default_invalid: {
+    status: 400,
+    message: 'Default token must be an owned usable server-admin token.',
+  },
+  membership_list_limit: {
+    status: 400,
+    message: 'Workspace membership query exceeds its limit.',
+  },
+  local_identity_unavailable: {
+    status: 409,
+    message: 'Canonical local User authority is missing or ambiguous.',
+  },
+} as const;
+
+/** Closed union of approved public refusal codes crossing the off-Main storage boundary. */
+export type ApprovedStorageRefusalCode = keyof typeof APPROVED_STORAGE_REFUSALS;

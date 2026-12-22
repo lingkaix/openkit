@@ -3,7 +3,6 @@ import {
   AuditAuthenticationSchema,
   type AuditEvent,
   allocateEntityId,
-  compareCodeUnits,
   type KernelAuditEvent,
   KernelAuditEventSchema,
   KernelAuditEvidenceSchema,
@@ -13,16 +12,23 @@ import {
   RequestIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
-import type { ControlSqlStatement } from './storage/core-write-types.js';
-import type { CoreDb, UserDb, WorkspaceDb } from './storage/db.js';
+import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
+import {
+  defineOwnerStorageOperations,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from './storage/core-write-operation-table.js';
+import {
+  authorizeServerCaller,
+  authorizeWorkspaceCaller,
+  parseStorageCaller,
+  type StorageCaller,
+} from './storage/storage-caller.js';
+import { coreTarget, userTarget, workspaceTarget } from './storage/workspace-target.js';
 
-/** Input for recording one server-owned audit event. */
-export interface RecordServerAuditEventInput {
-  /** Server-scoped database handle. */
-  coreDb: CoreDb;
+/** Attribution and facts of one audit event. */
+export interface AuditEventInput {
   /** Stable audit event id for deterministic tests. */
   auditEventId?: string;
   /** Workspace affected by one Core-owned lifecycle event. */
@@ -83,268 +89,8 @@ export interface RecordServerAuditEventInput {
   now?: Date;
 }
 
-/** Input for recording one workspace-owned audit event. */
-export interface RecordWorkspaceAuditEventInput {
-  /** Workspace-scoped database handle. */
-  workspaceDb: WorkspaceDb;
-  /** Stable audit event id for deterministic tests. */
-  auditEventId?: string;
-  /** Workspace that owns the event. */
-  workspaceId: string;
-  /** Protocol version when the producer records one. */
-  protocolVersion?: string;
-  /** Thread lineage when available. */
-  threadId?: string | null;
-  /** Turn lineage when available. */
-  turnId?: string | null;
-  /** Item lineage when available. */
-  itemId?: string | null;
-  /** Capability call lineage when available. */
-  capabilityCallId?: string | null;
-  /** Permission decision lineage when available. */
-  permissionDecisionId?: string | null;
-  /** Vault grant lineage when available. */
-  vaultGrantId?: string | null;
-  /** Request id when available. */
-  requestId?: string | null;
-  /** Exact authenticated actor reference when available. */
-  actor?: AuditEvent['actor'];
-  /** Allowlisted non-secret authentication method and credential record id. */
-  authentication?: AuditEvent['authentication'];
-  /** Exact affected subject reference when available. */
-  subject?: AuditEvent['subject'];
-  /** Agent lineage when available. */
-  agentId?: string | null;
-  /** AgentSession lineage when available. */
-  launchId?: string | null;
-  /** Audit category. */
-  category?: AuditEvent['category'];
-  /** Stable action name. */
-  action: string;
-  /** Redacted resource reference. */
-  resource?: string | null;
-  /** Positive authority revision after the mutation when applicable. */
-  resourceRevision?: number | null;
-  /** Exact notebook admission facts, never page bodies or a reusable permission. */
-  notebookAdmission?: AuditEvent['notebookAdmission'];
-  /** Exact non-secret participant evidence. */
-  policyInvocation?: AuditEvent['policyInvocation'];
-  /** Exact Policy write persistence and activation outcome. */
-  policyWriteOutcome?: AuditEvent['policyWriteOutcome'];
-  /** Event outcome. */
-  outcome: AuditEvent['outcome'];
-  /** Event severity. */
-  severity?: AuditEvent['severity'];
-  /** Redacted summary. */
-  summary: string;
-  /** Stable error code when applicable. */
-  errorCode?: string | null;
-  /** Event occurrence timestamp. */
-  occurredAt?: Date;
-  /** Storage creation time. */
-  now?: Date;
-}
-
-/**
- * Records one protocol-valid workspace audit event.
- *
- * @param input Workspace event context and database handle.
- * @returns Protocol audit event stored in SQLite.
- */
-export function recordWorkspaceAuditEvent(input: RecordWorkspaceAuditEventInput): AuditEvent {
-  const event = prepareWorkspaceAuditEvent(input);
-  insertAuditEvent(input.workspaceDb.sqlite, event);
-  return event;
-}
-
-/** Preserves the original Workspace redaction, scope checks and Audit identity without writing. */
-export function prepareWorkspaceAuditEvent(input: RecordWorkspaceAuditEventInput) {
-  const { workspaceDb: _workspaceDb, now: _now, occurredAt: _occurredAt, ...safeInput } = input;
-  assertNoUnsafeAuditValue(safeInput);
-  assertNotebookAuditScope(input.notebookAdmission, {
-    kind: 'workspace',
-    workspaceId: input.workspaceDb.workspaceId,
-  });
-  if (input.notebookAdmission && input.workspaceId !== input.workspaceDb.workspaceId)
-    throw new Error('Notebook Audit owner does not match its Workspace database.');
-
-  return prepareAuditEvent({ ...input, workspaceId: input.workspaceId });
-}
-
-/** Records existing-Audit facts in the original User database without changing Memory ownership. */
-export function recordUserAuditEvent(
-  input: Omit<RecordServerAuditEventInput, 'coreDb' | 'workspaceId'> & { readonly userDb: UserDb }
-): AuditEvent {
-  const { userDb, now: _now, occurredAt: _occurredAt, ...safeInput } = input;
-  assertNoUnsafeAuditValue(safeInput);
-  assertNotebookAuditScope(input.notebookAdmission, { kind: 'user', userId: userDb.userId });
-  return recordAuditEvent(userDb.sqlite, { ...input, workspaceId: null });
-}
-
-/**
- * Records one protocol-valid audit event in an app-scoped database.
- *
- * @param input App event context and SQLite handle.
- * @returns Protocol audit event stored in SQLite.
- */
-export function recordAppAuditEvent(
-  input: Omit<RecordWorkspaceAuditEventInput, 'workspaceDb'> & { sqlite: CoreDb['sqlite'] }
-): AuditEvent {
-  const { sqlite: _sqlite, now: _now, occurredAt: _occurredAt, ...safeInput } = input;
-  assertNoUnsafeAuditValue(safeInput);
-  assertNotebookAuditScope(input.notebookAdmission, null);
-
-  return recordAuditEvent(input.sqlite, {
-    ...input,
-    workspaceId: input.workspaceId,
-  });
-}
-
-/**
- * Records one protocol-valid server audit event.
- *
- * @param input Server event context and database handle.
- * @returns Protocol audit event stored in SQLite.
- */
-export function recordServerAuditEvent(input: RecordServerAuditEventInput): AuditEvent {
-  const event = prepareServerAuditEvent(input);
-  insertAuditEvent(input.coreDb.sqlite, event);
-  return event;
-}
-
-/** Prepares the original exact server Audit tuple without publishing it on Main. */
-export function prepareServerAuditEvent(
-  input: RecordServerAuditEventInput
-): ReturnType<typeof prepareAuditEvent> {
-  const { coreDb: _coreDb, now: _now, occurredAt: _occurredAt, ...safeInput } = input;
-  assertNoUnsafeAuditValue(safeInput);
-  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
-
-  return prepareAuditEvent({
-    ...input,
-    workspaceId: input.workspaceId ?? null,
-  });
-}
-
-/** Keeps new notebook admission evidence in its existing exact database owner; facts confer no permission. */
-function assertNotebookAuditScope(
-  admission: AuditEvent['notebookAdmission'],
-  ownerScope: KnowledgeOwnerScope | null
-): void {
-  if (admission && !isDeepStrictEqual(admission.ownerScope, ownerScope))
-    throw new Error('Notebook Audit owner does not match its database.');
-}
-
-/**
- * Lists workspace audit events as protocol records for export.
- *
- * @param workspaceDb Workspace database that owns the events.
- * @param workspaceId Workspace id to export.
- * @param coreDb Optional transactional home of Workspace-attributed lifecycle Audit.
- * @returns Protocol audit events in stable storage order.
- */
-export function listWorkspaceAuditEvents(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  coreDb?: CoreDb
-): AuditEvent[] {
-  const events = listSqliteAuditEvents(workspaceDb.sqlite, workspaceId);
-  if (coreDb) events.push(...listSqliteAuditEvents(coreDb.sqlite, workspaceId));
-  return events.sort(
-    (left, right) =>
-      compareCodeUnits(left.createdAt ?? '', right.createdAt ?? '') ||
-      compareCodeUnits(left.id, right.id)
-  );
-}
-
-/**
- * Selects the accepted portable Workspace Audit sources without exporting deployment access history.
- *
- * @param workspaceDb Workspace-local Audit authority.
- * @param workspaceId Exact selected Workspace.
- * @returns Portable Audit events in stable export order.
- */
-export function listPortableWorkspaceAuditEvents(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): AuditEvent[] {
-  return listWorkspaceAuditEvents(workspaceDb, workspaceId);
-}
-
-/**
- * Lists every audit event stored in one SQLite handle.
- *
- * @param sqlite Core, User, Workspace, or App database handle.
- * @param workspaceId Selects one Workspace in SQL before decoding any event content.
- * @returns Protocol audit events in stable storage order.
- */
-export function listSqliteAuditEvents(
-  sqlite: CoreDb['sqlite'],
-  workspaceId?: string
-): KernelAuditEvent[] {
-  return drizzle(sqlite)
-    .all(
-      sql`SELECT * FROM audit_events ${workspaceId === undefined ? sql.empty() : sql`WHERE workspace_id=${workspaceId}`} ORDER BY created_at,audit_event_id`
-    )
-    .map(auditEventFromRow);
-}
-
-/** Reads only an exact Turn's recorded successful Stop; callers require current audit.read first. */
-export function readTurnInterruptAudit(
-  sqlite: CoreDb['sqlite'],
-  workspaceId: string,
-  threadId: string,
-  turnId: string
-): AuditEvent | null {
-  const row = sqlite
-    .prepare(`SELECT * FROM audit_events WHERE workspace_id=? AND thread_id=? AND turn_id=?
-    AND action='turn.interrupt' AND outcome='succeeded' AND resource=? ORDER BY created_at DESC,audit_event_id DESC LIMIT 1`)
-    .get(workspaceId, threadId, turnId, `turn:${turnId}`) as
-    | Parameters<typeof auditEventFromRow>[0]
-    | undefined;
-  return row ? auditEventFromRow(row) : null;
-}
-
-/** Checks whether the helper previously returned a receipt for this exact App-update start. */
-export function hasAppUpdateStartHandoff(coreDb: CoreDb, requestId: string): boolean {
-  return (
-    coreDb.sqlite
-      .prepare(
-        `SELECT 1 FROM audit_events WHERE turn_id IS NULL AND action='app.update.start.handoff'
-        AND workspace_id IS NULL AND outcome='succeeded'
-        AND request_id=? COLLATE NOCASE AND resource=? COLLATE NOCASE LIMIT 1`
-      )
-      .get(requestId, `app-update:${requestId}`) !== undefined
-  );
-}
-
-/**
- * Lists server audit events as protocol records.
- *
- * @param coreDb Server database that owns the events.
- * @returns Protocol audit events in stable storage order.
- */
-export function listServerAuditEvents(coreDb: CoreDb): KernelAuditEvent[] {
-  return listSqliteAuditEvents(coreDb.sqlite);
-}
-
-/**
- * Stores one validated audit event in the provided database handle.
- *
- * @param sqlite SQLite handle that owns an `audit_events` table.
- * @param input Audit event fields.
- * @returns Protocol audit event stored in SQLite.
- */
-function recordAuditEvent(
-  sqlite: CoreDb['sqlite'],
-  input: Omit<RecordWorkspaceAuditEventInput, 'workspaceDb' | 'workspaceId'> & {
-    workspaceId: string | null;
-  }
-): AuditEvent {
-  const event = prepareAuditEvent(input);
-  insertAuditEvent(sqlite, event);
-  return event;
-}
+/** Validated audit event with its fixed identity and times. */
+export type PreparedAuditEvent = KernelAuditEvent & { createdAt: string; occurredAt: string };
 
 /**
  * Builds the existing validated Audit value without writing or authorizing it.
@@ -352,16 +98,14 @@ function recordAuditEvent(
  * @param input Existing attribution and event fields, without a database capability.
  * @returns Audit value for the caller's owning transaction.
  */
-export function prepareAuditEvent(
-  input: Omit<RecordServerAuditEventInput, 'coreDb' | 'workspaceId'> & {
-    workspaceId: string | null;
-  }
-): KernelAuditEvent & { createdAt: string; occurredAt: string } {
+export function prepareAuditEvent(input: AuditEventInput): PreparedAuditEvent {
+  const { now: _now, occurredAt: _occurredAt, ...facts } = input;
+  assertNoUnsafeAuditValue(facts);
   const createdAt = (input.now ?? new Date()).toISOString();
   const occurredAt = (input.occurredAt ?? input.now ?? new Date()).toISOString();
   const event = KernelAuditEventSchema.parse({
     id: input.auditEventId ?? allocateEntityId('aud'),
-    workspaceId: input.workspaceId,
+    workspaceId: input.workspaceId ?? null,
     protocolVersion: input.protocolVersion,
     threadId: input.threadId ?? null,
     turnId: input.turnId ?? null,
@@ -397,29 +141,12 @@ export function prepareAuditEvent(
 }
 
 /**
- * Stores one already validated protocol audit event.
+ * Appends one prepared audit event inside the caller's own storage operation.
  *
- * @param sqlite SQLite handle that owns an `audit_events` table.
- * @param event Protocol audit event to insert.
+ * Use this for every audit that belongs to an effect, so that both commit or neither does. The
+ * function grants no authority. The event keeps the identity that `prepareAuditEvent` gave it.
  */
-function insertAuditEvent(sqlite: CoreDb['sqlite'], event: AuditEvent): void {
-  const statement = prepareAuditEventStatement(event);
-  sqlite.prepare(statement.sql).run(...statement.parameters);
-}
-
-/**
- * Serializes one validated Audit through its existing row owner without writing it.
- *
- * The caller must join this statement to the actual effect, original receipt and
- * current authority checks on the owning native database. This function supplies
- * no authority or command outcome and does not allocate a replacement event.
- *
- * @param input Original prepared Audit, including its identity and attribution.
- * @returns Trusted insertion for the existing savepoint and covering FULL ACK.
- */
-export function prepareAuditEventStatement(
-  input: KernelAuditEvent
-): Extract<ControlSqlStatement, { mode: 'run' }> {
+export function appendAuditEvent(tx: Pick<StorageWriteTx, 'run'>, input: KernelAuditEvent): void {
   assertNoUnsafeAuditValue(input);
   const event = KernelAuditEventSchema.parse(input);
   // Omit unknown optional authentication so snapshot rollback keeps its captured native format.
@@ -463,12 +190,192 @@ export function prepareAuditEventStatement(
     occurred_at: event.occurredAt,
   };
   const columns = Object.keys(values);
-  return {
-    mode: 'run',
-    sql: `INSERT INTO audit_events (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
-    parameters: Object.values(values).map((value) => value ?? null),
-    expectChanges: 1,
-  };
+  tx.run(
+    `INSERT INTO audit_events (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+    ...Object.values(values).map((value) => value ?? null)
+  );
+}
+
+/** Keeps new notebook admission evidence in its existing exact database owner; facts confer no permission. */
+function assertNotebookAuditScope(
+  admission: AuditEvent['notebookAdmission'],
+  ownerScope: KnowledgeOwnerScope | null
+): void {
+  if (admission && !isDeepStrictEqual(admission.ownerScope, ownerScope))
+    throw new Error('Notebook Audit owner does not match its database.');
+}
+
+/** Reads the audit events of one database, or of one Workspace in it, in stable storage order. */
+export function readAuditEvents(tx: StorageReadTx, workspaceId?: string): KernelAuditEvent[] {
+  return (
+    workspaceId === undefined
+      ? tx.all('SELECT * FROM audit_events ORDER BY created_at, audit_event_id')
+      : tx.all(
+          'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id',
+          workspaceId
+        )
+  ).map(auditEventFromRow);
+}
+
+/** Reads an exact Turn's recorded successful Stop. */
+export function readTurnInterruptAudit(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+): AuditEvent | null {
+  const row = tx.get(
+    `SELECT * FROM audit_events WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+       AND action = 'turn.interrupt' AND outcome = 'succeeded' AND resource = ?
+     ORDER BY created_at DESC, audit_event_id DESC LIMIT 1`,
+    workspaceId,
+    threadId,
+    turnId,
+    `turn:${turnId}`
+  );
+  return row ? auditEventFromRow(row) : null;
+}
+
+/** Checks whether the helper previously returned a receipt for this exact App-update start. */
+export function hasAppUpdateStartHandoff(tx: StorageReadTx, requestId: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM audit_events WHERE turn_id IS NULL AND action = 'app.update.start.handoff'
+         AND workspace_id IS NULL AND outcome = 'succeeded'
+         AND request_id = ? COLLATE NOCASE AND resource = ? COLLATE NOCASE LIMIT 1`,
+      requestId,
+      `app-update:${requestId}`
+    ) !== undefined
+  );
+}
+
+interface AuditRecordPayload {
+  readonly dbKey: string;
+  readonly event: PreparedAuditEvent;
+}
+
+interface AuditListPayload {
+  readonly dbKey: string;
+  readonly workspaceId?: string | undefined;
+  readonly caller: StorageCaller;
+}
+
+/** Entry's storage operations for audit events that belong to no other write, and for audit reads. */
+export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
+  record: {
+    kind: 'write',
+    op: 'audit.record',
+    families: ['core', 'workspace', 'user', 'app'],
+    validateInput: (value: unknown): AuditRecordPayload => {
+      const payload = value as AuditRecordPayload;
+      return {
+        dbKey: String(payload.dbKey),
+        event: KernelAuditEventSchema.parse(payload.event) as PreparedAuditEvent,
+      };
+    },
+    bindSubject: (payload: AuditRecordPayload) => payload.dbKey,
+    // Core records what it observed. The event names its actor and gives that actor no access.
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as null,
+    receipt: { mode: 'none' },
+    handler: (ctx, payload: AuditRecordPayload) => {
+      appendAuditEvent(ctx.tx, payload.event);
+      return null;
+    },
+  },
+  list: {
+    kind: 'read',
+    op: 'audit.list',
+    families: ['core', 'workspace', 'user', 'app'],
+    validateInput: (value: unknown): AuditListPayload => {
+      const payload = value as AuditListPayload;
+      return {
+        dbKey: String(payload.dbKey),
+        ...(payload.workspaceId === undefined ? {} : { workspaceId: String(payload.workspaceId) }),
+        caller: parseStorageCaller(payload.caller),
+      };
+    },
+    bindSubject: (payload: AuditListPayload) => payload.dbKey,
+    authorize: (ctx, payload: AuditListPayload) =>
+      ctx.scope === 'workspace'
+        ? authorizeWorkspaceCaller(ctx, ctx.dbKey.slice('workspace:'.length), payload.caller)
+        : authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => value as KernelAuditEvent[],
+    handler: (ctx, payload: AuditListPayload) => readAuditEvents(ctx.tx, payload.workspaceId),
+  },
+});
+
+/** Records one audit event that belongs to no other write. Await it: a refusal is a lost record. */
+async function recordStandalone(
+  dataRoot: string,
+  target: StorageDbTarget,
+  event: PreparedAuditEvent
+): Promise<AuditEvent> {
+  await getCoreStorageClient(dataRoot).write(target, auditStorageOperations.ops.record, {
+    dbKey: target.dbKey,
+    event,
+  });
+  return event;
+}
+
+/** Records one standalone server audit event in the Core database. */
+export async function recordServerAuditEvent(
+  dataRoot: string,
+  input: AuditEventInput
+): Promise<AuditEvent> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
+  return await recordStandalone(dataRoot, coreTarget(dataRoot), prepareAuditEvent(input));
+}
+
+/** Records one standalone audit event in its Workspace database. */
+export async function recordWorkspaceAuditEvent(
+  dataRoot: string,
+  input: AuditEventInput & { readonly workspaceId: string }
+): Promise<AuditEvent> {
+  const { workspaceId } = input;
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'workspace', workspaceId });
+  return await recordStandalone(
+    dataRoot,
+    await workspaceTarget(dataRoot, workspaceId),
+    prepareAuditEvent(input)
+  );
+}
+
+/** Records one standalone audit event in a User's private database. */
+export async function recordUserAuditEvent(
+  dataRoot: string,
+  userId: string,
+  input: Omit<AuditEventInput, 'workspaceId'>
+): Promise<AuditEvent> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'user', userId });
+  return await recordStandalone(dataRoot, userTarget(dataRoot, userId), prepareAuditEvent(input));
+}
+
+/** Lists server audit events, or the Core-owned events of one Workspace. */
+export async function listServerAuditEvents(
+  dataRoot: string,
+  caller: StorageCaller,
+  workspaceId?: string
+): Promise<KernelAuditEvent[]> {
+  return await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.list,
+    { dbKey: 'core', workspaceId, caller }
+  );
+}
+
+/** Lists the audit events that one Workspace database owns; this is the portable set. */
+export async function listWorkspaceAuditEvents(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller
+): Promise<KernelAuditEvent[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return await getCoreStorageClient(dataRoot).read(target, auditStorageOperations.ops.list, {
+    dbKey: target.dbKey,
+    workspaceId,
+    caller,
+  });
 }
 
 /** Projects the frozen retained Audit core after validating its independent format marker. */

@@ -1,0 +1,138 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, expect, it } from 'vitest';
+import {
+  auditStorageOperations,
+  listServerAuditEvents,
+  listWorkspaceAuditEvents,
+  prepareAuditEvent,
+  recordServerAuditEvent,
+  recordWorkspaceAuditEvent,
+} from '../audit-events.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  await shutdownAllCoreStorageClients();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function createCore() {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-target-'));
+  roots.push(dataRoot);
+  const path = coreDbPath(dataRoot);
+  mkdirSync(dirname(path), { recursive: true });
+  const core = new Database(path);
+  core.pragma('journal_mode = WAL');
+  core.exec(
+    readFileSync(
+      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
+      'utf8'
+    )
+  );
+  core.pragma('foreign_keys = OFF');
+  const add = (id: string, state: string, generation: number | null) =>
+    core
+      .prepare(
+        `INSERT INTO workspace_registry
+           (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+         VALUES (?, 'us_owner', 'active', ?, ?, 1, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z')`
+      )
+      .run(id, state, generation);
+  return { dataRoot, core, add };
+}
+
+it('resolves the current generation and follows a generation switch', async () => {
+  const { dataRoot, core, add } = createCore();
+  add('ws_a', 'active', 1);
+  expect(await workspaceTarget(dataRoot, 'ws_a')).toMatchObject({
+    dbKey: 'workspace:ws_a',
+    scope: 'workspace',
+    generation: 1,
+  });
+  core.prepare('UPDATE workspace_registry SET active_db_generation = 2').run();
+  const next = await workspaceTarget(dataRoot, 'ws_a');
+  expect(next.generation).toBe(2);
+  expect(next.dbPath).toContain('gen_2');
+  core.close();
+});
+
+it('refuses unknown and deleted Workspaces alike, and an inactive one as frozen', async () => {
+  const { dataRoot, core, add } = createCore();
+  add('ws_deleted', 'deleted', null);
+  add('ws_archived', 'archived', null);
+  core.close();
+  for (const id of ['ws_unknown', 'ws_deleted']) {
+    await expect(workspaceTarget(dataRoot, id)).rejects.toMatchObject({
+      code: 'workspace_access_denied',
+      status: 403,
+    });
+  }
+  await expect(workspaceTarget(dataRoot, 'ws_archived')).rejects.toMatchObject({
+    code: 'workspace_frozen',
+    status: 409,
+  });
+});
+
+it('keeps an archived Workspace readable and refuses writes on it', async () => {
+  const { dataRoot, core, add } = createCore();
+  const wsId = allocateEntityId('ws');
+  add(wsId, 'active', 1);
+  const path = workspaceGenerationPath(join(dataRoot, 'workspaces', wsId), wsId, 1);
+  mkdirSync(dirname(path), { recursive: true });
+  const workspace = new Database(path);
+  workspace.pragma('journal_mode = WAL');
+  workspace.exec(
+    readFileSync(
+      fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
+      'utf8'
+    )
+  );
+  workspace.close();
+  const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
+  const recorded = await recordWorkspaceAuditEvent(dataRoot, { ...event, workspaceId: wsId });
+  const activeTarget = await workspaceTarget(dataRoot, wsId);
+
+  core.prepare("UPDATE workspace_registry SET lifecycle_state = 'archived'").run();
+  core.close();
+  const events = await listWorkspaceAuditEvents(dataRoot, wsId, CORE_CALLER);
+  expect(events.map(({ id }) => id)).toEqual([recorded.id]);
+  // Even a target resolved before the archive cannot write afterwards.
+  await expect(
+    getCoreStorageClient(dataRoot).write(activeTarget, auditStorageOperations.ops.record, {
+      dbKey: activeTarget.dbKey,
+      event: prepareAuditEvent({ ...event, workspaceId: wsId }),
+    })
+  ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  await expect(
+    listWorkspaceAuditEvents(dataRoot, wsId, {
+      kind: 'user',
+      userId: 'us_stranger',
+      isDeploymentAdministrator: false,
+    })
+  ).rejects.toMatchObject({ code: 'workspace_access_denied' });
+});
+
+it('shows server audit events only to Core and administrators', async () => {
+  const { dataRoot, core } = createCore();
+  core.close();
+  const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
+  const { id } = await recordServerAuditEvent(dataRoot, event);
+  const user = { kind: 'user', userId: 'us_a' } as const;
+  expect(
+    (await listServerAuditEvents(dataRoot, { ...user, isDeploymentAdministrator: true })).map(
+      (row) => row.id
+    )
+  ).toEqual([id]);
+  await expect(
+    listServerAuditEvents(dataRoot, { ...user, isDeploymentAdministrator: false })
+  ).rejects.toMatchObject({ code: 'forbidden' });
+});

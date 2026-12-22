@@ -250,6 +250,8 @@
         "apps/nanocore/src/storage/exact-changes.ts",
         "apps/nanocore/src/storage/file-reserve.ts",
         "apps/nanocore/src/storage/fs-layout.ts",
+        "apps/nanocore/src/storage/storage-caller.ts",
+        "apps/nanocore/src/storage/storage-refusals.ts",
         "apps/nanocore/src/storage/index-rebuild.ts",
         "apps/nanocore/src/storage/layout-report.ts",
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
@@ -739,6 +741,19 @@
           "id": "P172",
           "path": "apps/nanocore/src/lib/store-errors.ts",
           "exports": ["StoreRecordNotFoundError"]
+        },
+        {
+          "id": "P206",
+          "path": "apps/nanocore/src/storage/storage-caller.ts",
+          "exports": [
+            "CORE_CALLER",
+            "StorageCaller",
+            "authorizeServerCaller",
+            "authorizeWorkspaceCaller",
+            "mayReadThreadRecord",
+            "parseStorageCaller",
+            "readActiveMemberRevision"
+          ]
         },
         {
           "id": "P188",
@@ -1999,7 +2014,8 @@
         "apps/nanocore/src/workspace-operation-implementations.ts",
         "apps/nanocore/src/workspace-sharing-operations.ts",
         "apps/nanocore/src/workspace-sharing.ts",
-        "apps/nanocore/src/storage-operations/workspace.ts"
+        "apps/nanocore/src/storage-operations/workspace.ts",
+        "apps/nanocore/src/storage/workspace-target.ts"
       ],
       "ports": [
         {
@@ -2069,6 +2085,18 @@
           "id": "P197",
           "path": "apps/nanocore/src/storage-operations/workspace.ts",
           "exports": ["workspaceStorageBundles"]
+        },
+        {
+          "id": "P205",
+          "path": "apps/nanocore/src/storage/workspace-target.ts",
+          "exports": [
+            "workspaceTargetOperations",
+            "workspaceTarget",
+            "coreTarget",
+            "userTarget",
+            "nanohostTarget",
+            "lightAppTarget"
+          ]
         }
       ]
     },
@@ -2782,7 +2810,19 @@
         {
           "id": "P53",
           "path": "apps/nanocore/src/audit-events.ts",
-          "exports": ["recordWorkspaceAuditEvent", "recordServerAuditEvent", "auditEventFromRow"]
+          "exports": [
+            "AuditEventInput",
+            "PreparedAuditEvent",
+            "appendAuditEvent",
+            "auditEventFromRow",
+            "listServerAuditEvents",
+            "listWorkspaceAuditEvents",
+            "prepareAuditEvent",
+            "readAuditEvents",
+            "recordServerAuditEvent",
+            "recordUserAuditEvent",
+            "recordWorkspaceAuditEvent"
+          ]
         },
         {
           "id": "P34",
