@@ -207,9 +207,20 @@ export async function endTurn(
   ending: TurnEnding & { readonly requestId?: string | null | undefined }
 ): Promise<TurnMetadata> {
   const { requestId, ...rest } = ending;
-  const { client, target, request, options } = await writer(scope, requestId);
-  const input = { ...request, turnId, ending: { ...rest, items: [...(rest.items ?? [])] } };
-  const { value } = await client.write(target, operations.turnEnd, input, options);
+  // Resolve the selected generation even during a drain. The worker admits only the registered ending.
+  const target = await historyTarget(scope, 'read');
+  const { owner, caller, dataRoot, signal } = scope;
+  const input = {
+    owner,
+    caller,
+    contentRoot: contentMount(dataRoot, owner).root,
+    requestId: requestId ?? null,
+    turnId,
+    ending: { ...rest, items: [...(rest.items ?? [])] },
+  };
+  const { value } = await getCoreStorageClient(dataRoot).write(target, operations.turnEnd, input, {
+    signal,
+  });
   await afterTurn(scope, value);
   return value;
 }

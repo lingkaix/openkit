@@ -14,6 +14,7 @@ import {
   RequestIdSchema,
   readRetainedV1,
   type Thread,
+  TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
   WorkspaceKindSchema,
@@ -67,6 +68,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StorageWriteSpec,
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
   storageIdempotencyKey,
@@ -283,7 +285,7 @@ const ArchiveIntent = z.object({
   edgeId: z.literal('W4'),
   nextState: z.literal('Archiving'),
   command: z.literal('workspace.archive'),
-  requestId: RequestIdSchema.nullable(),
+  requestId: RequestIdSchema,
   actor: z.object({ kind: z.literal('user'), id: UserIdSchema }),
   inputHash: z.string(),
   fromGeneration: z.number().int().positive(),
@@ -293,7 +295,18 @@ const ArchiveIntent = z.object({
   deleteAfter: z.boolean(),
 });
 function archiveStart(tx: StorageReadTx, row: RawWorkspaceRegistryRow) {
-  const originalKey = archiveStartKey(row.workspace_id, row.revision - 1);
+  const start = readArchiveOriginal(tx, row.workspace_id, row.revision, row.active_db_generation);
+  if (start.deleteAfter !== (row.delete_after === 1))
+    throw refusal('recovery_required', 'workspace-archive-delete-after', 'execute');
+  return start;
+}
+function readArchiveOriginal(
+  tx: StorageReadTx,
+  workspaceId: string,
+  revision: number,
+  generation: number | null
+) {
+  const originalKey = archiveStartKey(workspaceId, revision - 1);
   const stored = tx.get<{ intent: string; requestId: string | null }>(
     `SELECT intent_json AS intent,request_id AS requestId FROM lifecycle_original_commits WHERE original_key=? AND object_name='Workspace' AND owner_module='Workspace' AND edge_id='W4' AND committed_state='Archiving'`,
     originalKey
@@ -301,14 +314,13 @@ function archiveStart(tx: StorageReadTx, row: RawWorkspaceRegistryRow) {
   const intent = stored && ArchiveIntent.safeParse(JSON.parse(stored.intent));
   if (
     !intent?.success ||
-    intent.data.subjectId !== row.workspace_id ||
-    intent.data.fromGeneration !== row.active_db_generation ||
-    intent.data.toGeneration !== row.active_db_generation ||
-    intent.data.fromRevision !== row.revision - 1 ||
-    intent.data.toRevision !== row.revision ||
+    intent.data.subjectId !== workspaceId ||
+    intent.data.fromGeneration !== generation ||
+    intent.data.toGeneration !== generation ||
+    intent.data.fromRevision !== revision - 1 ||
+    intent.data.toRevision !== revision ||
     intent.data.requestId !== stored?.requestId ||
-    intent.data.deleteAfter !== (row.delete_after === 1) ||
-    intent.data.inputHash !== archiveDigest(row.workspace_id, intent.data.deleteAfter)
+    intent.data.inputHash !== archiveDigest(workspaceId, intent.data.deleteAfter)
   )
     throw refusal('recovery_required', 'workspace-archive-origin', 'execute');
   return { ...intent.data, originalKey };
@@ -385,9 +397,16 @@ function countUnfinishedHostingInTx(
      WHERE p.workspace_id=? AND p.db_generation=?
        AND (p.state IS NOT 'disposed' OR s.lifecycle_state IS NOT 'stopped')) +
     (SELECT count(*) FROM worker_storage_bindings
-     WHERE workspace_id=? AND state='purge-pending') AS count`,
+     WHERE workspace_id=? AND state='purge-pending') +
+    -- V1 can reserve the Sandbox before the first participant joins.
+    (SELECT count(*) FROM worker_storage_bindings v
+     LEFT JOIN sandbox_runtime_records s ON s.sandbox_binding_ref=v.current_sandbox_binding_ref
+       AND s.runtime_target_id=v.runtime_target_id
+     WHERE v.workspace_id=? AND v.current_sandbox_binding_ref IS NOT NULL
+       AND s.lifecycle_state IS NOT 'stopped') AS count`,
     workspaceId,
     generation,
+    workspaceId,
     workspaceId
   );
   if (!row) throw refusal('recovery_required', 'workspace-hosting-census', 'read');
@@ -1243,8 +1262,8 @@ const WorkspaceLifecycleArchiveCommitSchema = z.strictObject({
   edgeId: z.enum(['W4', 'W5', 'W6', 'W9']),
   expectedRegistryRevision: z.number().int().positive(),
   deleteAfter: z.boolean().optional(),
-  requestId: RequestIdSchema.optional(),
-  originalKey: z.string().min(1),
+  requestId: RequestIdSchema,
+  actorUserId: UserIdSchema.optional(),
   evidence: z.lazy(() => WorkspaceEdgeEvidenceSchema).optional(),
 });
 
@@ -1639,6 +1658,489 @@ function createOwnershipTransferSpec<TOp extends string>(
 }
 
 /** Workspace-owned off-Main storage operations registered in the shared storage worker. */
+type ArchiveCommand = 'workspace.archive' | 'workspace.unarchive';
+type ArchiveCommit = z.output<typeof WorkspaceLifecycleArchiveCommitSchema>;
+type ArchiveInput = { caller: StorageCaller; commit: ArchiveCommit };
+type ArchiveAttempt = {
+  workspaceId: string;
+  requestId: string;
+  actorId: string;
+  command: ArchiveCommand;
+  deleteAfter: boolean;
+};
+
+function archiveAttempt(input: ArchiveInput): ArchiveAttempt {
+  const { workspaceId, edgeId, requestId, deleteAfter } = input.commit;
+  const actorId = input.caller.kind === 'user' ? input.caller.userId : input.commit.actorUserId;
+  if (!actorId) throw refusal('invalid_request', 'archive-actor', 'validate');
+  return {
+    workspaceId,
+    requestId,
+    actorId,
+    command: edgeId === 'W4' || edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive',
+    deleteAfter: !!deleteAfter,
+  };
+}
+function archiveReceipt({ command, actorId, workspaceId, requestId, deleteAfter }: ArchiveAttempt) {
+  return {
+    requestId,
+    scope: { workspaceId, actorId },
+    semanticInput: command === 'workspace.archive' ? { workspaceId, deleteAfter } : { workspaceId },
+    responseKind: 'workspace_registry',
+    responseId: workspaceId,
+  };
+}
+function archiveResultKey(attempt: ArchiveAttempt) {
+  return storageIdempotencyKey(attempt.command, attempt.requestId, archiveReceipt(attempt).scope);
+}
+function assertArchiveMiss(tx: StorageReadTx, attempt: ArchiveAttempt) {
+  if (
+    tx.get(
+      'SELECT 1 FROM lifecycle_original_commits WHERE original_key=?',
+      archiveResultKey(attempt)
+    )
+  )
+    throw refusal('recovery_required', 'archive-result-without-receipt', 'read');
+}
+function verifyArchiveOriginal(tx: StorageReadTx, attempt: ArchiveAttempt) {
+  const { command, workspaceId, requestId, actorId } = attempt;
+  const original = tx.get<{ edge: string; intent: string }>(
+    `SELECT edge_id AS edge,intent_json AS intent FROM lifecycle_original_commits
+    WHERE owner_module='Workspace' AND object_name='Workspace' AND original_key=? AND request_id=? AND committed_state=?`,
+    archiveResultKey(attempt),
+    requestId,
+    command === 'workspace.archive' ? 'Archived' : 'Active'
+  );
+  if (
+    !original ||
+    (command === 'workspace.archive'
+      ? original.edge !== 'W5'
+      : original.edge !== 'W6' && original.edge !== 'W9')
+  )
+    throw refusal('recovery_required', 'archive-result-original', 'read');
+  const facts = z
+    .object({
+      object: z.literal('Workspace'),
+      nextState: z.literal(command === 'workspace.archive' ? 'Archived' : 'Active'),
+      command: z.literal(command),
+      subjectId: z.literal(workspaceId),
+      edgeId: z.literal(original.edge),
+      requestId: z.literal(requestId),
+      actor: z.object({ kind: z.literal('user'), id: z.literal(actorId) }),
+      inputHash: z.literal(`sha256:${sha256CanonicalJson(archiveReceipt(attempt).semanticInput)}`),
+      fromRevision: z.int().positive(),
+      toRevision: z.int().positive(),
+      fromGeneration: z.int().positive(),
+      toGeneration: z.int().positive(),
+      archiveOriginalKey: z.string().optional(),
+    })
+    .safeParse(JSON.parse(original.intent));
+  if (
+    !facts.success ||
+    facts.data.toRevision !== facts.data.fromRevision + 1 ||
+    facts.data.fromGeneration !== facts.data.toGeneration ||
+    (original.edge !== 'W6' &&
+      facts.data.archiveOriginalKey !== archiveStartKey(workspaceId, facts.data.fromRevision - 1))
+  )
+    throw refusal('recovery_required', 'archive-result-identity', 'read');
+  if (original.edge !== 'W6') {
+    const start = readArchiveOriginal(
+      tx,
+      workspaceId,
+      facts.data.fromRevision,
+      facts.data.fromGeneration
+    );
+    if (
+      original.edge === 'W5' &&
+      (start.requestId !== requestId ||
+        start.actor.id !== actorId ||
+        start.inputHash !== facts.data.inputHash)
+    )
+      throw refusal('recovery_required', 'archive-result-origin', 'read');
+  }
+}
+function archiveReplay(tx: StorageReadTx, attempt: ArchiveAttempt, row: RawWorkspaceRegistryRow) {
+  const { command, workspaceId, requestId, actorId, deleteAfter } = attempt;
+  const key = archiveResultKey(attempt);
+  const receipt = tx.get<{
+    command: string;
+    requestId: string;
+    inputHash: string;
+    responseKind: string;
+    responseId: string;
+    expiresAt: string | null;
+    scope: string;
+  }>(
+    `SELECT command_name AS command,request_id AS requestId,input_hash AS inputHash,response_kind AS responseKind,response_id AS responseId,expires_at AS expiresAt,scope_json AS scope
+      FROM idempotency_requests WHERE request_key=?`,
+    key
+  );
+  if (receipt) {
+    if (
+      !receipt.expiresAt ||
+      !(Date.parse(receipt.expiresAt) > Date.now()) ||
+      receipt.command !== command ||
+      receipt.requestId !== requestId ||
+      receipt.responseKind !== 'workspace_registry' ||
+      receipt.responseId !== workspaceId ||
+      storageIdempotencyKey(command, requestId, JSON.parse(receipt.scope)) !== key
+    )
+      throw refusal('recovery_required', 'archive-result-receipt', 'read');
+    if (receipt.inputHash !== sha256CanonicalJson(archiveReceipt(attempt).semanticInput))
+      throw refusal('idempotency_key_conflict', 'archive-input', 'read');
+    verifyArchiveOriginal(tx, attempt);
+    return true;
+  }
+  assertArchiveMiss(tx, attempt);
+  if (command === 'workspace.archive') {
+    const starts = tx.all<{ key: string; intent: string }>(
+      `SELECT original_key AS key,intent_json AS intent FROM lifecycle_original_commits WHERE object_name='Workspace' AND edge_id='W4' AND request_id=? AND json_extract(intent_json,'$.subjectId')=? AND json_extract(intent_json,'$.actor.id')=? LIMIT 2`,
+      requestId,
+      workspaceId,
+      actorId
+    );
+    if (starts.length) {
+      const start = ArchiveIntent.parse(JSON.parse(starts[0]!.intent));
+      if (start.deleteAfter !== deleteAfter)
+        throw refusal('idempotency_key_conflict', 'archive-attempt-input', 'read');
+      if (
+        starts.length !== 1 ||
+        row.lifecycle_state !== 'archiving' ||
+        archiveStart(tx, row).originalKey !== starts[0]!.key
+      )
+        throw refusal('recovery_required', 'archive-interrupted', 'read');
+    }
+  }
+  return false;
+}
+
+function authorizeArchiveStep(ctx: StorageReadContext, input: ArchiveInput) {
+  if (input.caller.kind === 'core') {
+    return input.commit.edgeId === 'W5'
+      ? { allowed: true as const, grant: { caller: input.caller } }
+      : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
+  return authorizeArchiveCaller(ctx, input.caller, input.commit.workspaceId);
+}
+
+function authorizeArchiveCaller(
+  ctx: StorageReadContext,
+  caller: UserStorageCaller,
+  workspaceId: string
+) {
+  if (!isCanonicalUserActiveInTx(ctx.tx, caller.userId)) {
+    return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
+  const row = readRegistryRow(ctx.tx, workspaceId);
+  if (!row) {
+    return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
+  if (!caller.isDeploymentAdministrator) {
+    const root = requireWorkerDataRoot(ctx.dataRoot, 'archive-owner');
+    if (
+      row.owner_user_id !== caller.userId ||
+      row.active_db_generation === null ||
+      readWorkspaceMemberStatusInGenerationReadOnly(
+        workspaceGenerationPath(
+          resolveDataRootPath(root, 'workspaces', row.workspace_id),
+          row.workspace_id,
+          row.active_db_generation
+        ),
+        row.workspace_id,
+        caller.userId
+      )?.status !== 'active'
+    )
+      return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
+  return { allowed: true as const, grant: { caller: caller } };
+}
+
+function archiveStep<const Op extends string>(
+  op: Op,
+  stage: 'begin' | 'finish' | 'chain' | 'reopen'
+) {
+  return {
+    kind: 'write',
+    op,
+    whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(
+        (payload as { commit?: unknown } | null)?.commit
+      );
+      if (
+        !parsed.success ||
+        stage !==
+          (parsed.data.edgeId === 'W4'
+            ? 'begin'
+            : parsed.data.edgeId === 'W5'
+              ? parsed.data.deleteAfter
+                ? 'chain'
+                : 'finish'
+              : 'reopen')
+      ) {
+        throw refusal('invalid_request', 'workspace-archive-commit', 'validate');
+      }
+      return { caller, commit: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: authorizeArchiveStep,
+    effects: (_ctx, input: ArchiveInput): readonly LifecycleEffect[] => {
+      const targetState: Record<'W4' | 'W5' | 'W6' | 'W9', WorkspaceLifecycleState> = {
+        W4: 'Archiving',
+        W5: 'Archived',
+        W6: 'Active',
+        W9: 'Active',
+      };
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.commit.workspaceId },
+          endsIn: [targetState[input.commit.edgeId]],
+          expectedVersion: input.commit.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: ArchiveInput) => input.commit.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (tx, input: ArchiveInput) => {
+        const row = readRegistryRow(tx, input.commit.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-archive-project', 'project');
+        }
+        if (stage === 'finish' || stage === 'reopen')
+          verifyArchiveOriginal(tx, archiveAttempt(input));
+        return projectRegistryRow(row);
+      },
+    },
+    receipt:
+      stage === 'begin' || stage === 'chain'
+        ? { mode: 'none' }
+        : {
+            mode: 'required',
+            commandName: stage === 'finish' ? 'workspace.archive' : 'workspace.unarchive',
+            keyFromInput: (input: ArchiveInput) => archiveReceipt(archiveAttempt(input)),
+            authorizeReplay: authorizeArchiveStep,
+            checkPriorEffectOnMiss: (tx: StorageReadTx, input: ArchiveInput) =>
+              assertArchiveMiss(tx, archiveAttempt(input)),
+          },
+    handler: (ctx, input: ArchiveInput): void => {
+      const { commit, caller } = input;
+      const row = readRegistryRow(ctx.tx, commit.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-archive-missing', 'execute');
+      }
+      if (commit.edgeId === 'W4' && isReservedPersonalWorkspaceInTx(ctx.tx, row)) {
+        throw refusal('quick_chat_not_shareable', 'workspace-archive-personal', 'execute');
+      }
+      if (row.revision !== commit.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-archive-rev', 'execute');
+      }
+      const attempt = archiveAttempt(input);
+      if (commit.edgeId === 'W4' && archiveReplay(ctx.tx, attempt, row))
+        throw refusal('recovery_required', 'archive-original-exists', 'execute');
+      let evidence: WorkspaceEdgeEvidence | undefined = commit.evidence;
+      const { edgeId, workspaceId } = commit;
+      const start =
+        (edgeId === 'W5' || edgeId === 'W9') && row.lifecycle_state === 'archiving'
+          ? archiveStart(ctx.tx, row)
+          : null;
+      if (
+        edgeId === 'W5' &&
+        (!start ||
+          attempt.actorId !== start.actor.id ||
+          start.requestId !== commit.requestId ||
+          start.deleteAfter !== !!commit.deleteAfter)
+      )
+        throw refusal('recovery_required', 'archive-origin-mismatch', 'execute');
+      const actor =
+        edgeId === 'W5' && start
+          ? start.actor
+          : caller.kind === 'user'
+            ? { kind: 'user' as const, id: caller.userId }
+            : null;
+      if (!actor) throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-archive-actor', 'execute');
+      const requestId = commit.requestId;
+      const command =
+        edgeId === 'W4' || edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive';
+      const inputHash =
+        edgeId === 'W5' && start
+          ? start.inputHash
+          : edgeId === 'W4'
+            ? archiveDigest(workspaceId, !!commit.deleteAfter)
+            : `sha256:${sha256CanonicalJson({ workspaceId })}`;
+      if (edgeId === 'W4' && row.active_db_generation !== null)
+        evidence = { kind: 'frozen', ...examinedDatabaseOf(row, row.active_db_generation) };
+      if (
+        commit.edgeId === 'W5' &&
+        row.lifecycle_state === 'archiving' &&
+        row.active_db_generation !== null &&
+        commit.evidence?.kind === 'drained' &&
+        commit.evidence.workspaceId === row.workspace_id &&
+        commit.evidence.registryRevision === row.revision &&
+        commit.evidence.generation === row.active_db_generation &&
+        commit.evidence.databaseClosed
+      ) {
+        // Verify live drain facts directly against the closed Workspace DB and NanoHost DB so
+        // forged caller counts cannot commit W5 while work or Sandboxes remain unfinished.
+        const dataRoot = requireWorkerDataRoot(
+          ctx.dataRoot ?? commit.dataRoot,
+          'workspace-archive-w5-root'
+        );
+        const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
+        const genPath = workspaceGenerationPath(
+          workspaceRoot,
+          commit.workspaceId,
+          row.active_db_generation
+        );
+        let liveWork: number;
+        try {
+          liveWork = withReadOnlyTxInWorker(genPath, (tx) =>
+            countUnfinishedWorkInTx(tx, commit.workspaceId)
+          );
+        } catch {
+          throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
+        }
+        const liveHosting = liveHostingCount(
+          ctx.tx,
+          dataRoot,
+          commit.workspaceId,
+          row.active_db_generation
+        );
+        evidence = {
+          ...commit.evidence,
+          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
+          unfinishedHosting: Math.max(commit.evidence.unfinishedHosting, liveHosting),
+        };
+      }
+      if (
+        ((commit.edgeId === 'W6' && row.lifecycle_state === 'archived') ||
+          (commit.edgeId === 'W9' && row.lifecycle_state === 'archiving')) &&
+        row.active_db_generation !== null
+      ) {
+        const callerEvidenceMatches =
+          commit.evidence === undefined ||
+          (commit.evidence.kind === 'readable' &&
+            commit.evidence.workspaceId === row.workspace_id &&
+            commit.evidence.registryRevision === row.revision &&
+            commit.evidence.generation === row.active_db_generation);
+        if (callerEvidenceMatches) {
+          const dataRoot = requireWorkerDataRoot(
+            ctx.dataRoot ?? commit.dataRoot,
+            'workspace-unarchive-root'
+          );
+          const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
+          const genPath = workspaceGenerationPath(
+            workspaceRoot,
+            commit.workspaceId,
+            row.active_db_generation
+          );
+          const readable = verifyExistingWorkspaceGeneration(genPath, (wsReadTx) => {
+            const wsRow = wsReadTx.get<{ readonly id: string }>(
+              'SELECT id FROM control_workspaces WHERE id = ?',
+              commit.workspaceId
+            );
+            if (!wsRow) {
+              throw new Error('Selected Workspace generation is missing control_workspaces row.');
+            }
+          });
+          if (!readable) {
+            throw refusal('recovery_required', 'workspace-unarchive-unreadable', 'execute');
+          }
+          const examined = examinedDatabaseOf(row, row.active_db_generation);
+          evidence =
+            edgeId === 'W9'
+              ? {
+                  kind: 'blocked',
+                  ...examined,
+                  humanCancellation: true,
+                  physicalBlockers: liveHostingCount(
+                    ctx.tx,
+                    dataRoot,
+                    workspaceId,
+                    row.active_db_generation
+                  ),
+                }
+              : { kind: 'readable', ...examined };
+        }
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: commit.edgeId,
+        subjectKey: { workspaceId: commit.workspaceId },
+        expectedVersion: commit.expectedRegistryRevision,
+        originalKey:
+          edgeId === 'W4'
+            ? archiveStartKey(workspaceId, row.revision)
+            : stage === 'chain'
+              ? `workspace-w5:${workspaceId}:${row.revision}`
+              : archiveResultKey(attempt),
+        requestId,
+        ...(evidence ? { evidence } : {}),
+        committedAt: ctx.now,
+        intent: (before, after) => ({
+          object: 'Workspace',
+          subjectId: workspaceId,
+          edgeId,
+          nextState: edgeId === 'W4' ? 'Archiving' : edgeId === 'W5' ? 'Archived' : 'Active',
+          command,
+          requestId,
+          actor,
+          inputHash,
+          fromGeneration: before.active_db_generation,
+          toGeneration: after.active_db_generation,
+          fromRevision: before.revision,
+          toRevision: after.revision,
+          ...(edgeId === 'W4' ? { deleteAfter: !!commit.deleteAfter } : {}),
+          ...(start ? { archiveOriginalKey: start.originalKey } : {}),
+        }),
+        decide: () => ({
+          authorized: true,
+          patch: {
+            ...(commit.deleteAfter !== undefined ? { deleteAfter: commit.deleteAfter } : {}),
+            updatedAt: ctx.now,
+          },
+        }),
+        ...(commit.edgeId === 'W5' || commit.edgeId === 'W6' || commit.edgeId === 'W9'
+          ? {
+              audit: (tx: StorageWriteTx) => {
+                appendAuditEvent(
+                  tx,
+                  prepareAuditEvent({
+                    workspaceId: commit.workspaceId,
+                    action: commit.edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive',
+                    category: 'command',
+                    actor,
+                    ...(requestId ? { requestId } : {}),
+                    outcome: 'succeeded',
+                    resource: `workspace:${commit.workspaceId}`,
+                    resourceRevision: row.revision + 1,
+                    severity: 'info',
+                    summary:
+                      commit.edgeId === 'W5' ? 'Workspace archived.' : 'Workspace unarchived.',
+                  })
+                );
+              },
+            }
+          : {}),
+      });
+    },
+  } as const satisfies StorageWriteSpec<
+    Op,
+    'core',
+    ArchiveInput,
+    CoreWorkspaceRegistryRecord,
+    unknown,
+    unknown,
+    void
+  >;
+}
+
 export const workspaceStorageOperations = defineOwnerStorageOperations('Workspace', {
   productProjection: {
     kind: 'read',
@@ -4037,19 +4539,63 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         ? { allowed: true as const, grant: { caller: input.caller } }
         : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
     receipt: { mode: 'none' },
-    answer: ANSWERS_NO_RECORD,
+    answer: {
+      requested: (_ctx, input: DrainInput) => input.workspaceId,
+      project: (tx, input: DrainInput) => {
+        return {
+          workspaceId: input.workspaceId,
+          waiting: tx.all<{ turnId: string; deadline: string }>(
+            `SELECT id AS turnId,json_extract(record_json,'$.abort_deadline_at') AS deadline FROM control_turns WHERE status='Cancelling'`
+          ),
+        };
+      },
+      key: (result: { workspaceId: string }) => result.workspaceId,
+    },
     effects: (ctx, input: DrainInput) => {
       const { reader, drain } = archiveDrain(ctx, input);
       return archiveWorkEffects(reader, drain);
     },
-    validateOutput: (value: unknown) => z.strictObject({ settled: z.literal(true) }).parse(value),
-    handler: (ctx, input: DrainInput): { settled: true } => {
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          workspaceId: WorkspaceIdSchema,
+          waiting: z.array(z.strictObject({ turnId: TurnIdSchema, deadline: z.iso.datetime() })),
+        })
+        .parse(value),
+    handler: (ctx, input: DrainInput) => {
       const { reader, drain, requestId } = archiveDrain(ctx, input);
       settleWorkspaceWork(
         { ...reader, tx: ctx.tx, now: ctx.now, generation: ctx.generation, requestId },
         drain
       );
-      return { settled: true };
+    },
+  },
+
+  archiveOriginRead: {
+    kind: 'read',
+    op: 'workspace.lifecycle.archive-origin',
+    families: ['core'],
+    validateInput: (payload: unknown) =>
+      z
+        .strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          workspaceId: WorkspaceIdSchema,
+          revision: z.int().positive(),
+        })
+        .parse(payload),
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: null }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) =>
+      z.strictObject({ requestId: RequestIdSchema, actorUserId: UserIdSchema }).parse(value),
+    handler: (ctx, input: { workspaceId: string; revision: number }) => {
+      const row = readRegistryRow(ctx.tx, input.workspaceId);
+      if (!row || row.lifecycle_state !== 'archiving' || row.revision !== input.revision)
+        throw refusal('revision_conflict', 'archive-origin', 'read');
+      const start = archiveStart(ctx.tx, row);
+      return { requestId: start.requestId, actorUserId: start.actor.id };
     },
   },
 
@@ -4067,9 +4613,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         ? { allowed: true as const, grant: { caller: input.caller } }
         : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
     validateOutput: (value: unknown) =>
-      z.strictObject({ unfinishedWork: z.number().int().nonnegative() }).parse(value),
-    handler: (ctx, input: { workspaceId: string }): { readonly unfinishedWork: number } => ({
+      z
+        .strictObject({
+          unfinishedWork: z.number().int().nonnegative(),
+          cancelling: z.int().nonnegative(),
+        })
+        .parse(value),
+    handler: (ctx, input: { workspaceId: string }) => ({
       unfinishedWork: countUnfinishedWorkInTx(ctx.tx, input.workspaceId),
+      cancelling: ctx.tx.get<{ n: number }>(
+        "SELECT count(*) AS n FROM control_turns WHERE status='Cancelling'"
+      )!.n,
     }),
   },
 
@@ -4484,291 +5038,61 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
-  lifecycleArchiveCommit: {
-    kind: 'write',
-    op: 'workspace.lifecycle.archive-commit',
-    whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
+  lifecycleArchiveCommit: archiveStep('workspace.lifecycle.archive-commit', 'begin'),
+  lifecycleArchiveFinish: archiveStep('workspace.lifecycle.archive-finish', 'finish'),
+  lifecycleArchiveForDeletion: archiveStep('workspace.lifecycle.archive-for-deletion', 'chain'),
+  lifecycleReopen: archiveStep('workspace.lifecycle.reopen', 'reopen'),
+  archiveAttemptRead: {
+    kind: 'read',
+    op: 'workspace.lifecycle.archive-attempt',
     families: ['core'],
-    lifecycleObjects: ['Workspace'],
     validateInput: (payload: unknown) => {
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(
-        (payload as { commit?: unknown } | null)?.commit
-      );
-      if (!parsed.success) {
-        throw refusal('invalid_request', 'workspace-archive-commit', 'validate');
-      }
-      return { caller, commit: parsed.data };
+      const input = z
+        .strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          command: z.enum(['workspace.archive', 'workspace.unarchive']),
+          workspaceId: WorkspaceIdSchema,
+          requestId: RequestIdSchema,
+          deleteAfter: z.boolean(),
+        })
+        .parse(payload);
+      return { ...input, caller: requireUserCaller(input.caller, 'archive-attempt') };
     },
     bindSubject: () => 'core',
-    authorize: (
-      ctx,
-      input: {
-        readonly caller: StorageCaller;
-        readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema>;
-      }
-    ) => {
-      if (input.caller.kind === 'core') {
-        return input.commit.edgeId === 'W5'
-          ? { allowed: true as const, grant: { caller: input.caller } }
-          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      const row = readRegistryRow(ctx.tx, input.commit.workspaceId);
-      if (!row) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!input.caller.isDeploymentAdministrator) {
-        const root = requireWorkerDataRoot(ctx.dataRoot, 'archive-owner');
-        if (
-          row.owner_user_id !== input.caller.userId ||
-          row.active_db_generation === null ||
-          readWorkspaceMemberStatusInGenerationReadOnly(
-            workspaceGenerationPath(
-              resolveDataRootPath(root, 'workspaces', row.workspace_id),
-              row.workspace_id,
-              row.active_db_generation
-            ),
-            row.workspace_id,
-            input.caller.userId
-          )?.status !== 'active'
-        )
-          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      return { allowed: true as const, grant: { caller: input.caller } };
-    },
-    effects: (
-      _ctx,
-      input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
-    ): readonly LifecycleEffect[] => {
-      const targetState: Record<'W4' | 'W5' | 'W6' | 'W9', WorkspaceLifecycleState> = {
-        W4: 'Archiving',
-        W5: 'Archived',
-        W6: 'Active',
-        W9: 'Active',
-      };
-      return [
-        {
-          object: 'Workspace',
-          subjectKey: { workspaceId: input.commit.workspaceId },
-          endsIn: [targetState[input.commit.edgeId]],
-          expectedVersion: input.commit.expectedRegistryRevision,
-        },
-      ];
-    },
-    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
-    answer: {
-      requested: (
-        _ctx,
-        input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
-      ) => input.commit.workspaceId,
-      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
-      project: (
-        tx,
-        input: { readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema> }
-      ) => {
-        const row = readRegistryRow(tx, input.commit.workspaceId);
-        if (!row) {
-          throw refusal('recovery_required', 'workspace-archive-project', 'project');
-        }
-        return projectRegistryRow(row);
-      },
-    },
-    receipt: { mode: 'none' },
+    authorize: (ctx, input: { caller: UserStorageCaller; workspaceId: string }) =>
+      authorizeArchiveCaller(ctx, input.caller, input.workspaceId),
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({ replayed: z.boolean(), record: CoreWorkspaceRegistryRecordSchema })
+        .parse(value),
     handler: (
       ctx,
       input: {
-        readonly caller: StorageCaller;
-        readonly commit: z.infer<typeof WorkspaceLifecycleArchiveCommitSchema>;
+        caller: UserStorageCaller;
+        command: ArchiveCommand;
+        workspaceId: string;
+        requestId: string;
+        deleteAfter: boolean;
       }
-    ): void => {
-      const { commit, caller } = input;
-      const row = readRegistryRow(ctx.tx, commit.workspaceId);
-      if (!row) {
-        throw refusal('not_found', 'workspace-archive-missing', 'execute');
-      }
-      if (commit.edgeId === 'W4' && isReservedPersonalWorkspaceInTx(ctx.tx, row)) {
-        throw refusal('quick_chat_not_shareable', 'workspace-archive-personal', 'execute');
-      }
-      if (row.revision !== commit.expectedRegistryRevision) {
-        throw refusal('revision_conflict', 'workspace-archive-rev', 'execute');
-      }
-      let evidence: WorkspaceEdgeEvidence | undefined = commit.evidence;
-      const { edgeId, workspaceId } = commit;
-      const start =
-        (edgeId === 'W5' || edgeId === 'W9') && row.lifecycle_state === 'archiving'
-          ? archiveStart(ctx.tx, row)
-          : null;
-      const actor =
-        edgeId === 'W5' && start
-          ? start.actor
-          : caller.kind === 'user'
-            ? { kind: 'user' as const, id: caller.userId }
-            : null;
-      if (!actor) throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-archive-actor', 'execute');
-      const requestId = edgeId === 'W5' && start ? start.requestId : (commit.requestId ?? null);
-      const command =
-        edgeId === 'W4' || edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive';
-      const inputHash =
-        edgeId === 'W5' && start
-          ? start.inputHash
-          : edgeId === 'W4'
-            ? archiveDigest(workspaceId, !!commit.deleteAfter)
-            : `sha256:${sha256CanonicalJson({ workspaceId })}`;
-      if (edgeId === 'W4' && row.active_db_generation !== null)
-        evidence = { kind: 'frozen', ...examinedDatabaseOf(row, row.active_db_generation) };
+    ) => {
+      const row = readRegistryRow(ctx.tx, input.workspaceId);
+      if (!row) throw refusal(WORKSPACE_ACCESS_DENIED.code, 'archive-attempt', 'read');
+      const attempt = { ...input, actorId: input.caller.userId };
+      const replayed = archiveReplay(ctx.tx, attempt, row);
       if (
-        commit.edgeId === 'W5' &&
+        !replayed &&
         row.lifecycle_state === 'archiving' &&
-        row.active_db_generation !== null &&
-        commit.evidence?.kind === 'drained' &&
-        commit.evidence.workspaceId === row.workspace_id &&
-        commit.evidence.registryRevision === row.revision &&
-        commit.evidence.generation === row.active_db_generation &&
-        commit.evidence.databaseClosed
+        input.command === 'workspace.archive'
       ) {
-        // Verify live drain facts directly against the closed Workspace DB and NanoHost DB so
-        // forged caller counts cannot commit W5 while work or Sandboxes remain unfinished.
-        const dataRoot = requireWorkerDataRoot(
-          ctx.dataRoot ?? commit.dataRoot,
-          'workspace-archive-w5-root'
-        );
-        const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
-        const genPath = workspaceGenerationPath(
-          workspaceRoot,
-          commit.workspaceId,
-          row.active_db_generation
-        );
-        let liveWork: number;
-        try {
-          liveWork = withReadOnlyTxInWorker(genPath, (tx) =>
-            countUnfinishedWorkInTx(tx, commit.workspaceId)
-          );
-        } catch {
-          throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
-        }
-        const liveHosting = liveHostingCount(
-          ctx.tx,
-          dataRoot,
-          commit.workspaceId,
-          row.active_db_generation
-        );
-        evidence = {
-          ...commit.evidence,
-          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
-          unfinishedHosting: Math.max(commit.evidence.unfinishedHosting, liveHosting),
-        };
+        const start = archiveStart(ctx.tx, row);
+        if (
+          start.requestId !== input.requestId ||
+          start.actor.id !== input.caller.userId ||
+          start.deleteAfter !== input.deleteAfter
+        )
+          throw refusal('workspace_lifecycle_conflict', 'other-archive-in-progress', 'read');
       }
-      if (
-        ((commit.edgeId === 'W6' && row.lifecycle_state === 'archived') ||
-          (commit.edgeId === 'W9' && row.lifecycle_state === 'archiving')) &&
-        row.active_db_generation !== null
-      ) {
-        const callerEvidenceMatches =
-          commit.evidence === undefined ||
-          (commit.evidence.kind === 'readable' &&
-            commit.evidence.workspaceId === row.workspace_id &&
-            commit.evidence.registryRevision === row.revision &&
-            commit.evidence.generation === row.active_db_generation);
-        if (callerEvidenceMatches) {
-          const dataRoot = requireWorkerDataRoot(
-            ctx.dataRoot ?? commit.dataRoot,
-            'workspace-unarchive-root'
-          );
-          const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
-          const genPath = workspaceGenerationPath(
-            workspaceRoot,
-            commit.workspaceId,
-            row.active_db_generation
-          );
-          const readable = verifyExistingWorkspaceGeneration(genPath, (wsReadTx) => {
-            const wsRow = wsReadTx.get<{ readonly id: string }>(
-              'SELECT id FROM control_workspaces WHERE id = ?',
-              commit.workspaceId
-            );
-            if (!wsRow) {
-              throw new Error('Selected Workspace generation is missing control_workspaces row.');
-            }
-          });
-          if (!readable) {
-            throw refusal('recovery_required', 'workspace-unarchive-unreadable', 'execute');
-          }
-          const examined = examinedDatabaseOf(row, row.active_db_generation);
-          evidence =
-            edgeId === 'W9'
-              ? {
-                  kind: 'blocked',
-                  ...examined,
-                  humanCancellation: true,
-                  physicalBlockers: liveHostingCount(
-                    ctx.tx,
-                    dataRoot,
-                    workspaceId,
-                    row.active_db_generation
-                  ),
-                }
-              : { kind: 'readable', ...examined };
-        }
-      }
-      runLifecycleTransition(ctx.tx, {
-        object: 'Workspace',
-        ownerModule: 'Workspace',
-        edgeId: commit.edgeId,
-        subjectKey: { workspaceId: commit.workspaceId },
-        expectedVersion: commit.expectedRegistryRevision,
-        originalKey:
-          edgeId === 'W4' ? archiveStartKey(workspaceId, row.revision) : commit.originalKey,
-        requestId,
-        ...(evidence ? { evidence } : {}),
-        committedAt: ctx.now,
-        intent: (before, after) => ({
-          object: 'Workspace',
-          subjectId: workspaceId,
-          edgeId,
-          nextState: edgeId === 'W4' ? 'Archiving' : edgeId === 'W5' ? 'Archived' : 'Active',
-          command,
-          requestId,
-          actor,
-          inputHash,
-          fromGeneration: before.active_db_generation,
-          toGeneration: after.active_db_generation,
-          fromRevision: before.revision,
-          toRevision: after.revision,
-          ...(edgeId === 'W4' ? { deleteAfter: !!commit.deleteAfter } : {}),
-          ...(start ? { archiveOriginalKey: start.originalKey } : {}),
-        }),
-        decide: () => ({
-          authorized: true,
-          patch: {
-            ...(commit.deleteAfter !== undefined ? { deleteAfter: commit.deleteAfter } : {}),
-            updatedAt: ctx.now,
-          },
-        }),
-        ...(commit.edgeId === 'W5' || commit.edgeId === 'W6' || commit.edgeId === 'W9'
-          ? {
-              audit: (tx: StorageWriteTx) => {
-                appendAuditEvent(
-                  tx,
-                  prepareAuditEvent({
-                    workspaceId: commit.workspaceId,
-                    action: commit.edgeId === 'W5' ? 'workspace.archive' : 'workspace.unarchive',
-                    category: 'command',
-                    actor,
-                    ...(requestId ? { requestId } : {}),
-                    outcome: 'succeeded',
-                    resource: `workspace:${commit.workspaceId}`,
-                    resourceRevision: row.revision + 1,
-                    severity: 'info',
-                    summary:
-                      commit.edgeId === 'W5' ? 'Workspace archived.' : 'Workspace unarchived.',
-                  })
-                );
-              },
-            }
-          : {}),
-      });
+      return { replayed, record: projectRegistryRow(row) };
     },
   },
 

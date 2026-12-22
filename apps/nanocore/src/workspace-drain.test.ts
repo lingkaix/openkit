@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createGate, getGate } from './runtime/gate.js';
 import { goalOperations } from './runtime/goal-commands.js';
+import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
 import { getTurn, listTurnItems, workspaceHistory } from './runtime/work-history.js';
 import {
   cancelTurn,
@@ -16,13 +17,24 @@ import {
   endTurn,
   recordTurn,
 } from './runtime/work-history-writes.js';
+import {
+  prepareWorkerStorageContributor,
+  type WorkerStorageLayout,
+} from './runtime/worker-storage-binding-records.js';
+import { prepareDatabases } from './storage/boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
+import { mutateWorkerStorageBindingOffMain } from './storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from './storage/workspace-target.js';
-import { archiveWorkspaceOffMain } from './workspace-lifecycle-service.js';
+import { readCoreWorkspaceRegistryOffMain } from './storage-operations/workspace.js';
+import {
+  archiveWorkspaceOffMain,
+  recoverWorkspaceLifecyclesOffMain,
+  unarchiveWorkspaceOffMain,
+} from './workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
@@ -202,29 +214,208 @@ it('W4 drains a blocked Goal and its Coordinator without assuming that a missing
   expect(states(2)).toEqual(stopped);
 });
 
-it('W1/T13 preserves the earlier interruption and seals an unconfirmed call as unknown', async () => {
+async function openCall() {
   const { id: turnId, threadId } = await run();
   const wsOwner = { kind: 'workspace' as const, workspaceId };
-  await recordTurn(history(), turnId, {
-    items: [
-      {
-        id: allocateEntityId('it'),
-        owner: wsOwner,
-        threadId,
-        turnId,
-        createdAt: new Date().toISOString(),
-        completedAt: null,
-        type: 'tool-call',
-        status: 'in_progress',
-        tool: 'publish',
-        server: null,
-        arguments: {},
-        result: null,
-        error: null,
-        durationMs: null,
+  const item = {
+    id: allocateEntityId('it'),
+    owner: wsOwner,
+    threadId,
+    turnId,
+    createdAt: new Date().toISOString(),
+    completedAt: null,
+    type: 'tool-call',
+    status: 'in_progress',
+    tool: 'publish',
+    server: null,
+    arguments: {},
+    result: null,
+    error: null,
+    durationMs: null,
+  } as const;
+  await recordTurn(history(), turnId, { items: [item] });
+  return { turnId, item };
+}
+
+it.each(['allocating', 'lost'])(
+  'W5 and W9 see a %s Sandbox before the first participant joins',
+  async (state) => {
+    await shutdownAllCoreStorageClients();
+    await prepareDatabases(dataRoot, { freshInitialization: true });
+    const HOST = 'nh_lost';
+    const physicalEpoch = allocateEntityId('hepoch');
+    const sandbox = allocateEntityId('sbxi');
+    const target = { targetId: HOST, identityId: HOST, deploymentId: 'dep' };
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      ...target,
+      observedAt: '2026-12-22T01:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      ...target,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch,
+      receiptStoreId: 'a'.repeat(64),
+      hostSequence: 1,
+      observedAt: '2026-12-22T01:00:05.000Z',
+    });
+    const work = {
+      workspaceId,
+      threadId: allocateEntityId('th'),
+      responsibleUserId: caller.userId,
+      purpose: 'work' as const,
+      layout: {
+        family: 'openkit-base',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'x86_64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      } satisfies WorkerStorageLayout,
+    };
+    const now = '2026-12-22T01:01:00.000Z';
+    const { contributorRef } = prepareWorkerStorageContributor(
+      { storageRef: 'vol_1', workspaceId: work.workspaceId, contributors: [] },
+      work,
+      now,
+      1
+    );
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      ...work,
+      storageRef: 'vol_1',
+      expectedRevision: 1,
+      deploymentId: 'dep',
+      runtimeTargetId: HOST,
+      launchId: 'launch_1',
+      sandboxBindingRef: 'bind_1',
+      authorizedContributorRefs: [contributorRef],
+      sandboxAllocation: {
+        sandboxRuntimeId: sandbox,
+        sandboxBindingRef: 'bind_1',
+        sandboxIntegrationBindingRef: 'int_1',
+        sandboxCompatibilityKey: 'compat_1',
+        originPhysicalEpoch: physicalEpoch,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        createRequestId: 'req_1',
+        allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+        maxActiveTurns: 1,
       },
-    ],
+      now,
+    });
+
+    if (state === 'lost')
+      await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'lease-expired',
+        targetId: HOST,
+        expectedPhysicalEpoch: physicalEpoch,
+        observedAt: '2026-12-22T01:05:00.000Z',
+      });
+    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect(
+      (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
+        .state
+    ).toBe('active');
+    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  }
+);
+
+async function lifecycleState() {
+  const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId,
   });
+  if (registry.kind !== 'registry' || !registry.record) throw Error('Missing Workspace registry');
+  return registry.record.lifecycleState;
+}
+
+it('W5 resumes after boot before the T13 deadline without a new archive command', async () => {
+  const { turnId, item } = await openCall();
+  const deadline = Date.now() + 2500;
+  await cancelTurn(history(), turnId, {
+    outcome: 'interrupted',
+    abortDeadlineAt: new Date(deadline).toISOString(),
+  });
+  await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  await shutdownAllCoreStorageClients();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(await lifecycleState()).toBe('archiving');
+  await expect.poll(lifecycleState, { timeout: 5500, interval: 100 }).toBe('archived');
+  expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+  expect((await getTurn(history(), turnId)).status).toBe('interrupted');
+  expect(await listTurnItems(history(), turnId)).toMatchObject([
+    { id: item.id, status: 'failed', error: expect.stringContaining('unknown') },
+  ]);
+}, 10000);
+
+it.each(['pruned', 'expired', 'missing original'] as const)(
+  'archive replay fails closed on %s proof before another W4',
+  async (issue) => {
+    const first = { workspaceId, caller, requestId: randomUUID() };
+    await archiveWorkspaceOffMain(dataRoot, first);
+    await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() });
+    await shutdownAllCoreStorageClients();
+    const db = openCoreDb(dataRoot);
+    try {
+      const sql =
+        issue === 'pruned'
+          ? "DELETE FROM idempotency_requests WHERE command_name='workspace.archive' AND request_id=?"
+          : issue === 'expired'
+            ? "UPDATE idempotency_requests SET expires_at='2001-01-01T00:00:00.000Z' WHERE command_name='workspace.archive' AND request_id=?"
+            : "DELETE FROM lifecycle_original_commits WHERE edge_id='W5' AND request_id=?";
+      expect(db.sqlite.prepare(sql).run(first.requestId).changes).toBe(1);
+    } finally {
+      db.sqlite.close();
+    }
+    await expect(archiveWorkspaceOffMain(dataRoot, first)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect(await lifecycleState()).toBe('active');
+  }
+);
+
+it('W4/W5 and W6 replay cannot affect later work or change the original request', async () => {
+  const first = { workspaceId, caller, requestId: randomUUID() };
+  const reopen = { workspaceId, caller, requestId: randomUUID() };
+  expect((await archiveWorkspaceOffMain(dataRoot, first)).state).toBe('archived');
+  expect((await unarchiveWorkspaceOffMain(dataRoot, reopen)).state).toBe('active');
+  const turn = await run();
+  expect((await archiveWorkspaceOffMain(dataRoot, first)).state).toBe('active');
+  await expect(
+    archiveWorkspaceOffMain(dataRoot, { ...first, deleteAfter: true })
+  ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  expect((await getTurn(history(), turn.id)).status).toBe('running');
+  await archive();
+  expect((await unarchiveWorkspaceOffMain(dataRoot, reopen)).state).toBe('archived');
+  expect(await lifecycleState()).toBe('archived');
+});
+
+it('T13 admits the known final Item while Archiving but still refuses ordinary work', async () => {
+  const { turnId, item } = await openCall();
+  await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  await expect(run()).rejects.toMatchObject({ code: 'workspace_frozen' });
+  const final = {
+    ...item,
+    status: 'completed' as const,
+    result: 'published',
+    completedAt: new Date().toISOString(),
+  };
+  const ended = await endTurn(history(), turnId, { outcome: 'completed', items: [final] });
+  expect(ended.status).toBe('cancelled');
+  await expect.poll(lifecycleState, { timeout: 2500 }).toBe('archived');
+  expect(await listTurnItems(history(), turnId)).toMatchObject([
+    { id: item.id, status: 'completed', result: 'published' },
+  ]);
+  expect(states(1)).toEqual(stopped);
+});
+
+it('W1/T13 preserves the earlier interruption and seals an unconfirmed call as unknown', async () => {
+  const { turnId } = await openCall();
   await cancelTurn(history(), turnId, { outcome: 'interrupted' });
   const backup = await capture();
   await endTurn(history(), turnId, { outcome: 'completed' });

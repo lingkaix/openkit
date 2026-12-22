@@ -4,12 +4,13 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
-import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
+  type CoreWorkspaceRegistryRecord,
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
@@ -61,23 +62,133 @@ async function requireOwnerOrAdminForLifecycle(
   }
 }
 
+type ArchiveWait = { readonly turnId: string; readonly deadline: string };
+type ArchiveRevision = Pick<CoreWorkspaceRegistryRecord, 'workspaceId' | 'registryRevision'>;
+
+// A wakeup is only a hint. The W4 original and current selection decide on every pass.
+const waits = new WeakMap<CoreStorageClient, Map<string, () => void>>();
+const shutdownSignals = new WeakMap<CoreStorageClient, AbortSignal>();
+function watchDrain(dataRoot: string, record: ArchiveRevision, pending: readonly ArchiveWait[]) {
+  const { workspaceId, registryRevision } = record;
+  const client = getCoreStorageClient(dataRoot);
+  const active = waits.get(client) ?? new Map<string, () => void>();
+  active.get(workspaceId)?.();
+  const shutdown = shutdownSignals.get(client);
+  if (!pending.length || shutdown?.aborted) return;
+  waits.set(client, active);
+  const deadline = pending.reduce((min, p) => Math.min(min, Date.parse(p.deadline)), Infinity);
+  function stop() {
+    clearTimeout(timer);
+    shutdown?.removeEventListener('abort', stop);
+    for (const unsubscribe of subscriptions) unsubscribe();
+    if (active.get(workspaceId) === stop) active.delete(workspaceId);
+  }
+  function resume() {
+    if (active.get(workspaceId) !== stop) return;
+    stop();
+    void withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
+      if (shutdown?.aborted) return;
+      // Use the original client here. A timer must never reopen a stopped Data Root.
+      const current = await client.read(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.coreRegistryRead,
+        { caller: CORE_CALLER, query: { kind: 'registry', workspaceId } }
+      );
+      if (
+        shutdown?.aborted ||
+        current.kind !== 'registry' ||
+        current.record?.lifecycleState !== 'archiving' ||
+        current.record.registryRevision !== registryRevision
+      )
+        return;
+      await finishArchive(dataRoot, current.record, CORE_CALLER);
+    }).catch((error) => {
+      if (!(error instanceof OperationError && error.code === 'workspace_lifecycle_conflict'))
+        console.warn('Workspace archive is still pending.', workspaceId);
+    });
+  }
+  const subscriptions = pending.map(({ turnId }) => client.onTurnStreamGrowth(turnId, resume));
+  const timer = setTimeout(
+    resume,
+    Math.max(1, Math.min(2147483647, deadline - Date.now()))
+  ).unref();
+  active.set(workspaceId, stop);
+  shutdown?.addEventListener('abort', stop, { once: true });
+  return resume;
+}
+
+async function finishArchive(
+  dataRoot: string,
+  record: CoreWorkspaceRegistryRecord,
+  caller: StorageCaller
+) {
+  const { workspaceId, registryRevision, activeDbGeneration } = record;
+  if (activeDbGeneration === null)
+    throw new OperationError(
+      'recovery_required',
+      'Archiving Workspace has no selected database generation.',
+      500
+    );
+  const { evidence, actorUserId, requestId } = await measureWorkspaceDrainEvidenceOffMain(
+    dataRoot,
+    record,
+    activeDbGeneration
+  );
+  const client = getCoreStorageClient(dataRoot);
+  const operation = record.deleteAfter
+    ? workspaceStorageOperations.ops.lifecycleArchiveForDeletion
+    : workspaceStorageOperations.ops.lifecycleArchiveFinish;
+  const w5 = await client.withWorkspaceFreeze(workspaceId, () =>
+    client.write(coreTarget(dataRoot), operation, {
+      caller,
+      commit: {
+        workspaceId,
+        edgeId: 'W5',
+        expectedRegistryRevision: registryRevision,
+        requestId,
+        actorUserId,
+        deleteAfter: record.deleteAfter,
+        evidence,
+      },
+    })
+  );
+  invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
+  return w5.value;
+}
+
 async function measureWorkspaceDrainEvidenceOffMain(
   dataRoot: string,
   record: { readonly workspaceId: string; readonly registryRevision: number },
   generation: number
-): Promise<WorkspaceEdgeEvidence> {
+): Promise<{ evidence: WorkspaceEdgeEvidence; requestId: string; actorUserId: string }> {
   const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
   const wsReadTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  await client.write(wsReadTarget, workspaceStorageOperations.ops.drainWorkspaceWork, {
+  const {
+    value: { waiting },
+  } = await client.write(wsReadTarget, workspaceStorageOperations.ops.drainWorkspaceWork, {
     workspaceId,
     revision: registryRevision,
     caller: CORE_CALLER,
   });
+  const resume = watchDrain(dataRoot, record, waiting);
+  const { actorUserId, requestId } = await client.read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.archiveOriginRead,
+    { caller: CORE_CALLER, workspaceId, revision: registryRevision }
+  );
   const work = await client.read(wsReadTarget, workspaceStorageOperations.ops.drainWorkCensusRead, {
     workspaceId,
     caller: CORE_CALLER,
   });
+  // An executor could finish after the drain write and before the subscription.
+  if (waiting.length !== work.cancelling) resume?.();
+  if (waiting.length > 0)
+    throw new OperationError(
+      'workspace_lifecycle_conflict',
+      'Archive is waiting for an outstanding Turn effect.',
+      409
+    );
   let unfinishedHosting = 0;
   assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
   const hostStatus = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'nanohost-status' });
@@ -98,52 +209,71 @@ async function measureWorkspaceDrainEvidenceOffMain(
     unfinishedHosting = hosting.unfinishedHosting;
   }
   return {
-    kind: 'drained',
+    requestId,
+    actorUserId,
+    evidence: {
+      kind: 'drained',
+      workspaceId,
+      registryRevision,
+      generation,
+      unfinishedWork: work.unfinishedWork,
+      unfinishedHosting,
+      databaseClosed: true,
+    },
+  };
+}
+
+type LifecycleRequest = {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly deleteAfter?: boolean | undefined;
+};
+async function checkAttempt(
+  dataRoot: string,
+  input: LifecycleRequest,
+  command: 'workspace.archive' | 'workspace.unarchive'
+) {
+  const { workspaceId, requestId, caller } = input;
+  const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId });
+  if (reg.kind !== 'registry' || !reg.record || caller.kind !== 'user')
+    throw new OperationError(
+      WORKSPACE_ACCESS_DENIED.code,
+      WORKSPACE_ACCESS_DENIED.message,
+      WORKSPACE_ACCESS_DENIED.status
+    );
+  await requireOwnerOrAdminForLifecycle(
+    dataRoot,
     workspaceId,
-    registryRevision,
-    generation,
-    unfinishedWork: work.unfinishedWork,
-    unfinishedHosting,
-    databaseClosed: true,
+    caller,
+    reg.record.ownerUserId,
+    reg.record.activeDbGeneration !== null && reg.record.lifecycleState !== 'deleted'
+  );
+  const attempt = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.archiveAttemptRead,
+    { workspaceId, caller, command, requestId, deleteAfter: !!input.deleteAfter }
+  );
+  if (attempt.record.lifecycleState === 'restoring')
+    throw new OperationError('workspace_lifecycle_conflict', 'Workspace is being restored.', 409);
+  return {
+    ...attempt,
+    record: { ...attempt.record, lifecycleState: attempt.record.lifecycleState },
   };
 }
 
 /** Archives one Workspace off-Main through `W4 -> hold/checkpoint -> W5` (`workspace.archive`). */
 export async function archiveWorkspaceOffMain(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
-    readonly workspaceId: string;
-    readonly deleteAfter?: boolean | undefined;
-    readonly requestId?: string | undefined;
-  }
+  input: LifecycleRequest
 ): Promise<{
   readonly workspaceId: string;
   readonly state: 'active' | 'archiving' | 'archived' | 'deleted';
 }> {
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
-      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-        kind: 'registry',
-        workspaceId: input.workspaceId,
-      });
-      if (reg.kind !== 'registry' || !reg.record) {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          WORKSPACE_ACCESS_DENIED.message,
-          WORKSPACE_ACCESS_DENIED.status
-        );
-      }
-      await requireOwnerOrAdminForLifecycle(
-        dataRoot,
-        input.workspaceId,
-        input.caller,
-        reg.record.ownerUserId,
-        reg.record.activeDbGeneration !== null && reg.record.lifecycleState !== 'deleted'
-      );
-      if (reg.record.lifecycleState === 'archived') {
-        return { workspaceId: input.workspaceId, state: 'archived' };
-      }
+      const reg = await checkAttempt(dataRoot, input, 'workspace.archive');
+      if (reg.replayed) return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
       if (reg.record.lifecycleState !== 'active' && reg.record.lifecycleState !== 'archiving') {
         throw new OperationError(
           'workspace_lifecycle_conflict',
@@ -154,7 +284,7 @@ export async function archiveWorkspaceOffMain(
 
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
-      let currentRecord = reg.record;
+      let currentRecord: CoreWorkspaceRegistryRecord = reg.record;
 
       if (currentRecord.lifecycleState === 'active') {
         const w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
@@ -166,48 +296,15 @@ export async function archiveWorkspaceOffMain(
               edgeId: 'W4',
               expectedRegistryRevision: currentRecord.registryRevision,
               deleteAfter: Boolean(input.deleteAfter),
-              ...(input.requestId ? { requestId: input.requestId } : {}),
-              originalKey: `workspace-w4:${input.workspaceId}:${currentRecord.registryRevision}`,
+              requestId: input.requestId,
             },
           })
         );
         currentRecord = w4.value;
       }
 
-      if (currentRecord.lifecycleState === 'archiving') {
-        if (currentRecord.activeDbGeneration === null) {
-          throw new OperationError(
-            'recovery_required',
-            'Archiving Workspace has no selected database generation.',
-            500
-          );
-        }
-        const drained = await measureWorkspaceDrainEvidenceOffMain(
-          dataRoot,
-          currentRecord,
-          currentRecord.activeDbGeneration
-        );
-        await client.withWorkspaceFreeze(input.workspaceId, async () => {
-          const w5 = await client.write(
-            core,
-            workspaceStorageOperations.ops.lifecycleArchiveCommit,
-            {
-              caller: input.caller,
-              commit: {
-                dataRoot,
-                workspaceId: input.workspaceId,
-                edgeId: 'W5',
-                expectedRegistryRevision: currentRecord.registryRevision,
-                ...(input.requestId ? { requestId: input.requestId } : {}),
-                originalKey: `workspace-w5:${input.workspaceId}:rev${currentRecord.registryRevision}`,
-                evidence: drained,
-              },
-            }
-          );
-          currentRecord = w5.value;
-        });
-      }
-
+      if (currentRecord.lifecycleState === 'archiving')
+        currentRecord = await finishArchive(dataRoot, currentRecord, input.caller);
       if (currentRecord.lifecycleState !== 'archived') {
         throw new OperationError(
           'workspace_lifecycle_conflict',
@@ -215,7 +312,6 @@ export async function archiveWorkspaceOffMain(
           409
         );
       }
-      invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
       return { workspaceId: input.workspaceId, state: currentRecord.lifecycleState };
     } catch (error) {
       throwWorkspaceError(error);
@@ -226,38 +322,15 @@ export async function archiveWorkspaceOffMain(
 /** Unarchives one Workspace off-Main through `W9` or `W6` (`workspace.unarchive`). */
 export async function unarchiveWorkspaceOffMain(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
-    readonly workspaceId: string;
-    readonly requestId?: string | undefined;
-  }
+  input: Omit<LifecycleRequest, 'deleteAfter'>
 ): Promise<{
   readonly workspaceId: string;
   readonly state: 'active' | 'archiving' | 'archived' | 'deleted';
 }> {
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
-      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-        kind: 'registry',
-        workspaceId: input.workspaceId,
-      });
-      if (reg.kind !== 'registry' || !reg.record) {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          WORKSPACE_ACCESS_DENIED.message,
-          WORKSPACE_ACCESS_DENIED.status
-        );
-      }
-      await requireOwnerOrAdminForLifecycle(
-        dataRoot,
-        input.workspaceId,
-        input.caller,
-        reg.record.ownerUserId,
-        reg.record.activeDbGeneration !== null && reg.record.lifecycleState !== 'deleted'
-      );
-      if (reg.record.lifecycleState === 'active') {
-        return { workspaceId: input.workspaceId, state: 'active' };
-      }
+      const reg = await checkAttempt(dataRoot, input, 'workspace.unarchive');
+      if (reg.replayed) return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
       if (reg.record.lifecycleState !== 'archiving' && reg.record.lifecycleState !== 'archived') {
         throw new OperationError(
           'workspace_lifecycle_conflict',
@@ -269,7 +342,7 @@ export async function unarchiveWorkspaceOffMain(
       const registryRevision = reg.record.registryRevision;
       const client = getCoreStorageClient(dataRoot);
       const unarchived = await client.withWorkspaceFreeze(input.workspaceId, () =>
-        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleReopen, {
           caller: input.caller,
           commit: {
             dataRoot,
@@ -277,11 +350,11 @@ export async function unarchiveWorkspaceOffMain(
             edgeId,
             expectedRegistryRevision: registryRevision,
             deleteAfter: false,
-            ...(input.requestId ? { requestId: input.requestId } : {}),
-            originalKey: `workspace-${edgeId.toLowerCase()}:${input.workspaceId}:rev${registryRevision}`,
+            requestId: input.requestId,
           },
         })
       );
+      waits.get(client)?.get(input.workspaceId)?.();
       if (unarchived.value.lifecycleState !== 'active') {
         throw new OperationError(
           'workspace_lifecycle_conflict',
@@ -500,33 +573,17 @@ export async function deleteWorkspaceOffMain(
  * - Settles `Archiving` -> `Archived` (`W5`) after a crash mid-archive.
  * - Ensures every `Deleted` Workspace is retired in readiness and finishes reaping leftover files.
  */
-export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promise<void> {
-  const client = getCoreStorageClient(dataRoot);
-  const core = coreTarget(dataRoot);
-
+export async function recoverWorkspaceLifecyclesOffMain(
+  dataRoot: string,
+  shutdown?: AbortSignal
+): Promise<void> {
+  if (shutdown) shutdownSignals.set(getCoreStorageClient(dataRoot), shutdown);
   const archiving = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'archiving-list' });
   if (archiving.kind === 'archiving-list') {
     for (const record of archiving.records) {
       if (record.activeDbGeneration === null) continue;
       try {
-        const drained = await measureWorkspaceDrainEvidenceOffMain(
-          dataRoot,
-          record,
-          record.activeDbGeneration
-        );
-        await client.withWorkspaceFreeze(record.workspaceId, async () => {
-          await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-            caller: CORE_CALLER,
-            commit: {
-              workspaceId: record.workspaceId,
-              edgeId: 'W5',
-              expectedRegistryRevision: record.registryRevision,
-              originalKey: `workspace-w5:${record.workspaceId}:rev${record.registryRevision}`,
-              evidence: drained,
-            },
-          });
-        });
-        invalidateWorkspaceMembershipSnapshot(dataRoot, record.workspaceId);
+        await finishArchive(dataRoot, record, CORE_CALLER);
       } catch {
         // Leave for operator inspection if transition fails.
       }

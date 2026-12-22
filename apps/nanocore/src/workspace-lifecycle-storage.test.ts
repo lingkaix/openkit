@@ -318,14 +318,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // Terminal Deleted row refuses further transitions and fact updates.
     await expect(
       client.withWorkspaceFreeze(unstagedReserved.value.workspaceId, () =>
-        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        client.write(core, workspaceStorageOperations.ops.lifecycleReopen, {
           caller: { kind: 'user', userId: unstagedUser, isDeploymentAdministrator: true },
           commit: {
             workspaceId: unstagedReserved.value.workspaceId,
             edgeId: 'W6',
             expectedRegistryRevision:
               unstagedAfter.kind === 'registry' ? unstagedAfter.record!.registryRevision : 1,
-            originalKey: 'illegal-revive',
+            requestId: randomUUID(),
           },
         })
       )
@@ -452,13 +452,22 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       W6: () => ({ ...examined(), kind: 'readable' as const }),
       W9: () => ({ ...examined(), kind: 'readable' as const }),
     };
+    let archiveRequest = randomUUID();
     const step = async (
       edgeId: 'W4' | 'W5' | 'W6' | 'W9',
       deleteAfter?: boolean,
       evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]()
     ) => {
+      if (edgeId === 'W4') archiveRequest = randomUUID();
+      const ops = workspaceStorageOperations.ops;
+      const op =
+        edgeId === 'W4'
+          ? ops.lifecycleArchiveCommit
+          : edgeId === 'W5'
+            ? ops.lifecycleArchiveFinish
+            : ops.lifecycleReopen;
       const out = await client.withWorkspaceFreeze(created.id, () =>
-        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        client.write(core, op, {
           caller: adminCaller,
           commit: {
             dataRoot,
@@ -466,7 +475,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
             edgeId,
             expectedRegistryRevision: rev,
             ...(deleteAfter !== undefined ? { deleteAfter } : {}),
-            originalKey: `ws-step:${created.id}:${edgeId}:${rev}`,
+            requestId: edgeId === 'W4' || edgeId === 'W5' ? archiveRequest : randomUUID(),
             evidence,
           },
         })
@@ -482,7 +491,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           workspaceId: created.id,
           edgeId: 'W4',
           expectedRegistryRevision: rev,
-          originalKey: 'unfrozen',
+          requestId: randomUUID(),
         },
       })
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
@@ -555,7 +564,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       updatedAt: '2026-12-22T01:00:00.000Z',
     } as never);
 
-    await archiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: created.id });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: ownerCaller,
+      workspaceId: created.id,
+    });
     const archived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: created.id,
@@ -801,7 +814,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     });
 
     await expect(
-      archiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId })
+      archiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
+        caller: ownerCaller,
+        workspaceId: generalId,
+      })
     ).rejects.toThrow();
     const whileRunning = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -813,7 +830,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // Cancel blocked drain via W9, end the Turn, then archive succeeds through W4 -> W5 -> Archived.
     const reopen = () =>
-      unarchiveWorkspaceOffMain(dataRoot, { caller: ownerCaller, workspaceId: generalId });
+      unarchiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
+        caller: ownerCaller,
+        workspaceId: generalId,
+      });
     await expect(reopen()).rejects.toThrow();
     const blocked = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -833,6 +854,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       expect.objectContaining({ status: 'failed', error: expect.stringContaining('unknown') })
     );
     const archived = await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
       caller: ownerCaller,
       workspaceId: generalId,
     });
@@ -1035,7 +1057,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       name: 'VaultSealTarget',
       requestId: randomUUID(),
     });
-    await archiveWorkspaceOffMain(dataRoot, { caller: adminCaller, workspaceId: sealTarget.id });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: adminCaller,
+      workspaceId: sealTarget.id,
+    });
     const sealReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: sealTarget.id,
@@ -1215,12 +1241,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // A3: Archiving or unarchiving a Restoring Workspace refuses 409 and never reports success without transition.
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
         caller: adminCaller,
         workspaceId: generalRes.value.workspaceId,
       })
     ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict', status: 409 });
     await expect(
       unarchiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
         caller: adminCaller,
         workspaceId: generalRes.value.workspaceId,
       })
@@ -1392,7 +1420,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
             workspaceId: boundC.value.workspaceId,
             edgeId: 'W4',
             expectedRegistryRevision: boundC.value.registryRevision,
-            originalKey: 'illegal-personal-archive',
+            requestId: randomUUID(),
           },
         })
       )
@@ -1405,6 +1433,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       requestId: randomUUID(),
     });
     await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
       caller: adminCaller,
       workspaceId: delMarkedWs.id,
       deleteAfter: true,
@@ -1417,7 +1446,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const delMarkedRev =
       delMarkedReg.kind === 'registry' ? delMarkedReg.record!.registryRevision : 0;
     await expect(
-      unarchiveWorkspaceOffMain(dataRoot, { caller: adminCaller, workspaceId: delMarkedWs.id })
+      unarchiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
+        caller: adminCaller,
+        workspaceId: delMarkedWs.id,
+      })
     ).rejects.toThrow();
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
@@ -1432,6 +1465,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     ).rejects.toThrow(LifecycleGateError);
 
     // W5 guard: forged unfinishedWork: 0 cannot commit W5 while a real Turn is running.
+    const forgedArchiveId = randomUUID();
     const forgedWs = await createWorkspaceOffMain(dataRoot, {
       caller: adminCaller,
       name: 'ForgedDrainTarget',
@@ -1479,20 +1513,20 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           workspaceId: forgedWs.id,
           edgeId: 'W4',
           expectedRegistryRevision: forgedRev1,
-          originalKey: `forged-w4:${forgedWs.id}`,
+          requestId: forgedArchiveId,
         },
       })
     );
     await expect(
       client.withWorkspaceFreeze(forgedWs.id, () =>
-        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        client.write(core, workspaceStorageOperations.ops.lifecycleArchiveFinish, {
           caller: adminCaller,
           commit: {
             dataRoot,
             workspaceId: forgedWs.id,
             edgeId: 'W5',
             expectedRegistryRevision: forgedW4.value.registryRevision,
-            originalKey: `forged-w5:${forgedWs.id}`,
+            requestId: forgedArchiveId,
             evidence: {
               kind: 'drained',
               workspaceId: forgedWs.id,

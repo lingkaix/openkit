@@ -18,7 +18,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     },
     recover: async () => {
       await recoverRestoringWorkspaces(dataRoot, { publishWorkspaceConfiguration });
-      await recoverWorkspaceLifecyclesOffMain(dataRoot);
+      await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown);
     },
     routes: (app) => {
       registerWorkspaceRoutes(app, { admission, dataRoot });

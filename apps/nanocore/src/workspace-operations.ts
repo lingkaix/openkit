@@ -12,7 +12,7 @@ import {
   WorkspaceOwnershipMutationResponseSchema,
   WorkspaceReadResponseSchema,
 } from '@openkit/app-api-schemas';
-import { deriveEntityId, WorkspaceRecordSchema } from '@openkit/protocol';
+import { deriveEntityId, RequestIdSchema, WorkspaceRecordSchema } from '@openkit/protocol';
 import {
   AcceptWorkspaceInvitationRequestSchema,
   AuthorizedWorkspaceSummarySchema,
@@ -303,6 +303,13 @@ export function createWorkspaceOperations(
 
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
+
+  const lifecycleRequestId = (context: AdmittedOperationContext) => {
+    const result = RequestIdSchema.safeParse(context.publicRequestId);
+    if (!result.success)
+      throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+    return result.data;
+  };
 
   const requireShareableWorkspace = async (workspaceId: string): Promise<void> => {
     const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -1356,6 +1363,7 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           deleteAfter: value.deleteAfter,
+          requestId: lifecycleRequestId(context),
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -1368,6 +1376,7 @@ export function createWorkspaceOperations(
         await context.recheckAdmission?.();
         return await unarchiveWorkspaceOffMain(dataRoot, {
           caller: userCaller(actor, context),
+          requestId: lifecycleRequestId(context),
           workspaceId: value.workspaceId,
         });
       } catch (error) {
@@ -1384,7 +1393,7 @@ export function createWorkspaceOperations(
           workspaceId: value.workspaceId,
           expectedRegistryRevision: value.expectedRegistryRevision,
           confirmation: value.confirmation,
-          requestId: value.requestId,
+          requestId: lifecycleRequestId(context),
         });
         return WorkspaceDeletionResponseSchema.parse({ deletion });
       } catch (error) {

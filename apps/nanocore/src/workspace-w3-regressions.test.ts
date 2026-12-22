@@ -224,7 +224,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(beforeArchive.items.map((row) => row.data.note).sort()).toEqual(['after', 'before']);
 
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
 
     // A1: inject failure on Core workspace.backup-restore audit insert so W1 aborts.
     const coreDb = openCoreDb(dataRoot);
@@ -272,7 +276,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       existsSync(workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 2))
     ).toBe(false);
 
-    await unarchiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await unarchiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
     const afterFailedRestore = await kernel['kernel.records.list'](
       { workspaceId, appId: app.appId, collection: 'contacts', schemaRevision: 1 },
       ctx
@@ -283,7 +291,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ]);
 
     // Control: clean restore now selects gen 2 and returns only 'before'.
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
@@ -319,7 +331,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
     const repeatAfterRearchive = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
       workspaceId,
@@ -460,7 +476,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await endTurn(history, turnId, { outcome: 'completed', completedAt: new Date().toISOString() });
 
     // Archive and restore backup.
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
@@ -542,7 +562,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       backupId,
       purpose: 'backup',
     });
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: heldWorkspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: heldWorkspaceId,
+    });
     insertLegalHold(dataRoot, heldWorkspaceId, 1);
 
     const heldReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -614,7 +638,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const cleanRoot = join(dataRoot, 'workspaces', cleanWorkspaceId);
     mkdirSync(join(cleanRoot, 'catalog'), { recursive: true });
     writeFileSync(join(cleanRoot, 'catalog', 'catalog.json'), '{"revision":3}\n');
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: cleanWorkspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId: cleanWorkspaceId,
+    });
 
     const cleanReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -736,7 +764,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     writeFileSync(join(wsRoot, 'light-apps', app.appId, 'data.sqlite-wal'), 'sidecar-junk');
 
-    await archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId });
+    await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: admin,
+      workspaceId,
+    });
     const regBeforeDelete = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId,
@@ -811,9 +843,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       hostSeed.close();
     }
 
+    const hostedRequestId = randomUUID();
     // Active claimed participant blocks archive -> Workspace stays Archiving.
     await expect(
-      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+      archiveWorkspaceOffMain(dataRoot, {
+        requestId: hostedRequestId,
+        caller: admin,
+        workspaceId: hostedWs.id,
+      })
     ).rejects.toThrow();
     const regArchiving = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -826,26 +863,30 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       regArchiving.kind === 'registry' ? regArchiving.record!.registryRevision : 0;
 
     // Move the recorded NanoHost DB offline (even before boot quarantine) -> BOTH archiveWorkspaceOffMain
-    // and direct lifecycleArchiveCommit(W5) MUST refuse recovery_required and never count as 0 participants.
+    // and direct lifecycleArchiveFinish(W5) MUST refuse recovery_required and never count as 0 participants.
     await shutdownAllCoreStorageClients();
     const offlinePath = `${hostDbPath}.offline`;
     renameSync(hostDbPath, offlinePath);
 
     await expect(
-      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+      archiveWorkspaceOffMain(dataRoot, {
+        requestId: hostedRequestId,
+        caller: admin,
+        workspaceId: hostedWs.id,
+      })
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
     const client = getCoreStorageClient(dataRoot);
     await expect(
       client.withWorkspaceFreeze(hostedWs.id, () =>
-        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+        client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveFinish, {
           caller: admin,
           commit: {
             dataRoot,
             workspaceId: hostedWs.id,
             edgeId: 'W5',
             expectedRegistryRevision: archivingRev,
-            originalKey: `a5-forged-w5:${hostedWs.id}`,
+            requestId: hostedRequestId,
             evidence: {
               kind: 'drained',
               workspaceId: hostedWs.id,
@@ -917,7 +958,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         { scope: 'nanohost', ownerModule: 'Execution', allowedObjects: ['SandboxParticipant'] }
       );
       await expect(
-        archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs.id })
+        archiveWorkspaceOffMain(dataRoot, {
+          requestId: hostedRequestId,
+          caller: admin,
+          workspaceId: hostedWs.id,
+        })
       ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
       store.write(
         (tx) =>
@@ -943,6 +988,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       hostClear.close();
     }
     const archivedAfterRecovery = await archiveWorkspaceOffMain(dataRoot, {
+      requestId: hostedRequestId,
       caller: admin,
       workspaceId: hostedWs.id,
     });
@@ -958,7 +1004,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     renameSync(hostDbPath, offlinePath);
     await prepareDatabases(dataRoot, { freshInitialization: false });
     await expect(
-      archiveWorkspaceOffMain(dataRoot, { caller: admin, workspaceId: hostedWs2.id })
+      archiveWorkspaceOffMain(dataRoot, {
+        requestId: randomUUID(),
+        caller: admin,
+        workspaceId: hostedWs2.id,
+      })
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 });
