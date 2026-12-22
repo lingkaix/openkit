@@ -136,21 +136,22 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
+        let decidingAuthority = actorAuthority;
         if (input.decision === 'granted' && lineage.state === 'pending') {
           const current = await getGate(dataRoot, target, input.approvalRequestId, caller);
           if (current) {
-            await checkCommandIntent(current, actor);
             // Only a person who may decide learns why it cannot be granted. The write refuses others.
             if (
               current.responsibleUserId === actor.userId ||
               actorAuthority.isDeploymentAdministrator
             )
               await requireExactEffect(dataRoot, current);
+            // Last, because the write goes out in the same step: a change that completes after these
+            // reads, and all work that starts after such a change, comes after this decision.
+            await Promise.all([checkCommandIntent(current, actor), context.recheckAdmission?.()]);
+            decidingAuthority = await authority();
           }
         }
-        // Those checks took time. The write is sent before any later loss of authority can take effect,
-        // so work that starts after such a loss also starts after this decision.
-        const decidingAuthority = await authority();
         const { record, replayed } = await respondGate(dataRoot, target, {
           channelProof: context.channelProof,
           approvalRequestId: input.approvalRequestId,
