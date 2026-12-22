@@ -2,14 +2,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { Worker } from 'node:worker_threads';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAppSearchOperation } from '../app-search.js';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { fileWorkerExists, shutdownFileWorker } from '../storage/file-worker-client.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { knowledgeProposalId } from './knowledge-records.js';
 import { searchWorkspaceKnowledge } from './knowledge-search.js';
@@ -1210,5 +1212,497 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
     expect(p99).toBeLessThanOrEqual(20);
     expect(p999).toBeLessThanOrEqual(50);
+  });
+
+  it('R2-A1: keeps Workspace admission until an aborted cold file-worker mutation finishes and isolates replacement worker tasks', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+
+    // Initialize Notebook, then close direct SQLite handle and stop the idle file worker so the write cold-starts.
+    await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    fixture.workspace.close();
+    await shutdownFileWorker();
+
+    const controller = new AbortController();
+    const originalPost = Worker.prototype.postMessage;
+    let sawWriteAtomic = false;
+    const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      value: unknown,
+      ...rest: unknown[]
+    ) {
+      (originalPost as (...args: unknown[]) => unknown).apply(this, [value, ...rest]);
+      if (
+        !sawWriteAtomic &&
+        value &&
+        typeof value === 'object' &&
+        (value as { kind?: unknown }).kind === 'write-atomic'
+      ) {
+        sawWriteAtomic = true;
+        controller.abort();
+      }
+    });
+
+    try {
+      await expect(
+        ops['knowledge.source.register'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            kind: 'document',
+            title: 'Cold worker abort probe',
+            content: 'Raw bytes that must settle before freeze enters',
+          },
+          { ...ctx, signal: controller.signal }
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sawWriteAtomic).toBe(true);
+
+    // Immediately take a real Workspace freeze: no raw original may appear during the freeze callback.
+    const rawSourcesDir = join(
+      fixture.dataRoot,
+      'workspaces',
+      fixture.workspaceId,
+      'knowledge',
+      'raw',
+      'sources'
+    );
+    const countOriginals = () =>
+      existsSync(rawSourcesDir) ? readdirSync(rawSourcesDir).length : 0;
+    const client = getCoreStorageClient(fixture.dataRoot);
+    await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
+      const atStart = countOriginals();
+      await new Promise((res) => setTimeout(res, 250));
+      const atEnd = countOriginals();
+      expect(atEnd).toBe(atStart);
+    });
+
+    // Replacement worker isolation: shutting down worker #1 while launching a task on worker #2 never fails worker #2.
+    await fileWorkerExists(fixture.dataRoot);
+    const shutdownPromise = shutdownFileWorker();
+    const replacementExists = await fileWorkerExists(fixture.dataRoot);
+    await shutdownPromise;
+    expect(replacementExists).toBe(true);
+  });
+
+  it('R2-A2: allows distinct Notebook operations and distinct actors to reuse the same requestId without colliding', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ownerCtx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
+
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const docCreated = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: nb0.notebookRevision,
+        path: 'doc.md',
+        summary: 'Create doc',
+        content: makePage('Doc', 'v1', fixture.workspaceId),
+      },
+      ownerCtx
+    );
+
+    const sharedRequestId = randomUUID();
+    const updateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: sharedRequestId,
+      baseRevision: docCreated.notebookRevision,
+      changes: [{ path: 'doc.md', content: makePage('Doc', 'v2', fixture.workspaceId) }],
+      summary: 'Update doc with shared requestId',
+    };
+    const updated = await ops['knowledge.notebook.update'](updateInput, ownerCtx);
+    expect(await ops['knowledge.notebook.update'](updateInput, ownerCtx)).toEqual(updated);
+
+    // Distinct command (notebook.create) by the SAME actor with the SAME requestId MUST succeed.
+    const createInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: sharedRequestId,
+      baseRevision: updated.notebookRevision,
+      path: 'other.md',
+      summary: 'Create other page with shared requestId',
+      content: makePage('Other', 'other v1', fixture.workspaceId),
+    };
+    const createdOther = await ops['knowledge.notebook.create'](createInput, ownerCtx);
+    expect(createdOther.outcome).toBe('published');
+    expect(createdOther.changedPageIds).toEqual(['other']);
+
+    // Same command (notebook.update) by a DIFFERENT actor with the SAME requestId MUST succeed.
+    const memberUpdate = await ops['knowledge.notebook.update'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: sharedRequestId,
+        baseRevision: createdOther.notebookRevision,
+        changes: [
+          { path: 'other.md', content: makePage('Other', 'other v2', fixture.workspaceId) },
+        ],
+        summary: 'Member update with shared requestId',
+      },
+      memberCtx
+    );
+    expect(memberUpdate.outcome).toBe('published');
+
+    // Both owner replays still return their own exact committed revisions.
+    expect(await ops['knowledge.notebook.update'](updateInput, ownerCtx)).toEqual(updated);
+    expect(await ops['knowledge.notebook.create'](createInput, ownerCtx)).toEqual(createdOther);
+  });
+
+  it('R2-A3: answers expired receipts from verified Audit evidence (same input -> original result, changed input -> 409 idempotency_key_conflict) while keeping missing-receipt and incomplete-Audit refusals', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+
+    const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const c1 = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: nb0.notebookRevision,
+        path: 'doc.md',
+        summary: 'Create doc',
+        content: makePage('Doc', 'v1', fixture.workspaceId),
+      },
+      ctx
+    );
+
+    const reqUpdate = randomUUID();
+    const updateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: reqUpdate,
+      baseRevision: c1.notebookRevision,
+      changes: [{ path: 'doc.md', content: makePage('Doc', 'v2', fixture.workspaceId) }],
+      summary: 'Update doc to v2',
+    };
+    const u1 = await ops['knowledge.notebook.update'](updateInput, ctx);
+
+    // Advance head so u1's baseRevision is stale.
+    const u2 = await ops['knowledge.notebook.update'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: u1.notebookRevision,
+        changes: [{ path: 'doc.md', content: makePage('Doc', 'v3', fixture.workspaceId) }],
+        summary: 'Update doc to v3',
+      },
+      ctx
+    );
+    expect(u2.outcome).toBe('published');
+
+    // Age ONLY the receipt row to a valid 7-day window ending 2020-01-01, keeping both Audits and Git intact.
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(reqUpdate);
+
+    // Exact repeat after expiry returns the original published result.
+    expect(await ops['knowledge.notebook.update'](updateInput, ctx)).toEqual(u1);
+
+    // Changed page content under the same key after expiry returns 409 idempotency_key_conflict without mutating head.
+    await expect(
+      ops['knowledge.notebook.update'](
+        {
+          ...updateInput,
+          changes: [{ path: 'doc.md', content: makePage('Doc', 'changed!', fixture.workspaceId) }],
+        },
+        ctx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    const headAfterConflict = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    expect(headAfterConflict.notebookRevision).toBe(u2.notebookRevision);
+
+    // Deleting one of the two Audits while receipt is expired STILL fails closed with recovery_required.
+    fixture.workspace
+      .prepare(
+        `DELETE FROM audit_events
+         WHERE workspace_id = ? AND request_id = ? AND action = 'knowledge.notebook.update'`
+      )
+      .run(fixture.workspaceId, reqUpdate);
+    await expect(ops['knowledge.notebook.update'](updateInput, ctx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
+    // Source register with aged receipt: exact repeat returns original source; changed content returns 409 conflict.
+    const reqSource = randomUUID();
+    const sourceInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: reqSource,
+      kind: 'document' as const,
+      title: 'Aged source',
+      content: 'Original source text',
+    };
+    const src = await ops['knowledge.source.register'](sourceInput, ctx);
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(reqSource);
+    expect(await ops['knowledge.source.register'](sourceInput, ctx)).toEqual(src);
+    await expect(
+      ops['knowledge.source.register']({ ...sourceInput, content: 'Different source text' }, ctx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+  });
+
+  it('R2-A4: refuses replay with recovery_required when completion Audit notebookAdmission disagrees with admission Audit', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+
+    const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const c1 = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: nb0.notebookRevision,
+        path: 'doc.md',
+        summary: 'Create doc',
+        content: makePage('Doc', 'v1', fixture.workspaceId),
+      },
+      ctx
+    );
+
+    const reqId = randomUUID();
+    const updateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: reqId,
+      baseRevision: c1.notebookRevision,
+      changes: [{ path: 'doc.md', content: makePage('Doc', 'v2', fixture.workspaceId) }],
+      summary: 'Update doc',
+    };
+    const committed = await ops['knowledge.notebook.update'](updateInput, ctx);
+    expect(await ops['knowledge.notebook.update'](updateInput, ctx)).toEqual(committed);
+
+    // Tamper ONLY with inputDigest inside notebook_admission_json on the completion Audit row.
+    const row = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, notebook_admission_json FROM audit_events
+         WHERE workspace_id = ? AND request_id = ? AND action = 'knowledge.notebook.update'`
+      )
+      .get(fixture.workspaceId, reqId) as {
+      audit_event_id: string;
+      notebook_admission_json: string;
+    };
+    const parsed = JSON.parse(row.notebook_admission_json) as Record<string, unknown>;
+    parsed.inputDigest = `sha256:${'f'.repeat(64)}`;
+    fixture.workspace
+      .prepare('UPDATE audit_events SET notebook_admission_json = ? WHERE audit_event_id = ?')
+      .run(JSON.stringify(parsed), row.audit_event_id);
+
+    await expect(ops['knowledge.notebook.update'](updateInput, ctx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
+    // Same check on accepted proposal.decide completion Audit row.
+    const docList = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const docPage = docList.pages.find((p) => p.id === 'doc')!;
+    const docUri = formatReferenceUri(
+      {
+        scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
+        objectId: 'doc',
+      },
+      docPage.contentDigest
+    );
+    const propBytes = makePage('Agreed', 'Body', fixture.workspaceId, 'accepted').replace(
+      'source_refs: []',
+      `source_refs: ${JSON.stringify([docUri])}`
+    );
+    const draft = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: committed.notebookRevision,
+        knowledgePageId: 'agreed',
+        canonicalPageBytes: propBytes,
+        contentDigest: digestOf(propBytes),
+        sourceReferences: [docUri],
+        rationale: 'Verify proposal decide completion evidence.',
+        confidence: 0.9,
+      },
+      ctx
+    );
+    const preview = await ops['knowledge.proposal.read'](
+      { workspaceId: fixture.workspaceId, proposalId: draft.proposal.id, offset: 0 },
+      ctx
+    );
+    const decideReq = randomUUID();
+    const decideInput = {
+      workspaceId: fixture.workspaceId,
+      proposalId: draft.proposal.id,
+      requestId: decideReq,
+      decision: 'accepted' as const,
+      proposalDigest: preview.proposalDigest,
+      baseRevision: preview.baseRevision,
+      candidateRevision: preview.candidateRevision,
+    };
+    const decided = await ops['knowledge.proposal.decide'](decideInput, ctx);
+    expect(await ops['knowledge.proposal.decide'](decideInput, ctx)).toEqual(decided);
+
+    const decideRow = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, notebook_admission_json FROM audit_events
+         WHERE workspace_id = ? AND request_id = ? AND action = 'knowledge.proposal.decide'`
+      )
+      .get(fixture.workspaceId, decideReq) as {
+      audit_event_id: string;
+      notebook_admission_json: string;
+    };
+    const decideParsed = JSON.parse(decideRow.notebook_admission_json) as Record<string, unknown>;
+    decideParsed.inputDigest = `sha256:${'e'.repeat(64)}`;
+    fixture.workspace
+      .prepare('UPDATE audit_events SET notebook_admission_json = ? WHERE audit_event_id = ?')
+      .run(JSON.stringify(decideParsed), decideRow.audit_event_id);
+
+    await expect(ops['knowledge.proposal.decide'](decideInput, ctx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+  });
+
+  it('R2-B1: fails closed on an unparseable Knowledge page during search and isolates damaged Workspaces at app.search boundary', async () => {
+    const ownerId = allocateEntityId('usr');
+    const damaged = createStorageFixture([ownerId]);
+    fixtures.push(damaged);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: damaged.dataRoot });
+    const ctx = makeContext(damaged.workspaceId, ownerId);
+
+    const nb0 = await ops['knowledge.notebook.list']({ workspaceId: damaged.workspaceId }, ctx);
+    // Inject a malformed Markdown page directly into Git and advance head to simulate damaged page storage.
+    const repoPath = join(
+      damaged.dataRoot,
+      'workspaces',
+      damaged.workspaceId,
+      'knowledge',
+      'notebook.git'
+    );
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: nb0.notebookRevision,
+    });
+    const brokenRev = await notebook.prepareAsync({
+      baseRevision: nb0.notebookRevision,
+      changes: {
+        'broken.md': '---\ntitle: [unterminated\n---\nSecret unparseable needle-broken-page text\n',
+      },
+      metadata: {
+        summary: 'Damaged page fixture',
+        changeRequest: { requestId: randomUUID(), inputDigest: digestOf('broken') },
+        producer: ctx.actorRef,
+        authority: { kind: 'direct', instructionReference: 'test:broken' },
+        sourceReferences: [],
+        externallyInfluenced: false,
+      },
+    });
+    await notebook.syncPublishedRefAsync(brokenRev);
+    const headRow = damaged.workspace
+      .prepare('SELECT record_json FROM knowledge_notebook_heads WHERE workspace_id = ?')
+      .get(damaged.workspaceId) as { record_json: string };
+    const nextRecord = JSON.parse(headRow.record_json) as Record<string, unknown>;
+    nextRecord.notebookCommit = brokenRev;
+    damaged.workspace
+      .prepare('UPDATE knowledge_notebook_heads SET record_json = ? WHERE workspace_id = ?')
+      .run(JSON.stringify(nextRecord), damaged.workspaceId);
+
+    // Direct Knowledge search MUST fail closed with recovery_required instead of returning unfiltered raw content.
+    const search = searchWorkspaceKnowledge(damaged.dataRoot);
+    const authoritySnapshot = {
+      snapshots: [
+        {
+          dataRoot: damaged.dataRoot,
+          workspaceId: damaged.workspaceId,
+          generation: 1,
+          members: [
+            {
+              workspace_id: damaged.workspaceId,
+              user_id: ownerId,
+              status: 'active' as const,
+              invitation_id: null,
+              joined_at: '2026-12-22T00:00:00.000Z',
+              removed_at: null,
+              revision: 1,
+              created_at: '2026-12-22T00:00:00.000Z',
+              updated_at: '2026-12-22T00:00:00.000Z',
+            },
+          ],
+          invitations: [],
+        },
+      ],
+      authority: {
+        dataRoot: damaged.dataRoot,
+        mode: 'workspace' as const,
+        targetWorkspaceId: damaged.workspaceId,
+        workspaces: {
+          [damaged.workspaceId]: {
+            workspaceId: damaged.workspaceId,
+            ownerUserId: ownerId,
+            status: 'active' as const,
+            lifecycleState: 'active' as const,
+            generation: 1,
+            deleteAfter: 0 as const,
+            revision: 1,
+          },
+        },
+        workspacesComplete: true,
+        actor: {
+          kind: 'session' as const,
+          userId: ownerId,
+          sessionId: ctx.actor.kind === 'session' ? ctx.actor.sessionId : '',
+        },
+        presentedSession: {
+          userId: ownerId,
+          expiresAt: Date.now() + 60_000,
+        },
+        users: {
+          [ownerId]: { active: true, kind: 'human' },
+        },
+        tokensById: {},
+      },
+    };
+
+    await expect(
+      runWithWorkspaceMembershipContext(
+        damaged.dataRoot,
+        damaged.workspaceId,
+        async () => authoritySnapshot,
+        () =>
+          search({ workspaceId: damaged.workspaceId, query: 'needle-broken-page', context: ctx })
+      )
+    ).rejects.toMatchObject({ status: 503, code: 'recovery_required' });
+
+    // Through app.search, the damaged Workspace fails at the Workspace boundary and yields zero leaked results.
+    const appSearch = createAppSearchOperation([search]);
+    const searchCtx: AdmittedOperationContext = {
+      ...ctx,
+      scope: { kind: 'authorized-workspace-set', workspaceIds: [damaged.workspaceId] },
+    };
+    const result = await runWithWorkspaceMembershipContext(
+      damaged.dataRoot,
+      damaged.workspaceId,
+      async () => authoritySnapshot,
+      () => appSearch['app.search']({ query: 'needle-broken-page' }, searchCtx)
+    );
+    expect(result.items).toEqual([]);
   });
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -23,16 +24,59 @@ export class FileWorkerError extends Error {
   }
 }
 
+type FileWorkerCallRequest =
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-atomic' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-content-verified' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-verified' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-text' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'exists' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'sync-tree' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>;
+
+const MUTATING_REQUEST_KINDS = new Set<FileWorkerRequest['kind']>([
+  'write-atomic',
+  'write-content-verified',
+  'sync-tree',
+  'ensure-workspace-kb-config',
+]);
+
+type WorkerOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: unknown };
+
 interface PendingTask {
-  readonly resolve: (value: unknown) => void;
-  readonly reject: (reason: unknown) => void;
-  readonly cleanup: () => void;
+  readonly settle: (outcome: WorkerOutcome) => void;
+}
+
+interface WorkerSlot {
+  readonly worker: Worker;
+  readonly pending: Map<number, PendingTask>;
+}
+
+const postedFileWorkScope = new AsyncLocalStorage<Set<Promise<void>>>();
+
+/**
+ * Tracks every file-worker task actually posted within `fn` and awaits the worker's real
+ * completion (or worker exit) for all of them before returning or rethrowing.
+ */
+export async function withTrackedFileWork<T>(fn: () => Promise<T>): Promise<T> {
+  const posted = new Set<Promise<void>>();
+  return postedFileWorkScope.run(posted, async () => {
+    try {
+      return await fn();
+    } finally {
+      while (posted.size > 0) {
+        const snapshot = [...posted];
+        await Promise.allSettled(snapshot);
+      }
+    }
+  });
 }
 
 class SharedFileWorkerClient {
-  private worker: Worker | null = null;
+  private slot: WorkerSlot | null = null;
   private nextId = 1;
-  private readonly pending = new Map<number, PendingTask>();
 
   private spawn(): Worker {
     if (import.meta.url.endsWith('.ts')) {
@@ -57,106 +101,132 @@ class SharedFileWorkerClient {
     return new Worker(new URL('./file-worker-entry.bundle.mjs', import.meta.url));
   }
 
-  private ensureWorker(): Worker {
-    if (this.worker) return this.worker;
+  private ensureWorker(): WorkerSlot {
+    if (this.slot) return this.slot;
     const worker = this.spawn();
+    const pending = new Map<number, PendingTask>();
+    const slot: WorkerSlot = { worker, pending };
     worker.unref();
     worker.on('message', (reply: FileWorkerReply) => {
-      const entry = this.pending.get(reply.id);
+      const entry = pending.get(reply.id);
       if (!entry) return;
-      this.pending.delete(reply.id);
-      entry.cleanup();
-      if (this.pending.size === 0 && this.worker === worker) {
+      pending.delete(reply.id);
+      if (pending.size === 0 && this.slot === slot) {
         worker.unref();
       }
       if (reply.ok) {
-        entry.resolve(reply.value);
+        entry.settle({ ok: true, value: reply.value });
       } else {
-        entry.reject(new FileWorkerError(reply.code, reply.message));
+        entry.settle({ ok: false, error: new FileWorkerError(reply.code, reply.message) });
       }
     });
-    const failAll = (cause?: unknown) => {
-      if (this.worker === worker) {
-        this.worker = null;
+    const failOwnPending = (cause?: unknown) => {
+      if (this.slot === slot) {
+        this.slot = null;
       }
-      const entries = [...this.pending.values()];
-      this.pending.clear();
+      const entries = [...pending.values()];
+      pending.clear();
       for (const entry of entries) {
-        entry.cleanup();
-        entry.reject(
-          new FileWorkerError('io_error', 'File worker exited unexpectedly.', { cause })
-        );
+        entry.settle({
+          ok: false,
+          error: new FileWorkerError('io_error', 'File worker exited unexpectedly.', { cause }),
+        });
       }
     };
-    worker.on('error', (error) => failAll(error));
+    worker.on('error', (error) => failOwnPending(error));
     worker.on('exit', (code) => {
-      if (code !== 0 || this.pending.size > 0) failAll();
-      else if (this.worker === worker) this.worker = null;
+      if (code !== 0 || pending.size > 0) failOwnPending();
+      else if (this.slot === slot) this.slot = null;
     });
-    this.worker = worker;
-    return worker;
+    this.slot = slot;
+    return slot;
   }
 
-  async call<T>(
-    request:
-      | Omit<Extract<FileWorkerRequest, { kind: 'write-atomic' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'write-content-verified' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'read-verified' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'read-text' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'exists' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'sync-tree' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
-      | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>,
-    signal?: AbortSignal
-  ): Promise<T> {
+  async call<T>(request: FileWorkerCallRequest, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) {
       throw new FileWorkerError('io_error', 'File operation aborted.');
     }
-    const worker = this.ensureWorker();
+    const slot = this.ensureWorker();
     const id = this.nextId++;
-    return new Promise<T>((resolvePromise, rejectPromise) => {
-      const onAbort = () => {
-        const entry = this.pending.get(id);
-        if (!entry) return;
-        this.pending.delete(id);
-        entry.cleanup();
-        if (this.pending.size === 0 && this.worker === worker) {
-          worker.unref();
-        }
-        rejectPromise(new FileWorkerError('io_error', 'File operation aborted.'));
-      };
-      const cleanup = () => {
-        signal?.removeEventListener('abort', onAbort);
-      };
-      this.pending.set(id, {
-        resolve: resolvePromise as (value: unknown) => void,
-        reject: rejectPromise,
-        cleanup,
+    const mutating = MUTATING_REQUEST_KINDS.has(request.kind);
+    const activeScope = postedFileWorkScope.getStore();
+
+    let settleWorker!: PendingTask['settle'];
+    const workerOutcome = new Promise<WorkerOutcome>((resolve) => {
+      settleWorker = resolve;
+    });
+
+    slot.pending.set(id, { settle: settleWorker });
+    slot.worker.ref();
+
+    try {
+      slot.worker.postMessage({ ...request, id } as FileWorkerRequest);
+    } catch (error) {
+      slot.pending.delete(id);
+      if (slot.pending.size === 0 && this.slot === slot) {
+        slot.worker.unref();
+      }
+      throw new FileWorkerError('io_error', 'Failed to post file worker task.', { cause: error });
+    }
+
+    if (activeScope) {
+      const done = workerOutcome.then(() => undefined);
+      activeScope.add(done);
+      void done.finally(() => {
+        activeScope.delete(done);
       });
-      worker.ref();
-      if (signal) {
+    }
+
+    if (mutating) {
+      let abortedAfterPost = Boolean(signal?.aborted);
+      const onAbort = () => {
+        abortedAfterPost = true;
+      };
+      if (signal && !abortedAfterPost) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
       try {
-        worker.postMessage({ ...request, id } as FileWorkerRequest);
-      } catch (error) {
-        this.pending.delete(id);
-        cleanup();
-        if (this.pending.size === 0 && this.worker === worker) {
-          worker.unref();
+        const outcome = await workerOutcome;
+        if (abortedAfterPost || signal?.aborted) {
+          throw new FileWorkerError('io_error', 'File operation aborted.');
         }
-        rejectPromise(
-          new FileWorkerError('io_error', 'Failed to post file worker task.', { cause: error })
-        );
+        if (outcome.ok) return outcome.value as T;
+        throw outcome.error;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
       }
+    }
+
+    if (!signal) {
+      const outcome = await workerOutcome;
+      if (outcome.ok) return outcome.value as T;
+      throw outcome.error;
+    }
+    if (signal.aborted) {
+      throw new FileWorkerError('io_error', 'File operation aborted.');
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new FileWorkerError('io_error', 'File operation aborted.'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void workerOutcome.then((outcome) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(new FileWorkerError('io_error', 'File operation aborted.'));
+          return;
+        }
+        if (outcome.ok) resolve(outcome.value as T);
+        else reject(outcome.error);
+      });
     });
   }
 
   async shutdown(): Promise<void> {
-    const worker = this.worker;
-    this.worker = null;
-    if (!worker) return;
-    await worker.terminate();
+    const slot = this.slot;
+    this.slot = null;
+    if (!slot) return;
+    await slot.worker.terminate();
   }
 }
 

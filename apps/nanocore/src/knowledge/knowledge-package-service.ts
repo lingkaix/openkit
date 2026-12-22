@@ -95,6 +95,7 @@ import {
   loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
+  verifyPublishedGitRevisionAsync,
   withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
@@ -844,13 +845,17 @@ export async function importKnowledgePackageOffMain(input: {
       await loadedReplay.notebook
         .syncPublishedRefAsync(replay.value.head.notebookCommit)
         .catch(() => undefined);
-      await loadedReplay.notebook
-        .assertPublishedAncestryAsync(replay.value.notebookRevision)
-        .catch((error) => {
-          throw new NotebookError('recovery_required', undefined, undefined, undefined, {
-            cause: error,
-          });
-        });
+      await verifyPublishedGitRevisionAsync(loadedReplay.notebook, replay.value.notebookRevision, {
+        requestId,
+        inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+        producer: actor,
+        authority: {
+          kind: 'direct',
+          instructionReference: `knowledge.package.import:${requestId}`,
+        },
+        baseRevision: replay.value.baseRevision,
+        sourceReferences: replay.value.sourceReferences,
+      });
       return KnowledgePackageImportResponseSchema.parse({
         workspaceId,
         knowledgeBaseId: replay.value.head.knowledgeBaseId,

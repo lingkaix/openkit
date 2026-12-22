@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
@@ -23,6 +24,7 @@ import {
   UpdateKnowledgeNotebookResponseSchema,
 } from '@openkit/app-api-schemas';
 import {
+  type ActorRef,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
   parseReferenceUri,
@@ -49,6 +51,7 @@ import {
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
   fileWorkerWriteContentVerified,
+  withTrackedFileWork,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
@@ -160,7 +163,9 @@ export async function withWorkspaceKnowledgeWrite<T>(
 ): Promise<T> {
   const leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
   try {
-    return await withWorkspaceKnowledgeGate(dataRoot, workspaceId, () => fn({ workspaceId }));
+    return await withWorkspaceKnowledgeGate(dataRoot, workspaceId, () =>
+      withTrackedFileWork(() => fn({ workspaceId }))
+    );
   } finally {
     leave();
   }
@@ -463,13 +468,18 @@ export async function readHeadOffMain(
   );
 }
 
-async function verifyPublishedGitRevisionAsync(
+/** Verifies that a published Git revision exists on published ancestry and matches expected metadata. */
+export async function verifyPublishedGitRevisionAsync(
   notebook: KnowledgeNotebook,
   revision: string,
   expected: {
     readonly requestId?: string | undefined;
+    readonly inputDigest?: string | undefined;
+    readonly producer?: ActorRef | undefined;
+    readonly authority?: NotebookCommitMetadata['authority'] | undefined;
     readonly proposalId?: string | undefined;
     readonly baseRevision?: string | null | undefined;
+    readonly sourceReferences?: readonly string[] | undefined;
   }
 ): Promise<void> {
   try {
@@ -482,6 +492,24 @@ async function verifyPublishedGitRevisionAsync(
       throw new NotebookError('recovery_required');
     }
     if (
+      expected.inputDigest !== undefined &&
+      inspected.metadata.changeRequest.inputDigest !== expected.inputDigest
+    ) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
+      expected.producer !== undefined &&
+      !isDeepStrictEqual(inspected.metadata.producer, expected.producer)
+    ) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
+      expected.authority !== undefined &&
+      !isDeepStrictEqual(inspected.metadata.authority, expected.authority)
+    ) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
       expected.proposalId !== undefined &&
       (inspected.metadata.authority.kind !== 'proposal' ||
         inspected.metadata.authority.proposalId !== expected.proposalId)
@@ -489,6 +517,12 @@ async function verifyPublishedGitRevisionAsync(
       throw new NotebookError('recovery_required');
     }
     if (expected.baseRevision !== undefined && inspected.parentRevision !== expected.baseRevision) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
+      expected.sourceReferences !== undefined &&
+      !isDeepStrictEqual(inspected.metadata.sourceReferences, [...expected.sourceReferences])
+    ) {
       throw new NotebookError('recovery_required');
     }
   } catch (error) {
@@ -953,7 +987,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
           .catch(() => undefined);
         await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
           requestId,
+          inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+          producer: actor,
+          authority: { kind: 'direct', instructionReference: `${operation}:${requestId}` },
           baseRevision: replay.value.baseRevision,
+          sourceReferences: replay.value.sourceReferences,
         });
         return projectCommittedNotebookPublication({
           notebook: loaded.notebook,
@@ -1219,6 +1257,14 @@ export function createKnowledgeOperationImplementations(dependencies: {
               .catch(() => undefined);
             await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.committedRevision, {
               requestId,
+              inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+              producer: actor,
+              authority: {
+                kind: 'direct',
+                instructionReference: `knowledge.source.register:${requestId}`,
+              },
+              baseRevision: replay.value.baseRevision,
+              sourceReferences: replay.value.sourceReferences,
             });
             const rawPointers = await loaded.notebook.readSourcePointersAsync(
               replay.value.committedRevision
@@ -2060,9 +2106,29 @@ export function createKnowledgeOperationImplementations(dependencies: {
             if (
               !retained ||
               retained.revision !== stored.candidateRevision ||
-              retained.parentRevision !== stored.baseRevision
+              retained.parentRevision !== stored.baseRevision ||
+              retained.metadata.changeRequest.requestId !== requestId ||
+              !isDeepStrictEqual(retained.metadata.producer, actor) ||
+              !isDeepStrictEqual(retained.metadata.authority, { kind: 'proposal', proposalId })
             ) {
               throw new NotebookError('recovery_required');
+            }
+            const storedPageId =
+              'knowledgePageId' in stored.target ? stored.target.knowledgePageId : null;
+            const storedDocDigest = `sha256:${sha256CanonicalJson({
+              workspaceId,
+              baseRevision: stored.baseRevision,
+              knowledgePageId: storedPageId,
+              contentDigest: stored.contentDigest,
+              sourceReferences: [...meta.sourceReferences],
+              rationale: meta.rationale,
+              confidence: meta.confidence,
+            })}`;
+            if (retained.metadata.changeRequest.inputDigest !== storedDocDigest) {
+              throw new NotebookError('recovery_required');
+            }
+            if (storedDocDigest !== `sha256:${sha256CanonicalJson(semanticInput)}`) {
+              throw new IdempotencyKeyConflictError();
             }
             const candidateFiles = await loaded.notebook.readContentAsync(stored.candidateRevision);
             const pagePath =
@@ -2423,6 +2489,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
                 {
                   proposalId,
                   baseRevision: storedProposal.baseRevision,
+                  producer: replay.value.admittedProducer,
+                  sourceReferences: replay.value.admittedSourceReferences,
                 }
               );
               if ('knowledgePageId' in storedProposal.target) {
@@ -2499,6 +2567,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           let targetAbsentAtDecision: boolean | null = null;
           let expectedHead: ControlKnowledgeHead | undefined;
           let nextHead: ControlKnowledgeHead | undefined;
+          let acceptedEvidence: KnowledgeNotebookAdmission | undefined;
           const audits = [];
 
           if (input.decision === 'accepted') {
@@ -2519,7 +2588,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             expectedHead = loaded.head;
             nextHead = { ...loaded.head, notebookCommit: proposal.candidateRevision };
             const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-            const evidence: KnowledgeNotebookAdmission = {
+            acceptedEvidence = {
               ownerScope,
               requestId,
               inputDigest,
@@ -2538,7 +2607,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
                 action: 'knowledge.notebook.admit',
                 outcome: 'succeeded',
                 resource: `knowledge-notebook:${proposal.candidateRevision}`,
-                notebookAdmission: evidence,
+                notebookAdmission: acceptedEvidence,
                 summary: 'Reviewed Knowledge Proposal admitted for publication.',
               })
             );
@@ -2571,6 +2640,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               action: 'knowledge.proposal.decide',
               outcome: 'succeeded',
               resource: `knowledge-proposal:${proposalId}`,
+              ...(acceptedEvidence ? { notebookAdmission: acceptedEvidence } : {}),
               summary: `Knowledge Proposal ${input.decision}.`,
             })
           );
@@ -2662,7 +2732,14 @@ export function createKnowledgeOperationImplementations(dependencies: {
               .catch(() => undefined);
             await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
               requestId,
+              inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+              producer: actor,
+              authority: {
+                kind: 'direct',
+                instructionReference: `knowledge.proposal.reverse:${requestId}`,
+              },
               baseRevision: replay.value.baseRevision,
+              sourceReferences: replay.value.sourceReferences,
             });
             const reversedFiles = await loaded.notebook.readContentAsync(
               replay.value.notebookRevision

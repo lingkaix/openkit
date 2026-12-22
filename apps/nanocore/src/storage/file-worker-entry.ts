@@ -274,20 +274,35 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         if (!pagePath.endsWith('.md')) continue;
         const id = pagePath.slice(0, -3);
         const parsed = parseOkfDocument({ path: pagePath, content });
-        if (parsed.ok && parsed.document.reserved) continue;
+        if (!parsed.ok) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            `Workspace Knowledge page "${pagePath}" cannot be parsed safely.`
+          );
+        }
+        if (parsed.document.reserved) continue;
         if (
-          parsed.ok &&
           typeof parsed.document.frontmatter.openkit_status === 'string' &&
           parsed.document.frontmatter.openkit_status !== 'active'
         ) {
           continue;
         }
+        const rawRefs = parsed.document.frontmatter.source_refs;
+        if (
+          rawRefs !== undefined &&
+          (!Array.isArray(rawRefs) || rawRefs.some((entry) => typeof entry !== 'string'))
+        ) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            `Workspace Knowledge page "${pagePath}" has invalid source_refs metadata.`
+          );
+        }
         const rawTitle =
-          parsed.ok && typeof parsed.document.frontmatter.title === 'string'
+          typeof parsed.document.frontmatter.title === 'string'
             ? parsed.document.frontmatter.title.trim()
             : '';
         const title = rawTitle || id;
-        const body = parsed.ok ? parsed.document.body : content;
+        const body = parsed.document.body;
         if (
           !title.toLowerCase().includes(needle) &&
           !id.toLowerCase().includes(needle) &&
@@ -295,10 +310,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         ) {
           continue;
         }
-        const rawRefs = parsed.ok ? parsed.document.frontmatter.source_refs : undefined;
-        const sourceRefs = Array.isArray(rawRefs)
-          ? rawRefs.filter((entry): entry is string => typeof entry === 'string')
-          : [];
+        const sourceRefs = Array.isArray(rawRefs) ? rawRefs : [];
         matches.push({ id, title, sourceRefs });
       }
       matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
