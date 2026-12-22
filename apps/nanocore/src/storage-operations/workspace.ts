@@ -46,7 +46,6 @@ import {
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { RESTORE_CATALOG_EXECUTION_HOLD_REL } from '../config/runtime-config-file-ops.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
 import { isUnfinished } from '../runtime/gate-outcomes.js';
@@ -128,7 +127,6 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
-  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   type RestoredWorkspaceInvitationSeed,
   type RestoredWorkspaceMemberSeed,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
@@ -6689,11 +6687,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['backup', 'preservation'],
           expectedManifestDigest: activate.sourceManifestDigest,
         });
-        const expectedNonDbCount = sourceSeal.manifest.inventory.filter(
-          (entry) =>
-            entry.path !== PORTABLE_WORKSPACE_DB_RELATIVE_PATH &&
-            entry.path !== RESTORE_CATALOG_EXECUTION_HOLD_REL
-        ).length;
+        const expectedNonDbCount = sourceSeal.manifest.inventory.length - 1;
         const proof = activate.placementProof;
         const liveStat = lstatSync(workspaceRoot, { bigint: true, throwIfNoEntry: false });
         const dbStat = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });

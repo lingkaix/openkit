@@ -66,13 +66,7 @@ import {
   parseOpenKitConfigWithDiagnosticsFromText,
 } from './openkit-config.js';
 import { parseProviderProfilesFromEntries } from './providers-loader.js';
-import {
-  applyRestoreCatalogExecutionHold,
-  type ConfigFileTreeSnapshot,
-  parseRestoreCatalogExecutionHold,
-  readConfigTreeSync,
-  readRestoreCatalogExecutionHoldFileSync,
-} from './runtime-config-file-ops.js';
+import { type ConfigFileTreeSnapshot, readConfigTreeSync } from './runtime-config-file-ops.js';
 import {
   type TolerantConfigKind,
   type UnknownConfigKey,
@@ -1135,18 +1129,9 @@ export function createRuntimeConfigManager(
       const expectedIdentity = projectWorkspaceMcpEntryIdentities(saved).get(entryId);
       if (!installed?.entryIdentities || !expectedIdentity) return null;
       if (!equalSemantic(expectedIdentity, installed.entryIdentities.get(entryId))) return false;
-      const hold = parseRestoreCatalogExecutionHold(
-        options.dataRoot
-          ? readRestoreCatalogExecutionHoldFileSync(
-              join(options.dataRoot, 'workspaces', workspaceId)
-            )
-          : null,
-        workspaceId
+      const expected = projectEffectiveWorkspaceMcpCatalog(saved).servers.find(
+        (entry) => entry.id === entryId
       );
-      const expected = applyRestoreCatalogExecutionHold(
-        projectEffectiveWorkspaceMcpCatalog(saved),
-        hold
-      ).servers.find((entry) => entry.id === entryId);
       const active = installed.catalog.servers.find((entry) => entry.id === entryId);
       return equalSemantic(expected, active);
     },
@@ -2154,20 +2139,16 @@ function parseWorkspaceMcpServerCatalogsFromTree(
   quarantinedWorkspaceIds?: ReadonlySet<string>
 ): LoadedWorkspaceMcpServerCatalog[] {
   const catalogs: LoadedWorkspaceMcpServerCatalog[] = [];
-  for (const { workspaceId: id, resourceCatalog, restoreExecutionHold } of entries) {
+  for (const { workspaceId: id, resourceCatalog } of entries) {
     if (quarantinedWorkspaceIds?.has(id) || !resourceCatalog) continue;
     const document = parseLoadedResourceCatalogText(resourceCatalog.content, {
       kind: 'workspace',
       workspaceId: id,
     });
-    const hold = parseRestoreCatalogExecutionHold(restoreExecutionHold, id);
     catalogs.push({
       workspaceId: id,
       path: resourceCatalog.path,
-      catalog: applyRestoreCatalogExecutionHold(
-        projectEffectiveWorkspaceMcpCatalog(document),
-        hold
-      ),
+      catalog: projectEffectiveWorkspaceMcpCatalog(document),
       entryIdentities: projectWorkspaceMcpEntryIdentities(document),
     });
   }
@@ -2350,17 +2331,10 @@ function loadWorkspaceMcpServerCatalogs(
     const catalogPath = join(workspacesRoot, id, 'catalog', 'catalog.json');
     if (!existsSync(catalogPath)) continue;
     const document = loadWorkspaceResourceCatalog(dataRoot, id);
-    const hold = parseRestoreCatalogExecutionHold(
-      readRestoreCatalogExecutionHoldFileSync(join(workspacesRoot, id)),
-      id
-    );
     catalogs.push({
       workspaceId: id,
       path: catalogPath,
-      catalog: applyRestoreCatalogExecutionHold(
-        projectEffectiveWorkspaceMcpCatalog(document),
-        hold
-      ),
+      catalog: projectEffectiveWorkspaceMcpCatalog(document),
       entryIdentities: projectWorkspaceMcpEntryIdentities(document),
     });
   }

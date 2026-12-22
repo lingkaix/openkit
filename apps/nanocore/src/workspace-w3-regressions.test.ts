@@ -41,6 +41,7 @@ import { createKernelOperations } from './generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from './knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
+import { readTeamToolSupply } from './runtime/team-tools.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
 import {
@@ -2628,14 +2629,47 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
-    // review2-n1-5f8803c28 A2: restored catalog.json bytes stay verbatim while execution stays
-    // disabled across in-memory reload, fresh createRuntimeConfigManager, loadRuntimeConfig, and reloadWorkspace.
-    expect(readFileSync(catalogPath, 'utf8')).toBe(backedUpCatalogBytes);
+    // review2-n1-2625ed8bb A1 + review2-primary-cbe08939a A1: single authority in staged
+    // catalog/catalog.json (no sibling restore-execution-hold.json); backup bundle stays verbatim
+    // while restored catalog preserves all entries/declarations with every mcp binding disabled.
+    const backupCatalogPath = join(
+      dataRoot,
+      'server',
+      'backups',
+      'workspaces',
+      ws.id,
+      bakId,
+      'catalog',
+      'catalog.json'
+    );
+    expect(readFileSync(backupCatalogPath, 'utf8')).toBe(backedUpCatalogBytes);
+    expect(
+      existsSync(join(workspaceLiveDir(dataRoot, ws.id), 'catalog', 'restore-execution-hold.json'))
+    ).toBe(false);
+    const backedUpDoc = JSON.parse(backedUpCatalogBytes) as {
+      mcp: { bindings: Array<Record<string, unknown>> };
+    };
+    const restoredDoc = JSON.parse(readFileSync(catalogPath, 'utf8')) as {
+      mcp: { bindings: Array<Record<string, unknown>> };
+    };
+    expect(restoredDoc).toEqual({
+      ...backedUpDoc,
+      mcp: {
+        ...backedUpDoc.mcp,
+        bindings: backedUpDoc.mcp.bindings.map((binding) => ({ ...binding, enabled: false })),
+      },
+    });
     expect(
       configManager
         .current()
         .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+    expect(
+      configManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
     ).toBe(false);
     const freshManager = createRuntimeConfigManager({ dataRoot });
     expect(
@@ -2670,11 +2704,21 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
     ).toBe(false);
 
-    // Re-authorizing ONLY mcp-echo through the Supply owner re-enables mcp-echo across fresh loads
-    // while leaving mcp-beta disabled until separately authorized.
+    // Worker package selection (readTeamToolSupply) MUST also refuse BOTH restored servers
+    // immediately after restore before explicit re-authorization (review2-n1-2625ed8bb A1).
+    const supplySignal = new AbortController().signal;
+    await expect(
+      readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal)
+    ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
+    await expect(
+      readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
+    ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
+
+    // Re-authorizing ONLY mcp-echo through the Supply owner re-enables mcp-echo across BOTH
+    // RuntimeConfig AND Worker package selection while leaving mcp-beta refused.
     const currentCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
     const echoBinding = currentCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
-    updateMcpBinding({
+    const reauthorizedCatalog = updateMcpBinding({
       dataRoot,
       owner: { kind: 'workspace', workspaceId: ws.id },
       entryId: 'mcp-echo',
@@ -2689,7 +2733,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         timeoutMs: echoBinding.timeoutMs,
       },
     });
-    const afterReauth = createRuntimeConfigManager({ dataRoot }).current();
+    const afterReauthManager = createRuntimeConfigManager({ dataRoot });
+    const afterReauth = afterReauthManager.current();
     expect(
       afterReauth.workspaceMcpServerCatalogs
         .find((e) => e.workspaceId === ws.id)
@@ -2700,6 +2745,27 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         .find((e) => e.workspaceId === ws.id)
         ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
     ).toBe(false);
+    const suppliedEcho = await readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal);
+    expect(suppliedEcho.map((entry) => entry.id)).toEqual(['mcp-echo']);
+    await expect(
+      readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
+    ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
+
+    // review2-n1-2625ed8bb A2: matchesWorkspaceMcpEntry uses ONLY the already-loaded in-memory
+    // snapshot with zero Main-thread filesystem I/O (must still match even when catalog/ is 0o000).
+    const catalogDir = join(workspaceLiveDir(dataRoot, ws.id), 'catalog');
+    const origCatalogDirMode = lstatSync(catalogDir).mode & 0o777;
+    chmodSync(catalogDir, 0o000);
+    try {
+      expect(
+        afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-echo', reauthorizedCatalog)
+      ).toBe(true);
+      expect(
+        afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-beta', reauthorizedCatalog)
+      ).toBe(true);
+    } finally {
+      chmodSync(catalogDir, origCatalogDirMode);
+    }
 
     // Part 2 (review2-n1-5f8803c28 A1): ONE-SHOT reload failure after W1 runs the callback ONCE,
     // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
