@@ -162,6 +162,25 @@ it('ends a waiting request and its Turn when the Thread is archived', async () =
   expect(requestRow(requestId)).toMatchObject({ state: 'ended' });
 });
 
+it('archives by the command alone, and only in the name of the person who asked', async () => {
+  // A-PRT-61
+  const { id } = await open(OWNER, 'workspace');
+  const requestId = await ask(id, await runTurn(id), true);
+  const archive = (extra: object) =>
+    changeThread(as(OWNER), 'archive', {
+      ...from(OWNER),
+      threadId: id,
+      requestId: randomUUID(),
+      ...extra,
+    });
+
+  await expect(archive(from(MEMBER))).rejects.toMatchObject({ code: 'invalid_request' });
+  await expect(archive({ status: 'active' })).rejects.toMatchObject({ code: 'invalid_request' });
+  expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
+  expect((await archive({})).status).toBe('archived');
+  expect(requestRow(requestId)).toMatchObject({ state: 'ended', actor: OWNER });
+});
+
 it('refuses to archive while a working Turn has an open request', async () => {
   // A-PRT-70
   const { id } = await open(OWNER, 'workspace');

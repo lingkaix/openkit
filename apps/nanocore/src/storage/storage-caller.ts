@@ -1,3 +1,4 @@
+import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type StorageAuthorityDecision,
@@ -42,6 +43,18 @@ export function parseStorageCaller(value: unknown): StorageCaller {
     };
   }
   throw new StorageOperationRefusalError('invalid_request', { check: 'caller', stage: 'validate' });
+}
+
+/**
+ * Requires that the actor a command records is the person on whose authority it runs, or an Agent
+ * that acts for that person. A record can then never name somebody who did not act.
+ */
+export function assertActorIsCaller(actor: ActorRef, caller: StorageCaller): void {
+  if (caller.kind === 'user' && responsibleUserIdForActor(actor) !== caller.userId)
+    throw new StorageOperationRefusalError('invalid_request', {
+      check: 'actor',
+      stage: 'validate',
+    });
 }
 
 /** Current active membership revision of one User in one Workspace, or null. */

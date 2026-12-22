@@ -161,3 +161,20 @@ it.each([
   await shutdownAllCoreStorageClients();
   expect(existsSync(path) ? readFileSync(path) : null).toEqual(before);
 });
+
+it('refuses to write to a database that was emptied while it was in use', async () => {
+  // A-STO-18, A-FLT-64
+  const { dataRoot, addPerson } = await deployment();
+  const seen = reader(addPerson());
+  await markItemsSeen(dataRoot, seen.caller, seen);
+  truncateSync(userDbPath(dataRoot, seen.caller.userId), 0);
+  const later = { ...seen, itemIds: [randomUUID()] };
+  await expect(markItemsSeen(dataRoot, seen.caller, later)).rejects.toMatchObject({
+    code: 'not-open',
+    commit: 'not-committed',
+  });
+  // The stop closes every other database and reports the one that it could not close cleanly.
+  await expect(shutdownAllCoreStorageClients()).rejects.toMatchObject({
+    name: 'ControlStoreWorkerError',
+  });
+});

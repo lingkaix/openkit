@@ -10,7 +10,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import { mayReadThreadRecord } from '../storage/storage-caller.js';
+import { assertActorIsCaller, mayReadThreadRecord } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import { endPendingGatesOfTurn } from './gate-records.js';
 import type { HistoryWriter } from './history-events.js';
@@ -68,6 +68,7 @@ function parseCommand(payload: unknown): ThreadCommandRequest {
   const { actor, authentication } = payload as Partial<ThreadCommandRequest>;
   const parsedActor = ActorRefSchema.safeParse(actor);
   if (!parsedActor.success) return refuse('invalid_request', 'actor');
+  assertActorIsCaller(parsedActor.data, caller);
   // Audit keeps only a request id of this form, and an expired receipt is proved by Audit.
   const requestId = RequestIdSchema.safeParse((payload as Partial<ThreadCommandRequest>).requestId);
   if (!requestId.success) return refuse('invalid_request', 'request-id');
@@ -203,7 +204,10 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
         : [];
     },
     validateInput: (payload: unknown): ChangeThreadInput => {
-      const { name, status } = payload as Partial<ChangeThreadInput>;
+      const { name, status: given } = payload as Partial<ChangeThreadInput>;
+      // The archive command itself says what it does; a payload cannot turn it into something else.
+      const status = command === 'thread.archive' ? 'archived' : given;
+      if (given !== undefined && given !== status) refuse('invalid_request', 'status');
       if (name != null && (typeof name !== 'string' || !name)) refuse('invalid_request', 'name');
       if (status !== undefined && status !== 'active' && status !== 'archived')
         refuse('invalid_request', 'status');

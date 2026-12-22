@@ -579,6 +579,11 @@ export function wireStorageWorker(
       ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
+      // An emptied file is a lost database. Its open connection would still accept writes, and
+      // nothing could read them after it closes.
+      if (statSync(current.canonicalPath).size === 0) {
+        throw new ControlStoreWorkerError('not-open', 'not-committed');
+      }
       return existing;
     }
 

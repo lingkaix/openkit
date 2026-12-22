@@ -89,7 +89,6 @@ export function createThreadOperations(dataRoot: string, mayReadReference?: Refe
         ...sender(context),
         threadId,
         requestId,
-        status: 'archived',
       }),
     'thread.list': async (input, context) => ({
       items: await listThreads(historyOf(input.workspaceId, context)),
