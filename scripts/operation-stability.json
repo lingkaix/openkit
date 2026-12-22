@@ -62,7 +62,7 @@
     },
     "administration.report-prepare": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "administration.sandbox-hold-read": {
       "stability": "release-coupled",

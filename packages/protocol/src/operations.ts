@@ -5177,19 +5177,6 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'worker-environment',
     },
   },
-  'administration.report-prepare': {
-    binding: 'json',
-    scope: {
-      kind: 'actor-quick-chat-workspace',
-    },
-    mutating: true,
-    policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'independent',
-      owner: 'administration',
-    },
-  },
   'administration.configuration-apply': {
     binding: 'json',
     scope: {
