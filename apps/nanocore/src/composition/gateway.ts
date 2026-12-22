@@ -16,7 +16,8 @@ import {
   readUsagePageOffMain,
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/gateway-storage.js';
-import { loadResourceCatalog } from '../catalog/resource-catalog.js';
+import { catalogTargetKey } from '../catalog/resource-catalog.js';
+import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
 import { createComposerOperationImplementations } from '../composer-transcribe-operations.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evidence-paging.js';
@@ -53,6 +54,7 @@ import {
   type WorkerMcpGateway,
 } from '../runtime/worker-mcp-gateway.js';
 import { fileWorkerObserveGatewaySupply } from '../storage/file-worker-client.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -92,7 +94,12 @@ export interface GatewayModule extends CoreModule {
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
   readonly closeMcpCredentialGrants: (grantIds: readonly string[]) => Promise<void>;
   readonly closeServerMcpSessions: (workspaceId?: string, serverId?: string) => Promise<void>;
-  readonly hasServerConnectorVersion: (entryId: string, versionDigest: string) => boolean;
+  readonly hasServerConnectorVersion: (
+    entryId: string,
+    versionDigest: string,
+    caller: StorageCaller,
+    signal?: AbortSignal
+  ) => Promise<boolean>;
 }
 
 /** Gateway: LLM routing, usage/capability ledger, Server MCP, provider subscriptions, local AI, and transcription. */
@@ -122,8 +129,17 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   const closeServerMcpSessions = async (workspaceId?: string, serverId?: string): Promise<void> => {
     await workerMcpGateway.closeServerScope?.(workspaceId, serverId);
   };
-  const hasServerConnectorVersion = (entryId: string, versionDigest: string): boolean => {
-    const catalog = loadResourceCatalog(dataRoot, { kind: 'server' }).connectors;
+  const hasServerConnectorVersion = async (
+    entryId: string,
+    versionDigest: string,
+    caller: StorageCaller,
+    signal?: AbortSignal
+  ): Promise<boolean> => {
+    const catalog = (
+      await readServerCatalogOffMain(dataRoot, caller, signal, {
+        confirmedTargetKeys: [catalogTargetKey({ targetKind: 'connector', targetId: entryId })],
+      })
+    ).connectors;
     return Boolean(
       catalog?.entries.some((entry) => entry.id === entryId && !entry.removed) &&
         catalog.versions.some(

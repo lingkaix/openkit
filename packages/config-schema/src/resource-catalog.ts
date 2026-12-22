@@ -65,7 +65,7 @@ export const CatalogTargetKeySchema = z.string().superRefine((value, context) =>
     kind === 'plugin' ||
     kind === 'connector'
   ) {
-    if (!ResourceCatalogIdSchema.safeParse(id).success || id.length > 128) {
+    if (!ResourceCatalogIdSchema.safeParse(id).success) {
       context.addIssue({
         code: 'custom',
         message: `Catalog target key for ${kind} requires a valid catalog ID.`,

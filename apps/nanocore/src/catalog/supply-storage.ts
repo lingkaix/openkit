@@ -376,7 +376,7 @@ const SupplyPluginImportInputSchema = z.strictObject({
   tree: treeSchema,
 });
 
-const LookupMcpIdSchema = z.string().min(1).max(128);
+const LookupMcpIdSchema = z.string().min(1);
 
 const SupplySharedMcpSetDisabledInputSchema = z.strictObject({
   ...SupplyBaseCommandFields,

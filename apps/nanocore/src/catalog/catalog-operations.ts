@@ -1,5 +1,5 @@
 import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { ResourceCatalogDocument } from '@openkit/config-schema';
+import { type ResourceCatalogDocument, ResourceCatalogIdSchema } from '@openkit/config-schema';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
@@ -249,16 +249,15 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     },
     'catalog.skill-version-list': async (input, context) => {
       try {
+        const confirmedTargetKeys = ResourceCatalogIdSchema.safeParse(input.skillId).success
+          ? [catalogTargetKey({ targetKind: 'skill', targetId: input.skillId })]
+          : [];
         const catalog = await readWorkspaceCatalogOffMain(
           dataRoot,
           input.workspaceId,
           context.caller,
           context.signal,
-          {
-            confirmedTargetKeys: [
-              catalogTargetKey({ targetKind: 'skill', targetId: input.skillId }),
-            ],
-          }
+          { confirmedTargetKeys }
         );
         if (!catalog.skills.entries.some((entry) => entry.id === input.skillId)) {
           throw new CatalogNotFoundError('Skill not found.');

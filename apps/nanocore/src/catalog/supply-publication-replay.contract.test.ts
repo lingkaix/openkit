@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -6,13 +6,20 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import type { Actor } from '../auth/identity.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createGatewayModule } from '../composition/gateway.js';
+import { createVaultModule } from '../composition/vault.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createCatalogOperationImplementations } from './catalog-operations.js';
 import * as resourceCatalog from './resource-catalog.js';
 import { readToolServersOffMain, supplyStorageOperations } from './supply-storage.js';
@@ -2000,5 +2007,480 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(singleReadMs).toBeLessThan(2_000);
     expect(listAllMs).toBeLessThan(2_000);
     expect(updateMs).toBeLessThan(2_000);
+  });
+
+  it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, replay, and rollback (review2-n3-725e717b4 A1)', async () => {
+    const id128 = `s${'a'.repeat(127)}`;
+    const id129 = `s${'b'.repeat(128)}`;
+    const id255 = `s${'c'.repeat(254)}`;
+    const id300 = `s${'d'.repeat(299)}`;
+    expect(id128).toHaveLength(128);
+    expect(id129).toHaveLength(129);
+    expect(id255).toHaveLength(255);
+    expect(id300).toHaveLength(300);
+
+    // 1. Retained Skills seeded without publicationAuditRefs remain readable at 128, 129, and 255 chars.
+    for (const [index, skillId] of [id128, id129, id255].entries()) {
+      const h = makeHarness(fixtures, 1);
+      const [adminA] = h.members as [string];
+      const seeded = resourceCatalog.importWorkspaceSkill({
+        createdAt: new Date().toISOString(),
+        dataRoot: h.fixture.dataRoot,
+        workspaceId: h.fixture.workspaceId,
+        expectedRevision: 0,
+        id: skillId,
+        displayName: `Retained Skill ${skillId.length}`,
+        activate: true,
+        producer: { id: adminA, kind: 'user' },
+        tree: skillTree(skillId, `retained-body-${index}`),
+      });
+      const listed = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+      );
+      expect(listed.items.map((item) => item.id)).toContain(skillId);
+
+      const versions = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-version-list'](
+          { workspaceId: h.fixture.workspaceId, skillId },
+          ctx
+        )
+      );
+      expect(versions.items).toHaveLength(1);
+      expect(versions.items[0]?.digest).toBe(seeded.version.digest);
+
+      const readVersion = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-version-read'](
+          {
+            workspaceId: h.fixture.workspaceId,
+            skillId,
+            digest: seeded.version.digest,
+          },
+          ctx
+        )
+      );
+      expect(readVersion.version.digest).toBe(seeded.version.digest);
+
+      const readContent = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-content-read'](
+          {
+            workspaceId: h.fixture.workspaceId,
+            skillId,
+            digest: seeded.version.digest,
+            path: 'SKILL.md',
+          },
+          ctx
+        )
+      );
+      expect(Buffer.from(readContent.contentBase64, 'base64').toString('utf8')).toContain(
+        `retained-body-${index}`
+      );
+    }
+
+    // 2. A retained >255-char purged catalog entry also remains readable without truncation,
+    // and an invalid non-catalog lookup string returns 404 rather than 500.
+    const hLegacy = makeHarness(fixtures, 1);
+    const [legacyAdmin] = hLegacy.members as [string];
+    const legacySeed = resourceCatalog.importWorkspaceSkill({
+      createdAt: new Date().toISOString(),
+      dataRoot: hLegacy.fixture.dataRoot,
+      workspaceId: hLegacy.fixture.workspaceId,
+      expectedRevision: 0,
+      id: id129,
+      displayName: 'Base Retained 129',
+      activate: true,
+      producer: { id: legacyAdmin, kind: 'user' },
+      tree: skillTree(id129, 'base-129'),
+    });
+    const legacyPath = resourceCatalog.catalogDocumentPath(
+      hLegacy.fixture.dataRoot,
+      hLegacy.fixture.workspaceId
+    );
+    const legacyDoc = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    legacyDoc.skills.entries.push({
+      id: id300,
+      displayName: 'Retained Purged 300',
+      description: null,
+      availability: 'available',
+      currentDigest: null,
+    });
+    legacyDoc.skills.versions.push({
+      ...legacySeed.version,
+      entryId: id300,
+      contentState: 'purged',
+    });
+    writeFileSync(legacyPath, `${JSON.stringify(legacyDoc, null, 2)}\n`, 'utf8');
+
+    const versions300 = await hLegacy.runWs(legacyAdmin, (ctx) =>
+      hLegacy.catalogOps['catalog.skill-version-list'](
+        { workspaceId: hLegacy.fixture.workspaceId, skillId: id300 },
+        ctx
+      )
+    );
+    expect(versions300.items).toHaveLength(1);
+    expect(versions300.items[0]?.entryId).toBe(id300);
+
+    const read300 = await hLegacy.runWs(legacyAdmin, (ctx) =>
+      hLegacy.catalogOps['catalog.skill-version-read'](
+        {
+          workspaceId: hLegacy.fixture.workspaceId,
+          skillId: id300,
+          digest: legacySeed.version.digest,
+        },
+        ctx
+      )
+    );
+    expect(read300.version.entryId).toBe(id300);
+
+    await expect(
+      hLegacy.runWs(legacyAdmin, (ctx) =>
+        hLegacy.catalogOps['catalog.skill-version-list'](
+          { workspaceId: hLegacy.fixture.workspaceId, skillId: 'Not_A_Catalog_Id' },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ status: 404 });
+
+    // 3. Accepted write range (129 and 255 chars): confirmed publication, expired-receipt replay,
+    // rollback refusal, and unrelated healthy long-ID isolation.
+    const hWrite = makeHarness(fixtures, 1);
+    const [adminW] = hWrite.members as [string];
+    const wsPath = resourceCatalog.catalogDocumentPath(
+      hWrite.fixture.dataRoot,
+      hWrite.fixture.workspaceId
+    );
+
+    const import129Req = {
+      workspaceId: hWrite.fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 0,
+      id: id129,
+      displayName: 'Healthy 129 Skill',
+      activate: true,
+      tree: skillTree(id129, 'healthy-129'),
+    };
+    const imported129 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-import'](import129Req, ctx)
+    );
+    expect(imported129.entry.id).toBe(id129);
+    expect(imported129.revision).toBe(1);
+
+    const import255Req = {
+      workspaceId: hWrite.fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 1,
+      id: id255,
+      displayName: 'Long 255 Skill',
+      activate: true,
+      tree: skillTree(id255, 'v1-255'),
+    };
+    const imported255 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-import'](import255Req, ctx)
+    );
+    expect(imported255.entry.id).toBe(id255);
+    expect(imported255.revision).toBe(2);
+
+    const docAfterImport = JSON.parse(readFileSync(wsPath, 'utf8'));
+    expect(docAfterImport.publicationAuditRefs[`skill:${id129}`]).toBeTruthy();
+    expect(docAfterImport.publicationAuditRefs[`skill:${id255}`]).toBeTruthy();
+
+    const versions255 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-version-list'](
+        { workspaceId: hWrite.fixture.workspaceId, skillId: id255 },
+        ctx
+      )
+    );
+    expect(versions255.items).toHaveLength(1);
+    expect(versions255.items[0]?.digest).toBe(imported255.version.digest);
+
+    // Pin the 255-char Skill, verify expired-receipt replay matches exact full target ID.
+    const pin255Req = {
+      workspaceId: hWrite.fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 2,
+      skillId: id255,
+      digest: imported255.version.digest,
+      expectedPinDigest: null,
+    };
+    const beforePinDoc = readFileSync(wsPath, 'utf8');
+    const pinned255 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx)
+    );
+    expect(pinned255.revision).toBe(3);
+
+    hWrite.ageReceiptPastSevenDays('workspace', pin255Req.requestId, { prune: true });
+    const replayedPin255 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx)
+    );
+    expect(replayedPin255).toEqual(pinned255);
+
+    // Roll back catalog.json for the 255-char Skill (keeping rev 3 so only target 255 is rolled back).
+    const rolledDoc = JSON.parse(beforePinDoc);
+    rolledDoc.revision = 3;
+    writeFileSync(wsPath, `${JSON.stringify(rolledDoc, null, 2)}\n`, 'utf8');
+
+    await expect(
+      hWrite.runWs(adminW, (ctx) =>
+        hWrite.catalogOps['catalog.skill-version-list'](
+          { workspaceId: hWrite.fixture.workspaceId, skillId: id255 },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      hWrite.runWs(adminW, (ctx) =>
+        hWrite.catalogOps['catalog.skill-version-read'](
+          {
+            workspaceId: hWrite.fixture.workspaceId,
+            skillId: id255,
+            digest: imported255.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      hWrite.runWs(adminW, (ctx) => hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Healthy unrelated 129-char Skill stays readable!
+    const healthy129 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-version-read'](
+        {
+          workspaceId: hWrite.fixture.workspaceId,
+          skillId: id129,
+          digest: imported129.version.digest,
+        },
+        ctx
+      )
+    );
+    expect(healthy129.version.entryId).toBe(id129);
+  });
+
+  it('checks Server connector versions off Main against confirmed publication proof during vault.server-mcp-grant-create (review2-n3-725e717b4 A2)', async () => {
+    const h = makeHarness(fixtures, 1);
+    const [adminA] = h.members as [string];
+
+    const unlockState = createVaultUnlockState({
+      backendKind: 'encrypted-file',
+      storeDir: join(h.fixture.dataRoot, 'vault-store'),
+    });
+    unlockState.unlock({ masterKey: randomBytes(32) });
+
+    const services = {
+      dataRoot: h.fixture.dataRoot,
+      vault: unlockState,
+      runtimeConfig: {
+        current: () => ({ version: 1, openKitConfig: {} }),
+        reload: async () => ({ status: 'applied' as const }),
+        matchesWorkspaceMcpEntry: () => true,
+      },
+    } as unknown as CoreServices;
+    const gateway = createGatewayModule(services);
+    const vaultModule = createVaultModule(services, gateway);
+    const vaultOps = vaultModule.operations;
+    if (!vaultOps) throw new Error('Vault module did not supply operations.');
+    const secretCreate = vaultOps['vault.server-mcp-secret-create'];
+    const grantCreate = vaultOps['vault.server-mcp-grant-create'];
+    const grantList = vaultOps['vault.server-mcp-grant-list'];
+    if (!secretCreate || !grantCreate || !grantList) {
+      throw new Error('Vault module did not supply Server MCP operations.');
+    }
+
+    // Stage two Server connectors cleanly: conn-a and conn-b.
+    const stagedA1 = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.connector-stage'](
+        {
+          catalogScope: { kind: 'server' },
+          entryId: 'srv-conn-a',
+          expectedRevision: 0,
+          requestId: randomUUID(),
+          declaration: connectorDeclaration('srv-conn-a', 'Version 1 of A'),
+        },
+        ctx
+      )
+    );
+    const stagedB1 = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.connector-stage'](
+        {
+          catalogScope: { kind: 'server' },
+          entryId: 'srv-conn-b',
+          expectedRevision: stagedA1.revision,
+          requestId: randomUUID(),
+          declaration: connectorDeclaration('srv-conn-b', 'Version 1 of B'),
+        },
+        ctx
+      )
+    );
+
+    const runVaultServer = <T>(fn: (ctx: AdmittedOperationContext) => Promise<T>) =>
+      h.runServer(adminA, (ctx) =>
+        withWorkerWorkspaceMembership(
+          { dataRoot: h.fixture.dataRoot },
+          { mode: 'all', actor: authorityActorFromActor(ctx.actor) },
+          () => fn(ctx)
+        )
+      );
+
+    const secretRef = (await runVaultServer((ctx) =>
+      secretCreate({ requestId: randomUUID(), material: 'connector-test-secret-material' }, ctx)
+    )) as { referenceId: string };
+
+    const mainLoadSpy = vi.spyOn(resourceCatalog, 'loadResourceCatalog');
+    try {
+      // 1. Confirmed staged Server connector version succeeds off Main with zero Main catalog reads.
+      const createdA1 = (await runVaultServer((ctx) =>
+        grantCreate(
+          {
+            requestId: randomUUID(),
+            referenceId: secretRef.referenceId,
+            connectorTarget: {
+              entryId: 'srv-conn-a',
+              versionDigest: stagedA1.versionDigest,
+              slot: 'appKey',
+              connection: {
+                connectionId: 'conn-primary',
+                region: 'US',
+                corporationId: 'corp-1',
+                workspaceIds: [h.fixture.workspaceId],
+              },
+            },
+          },
+          ctx
+        )
+      )) as { grantId: string };
+      expect(createdA1.grantId).toBeTruthy();
+      expect(mainLoadSpy).not.toHaveBeenCalled();
+
+      // 2. Stage version 2 of srv-conn-a where file publication reaches disk but Commit 2 rolls back.
+      h.coreDb.exec(`
+        CREATE TRIGGER fail_srv_conn_a_v2_complete
+        BEFORE INSERT ON audit_events
+        WHEN NEW.action = 'administration.connector-stage'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated commit 2 failure after server connector file publish');
+        END;
+      `);
+      const unconfirmedDecl = connectorDeclaration('srv-conn-a', 'Version 2 unconfirmed');
+      await expect(
+        h.runServer(adminA, (ctx) =>
+          h.serverOps['administration.connector-stage'](
+            {
+              catalogScope: { kind: 'server' },
+              entryId: 'srv-conn-a',
+              expectedRevision: stagedB1.revision,
+              requestId: randomUUID(),
+              declaration: unconfirmedDecl,
+            },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      h.coreDb.exec('DROP TRIGGER fail_srv_conn_a_v2_complete;');
+      await h.restartWorker();
+
+      // Read the staged unconfirmed v2 digest directly from server/catalog/catalog.json.
+      const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
+        kind: 'server',
+      });
+      const unconfirmedDoc = JSON.parse(readFileSync(serverPath, 'utf8'));
+      const v2Version = unconfirmedDoc.connectors.versions.find(
+        (v: { entryId: string; digest: string }) =>
+          v.entryId === 'srv-conn-a' && v.digest !== stagedA1.versionDigest
+      );
+      expect(v2Version?.digest).toBeTruthy();
+
+      // administration.connector-inspect refuses srv-conn-a with 409 recovery_required.
+      await expect(
+        h.runServer(adminA, (ctx) =>
+          h.serverOps['administration.connector-inspect'](
+            { catalogScope: { kind: 'server' }, entryId: 'srv-conn-a' },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      const grantsBeforeRefusal = (await runVaultServer((ctx) => grantList({}, ctx))) as {
+        items: unknown[];
+      };
+
+      // vault.server-mcp-grant-create MUST agree and refuse srv-conn-a (both v2 and v1) with 409 recovery_required!
+      await expect(
+        runVaultServer((ctx) =>
+          grantCreate(
+            {
+              requestId: randomUUID(),
+              referenceId: secretRef.referenceId,
+              connectorTarget: {
+                entryId: 'srv-conn-a',
+                versionDigest: v2Version.digest,
+                slot: 'secretKey',
+                connection: {
+                  connectionId: 'conn-primary',
+                  region: 'US',
+                  corporationId: 'corp-1',
+                  workspaceIds: [h.fixture.workspaceId],
+                },
+              },
+            },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      await expect(
+        runVaultServer((ctx) =>
+          grantCreate(
+            {
+              requestId: randomUUID(),
+              referenceId: secretRef.referenceId,
+              connectorTarget: {
+                entryId: 'srv-conn-a',
+                versionDigest: stagedA1.versionDigest,
+                slot: 'secretKey',
+                connection: {
+                  connectionId: 'conn-primary',
+                  region: 'US',
+                  corporationId: 'corp-1',
+                  workspaceIds: [h.fixture.workspaceId],
+                },
+              },
+            },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      const grantsAfterRefusal = (await runVaultServer((ctx) => grantList({}, ctx))) as {
+        items: unknown[];
+      };
+      expect(grantsAfterRefusal.items).toHaveLength(grantsBeforeRefusal.items.length);
+
+      // 3. Healthy unrelated Server connector srv-conn-b MUST stay available!
+      const createdB1 = (await runVaultServer((ctx) =>
+        grantCreate(
+          {
+            requestId: randomUUID(),
+            referenceId: secretRef.referenceId,
+            connectorTarget: {
+              entryId: 'srv-conn-b',
+              versionDigest: stagedB1.versionDigest,
+              slot: 'appKey',
+              connection: {
+                connectionId: 'conn-primary',
+                region: 'US',
+                corporationId: 'corp-1',
+                workspaceIds: [h.fixture.workspaceId],
+              },
+            },
+          },
+          ctx
+        )
+      )) as { grantId: string };
+      expect(createdB1.grantId).toBeTruthy();
+      expect(mainLoadSpy).not.toHaveBeenCalled();
+    } finally {
+      mainLoadSpy.mockRestore();
+      await gateway.stop?.();
+    }
   });
 });

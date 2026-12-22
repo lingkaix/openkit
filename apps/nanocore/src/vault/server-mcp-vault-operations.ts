@@ -59,7 +59,12 @@ export interface ServerMcpVaultOperationDependencies {
   readonly vaultUnlockState: VaultUnlockState;
   readonly closeServerMcpSessions?: (workspaceId?: string, mcpId?: string) => Promise<void>;
   readonly closeMcpCredentialGrants?: (grantIds: readonly string[]) => Promise<void>;
-  readonly hasServerConnectorVersion?: (entryId: string, versionDigest: string) => boolean;
+  readonly hasServerConnectorVersion?: (
+    entryId: string,
+    versionDigest: string,
+    caller: StorageCaller,
+    signal?: AbortSignal
+  ) => Promise<boolean>;
 }
 
 function serverConnectorCapability(target: ServerConnectorTarget): string {
@@ -386,7 +391,14 @@ export function createServerMcpVaultOperationImplementations(
               503
             );
           }
-          if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
+          if (
+            !(await dependencies.hasServerConnectorVersion(
+              target.entryId,
+              target.versionDigest,
+              callerFromContext(context),
+              context.signal
+            ))
+          ) {
             throw new OperationError('not_found', 'Server connector version not found.', 404);
           }
         }

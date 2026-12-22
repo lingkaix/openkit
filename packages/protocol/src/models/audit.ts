@@ -9,6 +9,7 @@ import {
   LaunchIdSchema,
   PermissionDecisionIdSchema,
   RequestIdSchema,
+  ResourceCandidateIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   VaultGrantIdSchema,
@@ -204,15 +205,36 @@ export const SupplyPublicationTargetKindSchema = z.enum([
 ]);
 export type SupplyPublicationTargetKind = z.infer<typeof SupplyPublicationTargetKindSchema>;
 
+const SUPPLY_CATALOG_TARGET_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+
 /** Per-target completion lineage and post-publication digest stored on a Supply completion Audit row. */
 export const SupplyPublicationTargetEvidenceV1Schema = z
   .object({
     targetKind: SupplyPublicationTargetKindSchema,
-    targetId: z.string().min(1).max(128),
+    targetId: z.string().min(1),
     previousCompletionAuditEventId: AuditEventIdSchema.nullable(),
     postPublicationDigest: PolicyDigestV1Schema,
   })
-  .strict();
+  .strict()
+  .superRefine((target, context) => {
+    if (target.targetKind === 'skill-candidate') {
+      if (!ResourceCandidateIdSchema.safeParse(target.targetId).success) {
+        context.addIssue({
+          code: 'custom',
+          path: ['targetId'],
+          message: 'Skill candidate publication evidence requires a valid candidate ID.',
+        });
+      }
+      return;
+    }
+    if (!SUPPLY_CATALOG_TARGET_ID.test(target.targetId)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['targetId'],
+        message: `Supply publication target ${target.targetKind} requires a valid catalog ID.`,
+      });
+    }
+  });
 export type SupplyPublicationTargetEvidenceV1 = z.infer<
   typeof SupplyPublicationTargetEvidenceV1Schema
 >;

@@ -1,6 +1,7 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
+  CatalogTargetKeySchema,
   EMPTY_RESOURCE_CATALOG,
   parseResourceCatalogDocument,
   ResourceCatalogDocumentViewSchema,
@@ -94,5 +95,19 @@ describe('Skill decision lineage', () => {
     Object.assign(decision.actor, { kind: 'user' });
     decision.auditRef = '';
     expect(() => parseResourceCatalogDocument(input)).toThrow();
+  });
+
+  it('preserves full catalog IDs above 128 characters in CatalogTargetKeySchema while rejecting malformed IDs', () => {
+    const id128 = `s${'a'.repeat(127)}`;
+    const id129 = `s${'b'.repeat(128)}`;
+    const id255 = `s${'c'.repeat(254)}`;
+    const id300 = `s${'d'.repeat(299)}`;
+    expect(CatalogTargetKeySchema.safeParse(`skill:${id128}`).success).toBe(true);
+    expect(CatalogTargetKeySchema.safeParse(`skill:${id129}`).success).toBe(true);
+    expect(CatalogTargetKeySchema.safeParse(`skill:${id255}`).success).toBe(true);
+    expect(CatalogTargetKeySchema.safeParse(`skill:${id300}`).success).toBe(true);
+    expect(CatalogTargetKeySchema.safeParse(`mcp:${id255}`).success).toBe(true);
+    expect(CatalogTargetKeySchema.safeParse('skill:NotValid_ID').success).toBe(false);
+    expect(CatalogTargetKeySchema.safeParse('skill:').success).toBe(false);
   });
 });

@@ -1,19 +1,9 @@
-import {
-  ACTION_OPERATION_DEFINITIONS,
-  type CONNECTOR_OPERATION_DEFINITIONS,
-  isJsonOperationId,
-  OPERATION_DEFINITIONS,
-  type OperationInput,
-  type OperationOutput,
-  type OperationView,
-  operationMcpEligible,
-  type SERVER_MCP_OPERATION_DEFINITIONS,
-} from '@openkit/app-api-schemas';
 import type {
-  ConnectorAction,
-  ConnectorSelection,
-  ResourceCatalogOwner,
-} from '@openkit/config-schema/action-declaration';
+  CONNECTOR_OPERATION_DEFINITIONS,
+  OperationInput,
+  SERVER_MCP_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
+import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
 import { compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
@@ -33,8 +23,6 @@ import {
   CatalogIntegrityError,
   CatalogNotFoundError,
   catalogTargetKey,
-  connectorCatalog,
-  loadResourceCatalog,
   McpBindingValidationError,
   mcpEntries,
 } from '../catalog/resource-catalog.js';
@@ -698,74 +686,6 @@ export function createServerMcpOperationImplementations(
       ),
   };
 }
-
-function describeConnector({
-  key,
-  version,
-  bindingRevision,
-  action,
-}: ConnectorAction): OperationOutput<'action.describe'> {
-  return {
-    key,
-    version,
-    bindingRevision,
-    purpose: action.purpose,
-    effect: action.effect,
-    inputSummary: Object.keys(action.input.properties),
-    input: action.input,
-    output: action.output,
-  };
-}
-
-/** Combine eligible static definitions and current Workspace Actions before filtering. */
-function* operationView<T extends { key: { origin: 'connector' | 'app' } }>(
-  actions: Iterable<T>,
-  visible: (entry: OperationView<T>) => boolean,
-  includeCore = true
-): Generator<OperationView<T>> {
-  if (includeCore) {
-    for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
-      if (
-        !isJsonOperationId(id) ||
-        Object.hasOwn(ACTION_OPERATION_DEFINITIONS, id) ||
-        !operationMcpEligible(definition) ||
-        !definition.credentials.some((credential) => credential === 'user-bearer')
-      ) {
-        continue;
-      }
-      const entry = { origin: 'core' as const, id, definition };
-      if (visible(entry)) yield entry;
-    }
-  }
-  for (const descriptor of actions) {
-    const entry = { origin: descriptor.key.origin, descriptor };
-    if (visible(entry)) yield entry;
-  }
-}
-
-/** Project connector metadata only after discovery admission. Never release a Connection. */
-export const actionDiscovery = {
-  operationView,
-  *connectors(
-    dataRoot: string,
-    workspaceId: string,
-    visible: (descriptor: ConnectorAction) => boolean,
-    pin?: OperationInput<'action.describe'>
-  ) {
-    const load = (scope: ResourceCatalogOwner) => loadResourceCatalog(dataRoot, scope);
-    if (pin) {
-      const action = connectorCatalog.resolveConnectorAction(load, pin);
-      if (action && visible(action)) yield describeConnector(action);
-      return;
-    }
-    const scopes: ResourceCatalogOwner[] = [{ kind: 'workspace', workspaceId }, { kind: 'server' }];
-    for (const scope of scopes) {
-      for (const action of connectorCatalog.connectorActions(load(scope), scope, workspaceId)) {
-        if (visible(action)) yield describeConnector(action);
-      }
-    }
-  },
-};
 
 /** Never publish backend messages, which can contain material or credential-bearing endpoints. */
 function fail(error: unknown): never {

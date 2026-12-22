@@ -7,12 +7,14 @@ import {
   ApprovalRequestSchema,
   ArtifactSchema,
   AuditEventSchema,
+  allocateEntityId,
   CapabilityCallSchema,
   ItemDeltaEventSchema,
   ItemSchema,
   KnowledgeNotebookPageSchema,
   PROTOCOL_VERSION,
   SseEventEnvelopeSchema,
+  SupplyPublicationEvidenceV1Schema,
   ThreadSchema,
   TurnSchema,
   UsageRecordSchema,
@@ -151,6 +153,73 @@ describe('audit event actor attribution', () => {
         ...auditEvent,
         credential: { token: 'secret' },
         channel: { authorization: 'Bearer secret' },
+      }).success
+    ).toBe(false);
+  });
+
+  it('accepts full catalog IDs above 128 characters in SupplyPublicationEvidenceV1Schema and rejects malformed target IDs', () => {
+    const base = {
+      version: 1 as const,
+      scope: { kind: 'workspace' as const, workspaceId: allocateEntityId('ws') },
+      admissionAuditEventId: allocateEntityId('aud'),
+      commandInputDigest: `sha256:${'a'.repeat(64)}`,
+      baseRevision: 0,
+      publishedRevision: 1,
+    };
+    const digest = `sha256:${'b'.repeat(64)}`;
+    for (const len of [128, 129, 255, 300]) {
+      const targetId = `s${'x'.repeat(len - 1)}`;
+      expect(
+        SupplyPublicationEvidenceV1Schema.safeParse({
+          ...base,
+          targets: [
+            {
+              targetKind: 'skill',
+              targetId,
+              previousCompletionAuditEventId: null,
+              postPublicationDigest: digest,
+            },
+          ],
+        }).success
+      ).toBe(true);
+    }
+    expect(
+      SupplyPublicationEvidenceV1Schema.safeParse({
+        ...base,
+        targets: [
+          {
+            targetKind: 'skill-candidate',
+            targetId: allocateEntityId('cand'),
+            previousCompletionAuditEventId: null,
+            postPublicationDigest: digest,
+          },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      SupplyPublicationEvidenceV1Schema.safeParse({
+        ...base,
+        targets: [
+          {
+            targetKind: 'skill',
+            targetId: 'Invalid_Skill_ID',
+            previousCompletionAuditEventId: null,
+            postPublicationDigest: digest,
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      SupplyPublicationEvidenceV1Schema.safeParse({
+        ...base,
+        targets: [
+          {
+            targetKind: 'skill-candidate',
+            targetId: 'not-a-candidate-id',
+            previousCompletionAuditEventId: null,
+            postPublicationDigest: digest,
+          },
+        ],
       }).success
     ).toBe(false);
   });
