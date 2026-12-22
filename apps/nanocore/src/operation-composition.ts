@@ -66,16 +66,15 @@ import type {
   AssistantOperationInvocationContext,
   OperationImplementations,
 } from './operation-contract.js';
+import { OperationError } from './operation-error.js';
 import {
   createInternalOperationEngine,
   createOperationEngine,
   type EntryPort,
 } from './operation-invocation.js';
 import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
-import {
-  checkResourcePolicyOperationIntent,
-  createResourcePolicyOperationImplementations,
-} from './policy/resource-policy-operations.js';
+import { createResourcePolicyOperationImplementations } from './policy/resource-policy-operations.js';
+import { isResourcePolicyRequest } from './policy/resource-policy-requests.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { createEnvironmentOperationImplementations } from './runtime/environment-operation-implementations.js';
@@ -98,7 +97,7 @@ import { createWorkspaceTransferOperationImplementations } from './storage/works
 import { createThreadOperationImplementations } from './thread-operation-implementations.js';
 import { createTurnOperationImplementations } from './turn-operation-implementations.js';
 import type { TurnStartDependencies } from './turn-routes.js';
-import { checkVaultGrantCommandIntent } from './vault/vault-grant-requests.js';
+import { isVaultGrantRequest } from './vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from './vault/vault-operation-implementations.js';
 import type { VaultUnlockState } from './vault/vault-unlock-state.js';
 import { createWorkerEnvironmentOperationImplementations } from './worker-environments/worker-environment-operation-implementations.js';
@@ -389,14 +388,14 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createPendingRequestOperationImplementations({
       ...dependencies.pendingRequestServices!,
       checkCommandIntent: async (record, actor) => {
-        checkVaultGrantCommandIntent(dependencies, record as never, actor);
-        if (dependencies.repositoryWorkspaceDb) {
-          const db = dependencies.repositoryWorkspaceDb(record.workspaceId);
-          try {
-            checkResourcePolicyOperationIntent(dependencies, db.sqlite, record as never, actor);
-          } finally {
-            db.sqlite.close();
-          }
+        // The Vault and Policy owners check these at approval. Their checks still read SQLite on the
+        // main thread, so approval stays closed until each owner supplies its asynchronous check.
+        if (isVaultGrantRequest(record as never) || isResourcePolicyRequest(record as never)) {
+          throw new OperationError(
+            'pending_request_check_unavailable',
+            'This request cannot be approved yet.',
+            503
+          );
         }
         await dependencies.pendingRequestServices?.checkCommandIntent?.(record, actor);
       },
