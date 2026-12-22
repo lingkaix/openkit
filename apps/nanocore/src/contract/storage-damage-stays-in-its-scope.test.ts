@@ -7,11 +7,14 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  type Person,
+  type Reply,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
   type ContentRead,
+  page,
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
@@ -91,6 +94,27 @@ async function expectOtherWorks(core: Core, name: string): Promise<void> {
   expect(listed.raw).toContain(otherId);
 }
 
+/** Adds one page to the Memory of a person. */
+function remember(core: Core, { userId, session }: Person, id: string, base: string | null) {
+  const content = page(`Memory ${id}`, `Text of ${id}`, { kind: 'user', userId });
+  const input = { baseRevision: base, pageId: id, summary: `Remember ${id}`, content };
+  return core.call('memory.create', input, session);
+}
+
+/** Every read and write of the Memory of one person that has the page `first`. */
+async function useMemory(core: Core, person: Person, round: string): Promise<Map<string, Reply>> {
+  const replies = new Map<string, Reply>();
+  for (const [operation, input] of [
+    ['memory.list', {}],
+    ['memory.read', { pageId: 'first' }],
+    ['memory.notebook.history', {}],
+  ] as const)
+    replies.set(operation, await core.call(operation, input, person.session));
+  const base = replies.get('memory.list')!.body?.notebookRevision ?? null;
+  replies.set('memory.create', await remember(core, person, round, base));
+  return replies;
+}
+
 describe('storage that is lost or unreadable', () => {
   it.each(FAULTS)(
     'closes only its own Workspace when the Workspace database is %s, and keeps what remains',
@@ -144,6 +168,46 @@ describe('storage that is lost or unreadable', () => {
     for (const { name, operation, input, marker } of knowledge)
       expect((await core.call(operation, input, owner.session)).raw, name).toContain(marker);
   });
+
+  it.each(FAULTS)(
+    'closes only the Memory of its own User when the User database is %s, and keeps what remains',
+    async (fault, harm) => {
+      // A-STO-18, A-FLT-64
+      const { owner, member } = team;
+      let core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+      const { dataRoot } = core;
+      for (const person of [owner, member]) ok(await remember(core, person, 'first', null));
+      await core.stop();
+      const paths = await databases(dataRoot, join('users', owner.userId));
+      const originals = await Promise.all(paths.map((path) => readFile(path)));
+      for (const path of paths) await harm(path);
+      const harmed = await Promise.all(paths.map((path) => readFile(path).catch(() => undefined)));
+
+      for (const round of ['second', 'third']) {
+        core = await startCore({ dataRoot, mode: 'server' });
+        for (const [name, { status, raw }] of await useMemory(core, owner, round))
+          expect(status, `${name}: ${raw}`).toBeGreaterThanOrEqual(400);
+        for (const [name, { status, raw }] of await useMemory(core, member, round))
+          expect(status, `${name}: ${raw}`).toBe(200);
+        await expectOtherWorks(core, `${round} after the fault`);
+        await core.stop();
+        for (const [index, path] of paths.entries()) {
+          const now = await readFile(path).catch(() => undefined);
+          expect(now?.equals(harmed[index]!) ?? now, relative(dataRoot, path)).toBe(
+            fault === 'damaged' ? true : undefined
+          );
+        }
+      }
+
+      // A person who puts the original bytes back has the original Memory.
+      for (const [index, path] of paths.entries()) await writeFile(path, originals[index]!);
+      core = await startCore({ dataRoot, mode: 'server' });
+      for (const [name, { status, raw }] of await useMemory(core, owner, 'fourth'))
+        expect(status, `${name}: ${raw}`).toBe(200);
+      const read = await core.call('memory.read', { pageId: 'first' }, owner.session);
+      expect(read.raw).toContain('Text of first');
+    }
+  );
 
   it.each(FAULTS)(
     'stops the start of the whole deployment when the Control Kernel database is %s',

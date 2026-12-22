@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
@@ -208,6 +208,20 @@ interface HostPlace {
   readonly slots: string;
 }
 
+/** A free port outside the range that the system hands out, so that it is still free when Core starts again. */
+async function lastingPort(): Promise<number> {
+  for (;;) {
+    const port = randomInt(20_000, 32_000);
+    const probe = createServer();
+    const free = await new Promise<boolean>((resolve) => {
+      probe.once('error', () => resolve(false));
+      probe.listen(port, '127.0.0.1', () => resolve(true));
+    });
+    await new Promise((resolve) => probe.close(resolve));
+    if (free) return port;
+  }
+}
+
 /**
  * Names one Host in the authored configuration of a stopped Core, as an operator does.
  *
@@ -217,10 +231,7 @@ async function configureHost(
   dataRoot: string,
   slots = join(dirname(dataRoot), 'host-credentials')
 ): Promise<HostPlace> {
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const { port } = reservation.address() as { port: number };
-  await new Promise((resolve) => reservation.close(resolve));
+  const port = await lastingPort();
   await mkdir(slots, { recursive: true });
   const slot = (name: string) => ({
     secretPath: join(slots, `${name}.token`),

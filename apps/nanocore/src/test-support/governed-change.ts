@@ -23,17 +23,39 @@ async function sharedThread(
   ).id;
 }
 
+/** The shared Thread that a change restricts, a new one by default, and the members that it names. */
+export interface Restriction {
+  readonly target?: string;
+  readonly readers?: readonly Person[];
+}
+
 /** One person asks, on a shared Thread of its own, to restrict another shared Thread. */
 export async function raiseRestriction(
   core: Core,
   workspaceId: string,
   requester: Person,
-  author: Person = requester
+  author: Person = requester,
+  restriction: Restriction = {}
 ): Promise<Raised> {
-  const target = await sharedThread(core, workspaceId, 'Target', author);
+  const target = restriction.target ?? (await sharedThread(core, workspaceId, 'Target', author));
   const desk = await sharedThread(core, workspaceId, 'Desk', author);
   const owner = { kind: 'workspace', workspaceId };
-  const container = { owner, kind: 'thread', id: target };
+  const resources = [{ kind: 'container', container: { owner, kind: 'thread', id: target } }];
+  const statement = {
+    author: { kind: 'human', id: requester.userId },
+    authority: { kind: 'human', userId: requester.userId },
+    authoredAt: '2026-12-22T00:00:00.000Z',
+    state: 'active',
+    lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
+  };
+  const readers = (restriction.readers ?? []).map(({ userId: id }, index) => ({
+    ...statement,
+    id: `reader-${index}-${target}`,
+    kind: 'permission',
+    scope: { subjects: [{ kind: 'human', id }], actions: ['thread.read'], resources },
+    effect: 'allow',
+    grant: { kind: 'ordinary' },
+  }));
   const request = {
     workspaceId,
     threadId: desk,
@@ -43,15 +65,12 @@ export async function raiseRestriction(
         schemaVersion: 1,
         statements: [
           {
+            ...statement,
             id: `boundary-${target}`,
             kind: 'managed-boundary',
-            author: { kind: 'human', id: requester.userId },
-            authority: { kind: 'human', userId: requester.userId },
-            authoredAt: '2026-12-22T00:00:00.000Z',
-            state: 'active',
-            scope: { subjects: [], actions: [], resources: [{ kind: 'container', container }] },
-            lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
+            scope: { subjects: [], actions: [], resources },
           },
+          ...readers,
         ],
       },
     },
@@ -64,16 +83,19 @@ export async function raiseRestriction(
   return { request, target, desk, approvalRequestId: raised.id, turnId: raised.turnId };
 }
 
-/** Restricts one new shared Thread to its named members: the person asks, grants and applies the change. */
+/** Restricts one shared Thread to its named members: the person asks, grants and applies the change. */
 export async function restrictThread(
   core: Core,
   workspaceId: string,
-  person: Person
+  person: Person,
+  restriction: Restriction = {}
 ): Promise<string> {
   const { target, desk, turnId, approvalRequestId } = await raiseRestriction(
     core,
     workspaceId,
-    person
+    person,
+    person,
+    restriction
   );
   const request = { workspaceId, threadId: desk, approvalRequestId };
   ok(

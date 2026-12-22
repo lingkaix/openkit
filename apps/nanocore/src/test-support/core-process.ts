@@ -141,6 +141,17 @@ async function readReply(response: Response): Promise<Reply> {
   return { status: response.status, body, raw: `${headers}\n\n${text}` };
 }
 
+/** A module that runs before the program in each of its threads and moves `Date` ahead. */
+function laterClock(days: number): string {
+  const module = `const now = Date.now, ahead = ${days * 86_400_000};
+globalThis.Date = new Proxy(Date, {
+  construct: (target, input) => input.length ? new target(...input) : new target(now() + ahead),
+  apply: () => new Date().toString(),
+  get: (target, key) => key === 'now' ? () => now() + ahead : target[key],
+});`;
+  return `data:text/javascript,${encodeURIComponent(module)}`;
+}
+
 /**
  * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
  *
@@ -152,6 +163,8 @@ export async function startCore(options: {
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
   readonly identified?: boolean;
   readonly env?: Readonly<Record<string, string>>;
+  /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
+  readonly daysLater?: number;
 }) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -169,6 +182,7 @@ export async function startCore(options: {
       ...(options.mode === 'server'
         ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
         : {}),
+      ...(options.daysLater ? { NODE_OPTIONS: `--import=${laterClock(options.daysLater)}` } : {}),
       ...options.env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

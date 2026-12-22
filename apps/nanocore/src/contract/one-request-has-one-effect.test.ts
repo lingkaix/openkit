@@ -5,6 +5,8 @@ import {
   type Core,
   disposeCores,
   ok,
+  openSession,
+  partOfSetup,
   type Reply,
   seedTeam,
   startCore,
@@ -200,4 +202,55 @@ describe('one request identity has one effect', () => {
       expect(provider.requests).toHaveLength(inferences);
     }
   );
+});
+
+/** A receipt of a request lasts seven days. */
+const DAYS = 8;
+
+describe('a request that comes again after its receipt ended', () => {
+  const sent = new Map<string, () => { requestId: string; text: string; body: unknown }>();
+  const renames = { first: randomUUID(), later: randomUUID() };
+  const rename = (name: string, requestId: string) => call('workspace.update', { name }, requestId);
+
+  beforeAll(async () => {
+    for (const { name, prepare, send } of CHANGES)
+      sent.set(
+        name,
+        await partOfSetup(async () => {
+          await prepare?.();
+          const requestId = randomUUID();
+          const text = `Late ${name}`;
+          return { requestId, text, body: ok(await send(requestId, text)) };
+        })
+      );
+    ok(await rename('First name', renames.first));
+    ok(await rename('Later name', renames.later));
+    await core.stop();
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: DAYS });
+    // The sessions of the people ended in the meantime.
+    team = { ...team, owner: await openSession(core, 'owner') };
+  });
+
+  it.each(CHANGES)('makes no second change for $name', async ({ name, send, count }) => {
+    // A-PRT-104, A-PRT-106
+    const { requestId, text, body } = sent.get(name)!();
+    expect(await count(text)).toBe(1);
+    const inferences = provider.requests.length;
+    const reply = await send(requestId, text);
+    // Core still knows the original result, or says that it cannot prove it.
+    if (reply.status < 300) expect(reply.body).toEqual(body);
+    else expect(reply.status, reply.raw).toBe(409);
+    expect(await count(text)).toBe(1);
+    expect(provider.requests).toHaveLength(inferences);
+  });
+
+  it('does not undo a later change of the same Workspace', async () => {
+    // A-PRT-104
+    const reply = await rename('First name', renames.first);
+    expect(reply.status, reply.raw).toBeLessThan(500);
+    const { items } = ok(await core.call('workspace.list', {}, team.owner.session));
+    const names = items.map(({ workspace }: { workspace: { name: string } }) => workspace.name);
+    expect(names).toContain('Later name');
+    expect(names).not.toContain('First name');
+  });
 });
