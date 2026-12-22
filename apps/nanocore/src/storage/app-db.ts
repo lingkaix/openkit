@@ -16,12 +16,8 @@ import Database from 'better-sqlite3';
 
 import { BootConfigError } from '../config/mode.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
-import { OperationError } from '../operation-error.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { getCoreStorageClient } from './core-write-entry.js';
 import { resolveDataRootPath } from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
-import { lightAppTarget } from './workspace-target.js';
 
 /** Open app-scoped SQLite handle collocating Kernel data, receipts, and audit. */
 export interface AppDb {
@@ -77,39 +73,6 @@ export function openExistingAppDb(dataRoot: string, workspaceId: string, appId: 
     sqlite.close();
     throw error;
   }
-}
-
-/** Admits the existing App database off-Main on the shared storage worker, then runs the read callback. */
-export async function withExistingAppRead<T>(
-  dataRoot: string,
-  workspaceId: string,
-  appId: string,
-  read: () => T | Promise<T>,
-  recheckAdmission?: () => void | Promise<void>
-): Promise<T> {
-  try {
-    await getCoreStorageClient(dataRoot).openDb(lightAppTarget(dataRoot, workspaceId, appId));
-  } catch (error: unknown) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
-      throw new BootConfigError(
-        'migration_unsupported_app',
-        'Unsupported app native Drizzle ledger identity.',
-        { cause: error }
-      );
-    }
-    if (
-      error instanceof BootConfigError ||
-      error instanceof OperationError ||
-      error instanceof KernelCommandError
-    ) {
-      throw error;
-    }
-    throw new KernelCommandError('unavailable', 'App read authority is unavailable.', undefined, {
-      cause: error,
-    });
-  }
-  await recheckAdmission?.();
-  return await read();
 }
 
 /**
@@ -184,7 +147,7 @@ export function assertAppDefinitionDigestMatches(
   db: Pick<AppDb, 'dataRoot' | 'workspaceId' | 'appId'>,
   schemaDigest: string | undefined
 ): void {
-  if (!schemaDigest?.startsWith('sha256:')) {
+  if (!schemaDigest || !/^sha256:[0-9a-f]{64}$/.test(schemaDigest)) {
     throw new KernelCommandError('unavailable', 'App authority is incomplete.');
   }
   const definitionPath = join(

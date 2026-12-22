@@ -36,6 +36,13 @@ export const APPROVED_STORAGE_REFUSALS = {
     message: 'Recovery is required before retrying this operation.',
   },
 
+  // Light Apps
+  validation_failed: { status: 400, message: 'Light App validation failed.' },
+  schema_stale: { status: 409, message: 'The Light App schema revision is stale.' },
+  limit_exceeded: { status: 400, message: 'Light App limit exceeded.' },
+  unsupported_operation: { status: 400, message: 'The Light App does not support this operation.' },
+  unavailable: { status: 503, message: 'Light App authority is unavailable.' },
+
   // History
   thread_busy: {
     status: 409,

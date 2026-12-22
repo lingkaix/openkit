@@ -1,19 +1,20 @@
+import { createHash } from 'node:crypto';
 import {
   type CreateLightAppResponse,
   LIGHT_APP_CAPABILITIES,
+  LIGHT_APP_KERNEL_FORMAT_VERSION,
   type LightAppAdmittedCollection,
   type LightAppAdmittedSchema,
   LightAppAdmittedSchemaSchema,
   type LightAppBatchRequest,
-  type LightAppBatchResponse,
+  type LightAppCatalogItem,
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
 } from '@openkit/protocol/retained';
-import type { AppDb } from '../storage/app-db.js';
-import { isSqliteBusy } from '../storage/app-db.js';
+import { assertAppDefinitionDigestMatches, isSqliteBusy } from '../storage/app-db.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { KernelCommandError } from './errors.js';
 import { collectionTableName, fieldColumnName, quoteIdent } from './native.js';
-import { allocateRecordId } from './uuid.js';
 
 const MUTATION_REQUEST_BYTE_LIMIT = LIGHT_APP_CAPABILITIES.maxMutationRequestBytes;
 const READ_RESPONSE_BYTE_LIMIT = LIGHT_APP_CAPABILITIES.maxReadResponseBytes;
@@ -78,33 +79,6 @@ export type ParsedBatchEntry =
     };
 
 /**
- * Replays one batch from the verified original request.
- *
- * @param appDb Open app database.
- * @param context Command context.
- * @param body Original batch body.
- * @returns Current records in request order.
- */
-export function replayBatch(
-  appDb: AppDb,
-  context: { readonly requestId: string },
-  body: LightAppBatchRequest
-): LightAppBatchResponse {
-  const schema = parseSchema(readMetadata(appDb));
-  const parsed = parseBatchEntries(schema, body);
-  return {
-    app: catalogItemFromMetadata(readMetadata(appDb)),
-    items: parsed.map((entry, index) => {
-      const recordId =
-        entry.method === 'POST'
-          ? allocateRecordId(appDb.appId, context.requestId, index, 'batch')
-          : entry.recordId;
-      return replayNamedRecord(appDb, recordId);
-    }),
-  };
-}
-
-/**
  * Decodes one SQLite value to the public JSON type.
  *
  * @param type Field type.
@@ -159,76 +133,20 @@ export function projectRecord(
   };
 }
 
-/**
- * Reads and projects one record, or throws not_found.
- *
- * @param appDb Open app database.
- * @param collection Admitted collection.
- * @param schemaRevision Schema revision.
- * @param recordId Record id.
- * @param fields Optional field projection.
- * @returns Public record.
- */
-export function readProjectedRecord(
-  appDb: AppDb,
-  collection: LightAppAdmittedCollection,
-  schemaRevision: number,
-  recordId: string,
-  fields?: string
-): LightAppRecord {
-  const row = readRecordRow(appDb, collection, recordId);
-  return projectRecord(collection, schemaRevision, row, parseFields(collection, fields));
-}
-
-/**
- * Reads one native record row.
- *
- * @param appDb Open app database.
- * @param collection Admitted collection.
- * @param recordId Record id.
- * @returns Native row.
- */
+/** One collection lookup in the admitted app transaction. */
 export function readRecordRow(
-  appDb: AppDb,
+  tx: StorageReadTx,
   collection: LightAppAdmittedCollection,
   recordId: string
-): Record<string, unknown> {
-  const row = appDb.sqlite
-    .prepare(`SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} WHERE id = ?`)
-    .get(recordId) as Record<string, unknown> | undefined;
-  if (!row) {
-    throw new KernelCommandError('not_found', 'Record not found.');
-  }
+) {
+  const row = tx.get<Record<string, unknown>>(
+    `SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} WHERE id = ?`,
+    recordId
+  );
+  if (!row) throw new KernelCommandError('not_found', 'Record not found.');
   return row;
 }
 
-/**
- * Replays the current record named by a receipt.
- *
- * @param appDb Open app database.
- * @param recordId Record id.
- * @returns Current record.
- */
-export function replayNamedRecord(appDb: AppDb, recordId: string): LightAppRecord {
-  const schema = parseSchema(readMetadata(appDb));
-  for (const collection of schema.collections) {
-    const row = appDb.sqlite
-      .prepare(`SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} WHERE id = ?`)
-      .get(recordId) as Record<string, unknown> | undefined;
-    if (row) {
-      return projectRecord(collection, schema.schemaRevision, row);
-    }
-  }
-  throw new KernelCommandError('recovery_required', 'Named record authority is missing.');
-}
-
-/**
- * Parses batch virtual paths and bodies.
- *
- * @param schema Admitted schema.
- * @param body Batch body.
- * @returns Parsed entries.
- */
 export function parseBatchEntries(
   schema: LightAppAdmittedSchema,
   body: LightAppBatchRequest
@@ -285,14 +203,8 @@ export function parseBatchEntries(
   });
 }
 
-/**
- * Projects app metadata as a get response.
- *
- * @param appDb Open app database.
- * @returns App projection.
- */
-export function projectApp(appDb: AppDb): CreateLightAppResponse {
-  const metadata = readMetadata(appDb);
+/** The same projection answers creation, discovery and retirement. */
+export function projectApp(metadata: AppMetadataRow): CreateLightAppResponse {
   return {
     ...catalogItemFromMetadata(metadata),
     schema: parseSchema(metadata),
@@ -300,16 +212,7 @@ export function projectApp(appDb: AppDb): CreateLightAppResponse {
   };
 }
 
-/**
- * Reads app_metadata.
- *
- * @param appDb Open app database.
- * @returns Metadata row.
- */
-export function readMetadata(appDb: AppDb): AppMetadataRow {
-  const row = appDb.sqlite
-    .prepare(
-      `SELECT
+export const METADATA_SQL = `SELECT
         app_id AS appId,
         workspace_id AS workspaceId,
         title,
@@ -321,12 +224,40 @@ export function readMetadata(appDb: AppDb): AppMetadataRow {
         kernel_format_version AS kernelFormatVersion,
         definition_source_json AS definitionSourceJson,
         lifecycle
-       FROM app_metadata WHERE app_id = ?`
-    )
-    .get(appDb.appId) as AppMetadataRow | undefined;
-  if (!row) {
-    throw new KernelCommandError('unavailable', 'App authority is incomplete.');
-  }
+       FROM app_metadata LIMIT 2`;
+
+/** One physical app, one admissible metadata row and the exact retained definition. */
+export function verifyMetadata(
+  rows: AppMetadataRow[],
+  dataRoot: string,
+  workspaceId: string,
+  appId: string
+): AppMetadataRow {
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    !row ||
+    row.appId !== appId ||
+    row.workspaceId !== workspaceId ||
+    row.kernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION ||
+    !Number.isSafeInteger(row.appRevision) ||
+    row.appRevision < 1 ||
+    !['active', 'retired'].includes(row.lifecycle) ||
+    row.schemaDigest !== `sha256:${createHash('sha256').update(row.schemaJson).digest('hex')}`
+  )
+    throw new KernelCommandError('unavailable', 'Invalid Light App metadata.');
+  const schema = parseSchema(row);
+  if (
+    schema.appId !== appId ||
+    schema.schemaRevision !== row.schemaRevision ||
+    schema.title !== row.title ||
+    schema.purpose !== row.purpose
+  )
+    throw new KernelCommandError(
+      'unavailable',
+      'Light App definition does not match its metadata.'
+    );
+  assertAppDefinitionDigestMatches({ dataRoot, workspaceId, appId }, row.schemaDigest);
   return row;
 }
 
@@ -471,15 +402,77 @@ export function catalogItemFromMetadata(metadata: AppMetadataRow) {
   };
 }
 
+export function compileSort(
+  collection: LightAppAdmittedCollection,
+  sort: string | undefined
+): string {
+  const clauses: string[] = [];
+  if (sort && sort.trim() !== '') {
+    const parts = sort
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length > LIGHT_APP_CAPABILITIES.maxSortFields) {
+      throw new KernelCommandError('validation_failed', 'Sort accepts at most three fields.', {
+        path: 'sort',
+      });
+    }
+    for (const part of parts) {
+      const descending = part.startsWith('-');
+      const ascending = part.startsWith('+');
+      const name = descending || ascending ? part.slice(1) : part;
+      const column = columnFor(collection, name, 'sort');
+      clauses.push(`${column.sql} ${descending ? 'DESC' : 'ASC'}`);
+    }
+  }
+  clauses.push('id ASC');
+  return clauses.join(', ');
+}
+
 /**
- * Narrows unknown command input to an object.
+ * Enforces page and offset limits.
  *
- * @param value Input value.
- * @returns Object, or empty object.
+ * @param page Page number.
+ * @param perPage Page size.
  */
-export function asObject(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
-} /**
+export function assertPage(page: number, perPage: number): void {
+  if (
+    !Number.isInteger(page) ||
+    page < 1 ||
+    !Number.isInteger(perPage) ||
+    perPage < 1 ||
+    perPage > LIGHT_APP_CAPABILITIES.maxPerPage
+  ) {
+    throw new KernelCommandError(
+      'validation_failed',
+      'Page and perPage must be positive integers.',
+      { path: 'page' }
+    );
+  }
+  if ((page - 1) * perPage > LIGHT_APP_CAPABILITIES.maxOffset) {
+    throw new KernelCommandError('limit_exceeded', 'List offset exceeds 10,000.', {
+      limit: 'offset',
+      maximum: LIGHT_APP_CAPABILITIES.maxOffset,
+    });
+  }
+}
+
+export function unavailableCatalogItem(appId: string): LightAppCatalogItem {
+  return {
+    appId,
+    title: 'Unavailable app',
+    purpose: '',
+    appRevision: null,
+    schemaRevision: null,
+    schemaDigest: null,
+    kernelFormatVersion: null,
+    definitionVersion: null,
+    definitionSource: null,
+    lifecycle: 'unavailable',
+  };
+}
+
+/**
  * Maps SQLite failures onto Kernel error codes.
  *
  * @param error Caught error.
