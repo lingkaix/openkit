@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -210,18 +209,7 @@ describe('a Workspace backup', () => {
     const { owner } = team;
     const core = await resume();
     ok(await restore(core));
-    const { raw } = await core.request(
-      '/api/app/operations/automation.list',
-      {
-        headers: {
-          'content-type': 'application/json',
-          'x-openkit-request-id': randomUUID(),
-        },
-        body: '{}',
-      },
-      owner.session
-    );
-    const { items } = JSON.parse(raw.slice(raw.indexOf('\n\n')));
+    const { items } = ok(await call(core, 'automation.list', {}, owner.session));
     expect(items).toMatchObject([{ id: automationId, status: 'paused', nextScheduledAt: null }]);
   });
 

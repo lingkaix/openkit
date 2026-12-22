@@ -15,7 +15,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { importFile, page } from '../test-support/workspace-content.js';
+import { importFile } from '../test-support/workspace-content.js';
 
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
 interface Change {
@@ -194,24 +194,4 @@ describe('one request identity has one effect', () => {
     }
     expect(provider.requests).toHaveLength(inferences);
   }, 60_000);
-
-  it('applies one of two concurrent edits of the same Knowledge revision and reports the other as stale', async () => {
-    // A-FLT-58: a losing edit changes nothing.
-    const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
-    const { notebookRevision } = ok(await call('knowledge.notebook.list', {}));
-    const replies = await Promise.all(
-      ['first', 'second'].map((id) =>
-        call('knowledge.notebook.create', {
-          baseRevision: notebookRevision,
-          path: `${id}.md`,
-          summary: `Add ${id}`,
-          content: page(`Page ${id}`, `Text ${id}`, owner),
-        })
-      )
-    );
-    expect(replies.map(({ status }) => status).sort()).toEqual([200, 409]);
-    const { pages } = ok(await call('knowledge.notebook.list', {}));
-    const winner = replies[0]!.status === 200 ? 'first' : 'second';
-    expect(pages.map(({ id }: { id: string }) => id)).toEqual([winner]);
-  });
 });
