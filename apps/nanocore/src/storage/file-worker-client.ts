@@ -28,6 +28,8 @@ import type {
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerWorkspaceBackupEstimateResult,
+  FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
@@ -39,6 +41,10 @@ import type {
   KnowledgePackageManifest,
   KnowledgePackageMetadata,
 } from './knowledge-package/format.js';
+import type {
+  ServerWorkspaceBackupPurpose,
+  ServerWorkspaceBackupRequestBinding,
+} from './workspace-backup-bundle.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -81,7 +87,10 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'publish-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-export' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -98,7 +107,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'remove-package-files' ||
     request.kind === 'write-knowledge-package-format' ||
     request.kind === 'publish-workspace-export' ||
-    request.kind === 'remove-workspace-export'
+    request.kind === 'remove-workspace-export' ||
+    request.kind === 'capture-workspace-backup'
   );
 }
 
@@ -239,23 +249,11 @@ class SharedFileWorkerClient {
     }
 
     if (mutating) {
-      let abortedAfterPost = Boolean(signal?.aborted);
-      const onAbort = () => {
-        abortedAfterPost = true;
-      };
-      if (signal && !abortedAfterPost) {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      try {
-        const outcome = await workerOutcome;
-        if (abortedAfterPost || signal?.aborted) {
-          throw new FileWorkerError('io_error', 'File operation aborted.');
-        }
-        if (outcome.ok) return outcome.value as T;
-        throw outcome.error;
-      } finally {
-        signal?.removeEventListener('abort', onAbort);
-      }
+      // Once dispatched to the worker, always return the real mutation outcome to the owner so
+      // callers never discard a completed exclusive publication on a mid-flight client abort.
+      const outcome = await workerOutcome;
+      if (outcome.ok) return outcome.value as T;
+      throw outcome.error;
     }
 
     if (!signal) {
@@ -692,4 +690,55 @@ export function fileWorkerRemoveWorkspaceExport(
   return sharedFileWorker
     .call<{ readonly ok: true }>({ kind: 'remove-workspace-export', ...input }, signal)
     .then(() => undefined);
+}
+
+export function fileWorkerEstimateWorkspaceBackup(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly sourceGeneration: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceBackupEstimateResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceBackupEstimateResult>(
+    { kind: 'estimate-workspace-backup', ...input },
+    signal
+  );
+}
+
+export function fileWorkerCaptureWorkspaceBackup(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly backupId: string;
+    readonly sourceGeneration: number;
+    readonly capturedRevision: number;
+    readonly purpose: ServerWorkspaceBackupPurpose;
+    readonly request: ServerWorkspaceBackupRequestBinding | null;
+    readonly createdAt: string;
+    readonly maxAllowedBytes?: number | undefined;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceBackupVerifyResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceBackupVerifyResult>(
+    { kind: 'capture-workspace-backup', ...input },
+    signal
+  );
+}
+
+export function fileWorkerVerifyWorkspaceBackup(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly backupId: string;
+    readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
+    readonly expectedSourceGeneration?: number | undefined;
+    readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceBackupVerifyResult> {
+  return sharedFileWorker.call<FileWorkerWorkspaceBackupVerifyResult>(
+    { kind: 'verify-workspace-backup', ...input },
+    signal
+  );
 }

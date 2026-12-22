@@ -127,6 +127,7 @@ async function capture() {
     workspaceId,
     backupId,
     purpose: 'backup',
+    requestId: randomUUID(),
   });
   return backupId;
 }

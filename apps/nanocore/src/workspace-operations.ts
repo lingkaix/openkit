@@ -1530,6 +1530,9 @@ export function createWorkspaceOperations(
           workspaceId: value.workspaceId,
           backupId: value.backupId,
           purpose: value.purpose,
+          requestId: lifecycleRequestId(context),
+          fileAdmission,
+          signal: context.signal,
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -1544,6 +1547,7 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           backupId: value.backupId,
+          signal: context.signal,
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -1579,6 +1583,8 @@ export function createWorkspaceOperations(
           backupId: value.backupId,
           requestId: value.requestId,
           acknowledgeLostSafety: value.acknowledgeLostSafety,
+          fileAdmission,
+          signal: context.signal,
         });
       } catch (error) {
         throwWorkspaceError(error);

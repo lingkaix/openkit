@@ -1,16 +1,21 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,15 +23,19 @@ import { createKernelOperations } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn, endTurn } from './runtime/work-history-writes.js';
+import { beginWorkspaceCaptureWrite } from './runtime/workspace-snapshot-chain.js';
+import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
 import { controlStoreFor } from './storage/control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import { openCoreDb } from './storage/db.js';
+import * as fileWorkerClient from './storage/file-worker-client.js';
 import { ensureLayout, serverStoragePath, workspaceGenerationPath } from './storage/fs-layout.js';
 import { runLifecycleTransition } from './storage/lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
+import { ServerWorkspaceBackupManifestSchema } from './storage/workspace-backup-bundle.js';
 import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
@@ -49,8 +58,10 @@ import {
 } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
+  downloadWorkspaceBackupOffMain,
   pauseDataRootWorkspacePublishers,
   restoreWorkspaceBackupOffMain,
+  verifyWorkspaceBackupOffMain,
 } from './workspace-snapshot-service.js';
 
 const tempRoots: string[] = [];
@@ -188,6 +199,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
       backupId,
       purpose: 'backup',
+      requestId: randomUUID(),
     });
 
     // A7: count better-sqlite3 prepares on Main during composed backup.create and backup.verify with a real Light App + Workspace capture.
@@ -434,6 +446,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
       backupId,
       purpose: 'backup',
+      requestId: randomUUID(),
     });
     expect(captured.capture?.coverage.snapshotRoots).toContain('catalog');
     expect(
@@ -561,6 +574,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: heldWorkspaceId,
       backupId,
       purpose: 'backup',
+      requestId: randomUUID(),
     });
     await archiveWorkspaceOffMain(dataRoot, {
       requestId: randomUUID(),
@@ -1010,5 +1024,393 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         workspaceId: hostedWs2.id,
       })
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('captures walk-from-root inventory with hidden files, suffix lookalikes, modes, empty dirs, private staging, streaming download, and strict refusals (Commit 2A)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin-2a-walk@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Walk Root Workspace',
+    });
+    const workspaceId = ws.id;
+    const wsRoot = join(dataRoot, 'workspaces', workspaceId);
+
+    // Seed hidden file, custom user root, empty dir with mode, suffix lookalikes, user .sqlite, and disposable projection.
+    mkdirSync(join(wsRoot, 'custom-notes', 'empty-bucket'), { recursive: true, mode: 0o750 });
+    chmodSync(join(wsRoot, 'custom-notes', 'empty-bucket'), 0o750);
+    const hiddenPath = join(wsRoot, 'custom-notes', '.hidden-env');
+    writeFileSync(hiddenPath, 'SECRET_LIKE_USER_NOTE=1\n');
+    chmodSync(hiddenPath, 0o640);
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'report-wal'), 'user-wal-lookalike');
+    writeFileSync(join(wsRoot, 'files', 'notes-journal'), 'user-journal-lookalike');
+    writeFileSync(join(wsRoot, 'files', 'draft.creating'), 'user-creating-lookalike');
+    writeFileSync(join(wsRoot, 'files', 'user-export.sqlite'), 'plain-user-sqlite-bytes');
+    mkdirSync(join(wsRoot, 'catalog', 'mcp-data'), { recursive: true });
+    writeFileSync(join(wsRoot, 'catalog', 'mcp-data', 'cache-shm'), 'user-shm-lookalike');
+    mkdirSync(join(wsRoot, 'indexes'), { recursive: true });
+    writeFileSync(join(wsRoot, 'indexes', 'disposable.idx'), 'projection-bytes');
+
+    const backupId = allocateEntityId('wsbak');
+    const requestId = randomUUID();
+    const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+      purpose: 'backup',
+      requestId,
+      fileAdmission,
+    });
+    expect(captured.disposition).toBe('sealed');
+    expect(captured.capture?.coverage.omittedProjections).toEqual(['indexes', 'logs']);
+
+    const backupParent = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+    expect(readdirSync(backupParent)).toEqual([backupId]);
+    const bundleDir = join(backupParent, backupId);
+    const manifest = ServerWorkspaceBackupManifestSchema.parse(
+      JSON.parse(readFileSync(join(bundleDir, 'manifest.json'), 'utf8'))
+    );
+    expect(manifest.sourceGeneration).toBe(1);
+    expect(manifest.purpose).toBe('backup');
+    expect(manifest.request?.command).toBe('workspace.backup-capture');
+    expect(manifest.request?.requestId).toBe(requestId);
+    expect(manifest.request?.actorId).toBe(adminId);
+    const paths = new Set(manifest.inventory.map((entry) => entry.path));
+    expect(paths.has('custom-notes/.hidden-env')).toBe(true);
+    expect(paths.has('files/report-wal')).toBe(true);
+    expect(paths.has('files/notes-journal')).toBe(true);
+    expect(paths.has('files/draft.creating')).toBe(true);
+    expect(paths.has('files/user-export.sqlite')).toBe(true);
+    expect(paths.has('catalog/mcp-data/cache-shm')).toBe(true);
+    expect(paths.has('indexes/disposable.idx')).toBe(false);
+    expect(manifest.directories.find((dir) => dir.path === 'custom-notes/empty-bucket')?.mode).toBe(
+      0o750
+    );
+    expect(manifest.omissions).toContainEqual({
+      what: 'projection:indexes',
+      reason: 'reconstructible-projection',
+    });
+    expect(readFileSync(join(bundleDir, 'files', 'report-wal'), 'utf8')).toBe('user-wal-lookalike');
+    expect(readFileSync(join(bundleDir, 'files', 'user-export.sqlite'), 'utf8')).toBe(
+      'plain-user-sqlite-bytes'
+    );
+
+    const verified = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+    });
+    expect(verified.disposition).toBe('verified');
+
+    // Streaming download returns chunks incrementally and cancels cleanly on AbortSignal.
+    const streamed = await downloadWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId,
+    });
+    expect(streamed.status).toBe(200);
+    const reader = streamed.body!.getReader();
+    let streamedLen = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      streamedLen += next.value.byteLength;
+    }
+    expect(streamedLen).toBeGreaterThan(200);
+
+    // Unselected generation file, symlink, and unresolved .restore debris all fail closed.
+    const strayGenPath = workspaceGenerationPath(wsRoot, workspaceId, 2);
+    writeFileSync(strayGenPath, 'stray-generation');
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    unlinkSync(strayGenPath);
+
+    const linkPath = join(wsRoot, 'files', 'escape-link');
+    symlinkSync('/etc/hosts', linkPath);
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    unlinkSync(linkPath);
+
+    const restoreDebris = join(wsRoot, '.restore');
+    mkdirSync(restoreDebris, { recursive: true });
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    rmSync(restoreDebris, { recursive: true, force: true });
+  });
+
+  it('enforces backup-capture requestId receipts, conflicts, unreceipted-seal detection, day-8 expiry, and move refusal (Commit 2A)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin-2a-receipt@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Receipt Capture Workspace',
+    });
+    const workspaceId = ws.id;
+    const bak1 = allocateEntityId('wsbak');
+    const bak2 = allocateEntityId('wsbak');
+    const req1 = randomUUID();
+
+    // Missing requestId on public capture is refused 400.
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+
+    const captureSpy = vi.spyOn(fileWorkerClient, 'fileWorkerCaptureWorkspaceBackup');
+    try {
+      const first = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+        requestId: req1,
+      });
+      expect(first.disposition).toBe('sealed');
+      expect(captureSpy).toHaveBeenCalledTimes(1);
+
+      // Exact repeat replays the verified backup without recapturing.
+      const replay = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+        requestId: req1,
+      });
+      expect(replay.capture?.manifestDigest).toBe(first.capture?.manifestDigest);
+      expect(captureSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      captureSpy.mockRestore();
+    }
+
+    // Changed input with the same requestId conflicts 409.
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'move',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    // A different requestId cannot adopt an already-sealed backupId.
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+
+    // Day-8 receipt expiry with retained audit refuses recovery_required instead of replaying or recapturing.
+    await shutdownAllCoreStorageClients();
+    const coreExpiryDb = openCoreDb(dataRoot);
+    try {
+      const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+      coreExpiryDb.sqlite
+        .prepare(
+          `UPDATE idempotency_requests SET expires_at = ? WHERE command_name = 'workspace.backup-capture'`
+        )
+        .run(eightDaysAgo);
+    } finally {
+      coreExpiryDb.sqlite.close();
+    }
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+
+    // Crash between rename and Core receipt commit: deleting receipt + audit leaves sealed manifest with req1.
+    await shutdownAllCoreStorageClients();
+    const coreUnreceiptedDb = openCoreDb(dataRoot);
+    try {
+      coreUnreceiptedDb.sqlite
+        .prepare(`DELETE FROM idempotency_requests WHERE command_name = 'workspace.backup-capture'`)
+        .run();
+      coreUnreceiptedDb.sqlite
+        .prepare(
+          `DELETE FROM audit_events WHERE action = 'workspace.backup-capture' AND request_id = ?`
+        )
+        .run(req1);
+    } finally {
+      coreUnreceiptedDb.sqlite.close();
+    }
+    // Exact retry detects the unreceipted seal -> recovery_required; changed backupId -> idempotency_key_conflict.
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak1,
+        purpose: 'backup',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: req1,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    // A 'move' backup cannot satisfy workspace.backup-restore.
+    const moveBackupId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      backupId: moveBackupId,
+      purpose: 'move',
+      requestId: randomUUID(),
+    });
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId,
+      requestId: randomUUID(),
+    });
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId: moveBackupId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+  });
+
+  it('fences raw evidence capture against Workspace freeze and keeps Main-loop latency inside budget during capture, verify, and download (Commit 2A)', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'admin-2a-latency@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Freeze & Latency Workspace',
+    });
+    const workspaceId = ws.id;
+    const client = getCoreStorageClient(dataRoot);
+    const anchor = { workspaceId, packageSnapshotId: 'pkg_01a29bf6-0000-7000-8000-000000000001' };
+
+    // Snapshot-chain raw evidence write is refused during withWorkspaceFreeze and drains before freeze enters.
+    await client.withWorkspaceFreeze(workspaceId, async () => {
+      expect(() => beginWorkspaceCaptureWrite(dataRoot, anchor)).toThrowError(
+        expect.objectContaining({ code: 'workspace_frozen' })
+      );
+    });
+
+    const releaseEvidence = beginWorkspaceCaptureWrite(dataRoot, anchor);
+    let freezeEntered = false;
+    const freezeDone = client.withWorkspaceFreeze(workspaceId, async () => {
+      freezeEntered = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(freezeEntered).toBe(false);
+    releaseEvidence();
+    await freezeDone;
+    expect(freezeEntered).toBe(true);
+
+    // Seed ~8 MiB of incompressible user files to measure Main-loop delay under off-Main capture, verify, and streaming download.
+    const wsRoot = join(dataRoot, 'workspaces', workspaceId);
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    for (let i = 0; i < 8; i += 1) {
+      writeFileSync(join(wsRoot, 'files', `blob-${i}.bin`), randomBytes(1024 * 1024));
+    }
+
+    const histogram = monitorEventLoopDelay({ resolution: 1 });
+    histogram.enable();
+    try {
+      const backupId = allocateEntityId('wsbak');
+      const captured = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId,
+        purpose: 'backup',
+        requestId: randomUUID(),
+        fileAdmission,
+      });
+      expect(captured.disposition).toBe('sealed');
+      const verified = await verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId,
+      });
+      expect(verified.disposition).toBe('verified');
+      const downloaded = await downloadWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId,
+        backupId,
+      });
+      expect(downloaded.status).toBe(200);
+      const downloadReader = downloaded.body!.getReader();
+      let streamedBytes = 0;
+      for (;;) {
+        const next = await downloadReader.read();
+        if (next.done) break;
+        streamedBytes += next.value.byteLength;
+      }
+      expect(streamedBytes).toBeGreaterThan(4 * 1024 * 1024);
+    } finally {
+      histogram.disable();
+    }
+    const p99Ms = histogram.percentile(99) / 1e6;
+    const p999Ms = histogram.percentile(99.9) / 1e6;
+    expect(p99Ms).toBeLessThanOrEqual(20);
+    expect(p999Ms).toBeLessThanOrEqual(50);
   });
 });

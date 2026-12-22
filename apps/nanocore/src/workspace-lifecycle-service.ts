@@ -536,7 +536,6 @@ async function deleteUnderGate(
     const client = getCoreStorageClient(dataRoot);
     const core = coreTarget(dataRoot);
 
-    let recoveryBackupManifestDigest: string | null = null;
     if (!isAlreadyDeleted) {
       const personal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
         kind: 'personal-workspace',
@@ -583,26 +582,10 @@ async function deleteUnderGate(
           workspaceDeletionClosureRoot(dataRoot, input.workspaceId, closureId)
         );
       }
-      // The same publisher gate covers the absence checks and preparation.
-      const backupReport = await captureWorkspaceBackupOffMain(dataRoot, {
-        caller: CORE_CALLER,
-        workspaceId: input.workspaceId,
-        backupId: recoveryBackupId,
-        purpose: 'backup',
-        alreadyGated: true,
-      });
-      if (!backupReport.capture) {
-        throw new OperationError(
-          'recovery_required',
-          'Workspace backup capture did not return capture metadata.',
-          500
-        );
-      }
-      recoveryBackupManifestDigest = backupReport.capture.manifestDigest;
     }
 
-    // Close/checkpoint any open Workspace and Light App DB handles, stage & verify the immutable
-    // retention closure off-Main, commit W8 + Vault seal + receipt + audit, then reap files.
+    // Close/checkpoint any open Workspace and Light App DB handles, capture final backup, stage &
+    // verify the immutable retention closure off-Main, commit W8 + Vault seal + receipt + audit, then reap files.
     if (input.caller.kind !== 'user') {
       throw new OperationError(
         WORKSPACE_ACCESS_DENIED.code,
@@ -613,8 +596,22 @@ async function deleteUnderGate(
     const deleteCaller = input.caller;
     const closedGeneration = reg.record.activeDbGeneration ?? 1;
     const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-    const cleaned = await client.withWorkspaceFreeze(input.workspaceId, async () => {
-      if (!isAlreadyDeleted && recoveryBackupManifestDigest !== null) {
+    const cleaned = await client.withWorkspaceFreeze(input.workspaceId, async (freeze) => {
+      if (!isAlreadyDeleted) {
+        const backupReport = await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: CORE_CALLER,
+          workspaceId: input.workspaceId,
+          backupId: recoveryBackupId,
+          purpose: 'final',
+          withinFreeze: freeze,
+        });
+        if (!backupReport.capture) {
+          throw new OperationError(
+            'recovery_required',
+            'Workspace backup capture did not return capture metadata.',
+            500
+          );
+        }
         await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
           caller: deleteCaller,
           stage: {
@@ -624,7 +621,7 @@ async function deleteUnderGate(
             requestId: input.requestId,
             closureId,
             recoveryBackupId,
-            recoveryBackupManifestDigest,
+            recoveryBackupManifestDigest: backupReport.capture.manifestDigest,
           },
         });
       }

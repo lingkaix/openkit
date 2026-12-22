@@ -215,10 +215,22 @@ function prepareScope(
 }
 
 /**
- * Reaps abandoned `workspace-capture-*` staging directories left behind by a crash during
- * backup or deletion capture (RG-TA-6). Runs strictly after the exclusive Data Root lock is held.
+ * Reaps abandoned private capture staging directories (`server/backups/.staging/workspaces/**` and
+ * legacy `workspace-capture-*` staging directories) left behind by a crash during backup or
+ * deletion capture (RG-TA-6). Runs strictly after the exclusive Data Root lock is held, never
+ * touching sealed backup bundles.
  */
 function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
+  const privateStagingRoot = join(dataRoot, 'server', 'backups', '.staging', 'workspaces');
+  if (existsSync(privateStagingRoot)) {
+    for (const wsEntry of readdirSync(privateStagingRoot, { withFileTypes: true })) {
+      if (!wsEntry.isDirectory()) continue;
+      const wsStageDir = join(privateStagingRoot, wsEntry.name);
+      for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
+        rmSync(join(wsStageDir, entry.name), { recursive: true, force: true });
+      }
+    }
+  }
   const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces');
   if (!existsSync(backupsRoot)) return;
   for (const wsEntry of readdirSync(backupsRoot, { withFileTypes: true })) {

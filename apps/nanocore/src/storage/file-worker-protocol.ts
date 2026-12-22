@@ -15,6 +15,11 @@ import type {
   KnowledgePackageLimits,
   KnowledgePackageMetadata,
 } from './knowledge-package/format.js';
+import type {
+  ServerWorkspaceBackupManifest,
+  ServerWorkspaceBackupPurpose,
+  ServerWorkspaceBackupRequestBinding,
+} from './workspace-backup-bundle.js';
 
 /**
  * Closed typed request/reply envelope for the shared off-Main file worker thread.
@@ -228,6 +233,36 @@ export type FileWorkerRequest =
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly exportId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'estimate-workspace-backup';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly sourceGeneration: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'capture-workspace-backup';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
+      readonly sourceGeneration: number;
+      readonly capturedRevision: number;
+      readonly purpose: ServerWorkspaceBackupPurpose;
+      readonly request: ServerWorkspaceBackupRequestBinding | null;
+      readonly createdAt: string;
+      readonly maxAllowedBytes?: number | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'verify-workspace-backup';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
+      readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
+      readonly expectedSourceGeneration?: number | undefined;
+      readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -251,6 +286,23 @@ export interface FileWorkerWorkspaceExportPublishResult {
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly checkedFiles: readonly string[];
+}
+
+/** Pre-flight byte forecast computed off-Main across the whole Workspace root before backup admission. */
+export interface FileWorkerWorkspaceBackupEstimateResult {
+  readonly totalPublicationBytes: number;
+  readonly maxFileBytes: number;
+}
+
+/** Result of off-Main Workspace operational backup capture or verification. */
+export interface FileWorkerWorkspaceBackupVerifyResult {
+  readonly bundleDir: string;
+  readonly manifest: ServerWorkspaceBackupManifest;
+  readonly manifestDigest: string;
+  readonly manifestByteLength: number;
+  readonly sealByteLength: number;
+  readonly fileCount: number;
+  readonly totalBytes: number;
 }
 
 /** Result of off-Main Workspace export verification before archive streaming. */
@@ -285,6 +337,8 @@ export interface FileWorkerKnowledgeSearchMatch {
 export type FileWorkerErrorCode =
   | 'invalid_request'
   | 'not_found'
+  | 'conflict'
+  | 'idempotency_key_conflict'
   | 'recovery_required'
   | 'storage_capacity_unavailable'
   | 'io_error';

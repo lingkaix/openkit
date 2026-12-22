@@ -1,13 +1,11 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
   type ArtifactVersionRecord,
   allocateEntityId,
   compareCodeUnits,
-  DeploymentIdSchema,
   deriveEntityId,
   type Item,
   isEntityId,
@@ -112,7 +110,6 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
-  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   type RestoredWorkspaceInvitationSeed,
   type RestoredWorkspaceMemberSeed,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
@@ -149,6 +146,7 @@ import {
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
+import { verifyServerWorkspaceBackupBundleSync } from '../storage/workspace-backup-bundle.js';
 import type {
   WorkspaceProductProjectionInput,
   WorkspaceProductProjectionResult,
@@ -1165,131 +1163,6 @@ const RestoredWorkspaceInvitationSeedSchema = z.strictObject({
 });
 
 const SealedBackupDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const SealedBackupManifestSyncSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  workspaceId: WorkspaceIdSchema,
-  backupId: WorkspaceBackupIdSchema,
-  sourceDeploymentId: DeploymentIdSchema,
-  purpose: z.enum(['backup', 'move']),
-  capturedRevision: z.number().int().positive(),
-  createdAt: z.iso.datetime(),
-  inventory: z.array(
-    z.strictObject({
-      path: z.string().min(1),
-      bytes: z.number().int().nonnegative(),
-      sha256: SealedBackupDigestSchema,
-      mode: z.number().int().nonnegative(),
-    })
-  ),
-});
-const SealedBackupSealSyncSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  workspaceId: WorkspaceIdSchema,
-  backupId: WorkspaceBackupIdSchema,
-  manifestDigest: SealedBackupDigestSchema,
-  sealedAt: z.iso.datetime(),
-});
-
-function walkRegularFilesSync(root: string): string[] {
-  const results: string[] = [];
-  const visit = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const fullPath = join(dir, entry.name);
-      const meta = lstatSync(fullPath);
-      if (meta.isSymbolicLink()) {
-        throw new Error('Sealed backup contains symbolic link.');
-      }
-      if (meta.isDirectory()) {
-        visit(fullPath);
-      } else if (meta.isFile()) {
-        results.push(relative(root, fullPath).split(sep).join('/'));
-      } else {
-        throw new Error('Sealed backup contains unsupported entry.');
-      }
-    }
-  };
-  visit(root);
-  return results.sort(compareCodeUnits);
-}
-
-/**
- * Synchronously verifies a sealed Workspace operational backup bundle inside the storage worker
- * before destructive W8 deletion commits (review-n1-694f1fa66 A5).
- */
-function verifySealedWorkspaceBackupSync(
-  dataRoot: string,
-  workspaceId: string,
-  backupId: string
-): { readonly manifestDigest: string } {
-  const bundleDir = resolveDataRootPath(
-    dataRoot,
-    'server',
-    'backups',
-    'workspaces',
-    workspaceId,
-    backupId
-  );
-  const manifestPath = join(bundleDir, 'manifest.json');
-  const sealPath = join(bundleDir, 'seal.json');
-  if (!existsSync(manifestPath) || !existsSync(sealPath)) {
-    throw new Error('Sealed backup metadata is missing.');
-  }
-  const manifestStat = lstatSync(manifestPath);
-  const sealStat = lstatSync(sealPath);
-  if (
-    !manifestStat.isFile() ||
-    manifestStat.isSymbolicLink() ||
-    !sealStat.isFile() ||
-    sealStat.isSymbolicLink()
-  ) {
-    throw new Error('Sealed backup metadata must be regular files.');
-  }
-  const manifest = SealedBackupManifestSyncSchema.parse(
-    JSON.parse(readFileSync(manifestPath, 'utf8'))
-  );
-  const seal = SealedBackupSealSyncSchema.parse(JSON.parse(readFileSync(sealPath, 'utf8')));
-  const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-  const manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
-  if (
-    manifest.workspaceId !== workspaceId ||
-    manifest.backupId !== backupId ||
-    manifest.sourceDeploymentId !== expectedDeploymentId ||
-    seal.workspaceId !== workspaceId ||
-    seal.backupId !== backupId ||
-    seal.manifestDigest !== manifestDigest
-  ) {
-    throw new Error('Sealed backup metadata mismatch.');
-  }
-  const actualFiles = walkRegularFilesSync(bundleDir).filter(
-    (entry) => entry !== 'manifest.json' && entry !== 'seal.json'
-  );
-  const expectedMap = new Map(manifest.inventory.map((entry) => [entry.path, entry]));
-  if (actualFiles.length !== expectedMap.size) {
-    throw new Error('Sealed backup inventory size mismatch.');
-  }
-  if (!expectedMap.has(PORTABLE_WORKSPACE_DB_RELATIVE_PATH)) {
-    throw new Error('Sealed backup omits Workspace database.');
-  }
-  for (const actual of actualFiles) {
-    if (!expectedMap.has(actual)) {
-      throw new Error('Sealed backup contains unlisted file.');
-    }
-  }
-  for (const entry of manifest.inventory) {
-    const filePath = join(bundleDir, entry.path);
-    const meta = lstatSync(filePath);
-    if (!meta.isFile() || meta.isSymbolicLink()) {
-      throw new Error('Sealed backup entry is not a regular file.');
-    }
-    const bytes = readFileSync(filePath);
-    const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-    if (bytes.byteLength !== entry.bytes || sha256 !== entry.sha256) {
-      throw new Error('Sealed backup file digest mismatch.');
-    }
-  }
-  verifyPortableSqliteIntegrity(join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH), 'workspace');
-  return { manifestDigest };
-}
 
 const WorkspaceLifecycleArchiveCommitSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
@@ -2469,11 +2342,22 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       }
       let verifiedBackup: { readonly manifestDigest: string };
       try {
-        verifiedBackup = verifySealedWorkspaceBackupSync(
-          dataRoot,
-          del.workspaceId,
-          del.recoveryBackupId
-        );
+        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+        verifiedBackup = verifyServerWorkspaceBackupBundleSync({
+          bundleDir: resolveDataRootPath(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            del.workspaceId,
+            del.recoveryBackupId
+          ),
+          expectedWorkspaceId: del.workspaceId,
+          expectedBackupId: del.recoveryBackupId,
+          expectedDeploymentId,
+          expectedSourceGeneration: row.active_db_generation,
+          verifySqlite: verifyPortableSqliteIntegrity,
+        });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
       }
@@ -6602,6 +6486,271 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  backupCaptureLookupReceipt: {
+    kind: 'read',
+    op: 'workspace.backup-capture.lookup-receipt',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceBackupCaptureLookupSchema.safeParse({
+        workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
+        backupId: (payload as { backupId?: unknown } | null)?.backupId,
+        purpose: (payload as { purpose?: unknown } | null)?.purpose,
+        requestId: (payload as { requestId?: unknown } | null)?.requestId,
+      });
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-backup-capture-lookup', 'validate');
+      }
+      return { caller, ...parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { readonly caller: StorageCaller }) => {
+      if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .discriminatedUnion('status', [
+          z.strictObject({ status: z.literal('miss') }),
+          z.strictObject({ status: z.literal('conflict') }),
+          z.strictObject({ status: z.literal('match'), backupId: WorkspaceBackupIdSchema }),
+        ])
+        .parse(value),
+    handler: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly workspaceId: string;
+        readonly backupId: string;
+        readonly purpose: 'backup' | 'move';
+        readonly requestId: string;
+      }
+    ):
+      | { readonly status: 'miss' }
+      | { readonly status: 'conflict' }
+      | { readonly status: 'match'; readonly backupId: string } => {
+      if (input.caller.kind !== 'user') return { status: 'miss' };
+      const key = storageIdempotencyKey('workspace.backup-capture', input.requestId, {
+        workspaceId: input.workspaceId,
+        actorId: input.caller.userId,
+      });
+      const expectedInputHash = sha256CanonicalJson({
+        workspaceId: input.workspaceId,
+        backupId: input.backupId,
+        purpose: input.purpose,
+      });
+      const receipt = ctx.tx.get<{
+        readonly command_name: string;
+        readonly input_hash: string;
+        readonly response_kind: string;
+        readonly response_id: string;
+        readonly expires_at: string | null;
+      }>(
+        `SELECT command_name, input_hash, response_kind, response_id, expires_at
+         FROM idempotency_requests
+         WHERE request_key = ?`,
+        key
+      );
+      if (receipt) {
+        if (
+          receipt.command_name !== 'workspace.backup-capture' ||
+          receipt.response_kind !== 'workspace_backup' ||
+          !isEntityId('wsbak', receipt.response_id)
+        ) {
+          throw refusal('recovery_required', 'workspace-backup-receipt-shape', 'read');
+        }
+        const expired = receipt.expires_at !== null && Date.parse(receipt.expires_at) <= Date.now();
+        if (!expired) {
+          if (receipt.input_hash !== expectedInputHash) {
+            return { status: 'conflict' };
+          }
+          return { status: 'match', backupId: receipt.response_id };
+        }
+      }
+      const priorAudit = ctx.tx.get<{ readonly resource: string | null }>(
+        `SELECT resource FROM audit_events
+         WHERE workspace_id = ?
+           AND action = 'workspace.backup-capture'
+           AND request_id = ?
+           AND outcome = 'succeeded'
+           AND json_extract(actor_json, '$.kind') = 'user'
+           AND json_extract(actor_json, '$.id') = ?
+         ORDER BY rowid ASC LIMIT 1`,
+        input.workspaceId,
+        input.requestId,
+        input.caller.userId
+      );
+      if (priorAudit) {
+        throw refusal('recovery_required', 'workspace-backup-capture-expired-prior', 'read');
+      }
+      return { status: 'miss' };
+    },
+  },
+
+  backupCaptureRecordReceipt: {
+    kind: 'write',
+    op: 'workspace.backup-capture.record-receipt',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceBackupCaptureReceiptSchema.safeParse({
+        workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
+        backupId: (payload as { backupId?: unknown } | null)?.backupId,
+        purpose: (payload as { purpose?: unknown } | null)?.purpose,
+        requestId: (payload as { requestId?: unknown } | null)?.requestId,
+        manifestDigest: (payload as { manifestDigest?: unknown } | null)?.manifestDigest,
+        capturedRevision: (payload as { capturedRevision?: unknown } | null)?.capturedRevision,
+      });
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-backup-capture-record-receipt', 'validate');
+      }
+      return { caller, ...parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { readonly caller: StorageCaller }) => {
+      if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) =>
+      z.strictObject({ backupId: WorkspaceBackupIdSchema }).parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly backupId: string }) => input.backupId,
+      key: (result: { readonly backupId: string }) => result.backupId,
+      project: (
+        tx: StorageReadTx,
+        input: {
+          readonly backupId: string;
+          readonly workspaceId: string;
+          readonly requestId: string;
+          readonly caller: StorageCaller;
+        }
+      ) => {
+        if (input.caller.kind !== 'user') {
+          throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-backup-project-actor', 'project');
+        }
+        const audit = tx.get<{ readonly resource: string | null }>(
+          `SELECT resource FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace.backup-capture'
+             AND request_id = ?
+             AND outcome = 'succeeded'
+             AND json_extract(actor_json, '$.kind') = 'user'
+             AND json_extract(actor_json, '$.id') = ?
+           ORDER BY rowid ASC LIMIT 1`,
+          input.workspaceId,
+          input.requestId,
+          input.caller.userId
+        );
+        if (!audit || audit.resource !== `workspace-backup:${input.backupId}`) {
+          throw refusal('recovery_required', 'workspace-backup-audit-missing', 'project');
+        }
+        return { backupId: input.backupId };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.backup-capture',
+      ttlMs: 7 * 24 * 60 * 60 * 1000,
+      keyFromInput: (input: {
+        readonly caller: StorageCaller;
+        readonly workspaceId: string;
+        readonly backupId: string;
+        readonly purpose: 'backup' | 'move';
+        readonly requestId: string;
+      }) => ({
+        requestId: input.requestId,
+        scope: {
+          workspaceId: input.workspaceId,
+          actorId: input.caller.kind === 'user' ? input.caller.userId : 'core',
+        },
+        semanticInput: {
+          workspaceId: input.workspaceId,
+          backupId: input.backupId,
+          purpose: input.purpose,
+        },
+        responseKind: 'workspace_backup',
+        responseId: input.backupId,
+      }),
+      authorizeReplay: (ctx, input: { readonly caller: StorageCaller }) => {
+        if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly workspaceId: string;
+          readonly requestId: string;
+        }
+      ) => {
+        if (input.caller.kind !== 'user') return undefined;
+        const prior = tx.get<{ readonly ok: number }>(
+          `SELECT 1 AS ok FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace.backup-capture'
+             AND request_id = ?
+             AND outcome = 'succeeded'
+             AND json_extract(actor_json, '$.kind') = 'user'
+             AND json_extract(actor_json, '$.id') = ?
+           LIMIT 1`,
+          input.workspaceId,
+          input.requestId,
+          input.caller.userId
+        );
+        if (prior) {
+          throw refusal('recovery_required', 'workspace-backup-capture-prior-effect', 'replay');
+        }
+        return undefined;
+      },
+    },
+    handler: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly workspaceId: string;
+        readonly backupId: string;
+        readonly purpose: 'backup' | 'move';
+        readonly requestId: string;
+        readonly manifestDigest: string;
+        readonly capturedRevision: number;
+      }
+    ): void => {
+      if (input.caller.kind !== 'user') {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-backup-capture-actor', 'write');
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.workspaceId,
+          action: 'workspace.backup-capture',
+          category: 'command',
+          actor: { kind: 'user', id: input.caller.userId },
+          requestId: input.requestId,
+          outcome: 'succeeded',
+          resource: `workspace-backup:${input.backupId}`,
+          resourceRevision: input.capturedRevision,
+          severity: 'info',
+          summary: `Workspace ${input.purpose} backup ${input.backupId} sealed (${input.manifestDigest}).`,
+        })
+      );
+    },
+  },
+
   backupSnapshotWorkerStage: {
     kind: 'write',
     op: 'workspace.backup.snapshot-stage',
@@ -6693,6 +6842,18 @@ export async function readCoreWorkspaceRegistryOffMain(
     { caller, query }
   );
 }
+
+const WorkspaceBackupCaptureLookupSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  backupId: WorkspaceBackupIdSchema,
+  purpose: z.enum(['backup', 'move']),
+  requestId: RequestIdSchema,
+});
+
+const WorkspaceBackupCaptureReceiptSchema = WorkspaceBackupCaptureLookupSchema.extend({
+  manifestDigest: SealedBackupDigestSchema,
+  capturedRevision: z.number().int().positive(),
+});
 
 const WorkspaceExportSnapshotPayloadSchema = z.strictObject({
   workspaceId: z.string().min(1),

@@ -1,47 +1,47 @@
-import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import {
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { dirname, join, relative, sep } from 'node:path';
+import { constants, existsSync } from 'node:fs';
+import { chmod, copyFile, mkdir, open, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
-import { compareCodeUnits, DeploymentIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
-  WorkspaceBackupIdSchema,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import { syncCanonicalDirectory, syncCanonicalTree } from '@openkit/storage';
-import { z } from 'zod';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { OperationError } from './operation-error.js';
-import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
-  readDataRootLayoutMarker,
-  resolveDataRootPath,
-  workspaceGenerationPath,
-} from './storage/fs-layout.js';
+  FileAdmissionError,
+  type FileStorageAdmission,
+} from './storage/artifacts/file-admission.js';
+import { getCoreStorageClient, type WorkspaceFreeze } from './storage/core-write-entry.js';
 import {
-  isProvenSqliteSidecarPath,
+  FileWorkerError,
+  fileWorkerCaptureWorkspaceBackup,
+  fileWorkerEstimateWorkspaceBackup,
+  fileWorkerVerifyWorkspaceBackup,
+} from './storage/file-worker-client.js';
+import { resolveDataRootPath, workspaceGenerationPath } from './storage/fs-layout.js';
+import {
   isSqliteDatabasePath,
-  LIGHT_APP_DB_BASENAME,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   removeUnpublishedWorkspaceGeneration,
 } from './storage/migrate.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
-import { workspaceArchiveHeader } from './storage/workspace-archive.js';
+import {
+  assertWorkspaceArchiveFilePath,
+  workspaceArchiveHeader,
+} from './storage/workspace-archive.js';
+import {
+  type ServerWorkspaceBackupManifest,
+  type ServerWorkspaceBackupPurpose,
+  type ServerWorkspaceBackupRequestBinding,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+} from './storage/workspace-backup-bundle.js';
 import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
@@ -57,35 +57,7 @@ import {
   withWorkspaceMembershipGate,
 } from './workspace-provisioning.js';
 
-const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-
-const InventoryEntrySchema = z.strictObject({
-  path: z.string().min(1),
-  bytes: z.number().int().nonnegative(),
-  sha256: DigestSchema,
-  mode: z.number().int().nonnegative(),
-});
-
-const BackupManifestSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  workspaceId: WorkspaceIdSchema,
-  backupId: WorkspaceBackupIdSchema,
-  sourceDeploymentId: DeploymentIdSchema,
-  purpose: z.enum(['backup', 'move']),
-  capturedRevision: z.number().int().positive(),
-  createdAt: z.iso.datetime(),
-  inventory: z.array(InventoryEntrySchema),
-});
-
-const BackupSealSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  workspaceId: WorkspaceIdSchema,
-  backupId: WorkspaceBackupIdSchema,
-  manifestDigest: DigestSchema,
-  sealedAt: z.iso.datetime(),
-});
-
-type BackupManifest = z.infer<typeof BackupManifestSchema>;
+const STREAM_CHUNK_BYTES = 65_536;
 
 const dataRootPublisherGates = new Map<string, Promise<void>>();
 
@@ -150,67 +122,63 @@ export function workspaceBackupBundleDir(
   return join(workspaceBackupParentDir(dataRoot, workspaceId), backupId);
 }
 
-function toPosixPath(relPath: string): string {
-  return relPath.split(sep).join('/');
-}
-
-async function sha256File(filePath: string): Promise<{
-  readonly bytes: number;
-  readonly sha256: string;
-  readonly mode: number;
-}> {
-  const meta = await lstat(filePath);
-  if (!meta.isFile() || meta.isSymbolicLink()) {
-    throw new OperationError(
-      'workspace_backup_invalid',
-      'Backup tree contains an unsupported entry.',
-      400
-    );
+function mapBackupWorkerError(error: unknown): never {
+  if (error instanceof OperationError) throw error;
+  if (error instanceof FileAdmissionError) {
+    const status =
+      error.code === 'storage_capacity_unavailable'
+        ? 507
+        : error.code === 'file_too_large'
+          ? 413
+          : 400;
+    throw new OperationError(error.code, error.message, status, { cause: error });
   }
-  const bytes = await readFile(filePath);
-  const hash = createHash('sha256').update(bytes).digest('hex');
-  return {
-    bytes: bytes.byteLength,
-    sha256: `sha256:${hash}`,
-    mode: meta.mode & 0o777,
-  };
-}
-
-async function walkRegularFiles(root: string): Promise<string[]> {
-  if (!existsSync(root)) return [];
-  const results: string[] = [];
-  const visit = async (dir: string): Promise<void> => {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-      const meta = await lstat(fullPath);
-      if (meta.isSymbolicLink()) {
-        throw new OperationError(
-          'workspace_backup_invalid',
-          'Backup tree contains an unsupported link.',
-          400
-        );
-      }
-      if (meta.isDirectory()) {
-        await visit(fullPath);
-      } else if (meta.isFile()) {
-        results.push(toPosixPath(relative(root, fullPath)));
-      }
+  if (error instanceof FileWorkerError) {
+    if (error.code === 'not_found') {
+      throw new OperationError('not_found', 'Workspace backup was not found.', 404, {
+        cause: error,
+      });
     }
-  };
-  await visit(root);
-  return results.sort(compareCodeUnits);
+    if (error.code === 'invalid_request') {
+      throw new OperationError('invalid_request', error.message, 400, { cause: error });
+    }
+    if (error.code === 'conflict') {
+      throw new OperationError('conflict', error.message, 409, { cause: error });
+    }
+    if (error.code === 'idempotency_key_conflict') {
+      throw new OperationError('idempotency_key_conflict', error.message, 409, { cause: error });
+    }
+    if (error.code === 'storage_capacity_unavailable') {
+      throw new OperationError('storage_capacity_unavailable', error.message, 507, {
+        cause: error,
+      });
+    }
+    throw new OperationError('recovery_required', error.message, 409, { cause: error });
+  }
+  throwWorkspaceError(error);
 }
 
 function buildSnapshotReport(input: {
   readonly command: WorkspaceSnapshotReport['command'];
   readonly disposition: WorkspaceSnapshotReport['disposition'];
-  readonly manifest: BackupManifest;
+  readonly manifest: ServerWorkspaceBackupManifest;
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
   readonly interruptedTurnIds?: readonly string[] | undefined;
 }): WorkspaceSnapshotReport {
   const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
+  const topRoots = new Set<string>(['db']);
+  for (const entry of input.manifest.inventory) {
+    const first = entry.path.split('/')[0];
+    if (first) topRoots.add(first);
+  }
+  for (const dir of input.manifest.directories) {
+    const first = dir.path.split('/')[0];
+    if (first) topRoots.add(first);
+  }
+  const omittedProjections = input.manifest.omissions
+    .filter((entry) => entry.what.startsWith('projection:'))
+    .map((entry) => entry.what.slice('projection:'.length));
   return WorkspaceSnapshotReportSchema.parse({
     command: input.command,
     disposition: input.disposition,
@@ -227,8 +195,8 @@ function buildSnapshotReport(input: {
       totalBytes,
       coverage: {
         includedAuthorities: ['workspace-db', 'workspace-files'],
-        snapshotRoots: [...PORTABLE_WORKSPACE_SUBDIRS, 'db'],
-        omittedProjections: ['indexes', 'logs', 'projections'],
+        snapshotRoots: [...topRoots].sort(),
+        omittedProjections,
         omittedVolumes: [],
         externalDependencies: [],
       },
@@ -242,272 +210,231 @@ function buildSnapshotReport(input: {
   });
 }
 
-async function verifySealedBundleAt(
-  dataRoot: string,
-  workspaceId: string,
-  backupId: string
-): Promise<{
-  readonly bundleDir: string;
-  readonly manifest: BackupManifest;
-  readonly manifestDigest: string;
-}> {
-  const bundleDir = workspaceBackupBundleDir(dataRoot, workspaceId, backupId);
-  const manifestPath = join(bundleDir, 'manifest.json');
-  const sealPath = join(bundleDir, 'seal.json');
-  if (!existsSync(manifestPath) || !existsSync(sealPath)) {
-    throw new OperationError('not_found', 'Workspace backup was not found.', 404);
-  }
-  let manifest: BackupManifest;
-  let seal: z.infer<typeof BackupSealSchema>;
-  try {
-    manifest = BackupManifestSchema.parse(JSON.parse(await readFile(manifestPath, 'utf8')));
-    seal = BackupSealSchema.parse(JSON.parse(await readFile(sealPath, 'utf8')));
-  } catch (error) {
-    throw new OperationError('invalid_request', 'Workspace backup metadata is invalid.', 400, {
-      cause: error,
-    });
-  }
-  const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-  const manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
-  if (
-    manifest.workspaceId !== workspaceId ||
-    manifest.backupId !== backupId ||
-    manifest.sourceDeploymentId !== expectedDeploymentId ||
-    seal.workspaceId !== workspaceId ||
-    seal.backupId !== backupId ||
-    seal.manifestDigest !== manifestDigest
-  ) {
-    throw new OperationError(
-      'invalid_request',
-      'Workspace backup seal does not match manifest.',
-      400
-    );
-  }
-  const actualFiles = (await walkRegularFiles(bundleDir)).filter(
-    (entry) => entry !== 'manifest.json' && entry !== 'seal.json'
-  );
-  const expectedMap = new Map(manifest.inventory.map((entry) => [entry.path, entry]));
-  if (actualFiles.length !== expectedMap.size) {
-    throw new OperationError(
-      'invalid_request',
-      'Workspace backup files do not match manifest inventory.',
-      400
-    );
-  }
-  for (const actual of actualFiles) {
-    if (!expectedMap.has(actual)) {
-      throw new OperationError('invalid_request', 'Workspace backup contains unlisted files.', 400);
-    }
-  }
-  const client = getCoreStorageClient(dataRoot);
-  const core = coreTarget(dataRoot);
-  for (const entry of manifest.inventory) {
-    const filePath = join(bundleDir, entry.path);
-    if (!existsSync(filePath)) {
-      throw new OperationError(
-        'invalid_request',
-        'Workspace backup is missing an inventoried file.',
-        400
-      );
-    }
-    const observed = await sha256File(filePath);
-    if (observed.bytes !== entry.bytes || observed.sha256 !== entry.sha256) {
-      throw new OperationError(
-        'invalid_request',
-        'Workspace backup file failed integrity verification.',
-        400
-      );
-    }
-    if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) {
-      await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-        caller: CORE_CALLER,
-        task: { kind: 'verify', sqlitePath: filePath, expectedScope: 'workspace' },
-      });
-    } else if (
-      entry.path.startsWith('light-apps/') &&
-      entry.path.endsWith(`/${LIGHT_APP_DB_BASENAME}`)
-    ) {
-      await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-        caller: CORE_CALLER,
-        task: { kind: 'verify', sqlitePath: filePath, expectedScope: 'app' },
-      });
-    }
-  }
-  return { bundleDir, manifest, manifestDigest };
-}
-
-/** Captures a sealed, verified portable backup of one Workspace off-Main (`workspace.backup-capture`). */
+/**
+ * Captures a sealed, verified portable backup of one Workspace off-Main (`workspace.backup-capture`
+ * and internal preservation/final cuts).
+ *
+ * Uses one shared off-Main file-worker walk, consistent SQLite snapshots, bidirectional
+ * verification, single canonical verifier, private staging outside the published backup directory,
+ * destination-filesystem capacity admission, and exact `WorkspaceFreeze` borrowing.
+ */
 export async function captureWorkspaceBackupOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
     readonly workspaceId: string;
     readonly backupId: string;
-    readonly purpose: 'backup' | 'move';
-    readonly alreadyGated?: boolean | undefined;
+    readonly purpose: ServerWorkspaceBackupPurpose;
+    readonly requestId?: string | undefined;
+    readonly requestBinding?: ServerWorkspaceBackupRequestBinding | null | undefined;
+    readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly withinFreeze?: WorkspaceFreeze | undefined;
+    readonly signal?: AbortSignal | undefined;
   }
 ): Promise<WorkspaceSnapshotReport> {
   requireAdministratorCaller(input.caller);
+  const isPublicCommand =
+    (input.purpose === 'backup' || input.purpose === 'move') && input.caller.kind === 'user';
+  let publicRequestId: string | undefined;
+  let requestBinding: ServerWorkspaceBackupRequestBinding | null = input.requestBinding ?? null;
+  if (isPublicCommand) {
+    const parsedReq = RequestIdSchema.safeParse(input.requestId);
+    if (!parsedReq.success) {
+      throw new OperationError('invalid_request', 'Invalid request identifier.', 400);
+    }
+    publicRequestId = parsedReq.data;
+    requestBinding = {
+      command: 'workspace.backup-capture',
+      requestId: publicRequestId,
+      actorId: input.caller.userId,
+      inputHash: sha256CanonicalJson({
+        workspaceId: input.workspaceId,
+        backupId: input.backupId,
+        purpose: input.purpose,
+      }),
+    };
+  }
+
   const execute = async (): Promise<WorkspaceSnapshotReport> => {
     try {
-      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-        kind: 'registry',
-        workspaceId: input.workspaceId,
-      });
-      if (
-        reg.kind !== 'registry' ||
-        !reg.record ||
-        reg.record.lifecycleState === 'deleted' ||
-        reg.record.activeDbGeneration === null
-      ) {
-        throw new OperationError(
-          'workspace_lifecycle_conflict',
-          'Workspace state does not permit backup capture.',
-          409
-        );
-      }
-      const finalBundleDir = workspaceBackupBundleDir(dataRoot, input.workspaceId, input.backupId);
-      if (existsSync(finalBundleDir)) {
-        const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
-        return buildSnapshotReport({
-          command: 'capture',
-          disposition: 'sealed',
-          manifest: verified.manifest,
-          manifestDigest: verified.manifestDigest,
-          currentRevision: reg.record.registryRevision,
-        });
-      }
-
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-      const sourceDbPath = workspaceGenerationPath(
-        workspaceRoot,
-        input.workspaceId,
-        reg.record.activeDbGeneration
-      );
-      const backupParent = workspaceBackupParentDir(dataRoot, input.workspaceId);
-      await mkdir(backupParent, { recursive: true });
-      const stageDir = await mkdtemp(join(backupParent, 'workspace-capture-'));
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
 
-      try {
-        await client.withWorkspaceFreeze(input.workspaceId, async () => {
-          const destDbPath = join(stageDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
-          await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-            caller: CORE_CALLER,
-            task: {
-              kind: 'snapshot',
-              sourcePath: sourceDbPath,
-              destinationPath: destDbPath,
-              scrubVault: true,
+      const lookupAndReplayPublicReceipt = async (): Promise<WorkspaceSnapshotReport | null> => {
+        if (!isPublicCommand || publicRequestId === undefined) return null;
+        const lookup = await client.read(
+          core,
+          workspaceStorageOperations.ops.backupCaptureLookupReceipt,
+          {
+            caller: input.caller,
+            workspaceId: input.workspaceId,
+            backupId: input.backupId,
+            purpose: input.purpose as 'backup' | 'move',
+            requestId: publicRequestId,
+          },
+          { signal: input.signal }
+        );
+        if (lookup.status === 'conflict') {
+          throw new OperationError(
+            'idempotency_key_conflict',
+            'The requestId was already used for different command input.',
+            409
+          );
+        }
+        if (lookup.status === 'match') {
+          const verified = await fileWorkerVerifyWorkspaceBackup(
+            {
+              dataRoot,
+              workspaceId: input.workspaceId,
+              backupId: lookup.backupId,
+              expectedPurposes: [input.purpose],
+              expectedRequest: requestBinding,
             },
+            input.signal
+          );
+          const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+            kind: 'registry',
+            workspaceId: input.workspaceId,
           });
-
-          for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-            const srcSubdir = join(workspaceRoot, subdir);
-            if (!existsSync(srcSubdir)) continue;
-            const relFiles = await walkRegularFiles(srcSubdir);
-            const knownLightAppDbFiles =
-              subdir === 'light-apps'
-                ? new Set(
-                    relFiles.filter(
-                      (relFile) =>
-                        relFile.endsWith(`/${LIGHT_APP_DB_BASENAME}`) &&
-                        !relFile.includes('/snapshots/')
-                    )
-                  )
-                : new Set<string>();
-            for (const relFile of relFiles) {
-              if (isProvenSqliteSidecarPath(relFile, knownLightAppDbFiles)) continue;
-              const fullRel = `${subdir}/${relFile}`;
-              const srcFile = join(srcSubdir, relFile);
-              const dstFile = join(stageDir, fullRel);
-              await mkdir(dirname(dstFile), { recursive: true });
-              if (knownLightAppDbFiles.has(relFile)) {
-                await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-                  caller: CORE_CALLER,
-                  task: {
-                    kind: 'snapshot',
-                    sourcePath: srcFile,
-                    destinationPath: dstFile,
-                    scrubVault: false,
-                  },
-                });
-              } else {
-                await copyFile(srcFile, dstFile);
-              }
-            }
-          }
-        });
-
-        const stagedFiles = await walkRegularFiles(stageDir);
-        const inventory: Array<z.infer<typeof InventoryEntrySchema>> = [];
-        for (const relPath of stagedFiles) {
-          const info = await sha256File(join(stageDir, relPath));
-          inventory.push({
-            path: relPath,
-            bytes: info.bytes,
-            sha256: info.sha256,
-            mode: info.mode,
+          return buildSnapshotReport({
+            command: 'capture',
+            disposition: 'sealed',
+            manifest: verified.manifest,
+            manifestDigest: verified.manifestDigest,
+            ...(reg.kind === 'registry' && reg.record
+              ? { currentRevision: reg.record.registryRevision }
+              : {}),
           });
         }
-        const nowIso = new Date().toISOString();
-        const manifest: BackupManifest = BackupManifestSchema.parse({
-          schemaVersion: 1,
-          workspaceId: input.workspaceId,
-          backupId: input.backupId,
-          sourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-          purpose: input.purpose,
-          capturedRevision: reg.record.registryRevision,
-          createdAt: nowIso,
-          inventory,
-        });
-        const manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
-        const seal = BackupSealSchema.parse({
-          schemaVersion: 1,
-          workspaceId: input.workspaceId,
-          backupId: input.backupId,
-          manifestDigest,
-          sealedAt: nowIso,
-        });
-        await writeFile(join(stageDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-        await writeFile(join(stageDir, 'seal.json'), `${JSON.stringify(seal, null, 2)}\n`);
-        syncCanonicalTree(stageDir);
-        await rename(stageDir, finalBundleDir);
-        syncCanonicalDirectory(backupParent);
+        return null;
+      };
 
-        return buildSnapshotReport({
-          command: 'capture',
-          disposition: 'sealed',
-          manifest,
-          manifestDigest,
-          currentRevision: reg.record.registryRevision,
+      // 1. For public capture with a requestId, check Core receipt first before acquiring freeze or touching disk.
+      const earlyReplay = await lookupAndReplayPublicReceipt();
+      if (earlyReplay) return earlyReplay;
+
+      // 2. Capture under the real Workspace freeze (borrowing an existing freeze when nested).
+      const captured = await client.withWorkspaceFreeze(
+        input.workspaceId,
+        async () => {
+          const racedReplay = await lookupAndReplayPublicReceipt();
+          if (racedReplay) {
+            return { replay: racedReplay } as const;
+          }
+          const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+            kind: 'registry',
+            workspaceId: input.workspaceId,
+          });
+          if (
+            reg.kind !== 'registry' ||
+            !reg.record ||
+            (reg.record.lifecycleState !== 'active' &&
+              reg.record.lifecycleState !== 'archived' &&
+              !(input.purpose === 'preservation' && reg.record.lifecycleState === 'restoring')) ||
+            reg.record.activeDbGeneration === null
+          ) {
+            throw new OperationError(
+              'workspace_lifecycle_conflict',
+              'Workspace state does not permit backup capture.',
+              409
+            );
+          }
+          const sourceGeneration = reg.record.activeDbGeneration;
+          const capturedRevision = reg.record.registryRevision;
+          const estimate = await fileWorkerEstimateWorkspaceBackup(
+            { dataRoot, workspaceId: input.workspaceId, sourceGeneration },
+            input.signal
+          );
+          const backupParent = workspaceBackupParentDir(dataRoot, input.workspaceId);
+          const reservation = input.fileAdmission
+            ? await input.fileAdmission.forPath(backupParent).reserveAsync(
+                {
+                  stagingBytes: BigInt(estimate.maxFileBytes),
+                  extractionBytes: 0n,
+                  derivativeBytes: 0n,
+                  publicationBytes: BigInt(estimate.totalPublicationBytes),
+                },
+                input.signal ? { signal: input.signal } : undefined
+              )
+            : null;
+          try {
+            const published = await fileWorkerCaptureWorkspaceBackup(
+              {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                backupId: input.backupId,
+                sourceGeneration,
+                capturedRevision,
+                purpose: input.purpose,
+                request: requestBinding,
+                createdAt: new Date().toISOString(),
+                ...(reservation ? { maxAllowedBytes: estimate.totalPublicationBytes } : {}),
+              },
+              input.signal
+            );
+            reservation?.recordWritten(
+              published.totalBytes + published.manifestByteLength + published.sealByteLength
+            );
+            return { replay: null, published, capturedRevision } as const;
+          } finally {
+            reservation?.release();
+          }
+        },
+        {
+          ...(input.withinFreeze ? { within: input.withinFreeze } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        }
+      );
+
+      if (captured.replay) return captured.replay;
+
+      // 3. Record Core receipt & Audit for public capture commands after durable publication.
+      // Never abort this commit after exclusive publication succeeded, so a late client disconnect
+      // still accounts for the published bundle and replays cleanly on retry.
+      if (isPublicCommand && publicRequestId !== undefined) {
+        await client.write(core, workspaceStorageOperations.ops.backupCaptureRecordReceipt, {
+          caller: input.caller,
+          workspaceId: input.workspaceId,
+          backupId: input.backupId,
+          purpose: input.purpose as 'backup' | 'move',
+          requestId: publicRequestId,
+          manifestDigest: captured.published.manifestDigest,
+          capturedRevision: captured.capturedRevision,
         });
-      } catch (error) {
-        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-        throw error;
       }
+
+      return buildSnapshotReport({
+        command: 'capture',
+        disposition: 'sealed',
+        manifest: captured.published.manifest,
+        manifestDigest: captured.published.manifestDigest,
+        currentRevision: captured.capturedRevision,
+      });
     } catch (error) {
-      throwWorkspaceError(error);
+      mapBackupWorkerError(error);
     }
   };
-  return input.alreadyGated
+  return input.withinFreeze
     ? execute()
     : withWorkspacePublisherGate(dataRoot, input.workspaceId, execute);
 }
 
-/** Verifies an existing local sealed Workspace backup bundle (`workspace.backup-verify`). */
+/** Verifies an existing local sealed Workspace backup bundle off-Main (`workspace.backup-verify`). */
 export async function verifyWorkspaceBackupOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
     readonly workspaceId: string;
     readonly backupId: string;
+    readonly signal?: AbortSignal | undefined;
   }
 ): Promise<WorkspaceSnapshotReport> {
   requireAdministratorCaller(input.caller);
   try {
-    const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
+    const verified = await fileWorkerVerifyWorkspaceBackup(
+      { dataRoot, workspaceId: input.workspaceId, backupId: input.backupId },
+      input.signal
+    );
     const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: input.workspaceId,
@@ -522,11 +449,11 @@ export async function verifyWorkspaceBackupOffMain(
         : {}),
     });
   } catch (error) {
-    throwWorkspaceError(error);
+    mapBackupWorkerError(error);
   }
 }
 
-/** Streams a verified sealed Workspace backup bundle as Zstd tar (`workspace.backup-download`). */
+/** Streams a verified sealed Workspace backup bundle incrementally as Zstd tar (`workspace.backup-download`). */
 export async function downloadWorkspaceBackupOffMain(
   dataRoot: string,
   input: {
@@ -538,32 +465,111 @@ export async function downloadWorkspaceBackupOffMain(
 ): Promise<Response> {
   requireAdministratorCaller(input.caller);
   try {
-    const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
+    const verified = await fileWorkerVerifyWorkspaceBackup(
+      { dataRoot, workspaceId: input.workspaceId, backupId: input.backupId },
+      input.signal
+    );
     const { bundleDir, manifest } = verified;
+    const signal = input.signal;
+    const filesToStream: ReadonlyArray<{
+      readonly path: string;
+      readonly bytes: number;
+      readonly mode: number;
+    }> = [
+      { path: WORKSPACE_BACKUP_MANIFEST_FILE, bytes: verified.manifestByteLength, mode: 0o600 },
+      { path: WORKSPACE_BACKUP_SEAL_FILE, bytes: verified.sealByteLength, mode: 0o600 },
+      ...manifest.inventory.map((entry) => ({
+        path: entry.path,
+        bytes: entry.bytes,
+        mode: entry.mode,
+      })),
+    ];
+
     const chunks = async function* (): AsyncGenerator<Buffer> {
-      for (const metaPath of ['manifest.json', 'seal.json']) {
-        const bytes = await readFile(join(bundleDir, metaPath));
-        yield workspaceArchiveHeader(metaPath, 'file', bytes.byteLength, 0o600);
-        yield bytes;
-        if (bytes.byteLength % 512 !== 0) {
-          yield Buffer.alloc(512 - (bytes.byteLength % 512));
+      const emittedDirs = new Set<string>();
+      for (const dir of manifest.directories) {
+        if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
+        assertWorkspaceArchiveFilePath(dir.path);
+        const dirTar = `${dir.path}/`;
+        if (!emittedDirs.has(dirTar)) {
+          emittedDirs.add(dirTar);
+          yield workspaceArchiveHeader(dirTar, 'directory', 0, dir.mode);
         }
       }
-      for (const entry of manifest.inventory) {
-        const bytes = await readFile(join(bundleDir, entry.path));
-        yield workspaceArchiveHeader(entry.path, 'file', bytes.byteLength, entry.mode);
-        yield bytes;
-        if (bytes.byteLength % 512 !== 0) {
-          yield Buffer.alloc(512 - (bytes.byteLength % 512));
+      for (const entry of filesToStream) {
+        if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
+        assertWorkspaceArchiveFilePath(entry.path);
+        const parts = entry.path.split('/');
+        for (let i = 1; i < parts.length; i += 1) {
+          const dirTar = `${parts.slice(0, i).join('/')}/`;
+          if (!emittedDirs.has(dirTar)) {
+            emittedDirs.add(dirTar);
+            yield workspaceArchiveHeader(dirTar, 'directory', 0);
+          }
+        }
+        const fullPath = join(bundleDir, ...parts);
+        const handle = await open(
+          fullPath,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+        );
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(entry.bytes)) {
+            throw new Error(`Workspace backup member changed before stream: ${entry.path}`);
+          }
+          yield workspaceArchiveHeader(entry.path, 'file', entry.bytes, entry.mode);
+          let remaining = entry.bytes;
+          let readTotal = 0;
+          while (remaining > 0) {
+            if (signal?.aborted) throw new Error('Workspace backup stream aborted.');
+            const chunkBuf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, remaining));
+            const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.byteLength, null);
+            if (bytesRead === 0) break;
+            const slice =
+              bytesRead === chunkBuf.byteLength ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+            readTotal += bytesRead;
+            remaining -= bytesRead;
+            yield slice;
+          }
+          const after = await handle.stat({ bigint: true });
+          if (
+            readTotal !== entry.bytes ||
+            before.dev !== after.dev ||
+            before.ino !== after.ino ||
+            before.mtimeNs !== after.mtimeNs ||
+            before.ctimeNs !== after.ctimeNs ||
+            before.size !== after.size ||
+            after.nlink !== 1n
+          ) {
+            throw new Error(`Workspace backup member changed during stream: ${entry.path}`);
+          }
+          const pad = (512 - (entry.bytes % 512)) % 512;
+          if (pad > 0) yield Buffer.alloc(pad);
+        } finally {
+          await handle.close();
         }
       }
       yield Buffer.alloc(1024);
     };
-    const archive = Readable.from(chunks(), { objectMode: false, highWaterMark: 65536 });
+
+    const archive = Readable.from(chunks(), {
+      objectMode: false,
+      highWaterMark: STREAM_CHUNK_BYTES,
+    });
     const compressed = createZstdCompress();
-    void pipeline(archive, compressed, { ...(input.signal ? { signal: input.signal } : {}) }).catch(
-      () => undefined
-    );
+    const onAbort = () => {
+      archive.destroy(new Error('Workspace backup stream aborted.'));
+      compressed.destroy(new Error('Workspace backup stream aborted.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    void pipeline(archive, compressed)
+      .catch(() => undefined)
+      .finally(() => {
+        signal?.removeEventListener('abort', onAbort);
+      });
+    compressed.once('close', () => {
+      archive.destroy();
+    });
     return new Response(Readable.toWeb(compressed) as ReadableStream, {
       status: 200,
       headers: {
@@ -572,7 +578,7 @@ export async function downloadWorkspaceBackupOffMain(
       },
     });
   } catch (error) {
-    throwWorkspaceError(error);
+    mapBackupWorkerError(error);
   }
 }
 
@@ -589,6 +595,8 @@ export async function restoreWorkspaceBackupOffMain(
     readonly backupId: string;
     readonly requestId: string;
     readonly acknowledgeLostSafety: boolean;
+    readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly signal?: AbortSignal | undefined;
   }
 ): Promise<WorkspaceSnapshotReport> {
   requireAdministratorCaller(input.caller);
@@ -612,7 +620,7 @@ export async function restoreWorkspaceBackupOffMain(
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
 
-      // review-n1-694f1fa66 B2: consult the restore receipt BEFORE checking Archived or entering W7
+      // Consult the restore receipt BEFORE checking Archived or entering W7
       // so exact repeats succeed while Active or after re-archive, and mismatched repeats refuse 409.
       const existingReceipt = await client.read(
         core,
@@ -634,7 +642,15 @@ export async function restoreWorkspaceBackupOffMain(
         );
       }
       if (existingReceipt.status === 'match') {
-        const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
+        const verified = await fileWorkerVerifyWorkspaceBackup(
+          {
+            dataRoot,
+            workspaceId: input.workspaceId,
+            backupId: input.backupId,
+            expectedPurposes: ['backup', 'preservation'],
+          },
+          input.signal
+        );
         return buildSnapshotReport({
           command: 'restore',
           disposition: 'restored',
@@ -660,11 +676,19 @@ export async function restoreWorkspaceBackupOffMain(
         );
       }
 
-      // Verify the entire backup BEFORE entering W7 so damaged backups leave the Workspace untouched.
-      const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
+      // Verify the entire backup off-Main BEFORE entering W7 (rejecting MOVE/final bundles).
+      const verified = await fileWorkerVerifyWorkspaceBackup(
+        {
+          dataRoot,
+          workspaceId: input.workspaceId,
+          backupId: input.backupId,
+          expectedPurposes: ['backup', 'preservation'],
+        },
+        input.signal
+      );
       const currentTarget = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
 
-      // review-n1-694f1fa66 A4: refuse restore when predecessor holds an active legal hold (RG-A3).
+      // Refuse restore when predecessor holds an active legal hold (RG-A3).
       const holds = await client.read(
         currentTarget,
         workspaceStorageOperations.ops.deletionHoldCheck,
@@ -742,8 +766,6 @@ export async function restoreWorkspaceBackupOffMain(
           }
         );
 
-        // review-n1-694f1fa66 A1: stage all portable files off to a sibling directory BEFORE
-        // touching live subdirectories so any staging error leaves the predecessor untouched.
         await rm(stageRoot, { recursive: true, force: true });
         await mkdir(stageRoot, { recursive: true });
         for (const entry of verified.manifest.inventory) {
@@ -752,9 +774,12 @@ export async function restoreWorkspaceBackupOffMain(
           const dstFile = join(stageRoot, entry.path);
           await mkdir(dirname(dstFile), { recursive: true });
           await copyFile(srcFile, dstFile);
-          if (isSqliteDatabasePath(entry.path)) {
-            await chmod(dstFile, 0o600);
-          }
+          await chmod(dstFile, isSqliteDatabasePath(entry.path) ? 0o600 : entry.mode);
+        }
+        for (const dir of verified.manifest.directories) {
+          const dstDir = join(stageRoot, dir.path);
+          await mkdir(dstDir, { recursive: true });
+          await chmod(dstDir, dir.mode);
         }
         syncCanonicalTree(stageRoot);
 
@@ -790,7 +815,6 @@ export async function restoreWorkspaceBackupOffMain(
               },
             });
           } catch (swapOrCommitError) {
-            // Roll back all predecessor subdirectories inside the hold before any handle reopens.
             await rollbackWorkspaceRestoreFilesIfPresent(
               workspaceRoot,
               previousGeneration,
@@ -821,7 +845,6 @@ export async function restoreWorkspaceBackupOffMain(
           previousGeneration,
           nextGeneration
         ).catch(() => undefined);
-        // Abort back to Archived (W2) and remove only the unpublished candidate generation (A1).
         await client
           .write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
             caller: CORE_CALLER,
@@ -836,7 +859,7 @@ export async function restoreWorkspaceBackupOffMain(
         throw error;
       }
     } catch (error) {
-      throwWorkspaceError(error);
+      mapBackupWorkerError(error);
     }
   });
 }

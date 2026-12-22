@@ -25,6 +25,7 @@ import {
 import { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 
 import {
@@ -911,14 +912,19 @@ function retainCaptureActivity(dataRoot: string, anchor: CaptureAnchor) {
   };
 }
 
-/** Orders physical cleanup delivery against capture work from admission through publication. */
+/** Orders physical cleanup delivery and Workspace freezes against capture work from admission through publication. */
 export function beginWorkspaceCaptureWrite(dataRoot: string, anchor: CaptureAnchor): () => void {
+  const leaveWorkspace = getCoreStorageClient(dataRoot).enterWorkspace(anchor.workspaceId);
   const { activity, release } = retainCaptureActivity(dataRoot, anchor);
   activity.revision += 1;
   activity.writers += 1;
+  let ended = false;
   return () => {
+    if (ended) return;
+    ended = true;
     activity.writers -= 1;
     release();
+    leaveWorkspace();
   };
 }
 
