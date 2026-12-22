@@ -1,4 +1,5 @@
 import { createAgentsModule } from './agents.js';
+import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
 import { createChannelsModule } from './channels.js';
 import { createConfigModule } from './config.js';
@@ -29,6 +30,7 @@ import { createWorkspaceModule } from './workspace.js';
 export function createModules(services: CoreServices): readonly CoreModule[] {
   const gateway = createGatewayModule(services);
   const hosts = createHostsModule(services);
+  const appUpdate = createAppUpdateModule(services);
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
   const history = createHistoryModule(services, execution.readTurnFacts, execution.capturedCall);
@@ -48,6 +50,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createLightAppsModule(services),
     createChannelsModule(services),
     createConfigModule(services),
+    appUpdate,
     createSupplyModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
