@@ -1,5 +1,20 @@
 import { isAbsolute } from 'node:path';
-import { type Item, ItemSchema, type Thread, ThreadSchema, TurnSchema } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  ActorRefSchema,
+  type Item,
+  ItemSchema,
+  ReasoningEffortSchema,
+  readRetainedV1,
+  type Thread,
+  ThreadIdSchema,
+  ThreadSchema,
+  TurnIdSchema,
+  TurnSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import { z } from 'zod';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -9,7 +24,11 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  mayReadThreadRecord,
+  readActiveMemberRevision,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { isRecordedItem, putItems } from './history-items.js';
 import {
@@ -141,6 +160,78 @@ interface CreateTurnInput extends HistoryWriteRequest {
   readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
 }
 
+interface CreateAutomationTurnInput extends HistoryWriteRequest {
+  readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+  readonly queueEntryId: string;
+  readonly generation: number;
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly triggerActor: Extract<z.infer<typeof ActorRefSchema>, { readonly kind: 'automation' }>;
+  readonly agentId: string;
+  readonly agentProfileId: string | null;
+  readonly reasoningEffort?: z.infer<typeof ReasoningEffortSchema> | undefined;
+}
+
+const CommittedAutomationOccurrenceSchema = z
+  .object({
+    id: z.string().min(1),
+    scheduleId: z.string().min(1),
+    workspaceId: WorkspaceIdSchema,
+    generation: z.number().int().positive(),
+    initiatedBy: z.string().min(1),
+    turnId: TurnIdSchema,
+    queueEntryId: z.string().min(1),
+    source: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('slot') }).passthrough(),
+      z.object({ kind: z.literal('event') }).passthrough(),
+    ]),
+    snapshot: z
+      .object({
+        threadId: ThreadIdSchema,
+        actor: z
+          .object({
+            kind: z.literal('automation'),
+            id: z.string().min(1),
+            responsibleUserId: z.string().min(1),
+          })
+          .strict(),
+        prompt: z.string().min(1),
+        agentId: z.string().min(1).optional(),
+        profileId: z.string().min(1).optional(),
+      })
+      .passthrough(),
+    outcome: z
+      .object({
+        kind: z.enum(['accepted', 'refused']),
+      })
+      .passthrough()
+      .nullable(),
+  })
+  .passthrough();
+
+type CommittedAutomationOccurrence = z.infer<typeof CommittedAutomationOccurrenceSchema>;
+
+function readCommittedAutomationOccurrence(
+  tx: StorageReadTx,
+  workspaceId: string,
+  queueEntryId: string
+): CommittedAutomationOccurrence | null {
+  const row = tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
+    `SELECT schema_version AS schemaVersion, record_json
+     FROM recurring_occurrences
+     WHERE queue_entry_id = ?`,
+    queueEntryId
+  );
+  if (!row) return null;
+  const parsedOcc = readRetainedV1(row, () =>
+    CommittedAutomationOccurrenceSchema.parse(JSON.parse(row.record_json))
+  );
+  if (parsedOcc.workspaceId !== workspaceId || parsedOcc.queueEntryId !== queueEntryId) {
+    return null;
+  }
+  return parsedOcc;
+}
+
 interface RecordTurnInput extends HistoryWriteRequest {
   readonly turnId: string;
   readonly start: boolean;
@@ -259,6 +350,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     handler: (ctx: StorageWriteContext, input: CreateTurnInput): void => {
       const { turn, caller } = input;
+      if (turn.triggerActor.kind === 'automation') {
+        refuse('forbidden', 'automation-turn-create');
+      }
       if (
         caller.kind === 'user' &&
         (turn.triggerActor.kind !== 'user' || turn.triggerActor.id !== caller.userId)
@@ -272,6 +366,158 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         return;
       }
       createTurn(writerOf(ctx, input), thread, input);
+    },
+  },
+  turnCreateForAutomation: {
+    kind: 'write' as const,
+    families: ['workspace'] as const,
+    bindSubject: (request: CreateAutomationTurnInput) => historyDbKey(request.owner),
+    receipt: { mode: 'none' as const },
+    op: 'history.turn.create-for-automation',
+    lifecycleObjects: ['Turn'],
+    effects: (ctx: StorageReadContext, input: CreateAutomationTurnInput): LifecycleEffect[] => {
+      const occurrence = readCommittedAutomationOccurrence(
+        ctx.tx,
+        input.owner.workspaceId,
+        input.queueEntryId
+      );
+      if (!occurrence || occurrence.turnId !== input.turnId) return [];
+      const existing = readTurnRow(ctx.tx, input.owner, occurrence.turnId);
+      const subjectKey = { id: occurrence.turnId };
+      return existing
+        ? [{ object: 'Turn', subjectKey, endsIn: [existing.state], optional: true }]
+        : [{ object: 'Turn', subjectKey, endsIn: ['Queued'] }];
+    },
+    validateInput: (payload: unknown): CreateAutomationTurnInput => {
+      const base = parseWriteRequest(payload, [
+        'queueEntryId',
+        'generation',
+        'turnId',
+        'threadId',
+        'triggerActor',
+        'agentId',
+        'agentProfileId',
+        'reasoningEffort',
+      ]);
+      if (base.owner.kind !== 'workspace') {
+        refuse('invalid_request', 'workspace-owner');
+      }
+      const raw = payload as Record<string, unknown>;
+      const generation = raw.generation;
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+        refuse('invalid_request', 'generation');
+      }
+      const triggerActor = parsed('triggerActor', () => ActorRefSchema.parse(raw.triggerActor));
+      if (triggerActor.kind !== 'automation') {
+        refuse('invalid_request', 'automation-actor');
+      }
+      const agentProfileId = raw.agentProfileId;
+      if (
+        agentProfileId !== null &&
+        (typeof agentProfileId !== 'string' || agentProfileId === '')
+      ) {
+        refuse('invalid_request', 'agentProfileId');
+      }
+      const reasoningEffort =
+        raw.reasoningEffort === undefined
+          ? undefined
+          : parsed('reasoningEffort', () => ReasoningEffortSchema.parse(raw.reasoningEffort));
+      return {
+        ...base,
+        owner: base.owner,
+        queueEntryId: text(payload, 'queueEntryId'),
+        generation,
+        turnId: text(payload, 'turnId'),
+        threadId: text(payload, 'threadId'),
+        triggerActor,
+        agentId: text(payload, 'agentId'),
+        agentProfileId,
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      };
+    },
+    authorize: (_ctx: unknown, input: CreateAutomationTurnInput) => authorizeCore(input),
+    validateOutput: (value: unknown) => value as TurnMetadata,
+    answer: turnAnswer,
+    handler: (ctx: StorageWriteContext, input: CreateAutomationTurnInput): void => {
+      const { workspaceId } = input.owner;
+      const occurrence = readCommittedAutomationOccurrence(ctx.tx, workspaceId, input.queueEntryId);
+      if (!occurrence) refuse('not_found', 'automation-occurrence');
+      if (occurrence.outcome?.kind === 'refused') {
+        refuseHistoryConflict('automation-occurrence-refused');
+      }
+      if (
+        occurrence.generation !== input.generation ||
+        occurrence.turnId !== input.turnId ||
+        occurrence.snapshot.threadId !== input.threadId ||
+        !isDeepStrictEqual(occurrence.snapshot.actor, input.triggerActor) ||
+        occurrence.snapshot.actor.id !== occurrence.scheduleId ||
+        occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
+        (occurrence.snapshot.agentId !== undefined &&
+          occurrence.snapshot.agentId !== input.agentId) ||
+        (occurrence.snapshot.profileId !== undefined &&
+          occurrence.snapshot.profileId !== input.agentProfileId)
+      ) {
+        refuseHistoryConflict('automation-occurrence-mismatch');
+      }
+      const existing = readTurnRow(ctx.tx, input.owner, occurrence.turnId);
+      if (existing) {
+        if (
+          existing.turn.threadId !== occurrence.snapshot.threadId ||
+          !isDeepStrictEqual(existing.turn.triggerActor, occurrence.snapshot.actor)
+        ) {
+          refuseHistoryConflict('turn-identity');
+        }
+        return;
+      }
+      const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
+      if (readActiveMemberRevision(ctx.tx, workspaceId, responsibleUserId) === null) {
+        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+          owner: 'History',
+          check: 'automation-turn-member',
+          stage: 'execute',
+        });
+      }
+      const thread = readThreadRow(ctx.tx, input.owner, occurrence.snapshot.threadId);
+      if (!thread) refuse('not_found', 'thread');
+      if (
+        thread.thread.visibility === 'private' &&
+        thread.thread.privateOwnerUserId !== responsibleUserId
+      ) {
+        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+          owner: 'History',
+          check: 'automation-turn-thread-visibility',
+          stage: 'execute',
+        });
+      }
+      const triggerSource = {
+        kind: 'automation' as const,
+        summary:
+          occurrence.source.kind === 'slot'
+            ? 'Recurring schedule admission.'
+            : 'Scheduled event admission.',
+      };
+      createTurn(writerOf(ctx, input), thread, {
+        turn: {
+          id: occurrence.turnId,
+          owner: input.owner,
+          threadId: occurrence.snapshot.threadId,
+          triggerActor: occurrence.snapshot.actor,
+          error: null,
+          agentId: occurrence.snapshot.agentId ?? input.agentId,
+          agentProfileId: occurrence.snapshot.profileId ?? input.agentProfileId,
+          triggerSource,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+          ...(input.reasoningEffort !== undefined
+            ? { reasoningEffort: input.reasoningEffort }
+            : {}),
+        },
+        preview: occurrence.snapshot.prompt.slice(0, 120),
+        start: false,
+        captureCoverage: null,
+      });
     },
   },
   turnRecord: {

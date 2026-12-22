@@ -1,4 +1,4 @@
-import type { Item, Thread, Turn } from '@openkit/protocol';
+import type { ActorRef, Item, ReasoningEffort, Thread, Turn } from '@openkit/protocol';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
@@ -70,6 +70,48 @@ export async function createTurn(scope: HistoryScope, input: NewTurn): Promise<T
       preview: input.preview,
       start: input.start ?? false,
       captureCoverage: input.captureCoverage ?? null,
+    },
+    options
+  );
+  return value;
+}
+
+/** Core-only Automation Turn admission bound to one committed Workspace occurrence. */
+export interface NewAutomationTurn {
+  readonly queueEntryId: string;
+  readonly generation: number;
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly triggerActor: Extract<ActorRef, { readonly kind: 'automation' }>;
+  readonly agentId: string;
+  readonly agentProfileId: string | null;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly requestId?: string | null | undefined;
+}
+
+/** Admits one Automation Turn strictly from its committed Workspace occurrence after live membership verification. */
+export async function createAutomationTurn(
+  scope: HistoryScope,
+  input: NewAutomationTurn
+): Promise<TurnMetadata> {
+  const { client, target, request, options } = await writer(scope, input.requestId);
+  if (target.scope !== 'workspace' || scope.owner.kind !== 'workspace') {
+    throw new Error('Automation Turns require a Workspace History scope.');
+  }
+  const { value } = await client.write(
+    target,
+    operations.turnCreateForAutomation,
+    {
+      ...request,
+      owner: scope.owner,
+      queueEntryId: input.queueEntryId,
+      generation: input.generation,
+      turnId: input.turnId,
+      threadId: input.threadId,
+      triggerActor: input.triggerActor,
+      agentId: input.agentId,
+      agentProfileId: input.agentProfileId,
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
     },
     options
   );

@@ -1,6 +1,7 @@
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
 import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
@@ -15,6 +16,7 @@ import type {
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
   type CoreSchedulerQueueEntry,
+  type CreateSchedulerAdmissionEntryInput,
   SchedulerAdmissionTransitionError,
   type SchedulerCredentialRefSchema,
   type SchedulerWorkerStorageChoice,
@@ -33,7 +35,7 @@ import type { SchedulerAdmissionDenialReason } from '../storage/schema/index.js'
 
 type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
 
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
 import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
 import { getThreadAudience, workspaceHistory } from './work-history.js';
@@ -50,6 +52,7 @@ export interface CoreSchedulerExternalSource {
 export type CoreSchedulerDraft =
   | {
       readonly mode: 'create';
+      readonly caller: StorageCaller;
       readonly entry: {
         readonly backendId: string;
         readonly modelId: string | null;
@@ -67,7 +70,7 @@ export type CoreSchedulerDraft =
         readonly credentialRef?: SchedulerCredentialRef | null | undefined;
         readonly workspaceCwd: string | null;
         readonly workspaceId: string;
-        readonly workspaceRoots: readonly { readonly id: string; readonly path: string }[];
+        readonly workspaceRoots: MaterializedWorkspaceRoot[];
         readonly timestamp?: string | undefined;
       };
       readonly external?: CoreSchedulerExternalSource | undefined;
@@ -110,13 +113,18 @@ export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
     if (prepared.mode === 'create') {
       const { timestamp, reasoningEffort, workerStorageChoice, credentialRef, ...entry } =
         prepared.entry;
-      const created = await enqueueSchedulerAdmissionOffMain(db.dataRoot, {
+      const createInput: CreateSchedulerAdmissionEntryInput = {
         ...entry,
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-        ...(workerStorageChoice !== undefined ? { workerStorageChoice } : {}),
-        ...(credentialRef !== undefined ? { credentialRef } : {}),
-        ...(timestamp ? { now: () => timestamp } : {}),
-      });
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : null),
+        ...(workerStorageChoice !== undefined ? { workerStorageChoice } : null),
+        ...(credentialRef !== undefined ? { credentialRef } : null),
+        ...(timestamp ? { now: () => timestamp } : null),
+      };
+      const created = await enqueueSchedulerAdmissionOffMain(
+        db.dataRoot,
+        createInput,
+        prepared.caller
+      );
       return { kind: 'queue', entry: created };
     }
     if (prepared.mode === 'retry') {

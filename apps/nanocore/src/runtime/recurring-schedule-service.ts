@@ -3,13 +3,24 @@ import { isDeepStrictEqual } from 'node:util';
 import { deriveEntityId } from '@openkit/protocol';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import { type AutomationStore, scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
+import {
+  type AutomationStore,
+  scheduledHistoryPublicationIssue,
+  verifyAutomationQueueEntryForDispatch,
+} from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  OperationError,
+  TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
 import { canPublishScheduledEvent } from '../policy/worker-lineage-authorizer.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
-import { findSchedulerAdmissionForStartOffMain } from '../storage/scheduler-storage-ops.js';
+import {
+  cancelSchedulerAdmissionOffMain,
+  findSchedulerAdmissionForStartOffMain,
+} from '../storage/scheduler-storage-ops.js';
 import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -18,7 +29,7 @@ import { readOccupiedWorker } from './nanohost-attempt-records.js';
 import { startProductTurn } from './product-turn-start.js';
 import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
-import { createThread, createTurn } from './work-history-writes.js';
+import { createAutomationTurn, createThread } from './work-history-writes.js';
 
 type Start = Parameters<typeof startProductTurn>[0];
 type Dependencies = Pick<
@@ -237,6 +248,9 @@ export async function publishOccurrence(
   }
 }
 
+/** Re-export off-Main automation dispatch verifier so dispatch callers use one owner. */
+export { verifyAutomationQueueEntryForDispatch };
+
 /** An accepted Core key can only publish its original Turn. Never submit it again. */
 async function publishOriginal(input: Publication, r: RecurringOccurrence, now: () => string) {
   const { schedules, store } = input;
@@ -268,25 +282,36 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
       turn = await getTurnMetadata(historyScope, turnId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError) || entry.status !== 'queued') throw hold();
-      turn = await createTurn(historyScope, {
-        turn: {
-          id: turnId,
-          owner: { kind: 'workspace', workspaceId },
+      try {
+        turn = await createAutomationTurn(historyScope, {
+          queueEntryId: r.queueEntryId,
+          generation: r.generation,
+          turnId,
           threadId,
           triggerActor: actor,
-          error: null,
           agentId: entry.requestedAgentId,
           agentProfileId: entry.profileRef,
-          triggerSource,
-          configVersion: null,
-          startedAt: null,
-          completedAt: null,
-          durationMs: null,
+          requestId,
           ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
-        },
-        preview: prompt.slice(0, 120),
-        start: false,
-      });
+        });
+      } catch (turnError) {
+        if (
+          turnError instanceof OperationError &&
+          (turnError.code === WORKSPACE_ACCESS_DENIED.code || turnError.code === 'forbidden')
+        ) {
+          // Proved authority refusal before Turn creation: release the Core queue reservation and settle refused.
+          await cancelSchedulerAdmissionOffMain(db.dataRoot, {
+            workspaceId,
+            queueEntryId: r.queueEntryId,
+          }).catch(() => undefined);
+          return schedules.settle(r, {
+            kind: 'refused',
+            at: now(),
+            reason: 'authority_denied',
+          });
+        }
+        throw turnError;
+      }
     }
     if (recurringCanonicalTurnPublicationIssue(entry, turn)) throw hold();
     return schedules.settle(r, { kind: 'accepted', at: now() });
@@ -358,6 +383,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
       await recheckPoll();
     }
     if (
+      r.initiatedBy !== actor.responsibleUserId ||
       !currentWorkspaceAuthority(
         db,
         workspaceId,

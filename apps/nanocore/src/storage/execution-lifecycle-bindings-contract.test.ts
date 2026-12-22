@@ -855,6 +855,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       );
       const createDraft = {
         mode: 'create' as const,
+        caller: { kind: 'user' as const, userId, isDeploymentAdministrator: false },
         entry: {
           backendId: 'openshell',
           modelId: null,

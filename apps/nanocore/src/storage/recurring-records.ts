@@ -151,7 +151,11 @@ export function findOccurrence(
 
 export function acceptedOccurrence(db: Owner, entry: CoreSchedulerQueueEntry) {
   const r = findOccurrence(db, entry);
-  return r?.outcome?.kind === 'accepted' && matchesOccurrence(r, entry) ? r : null;
+  return r?.outcome?.kind === 'accepted' &&
+    r.initiatedBy === r.snapshot.actor.responsibleUserId &&
+    matchesOccurrence(r, entry)
+    ? r
+    : null;
 }
 
 /** Retained descriptive additions are ignored; unsupported required semantics fail closed. */

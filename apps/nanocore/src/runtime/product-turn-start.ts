@@ -39,10 +39,12 @@ import {
 import { frameControlScalarText } from '../storage/control-store-input.js';
 import type { ControlStorePublicationGuard } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   findWorkspaceQueueInputRef,
   readWorkspaceQueueInput,
 } from '../storage/workspace-queue-inputs.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { assertRunSkillSelectionsIncluded } from './agent-environment.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
@@ -56,6 +58,8 @@ import {
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import { materializeWorkspaceRootsForTurn } from './turn-workspace-context.js';
 import type { TurnExecutor } from './types.js';
+import { workspaceHistory } from './work-history.js';
+import { createAutomationTurn } from './work-history-writes.js';
 import { getWorkerCheckpoint, parseWorkerCheckpointContextAssembly } from './worker-checkpoints.js';
 
 /** Product turn inputs needed for scheduler admission and worker startup. */
@@ -425,10 +429,19 @@ export async function startProductTurn(input: StartProductTurnInput) {
         'The original scheduled input is unavailable.',
         409
       );
+    const admissionCaller: StorageCaller =
+      canonicalTriggerActor.kind === 'user'
+        ? {
+            kind: 'user',
+            userId: canonicalTriggerActor.id,
+            isDeploymentAdministrator: presentedServerAdminTokenId !== null,
+          }
+        : CORE_CALLER;
     const result = await admitCoreScheduler(
       input.coreDb,
       {
         mode: 'create',
+        caller: admissionCaller,
         entry: {
           backendId: backend.id,
           modelId: input.input.modelId ?? null,
@@ -508,43 +521,82 @@ export async function startProductTurn(input: StartProductTurnInput) {
         : undefined);
   const turn =
     existing ??
-    (await input.store.createTurn(
-      input.input.workspaceId,
-      input.input.threadId,
-      input.input.input,
-      canonicalTriggerActor,
-      input.snapshot.version,
-      {
-        turnId,
-        status: 'pending',
-        agentId: requestedAgentId,
-        executorKind: 'worker',
-        ...(input.goalTaskScope ? { goalTaskScope: true } : {}),
-        ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
-        ...(input.commandReceiptResponse
-          ? { commandReceiptResponse: input.commandReceiptResponse }
-          : {}),
-        ...(triggerSource !== undefined ? { triggerSource } : {}),
-        ...(input.fileInputs?.length
-          ? {
-              fileInputs: input.fileInputs,
-              filePayloadPaths: input.filePayloadPaths,
-              fileWriteAdmission: input.fileWriteAdmission,
-              ...(input.fileWriteReservation
-                ? { fileWriteReservation: input.fileWriteReservation }
-                : {}),
-              assertFileInputAdmission: input.assertFileInputAdmission,
-              ...(input.assertFileInputCapacity
-                ? { assertFileInputCapacity: input.assertFileInputCapacity }
-                : {}),
+    (canonicalTriggerActor.kind === 'automation'
+      ? await (async () => {
+          const wsTarget = await workspaceTarget(input.coreDb!.dataRoot, input.input.workspaceId, {
+            access: 'write',
+          });
+          try {
+            const created = await createAutomationTurn(
+              workspaceHistory(input.coreDb!.dataRoot, input.input.workspaceId, CORE_CALLER),
+              {
+                queueEntryId,
+                generation: wsTarget.generation,
+                turnId,
+                threadId: input.input.threadId,
+                triggerActor: canonicalTriggerActor,
+                agentId: requestedAgentId,
+                agentProfileId: input.input.profileId ?? null,
+                requestId: input.input.requestId,
+                ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+              }
+            );
+            return { ...created, items: [] } as z.infer<typeof TurnSchema>;
+          } catch (turnError) {
+            if (
+              turnError instanceof OperationError &&
+              (turnError.status === 403 || turnError.status === 409)
+            ) {
+              await cancelOwnedQueuedAdmission(input.coreDb!, {
+                queueEntryId,
+                workspaceId: input.input.workspaceId,
+              });
+              throw new TurnStartValidationError(
+                turnError.code,
+                turnError.message,
+                turnError.status
+              );
             }
-          : {}),
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-        ...(input.input.skillSelections !== undefined
-          ? { skillSelections: input.input.skillSelections }
-          : {}),
-      }
-    ));
+            throw turnError;
+          }
+        })()
+      : await input.store.createTurn(
+          input.input.workspaceId,
+          input.input.threadId,
+          input.input.input,
+          canonicalTriggerActor,
+          input.snapshot.version,
+          {
+            turnId,
+            status: 'pending',
+            agentId: requestedAgentId,
+            executorKind: 'worker',
+            ...(input.goalTaskScope ? { goalTaskScope: true } : {}),
+            ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
+            ...(input.commandReceiptResponse
+              ? { commandReceiptResponse: input.commandReceiptResponse }
+              : {}),
+            ...(triggerSource !== undefined ? { triggerSource } : {}),
+            ...(input.fileInputs?.length
+              ? {
+                  fileInputs: input.fileInputs,
+                  filePayloadPaths: input.filePayloadPaths,
+                  fileWriteAdmission: input.fileWriteAdmission,
+                  ...(input.fileWriteReservation
+                    ? { fileWriteReservation: input.fileWriteReservation }
+                    : {}),
+                  assertFileInputAdmission: input.assertFileInputAdmission,
+                  ...(input.assertFileInputCapacity
+                    ? { assertFileInputCapacity: input.assertFileInputCapacity }
+                    : {}),
+                }
+              : {}),
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+            ...(input.input.skillSelections !== undefined
+              ? { skillSelections: input.input.skillSelections }
+              : {}),
+          }
+        ));
   // This listener observes the existing product owner; it grants neither execution nor recovery.
   // Durable admission/checkpoint classification remains usable without this HTTP invocation.
   let unsubscribe: () => void = () => {};

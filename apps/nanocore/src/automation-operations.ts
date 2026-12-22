@@ -8,11 +8,12 @@ import {
   AutomationRecordNotFoundError,
   AutomationScheduleUnavailableError,
   scheduledHistoryPublicationIssue,
+  type UserStorageCaller,
 } from './lib/automation-store.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
-import { type OperationImplementations, publicOperationActor } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
+import type { OperationImplementations } from './operation-contract.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getThread, workspaceHistory } from './runtime/work-history.js';
 import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 import { findSchedulerAdmissionForStartOffMain } from './storage/scheduler-storage-ops.js';
@@ -35,6 +36,19 @@ export function createAutomationOperationImplementations(
       userId: context.actor.userId,
       isDeploymentAdministrator: isAdmin,
     };
+  };
+  const requirePersonCaller = async (
+    context: Parameters<OperationImplementations['automation.create']>[1]
+  ): Promise<UserStorageCaller> => {
+    const caller = await resolveCaller(context);
+    if (caller.kind !== 'user') {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+    return caller;
   };
   return {
     'automation.list': async (_input, context) => {
@@ -144,40 +158,43 @@ export function createAutomationOperationImplementations(
       return { items, nextBefore: history.nextBefore };
     },
     'automation.create': async (input, context) => {
-      const actor = publicOperationActor(context);
-      const caller = await resolveCaller(context);
+      const caller = await requirePersonCaller(context);
       await requireWorkspaceRecords([input.workspaceId]);
       await requireThread(input.workspaceId, input.threadId, caller);
-      return await store.createAutomation(actor.userId, input, {
-        actor,
-        authentication: context.authentication,
-        caller,
-        revalidate: async () => {
-          await context.recheckAdmission?.();
-          await requireWorkspaceRecords([input.workspaceId]);
-          await requireThread(input.workspaceId, input.threadId, caller);
-        },
-      });
-    },
-    'automation.update': async (input, context) => {
-      const actor = publicOperationActor(context);
-      const caller = await resolveCaller(context);
-      try {
-        await requireAdmittedSchedule(input.automationId, context);
-        if (input.threadId)
-          await requireThread(context.resolvedLineage!.workspaceId, input.threadId, caller);
-        const { automationId, ...mutation } = input;
-        return await store.updateAutomation(actor.userId, automationId, mutation, {
-          actor,
-          authentication: context.authentication,
+      return await store.createAutomation(
+        {
           caller,
+          authentication: context.authentication,
           revalidate: async () => {
             await context.recheckAdmission?.();
-            await requireAdmittedSchedule(automationId, context);
-            if (input.threadId)
-              await requireThread(context.resolvedLineage!.workspaceId, input.threadId, caller);
+            await requireWorkspaceRecords([input.workspaceId]);
+            await requireThread(input.workspaceId, input.threadId, caller);
           },
-        });
+        },
+        input
+      );
+    },
+    'automation.update': async (input, context) => {
+      const caller = await requirePersonCaller(context);
+      try {
+        await requireAdmittedSchedule(input.automationId, context);
+        const workspaceId = context.resolvedLineage!.workspaceId;
+        if (input.threadId) await requireThread(workspaceId, input.threadId, caller);
+        const { automationId, ...mutation } = input;
+        return await store.updateAutomation(
+          {
+            caller,
+            authentication: context.authentication,
+            revalidate: async () => {
+              await context.recheckAdmission?.();
+              await requireAdmittedSchedule(automationId, context);
+              if (input.threadId) await requireThread(workspaceId, input.threadId, caller);
+            },
+          },
+          workspaceId,
+          automationId,
+          mutation
+        );
       } catch (error) {
         if (error instanceof AutomationMutationError)
           throw new OperationError('automation_conflict', error.message, 409, { cause: error });
@@ -192,19 +209,22 @@ export function createAutomationOperationImplementations(
       }
     },
     'automation.delete': async (input, context) => {
-      const actor = publicOperationActor(context);
-      const caller = await resolveCaller(context);
+      const caller = await requirePersonCaller(context);
       try {
         await requireAdmittedSchedule(input.automationId, context);
-        await store.deleteAutomation(actor.userId, input.automationId, {
-          actor,
-          authentication: context.authentication,
-          caller,
-          revalidate: async () => {
-            await context.recheckAdmission?.();
-            await requireAdmittedSchedule(input.automationId, context);
+        const workspaceId = context.resolvedLineage!.workspaceId;
+        await store.deleteAutomation(
+          {
+            caller,
+            authentication: context.authentication,
+            revalidate: async () => {
+              await context.recheckAdmission?.();
+              await requireAdmittedSchedule(input.automationId, context);
+            },
           },
-        });
+          workspaceId,
+          input.automationId
+        );
         return null;
       } catch (error) {
         if (error instanceof AutomationMutationError)

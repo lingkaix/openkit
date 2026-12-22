@@ -7,7 +7,6 @@ import {
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
-import type { Actor } from '../auth/identity.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
@@ -18,11 +17,16 @@ import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   automationStorageOps,
+  type UserStorageCaller,
 } from '../storage/automation-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
-import type { RecurringOccurrence, Schedule } from '../storage/recurring-records.js';
+import {
+  matchesOccurrence,
+  type RecurringOccurrence,
+  type Schedule,
+} from '../storage/recurring-records.js';
 import {
   enterWorkspaceMutationGate,
   isWorkspaceMutationGateClosed,
@@ -36,6 +40,7 @@ export {
   type AutomationHistoryEntry,
   AutomationMutationError,
   AutomationRecordNotFoundError,
+  type UserStorageCaller,
 };
 
 /** Checks off-Main whether the canonical History Turn matches its queued scheduler admission. */
@@ -77,12 +82,12 @@ export class AutomationScheduleUnavailableError extends Error {
   }
 }
 
-type Auth = {
-  readonly actor: Actor;
-  readonly authentication: AuditEvent['authentication'];
-  readonly caller?: StorageCaller | undefined;
-  readonly revalidate?: () => Promise<void>;
-};
+/** Required admitted person context for every human-initiated Automation definition write. */
+export interface AutomationPersonAuth {
+  readonly caller: UserStorageCaller;
+  readonly authentication?: AuditEvent['authentication'] | undefined;
+  readonly revalidate?: (() => Promise<void>) | undefined;
+}
 
 function mapAutomationError(error: unknown): Error {
   if (error instanceof OperationError) {
@@ -238,26 +243,17 @@ export class AutomationStore {
   }
 
   private async publish(
-    userId: string,
+    auth: AutomationPersonAuth,
     workspaceId: string,
-    mutation: AutomationDefinitionMutation,
-    auth?: Auth
+    mutation: AutomationDefinitionMutation
   ): Promise<Schedule | null> {
-    if (
-      (auth?.actor !== undefined && auth.actor.userId !== userId) ||
-      (auth?.caller !== undefined && (auth.caller.kind !== 'user' || auth.caller.userId !== userId))
-    ) {
+    if (auth.caller.kind !== 'user') {
       throw new OperationError(
         WORKSPACE_ACCESS_DENIED.code,
         WORKSPACE_ACCESS_DENIED.message,
         WORKSPACE_ACCESS_DENIED.status
       );
     }
-    const caller: StorageCaller = auth?.caller ?? {
-      kind: 'user',
-      userId,
-      isDeploymentAdministrator: false,
-    };
     const record = await this.withWorkspaceGate(
       workspaceId,
       'write',
@@ -267,51 +263,51 @@ export class AutomationStore {
           automationStorageOps.define,
           {
             workspaceId,
-            caller,
+            caller: auth.caller,
             timestamp: this.now(),
-            userId,
             mutation,
-            ...(auth ? { actor: auth.actor, authentication: auth.authentication } : {}),
+            ...(auth.authentication ? { authentication: auth.authentication } : {}),
           }
         );
         return value;
       },
-      auth?.revalidate
+      auth.revalidate
     );
     if (record) this.homes.set(record.id, workspaceId);
     return record;
   }
 
   async createAutomation(
-    userId: string,
-    value: CreateAutomationRequest,
-    auth?: Auth
+    auth: AutomationPersonAuth,
+    value: CreateAutomationRequest
   ): Promise<Schedule> {
     const input = CreateAutomationRequestSchema.strict().parse(value);
-    return (await this.publish(
-      userId,
-      input.workspaceId,
-      { action: 'create', id: allocateEntityId('auto'), input },
-      auth
-    ))!;
+    return (await this.publish(auth, input.workspaceId, {
+      action: 'create',
+      id: allocateEntityId('auto'),
+      input,
+    }))!;
   }
 
   async updateAutomation(
-    userId: string,
+    auth: AutomationPersonAuth,
+    workspaceId: string,
     id: string,
-    value: UpdateAutomationRequest,
-    auth?: Auth
+    value: UpdateAutomationRequest
   ): Promise<Schedule> {
-    return (await this.publish(
-      userId,
-      await this.owner(id),
-      { action: 'update', id, input: UpdateAutomationRequestSchema.strict().parse(value) },
-      auth
-    ))!;
+    return (await this.publish(auth, workspaceId, {
+      action: 'update',
+      id,
+      input: UpdateAutomationRequestSchema.strict().parse(value),
+    }))!;
   }
 
-  async deleteAutomation(userId: string, id: string, auth?: Auth): Promise<void> {
-    await this.publish(userId, await this.owner(id), { action: 'delete', id }, auth);
+  async deleteAutomation(
+    auth: AutomationPersonAuth,
+    workspaceId: string,
+    id: string
+  ): Promise<void> {
+    await this.publish(auth, workspaceId, { action: 'delete', id });
   }
 
   async listHistory(
@@ -427,7 +423,12 @@ export class AutomationStore {
           workspaceId,
           caller: CORE_CALLER,
           generation: target.generation,
-          ...input,
+          scheduleId: input.scheduleId,
+          eventKey: input.eventKey,
+          sourceTurnId: input.sourceTurnId,
+          queueEntryId: input.queueEntryId,
+          threadId: input.threadId,
+          prompt: input.prompt,
           timestamp: this.now(),
         }
       );
@@ -453,4 +454,30 @@ export class AutomationStore {
       return value;
     });
   }
+}
+
+/** Verifies off-Main that an automation queue entry matches its accepted Workspace occurrence and canonical Turn before dispatch. */
+export async function verifyAutomationQueueEntryForDispatch(
+  schedules: AutomationStore,
+  entry: CoreSchedulerQueueEntry
+): Promise<{ readonly occurrence: RecurringOccurrence } | null> {
+  if (entry.triggerActor.kind !== 'automation') return null;
+  const occurrence = await schedules.occurrence(entry.workspaceId, {
+    queueEntryId: entry.queueEntryId,
+  });
+  if (
+    !occurrence ||
+    occurrence.outcome?.kind !== 'accepted' ||
+    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
+    !matchesOccurrence(occurrence, entry)
+  ) {
+    return null;
+  }
+  const issue = await scheduledHistoryPublicationIssue(
+    schedules.coreDb.dataRoot,
+    entry,
+    CORE_CALLER
+  );
+  if (issue !== null) return null;
+  return { occurrence };
 }

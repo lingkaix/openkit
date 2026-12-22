@@ -1,4 +1,5 @@
 import { ActorRefSchema, ReasoningEffortSchema, writeRetainedV1 } from '@openkit/protocol';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type CancelSchedulerAdmissionEntryInput,
   type CoreSchedulerQueueEntry,
@@ -21,7 +22,7 @@ import {
   type StorageReadTx,
 } from './core-write-operation-table.js';
 import type { SchedulerAdmissionStatus } from './schema/index.js';
-import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import { coreTarget } from './workspace-target.js';
 
 interface FindForStartPayload {
@@ -41,9 +42,12 @@ interface ListForWorkspacePayload {
 }
 
 interface EnqueueAdmissionPayload {
+  readonly caller: StorageCaller;
   readonly input: Omit<CreateSchedulerAdmissionEntryInput, 'now'>;
   readonly timestamp: string;
 }
+
+const ENQUEUE_ENVELOPE_KEYS = new Set(['caller', 'input', 'timestamp']);
 
 function assertObject(value: unknown, check: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -271,6 +275,16 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
     families: ['core'],
     validateInput: (payload: unknown): EnqueueAdmissionPayload => {
       const obj = assertObject(payload, 'execution.scheduler-admission.enqueue');
+      for (const key of Reflect.ownKeys(obj)) {
+        if (typeof key !== 'string' || !ENQUEUE_ENVELOPE_KEYS.has(key)) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'enqueue-envelope-keys',
+            stage: 'validate',
+          });
+        }
+      }
+      const caller = parseStorageCaller(obj.caller);
       const inputObj = assertObject(obj.input, 'input') as unknown as Omit<
         CreateSchedulerAdmissionEntryInput,
         'now'
@@ -280,16 +294,34 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       assertNonEmptyString(inputObj.workspaceId, 'input.workspaceId');
       assertNonEmptyString(inputObj.threadId, 'input.threadId');
       assertNonEmptyString(inputObj.turnId, 'input.turnId');
+      const parsedActor = ActorRefSchema.safeParse(inputObj.triggerActor);
+      if (!parsedActor.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'input.triggerActor',
+          stage: 'validate',
+        });
+      }
       return {
-        input: inputObj,
+        caller,
+        input: { ...inputObj, triggerActor: parsedActor.data },
         timestamp: assertNonEmptyString(obj.timestamp, 'timestamp'),
       };
     },
     bindSubject: () => 'core',
-    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
-      allowed: true,
-      grant: CORE_CALLER,
-    }),
+    authorize: (_ctx, p: EnqueueAdmissionPayload): StorageAuthorityDecision<StorageCaller> => {
+      const { triggerActor } = p.input;
+      if (triggerActor.kind === 'user') {
+        if (p.caller.kind !== 'user' || p.caller.userId !== triggerActor.id) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true, grant: p.caller };
+      }
+      if (p.caller.kind !== 'core') {
+        return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true, grant: CORE_CALLER };
+    },
     validateOutput: (value: unknown): CoreSchedulerQueueEntry => value as CoreSchedulerQueueEntry,
     answer: {
       requested: (_ctx, p: EnqueueAdmissionPayload) => p.input.queueEntryId,
@@ -617,16 +649,17 @@ export async function listWorkspaceSchedulerAdmissionsOffMain(
   );
 }
 
-/** Enqueues one scheduler admission entry off-Main inside the storage worker. */
+/** Enqueues one scheduler admission entry off-Main inside the storage worker with explicit caller authority. */
 export async function enqueueSchedulerAdmissionOffMain(
   dataRoot: string,
-  input: CreateSchedulerAdmissionEntryInput
+  input: CreateSchedulerAdmissionEntryInput,
+  caller: StorageCaller
 ): Promise<CoreSchedulerQueueEntry> {
   const { now, ...rest } = input;
   const { value } = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     schedulerStorageOps.enqueue,
-    { input: rest, timestamp: now?.() ?? new Date().toISOString() }
+    { caller, input: rest, timestamp: now?.() ?? new Date().toISOString() }
   );
   return value;
 }
