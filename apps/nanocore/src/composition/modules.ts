@@ -10,6 +10,7 @@ import { createGoalsModule } from './goals.js';
 import { createHistoryModule } from './history.js';
 import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
+import { createKnowledgeModule } from './knowledge.js';
 import { createLightAppsModule } from './light-apps.js';
 import { createPolicyModule } from './policy.js';
 import { createVaultModule } from './vault.js';
@@ -33,6 +34,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createAgentsModule(services),
     createGoalsModule(services),
     createFilesModule(services),
+    createKnowledgeModule(services),
     createHostsModule(services),
     createExecutionModule(services),
     createLightAppsModule(services),

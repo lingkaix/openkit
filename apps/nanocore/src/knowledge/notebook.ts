@@ -969,6 +969,22 @@ export class KnowledgeNotebook {
     return Object.fromEntries(selected.map((path, index) => [path, blobs[index]!]));
   }
 
+  /** Reads exact path-qualified content off the event loop without synchronous Git children. */
+  async readContentAsync(
+    revision: string,
+    paths?: readonly string[]
+  ): Promise<Readonly<Record<string, string>>> {
+    let selected: readonly string[] = [];
+    const { blobs } = await this.inspectRevisionTreeAsync(revision, (pages, tree) => {
+      const entries = { ...pages };
+      for (const [id, object] of Object.entries(this.sourceObjects(revision, tree)))
+        entries[`@sources/${id}.md`] = object;
+      selected = paths ?? Object.keys(entries);
+      return this.selectObjects(entries, selected);
+    });
+    return Object.fromEntries(selected.map((path, index) => [path, blobs[index]!]));
+  }
+
   /** Creates a Source-only candidate; native Source admission owns captured facts and publication. */
   prepareSourcePointers(input: {
     readonly baseRevision: string;
@@ -1183,6 +1199,28 @@ export class KnowledgeNotebook {
     return { revision: input.candidateRevision };
   }
 
+  /** Verifies a prepared candidate's exact parent and Git object integrity before SQLite commits it. */
+  async verifyCandidateForPublishAsync(input: {
+    readonly baseRevision: string;
+    readonly candidateRevision: string;
+  }): Promise<void> {
+    const candidate = await this.inspectRevisionAsync(input.candidateRevision);
+    if (candidate.parentRevision !== input.baseRevision) throw new NotebookError('invalid_request');
+    await this.gitAsync([
+      'fsck',
+      '--strict',
+      '--no-reflogs',
+      '--no-dangling',
+      input.candidateRevision,
+    ]);
+  }
+
+  /** Updates the retained `refs/heads/published` projection after SQLite commits the authoritative head. */
+  async syncPublishedRefAsync(revision: string): Promise<void> {
+    await this.inspectRevisionAsync(revision);
+    await this.gitAsync(['fsck', '--strict', '--no-reflogs', '--no-dangling', revision]);
+    await this.gitAsync(['update-ref', PUBLISHED_REF, revision]);
+  }
   /** Retains exact required-review evidence without changing the published notebook. */
   retainCandidate(input: {
     readonly proposalId: string;
@@ -1259,6 +1297,32 @@ export class KnowledgeNotebook {
       revisions.push(record);
       revision = record.parentRevision;
       if (revision && revisions.length < limit) inspected = this.inspectRevision(revision);
+    }
+    return { revisions, nextRevision: revision };
+  }
+
+  /** Returns the same bounded published ancestry page off the event loop without synchronous Git children. */
+  async historyAsync(input: { readonly revision?: string; readonly limit?: number } = {}): Promise<{
+    readonly revisions: readonly Omit<NotebookRevision, 'files'>[];
+    readonly nextRevision: string | null;
+  }> {
+    const limit = input.limit ?? 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new NotebookError('invalid_request');
+    const published = await this.publishedRevisionAsync();
+    const publishedRecord = await this.inspectRevisionAsync(published);
+    let revision: string | null = input.revision ?? published;
+    let inspected =
+      revision === published ? publishedRecord : await this.inspectRevisionAsync(revision);
+    if ((await this.gitAsync(['merge-base', revision, published])).trim() !== revision)
+      throw new NotebookError('invalid_request');
+    const revisions: Omit<NotebookRevision, 'files'>[] = [];
+    while (revision && revisions.length < limit) {
+      const { entries: _entries, ...record } = inspected;
+      revisions.push(record);
+      revision = record.parentRevision;
+      if (revision && revisions.length < limit)
+        inspected = await this.inspectRevisionAsync(revision);
     }
     return { revisions, nextRevision: revision };
   }
