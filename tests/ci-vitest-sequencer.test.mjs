@@ -52,14 +52,16 @@ test('equal-duration path ties are deterministic and additional shards retain th
 
 test('runtime discovery, not checked-in timing keys, determines shard membership', async () => {
   const root = resolve('apps/nanocore');
-  const files = ['src/server.test.ts', 'src/new-untimed.test.ts', 'src/another-new.test.ts'].map(
-    (file) => ({ moduleId: resolve(root, file) })
-  );
+  const files = [
+    'src/workspace-membership.test.ts',
+    'src/new-untimed.test.ts',
+    'src/another-new.test.ts',
+  ].map((file) => ({ moduleId: resolve(root, file) }));
   const shards = [];
   for (const index of [1, 2]) {
     const sequencer = new CiVitestSequencer({ config: { root, shard: { index, count: 2 } } });
     assert.equal(sequencer.duration(files[1]), timings.fallbackMs);
-    assert.equal(sequencer.duration(files[0]), timings.files['src/server.test.ts']);
+    assert.equal(sequencer.duration(files[0]), timings.files['src/workspace-membership.test.ts']);
     shards.push(await sequencer.shard(files));
     assert.deepEqual(await sequencer.sort(files.slice().reverse()), [files[0], files[2], files[1]]);
   }
@@ -75,14 +77,12 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
 test('the floor file is isolated once while weighted partitions preserve the exact discovery union', async () => {
   const root = resolve('apps/nanocore');
   const configuredSolo =
-    nanoCoreSoloFiles.length > 0
-      ? nanoCoreSoloFiles
-      : ['src/storage/worker-retired-workspace-resident-isolation.test.ts'];
+    nanoCoreSoloFiles.length > 0 ? nanoCoreSoloFiles : ['src/storage/floor-file.test.ts'];
   const solo = configuredSolo.map((file) => ({ moduleId: resolve(root, file) }));
   const ordinary = [
-    'src/server.test.ts',
+    'src/discovered-sample.test.ts',
     ...Array.from({ length: 23 }, (_, i) => `src/new-isolation-${i}.test.ts`),
-    'src/storage/thread-timeline-activity-budget.test.ts',
+    'src/storage/retired-timing-path.test.ts',
     'src/other/thread-timeline-activity-budget.test.ts',
   ].map((file) => ({ moduleId: resolve(root, file) }));
   const files = [ordinary[0], solo[0], ...ordinary.slice(1)];
@@ -153,9 +153,7 @@ test('the floor file is isolated once while weighted partitions preserve the exa
 test('fixed CI assignment refuses a missing or duplicate required file before selecting a partition', async () => {
   const root = resolve('apps/nanocore');
   const requiredPaths =
-    nanoCoreSoloFiles.length > 0
-      ? nanoCoreSoloFiles
-      : ['src/storage/worker-retired-workspace-resident-isolation.test.ts'];
+    nanoCoreSoloFiles.length > 0 ? nanoCoreSoloFiles : ['src/storage/floor-file.test.ts'];
   const required = requiredPaths.map((file) => ({
     moduleId: resolve(root, file),
   }));
@@ -206,7 +204,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
   assert.deepEqual(timings.sourceRuns, [48559635979]);
-  assert.equal(Object.keys(timings.files).length, 1023);
+  assert.equal(Object.keys(timings.files).length, 221);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);

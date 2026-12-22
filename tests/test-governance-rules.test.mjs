@@ -225,7 +225,7 @@ client.prepare('request UPDATE status');
     {
       id: 'grandfathered-file',
       allowed: true,
-      path: 'apps/nanocore/src/evaluation-candidates.test.ts',
+      path: 'apps/nanocore/src/artifact-reviews.test.ts',
       source: `${rawSql}\n${handle}`,
     },
   ];
@@ -265,7 +265,7 @@ test('validateTestGovernance ratchets storage access in NanoCore test support by
     // The historical miss: a nested worker module of test support, not named like a test.
     {
       id: 'nested-worker-module',
-      path: 'apps/nanocore/src/test-support/sandbox-fixture-worker.ts',
+      path: 'apps/nanocore/src/test-support/nested-worker-module.ts',
       source: `import Database from 'better-sqlite3';\n${read}`,
     },
     {
@@ -424,7 +424,7 @@ test('validateTestGovernance ratchets case counts in enumerated mixed-contract t
 
 test('scanNanoCoreRawSqlWrites counts literal writes and ignores reads, schema, and trigger bodies', async () => {
   const { scanNanoCoreRawSqlWrites } = await loadGovernance();
-  const path = 'apps/nanocore/src/evaluation-candidates.test.ts';
+  const path = 'apps/nanocore/src/raw-sql-probe.test.ts';
   const writes = [
     "db.prepare('INSERT INTO threads (id) VALUES (?)').run('thread-1');",
     "db.exec(\"INSERT INTO threads (id) VALUES ('thread-2'); UPDATE threads SET id = 'thread-3' WHERE id = 'thread-2'; DELETE FROM threads WHERE id = 'thread-3';\");",
@@ -509,7 +509,7 @@ function writesObservedBySqlite(sql) {
 
 test('scanNanoCoreRawSqlWrites classifies SQLite statements rather than string prefixes', async (t) => {
   const { scanNanoCoreRawSqlWrites } = await loadGovernance();
-  const path = 'apps/nanocore/src/evaluation-candidates.test.ts';
+  const path = 'apps/nanocore/src/raw-sql-probe.test.ts';
   const cases = [
     { name: 'empty statement before a write', sql: '; DELETE FROM t', writes: 1 },
     {

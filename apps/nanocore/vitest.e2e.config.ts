@@ -14,10 +14,10 @@ export default defineConfig({
     ],
     include: ['e2e/**/*.spec.ts'],
     // Codex native consumers need a host runtime or a local Docker namespace.
-    // The synthetic Login component and real-account smoke stay in the existing
-    // opt-in host config, never the ordinary deterministic image/unit gate.
+    // The real-account smoke stays in the existing opt-in host config, never
+    // the ordinary deterministic image/unit gate.
     // See docs/toolchain.md Test Execution Environment.
-    exclude: ['e2e/codex-smoke.spec.ts', 'e2e/codex-login-activation.spec.ts'],
+    exclude: ['e2e/codex-smoke.spec.ts'],
     pool: 'forks',
     testTimeout: 60_000,
     ...(slotWorkers > 0 ? { maxWorkers: slotWorkers } : {}),

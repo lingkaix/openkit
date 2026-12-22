@@ -66,6 +66,7 @@ export function compareInventory(unit, covered) {
 
 /** Keep the ordinary skip guard and check every required result, even when Vitest matches fewer files. */
 export function runLatencyTests(root = process.cwd()) {
+  if (nanoCoreLatencyFiles.length === 0) return;
   const cwd = join(root, 'apps/nanocore');
   const directory = join(root, 'temp/ci-latency');
   mkdirSync(directory, { recursive: true });

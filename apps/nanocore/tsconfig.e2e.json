@@ -9,10 +9,5 @@
     "noUncheckedIndexedAccess": false
   },
   "include": ["e2e/**/*.ts"],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "e2e/codex-smoke.spec.ts",
-    "e2e/codex-login-activation.spec.ts"
-  ]
+  "exclude": ["node_modules", "dist", "e2e/codex-smoke.spec.ts"]
 }

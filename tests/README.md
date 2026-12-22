@@ -32,7 +32,7 @@ Package and app unit, contract, integration, and browser tests remain with their
 
 The finite governance contract tests project declared document and role seams. They check registration and instruction consistency, not semantic completeness, live dispatch, fresh attention, or operational effectiveness; independent artifact review supplies the relevant engineering judgment.
 
-The administrator CLI catalog tests consume the shared Kernel definition keys and retain their complete catalog and duplicate checks. Cross-projection result and stored-record behavior belongs to NanoCore's `src/operation-projections.test.ts`; a test-local disposition list does not replace that composition proof or an actual Web journey.
+The administrator CLI catalog tests consume the shared Kernel definition keys and retain their complete catalog and duplicate checks. Cross-projection result and stored-record behavior is a NanoCore composition proof; a test-local disposition list does not replace that proof or an actual Web journey.
 
 ## Commands
 
