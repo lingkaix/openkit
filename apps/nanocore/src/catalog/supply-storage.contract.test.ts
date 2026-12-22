@@ -3,18 +3,22 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { importArtifact } from '../artifacts.js';
-import { listWorkspaceAuditEvents } from '../audit-events.js';
+import { appendAuditEvent, listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createSupplyModule } from '../composition/supply.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
+import { controlStoreFor } from '../storage/control-store.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createCatalogOperationImplementations } from './catalog-operations.js';
+import * as resourceCatalog from './resource-catalog.js';
+import { buildSkillImportSemanticInput } from './supply-storage.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -266,7 +270,7 @@ describe('Supply storage and composition contract', () => {
     expect(imported2.revision).toBe(2);
     expect(imported2.version.digest).not.toBe(imported1.version.digest);
 
-    const diff = ops['catalog.skill-diff'](
+    const diff = await ops['catalog.skill-diff'](
       {
         workspaceId: fixture.workspaceId,
         skillId: 'lint-helper',
@@ -277,7 +281,7 @@ describe('Supply storage and composition contract', () => {
     );
     expect(diff.changes.some((change) => change.path === 'SKILL.md')).toBe(true);
 
-    // Pin v1 and verify pinAuditRef references a real stored audit event; replay preserves it.
+    // Pin v1 and verify pinAuditRef references the durably committed preceding admission Audit.
     const pinReqId = randomUUID();
     const pinned = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-pin'](
@@ -294,7 +298,7 @@ describe('Supply storage and composition contract', () => {
     );
     expect(pinned.revision).toBe(3);
 
-    const summaryAfterPin = ops['catalog.read'](
+    const summaryAfterPin = await ops['catalog.read'](
       { workspaceId: fixture.workspaceId },
       makeContext(fixture.workspaceId, ownerId)
     );
@@ -309,8 +313,14 @@ describe('Supply storage and composition contract', () => {
     );
     expect(
       audits.some(
-        (event) => event.id === skillSummary?.pinAuditRef && event.action === 'catalog.skill-pin'
+        (event) =>
+          event.id === skillSummary?.pinAuditRef &&
+          event.action === 'catalog.skill-pin.admit' &&
+          event.requestId === pinReqId
       )
+    ).toBe(true);
+    expect(
+      audits.some((event) => event.action === 'catalog.skill-pin' && event.requestId === pinReqId)
     ).toBe(true);
 
     // Purge while pinned refuses 409 resource_retained.
@@ -392,7 +402,7 @@ describe('Supply storage and composition contract', () => {
       )
     );
     expect(purged.revision).toBe(5);
-    expect(() =>
+    await expect(
       ops['catalog.skill-content-read'](
         {
           workspaceId: fixture.workspaceId,
@@ -402,7 +412,7 @@ describe('Supply storage and composition contract', () => {
         },
         makeContext(fixture.workspaceId, ownerId)
       )
-    ).toThrow(OperationError);
+    ).rejects.toThrow(OperationError);
 
     // Remove blocks future selection.
     const removed = await runAs(fixture, ownerId, (ctx) =>
@@ -493,7 +503,7 @@ describe('Supply storage and composition contract', () => {
     );
     expect(decided.revision).toBe(3);
 
-    const summary = ops['catalog.read'](
+    const summary = await ops['catalog.read'](
       { workspaceId: fixture.workspaceId },
       makeContext(fixture.workspaceId, ownerId)
     );
@@ -511,7 +521,14 @@ describe('Supply storage and composition contract', () => {
       audits.some(
         (event) =>
           event.id === promoted?.decision?.auditRef &&
-          event.action === 'catalog.skill-candidate-decide'
+          event.action === 'catalog.skill-candidate-decide.admit' &&
+          event.requestId === decideReqId
+      )
+    ).toBe(true);
+    expect(
+      audits.some(
+        (event) =>
+          event.action === 'catalog.skill-candidate-decide' && event.requestId === decideReqId
       )
     ).toBe(true);
 
@@ -685,7 +702,7 @@ describe('Supply storage and composition contract', () => {
     expect(importedPlugin.entry.id).toBe('sample-plugin');
     expect(importedPlugin.revision).toBe(6);
 
-    const listedPlugins = ops['catalog.plugin-list'](
+    const listedPlugins = await ops['catalog.plugin-list'](
       { workspaceId: fixture.workspaceId },
       makeContext(fixture.workspaceId, ownerId)
     );
@@ -753,5 +770,750 @@ describe('Supply storage and composition contract', () => {
         )
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('commits pin admission Audit before file publication and preserves recovery_required on completion interruption (A1)', async () => {
+    const { fixture, members, ops } = setup(1);
+    const [ownerId] = members as [string];
+
+    const v1 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Pin Safety Skill',
+          activate: true,
+          tree: skillTree('pin-safety-skill', 'v1 body'),
+        },
+        ctx
+      )
+    );
+
+    // Blocking the admission Audit refuses before touching catalog.json.
+    fixture.workspace.exec(
+      `CREATE TRIGGER fail_pin_admit BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-pin.admit'
+       BEGIN SELECT RAISE(ABORT, 'admit_blocked'); END;`
+    );
+    const blockedReqId = randomUUID();
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-pin'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: blockedReqId,
+            expectedRevision: 1,
+            skillId: v1.entry.id,
+            digest: v1.version.digest,
+            expectedPinDigest: null,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const beforeRecovery = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    expect(beforeRecovery.revision).toBe(1);
+    expect(beforeRecovery.skills[0]?.pinDigest).toBeNull();
+    expect(beforeRecovery.skills[0]?.pinAuditRef).toBeUndefined();
+
+    // Clearing the admission fault lets the clean request succeed.
+    fixture.workspace.exec('DROP TRIGGER fail_pin_admit;');
+    const pin1 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-pin'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: blockedReqId,
+          expectedRevision: 1,
+          skillId: v1.entry.id,
+          digest: v1.version.digest,
+          expectedPinDigest: null,
+        },
+        ctx
+      )
+    );
+    expect(pin1.revision).toBe(2);
+
+    // Now block only the completion Audit after Commit 1 durably admitted the second pin.
+    const v2 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          displayName: 'Pin Safety Skill',
+          activate: false,
+          tree: skillTree('pin-safety-skill', 'v2 body'),
+        },
+        ctx
+      )
+    );
+    fixture.workspace.exec(
+      `CREATE TRIGGER fail_pin_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-pin'
+       BEGIN SELECT RAISE(ABORT, 'complete_blocked'); END;`
+    );
+    const interruptedPinReqId = randomUUID();
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-pin'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedPinReqId,
+            expectedRevision: 3,
+            skillId: v1.entry.id,
+            digest: v2.version.digest,
+            expectedPinDigest: v1.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // The published pinAuditRef MUST point to the real committed admission Audit row.
+    const afterFault = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    expect(afterFault.revision).toBe(4);
+    const pinnedSkill = afterFault.skills.find((item) => item.id === v1.entry.id);
+    expect(pinnedSkill?.pinDigest).toBe(v2.version.digest);
+    expect(pinnedSkill?.pinAuditRef).toBeTruthy();
+
+    const audits = await listWorkspaceAuditEvents(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      CORE_CALLER
+    );
+    expect(
+      audits.some(
+        (event) =>
+          event.id === pinnedSkill?.pinAuditRef &&
+          event.action === 'catalog.skill-pin.admit' &&
+          event.requestId === interruptedPinReqId
+      )
+    ).toBe(true);
+    expect(
+      audits.some(
+        (event) => event.action === 'catalog.skill-pin' && event.requestId === interruptedPinReqId
+      )
+    ).toBe(false);
+
+    // Clearing the fault and retrying the exact same request preserves recovery_required (never conflict).
+    fixture.workspace.exec('DROP TRIGGER fail_pin_complete;');
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-pin'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedPinReqId,
+            expectedRevision: 3,
+            skillId: v1.entry.id,
+            digest: v2.version.digest,
+            expectedPinDigest: v1.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const afterRetry = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    expect(afterRetry.revision).toBe(4);
+  });
+
+  it('commits purge and candidate-decision admission Audits before file effects and preserves recovery_required on interruption (A1)', async () => {
+    const { fixture, members, ops } = setup(2);
+    const [ownerId, memberId] = members as [string, string];
+
+    const v1 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Purge Safety Skill',
+          activate: false,
+          tree: skillTree('purge-safety-skill', 'v1 disposable'),
+        },
+        ctx
+      )
+    );
+
+    // Block only the purge completion Audit after Commit 1 durably admits deletion.
+    fixture.workspace.exec(
+      `CREATE TRIGGER fail_purge_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-purge'
+       BEGIN SELECT RAISE(ABORT, 'purge_complete_blocked'); END;`
+    );
+    const interruptedPurgeReqId = randomUUID();
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-purge'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedPurgeReqId,
+            expectedRevision: 1,
+            skillId: v1.entry.id,
+            digest: v1.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const auditsAfterPurge = await listWorkspaceAuditEvents(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      CORE_CALLER
+    );
+    expect(
+      auditsAfterPurge.some(
+        (event) =>
+          event.action === 'catalog.skill-purge.admit' && event.requestId === interruptedPurgeReqId
+      )
+    ).toBe(true);
+    expect(
+      auditsAfterPurge.some(
+        (event) =>
+          event.action === 'catalog.skill-purge' && event.requestId === interruptedPurgeReqId
+      )
+    ).toBe(false);
+
+    // Clearing the fault and retrying exact purge preserves recovery_required (never conflict).
+    fixture.workspace.exec('DROP TRIGGER fail_purge_complete;');
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-purge'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedPurgeReqId,
+            expectedRevision: 1,
+            skillId: v1.entry.id,
+            digest: v1.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Candidate decision interruption: decision.auditRef points to committed admission Audit and retry stays recovery_required.
+    const v2 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          displayName: 'Purge Safety Skill',
+          activate: true,
+          tree: skillTree('purge-safety-skill', 'v2 active'),
+        },
+        ctx
+      )
+    );
+    const candidate = await runAs(fixture, memberId, (ctx) =>
+      ops['catalog.skill-candidate-submit'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 3,
+          skillId: v2.entry.id,
+          baseDigest: v2.version.digest,
+          summary: 'Propose v3',
+          tree: skillTree('purge-safety-skill', 'v3 candidate'),
+        },
+        ctx
+      )
+    );
+    fixture.workspace.exec(
+      `CREATE TRIGGER fail_decide_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-candidate-decide'
+       BEGIN SELECT RAISE(ABORT, 'decide_complete_blocked'); END;`
+    );
+    const interruptedDecideReqId = randomUUID();
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-candidate-decide'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedDecideReqId,
+            expectedRevision: 4,
+            candidateId: candidate.candidate.id,
+            decision: 'promoted',
+            expectedCurrentDigest: v2.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const summary = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    const decidedCandidate = summary.candidates.find((c) => c.id === candidate.candidate.id);
+    expect(decidedCandidate?.disposition).toBe('promoted');
+    expect(decidedCandidate?.decision?.auditRef).toBeTruthy();
+
+    const auditsAfterDecide = await listWorkspaceAuditEvents(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      CORE_CALLER
+    );
+    expect(
+      auditsAfterDecide.some(
+        (event) =>
+          event.id === decidedCandidate?.decision?.auditRef &&
+          event.action === 'catalog.skill-candidate-decide.admit' &&
+          event.requestId === interruptedDecideReqId
+      )
+    ).toBe(true);
+
+    fixture.workspace.exec('DROP TRIGGER fail_decide_complete;');
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-candidate-decide'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: interruptedDecideReqId,
+            expectedRevision: 4,
+            candidateId: candidate.candidate.id,
+            decision: 'promoted',
+            expectedCurrentDigest: v2.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('enforces receipts, distinct create/stage identities, key conflicts, and zero extra reload on Workspace MCP and Plugin repeats (A2)', async () => {
+    const { fixture, members, ops, runtimeConfig } = setup(1);
+    const [ownerId] = members as [string];
+
+    const sharedReqId = randomUUID();
+    const mcpCreateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: sharedReqId,
+      expectedRevision: 0,
+      displayName: 'Docs MCP',
+      allowedTools: ['search_docs'],
+      declaration: { kind: 'http' as const, endpoint: 'https://mcp.example.test/v1' },
+    };
+    const created = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-create'](mcpCreateInput, ctx)
+    );
+    expect(created.revision).toBe(1);
+    expect(runtimeConfig.reloads).toBe(1);
+
+    // Repeating the identical MCP create replays revision 1 without rerunning activation.
+    const replayedCreate = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-create'](mcpCreateInput, ctx)
+    );
+    expect(replayedCreate.revision).toBe(1);
+    expect(replayedCreate.entry.id).toBe(created.entry.id);
+    expect(replayedCreate.versionDigest).toBe(created.versionDigest);
+    expect(runtimeConfig.reloads).toBe(1);
+
+    // Reusing the same requestId with a different displayName and base revision refuses idempotency_key_conflict.
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-create'](
+          {
+            ...mcpCreateInput,
+            expectedRevision: 1,
+            displayName: 'Different MCP',
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Reusing the same requestId on catalog.mcp-stage-version uses a distinct command identity.
+    const stageInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: sharedReqId,
+      expectedRevision: 1,
+      mcpId: 'docs-mcp',
+      displayName: 'Docs MCP',
+      allowedTools: ['search_docs', 'read_doc'],
+      declaration: { kind: 'http' as const, endpoint: 'https://mcp.example.test/v2' },
+    };
+    const staged = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-stage-version'](stageInput, ctx)
+    );
+    expect(staged.revision).toBe(2);
+    expect(runtimeConfig.reloads).toBe(2);
+
+    const replayedStage = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-stage-version'](stageInput, ctx)
+    );
+    expect(replayedStage.revision).toBe(2);
+    expect(replayedStage.versionDigest).toBe(staged.versionDigest);
+    expect(runtimeConfig.reloads).toBe(2);
+
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-stage-version']({ ...stageInput, displayName: 'Changed Stage' }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Select, binding, remove, and plugin import also replay without extra reload and refuse changed reuse.
+    const selectInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 2,
+      mcpId: 'docs-mcp',
+      digest: staged.versionDigest,
+      expectedCurrentDigest: created.versionDigest,
+    };
+    const selected = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-select'](selectInput, ctx)
+    );
+    expect(selected.revision).toBe(3);
+    expect(runtimeConfig.reloads).toBe(3);
+    expect(
+      (await runAs(fixture, ownerId, (ctx) => ops['catalog.mcp-select'](selectInput, ctx))).revision
+    ).toBe(3);
+    expect(runtimeConfig.reloads).toBe(3);
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-select']({ ...selectInput, digest: created.versionDigest }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    const bindingInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 3,
+      mcpId: 'docs-mcp',
+      allowedTools: ['search_docs', 'read_doc'],
+      bindingRevision: created.entry.bindingRevision,
+      enabled: true,
+      schemaPolicy: 'tracking' as const,
+      timeoutMs: 30_000,
+    };
+    const bound = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-binding'](bindingInput, ctx)
+    );
+    expect(bound.revision).toBe(4);
+    expect(runtimeConfig.reloads).toBe(4);
+    expect(
+      (await runAs(fixture, ownerId, (ctx) => ops['catalog.mcp-binding'](bindingInput, ctx)))
+        .revision
+    ).toBe(4);
+    expect(runtimeConfig.reloads).toBe(4);
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-binding']({ ...bindingInput, timeoutMs: 15_000 }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    const removeInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 4,
+      mcpId: 'docs-mcp',
+    };
+    const removed = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.mcp-remove'](removeInput, ctx)
+    );
+    expect(removed.revision).toBe(5);
+    expect(runtimeConfig.reloads).toBe(5);
+    expect(
+      (await runAs(fixture, ownerId, (ctx) => ops['catalog.mcp-remove'](removeInput, ctx))).revision
+    ).toBe(5);
+    expect(runtimeConfig.reloads).toBe(5);
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-remove']({ ...removeInput, expectedRevision: 5 }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    const pluginWithDiagnosticTree = [
+      ...pluginTree('replay-plugin', 'Plugin replay skill.'),
+      {
+        kind: 'file' as const,
+        path: 'mcp.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+            mcpServers: {
+              legacyStdio: { type: 'stdio', command: 'node' },
+            },
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+    ];
+    const pluginInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 5,
+      install: true,
+      tree: pluginWithDiagnosticTree,
+    };
+    const importedPlugin = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.plugin-import'](pluginInput, ctx)
+    );
+    expect(importedPlugin.revision).toBe(6);
+    expect(importedPlugin.diagnostics).toHaveLength(1);
+    expect(runtimeConfig.reloads).toBe(6);
+
+    const replayedPlugin = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.plugin-import'](pluginInput, ctx)
+    );
+    expect(replayedPlugin.revision).toBe(6);
+    expect(replayedPlugin.entry.id).toBe(importedPlugin.entry.id);
+    expect(replayedPlugin.versionDigest).toBe(importedPlugin.versionDigest);
+    expect(replayedPlugin.diagnostics).toEqual(importedPlugin.diagnostics);
+    expect(runtimeConfig.reloads).toBe(6);
+
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.plugin-import']({ ...pluginInput, install: false }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+  });
+
+  it('replays matching Skill commands and refuses changed or unprovable keys after 7-day receipt expiry (A3)', async () => {
+    const { fixture, members, ops, runtimeConfig } = setup(1);
+    const [ownerId] = members as [string];
+
+    const importReqId = randomUUID();
+    const v1Tree = skillTree('expiry-skill', 'v1 durable body');
+    const importInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: importReqId,
+      expectedRevision: 0,
+      displayName: 'Expiry Skill',
+      activate: true,
+      tree: v1Tree,
+    };
+    const v1 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](importInput, ctx)
+    );
+    expect(v1.revision).toBe(1);
+
+    // Advance the catalog to revision 2 so replay cannot rely on current catalog revision.
+    const v2 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+          displayName: 'Expiry Skill',
+          activate: true,
+          tree: skillTree('expiry-skill', 'v2 newer body'),
+        },
+        ctx
+      )
+    );
+    expect(v2.revision).toBe(2);
+    const reloadsBeforeExpiry = runtimeConfig.reloads;
+
+    // Age ONLY the idempotency_requests receipt past the 7-day window.
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(importReqId);
+
+    // Identical input replays the original revision 1 result from retained evidence.
+    const replayedAfterExpiry = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](importInput, ctx)
+    );
+    expect(replayedAfterExpiry.revision).toBe(1);
+    expect(replayedAfterExpiry.entry.id).toBe(v1.entry.id);
+    expect(replayedAfterExpiry.version.digest).toBe(v1.version.digest);
+    expect(runtimeConfig.reloads).toBe(reloadsBeforeExpiry);
+
+    // Changed input on the expired completed key refuses idempotency_key_conflict (never recovery_required).
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-import']({ ...importInput, activate: false }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Unprovable completed Audit (no input hash marker) refuses idempotency_key_conflict after receipt expiry.
+    const selectReqId = randomUUID();
+    const selectInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: selectReqId,
+      expectedRevision: 2,
+      skillId: v1.entry.id,
+      digest: v1.version.digest,
+      expectedCurrentDigest: v2.version.digest,
+    };
+    const selected = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-select'](selectInput, ctx)
+    );
+    expect(selected.revision).toBe(3);
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(selectReqId);
+    fixture.workspace
+      .prepare(
+        `UPDATE audit_events SET summary = 'Legacy summary without input digest.'
+         WHERE request_id = ? AND action = 'catalog.skill-select'`
+      )
+      .run(selectReqId);
+    await expect(
+      runAs(fixture, ownerId, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Remote-source import classifies expired replay and conflict via findReplay BEFORE stale-revision or acquisition.
+    const remoteReqId = randomUUID();
+    const remoteInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: remoteReqId,
+      expectedRevision: 0,
+      displayName: 'Expiry Skill',
+      activate: true,
+      source: 'https://invalid.example.test/unreachable-repo.git',
+    };
+    const remoteHash = sha256CanonicalJson(
+      buildSkillImportSemanticInput(remoteInput, { actor: { kind: 'user', id: ownerId } })
+    );
+    controlStoreFor(fixture.workspace).write((tx) => {
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          actor: { kind: 'user', id: ownerId },
+          workspaceId: fixture.workspaceId,
+          requestId: remoteReqId,
+          category: 'command',
+          action: 'catalog.skill-import',
+          resource: `skill:${v1.entry.id}@${v1.version.digest}`,
+          resourceRevision: 1,
+          outcome: 'succeeded',
+          summary: `Imported Skill version. [input=${remoteHash}]`,
+          now: new Date(TIME),
+        })
+      );
+    });
+
+    const remoteReplayed = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](remoteInput, ctx)
+    );
+    expect(remoteReplayed.revision).toBe(1);
+    expect(remoteReplayed.version.digest).toBe(v1.version.digest);
+
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-import']({ ...remoteInput, activate: false }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+  });
+
+  it('serves all catalog reads and post-mutation result projections off Main without synchronous Main catalog loads (A4)', async () => {
+    const { fixture, members, ops } = setup(1);
+    const [ownerId] = members as [string];
+    const mainLoadSpy = vi.spyOn(resourceCatalog, 'loadWorkspaceResourceCatalog');
+
+    try {
+      const ctx = makeContext(fixture.workspaceId, ownerId);
+      const initial = await ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx);
+      expect(initial.revision).toBe(0);
+
+      const imported = await runAs(fixture, ownerId, (admittedCtx) =>
+        ops['catalog.skill-import'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Off Main Skill',
+            activate: true,
+            tree: skillTree('off-main-skill', 'v1 off main'),
+          },
+          admittedCtx
+        )
+      );
+      const imported2 = await runAs(fixture, ownerId, (admittedCtx) =>
+        ops['catalog.skill-import'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 1,
+            displayName: 'Off Main Skill',
+            activate: false,
+            tree: skillTree('off-main-skill', 'v2 off main'),
+          },
+          admittedCtx
+        )
+      );
+
+      expect(
+        (await ops['catalog.skill-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+      ).toHaveLength(1);
+      expect(
+        (
+          await ops['catalog.skill-version-list'](
+            { workspaceId: fixture.workspaceId, skillId: imported.entry.id },
+            ctx
+          )
+        ).items
+      ).toHaveLength(2);
+      expect(
+        (
+          await ops['catalog.skill-version-read'](
+            {
+              workspaceId: fixture.workspaceId,
+              skillId: imported.entry.id,
+              digest: imported.version.digest,
+            },
+            ctx
+          )
+        ).version.digest
+      ).toBe(imported.version.digest);
+      expect(
+        (
+          await ops['catalog.skill-content-read'](
+            {
+              workspaceId: fixture.workspaceId,
+              skillId: imported.entry.id,
+              digest: imported.version.digest,
+              path: 'SKILL.md',
+            },
+            ctx
+          )
+        ).path
+      ).toBe('SKILL.md');
+      expect(
+        (
+          await ops['catalog.skill-diff'](
+            {
+              workspaceId: fixture.workspaceId,
+              skillId: imported.entry.id,
+              baseDigest: imported.version.digest,
+              candidateDigest: imported2.version.digest,
+            },
+            ctx
+          )
+        ).changes
+      ).toHaveLength(1);
+      expect(
+        (await ops['catalog.mcp-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+      ).toEqual([]);
+      expect(
+        (await ops['catalog.plugin-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+      ).toEqual([]);
+
+      expect(mainLoadSpy).not.toHaveBeenCalled();
+    } finally {
+      mainLoadSpy.mockRestore();
+    }
   });
 });

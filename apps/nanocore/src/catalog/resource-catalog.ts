@@ -415,6 +415,57 @@ function assertCatalogScope(catalog: ResourceCatalogDocument, owner: ResourceCat
   }
 }
 
+/** Validates Skill import preconditions without touching snapshot files or catalog storage. */
+export function inspectWorkspaceSkillImport(input: {
+  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseDigest?: string | null;
+  readonly dataRoot: string;
+  readonly displayName: string;
+  readonly expectedRevision: number;
+  readonly id?: string;
+  readonly tree: readonly CatalogTreeFile[];
+  readonly workspaceId: string;
+}): {
+  readonly current: ResourceCatalogDocument;
+  readonly digest: string;
+  readonly entries: readonly OpenKitTreeEntry[];
+  readonly id: string;
+} {
+  const current =
+    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  SkillEntryRecordSchema.shape.displayName.parse(input.displayName);
+  const { entries, digest } = validateCatalogTree(input.tree);
+  validateSkillTree(entries);
+  const id = ResourceCatalogIdSchema.parse(input.id ?? skillIdFromDisplayName(input.displayName));
+  const existing = current.skills.entries.find((entry) => entry.id === id);
+  if (existing?.availability === 'removed') throw new CatalogNotFoundError(`Skill removed: ${id}`);
+  if (
+    input.baseDigest &&
+    !current.skills.versions.some((item) => item.entryId === id && item.digest === input.baseDigest)
+  ) {
+    throw new CatalogNotFoundError(`Skill base version not found: ${input.baseDigest}`);
+  }
+  const retainedVersion = current.skills.versions.find(
+    (item) => item.entryId === id && item.digest === digest
+  );
+  if (retainedVersion) {
+    const existingPath = resolveDataRootPath(
+      input.dataRoot,
+      'workspaces',
+      input.workspaceId,
+      'catalog',
+      'skill-snapshots',
+      id,
+      digest.slice('sha256:'.length)
+    );
+    if (existsSync(existingPath)) {
+      verifySkillSnapshot(input, { ...retainedVersion, contentState: 'retained' });
+    }
+  }
+  return { current, digest, entries, id };
+}
+
 /**
  * Imports one Skill directory as an inactive-or-current version depending on create semantics.
  * Reuses immutable metadata for identical bytes; provenance describes only the first admission.
@@ -442,21 +493,8 @@ export function importWorkspaceSkill(input: {
   readonly tree: readonly CatalogTreeFile[];
   readonly workspaceId: string;
 }): { catalog: ResourceCatalogDocument; version: SkillVersionRecord } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
-  SkillEntryRecordSchema.shape.displayName.parse(input.displayName);
-  const { entries, digest } = validateCatalogTree(input.tree);
-  validateSkillTree(entries);
-  const id = ResourceCatalogIdSchema.parse(input.id ?? skillIdFromDisplayName(input.displayName));
+  const { current, entries, digest, id } = inspectWorkspaceSkillImport(input);
   const existing = current.skills.entries.find((entry) => entry.id === id);
-  if (existing?.availability === 'removed') throw new CatalogNotFoundError(`Skill removed: ${id}`);
-  if (
-    input.baseDigest &&
-    !current.skills.versions.some((item) => item.entryId === id && item.digest === input.baseDigest)
-  ) {
-    throw new CatalogNotFoundError(`Skill base version not found: ${input.baseDigest}`);
-  }
   const layout = ensureWorkspaceLayout(input.dataRoot, input.workspaceId);
   const retainedVersion = current.skills.versions.find(
     (item) => item.entryId === id && item.digest === digest
@@ -527,6 +565,43 @@ export function importWorkspaceSkill(input: {
     catalog,
     version: catalog.skills.versions.find((item) => item.entryId === id && item.digest === digest)!,
   };
+}
+
+/** Validates Skill candidate submission preconditions without writing snapshots or catalog metadata. */
+export function inspectWorkspaceSkillCandidateSubmit(input: {
+  readonly baseDigest: string | null;
+  readonly dataRoot: string;
+  readonly entryId: string;
+  readonly evidenceRefs?: readonly string[];
+  readonly expectedRevision: number;
+  readonly producer: CatalogProducer;
+  readonly summary: string;
+  readonly submitter?: CatalogProducer;
+  readonly tree: readonly CatalogTreeFile[];
+  readonly workspaceId: string;
+}): { readonly candidateDigest: string; readonly current: ResourceCatalogDocument } {
+  const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  SkillCandidateRecordSchema.shape.summary.parse(input.summary);
+  SkillCandidateRecordSchema.shape.evidenceRefs.parse(input.evidenceRefs ?? []);
+  SkillCandidateRecordSchema.shape.submitter.parse(input.submitter ?? input.producer);
+  const entry = current.skills.entries.find((item) => item.id === input.entryId);
+  if (entry?.availability === 'removed' || (!entry && input.baseDigest !== null)) {
+    throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
+  }
+  if (entry && input.baseDigest === null)
+    throw new CatalogInputError('An existing Skill requires an exact candidate base digest.');
+  const checked = inspectWorkspaceSkillImport({
+    baseCatalog: current,
+    baseDigest: input.baseDigest,
+    dataRoot: input.dataRoot,
+    displayName: entry?.displayName ?? input.entryId,
+    expectedRevision: input.expectedRevision,
+    id: input.entryId,
+    tree: input.tree,
+    workspaceId: input.workspaceId,
+  });
+  return { candidateDigest: checked.digest, current };
 }
 
 /** Submits a Skill candidate without changing the current pointer. */
@@ -603,23 +678,19 @@ export function submitWorkspaceSkillCandidate(input: {
   return { candidate, catalog };
 }
 
-/** Promotes, rejects, or withdraws one proposed candidate. */
-export function decideWorkspaceSkillCandidate(input: {
+/** Validates Skill candidate decision preconditions without publishing the catalog. */
+export function inspectWorkspaceSkillCandidateDecision(input: {
+  readonly actor: CatalogProducer;
   readonly candidateId: string;
+  readonly configurationOwner?: boolean;
   readonly dataRoot: string;
   readonly decision: 'promoted' | 'rejected' | 'withdrawn';
-  readonly decisionContext: SkillCandidateDecisionContext;
-  readonly configurationOwner?: boolean;
   readonly expectedCurrentDigest?: string | null;
   readonly expectedRevision: number;
   readonly workspaceId: string;
-}): ResourceCatalogDocument {
+}): { readonly candidate: SkillCandidateRecord; readonly current: ResourceCatalogDocument } {
   const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
   if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
-  if (!input.decisionContext)
-    throw new CatalogIntegrityError(
-      'Skill candidate decisions require exact actor and Audit lineage.'
-    );
   const candidate = current.skills.candidates.find((item) => item.id === input.candidateId);
   if (!candidate || candidate.disposition !== 'proposed') {
     throw new CatalogNotFoundError(`Skill candidate not found: ${input.candidateId}`);
@@ -627,8 +698,7 @@ export function decideWorkspaceSkillCandidate(input: {
   if (
     input.decision === 'withdrawn' &&
     !input.configurationOwner &&
-    (candidate.submitter?.id !== input.decisionContext.actor.id ||
-      candidate.submitter?.kind !== input.decisionContext.actor.kind)
+    (candidate.submitter?.id !== input.actor.id || candidate.submitter?.kind !== input.actor.kind)
   ) {
     throw new CatalogForbiddenError(
       'Only the submitting actor or configuration owner can withdraw a Skill candidate.'
@@ -643,7 +713,7 @@ export function decideWorkspaceSkillCandidate(input: {
   if (
     input.decision === 'promoted' &&
     candidate.baseDigest !==
-      current.skills.entries.find((entry) => entry.id === candidate.entryId)?.currentDigest
+      current.skills.entries.find((item) => item.id === candidate.entryId)?.currentDigest
   ) {
     throw new CatalogConflictError('Skill candidate base no longer matches the current digest.');
   }
@@ -657,6 +727,38 @@ export function decideWorkspaceSkillCandidate(input: {
       throw new CatalogNotFoundError(`Skill version not found: ${candidate.candidateDigest}`);
     verifySkillSnapshot(input, version);
   }
+  return { candidate, current };
+}
+
+/** Promotes, rejects, or withdraws one proposed candidate. */
+export function decideWorkspaceSkillCandidate(input: {
+  readonly candidateId: string;
+  readonly dataRoot: string;
+  readonly decision: 'promoted' | 'rejected' | 'withdrawn';
+  readonly decisionContext: SkillCandidateDecisionContext;
+  readonly configurationOwner?: boolean;
+  readonly expectedCurrentDigest?: string | null;
+  readonly expectedRevision: number;
+  readonly workspaceId: string;
+}): ResourceCatalogDocument {
+  if (!input.decisionContext)
+    throw new CatalogIntegrityError(
+      'Skill candidate decisions require exact actor and Audit lineage.'
+    );
+  const { candidate, current } = inspectWorkspaceSkillCandidateDecision({
+    actor: input.decisionContext.actor,
+    candidateId: input.candidateId,
+    ...(input.configurationOwner === undefined
+      ? {}
+      : { configurationOwner: input.configurationOwner }),
+    dataRoot: input.dataRoot,
+    decision: input.decision,
+    ...(Object.hasOwn(input, 'expectedCurrentDigest')
+      ? { expectedCurrentDigest: input.expectedCurrentDigest }
+      : {}),
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.workspaceId,
+  });
   return publishWorkspaceResourceCatalog({
     catalog: {
       ...current,
@@ -683,15 +785,13 @@ export function decideWorkspaceSkillCandidate(input: {
   });
 }
 
-/** Sets or clears one Workspace Skill pin. */
-export function setWorkspaceSkillPin(input: {
+/** Validates Skill pin preconditions without publishing the catalog. */
+export function inspectWorkspaceSkillPin(input: {
   readonly dataRoot: string;
   readonly digest: string | null;
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly expectedPinDigest?: string | null;
-  /** Winning command admission; omitted attribution stays unknown. */
-  readonly pinAuditRef?: string;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
@@ -709,6 +809,21 @@ export function setWorkspaceSkillPin(input: {
       throw new CatalogNotFoundError(`Skill version not found: ${input.entryId}/${input.digest}`);
     verifySkillSnapshot(input, version);
   }
+  return current;
+}
+
+/** Sets or clears one Workspace Skill pin. */
+export function setWorkspaceSkillPin(input: {
+  readonly dataRoot: string;
+  readonly digest: string | null;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly expectedPinDigest?: string | null;
+  /** Winning command admission; omitted attribution stays unknown. */
+  readonly pinAuditRef?: string;
+  readonly workspaceId: string;
+}): ResourceCatalogDocument {
+  const current = inspectWorkspaceSkillPin(input);
   // A new publication cannot inherit a prior command's attribution, including an identical pin.
   const { pinAuditRef: _priorAudit, ...retainedPin } =
     current.skills.pins.find((pin) => pin.entryId === input.entryId) ?? {};
@@ -732,8 +847,8 @@ export function setWorkspaceSkillPin(input: {
   });
 }
 
-/** Selects the current Skill default digest. */
-export function selectWorkspaceSkillDefault(input: {
+/** Validates Skill default selection preconditions without publishing the catalog. */
+export function inspectWorkspaceSkillDefault(input: {
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -756,6 +871,19 @@ export function selectWorkspaceSkillDefault(input: {
     throw new CatalogNotFoundError(`Skill version not found: ${input.digest}`);
   }
   verifySkillSnapshot(input, version);
+  return current;
+}
+
+/** Selects the current Skill default digest. */
+export function selectWorkspaceSkillDefault(input: {
+  readonly dataRoot: string;
+  readonly digest: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly expectedCurrentDigest?: string | null;
+  readonly workspaceId: string;
+}): ResourceCatalogDocument {
+  const current = inspectWorkspaceSkillDefault(input);
   return publishWorkspaceResourceCatalog({
     catalog: {
       ...current,
@@ -836,8 +964,8 @@ function verifySkillSnapshot(
   }
 }
 
-/** Blocks future selection while retaining exact history, pins and snapshot bytes. */
-export function removeWorkspaceSkill(input: {
+/** Validates Skill removal preconditions without publishing the catalog. */
+export function inspectWorkspaceSkillRemove(input: {
   readonly dataRoot: string;
   readonly entryId: string;
   readonly expectedRevision: number;
@@ -847,6 +975,17 @@ export function removeWorkspaceSkill(input: {
   if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   if (!current.skills.entries.some((entry) => entry.id === input.entryId))
     throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
+  return current;
+}
+
+/** Blocks future selection while retaining exact history, pins and snapshot bytes. */
+export function removeWorkspaceSkill(input: {
+  readonly dataRoot: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly workspaceId: string;
+}): ResourceCatalogDocument {
+  const current = inspectWorkspaceSkillRemove(input);
   return publishWorkspaceResourceCatalog({
     catalog: {
       ...current,
@@ -866,7 +1005,7 @@ export function removeWorkspaceSkill(input: {
 }
 
 /** Inspects catalog and external retention references before purging one Skill version. */
-function inspectWorkspaceSkillPurge(input: {
+export function inspectWorkspaceSkillPurge(input: {
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1009,6 +1148,34 @@ function requireHttpSelection(
     throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
 }
 
+/** Validates MCP create or stage-version preconditions without writing directories or catalog files. */
+export function inspectMcpConfigCreate(input: {
+  readonly dataRoot: string;
+  readonly declaration: unknown;
+  readonly displayName: string;
+  readonly expectedRevision: number;
+  readonly id?: string;
+  readonly owner: ResourceCatalogOwner;
+  readonly requireExistingEntry?: boolean;
+  readonly selectCurrent?: boolean;
+}): { readonly current: ResourceCatalogDocument; readonly digest: string; readonly id: string } {
+  const declaration = McpHttpDeclarationSchema.parse(input.declaration);
+  const digest = digestMcpConfig(declaration, null);
+  const id = input.id ?? skillIdFromDisplayName(input.displayName);
+  if (id === 'openkit-generative') {
+    throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
+  }
+  const current = readResourceCatalog(input.dataRoot, input.owner);
+  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const entry = current.mcp.entries.find((item) => item.id === id);
+  if (input.requireExistingEntry && !entry) {
+    throw new CatalogNotFoundError('MCP entry not found.');
+  }
+  if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
+  if (input.selectCurrent) requireHttpSelection(current, id, entry?.currentVersionDigest);
+  return { current, digest, id };
+}
+
 /** Creates an inactive MCP configuration version and optional binding. */
 export function createMcpConfig(input: {
   readonly allowedTools?: readonly string[];
@@ -1105,8 +1272,8 @@ export function createMcpConfig(input: {
   return { catalog, version };
 }
 
-/** Validates one MCP binding against its current transport before compare-and-set publication. */
-export function updateMcpBinding(input: {
+/** Validates MCP binding update preconditions without creating data directories or publishing. */
+export function inspectMcpBindingUpdate(input: {
   readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
     readonly packageDataKey?: string;
   };
@@ -1114,7 +1281,12 @@ export function updateMcpBinding(input: {
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly owner: ResourceCatalogOwner;
-}): ResourceCatalogDocument {
+}): {
+  readonly current: ResourceCatalogDocument;
+  readonly existing: McpBindingRecord | undefined;
+  readonly nextBinding: McpBindingRecord;
+  readonly packageDataKey: string;
+} {
   const current = readResourceCatalog(input.dataRoot, input.owner);
   const existing = current.mcp.bindings.find((item) => item.entryId === input.entryId);
   if (current.revision !== input.expectedRevision) {
@@ -1149,6 +1321,20 @@ export function updateMcpBinding(input: {
       throw new McpBindingValidationError(parsed.error);
     }
   }
+  return { current, existing, nextBinding, packageDataKey };
+}
+
+/** Validates one MCP binding against its current transport before compare-and-set publication. */
+export function updateMcpBinding(input: {
+  readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
+    readonly packageDataKey?: string;
+  };
+  readonly dataRoot: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly owner: ResourceCatalogOwner;
+}): ResourceCatalogDocument {
+  const { current, nextBinding, packageDataKey } = inspectMcpBindingUpdate(input);
   prepareMcpData(input.dataRoot, input.owner, packageDataKey);
   return publishResourceCatalog({
     catalog: {
@@ -1167,8 +1353,8 @@ export function updateMcpBinding(input: {
   });
 }
 
-/** Selects one existing MCP configuration version as current. */
-export function selectMcpVersion(input: {
+/** Validates MCP version selection preconditions without publishing the catalog. */
+export function inspectMcpVersionSelect(input: {
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1194,6 +1380,19 @@ export function selectMcpVersion(input: {
   requireHttpSelection(current, entry.id, entry.currentVersionDigest);
   if (version.declaration.kind !== 'http')
     throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
+  return current;
+}
+
+/** Selects one existing MCP configuration version as current. */
+export function selectMcpVersion(input: {
+  readonly dataRoot: string;
+  readonly digest: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly expectedCurrentDigest?: string | null;
+  readonly owner: ResourceCatalogOwner;
+}): ResourceCatalogDocument {
+  const current = inspectMcpVersionSelect(input);
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -1607,6 +1806,20 @@ export function setSharedMcpDisabled(input: {
   });
 }
 
+/** Validates MCP removal preconditions without publishing the catalog. */
+export function inspectMcpRemove(input: {
+  readonly dataRoot: string;
+  readonly owner: ResourceCatalogOwner;
+  readonly mcpId: string;
+  readonly expectedRevision: number;
+}): ResourceCatalogDocument {
+  const current = readResourceCatalog(input.dataRoot, input.owner);
+  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  if (!current.mcp.entries.some((entry) => entry.id === input.mcpId))
+    throw new CatalogNotFoundError('MCP entry not found.');
+  return current;
+}
+
 /** Tombstones a scope-owned MCP entry without deleting versions or reviving its binding. */
 export function removeMcpEntry(input: {
   readonly dataRoot: string;
@@ -1614,9 +1827,7 @@ export function removeMcpEntry(input: {
   readonly mcpId: string;
   readonly expectedRevision: number;
 }): ResourceCatalogDocument {
-  const current = readResourceCatalog(input.dataRoot, input.owner);
-  if (!current.mcp.entries.some((entry) => entry.id === input.mcpId))
-    throw new CatalogNotFoundError('MCP entry not found.');
+  const current = inspectMcpRemove(input);
   return publishResourceCatalog({
     ...input,
     catalog: {
@@ -1991,6 +2202,202 @@ const inactiveStdio = {
   reason: 'stdio-inactive',
   instruction: 'Create a new HTTP entry.',
 } as const;
+
+/** Validates an in-memory Agent Plugin upload tree without touching the filesystem. */
+export function inspectPluginPackageTree(tree: readonly CatalogTreeFile[]): {
+  readonly digest: string;
+  readonly displayName: string;
+  readonly diagnostics: Array<{ packageKey: string; reason: string }>;
+} {
+  const entries = treeFilesToEntries(tree);
+  const digest = hashOpenKitTreeEntries(entries, {
+    maxBytes: 64 * 1024 * 1024,
+    maxEntries: 4_096,
+  });
+  const parsed = parsePluginPackage(entries);
+  return {
+    digest,
+    displayName: parsed.displayName,
+    diagnostics: parsed.diagnostics,
+  };
+}
+
+/** Validates Agent Plugin import preconditions in memory without staging snapshots or publishing. */
+export function inspectWorkspacePluginImport(input: {
+  readonly dataRoot: string;
+  readonly expectedRevision: number;
+  readonly install: boolean;
+  readonly pluginId?: string;
+  readonly memberIds?: Readonly<Record<string, string>>;
+  readonly selectedPackageKeys?: readonly string[];
+  readonly tree: readonly CatalogTreeFile[];
+  readonly workspaceId: string;
+}): {
+  readonly pluginId: string;
+  readonly digest: string;
+  readonly diagnostics: Array<{ packageKey: string; reason: string }>;
+} {
+  const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  if (current.revision !== input.expectedRevision) {
+    throw new CatalogConflictError();
+  }
+  const entries = treeFilesToEntries(input.tree);
+  const digest = hashOpenKitTreeEntries(entries, {
+    maxBytes: 64 * 1024 * 1024,
+    maxEntries: 4_096,
+  });
+  const parsed = parsePluginPackage(entries);
+  if (input.install && input.selectedPackageKeys) {
+    for (const key of input.selectedPackageKeys) {
+      const diagnostic = parsed.diagnostics.find(
+        (item) => item.packageKey === key || (item.packageKey === 'mcp' && key.startsWith('mcp/'))
+      );
+      if (diagnostic) throw new CatalogInputError(`${key}: ${diagnostic.reason}`);
+      if (![...parsed.skills, ...parsed.mcp].some((item) => item.packageKey === key))
+        throw new CatalogInputError(`Unknown Agent Plugin member: ${key}.`);
+    }
+  }
+  const parsedId = ResourceCatalogIdSchema.safeParse(input.pluginId ?? parsed.displayName);
+  if (!parsedId.success)
+    throw new CatalogInputError('Plugin catalog id requires explicit remapping.');
+  const pluginId = parsedId.data;
+  const existingPlugin = current.plugins.entries.find((item) => item.id === pluginId);
+  if (existingPlugin && !input.pluginId && existingPlugin.displayName !== parsed.displayName)
+    throw new CatalogConflictError(
+      'Plugin name collides with another source; explicit remapping required.'
+    );
+  if (existingPlugin?.availability === 'removed') throw new CatalogNotFoundError('Plugin removed.');
+  const history = current.plugins.versions.filter((item) => item.entryId === pluginId);
+  const mapping = new Map<string, string>();
+  for (const version of history) {
+    for (const member of version.members) {
+      const prior = mapping.get(member.packageKey);
+      if (prior && prior !== member.catalogId)
+        throw new CatalogConflictError(
+          'Plugin member mapping is ambiguous; remapping requires inspection.'
+        );
+      mapping.set(member.packageKey, member.catalogId);
+    }
+  }
+  const allMembers = [...parsed.skills, ...parsed.mcp];
+  if (
+    Object.keys(input.memberIds ?? {}).some(
+      (key) => !allMembers.some((item) => item.packageKey === key)
+    )
+  )
+    throw new CatalogInputError('Plugin remapping names an unknown member.');
+  const assigned = new Set<string>();
+  const memberId = (
+    member: { packageKey: string; displayName: string },
+    kind: 'skill' | 'mcp'
+  ): string => {
+    const prior = mapping.get(member.packageKey);
+    const id = ResourceCatalogIdSchema.safeParse(
+      input.memberIds?.[member.packageKey] ?? prior ?? member.displayName
+    );
+    if (!id.success)
+      throw new CatalogInputError('Plugin member catalog id requires explicit remapping.');
+    if (prior && prior !== id.data)
+      throw new CatalogConflictError('Existing Plugin member mapping cannot be replaced.');
+    const existingEntries = kind === 'skill' ? current.skills.entries : current.mcp.entries;
+    const existing = existingEntries.find((item) => item.id === id.data);
+    if (existing && (!prior || existing.availability === 'removed'))
+      throw new CatalogConflictError(
+        'Plugin member collides with another source; explicit remapping required.'
+      );
+    const key = `${kind}:${id.data}`;
+    if (assigned.has(key))
+      throw new CatalogConflictError(
+        'Different Plugin members require distinct catalog ids; explicit remapping required.'
+      );
+    assigned.add(key);
+    return id.data;
+  };
+  const skills = parsed.skills.map((skill) => ({ ...skill, id: memberId(skill, 'skill') }));
+  const mcpMembers = parsed.mcp.map((mcp) => ({ ...mcp, id: memberId(mcp, 'mcp') }));
+  const proposedMembers: PluginVersionRecord['members'] = [
+    ...skills.map((skill) => ({
+      catalogId: skill.id,
+      kind: 'skill' as const,
+      packageKey: skill.packageKey,
+      versionDigest: validateCatalogTree(skill.tree).digest,
+    })),
+    ...mcpMembers.map((mcp) => ({
+      catalogId: mcp.id,
+      kind: 'mcp' as const,
+      packageKey: mcp.packageKey,
+      versionDigest: digestMcpConfig(mcp.declaration, digest),
+    })),
+  ];
+  const existingInstallation = current.plugins.installations.find(
+    (item) => item.pluginId === pluginId
+  );
+  if (input.install && existingInstallation) {
+    const source = history.find((item) => item.digest === existingInstallation.versionDigest);
+    for (const override of existingInstallation.memberOverrides) {
+      const before = source?.members.find(
+        (item) => item.packageKey === override.packageKey && item.kind === override.kind
+      );
+      const after = proposedMembers.find(
+        (item) => item.packageKey === override.packageKey && item.kind === override.kind
+      );
+      if (!before || !after || before.versionDigest !== after.versionDigest)
+        throw new CatalogConflictError(
+          'Plugin update conflicts with a locally overridden source member.'
+        );
+    }
+  }
+  return { pluginId, digest, diagnostics: parsed.diagnostics };
+}
+
+/** Projects redacted plugin entries from a loaded resource catalog. */
+export function pluginEntries(catalog: ResourceCatalogDocument) {
+  return catalog.plugins.entries.map((entry) => {
+    const installation = catalog.plugins.installations.find((item) => item.pluginId === entry.id);
+    const version = catalog.plugins.versions.find(
+      (item) => item.digest === installation?.versionDigest
+    );
+    return {
+      availability: entry.availability,
+      description: entry.description,
+      displayName: entry.displayName,
+      id: entry.id,
+      installedVersionDigest: installation?.versionDigest ?? null,
+      memberCount: version?.members.length ?? 0,
+    };
+  });
+}
+
+/** Projects exact immutable Skill version metadata without retained descriptive annotations. */
+export function publicSkillVersion(version: SkillVersionRecord) {
+  return {
+    contentState: version.contentState,
+    createdAt: version.createdAt,
+    digest: version.digest,
+    digestFormat: version.digestFormat,
+    entryId: version.entryId,
+    inventory: version.inventory,
+    producer: version.producer,
+    provenance: version.provenance,
+    publisherVersion: version.publisherVersion,
+  };
+}
+
+/** Projects Skill candidate lineage and its exact retained decision. */
+export function publicSkillCandidate(candidate: SkillCandidateRecord) {
+  return {
+    baseDigest: candidate.baseDigest,
+    candidateDigest: candidate.candidateDigest,
+    createdAt: candidate.createdAt,
+    decision: candidate.decision,
+    disposition: candidate.disposition,
+    entryId: candidate.entryId,
+    id: candidate.id,
+    producer: candidate.producer,
+    submitter: candidate.submitter,
+    summary: candidate.summary,
+  };
+}
 
 /** Projects redacted MCP entries from a loaded resource catalog. */
 export function mcpEntries(catalog: ReturnType<typeof loadResourceCatalog>) {

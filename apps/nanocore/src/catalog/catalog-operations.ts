@@ -1,4 +1,4 @@
-import { CATALOG_OPERATION_DEFINITIONS, type OperationInput } from '@openkit/app-api-schemas';
+import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -30,48 +30,43 @@ import {
   CatalogNotFoundError,
   CatalogRetentionError,
   type CatalogTreeFile,
-  type importWorkspaceSkill,
-  loadWorkspaceResourceCatalog,
   McpBindingValidationError,
   mcpEntries,
-  type submitWorkspaceSkillCandidate,
+  pluginEntries,
+  publicSkillCandidate,
+  publicSkillVersion,
   validateCatalogTree,
 } from './resource-catalog.js';
 import {
   acquireRemoteEcosystemSkill,
   checkEcosystemSkillUpdate,
 } from './skill-ecosystem-source.js';
-import {
-  diffWorkspaceSkillVersions,
-  readWorkspaceSkillContent,
-  readWorkspaceSkillVersion,
-} from './skill-inspection.js';
 import { SkillSourceInputError } from './skill-source.js';
 import {
-  checkSkillImportReceiptOffMain,
+  ARTIFACT_EVIDENCE_PREFIX,
+  artifactEvidence,
   createMcpOffMain,
   decideSkillCandidateOffMain,
+  diffWorkspaceSkillVersionsOffMain,
+  findSkillCandidateSubmitReplayOffMain,
+  findSkillImportReplayOffMain,
   importPluginOffMain,
   importSkillOffMain,
   pinSkillOffMain,
   purgeSkillOffMain,
+  readWorkspaceCatalogOffMain,
+  readWorkspaceSkillContentOffMain,
+  readWorkspaceSkillVersionOffMain,
   removeMcpOffMain,
   removeSkillOffMain,
   type SupplyCommandSender,
   selectMcpOffMain,
   selectSkillOffMain,
+  stageMcpVersionOffMain,
   submitSkillCandidateOffMain,
   updateMcpBindingOffMain,
   withdrawSkillCandidateOffMain,
 } from './supply-storage.js';
-
-const ARTIFACT_EVIDENCE_PREFIX = 'artifact:';
-
-/** Keeps the complete selected Artifact identity in the existing candidate evidence references. */
-function artifactEvidence(selection: SkillCandidateArtifactSelection): string {
-  const { workspaceId, artifactId, version, contentDigest } = selection;
-  return `${ARTIFACT_EVIDENCE_PREFIX}${JSON.stringify({ workspaceId, artifactId, version, contentDigest })}`;
-}
 
 /** Narrow dependencies needed by Workspace resource catalog operations. */
 export interface SupplyOperationDependencies {
@@ -221,56 +216,41 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     }
   };
 
-  const createMcp = async (
-    input: OperationInput<'catalog.mcp-create'> | OperationInput<'catalog.mcp-stage-version'>,
-    context: AdmittedOperationContext
-  ) => {
-    const stage = 'mcpId' in input;
-    try {
-      await context.recheckAdmission?.();
-      const { value } = await createMcpOffMain(dataRoot, {
-        caller: context.caller,
-        sender: commandSender(context),
-        command: input,
-        signal: context.signal,
-      });
-      if (stage) {
-        await afterMutation();
-      } else {
-        await activateSavedMcpCatalog(input.workspaceId, value.entryId, value.catalog);
-      }
-      const entry = mcpEntries(value.catalog).find((item) => item.id === value.entryId);
-      if (!entry) {
-        throw new CatalogIntegrityError('Saved MCP entry could not be projected.');
-      }
-      return {
-        entry,
-        revision: value.revision,
-        versionDigest: value.versionDigest,
-      };
-    } catch (error) {
-      catalogFailure(error, 'mcp_create_failed');
-    }
-  };
-
   return {
-    'catalog.read': (input) => {
+    'catalog.read': async (input, context) => {
       try {
-        return summarizeCatalog(loadWorkspaceResourceCatalog(dataRoot, input.workspaceId));
+        const catalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
+        return summarizeCatalog(catalog);
       } catch (error) {
         catalogFailure(error, 'catalog_read_failed');
       }
     },
-    'catalog.skill-list': (input) => {
+    'catalog.skill-list': async (input, context) => {
       try {
-        return { items: loadWorkspaceResourceCatalog(dataRoot, input.workspaceId).skills.entries };
+        const catalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
+        return { items: catalog.skills.entries };
       } catch (error) {
         catalogFailure(error, 'skill_catalog_list_failed');
       }
     },
-    'catalog.skill-version-list': (input) => {
+    'catalog.skill-version-list': async (input, context) => {
       try {
-        const catalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
+        const catalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
         if (!catalog.skills.entries.some((entry) => entry.id === input.skillId)) {
           throw new CatalogNotFoundError('Skill not found.');
         }
@@ -283,18 +263,16 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         catalogFailure(error, 'skill_version_list_failed');
       }
     },
-    'catalog.skill-version-read': (input) => {
+    'catalog.skill-version-read': async (input, context) => {
       try {
-        return {
-          version: publicSkillVersion(
-            readWorkspaceSkillVersion({
-              dataRoot,
-              digest: input.digest,
-              entryId: input.skillId,
-              workspaceId: input.workspaceId,
-            })
-          ),
-        };
+        const version = await readWorkspaceSkillVersionOffMain(dataRoot, {
+          caller: context.caller,
+          workspaceId: input.workspaceId,
+          entryId: input.skillId,
+          digest: input.digest,
+          signal: context.signal,
+        });
+        return { version: publicSkillVersion(version) };
       } catch (error) {
         catalogFailure(error, 'skill_version_read_failed');
       }
@@ -302,11 +280,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-update-check': async (input, context) => {
       try {
         revalidate(input.workspaceId, 'catalog.skill-update-check', context);
-        const version = readWorkspaceSkillVersion({
-          dataRoot,
+        const version = await readWorkspaceSkillVersionOffMain(dataRoot, {
+          caller: context.caller,
           workspaceId: input.workspaceId,
           entryId: input.skillId,
           digest: input.digest,
+          signal: context.signal,
         });
         const result = await checkEcosystemSkillUpdate(version);
         await context.recheckAdmission?.();
@@ -316,27 +295,29 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         catalogFailure(error, 'skill_update_check_failed');
       }
     },
-    'catalog.skill-content-read': (input) => {
+    'catalog.skill-content-read': async (input, context) => {
       try {
-        return readWorkspaceSkillContent({
-          dataRoot,
-          digest: input.digest,
-          entryId: input.skillId,
-          path: input.path,
+        return await readWorkspaceSkillContentOffMain(dataRoot, {
+          caller: context.caller,
           workspaceId: input.workspaceId,
+          entryId: input.skillId,
+          digest: input.digest,
+          path: input.path,
+          signal: context.signal,
         });
       } catch (error) {
         catalogFailure(error, 'skill_content_read_failed');
       }
     },
-    'catalog.skill-diff': (input) => {
+    'catalog.skill-diff': async (input, context) => {
       try {
-        return diffWorkspaceSkillVersions({
-          dataRoot,
+        return await diffWorkspaceSkillVersionsOffMain(dataRoot, {
+          caller: context.caller,
+          workspaceId: input.workspaceId,
+          entryId: input.skillId,
           baseDigest: input.baseDigest,
           candidateDigest: input.candidateDigest,
-          entryId: input.skillId,
-          workspaceId: input.workspaceId,
+          signal: context.signal,
         });
       } catch (error) {
         catalogFailure(error, 'skill_diff_failed');
@@ -349,6 +330,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
@@ -364,6 +348,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
@@ -375,76 +362,63 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-import': async (input, context) => {
       try {
         const sender = commandSender(context);
-        let settled: {
-          readonly entryId: string;
-          readonly digest: string;
-          readonly revision: number;
-        };
-        let replayed = false;
         if (input.source !== undefined) {
-          const check = await checkSkillImportReceiptOffMain(dataRoot, {
-            workspaceId: input.workspaceId,
+          // Classify live receipts, retained completion Audits, and interrupted admissions before
+          // revision checks or upstream acquisition.
+          const replay = await findSkillImportReplayOffMain(dataRoot, {
             caller: context.caller,
             sender,
             publicInput: input,
             signal: context.signal,
           });
-          if (check.status === 'hit') {
-            settled = check;
-            replayed = true;
-          } else {
-            await context.recheckAdmission?.();
-            if (
-              loadWorkspaceResourceCatalog(dataRoot, input.workspaceId).revision !==
-              input.expectedRevision
-            ) {
-              throw new CatalogConflictError();
-            }
-            const acquired = await acquireRemoteEcosystemSkill({
-              source: input.source,
-              sourceSubpath: input.sourceSubpath,
-              sourceSkillName: input.sourceSkillName,
-            });
-            await context.recheckAdmission?.();
-            const write = await importSkillOffMain(dataRoot, {
-              caller: context.caller,
-              sender,
-              publicInput: input,
-              tree: acquired.tree,
-              sourceLocator: acquired.sourceLocator,
-              sourceCommit: acquired.sourceCommit,
-              sourceSubpath: acquired.sourceSubpath,
-              signal: context.signal,
-            });
-            settled = write.value;
-            replayed = write.replayed;
+          if (replay !== null) {
+            return replay.value;
           }
-        } else {
           await context.recheckAdmission?.();
-          const write = await importSkillOffMain(dataRoot, {
+          const currentCatalog = await readWorkspaceCatalogOffMain(
+            dataRoot,
+            input.workspaceId,
+            context.caller,
+            context.signal
+          );
+          if (currentCatalog.revision !== input.expectedRevision) {
+            throw new CatalogConflictError();
+          }
+          const acquired = await acquireRemoteEcosystemSkill({
+            source: input.source,
+            sourceSubpath: input.sourceSubpath,
+            sourceSkillName: input.sourceSkillName,
+          });
+          await context.recheckAdmission?.();
+          const { value, replayed } = await importSkillOffMain(dataRoot, {
             caller: context.caller,
             sender,
             publicInput: input,
-            tree: catalogTree(input.tree!),
+            tree: acquired.tree,
+            sourceLocator: acquired.sourceLocator,
+            sourceCommit: acquired.sourceCommit,
+            sourceSubpath: acquired.sourceSubpath,
+            onAfterAdmit: async () => {
+              await context.recheckAdmission?.();
+            },
             signal: context.signal,
           });
-          settled = write.value;
-          replayed = write.replayed;
+          if (!replayed) await afterMutation();
+          return value;
         }
+        await context.recheckAdmission?.();
+        const { value, replayed } = await importSkillOffMain(dataRoot, {
+          caller: context.caller,
+          sender,
+          publicInput: input,
+          tree: catalogTree(input.tree!),
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
+          signal: context.signal,
+        });
         if (!replayed) await afterMutation();
-        const catalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
-        const entry = catalog.skills.entries.find((item) => item.id === settled.entryId);
-        const version = catalog.skills.versions.find(
-          (item) => item.entryId === settled.entryId && item.digest === settled.digest
-        );
-        if (!entry || !version) {
-          throw new CatalogIntegrityError('Skill import receipt has no retained version.');
-        }
-        return {
-          entry,
-          revision: catalog.revision,
-          version: publicSkillVersion(version),
-        };
+        return value;
       } catch (error) {
         catalogFailure(error, 'skill_import_failed');
       }
@@ -454,6 +428,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         revalidate(input.workspaceId, 'catalog.skill-candidate-submit', context);
         requireAuthenticatedIntegration(context);
         const actor = publicOperationActor(context);
+        const sender = commandSender(context);
         let tree: readonly CatalogTreeFile[];
         let producer: { readonly kind: 'user' | 'agent' | 'system'; readonly id: string };
         let uploadedSourceId: string | null = null;
@@ -462,6 +437,22 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           | { readonly threadId: string; readonly turnId: string; readonly agentId: string | null }
           | undefined;
         if (input.artifact !== undefined) {
+          await checkArtifactAccess({ workspaceId: input.workspaceId, ...input.artifact }, context);
+          const replay = await findSkillCandidateSubmitReplayOffMain(dataRoot, {
+            caller: context.caller,
+            sender,
+            command: input,
+            signal: context.signal,
+          });
+          if (replay !== null) {
+            await context.recheckAdmission?.();
+            revalidate(input.workspaceId, 'catalog.skill-candidate-submit', context);
+            await checkArtifactAccess(
+              { workspaceId: input.workspaceId, ...input.artifact },
+              context
+            );
+            return replay.value;
+          }
           const admitted = await readSkillCandidateArtifact({
             dataRoot,
             caller: context.caller,
@@ -505,13 +496,23 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         revalidate(input.workspaceId, 'catalog.skill-candidate-submit', context);
         const { value, replayed } = await submitSkillCandidateOffMain(dataRoot, {
           caller: context.caller,
-          sender: commandSender(context),
+          sender,
           command: input,
           tree,
           producer,
           uploadedSourceId,
           evidenceRefs,
           auditLineage,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+            revalidate(input.workspaceId, 'catalog.skill-candidate-submit', context);
+            if (input.artifact !== undefined) {
+              await checkArtifactAccess(
+                { workspaceId: input.workspaceId, ...input.artifact },
+                context
+              );
+            }
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
@@ -520,23 +521,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         if (input.artifact !== undefined) {
           await checkArtifactAccess({ workspaceId: input.workspaceId, ...input.artifact }, context);
         }
-        const catalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
-        const candidate = catalog.skills.candidates.find((item) => item.id === value.candidateId);
-        if (
-          !candidate ||
-          candidate.entryId !== input.skillId ||
-          candidate.baseDigest !== input.baseDigest ||
-          candidate.summary !== input.summary ||
-          candidate.submitter?.id !== actor.userId ||
-          (input.artifact !== undefined
-            ? !candidate.evidenceRefs.includes(
-                artifactEvidence({ workspaceId: input.workspaceId, ...input.artifact })
-              )
-            : candidate.candidateDigest !== validateCatalogTree(catalogTree(input.tree!)).digest)
-        ) {
-          throw new CatalogIntegrityError('Skill submission receipt does not match its candidate.');
-        }
-        return { candidate: publicSkillCandidate(candidate), revision: catalog.revision };
+        return value;
       } catch (error) {
         catalogFailure(error, 'skill_candidate_failed');
       }
@@ -544,7 +529,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-candidate-decide': async (input, context) => {
       try {
         revalidate(input.workspaceId, 'catalog.skill-candidate-decide', context);
-        const beforeCatalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
+        const beforeCatalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
         const beforeCandidate = beforeCatalog.skills.candidates.find(
           (item) => item.id === input.candidateId
         );
@@ -559,23 +549,20 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+            revalidate(input.workspaceId, 'catalog.skill-candidate-decide', context);
+            await checkCandidateEvidenceAccess(
+              input.workspaceId,
+              beforeCandidate.evidenceRefs,
+              context
+            );
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
-        const afterCatalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
-        const afterCandidate = afterCatalog.skills.candidates.find(
-          (item) => item.id === value.candidateId
-        );
-        if (
-          !afterCandidate ||
-          afterCandidate.disposition !== input.decision ||
-          afterCandidate.decision?.actor.kind !== 'user' ||
-          afterCandidate.decision?.actor.id !== publicOperationActor(context).userId
-        ) {
-          throw new CatalogIntegrityError('Skill decision receipt does not match its candidate.');
-        }
-        await checkCandidateEvidenceAccess(input.workspaceId, afterCandidate.evidenceRefs, context);
-        return { revision: afterCatalog.revision };
+        await checkCandidateEvidenceAccess(input.workspaceId, value.evidenceRefs, context);
+        return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_candidate_decision_failed');
       }
@@ -583,7 +570,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-candidate-withdraw': async (input, context) => {
       try {
         revalidate(input.workspaceId, 'catalog.skill-candidate-withdraw', context);
-        const beforeCatalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
+        const beforeCatalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
         const beforeCandidate = beforeCatalog.skills.candidates.find(
           (item) => item.id === input.candidateId
         );
@@ -594,9 +586,10 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           context
         );
         await context.recheckAdmission?.();
+        const actor = publicOperationActor(context);
         const configurationOwner = isWorkspaceOperationAuthorized(
           { dataRoot },
-          publicOperationActor(context),
+          actor,
           input.workspaceId,
           { mutating: true, policyOperation: 'workspace.configure' }
         );
@@ -605,23 +598,29 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           sender: commandSender(context),
           command: input,
           configurationOwner,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+            revalidate(input.workspaceId, 'catalog.skill-candidate-withdraw', context);
+            if (
+              beforeCandidate.submitter?.id !== actor.userId &&
+              !isWorkspaceOperationAuthorized({ dataRoot }, actor, input.workspaceId, {
+                mutating: true,
+                policyOperation: 'workspace.configure',
+              })
+            ) {
+              throw new CatalogForbiddenError('Current Skill command authority is unavailable.');
+            }
+            await checkCandidateEvidenceAccess(
+              input.workspaceId,
+              beforeCandidate.evidenceRefs,
+              context
+            );
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
-        const afterCatalog = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
-        const afterCandidate = afterCatalog.skills.candidates.find(
-          (item) => item.id === value.candidateId
-        );
-        if (
-          !afterCandidate ||
-          afterCandidate.disposition !== 'withdrawn' ||
-          afterCandidate.decision?.actor.kind !== 'user' ||
-          afterCandidate.decision?.actor.id !== publicOperationActor(context).userId
-        ) {
-          throw new CatalogIntegrityError('Skill decision receipt does not match its candidate.');
-        }
-        await checkCandidateEvidenceAccess(input.workspaceId, afterCandidate.evidenceRefs, context);
-        return { revision: afterCatalog.revision };
+        await checkCandidateEvidenceAccess(input.workspaceId, value.evidenceRefs, context);
+        return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_candidate_withdraw_failed');
       }
@@ -633,6 +632,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
@@ -648,6 +650,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
         if (!replayed) await afterMutation();
@@ -656,25 +661,82 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         catalogFailure(error, 'skill_pin_failed');
       }
     },
-    'catalog.mcp-list': (input) => {
+    'catalog.mcp-list': async (input, context) => {
       try {
-        return { items: mcpEntries(loadWorkspaceResourceCatalog(dataRoot, input.workspaceId)) };
+        const catalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
+        return { items: mcpEntries(catalog) };
       } catch (error) {
         catalogFailure(error, 'mcp_catalog_list_failed');
       }
     },
-    'catalog.mcp-create': createMcp,
-    'catalog.mcp-stage-version': createMcp,
-    'catalog.mcp-remove': async (input, context) => {
+    'catalog.mcp-create': async (input, context) => {
       try {
         await context.recheckAdmission?.();
-        const { value } = await removeMcpOffMain(dataRoot, {
+        const { value, replayed } = await createMcpOffMain(dataRoot, {
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
-        await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        if (!replayed) {
+          await activateSavedMcpCatalog(input.workspaceId, value.entry.id, value.catalog);
+        }
+        return {
+          entry: value.entry,
+          revision: value.revision,
+          versionDigest: value.versionDigest,
+        };
+      } catch (error) {
+        catalogFailure(error, 'mcp_create_failed');
+      }
+    },
+    'catalog.mcp-stage-version': async (input, context) => {
+      try {
+        await context.recheckAdmission?.();
+        const { value, replayed } = await stageMcpVersionOffMain(dataRoot, {
+          caller: context.caller,
+          sender: commandSender(context),
+          command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
+          signal: context.signal,
+        });
+        if (!replayed) {
+          await afterMutation();
+        }
+        return {
+          entry: value.entry,
+          revision: value.revision,
+          versionDigest: value.versionDigest,
+        };
+      } catch (error) {
+        catalogFailure(error, 'mcp_create_failed');
+      }
+    },
+    'catalog.mcp-remove': async (input, context) => {
+      try {
+        await context.recheckAdmission?.();
+        const { value, replayed } = await removeMcpOffMain(dataRoot, {
+          caller: context.caller,
+          sender: commandSender(context),
+          command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
+          signal: context.signal,
+        });
+        if (!replayed) {
+          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        }
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'mcp_remove_failed');
@@ -683,13 +745,18 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.mcp-select': async (input, context) => {
       try {
         await context.recheckAdmission?.();
-        const { value } = await selectMcpOffMain(dataRoot, {
+        const { value, replayed } = await selectMcpOffMain(dataRoot, {
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
-        await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        if (!replayed) {
+          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        }
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'mcp_select_failed');
@@ -698,21 +765,32 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.mcp-binding': async (input, context) => {
       try {
         await context.recheckAdmission?.();
-        const { value } = await updateMcpBindingOffMain(dataRoot, {
+        const { value, replayed } = await updateMcpBindingOffMain(dataRoot, {
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
-        await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        if (!replayed) {
+          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+        }
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'mcp_binding_failed');
       }
     },
-    'catalog.plugin-list': (input) => {
+    'catalog.plugin-list': async (input, context) => {
       try {
-        return { items: pluginEntries(loadWorkspaceResourceCatalog(dataRoot, input.workspaceId)) };
+        const catalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal
+        );
+        return { items: pluginEntries(catalog) };
       } catch (error) {
         catalogFailure(error, 'plugin_catalog_list_failed');
       }
@@ -720,20 +798,21 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.plugin-import': async (input, context) => {
       try {
         await context.recheckAdmission?.();
-        const { value } = await importPluginOffMain(dataRoot, {
+        const { value, replayed } = await importPluginOffMain(dataRoot, {
           caller: context.caller,
           sender: commandSender(context),
           command: input,
+          onAfterAdmit: async () => {
+            await context.recheckAdmission?.();
+          },
           signal: context.signal,
         });
-        await afterMutation();
-        const entry = pluginEntries(value.catalog).find((item) => item.id === value.entryId);
-        if (!entry) {
-          throw new CatalogIntegrityError('Saved plugin entry could not be projected.');
+        if (!replayed) {
+          await afterMutation();
         }
         return {
           diagnostics: value.diagnostics,
-          entry,
+          entry: value.entry,
           revision: value.revision,
           versionDigest: value.versionDigest,
         };
@@ -745,7 +824,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
 }
 
 /** Builds the redacted catalog summary. */
-function summarizeCatalog(catalog: ReturnType<typeof loadWorkspaceResourceCatalog>) {
+function summarizeCatalog(catalog: ResourceCatalogDocument) {
   return {
     candidates: catalog.skills.candidates.map(publicSkillCandidate),
     mcp: mcpEntries(catalog),
@@ -770,57 +849,6 @@ function summarizeCatalog(catalog: ReturnType<typeof loadWorkspaceResourceCatalo
 }
 
 export { mcpEntries } from './resource-catalog.js';
-
-/** Projects exact immutable metadata without retained descriptive annotations. */
-function publicSkillVersion(version: ReturnType<typeof importWorkspaceSkill>['version']) {
-  return {
-    contentState: version.contentState,
-    createdAt: version.createdAt,
-    digest: version.digest,
-    digestFormat: version.digestFormat,
-    entryId: version.entryId,
-    inventory: version.inventory,
-    producer: version.producer,
-    provenance: version.provenance,
-    publisherVersion: version.publisherVersion,
-  };
-}
-
-/** Projects candidate lineage and its exact retained decision. */
-function publicSkillCandidate(
-  candidate: ReturnType<typeof submitWorkspaceSkillCandidate>['candidate']
-) {
-  return {
-    baseDigest: candidate.baseDigest,
-    candidateDigest: candidate.candidateDigest,
-    createdAt: candidate.createdAt,
-    decision: candidate.decision,
-    disposition: candidate.disposition,
-    entryId: candidate.entryId,
-    id: candidate.id,
-    producer: candidate.producer,
-    submitter: candidate.submitter,
-    summary: candidate.summary,
-  };
-}
-
-/** Projects redacted plugin entries. */
-function pluginEntries(catalog: ReturnType<typeof loadWorkspaceResourceCatalog>) {
-  return catalog.plugins.entries.map((entry) => {
-    const installation = catalog.plugins.installations.find((item) => item.pluginId === entry.id);
-    const version = catalog.plugins.versions.find(
-      (item) => item.digest === installation?.versionDigest
-    );
-    return {
-      availability: entry.availability,
-      description: entry.description,
-      displayName: entry.displayName,
-      id: entry.id,
-      installedVersionDigest: installation?.versionDigest ?? null,
-      memberCount: version?.members.length ?? 0,
-    };
-  });
-}
 
 /** Classifies known native catalog refusals locally; unexpected exceptions keep their identity. */
 export function catalogFailure(error: unknown, code: string): never {
