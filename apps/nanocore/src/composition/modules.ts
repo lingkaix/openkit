@@ -7,6 +7,7 @@ import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createDiagnosticsModule } from './diagnostics.js';
 import { createEntryModule } from './entry.js';
+import { createEvaluationModule } from './evaluation.js';
 import { createExecutionModule } from './execution.js';
 import { createFilesModule } from './files.js';
 import { createGatewayModule } from './gateway.js';
@@ -53,6 +54,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createConfigModule(services),
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),
+    createEvaluationModule(services),
     createSupplyModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
