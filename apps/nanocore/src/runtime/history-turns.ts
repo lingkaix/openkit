@@ -338,7 +338,7 @@ export function endTurn(
     endPendingGatesOfTurn(writer.tx, {
       turnId,
       reason: edgeId === 'T6' ? 'expired' : 'cancelled',
-      endingActorId: 'system:turn-ending',
+      endingActor: { kind: 'system', id: 'system:turn-ending' },
       now: writer.now,
     });
   }

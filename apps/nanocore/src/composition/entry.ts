@@ -1,10 +1,12 @@
+import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
 import { registerServiceRoutes } from '../service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Entry: health and service metadata. */
+/** Entry: health, service metadata and who the caller is. */
 export function createEntryModule({ mode }: CoreServices): CoreModule {
   return {
     owner: 'Entry',
+    operations: createCallerOperationImplementations(),
     routes: (app) => registerServiceRoutes({ app, mode }),
   };
 }

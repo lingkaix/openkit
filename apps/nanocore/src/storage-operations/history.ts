@@ -1,6 +1,8 @@
 import { gateStorageOperations } from '../runtime/gate.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
 import { historyWriteOperations } from '../runtime/history-write-operations.js';
+import { threadCommandOperations } from '../runtime/thread-command-operations.js';
+import { threadReceiptOperations } from '../runtime/thread-read-receipts.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
 
 /** Storage operation bundles that History registers in the storage worker. */
@@ -8,4 +10,6 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   gateStorageOperations,
   historyReadOperations,
   historyWriteOperations,
+  threadCommandOperations,
+  threadReceiptOperations,
 ];

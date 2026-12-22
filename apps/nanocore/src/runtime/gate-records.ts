@@ -79,6 +79,12 @@ export function writeGateAuditInTx(
   );
 }
 
+const INVALIDATING_EVENTS = {
+  cancelled: 'turn_ended',
+  expired: 'expired',
+  'thread-archived': 'thread-archived',
+} as const;
+
 /**
  * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
  *
@@ -88,8 +94,8 @@ export function endPendingGatesOfTurn(
   tx: StorageWriteTx,
   input: {
     readonly turnId: string;
-    readonly reason: 'cancelled' | 'expired';
-    readonly endingActorId: string;
+    readonly reason: 'cancelled' | 'expired' | 'thread-archived';
+    readonly endingActor: { readonly kind: 'user' | 'system'; readonly id: string };
     readonly now: string;
   }
 ): void {
@@ -112,9 +118,9 @@ export function endPendingGatesOfTurn(
         authorized: true,
         patch: {
           outcome: 'invalidated',
-          invalidatingEvent: input.reason === 'expired' ? 'expired' : 'turn_ended',
-          endingActorKind: 'system',
-          endingActorId: input.endingActorId,
+          invalidatingEvent: INVALIDATING_EVENTS[input.reason],
+          endingActorKind: input.endingActor.kind,
+          endingActorId: input.endingActor.id,
           endedAt: input.now,
           claim: 'finished',
           disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
@@ -130,8 +136,8 @@ export function endPendingGatesOfTurn(
       turnId: after.raising_turn_id,
       itemId: after.request_item_id,
       requestId,
-      actorKind: 'system',
-      actorId: input.endingActorId,
+      actorKind: input.endingActor.kind,
+      actorId: input.endingActor.id,
       action: 'gate.invalidate',
       outcome: 'denied',
       summary: 'Pending request ended with its Turn.',

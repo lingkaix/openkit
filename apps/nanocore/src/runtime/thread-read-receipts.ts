@@ -1,0 +1,142 @@
+import type { Item } from '@openkit/protocol';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  ANSWERS_NO_RECORD,
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
+import { userTarget } from '../storage/workspace-target.js';
+
+/** Which messages of one Thread its reader has seen. The record lives in the reader's own database. */
+interface ReceiptScope {
+  readonly caller: StorageCaller;
+  readonly workspaceId: string;
+  readonly threadId: string;
+}
+
+interface ReceiptItems extends ReceiptScope {
+  readonly itemIds: readonly string[];
+}
+
+function parseReceiptItems(payload: unknown): ReceiptItems {
+  const { workspaceId, threadId, itemIds, caller } = (payload ?? {}) as Partial<ReceiptItems>;
+  if (
+    typeof workspaceId !== 'string' ||
+    typeof threadId !== 'string' ||
+    !Array.isArray(itemIds) ||
+    !itemIds.every((id) => typeof id === 'string' && id.length > 0)
+  ) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'History',
+      check: 'read-receipt',
+      stage: 'validate',
+    });
+  }
+  return { workspaceId, threadId, itemIds, caller: parseStorageCaller(caller) };
+}
+
+/** Each person reads and changes only their own receipts; an administrator role adds nothing. */
+function ownReceipts(
+  _ctx: StorageReadContext,
+  { caller }: ReceiptScope
+): StorageAuthorityDecision<StorageCaller> {
+  return caller.kind === 'user'
+    ? { allowed: true, grant: caller }
+    : { allowed: false, refusal: 'forbidden' };
+}
+
+const shared = {
+  families: ['user'] as const,
+  validateInput: parseReceiptItems,
+  bindSubject: ({ caller }: ReceiptScope) =>
+    `user:${caller.kind === 'user' ? caller.userId : 'none'}`,
+  authorize: ownReceipts,
+};
+
+function readSeen(tx: StorageReadTx, input: ReceiptItems): string[] {
+  return tx
+    .all<{ readonly id: string }>(
+      `SELECT item_id AS id FROM thread_read_receipts
+       WHERE workspace_id = ? AND thread_id = ? AND item_id IN (SELECT value FROM json_each(?))`,
+      input.workspaceId,
+      input.threadId,
+      JSON.stringify(input.itemIds)
+    )
+    .map(({ id }) => id);
+}
+
+export const threadReceiptOperations = defineOwnerStorageOperations('History', {
+  seen: {
+    ...shared,
+    kind: 'read',
+    op: 'history.read-receipt.seen',
+    validateOutput: (value: unknown) => value as string[],
+    handler: (ctx: StorageReadContext, input: ReceiptItems) => readSeen(ctx.tx, input),
+  },
+  mark: {
+    ...shared,
+    kind: 'write',
+    op: 'history.read-receipt.mark',
+    // Marking a message again changes nothing, so a repeated request needs no receipt of its own.
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as null,
+    handler: (ctx: StorageWriteContext, input: ReceiptItems): null => {
+      ctx.tx.run(
+        `INSERT INTO thread_read_receipts (workspace_id, thread_id, item_id)
+         SELECT ?, ?, value FROM json_each(?) WHERE true
+         ON CONFLICT DO NOTHING`,
+        input.workspaceId,
+        input.threadId,
+        JSON.stringify(input.itemIds)
+      );
+      return null;
+    },
+  },
+});
+
+type PersonCaller = Extract<StorageCaller, { kind: 'user' }>;
+
+/** Tells which of the given messages this person has seen. */
+export function readSeenItemIds(
+  dataRoot: string,
+  caller: PersonCaller,
+  input: Omit<ReceiptItems, 'caller'>
+): Promise<string[]> {
+  return getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, caller.userId),
+    threadReceiptOperations.ops.seen,
+    { ...input, caller }
+  );
+}
+
+/** Records that this person has seen the given messages. */
+export async function markItemsSeen(
+  dataRoot: string,
+  caller: PersonCaller,
+  input: Omit<ReceiptItems, 'caller'>
+): Promise<void> {
+  if (input.itemIds.length === 0) return;
+  await getCoreStorageClient(dataRoot).write(
+    userTarget(dataRoot, caller.userId),
+    threadReceiptOperations.ops.mark,
+    { ...input, caller }
+  );
+}
+
+/** Whether an Item is a finished message that this person did not write. Only these can be unread. */
+export function isReadableMessage(item: Item, userId: string): boolean {
+  if (item.status !== 'completed') return false;
+  if (item.type === 'assistant-message') return item.text.trim().length > 0;
+  return (
+    item.type === 'user-message' &&
+    item.text.trim().length > 0 &&
+    !(item.actor.kind === 'user' && item.actor.id === userId) &&
+    !(item.actor.kind === 'system' && item.actor.id === 'nanocore-pending-request')
+  );
+}

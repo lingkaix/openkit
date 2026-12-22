@@ -42,6 +42,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
   },
+  request_executing: {
+    status: 409,
+    message: 'An approved request is still executing. Try again after it has a result.',
+  },
 
   // Workspace
   workspace_frozen: { status: 409, message: 'Workspace is temporarily frozen.' },

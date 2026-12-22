@@ -8,6 +8,7 @@ import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { isCommandIntentApproval, startGateExpirySweep } from '../runtime/gate.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { createThreadOperations } from '../thread-operations.js';
 import { registerTurnEventRoutes } from '../turn-event-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -17,27 +18,32 @@ export function createHistoryModule(services: CoreServices): CoreModule {
   const expiry = { stop: () => {} };
   return {
     owner: 'History',
-    operations: createPendingRequestOperationImplementations({
-      dataRoot,
-      resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),
-      // The operation engine loaded the authority facts that these checks read.
-      evaluateActorAuthority: ({ actor, workspaceId, policyOperation }) => ({
-        isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
-        policyPermits:
-          authorizeWorkspace(admission, actor, workspaceId, { mutating: true, policyOperation }) !==
-          null,
-        policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
+    operations: {
+      ...createThreadOperations(dataRoot),
+      ...createPendingRequestOperationImplementations({
+        dataRoot,
+        resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),
+        // The operation engine loaded the authority facts that these checks read.
+        evaluateActorAuthority: ({ actor, workspaceId, policyOperation }) => ({
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
+          policyPermits:
+            authorizeWorkspace(admission, actor, workspaceId, {
+              mutating: true,
+              policyOperation,
+            }) !== null,
+          policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
+        }),
+        checkCommandIntent: (record) => {
+          // The owner of the intended command re-checks it here; no owner is composed yet.
+          if (isCommandIntentApproval(record))
+            throw new OperationError(
+              'pending_request_check_unavailable',
+              'The command of this request cannot be checked now.',
+              503
+            );
+        },
       }),
-      checkCommandIntent: (record) => {
-        // The owner of the intended command re-checks it here; no owner is composed yet.
-        if (isCommandIntentApproval(record))
-          throw new OperationError(
-            'pending_request_check_unavailable',
-            'The command of this request cannot be checked now.',
-            503
-          );
-      },
-    }),
+    },
     routes: (app) => registerTurnEventRoutes({ app, owner: admission }),
     start: () => {
       expiry.stop = startGateExpirySweep({
