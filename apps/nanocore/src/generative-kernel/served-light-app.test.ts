@@ -1,7 +1,14 @@
 // openkit-test-platform: posix
 import { join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
-import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  fixtureRoot,
+  ok,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 afterAll(disposeCores);
 
@@ -44,36 +51,46 @@ it('A-GEN-27/29: Core serves Light App records through JSON after a restart', as
   expect
     .soft((await next.call('kernel.snapshots.list', { workspaceId: other, appId })).status)
     .toBe(404);
-  const { revision } = ok(await next.call('catalog.light-app-list', { workspaceId }));
-  const key = { workspaceId, entryId: 'log' };
-  const published = ok(
-    await next.call('catalog.light-app-import', {
-      ...key,
-      expectedRevision: revision,
-      selectDefault: true,
-      displayName: 'Log',
-      definition: {
-        format: 'openkit.light-app',
-        schemaVersion: 1,
-        title: 'Log',
-        purpose: 'Track entries.',
-        collections: [
-          {
-            name: 'entries',
-            type: 'base',
-            description: 'Entries.',
-            fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
-            indexes: [],
-          },
-        ],
-      },
-    })
+  expect(await next.stop()).toBe(0);
+}, 30000);
+
+it('A-GEN-22: delegated supply publishes a template and its Workspace owner creates an independent app', async () => {
+  const { dataRoot, administrator, workspaceId, owner } = await seedTeam();
+  const next = await startCore({ dataRoot, mode: 'server' });
+  const operator = await openOperator(next, administrator);
+  const { revision } = ok(
+    await next.call('catalog.light-app-list', { workspaceId }, owner.session)
   );
-  const instance = ok(await next.call('kernel.apps.instantiate', key));
+  const key = { workspaceId, entryId: 'log' };
+  const proposal = {
+    ...key,
+    expectedRevision: revision,
+    selectDefault: true,
+    displayName: 'Log',
+    definition: {
+      format: 'openkit.light-app',
+      schemaVersion: 1,
+      title: 'Log',
+      purpose: 'Track entries.',
+      collections: [
+        {
+          name: 'entries',
+          type: 'base',
+          description: 'Entries.',
+          fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+          indexes: [],
+        },
+      ],
+    },
+  };
+  expect((await next.call('catalog.light-app-import', proposal, owner.session)).status).toBe(403);
+  const published = ok(await next.call('catalog.light-app-import', proposal, operator));
+  const instance = ok(await next.call('kernel.apps.instantiate', key, owner.session));
   expect(instance.definitionSource).toEqual({
     entryId: key.entryId,
     digest: published.version.digest,
   });
-  expect(instance.appId).not.toBe(appId);
+  const second = ok(await next.call('kernel.apps.instantiate', key, owner.session));
+  expect(instance.appId).not.toBe(second.appId);
   expect(await next.stop()).toBe(0);
 }, 30000);
