@@ -246,75 +246,6 @@ export async function executeRegisteredCommitWithReadback<TCommitted, TEffectRes
   };
 }
 
-export interface HostLossTransactionEvent {
-  readonly db: Database.Database;
-  readonly targetId: string;
-  readonly lostPhysicalEpoch: string | null;
-  readonly observedAt: string;
-  readonly survivingIncarnations?: readonly string[] | undefined;
-}
-
-type HostLossCommitHook = (event: HostLossTransactionEvent) => void;
-
-const registeredHostLossHooks = new Map<CoreOwnerModuleId, HostLossCommitHook>();
-
-/** Registers one owner's atomic Host-loss handler inside Database (P03); refuses silent overwrite. */
-export function registerHostLossCommitHook(
-  ownerModule: CoreOwnerModuleId,
-  hook: HostLossCommitHook
-): void {
-  const existing = registeredHostLossHooks.get(ownerModule);
-  if (existing && existing !== hook) {
-    throw new Error(`Host-loss commit hook for owner ${ownerModule} is already registered.`);
-  }
-  registeredHostLossHooks.set(ownerModule, hook);
-}
-
-/** Dispatches atomic Host-loss notifications inside the active P03 single-file transaction. */
-export function notifyHostLossInTransaction(event: HostLossTransactionEvent): void {
-  for (const hook of registeredHostLossHooks.values()) {
-    hook(event);
-  }
-}
-
-/** Checks whether any `Turn` `T1` original commit references `launchId`. */
-export function hasTurnT1OriginalCommitForLaunch(
-  sqlite: Database.Database,
-  launchId: string
-): boolean {
-  return Boolean(
-    drizzle(sqlite).get(
-      sql`SELECT 1 FROM lifecycle_original_commits WHERE edge_id='T1' AND object_name='Turn' AND json_extract(intent_json,'$.launch.launchId')=${launchId} LIMIT 1`
-    )
-  );
-}
-
-/** Reads active (`claimed` / `closing`) participant launches joined with their original join commit timestamp. */
-export function readActiveParticipantLaunchesWithJoinCommit(
-  sqlite: Database.Database,
-  workspaceId: string,
-  generation: number
-) {
-  return drizzle(sqlite).all<{
-    id: string;
-    agentId: string;
-    threadId: string;
-    turnId: string;
-    runId: string;
-    state: 'claimed' | 'closing';
-    occupied: number;
-    updatedAt: string;
-    environmentPackageSnapshotId: string | null;
-  }>(sql`SELECT p.launch_id AS id,p.agent_id AS agentId,p.thread_id AS threadId,p.turn_id AS turnId,
- p.run_occurrence_id AS runId,p.state,p.turn_occupied AS occupied,w.package_snapshot_id AS environmentPackageSnapshotId,
- coalesce(h.updated_at,w.updated_at,c.committed_at) AS updatedAt
- FROM participant_launches p LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.run_occurrence_id AND w.launch_id=p.launch_id
- AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
- LEFT JOIN harness_handles h ON h.harness_handle_id=p.harness_handle_id AND h.launch_id=p.launch_id
- LEFT JOIN lifecycle_original_commits c ON c.original_key='participant-join:'||p.original_launch_ref
- WHERE p.workspace_id=${workspaceId} AND p.db_generation=${generation} AND p.state IN ('claimed','closing')`);
-}
-
 /** Verifies a cleaned backend session anchor is covered by a disposed participant J2 and whole-stop S12/S13 commit. */
 export function hasCleanedParticipantWholeStopProof(
   sqlite: Database.Database,
@@ -582,12 +513,14 @@ function assertTxBindingAllowsObject(
   const binding = getStorageTxBinding(tx);
   const contract = getCoreObjectContract(object);
   if (!binding) return;
-  if (binding.ownerModule !== ownerModule) {
+  // The registry decided which objects this operation may declare, also those of a coupled owner.
+  // The write itself always names the owner of the object, so its own binding and record apply.
+  if (contract.ownerModule !== ownerModule) {
     throw new LifecycleGateError(
       contract.ownerModule,
       object,
       'owner_mismatch',
-      `Registered operation owner ${binding.ownerModule} cannot invoke lifecycle transition as ${ownerModule}.`,
+      `${object} belongs to ${contract.ownerModule}, and ${binding.ownerModule} cannot change it as ${ownerModule}.`,
       edgeId
     );
   }

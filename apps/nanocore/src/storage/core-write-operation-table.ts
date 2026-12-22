@@ -242,6 +242,17 @@ export type StorageReadHandler<TPayload = unknown, TResult = unknown, TGrant = u
   grant: TGrant
 ) => SyncValue<TResult>;
 
+/**
+ * Objects of another owner that an operation may change together with its own, in one transaction.
+ *
+ * A Host that is lost or fenced decides at the same moment for everything that ran on it, and a second
+ * transaction could be missing after a crash. Each change still goes through the binding, the guard
+ * and the declared effects of the object's own owner; that owner exports the step that makes it.
+ */
+const COUPLED_OBJECTS: Readonly<Partial<Record<CoreOwnerModuleId, readonly CoreObjectName[]>>> = {
+  Hosts: ['Sandbox', 'SandboxParticipant', 'Volume'],
+};
+
 /** Declared write operation spec bound to its deciding owner, authority decision, families, validators, receipt, and lifecycle objects. */
 export interface StorageWriteSpec<
   TOp extends string = string,
@@ -600,7 +611,7 @@ export function defineOwnerStorageOperations<
       if (spec.lifecycleObjects) {
         for (const object of spec.lifecycleObjects) {
           const contract = getCoreObjectContract(object);
-          if (contract.ownerModule !== owner) {
+          if (contract.ownerModule !== owner && !COUPLED_OBJECTS[owner]?.includes(object)) {
             throw new Error(
               `Storage write "${spec.op}" owned by ${owner} cannot declare lifecycle object "${object}" (owned by ${contract.ownerModule}).`
             );
