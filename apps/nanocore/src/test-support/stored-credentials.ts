@@ -1,0 +1,117 @@
+import { randomBytes } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { type Caller, type Core, ok, type Person, type Reply } from './core-process.js';
+import type { McpHttpStub } from './mcp-http-stub.js';
+
+/** Where a secret, its grants and the tool that uses them live. */
+export type CredentialScope =
+  | { readonly kind: 'server' }
+  | { readonly kind: 'workspace'; readonly workspaceId: string };
+
+/** One registered tool server; Core presents a stored credential to it when its tools are read. */
+export interface RegisteredTool {
+  readonly scope: CredentialScope;
+  readonly mcpId: string;
+  readonly versionDigest: string;
+  readonly revision: number;
+}
+
+/** Gives the encrypted Vault of a stopped deployment a key file outside its Data Root. */
+export async function placeVaultKey(dataRoot: string): Promise<string> {
+  const keyFilePath = join(dirname(dataRoot), 'vault-key');
+  await writeFile(keyFilePath, randomBytes(32), { mode: 0o600 });
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify({ ...config, vault: { encryptedFile: { keyFilePath } } }));
+  return keyFilePath;
+}
+
+/** An administrator Token with the delegation for technical operations, which tool server changes need. */
+export async function openOperator(core: Core, administrator: Person): Promise<Caller> {
+  const { token, record } = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      administrator.session
+    )
+  );
+  ok(
+    await core.call(
+      'token.set-delegation',
+      { tokenId: record.tokenId, enabled: true },
+      administrator.session
+    )
+  );
+  return { authorization: `Bearer ${token}` };
+}
+
+/** Registers one tool server in a scope. */
+export async function registerTool(
+  core: Core,
+  operator: Caller,
+  scope: CredentialScope,
+  endpoint: string
+): Promise<RegisteredTool> {
+  const [list, create, place] =
+    scope.kind === 'server'
+      ? ['administration.server-mcp-list', 'administration.server-mcp-create', {}]
+      : ['catalog.read', 'catalog.mcp-create', { workspaceId: scope.workspaceId }];
+  const { revision } = ok(await core.call(list, place, operator));
+  const mcpId = 'team-tool';
+  const created = ok(
+    await core.call(
+      create,
+      {
+        ...place,
+        id: mcpId,
+        displayName: 'Team tool',
+        allowedTools: [],
+        declaration: { kind: 'http', endpoint },
+        expectedRevision: revision,
+      },
+      operator
+    )
+  );
+  return { scope, mcpId, versionDigest: created.versionDigest, revision: created.revision };
+}
+
+/** Reads the tools of a registered server with one stored credential, and reports what that server saw. */
+export async function presentCredential(
+  core: Core,
+  operator: Caller,
+  upstream: McpHttpStub,
+  tool: RegisteredTool,
+  vaultGrantId: string
+): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
+  const before = upstream.observedHeaders.length;
+  const reply = await core.call(
+    'administration.mcp-discovery-preview',
+    {
+      catalogScope: tool.scope,
+      mcpId: tool.mcpId,
+      versionDigest: tool.versionDigest,
+      expectedRevision: tool.revision,
+      expectedBindingRevision: null,
+      credentialBindings: [
+        {
+          slot: 'token',
+          vaultGrantId,
+          sink: { kind: 'header', name: 'Authorization' },
+          presentation: 'bearer',
+        },
+      ],
+      timeoutMs: 10_000,
+    },
+    operator
+  );
+  const presented = upstream.observedHeaders
+    .slice(before)
+    .map((headers) => headers.get('authorization'));
+  return { reply, presented };
+}

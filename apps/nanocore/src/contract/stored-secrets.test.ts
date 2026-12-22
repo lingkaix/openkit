@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomBytes } from 'node:crypto';
-import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readdir, readFile, rename } from 'node:fs/promises';
+import { join } from 'node:path';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -9,12 +9,18 @@ import {
   type Core,
   disposeCores,
   ok,
-  type Reply,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from '../test-support/operation-inputs.js';
+import {
+  openOperator,
+  placeVaultKey,
+  presentCredential,
+  type RegisteredTool,
+  registerTool,
+} from '../test-support/stored-credentials.js';
 
 const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
   Record<string, { readonly mutating: boolean }>
@@ -22,11 +28,10 @@ const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
 
 let core: Core;
 let upstream: McpHttpStub;
-/** An administrator Token with the delegation for technical operations, which tool server changes need. */
 let operator: Caller;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let keyFilePath: string;
-let tool: { readonly mcpId: string; readonly versionDigest: string; readonly revision: number };
+let tool: RegisteredTool;
 /** Every secret that a case gave to Core. */
 const secrets: string[] = [];
 
@@ -38,53 +43,11 @@ function newSecret(): string {
 
 beforeAll(async () => {
   team = await seedTeam();
-  // The administrator gives the encrypted Vault a key file outside the Data Root.
-  keyFilePath = join(dirname(team.dataRoot), 'vault-key');
-  await writeFile(keyFilePath, randomBytes(32), { mode: 0o600 });
-  const path = join(team.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...config, vault: { encryptedFile: { keyFilePath } } }));
+  keyFilePath = await placeVaultKey(team.dataRoot);
   upstream = await createMcpHttpStub();
   core = await start(team.dataRoot);
-
-  const { session, userId } = team.administrator;
-  const issued = ok(
-    await core.call(
-      'token.create',
-      {
-        scope: 'server-admin',
-        workspaceIds: [],
-        ownerUserId: userId,
-        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-      },
-      session
-    )
-  );
-  ok(
-    await core.call(
-      'token.set-delegation',
-      { tokenId: issued.record.tokenId, enabled: true },
-      session
-    )
-  );
-  operator = { authorization: `Bearer ${issued.token}` };
-  const { revision } = ok(await core.call('administration.server-mcp-list', {}, operator));
-  const mcpId = 'team-tool';
-  ok(
-    await core.call(
-      'administration.server-mcp-create',
-      {
-        id: mcpId,
-        displayName: 'Team tool',
-        allowedTools: [],
-        declaration: { kind: 'http', endpoint: upstream.url },
-        expectedRevision: revision,
-      },
-      operator
-    )
-  );
-  const read = ok(await core.call('administration.server-mcp-read', { mcpId }, operator));
-  tool = { mcpId, versionDigest: read.entry.currentVersionDigest, revision: read.revision };
+  operator = await openOperator(core, team.administrator);
+  tool = await registerTool(core, operator, { kind: 'server' }, upstream.url);
 }, 120_000);
 
 afterAll(async () => {
@@ -113,35 +76,8 @@ async function grant(referenceId: string, terms = {}): Promise<string> {
 }
 
 /** Asks the upstream tool server for its tools, with the credential that this grant allows. */
-async function useGrant(vaultGrantId: string): Promise<{
-  readonly reply: Reply;
-  readonly presented: readonly (string | null)[];
-}> {
-  const before = upstream.observedHeaders.length;
-  const reply = await core.call(
-    'administration.mcp-discovery-preview',
-    {
-      catalogScope: { kind: 'server' },
-      mcpId: tool.mcpId,
-      versionDigest: tool.versionDigest,
-      expectedRevision: tool.revision,
-      expectedBindingRevision: null,
-      credentialBindings: [
-        {
-          slot: 'token',
-          vaultGrantId,
-          sink: { kind: 'header', name: 'Authorization' },
-          presentation: 'bearer',
-        },
-      ],
-      timeoutMs: 10_000,
-    },
-    operator
-  );
-  const presented = upstream.observedHeaders
-    .slice(before)
-    .map((headers) => headers.get('authorization'));
-  return { reply, presented };
+function useGrant(grantId: string) {
+  return presentCredential(core, operator, upstream, tool, grantId);
 }
 
 async function expectUsable(grantId: string, secret: string): Promise<void> {
@@ -209,21 +145,24 @@ describe('a stored secret', () => {
     await expectUnusable(grantId);
   });
 
-  it('is not usable for a purpose that its narrowed grant leaves out', async () => {
+  it('is usable only for the purpose that a narrowed grant keeps', async () => {
     // A-VLT-3, A-VLT-8
     const { referenceId, secret } = await storeSecret();
-    const grantId = await grant(referenceId);
-    await expectUsable(grantId, secret);
-    const narrow = (targetCapabilityId: string) =>
+    const narrow = (grantId: string, targetCapabilityId: string) =>
       core.call(
         'vault.server-mcp-grant-narrow',
         { grantId, constraints: { targetCapabilityId } },
         operator
       );
-    ok(await narrow('mcp.call-tool'));
-    await expectUnusable(grantId);
-    expect((await narrow('mcp.list-tools')).status).toBeGreaterThanOrEqual(400);
-    await expectRefused(grantId);
+    // The tool list is what a preview reads.
+    const wide = await grant(referenceId);
+    const kept = ok(await narrow(wide, 'mcp.list-tools')).grant.grantId;
+    await expectUsable(kept, secret);
+    await expectRefused(wide);
+    const other = ok(await narrow(await grant(referenceId), 'mcp.call-tool')).grant.grantId;
+    await expectUnusable(other);
+    expect((await narrow(other, 'mcp.list-tools')).status).toBeGreaterThanOrEqual(400);
+    await expectRefused(other);
   });
 
   it('is not usable while the Vault is locked or has no key, and is usable again afterwards', async () => {

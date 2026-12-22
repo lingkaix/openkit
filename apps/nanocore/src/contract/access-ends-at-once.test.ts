@@ -78,6 +78,7 @@ async function expectNoAccess(core: Core, caller: Caller, refusals: number[]): P
   }
   const listed = await core.call('workspace.list', {}, caller);
   expect(listed.raw).not.toContain(workspaceId);
+  expect(listed.raw).not.toContain('"Shared"');
 }
 
 describe('access ends with the fact that granted it', () => {
