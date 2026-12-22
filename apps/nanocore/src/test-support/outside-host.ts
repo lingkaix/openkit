@@ -670,8 +670,8 @@ export async function eventually<T>(
   }
 }
 
-/** An administrator has the Worker image of the shipped agent prepared, and reads what became of it. */
-export async function prepareImage(core: Core, host: OutsideHost, { session }: Person) {
+/** The request by which an administrator has the Worker image of the shipped agent prepared, in a new Thread. */
+export async function preparationOfTheImage(core: Core, { session }: Person) {
   const { receivingThreadId: administrationThreadId } = ok(
     await core.call(
       'administration.conversation-submit',
@@ -681,20 +681,21 @@ export async function prepareImage(core: Core, host: OutsideHost, { session }: P
   );
   const content = await readFile(join(core.dataRoot, 'config', AGENT_FILE), 'utf8');
   const agent = JSON.parse(content);
-  const { workspaceId, turnId } = ok(
-    await core.call(
-      'worker-environment.prepare',
-      {
-        administrationThreadId,
-        configuration: { expectedRevision: sha256(content), fileId: AGENT_FILE },
-        declaration: agent.runtime.image,
-        replaceNow: null,
-        target: { agentId: agent.id, kind: 'agent' },
-      },
-      session
-    )
-  );
-  const turn = { workspaceId, threadId: administrationThreadId, turnId };
+  return {
+    administrationThreadId,
+    configuration: { expectedRevision: sha256(content), fileId: AGENT_FILE },
+    declaration: agent.runtime.image,
+    replaceNow: null,
+    target: { agentId: agent.id, kind: 'agent' },
+  };
+}
+
+/** An administrator has the Worker image of the shipped agent prepared, and reads what became of it. */
+export async function prepareImage(core: Core, host: OutsideHost, administrator: Person) {
+  const { session } = administrator;
+  const input = await preparationOfTheImage(core, administrator);
+  const { workspaceId, turnId } = ok(await core.call('worker-environment.prepare', input, session));
+  const turn = { workspaceId, threadId: input.administrationThreadId, turnId };
   return eventually(
     'the prepared Worker image',
     async () => {

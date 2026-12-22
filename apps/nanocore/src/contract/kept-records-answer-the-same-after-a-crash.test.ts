@@ -24,6 +24,7 @@ import {
   eventually,
   type OutsideHost,
   openWorkers,
+  preparationOfTheImage,
   seedWorkers,
   startTask,
   WORKER_AGENT,
@@ -44,6 +45,8 @@ interface Kept {
   readonly marker: string;
   /** How a later reply may differ: Core adds to some records by itself, and some lists promise no order. */
   readonly may?: 'grow' | 'reorder' | undefined;
+  /** A request that Core had accepted before is sent again, and gets its first answer. */
+  readonly requestId?: string;
 }
 
 /** Writes one group of records through public operations, and tells how they are read. */
@@ -124,6 +127,27 @@ const GROUPS: Readonly<Record<string, Write>> = {
     });
     keep('knowledge.notebook.history', 'Record the launch decision');
     return kept;
+  },
+
+  'the memory of a person': async () => {
+    const { session: reader, userId } = owner;
+    const requestId = randomUUID();
+    const input = {
+      baseRevision: null,
+      pageId: 'style',
+      summary: 'Remember my style',
+      content: page('Style', 'Memory wagtail', { kind: 'user', userId }),
+    };
+    ok(await core.call('memory.create', input, reader, requestId));
+    return [
+      {
+        operation: 'memory.read',
+        input: { pageId: input.pageId },
+        reader,
+        marker: 'Memory wagtail',
+      },
+      { operation: 'memory.create', input, reader, requestId, marker: 'style' },
+    ];
   },
 
   'a Goal': async () => {
@@ -339,6 +363,29 @@ const GROUPS: Readonly<Record<string, Write>> = {
     return kept;
   },
 
+  'a prepared Worker image': async () => {
+    const input = await preparationOfTheImage(core, administrator);
+    const { session: reader } = administrator;
+    const operation = 'worker-environment.prepare';
+    const requestId = randomUUID();
+    const { workspaceId: personal, turnId } = ok(
+      await core.call(operation, input, reader, requestId)
+    );
+    const turn = { workspaceId: personal, threadId: input.administrationThreadId, turnId };
+    await eventually(
+      'the prepared image',
+      async () => {
+        const { preparation } = await call('turn.read', turn, reader);
+        return preparation?.state === 'resolved' ? true : undefined;
+      },
+      host
+    );
+    return [
+      { operation, input, reader, requestId, marker: turnId },
+      { operation: 'turn.read', input: turn, reader, marker: 'resolved' },
+    ];
+  },
+
   'a paired Discord account and what it was told': async () => {
     const account = '4200';
     const { challenge } = await call('channel.discord.pair', {}, owner.session);
@@ -354,12 +401,10 @@ const GROUPS: Readonly<Record<string, Write>> = {
   },
 };
 
-const read = async ({ operation, input, reader, marker }: Kept) => {
-  const reply = await core.call(operation, input, reader);
-  expect([reply.status, reply.raw.includes(marker)], `${operation}: ${reply.raw}`).toEqual([
-    200,
-    true,
-  ]);
+const read = async ({ operation, input, reader, marker, requestId }: Kept) => {
+  const reply = await core.call(operation, input, reader, requestId);
+  ok(reply);
+  expect(reply.raw.includes(marker), `${operation}: ${reply.raw}`).toBe(true);
   // The age of an open request is a clock, not a record.
   return JSON.parse(JSON.stringify(reply.body), (name, value) =>
     name === 'ageSeconds' ? undefined : value
