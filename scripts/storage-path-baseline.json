@@ -70,24 +70,6 @@
   "auth/identity.ts": {
     "native-database": 4
   },
-  "auth/nanohost-operations.ts": {
-    "retired-path": 1
-  },
-  "auth/nanohost-transport-admission.ts": {
-    "retired-path": 2
-  },
-  "auth/nanohost-transport-helpers.ts": {
-    "retired-path": 2
-  },
-  "auth/nanohost-transport-lifecycle.ts": {
-    "retired-path": 2
-  },
-  "auth/nanohost-transport-session.ts": {
-    "retired-path": 1
-  },
-  "auth/nanohost-transport-token-store.ts": {
-    "retired-path": 1
-  },
   "auth/user-lifecycle.ts": {
     "native-database": 4,
     "second-writer": 2
@@ -382,14 +364,8 @@
   "runtime/nanohost-harness.ts": {
     "retired-path": 1
   },
-  "runtime/nanohost-object-exchange.ts": {
-    "retired-path": 2
-  },
   "runtime/nanohost-runtime-target-records.ts": {
     "native-database": 2
-  },
-  "runtime/nanohost-session-dispatch.ts": {
-    "retired-path": 2
   },
   "runtime/native-environment.ts": {
     "retired-path": 1
@@ -401,8 +377,7 @@
     "native-database": 4
   },
   "runtime/orchestrator.ts": {
-    "native-database": 1,
-    "retired-path": 1
+    "native-database": 1
   },
   "runtime/pending-request-disclosure.ts": {
     "native-database": 2
@@ -416,18 +391,11 @@
     "native-database": 8,
     "second-writer": 1
   },
-  "runtime/scheduler-admission-operations.ts": {
-    "native-database": 4,
-    "retired-path": 1
-  },
   "runtime/scheduler-dispatch-input.ts": {
-    "native-database": 6
+    "native-database": 2
   },
   "runtime/scheduler-dispatch-loop.ts": {
     "native-database": 9,
-    "retired-path": 1
-  },
-  "runtime/scheduler-input-staging.ts": {
     "retired-path": 1
   },
   "runtime/task-admission.ts": {
@@ -438,9 +406,6 @@
   },
   "runtime/turn-executor-factory.ts": {
     "native-database": 9,
-    "retired-path": 2
-  },
-  "runtime/turn-nanohost-target-read.ts": {
     "retired-path": 2
   },
   "runtime/worker-backend-session-records.ts": {
@@ -454,7 +419,7 @@
     "native-database": 2
   },
   "runtime/worker-control-records.ts": {
-    "native-database": 8
+    "native-database": 4
   },
   "runtime/worker-governance-turn-executor.ts": {
     "native-database": 26,
@@ -472,8 +437,7 @@
     "transaction": 4
   },
   "runtime/worker-runtime-provenance.ts": {
-    "native-database": 8,
-    "retired-path": 1
+    "native-database": 3
   },
   "runtime/worker-storage-binding-records.ts": {
     "native-database": 7
@@ -518,8 +482,7 @@
     "native-database": 1
   },
   "storage/core-journal-codecs.ts": {
-    "native-database": 1,
-    "retired-path": 1
+    "native-database": 1
   },
   "storage/core-journal-native.ts": {
     "native-database": 1
@@ -565,15 +528,6 @@
   },
   "storage/nanohost-desired-objects-native.ts": {
     "native-database": 2
-  },
-  "storage/nanohost-observation-reader.ts": {
-    "retired-path": 2
-  },
-  "storage/nanohost-observation.ts": {
-    "retired-path": 2
-  },
-  "storage/nanohost-transport-owner.ts": {
-    "retired-path": 2
   },
   "storage/nanohost-transport-storage-ops.ts": {
     "native-database": 1
