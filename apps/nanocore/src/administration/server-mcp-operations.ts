@@ -25,6 +25,10 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
+import {
   CatalogConflictError,
   CatalogForbiddenError,
   CatalogIntegrityError,
@@ -361,28 +365,46 @@ export function createServerMcpOperationImplementations(
     const dataRoot = root();
     const authorityOwner = owner();
     const actor = publicOperationActor(context);
-    requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
-    if (catalogOwner.kind === 'workspace') {
-      let hasActiveTarget = false;
-      try {
-        await workspaceTarget(dataRoot, catalogOwner.workspaceId, {
-          access: mutating ? 'write' : 'read',
-        });
-        hasActiveTarget = true;
-      } catch {
-        hasActiveTarget = false;
+    const workspaceId = catalogOwner.kind === 'workspace' ? catalogOwner.workspaceId : null;
+    await withWorkerWorkspaceMembership(
+      authorityOwner,
+      workspaceId
+        ? {
+            mode: 'workspace',
+            workspaceId,
+            memberUserIds: [actor.userId],
+            actor: authorityActorFromActor(actor),
+          }
+        : {
+            mode: 'none',
+            memberUserIds: [actor.userId],
+            actor: authorityActorFromActor(actor),
+          },
+      async () => {
+        requireAdministratorOperation(authorityOwner, actor, 'api.call', undefined, 'mcp');
+        if (workspaceId) {
+          let hasActiveTarget = false;
+          try {
+            await workspaceTarget(dataRoot, workspaceId, {
+              access: mutating ? 'write' : 'read',
+            });
+            hasActiveTarget = true;
+          } catch {
+            hasActiveTarget = false;
+          }
+          if (
+            !hasActiveTarget ||
+            !isActiveWorkspaceGeneration(dataRoot, workspaceId) ||
+            !authorizeWorkspace(authorityOwner, actor, workspaceId, {
+              mutating,
+              policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
+            })
+          ) {
+            throw new OperationError('not_found', 'Connector Workspace is unavailable.', 404);
+          }
+        }
       }
-      if (
-        !hasActiveTarget ||
-        !isActiveWorkspaceGeneration(dataRoot, catalogOwner.workspaceId) ||
-        !authorizeWorkspace(authorityOwner, actor, catalogOwner.workspaceId, {
-          mutating,
-          policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
-        })
-      ) {
-        throw new OperationError('not_found', 'Connector Workspace is unavailable.', 404);
-      }
-    }
+    );
     return dataRoot;
   }
 

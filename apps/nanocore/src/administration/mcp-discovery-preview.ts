@@ -10,6 +10,10 @@ import {
   authorizeWorkspace,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
 import { loadResourceCatalog, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -65,6 +69,22 @@ export async function previewMcpDiscovery(
         : ({ ownerScope: 'workspace', workspaceId: scope.workspaceId } as const);
     const previewId = randomUUID();
 
+    const authoritySelector = workspaceId
+      ? ({
+          mode: 'workspace',
+          workspaceId,
+          memberUserIds: [actor.userId],
+          actor: authorityActorFromActor(actor),
+        } as const)
+      : ({
+          mode: 'none',
+          memberUserIds: [actor.userId],
+          actor: authorityActorFromActor(actor),
+        } as const);
+
+    const withFreshAuthority = <T>(fn: () => Promise<T> | T): Promise<T> =>
+      withWorkerWorkspaceMembership(owner, authoritySelector, fn);
+
     const currentAdmin = () => {
       try {
         return requireAdministratorOperation(owner, actor, 'api.call', undefined, 'mcp');
@@ -75,55 +95,57 @@ export async function previewMcpDiscovery(
       }
     };
 
-    const current = async () => {
-      currentAdmin();
-      if (workspaceId) {
-        let hasActiveTarget = false;
-        try {
-          await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-          hasActiveTarget = true;
-        } catch {
-          hasActiveTarget = false;
+    const current = () =>
+      withFreshAuthority(async () => {
+        currentAdmin();
+        if (workspaceId) {
+          let hasActiveTarget = false;
+          try {
+            await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+            hasActiveTarget = true;
+          } catch {
+            hasActiveTarget = false;
+          }
+          if (
+            !hasActiveTarget ||
+            !isActiveWorkspaceGeneration(dataRoot, workspaceId) ||
+            !authorizeWorkspace(owner, actor, workspaceId, {
+              policyOperation: 'workspace.read',
+              mutating: false,
+            })
+          ) {
+            throw new OperationError('not_found', 'MCP preview Workspace is unavailable.', 404);
+          }
         }
+        const catalog = loadResourceCatalog(dataRoot, scope);
+        const entry = catalog.mcp.entries.find((candidate) => candidate.id === input.mcpId);
+        const version = catalog.mcp.versions.find(
+          (candidate) =>
+            candidate.entryId === input.mcpId && candidate.digest === input.versionDigest
+        );
+        const binding = catalog.mcp.bindings.find((candidate) => candidate.entryId === input.mcpId);
         if (
-          !hasActiveTarget ||
-          !isActiveWorkspaceGeneration(dataRoot, workspaceId) ||
-          !authorizeWorkspace(owner, actor, workspaceId, {
-            policyOperation: 'workspace.read',
-            mutating: false,
-          })
+          catalog.revision !== input.expectedRevision ||
+          (binding?.revision ?? null) !== input.expectedBindingRevision
         ) {
-          throw new OperationError('not_found', 'MCP preview Workspace is unavailable.', 404);
+          throw new OperationError(
+            'conflict',
+            'MCP preview identity is stale. Read current configuration.',
+            409
+          );
         }
-      }
-      const catalog = loadResourceCatalog(dataRoot, scope);
-      const entry = catalog.mcp.entries.find((candidate) => candidate.id === input.mcpId);
-      const version = catalog.mcp.versions.find(
-        (candidate) => candidate.entryId === input.mcpId && candidate.digest === input.versionDigest
-      );
-      const binding = catalog.mcp.bindings.find((candidate) => candidate.entryId === input.mcpId);
-      if (
-        catalog.revision !== input.expectedRevision ||
-        (binding?.revision ?? null) !== input.expectedBindingRevision
-      ) {
-        throw new OperationError(
-          'conflict',
-          'MCP preview identity is stale. Read current configuration.',
-          409
-        );
-      }
-      if (!entry || entry.availability === 'removed' || !version) {
-        throw new OperationError('not_found', 'MCP preview configuration is unavailable.', 404);
-      }
-      if (version.declaration.kind !== 'http') {
-        throw new OperationError(
-          'forbidden',
-          'Retained stdio is inactive. Create a new HTTP entry.',
-          403
-        );
-      }
-      return { catalog, version };
-    };
+        if (!entry || entry.availability === 'removed' || !version) {
+          throw new OperationError('not_found', 'MCP preview configuration is unavailable.', 404);
+        }
+        if (version.declaration.kind !== 'http') {
+          throw new OperationError(
+            'forbidden',
+            'Retained stdio is inactive. Create a new HTTP entry.',
+            403
+          );
+        }
+        return { catalog, version };
+      });
 
     const source = await current();
     const backend = dependencies.vaultUnlockState?.backend();
@@ -143,72 +165,74 @@ export async function previewMcpDiscovery(
     const sinks = new Set<string>();
     const slots = new Set<string>();
 
-    const authority = async (grantId: string) => {
-      const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, grantId);
-      const reference = grant
-        ? await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId)
-        : null;
-      const expiry = grant?.expiresAt ? Date.parse(grant.expiresAt) : null;
-      if (
-        !backend ||
-        backend.health().state !== 'available' ||
-        !grant ||
-        !reference ||
-        grant.status !== 'active' ||
-        reference.status !== 'active' ||
-        grant.issuance !== 'target' ||
-        (grant.approvalId !== null &&
-          (!isTargetIssuedEffectAuthority(grant.approvalId) || grant.policyDecisionId === null)) ||
-        (expiry !== null &&
-          (!Number.isFinite(expiry) ||
-            expiry <= Date.now() ||
-            new Date(expiry).toISOString() !== grant.expiresAt)) ||
-        grant.ownerScope !== scope.kind ||
-        grant.lifetime !== scope.kind ||
-        (workspaceId !== null &&
-          !authorizeWorkspace(owner, actor, workspaceId, {
-            policyOperation: 'vault.use',
-            mutating: true,
-          })) ||
-        reference.ownerScope !== scope.kind ||
-        grant.workspaceId !== workspaceId ||
-        reference.workspaceId !== workspaceId ||
-        grant.userId !== null ||
-        reference.userId !== null ||
-        grant.targetAgentId !== null ||
-        grant.targetLaunchId !== null ||
-        (grant.targetCapabilityId !== null && grant.targetCapabilityId !== 'mcp.list-tools') ||
-        grant.allowedInjectionPaths.length !== 1 ||
-        grant.allowedInjectionPaths[0] !== 'gateway-only' ||
-        reference.backendKind !== backend.kind ||
-        (scope.kind === 'server' && !isCurrentServerMcpMaterial(backend, reference))
-      ) {
-        throw new OperationError(
-          'forbidden',
-          'MCP preview credential authority is unavailable.',
-          403
-        );
-      }
-      const inventory = backend
-        .listReferences({ ownerScope: scope.kind, ...(workspaceId ? { workspaceId } : {}) })
-        .find((candidate) => candidate.referenceId === reference.referenceId);
-      if (
-        !inventory ||
-        inventory.revoked ||
-        inventory.currentVersion !== reference.currentVersion ||
-        inventory.ownerScope !== scope.kind ||
-        (inventory.workspaceId ?? null) !== workspaceId ||
-        inventory.userId !== undefined ||
-        inventory.providerSubscriptionAccount !== undefined
-      ) {
-        throw new OperationError(
-          'forbidden',
-          'MCP preview credential authority is unavailable.',
-          403
-        );
-      }
-      return { grant, reference };
-    };
+    const authority = (grantId: string) =>
+      withFreshAuthority(async () => {
+        const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, grantId);
+        const reference = grant
+          ? await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId)
+          : null;
+        const expiry = grant?.expiresAt ? Date.parse(grant.expiresAt) : null;
+        if (
+          !backend ||
+          backend.health().state !== 'available' ||
+          !grant ||
+          !reference ||
+          grant.status !== 'active' ||
+          reference.status !== 'active' ||
+          grant.issuance !== 'target' ||
+          (grant.approvalId !== null &&
+            (!isTargetIssuedEffectAuthority(grant.approvalId) ||
+              grant.policyDecisionId === null)) ||
+          (expiry !== null &&
+            (!Number.isFinite(expiry) ||
+              expiry <= Date.now() ||
+              new Date(expiry).toISOString() !== grant.expiresAt)) ||
+          grant.ownerScope !== scope.kind ||
+          grant.lifetime !== scope.kind ||
+          (workspaceId !== null &&
+            !authorizeWorkspace(owner, actor, workspaceId, {
+              policyOperation: 'vault.use',
+              mutating: true,
+            })) ||
+          reference.ownerScope !== scope.kind ||
+          grant.workspaceId !== workspaceId ||
+          reference.workspaceId !== workspaceId ||
+          grant.userId !== null ||
+          reference.userId !== null ||
+          grant.targetAgentId !== null ||
+          grant.targetLaunchId !== null ||
+          (grant.targetCapabilityId !== null && grant.targetCapabilityId !== 'mcp.list-tools') ||
+          grant.allowedInjectionPaths.length !== 1 ||
+          grant.allowedInjectionPaths[0] !== 'gateway-only' ||
+          reference.backendKind !== backend.kind ||
+          (scope.kind === 'server' && !isCurrentServerMcpMaterial(backend, reference))
+        ) {
+          throw new OperationError(
+            'forbidden',
+            'MCP preview credential authority is unavailable.',
+            403
+          );
+        }
+        const inventory = backend
+          .listReferences({ ownerScope: scope.kind, ...(workspaceId ? { workspaceId } : {}) })
+          .find((candidate) => candidate.referenceId === reference.referenceId);
+        if (
+          !inventory ||
+          inventory.revoked ||
+          inventory.currentVersion !== reference.currentVersion ||
+          inventory.ownerScope !== scope.kind ||
+          (inventory.workspaceId ?? null) !== workspaceId ||
+          inventory.userId !== undefined ||
+          inventory.providerSubscriptionAccount !== undefined
+        ) {
+          throw new OperationError(
+            'forbidden',
+            'MCP preview credential authority is unavailable.',
+            403
+          );
+        }
+        return { grant, reference };
+      });
 
     const materialChanged = () =>
       new OperationError('forbidden', 'MCP preview material changed.', 403);

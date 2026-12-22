@@ -3,6 +3,7 @@ import {
   readAdmittedPolicyRevisionsOffMain,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
+import type { Actor } from './identity.js';
 import { readCoreAuthorityOffMain, readWorkspaceMembershipOffMain } from './identity-storage.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
@@ -27,6 +28,19 @@ export type WorkspaceMembershipQuerySelector = WorkspaceMembershipSelection & {
 
 interface DataRootOwner {
   readonly dataRoot: string;
+}
+
+/** Builds the serializable presented-credential actor input for off-Main authority reads. */
+export function authorityActorFromActor(actor: Actor): WorkspaceAuthorityActorInput {
+  return {
+    kind: actor.kind,
+    userId: actor.userId,
+    ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+    ...(actor.tokenId ? { tokenId: actor.tokenId } : {}),
+    ...(actor.tokenScope ? { tokenScope: actor.tokenScope } : {}),
+    ...(actor.tokenWorkspaceIds ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] } : {}),
+    ...(actor.adminTokenId ? { adminTokenId: actor.adminTokenId } : {}),
+  };
 }
 
 /**
