@@ -12,6 +12,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { z } from 'zod';
 import type { CoreServices } from '../composition/core-module.js';
+import { assertAnswerLength } from '../knowledge/knowledge-answer.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -199,9 +200,11 @@ export function createOpenkitWorkTools(
     const run = async (callId: string) => {
       const definition = OPERATION_DEFINITIONS[KNOWLEDGE_ASK];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
-      return services.invoke(KNOWLEDGE_ASK, input, entry);
+      const answer = await services.invoke(KNOWLEDGE_ASK, input, entry);
+      assertAnswerLength(answer);
+      return answer;
     };
-    return { run };
+    return { run, answersFromKnowledge: true };
   };
 
   /** The Tools that work today. The others are not offered, so no agent plans with them. */

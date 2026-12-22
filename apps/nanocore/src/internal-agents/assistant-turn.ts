@@ -37,13 +37,25 @@ export interface AssistantRun {
 /** How a run ended: with the text of the answer, or with the reason why there is none. */
 export type AssistantOutcome =
   | { readonly kind: 'answered'; readonly text: string }
-  | { readonly kind: 'refused'; readonly code: string; readonly explanation: string };
+  | {
+      readonly kind: 'refused';
+      readonly code: string;
+      readonly explanation: string;
+      /** No model could be asked. The same question can work later. */
+      readonly isUnavailable?: boolean;
+    };
 
 /** What differs between the Assistants. */
 export interface AssistantRole {
   /** Its name at the start of a sentence that a person reads. */
   readonly name: string;
   readonly answer: (run: AssistantRun) => Promise<AssistantOutcome>;
+}
+
+/** The stop of one run, and how its Turn ends then. */
+interface Stop {
+  readonly controller: AbortController;
+  as: 'interrupted' | 'cancelled';
 }
 
 /** The Item that ended an Assistant Turn. */
@@ -74,14 +86,14 @@ export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
  * @param shutdown Aborts when the process starts to stop.
  */
 export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
-  const runs = new Map<string, { readonly stop: AbortController; readonly ended: Promise<void> }>();
+  const runs = new Map<string, { readonly stop: Stop; readonly ended: Promise<void> }>();
 
   /** Ends a Turn, unless something else did it first. */
   async function end(
     turn: TurnMetadata,
     name: string,
     outcome: AssistantOutcome,
-    status: 'failed' | 'interrupted'
+    status: 'failed' | 'interrupted' | 'cancelled'
   ): Promise<void> {
     const history = workspaceHistory(dataRoot, workspaceOf(turn), CORE_CALLER);
     const at = new Date().toISOString();
@@ -127,10 +139,13 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     }
   }
 
-  async function run(role: AssistantRole, input: Omit<AssistantRun, 'signal'>, stop: AbortSignal) {
+  async function run(role: AssistantRole, input: Omit<AssistantRun, 'signal'>, stop: Stop) {
     let outcome: AssistantOutcome;
     try {
-      outcome = await role.answer({ ...input, signal: AbortSignal.any([stop, shutdown]) });
+      outcome = await role.answer({
+        ...input,
+        signal: AbortSignal.any([stop.controller.signal, shutdown]),
+      });
     } catch (error) {
       logRedactedErrorCause('assistant_turn_failed', error);
       outcome = {
@@ -139,8 +154,14 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         explanation: `${role.name} could not settle the current bounded run.`,
       };
     }
-    const stopped = stop.aborted
-      ? { code: 'internal_agent_aborted', explanation: `${role.name} was explicitly interrupted.` }
+    const stopped = stop.controller.signal.aborted
+      ? {
+          code: 'internal_agent_aborted',
+          explanation:
+            stop.as === 'cancelled'
+              ? `${role.name} stopped because nobody waits for its answer any more.`
+              : `${role.name} was explicitly interrupted.`,
+        }
       : shutdown.aborted
         ? {
             code: SERVER_STOPPED,
@@ -149,7 +170,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         : null;
     // A stop that arrives after the answer was complete still counts: nothing was published yet.
     await (stopped
-      ? end(input.turn, role.name, { kind: 'refused', ...stopped }, 'interrupted')
+      ? end(input.turn, role.name, { kind: 'refused', ...stopped }, stop.as)
       : end(input.turn, role.name, outcome, 'failed'));
   }
 
@@ -163,12 +184,24 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     history: WorkspaceHistoryScope,
     role: AssistantRole
   ): Promise<void> {
-    const stop = new AbortController();
-    const ended = run(role, { turn, history }, stop.signal)
+    const stop: Stop = { controller: new AbortController(), as: 'interrupted' };
+    const ended = run(role, { turn, history }, stop)
       .catch((error) => logRedactedErrorCause('assistant_turn_not_ended', error))
       .finally(() => runs.delete(turn.id));
     runs.set(turn.id, { stop, ended });
     return ended;
+  }
+
+  /** Stops a Turn that runs here and waits for its end. Returns false for any other Turn. */
+  async function stopRun(turnId: string, as: Stop['as']): Promise<boolean> {
+    const live = runs.get(turnId);
+    if (!live) return false;
+    if (!live.stop.controller.signal.aborted) {
+      live.stop.as = as;
+      live.stop.controller.abort();
+    }
+    await live.ended;
+    return true;
   }
 
   return {
@@ -202,14 +235,10 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     },
     /** Whether a Turn runs here and can be stopped. */
     runs: (turnId: string): boolean => runs.has(turnId),
-    /** Stops a Turn that runs here and waits for its end. Returns false for any other Turn. */
-    interrupt: async (turnId: string): Promise<boolean> => {
-      const live = runs.get(turnId);
-      if (!live) return false;
-      live.stop.abort();
-      await live.ended;
-      return true;
-    },
+    /** Stops a Turn because a person asked for it. */
+    interrupt: (turnId: string): Promise<boolean> => stopRun(turnId, 'interrupted'),
+    /** Stops a Turn because its caller has gone and nobody else can have its answer. */
+    cancel: (turnId: string): Promise<boolean> => stopRun(turnId, 'cancelled'),
     /** Ends the Turns that an earlier process left. Their answers are lost; no model is asked again. */
     recover: async (): Promise<void> => {
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {

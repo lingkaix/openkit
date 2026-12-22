@@ -83,6 +83,8 @@ export interface InternalAgentLoopInput {
   };
   readonly signal: AbortSignal;
   readonly onTextIncrement?: (text: string) => void;
+  /** Whether a Tool has finished the work. The model is not called again after it. */
+  readonly isDone?: () => boolean;
 }
 
 /** Complete provider-facing definition without a server execution closure. */
@@ -193,6 +195,7 @@ export async function runInternalAgentLoop(
     while (true) {
       const cancelled = exitForCancellation();
       if (cancelled) return cancelled;
+      if (input.isDone?.()) return { kind: 'quiescent', messages };
       if (modelTurns >= input.limits.maxModelTurns) {
         return { kind: 'limit_reached', messages, limit: 'model_turns' };
       }

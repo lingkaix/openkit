@@ -32,6 +32,11 @@ export type ToolResult = Readonly<Record<string, unknown>>;
 export interface CheckedCall {
   /** What the call answers once it succeeded, when its arguments alone tell it. */
   readonly answer?: ToolResult;
+  /**
+   * Set when the result is an answer from Knowledge. Its record then keeps the exact text that the Worker
+   * gets, because pages can change later and nothing else proves what was delivered.
+   */
+  readonly answersFromKnowledge?: boolean;
   /** Has the effect. It runs at most once for a call, and only when the call may run. */
   readonly run: (callId: string) => Promise<ToolResult>;
 }

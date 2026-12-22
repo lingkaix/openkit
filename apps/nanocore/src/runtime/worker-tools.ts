@@ -494,6 +494,7 @@ export function createWorkerTools(
         )
       );
     let used = false;
+    let deliveredKnowledgeAnswer: string | undefined;
     let schemaSnapshotId: string | null = null;
     const end =
       first.refusal ??
@@ -525,6 +526,7 @@ export function createWorkerTools(
           isSending = true;
           const result = await call.run(id);
           used = true;
+          if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
           return { status: 'succeeded', code: null, result };
         } catch (error) {
           used = !isWithoutContact(error, server);
@@ -535,6 +537,7 @@ export function createWorkerTools(
       callId: started.id,
       status: end.status,
       errorCode: end.code,
+      ...(deliveredKnowledgeAnswer ? { deliveredKnowledgeAnswer } : {}),
       ...(schemaSnapshotId ? { schemaSnapshotId } : {}),
       ...(used
         ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
@@ -775,9 +778,12 @@ const asTool = ({ name, description, inputSchema }: ToolDescription): Tool => ({
 });
 
 /** The facts of a call as an agent gets them, whether it reads the text or the structure. */
+/** The text of a result as the agent gets it. */
+const resultText = (result: ToolResult): string => JSON.stringify(result);
+
 const asResult = ({ status, result }: CallEnd): CallToolResult => ({
   ...(status === 'succeeded' ? {} : { isError: true }),
-  content: [{ type: 'text', text: JSON.stringify(result) }],
+  content: [{ type: 'text', text: resultText(result) }],
   structuredContent: result,
 });
 

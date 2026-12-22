@@ -153,6 +153,8 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
         level: 'info',
         title: name,
         summary: request,
+        // The work that asked. It stays known also when this Turn fails at once.
+        causationId: input.asking?.turnId ?? input.asking?.threadId ?? null,
         createdAt: now,
         completedAt: now,
       };

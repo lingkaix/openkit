@@ -1,6 +1,9 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -58,20 +61,49 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
   expect((await worker.tools('another-server')).status).toBe(404);
 });
 
-it('A-POL-118: a Worker gets the answer of the Knowledge Manager, whose work the team can read', async () => {
-  const { worker, read } = await runningWorker();
-  provider.answer = (request) =>
-    lastToolResult(request) === undefined
-      ? { toolCalls: [{ name: 'knowledge_retrieval', arguments: { query: 'bird' } }] }
-      : {
-          toolCalls: [
-            {
-              name: 'knowledge_result',
-              arguments: { answer: 'Unknown.', citationIds: [], uncertainty: 'No page tells.' },
-            },
-          ],
-        };
-  const answer = await use(worker, 'knowledge_ask', { question: 'Which bird?' });
+const KNOWLEDGE = 'knowledge_ask';
+/** A model of the Knowledge Manager that searches once and finds nothing. */
+const findsNothing: ModelProvider['answer'] = (request) =>
+  lastToolResult(request) === undefined
+    ? { toolCalls: [{ name: 'knowledge_retrieval', arguments: { query: 'bird' } }] }
+    : {
+        toolCalls: [
+          {
+            name: 'knowledge_result',
+            arguments: { answer: 'Unknown.', citationIds: [], uncertainty: 'No page tells.' },
+          },
+        ],
+      };
+
+/**
+ * What the records of the Knowledge calls of one Turn say was delivered, after Core has stopped. No
+ * operation shows it, because usage tells only that a call was made.
+ */
+async function deliveredIn(
+  { dataRoot }: { dataRoot: string },
+  workspaceId: string,
+  turnId: string
+) {
+  const { dbPath } = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  await shutdownAllCoreStorageClients();
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db
+      .prepare(
+        `SELECT json_extract(extensions_json, '$."openkit.knowledge/delivery".answer') AS answer
+         FROM capability_calls WHERE turn_id = ? AND capability_id = ?`
+      )
+      .pluck()
+      .all(turnId, `mcp.openkit-work.${KNOWLEDGE}`);
+  } finally {
+    db.close();
+  }
+}
+
+it('knowledge.md: the record of a call keeps exactly the answer of the Knowledge Manager that the Worker got', async () => {
+  const { core, host, worker, owner, read, workspaceId } = await runningWorker();
+  provider.answer = findsNothing;
+  const answer = await use(worker, KNOWLEDGE, { question: 'Which bird?' });
   expect(answer).toMatchObject({
     answer: 'Unknown.',
     citations: [],
@@ -83,6 +115,53 @@ it('A-POL-118: a Worker gets the answer of the Knowledge Manager, whose work the
     agentId: 'knowledge-manager',
   });
   expect(await read('thread.read', { threadId })).toMatchObject({ visibility: 'workspace' });
+
+  // A question that fails before any search still names the Turn that asked.
+  provider.answer = () => ({ status: 503, message: 'Overloaded.' });
+  expect(await use(worker, KNOWLEDGE, { question: 'Which tree?' })).toMatchObject({
+    code: 'knowledge_unavailable',
+  });
+  const asked = (await read('thread.list')).items.filter(
+    ({ entryPath }: { entryPath: string }) => entryPath === 'knowledge-manager'
+  );
+  expect(asked).toHaveLength(2);
+  for (const { id } of asked)
+    expect((await read('thread.items', { threadId: id })).items).toContainEqual(
+      expect.objectContaining({ causationId: worker.lineage.turnId })
+    );
+
+  await core.stop();
+  await host.disconnect();
+  const delivered = await deliveredIn(core, workspaceId, worker.lineage.turnId);
+  expect(delivered).toHaveLength(2);
+  expect(delivered.filter(Boolean)).toEqual([JSON.stringify(answer)]);
+});
+
+it('knowledge.md: an approved question also keeps the answer that the next Turn gets', async () => {
+  const { core, host, worker, task, owner, read, workspaceId } = await runningWorker(
+    await restricted(KNOWLEDGE, 'require_approval')
+  );
+  provider.answer = findsNothing;
+  const pending = await use(worker, KNOWLEDGE, { question: 'Which bird?' });
+  expect(pending).toMatchObject({ status: 'pending-approval' });
+  const { threadId, turnId } = worker.lineage;
+  const answer = { approvalRequestId: pending.requestId, decision: 'granted' };
+  ok(
+    await core.call('approval.respond', { workspaceId, threadId, turnId, ...answer }, owner.session)
+  );
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, owner);
+  const next = await eventually(
+    'the Turn with the answer',
+    async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
+    host
+  );
+  await core.stop();
+  await host.disconnect();
+  const answers = await deliveredIn(core, workspaceId, turnId);
+  const [delivered] = answers.filter(Boolean) as string[];
+  expect(JSON.parse(delivered ?? '')).toMatchObject({ answer: 'Unknown.', citations: [] });
+  expect(next.input).toContain(`"result":${delivered}`);
 });
 
 it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', async () => {

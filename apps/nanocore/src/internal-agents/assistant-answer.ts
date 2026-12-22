@@ -3,8 +3,10 @@ import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectGatewayFailure } from '../llm/gateway-routes.js';
 import { resolveLogicalModelSupply } from '../llm/logical-models.js';
 import { recordTurnEnvironment } from '../llm/model-capture.js';
+import { OperationError } from '../operation-error.js';
 import type { ConversationMessage } from '../runtime/conversation-turns.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -14,6 +16,8 @@ import {
   type AgentMessage,
   type AgentTool,
   type InternalAgentLoopInput,
+  type InternalAgentProviderCall,
+  InternalAgentProviderError,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
 import {
@@ -71,6 +75,21 @@ export interface AssistantQuestion {
     readonly endpoint: 'quick_chat' | 'responses';
   };
 }
+
+/** Failures of one call that come from what was asked, or from what was answered. */
+const REQUEST_FAILURES = [
+  'gateway_context_overflow',
+  'gateway_output_limit',
+  'gateway_provider_refused',
+  'gateway_provider_request_invalid',
+  'gateway_request_cancelled',
+  'unsupported_gateway_feature',
+];
+
+/** Whether a failed call says that no model can be asked now. */
+const isWithoutModel = (error: unknown): boolean =>
+  !(error instanceof InternalAgentProviderError || error instanceof OperationError) &&
+  !REQUEST_FAILURES.includes(projectGatewayFailure(error, 'provider_call_failed').code);
 
 const isToolCall = ({ type }: { readonly type: string }): boolean => type === 'toolCall';
 
@@ -131,17 +150,25 @@ export async function answerWithModel(
   const assertNotPaused = () =>
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
   let answering = false;
+  let hasNoModel = false;
+  const withoutModel = (code: string, explanation: string): AssistantRefusal => ({
+    ...refused(code, explanation),
+    isUnavailable: true,
+  });
   try {
     assertNotPaused();
     const executionFailed = `${usage.operation}_execution_failed`;
     if (!selection)
-      return refused(executionFailed, `${name} has no admitted logical model for this request.`);
+      return withoutModel(
+        executionFailed,
+        `${name} has no admitted logical model for this request.`
+      );
     const { logicalModel, profile } = selection;
     if (
       !logicalModel.capabilities.includes('responses') ||
       !logicalModel.capabilities.includes('tool-calling')
     )
-      return refused(
+      return withoutModel(
         executionFailed,
         `${name} requires an admitted logical model with responses and tool-calling capabilities.`
       );
@@ -152,7 +179,7 @@ export async function answerWithModel(
     const reasoningEffort = question.reasoningEffort ?? profile?.reasoningEffort;
     const { dispatcher, resolveGatewayProvider } = gateway;
     const { providerSubscriptionAccountManager, providerCredentialConfigured } = gateway;
-    const provider = createInternalAgentGatewayProvider({
+    const callModel = createInternalAgentGatewayProvider({
       assertExecutionAvailable: assertNotPaused,
       capture: {
         owner: { scope: 'workspace', dataRoot: history.dataRoot, workspaceId },
@@ -188,6 +215,14 @@ export async function answerWithModel(
         summary: usage.summary,
       },
     });
+    const provider: InternalAgentProviderCall = async (call) => {
+      try {
+        return await callModel(call);
+      } catch (error) {
+        hasNoModel = !call.signal.aborted && isWithoutModel(error);
+        throw error;
+      }
+    };
     const model = {
       logicalModelId: logicalModel.id,
       capabilities: logicalModel.capabilities,
@@ -211,10 +246,16 @@ export async function answerWithModel(
     const { handedIn } = question;
     const ask = (messages: readonly AgentMessage[], limits: InternalAgentLoopInput['limits']) =>
       runInternalAgentLoop(
-        { systemPrompt, tools, model, messages, limits, signal: window.signal },
+        {
+          systemPrompt,
+          tools,
+          model,
+          messages,
+          limits,
+          signal: window.signal,
+          ...(handedIn ? { isDone: handedIn.isDone } : {}),
+        },
         async (call) => {
-          if (handedIn?.isDone())
-            return { message: { role: 'assistant', content: [], truncated: false } };
           await window.assertCurrent();
           return provider(call);
         }
@@ -246,6 +287,8 @@ export async function answerWithModel(
         ? { kind: 'answered', text }
         : refused('internal_agent_empty_answer', `${name} returned no publishable answer.`);
     }
+    if (exit.kind === 'failed' && hasNoModel)
+      return withoutModel(exit.code, `${name} could not reach its model.`);
     return refused(
       exit.kind === 'failed'
         ? exit.code
@@ -258,6 +301,8 @@ export async function answerWithModel(
     if (signal.aborted) return refused('internal_agent_aborted', `${name} was interrupted.`);
     const known = question.refusalOf?.(error);
     if (known) return known;
+    if (hasNoModel)
+      return withoutModel('provider_call_failed', `${name} could not reach its model.`);
     const failure = internalContextFailure(error);
     if (!failure) throw error;
     return answering && failure.code === 'internal_agent_context_deadline'

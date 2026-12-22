@@ -25,6 +25,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerExists, fileWorkerReadVerifiedText } from '../storage/file-worker-client.js';
 import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { assertAnswerLength } from './knowledge-answer.js';
 import {
   assertPagesUnchanged,
   type KnowledgeAsker,
@@ -50,8 +51,9 @@ const LIMITS = { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 300_000 } as co
 /** How much of a page or a Source one read shows, in characters. */
 const PART = 16_384;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
-const MAX_ANSWER_BYTES = 512 * 1024;
 const EXCERPT = 240;
+/** How a run ends whose time is over, before and after its first call of the model. */
+const DEADLINES = ['internal_agent_context_deadline', 'internal_agent_deadline_limit'];
 
 type Answer = z.infer<typeof KnowledgeAskResponseSchema>;
 type Citation = z.infer<typeof KnowledgeAgentCitationSchema>;
@@ -95,6 +97,8 @@ function tool<T extends z.ZodType>(
   };
 }
 
+const PAST_THE_END = 'Nothing is there at this offset, so nothing was read. Start at 0.';
+
 function part(text: string, from: number) {
   const content = text.slice(from, from + PART);
   const end = from + content.length;
@@ -111,7 +115,7 @@ function openReading(
   const { dataRoot, signal } = asker.scope;
   const { overview, pages, pageScopeId, revision, sources, workspaceRoot } = notebook;
   const idOf = ({ id }: NotebookPage) => formatReferenceUri({ scopeId: pageScopeId, objectId: id });
-  /** Pages that the model may read. */
+  /** Pages that the model may read. It knows their titles already. */
   const offered = new Map<string, NotebookPage>();
   const read = new Map<string, { readonly page: NotebookPage; readonly answers: boolean }>();
   const readSources = new Map<string, string>();
@@ -163,10 +167,10 @@ function openReading(
             return { pageId, title: pageTitle(found), ...page };
           }),
           // Why a page is left out explains what is missing. Its content stays unknown.
-          excluded: excluded.map(({ reference, reason, eligibilityReason }) => ({
+          excluded: excluded.map(({ reference, revision, reason }) => ({
             reference,
+            revision,
             reason,
-            ...(eligibilityReason ? { eligibilityReason } : {}),
           })),
           more: nextCursor !== null,
         });
@@ -183,6 +187,7 @@ function openReading(
           return guidance(
             'This pageId was not offered. Copy the exact pageId of the overview or of a selected knowledge.retrieval result, including openkit:. An excluded page cannot be read.'
           );
+        if (from >= page.content.length) return guidance(PAST_THE_END);
         if (!read.has(pageId)) read.set(pageId, { page, answers: await answersQuestion(page) });
         const { contentDigest, sourceReferences } = page;
         return shown({
@@ -224,6 +229,7 @@ function openReading(
           },
           signal
         );
+        if (from >= text.length) return guidance(PAST_THE_END);
         readSources.set(sourceId, contentDigest);
         return shown({
           pageId,
@@ -276,9 +282,7 @@ function openReading(
     assertUnchanged: async (): Promise<void> => {
       await asker.assertCurrent();
       const current = await notebook.refresh();
-      const seen = [...read.values()].map(({ page }) => page);
-      if (overview && isOpenOverview) seen.push(overview);
-      assertPagesUnchanged(current, seen);
+      assertPagesUnchanged(current, [...offered.values()]);
       for (const [id, digest] of readSources)
         if (current.sources.get(id)?.source.contentDigest !== digest)
           throw new OperationError(
@@ -350,6 +354,7 @@ export function createKnowledgeQuestionOperations(
     );
 
     let answered: Answered | undefined;
+    let isUnavailable = false;
     async function answer(run: AssistantRun) {
       // The question of running work also belongs to that work: its readers and its record count.
       const asker: KnowledgeAsker = {
@@ -403,7 +408,13 @@ export function createKnowledgeQuestionOperations(
         },
       });
       const result = reading.result();
-      if (outcome.kind !== 'answered' || !result) return outcome;
+      if (outcome.kind === 'refused') {
+        isUnavailable = outcome.isUnavailable === true;
+        return DEADLINES.includes(outcome.code)
+          ? refused('knowledge_manager_timeout', `${NAME} had no answer within its time limit.`)
+          : outcome;
+      }
+      if (!result) return outcome;
       try {
         await reading.assertUnchanged();
       } catch (error) {
@@ -419,30 +430,29 @@ export function createKnowledgeQuestionOperations(
         citations: pages.map(reading.cite),
         uncertainty: result.uncertainty && redactInternalAgentText(result.uncertainty),
       };
-      if (Buffer.byteLength(JSON.stringify(response)) > MAX_ANSWER_BYTES)
-        return refused(
-          'knowledge_query_failed',
-          'The answer is too long. Ask a narrower question.'
-        );
+      try {
+        assertAnswerLength(response);
+      } catch (error) {
+        return refused('knowledge_query_failed', (error as Error).message);
+      }
       answered = { response, notebook, pages };
       return { ...outcome, text: response.answer };
     }
 
     const ended = turns.start(turn, direct.scope, { name: NAME, answer });
     // Nobody else can get this answer, so the work stops with the caller.
-    const stop = () => void turns.interrupt(turnId);
+    const stop = () => void turns.cancel(turnId);
     signal?.addEventListener('abort', stop, { once: true });
     if (signal?.aborted) stop();
     await ended.finally(() => signal?.removeEventListener('abort', stop));
     signal?.throwIfAborted();
     const { status, error } = await getTurnMetadata(direct.scope, turnId);
     if (status === 'completed' && answered) return answered;
-    throw new OperationError(
-      'knowledge_query_failed',
-      error?.message ?? 'The question has no answer. Inspect its Turn before you ask again.',
-      422,
-      { details: { threadId, turnId } }
-    );
+    const details = { threadId, turnId };
+    const reason =
+      error?.message ?? 'The question has no answer. Inspect its Turn before you ask again.';
+    if (isUnavailable) throw new OperationError('knowledge_unavailable', reason, 503, { details });
+    throw new OperationError('knowledge_query_failed', reason, 422, { details });
   }
 
   return {
