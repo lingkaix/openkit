@@ -1791,22 +1791,34 @@ export function composeWorkspaceMcpCatalog(input: {
       ),
     };
   }
-  const local = loadResourceCatalog(input.dataRoot, {
-    kind: 'workspace',
-    workspaceId: input.workspaceId,
-  });
-  const server = loadResourceCatalog(input.dataRoot, { kind: 'server' });
+  return joinMcpServers(
+    loadResourceCatalog(input.dataRoot, { kind: 'workspace', workspaceId: input.workspaceId }),
+    loadResourceCatalog(input.dataRoot, { kind: 'server' }),
+    input.workspaceCatalog
+  );
+}
+
+/**
+ * The tool servers that a Workspace can use: its own, and those of the Server that no entry of the
+ * Workspace hides or turns off.
+ *
+ * @param admitted The own servers as the configuration admitted them, when they replace the stored ones.
+ */
+export function joinMcpServers(
+  local: ResourceCatalogDocument,
+  server: ResourceCatalogDocument,
+  admitted?: WorkspaceMcpServerCatalog
+): WorkspaceMcpServerCatalog {
   const shadowed = new Set([
     ...local.mcp.entries.map((entry) => entry.id),
     ...local.mcp.disabledServerIds,
-    ...(input.workspaceCatalog?.servers
-      .filter((entry) => entry.scope !== 'server')
-      .map((entry) => entry.id) ?? []),
+    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
+      []),
   ]);
   return {
     schemaVersion: 1,
     servers: [
-      ...(input.workspaceCatalog ?? projectEffectiveWorkspaceMcpCatalog(local)).servers.filter(
+      ...(admitted ?? projectEffectiveWorkspaceMcpCatalog(local)).servers.filter(
         (entry) => entry.scope !== 'server' && entry.transport.kind === 'http'
       ),
       ...projectEffectiveWorkspaceMcpCatalog(server).servers.filter(

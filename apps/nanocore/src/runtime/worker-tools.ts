@@ -1,20 +1,24 @@
-import { createReadStream } from 'node:fs';
-import { posix } from 'node:path';
-import { Server } from '@modelcontextprotocol/server';
+import {
+  type CallToolResult,
+  ProtocolError,
+  ProtocolErrorCode,
+  Server,
+} from '@modelcontextprotocol/server';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   allocateEntityId,
   canonicalJsonText,
   deriveEntityId,
-  MAX_ARTIFACT_FILE_BYTES,
   type PolicyDocumentV1,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
-import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import type { z } from 'zod';
+import {
+  currentWorkspaceAuthority,
+  type WorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   finishCapabilityCallOffMain,
@@ -40,38 +44,32 @@ import {
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
-import { contentMount } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { resolveDataRootPath } from '../storage/fs-layout.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import type { CapturedCall } from './approved-commands.js';
+import type { GateRecord } from './gate.js';
+import { OPENKIT_WORK_MCP_ID } from './openkit-work-supply.js';
 import {
-  OPENKIT_WORK_CATALOG_DIGEST,
-  OPENKIT_WORK_MCP_ID,
-  OPENKIT_WORK_TOOLS,
-  WorkRequestInputArgsSchema,
-  WorkSubmitArtifactArgsSchema,
-} from './openkit-work-supply.js';
+  type CaptureWorkerFile,
+  connectWorker,
+  createOpenkitWorkTools,
+  pendingResult,
+} from './openkit-work-tools.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
+import { WorkerMcpGatewayCallError } from './worker-mcp-gateway.js';
 import { workerToolOperations } from './worker-tool-operations.js';
+import type {
+  CallingWorker,
+  CheckedCall,
+  ToolOperation,
+  ToolResult,
+  ToolServer,
+  ToolUse,
+} from './worker-tool-server.js';
 
 /** A request can carry a question or the description of a file, never the file itself. */
 const REQUEST_BYTES = 512 * 1024;
-/** What a person can be asked in one request. */
-const QUESTION_BYTES = 16 * 1024;
-
-/** One finished file that the Host copied out of the Sandbox of a running Worker. */
-export interface CapturedWorkerFile {
-  readonly path: string;
-  readonly byteLength: number;
-  readonly contentDigest: string;
-  /** The credentials that this Worker holds. They must not appear in the file. */
-  readonly secrets: readonly string[];
-  readonly remove: () => Promise<void>;
-}
 
 /** Live objects of Execution that a Tool call needs. */
 export interface WorkerToolPorts {
@@ -83,49 +81,23 @@ export interface WorkerToolPorts {
     readonly launchId: string;
     readonly packageSnapshotId: string;
   }) => Promise<SchedulerAdmissionAuthorityRecord | null>;
-  /** Copies one file of a running Worker, or answers null when the file does not exist. */
-  readonly captureFile: (input: {
-    readonly turnId: string;
-    readonly requestId: string;
-    /** Path below the directory of all Worker sessions in the Sandbox. */
-    readonly relativePath: string;
-    readonly maxByteLength: number;
-    readonly signal: AbortSignal;
-  }) => Promise<CapturedWorkerFile | null>;
+  readonly captureFile: CaptureWorkerFile;
+  /** Opens one tool server that the team registered, for a Worker whose package has it. */
+  readonly teamServer: (
+    environment: AgentEnvironmentPackage,
+    supplied: AgentEnvironmentPackage['supply']['mcpServers'][number]
+  ) => ToolServer;
   /** The credentials that the running Worker of a Turn holds. */
   readonly secretsOf: (turnId: string) => readonly string[];
 }
-
-/** A Worker with a current token, and the person on whose authority it acts at this moment. */
-interface CallingWorker {
-  readonly environment: AgentEnvironmentPackage;
-  readonly userId: string;
-  readonly caller: StorageCaller;
-}
-
-type ToolResult = Readonly<Record<string, unknown>>;
-
-/** One call whose arguments are right. */
-interface CheckedCall {
-  /** What the call answers once it succeeded, when its arguments alone tell it. */
-  readonly answer?: ToolResult;
-  /** Has the effect. It runs at most once for a call, and only when the call may run. */
-  readonly use: (context: {
-    readonly callId: string;
-    readonly signal: AbortSignal;
-    /** Proves the authority of the Worker again, after something that took long. */
-    readonly recheck: () => Promise<CallingWorker>;
-  }) => Promise<ToolResult>;
-}
-
-/** Checks what the model sent. */
-type Tool = (worker: CallingWorker, value: unknown) => CheckedCall;
 
 /** How one call ended: for the agent, for its record and for the person who approved it. */
 interface CallEnd {
   readonly status: 'succeeded' | 'denied' | 'failed' | 'unknown';
   readonly code: string | null;
   readonly result: ToolResult;
+  /** Whether the call has a result that nobody gets. */
+  readonly isWithheld?: boolean;
 }
 
 /** One call as the Worker sent it. */
@@ -142,6 +114,7 @@ type CallCheck = { readonly policyRevision: string } & (
       readonly refusal?: undefined;
       readonly worker: CallingWorker;
       readonly call: CheckedCall;
+      readonly schemaSnapshotId: string | null;
       readonly needsApproval: boolean;
     }
 );
@@ -152,28 +125,44 @@ const TOOL_CALL = 'tools/call';
 /** The decision about an approved call is stored when it runs, under the identity of its request. */
 const APPROVED_CALL_ENGINE = 'nanocore-workspace-role-policy:v1';
 
-const LATER_TURN =
-  'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
-
 /**
- * Serves the Tools of OpenKit to a running Worker, as one MCP server over HTTP.
+ * Serves tool servers to a running Worker over HTTP: the Tools of OpenKit, and the servers of the team.
  *
  * The token of the Worker names its Turn; nothing that the model sends does. Before each call Core
  * checks the token, the person that the Worker acts for and the Policy again, and the storage
- * operation checks the membership and the Turn once more in its own transaction. A refusal that the
- * agent can act on is the result of the Tool. A Worker without authority gets no Tool at all.
+ * operation checks the membership and the Turn once more in its own transaction. A server of the team
+ * is contacted only after the same checks. A refusal that the agent can act on is the result of the
+ * Tool. A Worker without authority gets no Tool at all.
  */
 export function createWorkerTools(
   { admission, dataRoot, runtimeConfig, shutdown }: CoreServices,
   ports: WorkerToolPorts
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
-  const authenticate = async (authorization: string | null): Promise<CallingWorker> =>
-    actingFor(
-      await ports.gateway.authenticatePackageToken(authorization, { tokenFamily: 'capability' })
-    );
+  const openkitWork = createOpenkitWorkTools(dataRoot, ports.captureFile);
+
+  /** The server of this name, when the package of the Worker has it. */
+  function serverOf(environment: AgentEnvironmentPackage, serverId: string): ToolServer | null {
+    const supplied = environment.supply.mcpServers.find(({ id }) => id === serverId);
+    if (!supplied) return null;
+    return serverId === OPENKIT_WORK_MCP_ID
+      ? openkitWork(environment)
+      : ports.teamServer(environment, supplied);
+  }
+
+  /** Proves the token of a running Worker, and that it may still act for its person. */
+  const authenticate =
+    (authorization: string | null): ToolUse['authorize'] =>
+    async (operation) =>
+      actingFor(
+        await ports.gateway.authenticatePackageToken(authorization, { tokenFamily: 'capability' }),
+        operation
+      );
 
   /** Proves that the person of this Worker may still act here, and that the Worker may act for them. */
-  async function actingFor(environment: AgentEnvironmentPackage): Promise<CallingWorker> {
+  async function actingFor(
+    environment: AgentEnvironmentPackage,
+    operation: ToolOperation = 'tool.use'
+  ): Promise<CallingWorker> {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
     const record = await ports.readWorkerAdmission({
       workspaceId,
@@ -183,19 +172,41 @@ export function createWorkerTools(
       packageSnapshotId: environment.snapshotId,
     });
     if (!record) throw turnIsOver();
-    const userId = responsibleUserIdForActor(triggerActor);
-    const authority = await withWorkerWorkspaceMembership(
-      admission,
-      selectorForSchedulerAdmission(record),
-      () =>
-        currentWorkerLineageWorkspaceAuthority(admission, record, triggerActor, 'tool.use', true)
+    return callingWorker(
+      environment,
+      responsibleUserIdForActor(triggerActor),
+      await withWorkerWorkspaceMembership(admission, selectorForSchedulerAdmission(record), () =>
+        currentWorkerLineageWorkspaceAuthority(admission, record, triggerActor, operation, true)
+      )
     );
-    if (!userId || !authority) {
-      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
-      throw new OperationError(code, message, status);
-    }
-    const isDeploymentAdministrator = authority === 'administrator';
-    return { environment, userId, caller: { kind: 'user', userId, isDeploymentAdministrator } };
+  }
+
+  /**
+   * Proves that the person who is responsible for an approved call may still have it done. The Worker
+   * that asked can be gone by then.
+   */
+  async function approvedFor(
+    environment: AgentEnvironmentPackage,
+    userId: string,
+    operation: ToolOperation = 'tool.use'
+  ): Promise<CallingWorker> {
+    const { workspaceId } = environment.scope;
+    return callingWorker(
+      environment,
+      userId,
+      await withWorkerWorkspaceMembership(
+        admission,
+        { mode: 'workspace', workspaceId, memberUserIds: [userId] },
+        () =>
+          currentWorkspaceAuthority(
+            admission,
+            workspaceId,
+            { kind: 'user', id: userId },
+            operation,
+            true
+          )
+      )
+    );
   }
 
   const readPolicy = () =>
@@ -205,14 +216,18 @@ export function createWorkerTools(
     );
 
   /** What the current Policy says about one Tool for this Worker. */
-  function toolConditions({ environment, userId }: CallingWorker, document: PolicyDocumentV1) {
+  function toolConditions(
+    { environment, userId }: CallingWorker,
+    document: PolicyDocumentV1,
+    serverId: string
+  ) {
     const { workspaceId, threadId, turnId, triggerActor } = environment.scope;
     return (toolName: string) =>
       selectHumanToolConditions({
         document,
         proposal: {
           workspaceId,
-          serverId: OPENKIT_WORK_MCP_ID,
+          serverId,
           toolName,
           subject: {
             principal: { kind: 'human', id: userId },
@@ -229,133 +244,15 @@ export function createWorkerTools(
       }).map(({ effect }) => effect);
   }
 
-  const connect = async ({ environment, caller }: CallingWorker, signal: AbortSignal) => {
-    const { workspaceId, threadId, turnId } = environment.scope;
-    const { agentId } = environment.agent;
-    return {
-      client: getCoreStorageClient(dataRoot),
-      target: await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
-      request: {
-        workspaceId,
-        threadId,
-        turnId,
-        agentId,
-        caller,
-        workspaceRoot: resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
-      },
-    };
-  };
-
-  const ask: Tool = (worker, value) => {
-    const { requestId, prompt, questions } = parse(WorkRequestInputArgsSchema, value);
-    if (questions.some(({ isSecret }) => isSecret))
-      throw new OperationError(
-        'secret_input_not_supported',
-        'A question cannot ask for a secret. Ask the person to set it up in the Vault.',
-        400
-      );
-    if (Buffer.byteLength(JSON.stringify({ prompt, questions })) > QUESTION_BYTES)
-      throw new OperationError('invalid_request', 'The questions are too long.', 400);
-    const use: CheckedCall['use'] = async ({ callId, signal }) => {
-      const { client, target, request } = await connect(worker, signal);
-      const { value: held } = await client.write(
-        target,
-        workerToolOperations.ops.ask,
-        {
-          ...request,
-          callId,
-          requestId,
-          requestItemId: deriveEntityId('it', [requestId, 'request']),
-          launchId: worker.environment.scope.launchId,
-          responsibleUserId: worker.userId,
-          prompt,
-          questions,
-        },
-        { signal }
-      );
-      return pendingResult('user-input', held);
-    };
-    return { use };
-  };
-
-  const submit: Tool = (worker, value) => {
-    const submission = parse(WorkSubmitArtifactArgsSchema, value);
-    const { requestId, path, kind, title, mediaType, materialProposal } = submission;
-    // A proposal has to start from a revision that the Worker received, and none receives any yet.
-    if (materialProposal)
-      throw new OperationError(
-        'invalid_request',
-        'This Turn received no Material, so it cannot propose a new revision of one.',
-        400
-      );
-    const relativePath = sessionPath(worker.environment, path);
-    const { snapshotId, scope } = worker.environment;
-    const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
-    const meaning = sha256CanonicalJson(submission);
-    const use: CheckedCall['use'] = async ({ signal, recheck }) => {
-      const { client, target, request } = await connect(worker, signal);
-      const { ops } = workerToolOperations;
-      const known = { ...request, requestId, artifactId, meaning };
-      if (await client.read(target, ops.submitted, known, { signal })) return { artifactId };
-
-      const { turnId } = scope;
-      const maxByteLength = MAX_ARTIFACT_FILE_BYTES;
-      const file = await ports.captureFile({
-        turnId,
-        requestId,
-        relativePath,
-        maxByteLength,
-        signal,
-      });
-      if (!file)
-        throw new OperationError('not_found', 'There is no finished file at this path.', 404);
-      try {
-        const check = createSecretCheck(file.secrets);
-        for await (const chunk of createReadStream(file.path, { signal })) check(chunk as Buffer);
-        // Copying a large file takes time, and the person can lose access meanwhile.
-        const { caller } = await recheck();
-        const { byteLength, contentDigest, path: payloadPath } = file;
-        const contentRoot = contentMount(dataRoot, {
-          kind: 'workspace',
-          workspaceId: scope.workspaceId,
-        }).root;
-        await client.write(
-          target,
-          ops.submit,
-          {
-            ...known,
-            caller,
-            contentRoot,
-            kind,
-            title,
-            mediaType,
-            byteLength,
-            contentDigest,
-            payloadPath,
-          },
-          { signal }
-        );
-      } finally {
-        await file.remove();
-      }
-      return { artifactId };
-    };
-    return { answer: { artifactId }, use };
-  };
-
-  /** The Tools that work today. The others are not offered, so no agent plans with them. */
-  const tools: ReadonlyMap<string, Tool> = new Map([
-    ['work_input_request', ask],
-    ['work_artifact_submit', submit],
-  ]);
-
   /** Asks the person to approve this exact call, unless an equal call already waits for them. */
   async function requestApproval(
     worker: CallingWorker,
+    server: ToolServer,
+    schemaSnapshotId: string | null,
     call: ToolCall,
     signal: AbortSignal
   ): Promise<ToolResult> {
-    const { client, target, request } = await connect(worker, signal);
+    const { client, target, request } = await connectWorker(dataRoot, worker, signal);
     const requestId = `ap_${call.id}`;
     const { value: held } = await client.write(
       target,
@@ -368,8 +265,9 @@ export function createWorkerTools(
         launchId: worker.environment.scope.launchId,
         packageSnapshotId: worker.environment.snapshotId,
         responsibleUserId: worker.userId,
-        serverId: OPENKIT_WORK_MCP_ID,
-        catalogRevision: OPENKIT_WORK_CATALOG_DIGEST,
+        serverId: server.id,
+        catalogRevision: server.catalogRevision,
+        schemaSnapshotId,
         toolName: call.toolName,
         canonicalArgumentsJson: canonicalJsonText(call.input),
         argumentsDigest: sha256CanonicalJson(call.input),
@@ -389,7 +287,7 @@ export function createWorkerTools(
     { answer }: CheckedCall,
     signal: AbortSignal
   ): Promise<CallEnd> {
-    const { client, target, request } = await connect(worker, signal);
+    const { client, target, request } = await connectWorker(dataRoot, worker, signal);
     const { held } = workerToolOperations.ops;
     const known = await client.read(target, held, { ...request, callId: id }, { signal });
     if (known) {
@@ -398,8 +296,14 @@ export function createWorkerTools(
         ? { status: 'denied', code: 'approval_required', result }
         : { status: 'succeeded', code: null, result };
     }
-    if (end?.status === 'succeeded' && answer)
-      return { status: 'succeeded', code: null, result: answer };
+    if (end?.status === 'succeeded')
+      return answer
+        ? { status: 'succeeded', code: null, result: answer }
+        : ended(
+            'denied',
+            'already_ran',
+            'This call succeeded before, and it did not run again. Its result was given then and is not kept.'
+          );
     if (end?.status === 'failed' || end?.status === 'denied')
       return ended(
         end.status,
@@ -418,31 +322,51 @@ export function createWorkerTools(
    */
   async function callTool(
     environment: AgentEnvironmentPackage,
+    server: ToolServer,
     { id, toolName, input }: ToolCall,
-    authorize: () => Promise<CallingWorker>,
-    approval: { readonly requestId: string; readonly responsibleUserId: string } | null,
+    authorize: ToolUse['authorize'],
+    approval: Pick<GateRecord, 'requestId' | 'responsibleUserId' | 'decidingActorId'> | null,
     signal: AbortSignal
   ): Promise<CallEnd> {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
     const { agentId } = environment.agent;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
-    const tool = tools.get(toolName);
-    const server = `mcp.${OPENKIT_WORK_MCP_ID}`;
+    const use: ToolUse = {
+      signal,
+      authorize,
+      approvedBy: approval && {
+        kind: 'user',
+        id: approval.decidingActorId ?? approval.responsibleUserId,
+      },
+    };
     const check = async (): Promise<CallCheck> => {
       let policyRevision = 'unknown';
       try {
         const worker = await authorize();
         const document = await readPolicy();
         policyRevision = policyDigest(document);
-        const conditions = toolConditions(worker, document)(toolName);
+        const conditions = toolConditions(worker, document, server.id)(toolName);
         // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
-        if (!tool || conditions.includes('prohibit')) {
+        if (!server.supplies(toolName) || conditions.includes('prohibit')) {
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
           return { policyRevision, refusal };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
-        const needsApproval = conditions.length > 0;
-        return { policyRevision, worker, call: tool(worker, input), needsApproval };
+        const tool = await server.find(toolName, use);
+        if (!tool)
+          return {
+            policyRevision,
+            refusal: approval
+              ? leftSupply()
+              : ended('denied', 'tool_unavailable', 'This Tool is not available now.'),
+          };
+        return {
+          policyRevision,
+          worker,
+          call: tool.check(worker, input),
+          schemaSnapshotId: tool.schemaSnapshotId,
+          needsApproval: conditions.length > 0,
+        };
       } catch (error) {
         return { policyRevision, refusal: endFor(error) };
       }
@@ -463,7 +387,7 @@ export function createWorkerTools(
       approvalId: isFirst ? requestId : null,
       auditActor: { kind: 'user', id: responsibleUserId },
       subjectSummary: { responsibleUserId, agentId },
-      resourceSummary: { serverId: OPENKIT_WORK_MCP_ID, toolName },
+      resourceSummary: { serverId: server.id, toolName },
       contextSummary: {
         capabilityCallId: id,
         humanApprovalRequestId: requestId,
@@ -491,8 +415,9 @@ export function createWorkerTools(
         family: 'mcp',
         operation: TOOL_CALL,
         // A name that is no Tool comes from the model, so it does not go into the record.
-        capabilityId: tool ? `${server}.${toolName}` : server,
-        serviceRef: OPENKIT_WORK_MCP_ID,
+        capabilityId: `mcp.${server.id}${server.supplies(toolName) ? `.${toolName}` : ''}`,
+        serviceRef: server.id,
+        schemaSnapshotId: first.refusal ? null : first.schemaSnapshotId,
         redactionClass: 'metadata-only',
       },
       ...(approval ? { decision: decisionOf(first, approval, true) } : {}),
@@ -516,12 +441,23 @@ export function createWorkerTools(
         }
         const { worker, call, needsApproval } = now;
         if (needsApproval && !approval) {
-          const result = await requestApproval(worker, { id, toolName, input }, signal);
+          const result = await requestApproval(
+            worker,
+            server,
+            now.schemaSnapshotId,
+            { id, toolName, input },
+            signal
+          );
           return { status: 'denied', code: 'approval_required', result };
         }
-        used = true;
-        const result = await call.use({ callId: id, signal, recheck: authorize });
-        return { status: 'succeeded', code: null, result };
+        try {
+          const result = await call.run(id);
+          used = true;
+          return { status: 'succeeded', code: null, result };
+        } catch (error) {
+          used = !isWithoutContact(error, server);
+          throw error;
+        }
       }));
     await finishCapabilityCallOffMain(owner, {
       callId: started.id,
@@ -531,18 +467,31 @@ export function createWorkerTools(
         ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
         : {}),
     });
+    // What a server answered is only for a person who may still use it.
+    if (used && end.status === 'succeeded' && !server.needsRunningTurn)
+      try {
+        await authorize();
+      } catch {
+        return {
+          ...ended(
+            'succeeded',
+            'authority-changed-after-execution',
+            'This call ran, but its result cannot be shown any more.'
+          ),
+          isWithheld: true,
+        };
+      }
     return end;
   }
 
   /**
-   * Runs a call that a person approved, with the package that its Worker had. The Tools of today all
-   * add to the running Turn, so a call that is approved later ends without an effect.
+   * Runs a call that a person approved, with the package that its Worker had. A Tool of OpenKit adds to
+   * the running Turn, so when that Turn is over the call ends without an effect.
    */
   const capturedCall: CapturedCall = async (request) => {
     const { workspaceId, serverId, launchId, packageDigest, executionCallId, toolName } = request;
     const end = await endOf(async () => {
-      if (serverId !== OPENKIT_WORK_MCP_ID || !toolName || !request.canonicalArgumentsJson)
-        return ended('denied', 'tool-left-supply', 'This Tool is not available any more.');
+      if (!serverId || !toolName || !request.canonicalArgumentsJson) return leftSupply();
       const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId);
       const stored =
         launchId && packageDigest
@@ -554,11 +503,17 @@ export function createWorkerTools(
           : null;
       if (!stored || !executionCallId) throw turnIsOver();
       const environment = stored.snapshot;
+      const server = serverOf(environment, serverId);
+      if (!server) return leftSupply();
       const input: unknown = JSON.parse(request.canonicalArgumentsJson);
       return callTool(
         environment,
+        server,
         { id: executionCallId, toolName, input },
-        () => actingFor(environment),
+        (operation) =>
+          server.needsRunningTurn
+            ? actingFor(environment, operation)
+            : approvedFor(environment, request.responsibleUserId, operation),
         request,
         shutdown
       );
@@ -571,33 +526,37 @@ export function createWorkerTools(
             ? 'outcome-unknown'
             : 'execution-error',
       reason: end.code,
-      result: end.result,
+      result: end.isWithheld ? null : end.result,
     };
   };
 
   function createServer(
     worker: CallingWorker,
-    recheck: () => Promise<CallingWorker>,
+    tools: ToolServer,
+    authorize: ToolUse['authorize'],
     signal: AbortSignal
   ): Server {
     const server = new Server(
-      { name: `openkit-${OPENKIT_WORK_MCP_ID}`, version: '1.0.0' },
+      { name: `openkit-${tools.id}`, version: '1.0.0' },
       { capabilities: { tools: {} } }
     );
     server.setRequestHandler('tools/list', async () => {
-      const conditionsOf = toolConditions(worker, await readPolicy());
-      return {
-        tools: OPENKIT_WORK_TOOLS.filter(
-          ({ name }) => tools.has(name) && !conditionsOf(name).includes('prohibit')
-        ).map(({ name, description, inputSchema }) => ({
-          name,
-          description:
-            name === 'work_artifact_submit'
-              ? `${description} ${eligibleRoots(worker.environment)}`
-              : description,
-          inputSchema: { ...inputSchema, type: 'object' as const },
-        })),
-      };
+      try {
+        const conditionsOf = toolConditions(worker, await readPolicy(), tools.id);
+        const offered = await tools.list({ signal, authorize, approvedBy: null });
+        return {
+          tools: offered
+            .filter(({ name }) => !conditionsOf(name).includes('prohibit'))
+            .map(({ name, description, inputSchema }) => ({
+              name,
+              ...(description === undefined ? {} : { description }),
+              inputSchema: { ...inputSchema, type: 'object' as const },
+            })),
+        };
+      } catch (error) {
+        const { code, result } = endFor(error);
+        throw new ProtocolError(ProtocolErrorCode.InternalError, String(result.message), { code });
+      }
     });
     server.setRequestHandler('tools/call', async ({ params }, { mcpReq }) => {
       const { environment } = worker;
@@ -605,15 +564,17 @@ export function createWorkerTools(
       const id = deriveEntityId('cap', [
         'mcp',
         environment.snapshotId,
-        OPENKIT_WORK_MCP_ID,
+        tools.id,
         TOOL_CALL,
         mcpReq.id,
         // A client that starts again counts from the start, so the number alone names no call.
         sha256CanonicalJson(call),
       ]);
-      const { status, result } = await endOf(() =>
-        callTool(environment, { id, ...call }, recheck, null, signal)
+      const { status, code, result } = await endOf(() =>
+        callTool(environment, tools, { id, ...call }, authorize, null, signal)
       );
+      if (tools.givesMcpResults && status === 'succeeded' && code === null)
+        return result as CallToolResult;
       return {
         ...(status === 'succeeded' ? {} : { isError: true }),
         content: [{ type: 'text', text: JSON.stringify(result) }],
@@ -628,12 +589,11 @@ export function createWorkerTools(
     mountRoutes(app) {
       app.post('/capabilities/mcp/:serverId', bodyLimit({ maxSize: REQUEST_BYTES }), async (c) => {
         const authorization = c.req.header('authorization') ?? null;
-        const recheck = () => authenticate(authorization);
+        const authorize = authenticate(authorization);
         try {
-          const worker = await recheck();
-          const { mcpServers } = worker.environment.supply;
-          const serverId = c.req.param('serverId');
-          if (serverId !== OPENKIT_WORK_MCP_ID || !mcpServers.some(({ id }) => id === serverId))
+          const worker = await authorize();
+          const server = serverOf(worker.environment, c.req.param('serverId'));
+          if (!server)
             throw new OperationError('not_found', 'This Turn has no such MCP server.', 404);
           const body: unknown = await c.req.raw
             .clone()
@@ -641,7 +601,7 @@ export function createWorkerTools(
             .catch(() => null);
           const signal = AbortSignal.any([c.req.raw.signal, shutdown]);
           return await serveStatelessMcp(c.req.raw, body, () =>
-            createServer(worker, recheck, signal)
+            createServer(worker, server, authorize, signal)
           );
         } catch (error) {
           if (!(error instanceof OperationError || error instanceof WorkerControlGatewayError))
@@ -652,13 +612,6 @@ export function createWorkerTools(
       });
     },
   };
-}
-
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  const { success, data, error } = schema.safeParse(value);
-  if (success) return data;
-  const fields = [...new Set(error.issues.map(({ path }) => path.join('.')))].join(', ');
-  throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
 }
 
 const ended = (status: CallEnd['status'], code: string, message: string): CallEnd => ({
@@ -677,24 +630,43 @@ async function endOf(act: () => Promise<CallEnd>): Promise<CallEnd> {
 }
 
 function endFor(error: unknown): CallEnd {
-  if (error instanceof OperationError) return ended('failed', error.code, error.message);
+  if (error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown')
+    return unknownOutcome();
+  if (error instanceof OperationError || error instanceof WorkerControlGatewayError)
+    return ended('failed', error.code, error.message);
   console.warn('A Tool call of a Worker failed.', error);
   return unknownOutcome();
 }
+
+/** Whether a call failed before anything outside of it was used. */
+const isWithoutContact = (error: unknown, { needsRunningTurn }: ToolServer) =>
+  error instanceof WorkerMcpGatewayCallError
+    ? error.upstreamEffect === 'not-contacted'
+    : !needsRunningTurn && error instanceof OperationError;
 
 const unknownOutcome = () =>
   ended(
     'unknown',
     'outcome_unknown',
-    'It is not known whether this call took effect. Make a new call with the same requestId.'
+    'It is not known whether this call took effect, and it does not run again. Look at its effect before you make a new call.'
   );
 
-/** What the agent gets for a request that waits for a person, or waited for one. */
-const pendingResult = (kind: 'approval' | 'user-input', requestId: string): ToolResult => ({
-  status: kind === 'approval' ? 'pending-approval' : 'pending-input',
-  requestId,
-  nextStep: LATER_TURN,
-});
+const leftSupply = () =>
+  ended('denied', 'tool-left-supply', 'This Tool is not available any more.');
+
+/** The Worker with the authority that was just read for its person. */
+function callingWorker(
+  environment: AgentEnvironmentPackage,
+  userId: string | null,
+  authority: WorkspaceAuthority | null
+): CallingWorker {
+  if (!userId || !authority) {
+    const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+    throw new OperationError(code, message, status);
+  }
+  const isDeploymentAdministrator = authority === 'administrator';
+  return { environment, userId, caller: { kind: 'user', userId, isDeploymentAdministrator } };
+}
 
 /** Every text that the model sent, at any depth. */
 function textsIn(value: unknown): string[] {
@@ -706,34 +678,3 @@ function textsIn(value: unknown): string[] {
 
 const turnIsOver = () =>
   new OperationError('turn_not_active', 'The Turn of this Worker does not run any more.', 409);
-
-const outputRoots = ({ workspace }: AgentEnvironmentPackage) =>
-  workspace.outputs
-    .filter(({ registerAsArtifacts }) => registerAsArtifacts)
-    .map(({ path }) => path);
-
-const eligibleRoots = (environment: AgentEnvironmentPackage) =>
-  `Eligible roots: ${outputRoots(environment).join(', ')}.`;
-
-/**
- * Where one file that a Worker names is, below the directory of the sessions.
- *
- * The file has to be inside a directory that this Turn may hand in, under its canonical name.
- */
-function sessionPath(environment: AgentEnvironmentPackage, path: string): string {
-  const isInside = (root: string) => path.startsWith(`${root}/`) && path.length > root.length + 1;
-  if (
-    posix.normalize(path) !== path ||
-    path.endsWith('/') ||
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: a name with one is refused.
-    /[\\\u0000-\u001f\u007f]/.test(path) ||
-    !outputRoots(environment).some(isInside)
-  )
-    throw new OperationError(
-      'invalid_request',
-      `Name one file inside an eligible root. ${eligibleRoots(environment)} Copy the file there and use a new requestId.`,
-      400
-    );
-  const { root } = workerSessionInputPaths(environment.scope.launchId);
-  return posix.relative(posix.dirname(root), path);
-}

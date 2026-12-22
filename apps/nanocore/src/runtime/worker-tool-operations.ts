@@ -99,6 +99,8 @@ const ApprovalInput = z.strictObject({
   responsibleUserId: UserIdSchema,
   serverId: z.string().min(1),
   catalogRevision: z.string().min(1),
+  /** The stored definitions of an outside server that this call was checked with. */
+  schemaSnapshotId: z.string().min(1).nullable(),
   toolName: z.string().min(1),
   canonicalArgumentsJson: z.string().min(2),
   argumentsDigest: z.string().min(1),
@@ -230,6 +232,7 @@ function heldApproval(tx: StorageReadTx, input: Approval): HoldingRequest | null
       (gate) =>
         gate.server_id === input.serverId &&
         gate.catalog_revision === input.catalogRevision &&
+        gate.schema_snapshot_id === input.schemaSnapshotId &&
         gate.tool_name === input.toolName &&
         gate.arguments_digest === input.argumentsDigest &&
         gate.agent_id === input.agentId &&
@@ -351,7 +354,9 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
           linkCapabilityCallInTx(ctx.tx, input.callId, { itemId: held.request_item_id });
         return;
       }
-      const { workspaceId, threadId, toolName } = input;
+      const { workspaceId, threadId, serverId, toolName } = input;
+      // A server of the team is an outside one, and the person has to see which.
+      const what = input.schemaSnapshotId ? `${toolName} of the server ${serverId}` : toolName;
       createGateInTx(ctx, {
         requestId: input.requestId,
         workspaceId,
@@ -368,12 +373,13 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
         launchId: input.launchId,
         approval: {
           kind: 'permission',
-          title: `Allow one use of ${toolName}`,
-          description: `The Agent asks to use the Tool ${toolName} once, with exactly the arguments of this request.`,
+          title: `Allow one use of ${what}`,
+          description: `The Agent asks to use the Tool ${what} once, with exactly the arguments of this request.`,
         },
         call: {
-          serverId: input.serverId,
+          serverId,
           catalogRevision: input.catalogRevision,
+          schemaSnapshotId: input.schemaSnapshotId,
           toolName,
           canonicalArgumentsJson: input.canonicalArgumentsJson,
           argumentsDigest: input.argumentsDigest,

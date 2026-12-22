@@ -1291,7 +1291,10 @@ export function startCapabilityCallInTx(
     stored.agent_id !== protocolCall.agentId ||
     stored.launch_id !== protocolCall.launchId ||
     stored.package_snapshot_id !== protocolCall.packageSnapshotId ||
-    stored.schema_snapshot_id !== protocolCall.schemaSnapshotId ||
+    // The first or the repeated start can come before anything knows the definitions of the Tool.
+    (stored.schema_snapshot_id !== protocolCall.schemaSnapshotId &&
+      stored.schema_snapshot_id !== null &&
+      protocolCall.schemaSnapshotId !== null) ||
     stored.runtime_origin_ref !== protocolCall.runtimeOriginRef ||
     stored.runtime_cache_lineage_ref !== protocolCall.runtimeCacheLineageRef ||
     sourceIdsJson(parseSourceIdsJson(stored.source_ids_json)) !==
@@ -3369,8 +3372,8 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
             `SELECT schema_version AS schemaVersion, schema_snapshot_id FROM capability_calls
              WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
                AND launch_id = ? AND package_snapshot_id = ?
-               AND family = 'mcp' AND provider_ref = ?
-               AND operation IN ('mcp.list-tools', 'mcp.call-tool')
+               AND family = 'mcp' AND ? IN (service_ref, provider_ref)
+               AND operation IN ('tools/list', 'tools/call', 'mcp.list-tools', 'mcp.call-tool')
                AND schema_snapshot_id IS NOT NULL
              ORDER BY started_at, call_id LIMIT 1`,
             payload.workspaceId,

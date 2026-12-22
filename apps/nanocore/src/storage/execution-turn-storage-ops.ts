@@ -161,27 +161,15 @@ export interface OpenWorkerAttemptSummary {
   readonly createdAt: string;
 }
 
-const SELECT_ATTEMPT = `SELECT a.attempt_id AS attemptId,
-        a.queue_entry_id AS queueEntryId,
-        a.workspace_id AS workspaceId,
-        a.thread_id AS threadId,
-        a.turn_id AS turnId,
-        a.launch_id AS launchId,
-        a.input_ref AS inputRef,
-        a.binding_ref AS bindingRef,
-        a.phase,
-        a.disposition,
-        a.terminal_cause AS terminalCause,
-        e.request_id AS requestId,
-        e.backend_id AS backendId,
-        e.requested_agent_id AS requestedAgentId,
-        e.model_id AS modelId,
-        e.worker_storage_choice_json AS workerStorageChoiceJson,
-        e.server_admin_token_id AS serverAdminTokenId,
-        e.credential_ref_json AS credentialRefJson,
-        a.created_at AS createdAt
- FROM scheduler_execution_attempts a
- JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id`;
+/** Which launch ran a Turn, with which package. */
+export type EffectiveLaunch = Pick<StoredExecutionAttemptSelectionRow, 'launchId' | 'inputRef'>;
+
+const EffectiveLaunchInputSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+});
 
 const FindAdmissionForWorkerInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
@@ -926,35 +914,48 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     validateOutput: (value: unknown) => value as readonly OpenWorkerAttemptSummary[],
     handler: (ctx): readonly OpenWorkerAttemptSummary[] =>
       ctx.tx.all<OpenWorkerAttemptSummary>(
-        `${SELECT_ATTEMPT}
+        `SELECT a.attempt_id AS attemptId,
+                a.queue_entry_id AS queueEntryId,
+                a.workspace_id AS workspaceId,
+                a.thread_id AS threadId,
+                a.turn_id AS turnId,
+                a.launch_id AS launchId,
+                a.input_ref AS inputRef,
+                a.binding_ref AS bindingRef,
+                a.phase,
+                a.disposition,
+                a.terminal_cause AS terminalCause,
+                e.request_id AS requestId,
+                e.backend_id AS backendId,
+                e.requested_agent_id AS requestedAgentId,
+                e.model_id AS modelId,
+                e.worker_storage_choice_json AS workerStorageChoiceJson,
+                e.server_admin_token_id AS serverAdminTokenId,
+                e.credential_ref_json AS credentialRefJson,
+                a.created_at AS createdAt
+         FROM scheduler_execution_attempts a
+         JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id
          WHERE a.phase <> 'closed'
          ORDER BY a.created_at ASC, a.attempt_id ASC`
       ),
   },
 
-  /** The attempt that ran a Turn, also after its cleanup closed it. A start that found the Host busy ran nothing. */
-  effectiveAttempt: {
+  /** The launch that ran a Turn, also after its cleanup closed the attempt. */
+  effectiveLaunch: {
     kind: 'read',
-    op: 'execution.turn.effective-attempt',
+    op: 'execution.turn.effective-launch',
     families: ['core'],
-    validateInput: (payload: unknown): { caller: StorageCaller; turnId: string } =>
-      parseInput(
-        z.strictObject({ caller: z.unknown().transform(parseStorageCaller), turnId: TurnIdSchema }),
-        payload,
-        'execution.turn.effective-attempt'
-      ),
+    validateInput: (payload: unknown) =>
+      parseInput(EffectiveLaunchInputSchema, payload, 'execution.turn.effective-launch'),
     bindSubject: () => 'core',
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) => value as OpenWorkerAttemptSummary | null,
-    handler: (ctx, { turnId }: { readonly turnId: string }): OpenWorkerAttemptSummary | null =>
-      ctx.tx.get<OpenWorkerAttemptSummary>(
-        `${SELECT_ATTEMPT}
-         WHERE a.turn_id = ?
-           AND NOT (a.phase = 'closed' AND a.disposition = 'not_accepted'
-                    AND a.terminal_cause IS 'busy')
-         ORDER BY a.created_at DESC, a.attempt_id DESC LIMIT 1`,
-        turnId
-      ) ?? null,
+    validateOutput: (value: unknown) => value as EffectiveLaunch | null,
+    handler: (ctx, turn: z.output<typeof EffectiveLaunchInputSchema>): EffectiveLaunch | null => {
+      const { effectiveAttempt } = selectEffectiveAttemptForTurnInTx(ctx.tx, turn);
+      if (!effectiveAttempt) return null;
+      const { launchId, inputRef } = effectiveAttempt;
+      return { launchId, inputRef };
+    },
   },
 
   findAdmissionForWorker: {
@@ -1692,16 +1693,17 @@ export async function listOpenWorkerAttemptsOffMain(
   );
 }
 
-/** Reads the attempt that ran one Turn, whether it is closed or not. */
-export async function readEffectiveWorkerAttemptOffMain(
+/** Reads which launch ran one Turn, whether its attempt is closed or not. */
+export async function readEffectiveLaunchOffMain(
   dataRoot: string,
-  turnId: string,
+  turn: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
   signal?: AbortSignal
-): Promise<OpenWorkerAttemptSummary | null> {
+): Promise<EffectiveLaunch | null> {
+  const { workspaceId, threadId, turnId } = turn;
   return getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
-    ops.effectiveAttempt,
-    { caller: CORE_CALLER, turnId },
+    ops.effectiveLaunch,
+    { caller: CORE_CALLER, workspaceId, threadId, turnId },
     { signal }
   );
 }

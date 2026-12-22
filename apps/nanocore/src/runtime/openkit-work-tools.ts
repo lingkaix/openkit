@@ -1,0 +1,262 @@
+import { createReadStream } from 'node:fs';
+import { posix } from 'node:path';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { deriveEntityId, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { workerSessionInputPaths } from '@openkit/worker-protocol';
+import type { z } from 'zod';
+import { OperationError } from '../operation-error.js';
+import { contentMount } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { resolveDataRootPath } from '../storage/fs-layout.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  OPENKIT_WORK_CATALOG_DIGEST,
+  OPENKIT_WORK_MCP_ID,
+  OPENKIT_WORK_TOOLS,
+  WorkRequestInputArgsSchema,
+  WorkSubmitArtifactArgsSchema,
+} from './openkit-work-supply.js';
+import { createSecretCheck } from './worker-file-secrets.js';
+import { workerToolOperations } from './worker-tool-operations.js';
+import type {
+  CallingWorker,
+  CheckedCall,
+  ToolResult,
+  ToolServer,
+  ToolUse,
+} from './worker-tool-server.js';
+
+/*
+ * The Tools of OpenKit itself, with which a running Worker asks a person and hands in its results.
+ * Everything that they do belongs to the running Turn.
+ */
+
+/** What a person can be asked in one request. */
+const QUESTION_BYTES = 16 * 1024;
+
+/** One finished file that the Host copied out of the Sandbox of a running Worker. */
+export interface CapturedWorkerFile {
+  readonly path: string;
+  readonly byteLength: number;
+  readonly contentDigest: string;
+  /** The credentials that this Worker holds. They must not appear in the file. */
+  readonly secrets: readonly string[];
+  readonly remove: () => Promise<void>;
+}
+
+/** Copies one file of a running Worker, or answers null when the file does not exist. */
+export type CaptureWorkerFile = (input: {
+  readonly turnId: string;
+  readonly requestId: string;
+  /** Path below the directory of all Worker sessions in the Sandbox. */
+  readonly relativePath: string;
+  readonly maxByteLength: number;
+  readonly signal: AbortSignal;
+}) => Promise<CapturedWorkerFile | null>;
+
+type Tool = (worker: CallingWorker, value: unknown, use: ToolUse) => CheckedCall;
+
+/** The storage of the Workspace, and the start of each request that a Worker makes there. */
+export async function connectWorker(
+  dataRoot: string,
+  { environment, caller }: CallingWorker,
+  signal: AbortSignal
+) {
+  const { workspaceId, threadId, turnId } = environment.scope;
+  const { agentId } = environment.agent;
+  return {
+    client: getCoreStorageClient(dataRoot),
+    target: await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+    request: {
+      workspaceId,
+      threadId,
+      turnId,
+      agentId,
+      caller,
+      workspaceRoot: resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+    },
+  };
+}
+
+/** Opens the Tools of OpenKit for the package of one Worker. */
+export function createOpenkitWorkTools(
+  dataRoot: string,
+  captureFile: CaptureWorkerFile
+): (environment: AgentEnvironmentPackage) => ToolServer {
+  const ask: Tool = (worker, value, { signal }) => {
+    const { requestId, prompt, questions } = parse(WorkRequestInputArgsSchema, value);
+    if (questions.some(({ isSecret }) => isSecret))
+      throw new OperationError(
+        'secret_input_not_supported',
+        'A question cannot ask for a secret. Ask the person to set it up in the Vault.',
+        400
+      );
+    if (Buffer.byteLength(JSON.stringify({ prompt, questions })) > QUESTION_BYTES)
+      throw new OperationError('invalid_request', 'The questions are too long.', 400);
+    const run = async (callId: string) => {
+      const { client, target, request } = await connectWorker(dataRoot, worker, signal);
+      const { value: held } = await client.write(
+        target,
+        workerToolOperations.ops.ask,
+        {
+          ...request,
+          callId,
+          requestId,
+          requestItemId: deriveEntityId('it', [requestId, 'request']),
+          launchId: worker.environment.scope.launchId,
+          responsibleUserId: worker.userId,
+          prompt,
+          questions,
+        },
+        { signal }
+      );
+      return pendingResult('user-input', held);
+    };
+    return { run };
+  };
+
+  const submit: Tool = (worker, value, { signal, authorize }) => {
+    const submission = parse(WorkSubmitArtifactArgsSchema, value);
+    const { requestId, path, kind, title, mediaType, materialProposal } = submission;
+    // A proposal has to start from a revision that the Worker received, and none receives any yet.
+    if (materialProposal)
+      throw new OperationError(
+        'invalid_request',
+        'This Turn received no Material, so it cannot propose a new revision of one.',
+        400
+      );
+    const relativePath = sessionPath(worker.environment, path);
+    const { snapshotId, scope } = worker.environment;
+    const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
+    const meaning = sha256CanonicalJson(submission);
+    const run = async () => {
+      const { client, target, request } = await connectWorker(dataRoot, worker, signal);
+      const { ops } = workerToolOperations;
+      const known = { ...request, requestId, artifactId, meaning };
+      if (await client.read(target, ops.submitted, known, { signal })) return { artifactId };
+
+      const { turnId } = scope;
+      const maxByteLength = MAX_ARTIFACT_FILE_BYTES;
+      const file = await captureFile({
+        turnId,
+        requestId,
+        relativePath,
+        maxByteLength,
+        signal,
+      });
+      if (!file)
+        throw new OperationError('not_found', 'There is no finished file at this path.', 404);
+      try {
+        const check = createSecretCheck(file.secrets);
+        for await (const chunk of createReadStream(file.path, { signal })) check(chunk as Buffer);
+        // Copying a large file takes time, and the person can lose access meanwhile.
+        const { caller } = await authorize();
+        const { byteLength, contentDigest, path: payloadPath } = file;
+        const contentRoot = contentMount(dataRoot, {
+          kind: 'workspace',
+          workspaceId: scope.workspaceId,
+        }).root;
+        await client.write(
+          target,
+          ops.submit,
+          {
+            ...known,
+            caller,
+            contentRoot,
+            kind,
+            title,
+            mediaType,
+            byteLength,
+            contentDigest,
+            payloadPath,
+          },
+          { signal }
+        );
+      } finally {
+        await file.remove();
+      }
+      return { artifactId };
+    };
+    return { answer: { artifactId }, run };
+  };
+
+  /** The Tools that work today. The others are not offered, so no agent plans with them. */
+  const tools: ReadonlyMap<string, Tool> = new Map([
+    ['work_input_request', ask],
+    ['work_artifact_submit', submit],
+  ]);
+
+  return (environment) => ({
+    id: OPENKIT_WORK_MCP_ID,
+    catalogRevision: OPENKIT_WORK_CATALOG_DIGEST,
+    needsRunningTurn: true,
+    givesMcpResults: false,
+    supplies: (toolName) => tools.has(toolName),
+    list: async () =>
+      OPENKIT_WORK_TOOLS.filter(({ name }) => tools.has(name)).map(
+        ({ name, description, inputSchema }) => ({
+          name,
+          description:
+            name === 'work_artifact_submit'
+              ? `${description} ${eligibleRoots(environment)}`
+              : description,
+          inputSchema,
+        })
+      ),
+    find: async (toolName, use) => {
+      const tool = tools.get(toolName);
+      return tool
+        ? { schemaSnapshotId: null, check: (worker, input) => tool(worker, input, use) }
+        : null;
+    },
+  });
+}
+
+/** What the agent gets for a request that waits for a person, or waited for one. */
+export const pendingResult = (kind: 'approval' | 'user-input', requestId: string): ToolResult => ({
+  status: kind === 'approval' ? 'pending-approval' : 'pending-input',
+  requestId,
+  nextStep: LATER_TURN,
+});
+
+const LATER_TURN =
+  'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const { success, data, error } = schema.safeParse(value);
+  if (success) return data;
+  const fields = [...new Set(error.issues.map(({ path }) => path.join('.')))].join(', ');
+  throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
+}
+
+const outputRoots = ({ workspace }: AgentEnvironmentPackage) =>
+  workspace.outputs
+    .filter(({ registerAsArtifacts }) => registerAsArtifacts)
+    .map(({ path }) => path);
+
+const eligibleRoots = (environment: AgentEnvironmentPackage) =>
+  `Eligible roots: ${outputRoots(environment).join(', ')}.`;
+
+/**
+ * Where one file that a Worker names is, below the directory of the sessions.
+ *
+ * The file has to be inside a directory that this Turn may hand in, under its canonical name.
+ */
+function sessionPath(environment: AgentEnvironmentPackage, path: string): string {
+  const isInside = (root: string) => path.startsWith(`${root}/`) && path.length > root.length + 1;
+  if (
+    posix.normalize(path) !== path ||
+    path.endsWith('/') ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: a name with one is refused.
+    /[\\\u0000-\u001f\u007f]/.test(path) ||
+    !outputRoots(environment).some(isInside)
+  )
+    throw new OperationError(
+      'invalid_request',
+      `Name one file inside an eligible root. ${eligibleRoots(environment)} Copy the file there and use a new requestId.`,
+      400
+    );
+  const { root } = workerSessionInputPaths(environment.scope.launchId);
+  return posix.relative(posix.dirname(root), path);
+}

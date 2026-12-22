@@ -12,6 +12,7 @@ import {
   ResourceDigestSchema,
   type SkillEntryRecord,
   type SkillVersionRecord,
+  type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import {
   ConnectorConnectionSchema,
@@ -101,6 +102,7 @@ import {
   inspectWorkspaceSkillPin,
   inspectWorkspaceSkillPurge,
   inspectWorkspaceSkillRemove,
+  joinMcpServers,
   loadResourceCatalog,
   loadWorkspaceResourceCatalog,
   McpBindingValidationError,
@@ -6794,6 +6796,20 @@ export async function readWorkspaceCatalogOffMain(
     { caller, workspaceId },
     { signal }
   );
+}
+
+/** Reads the tool servers that a Workspace can use now, its own and those of the Server. */
+export async function readToolServersOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<WorkspaceMcpServerCatalog> {
+  const [local, server] = await Promise.all([
+    readWorkspaceCatalogOffMain(dataRoot, workspaceId, caller, signal),
+    readServerCatalogOffMain(dataRoot, caller, signal),
+  ]);
+  return joinMcpServers(local, server);
 }
 
 /** Reads one immutable Skill version record off Main. */

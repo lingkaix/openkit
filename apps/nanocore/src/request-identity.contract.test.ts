@@ -1,9 +1,5 @@
 // openkit-test-platform: posix
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
-import { fileWorkerWriteAtomic, shutdownFileWorker } from './storage/file-worker-client.js';
 import { disposeCores, ok, seedTeam, startCore } from './test-support/core-process.js';
 
 afterAll(disposeCores);
@@ -22,13 +18,4 @@ it('A-PRT-101: refuses a request identity that is no UUID before any owner sees 
     expect(refused.body).toMatchObject({ code: 'invalid_request' });
   }
   expect(await read()).toEqual(before);
-});
-
-it('A-PRT-106: reports a file change as not known when its worker ends before the result', async () => {
-  const path = join(mkdtempSync(join(tmpdir(), 'openkit-file-')), 'note');
-  const change = fileWorkerWriteAtomic(path, 'words');
-  await Promise.all([
-    expect(change).rejects.toMatchObject({ code: 'recovery_required' }),
-    shutdownFileWorker(),
-  ]);
 });

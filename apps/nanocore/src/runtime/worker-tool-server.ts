@@ -1,0 +1,67 @@
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import type { ActorRef } from '@openkit/protocol';
+import type { StorageCaller } from '../storage/storage-caller.js';
+
+/*
+ * One MCP server that a running Worker can use. `worker-tools.ts` runs each call of its Tools with the
+ * same checks, records and approvals; a server only says which Tools it has and what one of them does.
+ */
+
+/** A Worker, and the person on whose authority it acts at this moment. */
+export interface CallingWorker {
+  readonly environment: AgentEnvironmentPackage;
+  readonly userId: string;
+  readonly caller: StorageCaller;
+}
+
+/** What a Worker does with a server: it uses a Tool, or a credential that the server needs. */
+export type ToolOperation = 'tool.use' | 'vault.use';
+
+/** Who uses a server now, and until when. */
+export interface ToolUse {
+  readonly signal: AbortSignal;
+  /** Proves the current authority of the Worker, for its Tools or for the credentials of a server. */
+  readonly authorize: (operation?: ToolOperation) => Promise<CallingWorker>;
+  /** The person who approved the call that runs now, or null for a call of the running Worker. */
+  readonly approvedBy: ActorRef | null;
+}
+
+export type ToolResult = Readonly<Record<string, unknown>>;
+
+/** One call whose arguments are right. */
+export interface CheckedCall {
+  /** What the call answers once it succeeded, when its arguments alone tell it. */
+  readonly answer?: ToolResult;
+  /** Has the effect. It runs at most once for a call, and only when the call may run. */
+  readonly run: (callId: string) => Promise<ToolResult>;
+}
+
+/** A Tool that this Turn can use now. */
+export interface OfferedTool {
+  /** The stored definitions that this Tool comes from, when an outside server gave them. */
+  readonly schemaSnapshotId: string | null;
+  /** Checks what the model sent. */
+  readonly check: (worker: CallingWorker, input: unknown) => CheckedCall;
+}
+
+export interface ToolDescription {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+}
+
+export interface ToolServer {
+  readonly id: string;
+  /** Changes with everything that a person who approves a call relies on. */
+  readonly catalogRevision: string;
+  /** A Tool of OpenKit adds to the running Turn. A server of the team works without it. */
+  readonly needsRunningTurn: boolean;
+  /** Whether a result is already a complete result of MCP. Otherwise it is a set of facts. */
+  readonly givesMcpResults: boolean;
+  /** Whether this Turn was given a Tool of this name. It does not change while the Turn runs. */
+  readonly supplies: (toolName: string) => boolean;
+  /** The Tools that work now, before Policy. */
+  readonly list: (use: ToolUse) => Promise<readonly ToolDescription[]>;
+  /** Finds one supplied Tool, or answers null when it does not work now. */
+  readonly find: (toolName: string, use: ToolUse) => Promise<OfferedTool | null>;
+}

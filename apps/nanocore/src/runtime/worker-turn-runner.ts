@@ -44,7 +44,7 @@ import {
   listUnfinishedWorkerTurnsOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxSummary,
-  readEffectiveWorkerAttemptOffMain,
+  readEffectiveLaunchOffMain,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
@@ -78,6 +78,7 @@ import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-reco
 import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
+import { readTeamToolSupply } from './team-tools.js';
 import { readWorkerInput } from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
@@ -294,6 +295,7 @@ function buildWorkerEnvironmentPackage(input: {
   readonly providerInstanceId: string;
   readonly adapterKind: string;
   readonly workingDirectory: string;
+  readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
   readonly now: string;
 }): AgentEnvironmentPackage {
   const {
@@ -309,6 +311,7 @@ function buildWorkerEnvironmentPackage(input: {
     adapterKind,
     workingDirectory,
     now,
+    teamServers,
   } = input;
   const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
   const transcriptRoot = `/openkit/sessions/${launchId}/transcript`;
@@ -378,7 +381,7 @@ function buildWorkerEnvironmentPackage(input: {
     },
     supply: {
       skills: [],
-      mcpServers: [createOpenkitWorkMcpSupply()],
+      mcpServers: [createOpenkitWorkMcpSupply(), ...teamServers],
       services: [],
     },
     control: {
@@ -1254,9 +1257,16 @@ export function createWorkerTurnRunner(deps: {
         providerInstanceId,
         adapterKind,
         workingDirectory,
+        teamServers: await readTeamToolSupply(
+          dataRoot,
+          workspaceId,
+          (agent.mcp ?? []).map(({ id }) => id),
+          shutdown
+        ),
         now,
       });
     } catch (error) {
+      if (shutdown.aborted) return;
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -2734,9 +2744,7 @@ export function createWorkerTurnRunner(deps: {
             };
             // The cleanup of the Worker can have closed its attempt before the Turn ended.
             const { launchId, inputRef: packageSnapshotId } =
-              attempt ??
-              (await readEffectiveWorkerAttemptOffMain(dataRoot, row.turnId, shutdown)) ??
-              {};
+              attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown)) ?? {};
             await safeEndTurn(row.workspaceId, row.turnId, {
               outcome: 'interrupted',
               completedAt: new Date().toISOString(),

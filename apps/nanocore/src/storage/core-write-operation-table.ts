@@ -236,6 +236,9 @@ export function compareWithEarlier(
 /**
  * The outcome for a command that leaves nothing behind but its receipt. An expired receipt shows
  * that the request was here once, and nothing shows what became of it.
+ *
+ * So the expired row is the identity of the request that its owner has to keep while a late repeat can
+ * undo a later change (A-PRT-104). Nothing prunes these rows. Whoever adds pruning has to keep them.
  */
 export const onlyReceiptTells = (expired: StoredIdempotencyReceipt | null): EarlierRequest =>
   expired ? 'unknown' : 'never-happened';
