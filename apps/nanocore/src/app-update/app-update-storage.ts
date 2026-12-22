@@ -256,14 +256,7 @@ export const appUpdateStorageOperations = defineOwnerStorageOperations('Entry', 
   },
 });
 
-function unavailableObservation(options?: ErrorOptions): OperationError {
-  return new OperationError(
-    'app_update_unavailable',
-    'Deployment work observation is unavailable.',
-    503,
-    options
-  );
-}
+const UNAVAILABLE_OBSERVATION_MESSAGE = 'Deployment work observation is unavailable.';
 
 /**
  * Observes content-free active-work counts across Core, NanoHost holds, and every non-deleted
@@ -296,7 +289,7 @@ export async function observeAppUpdatePreflight(input: {
         workspace.generation === null ||
         !isScopeAdmitted(dataRoot, 'workspace', workspace.workspaceId)
       ) {
-        throw unavailableObservation();
+        throw new OperationError('app_update_unavailable', UNAVAILABLE_OBSERVATION_MESSAGE, 503);
       }
       const counts = await client.read(
         workspaceGenerationTarget(dataRoot, workspace.workspaceId, workspace.generation),
@@ -330,10 +323,14 @@ export async function observeAppUpdatePreflight(input: {
       if (error.code === 'forbidden' || error.code === 'invalid_request') {
         throw new OperationError(error.code, error.message, error.status, { cause: error });
       }
-      throw unavailableObservation({ cause: error });
+      throw new OperationError('app_update_unavailable', UNAVAILABLE_OBSERVATION_MESSAGE, 503, {
+        cause: error,
+      });
     }
     if (error instanceof ControlStoreWorkerError) {
-      throw unavailableObservation({ cause: error });
+      throw new OperationError('app_update_unavailable', UNAVAILABLE_OBSERVATION_MESSAGE, 503, {
+        cause: error,
+      });
     }
     throw error;
   }
@@ -358,7 +355,9 @@ export async function hasAppUpdateStartHandoffOffMain(
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     }
     if (error instanceof ControlStoreWorkerError) {
-      throw unavailableObservation({ cause: error });
+      throw new OperationError('app_update_unavailable', UNAVAILABLE_OBSERVATION_MESSAGE, 503, {
+        cause: error,
+      });
     }
     throw error;
   }
